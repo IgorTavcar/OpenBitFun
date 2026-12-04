@@ -115,9 +115,8 @@ slices that are outside pure product logic but still platform-neutral.
   `search/grouped_line_matches` and hydrates line text from disk in
   `workspace_search/line_hydration.rs`; the preview primitives it shares with
   the ripgrep path live in `openbitfun-services-core::filesystem::content_preview`.
-- Remote SSH workspace-search owns the disabled surface, path/scope/probe,
-  bundle/retry strategy, and flashgrep session/context lifecycle behind a
-  provider boundary.
+- Remote SSH workspace-search returns an explicit unsupported result for indexed
+  operations. Remote file-name and content search use the workspace transport.
 - Browser-control owns provider-neutral browser detection, CDP endpoint HTTP
   probing/page creation, and CDP launch process handling behind
   `browser-control`; product profile paths and tool request/result types stay in higher
@@ -248,7 +247,7 @@ SFTP requests, literal filenames, symlink preservation, invalid targets and
 command rejection, plus the Docker command adapter against a local POSIX shell.
 It does not establish real Docker, Windows WSL, Peer Device or mobile coverage.
 
-For the remote Flashgrep distribution gate and retained protocol helpers, use:
+For the remote Flashgrep availability contract, use:
 
 ```bash
 cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-ssh,workspace-search --lib remote_ssh::workspace_search::service::tests::

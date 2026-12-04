@@ -8,6 +8,7 @@ mod file_name_search;
 #[cfg(feature = "remote-ssh-concrete")]
 pub mod link_supervisor;
 pub mod paths;
+#[cfg(any(feature = "remote-ssh-concrete", test))]
 mod product_paths;
 pub mod remote_git;
 #[cfg(feature = "remote-ssh-concrete")]

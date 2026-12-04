@@ -1472,7 +1472,7 @@ export const forbiddenContentRules = [
       {
         regex: /\bopenbitfun_services_integrations::workspace_search::flashgrep\b/,
         message:
-          'core must not import flashgrep internals; use the remote workspace-search stdio facade instead',
+          'Core must consume workspace-search service APIs to access Flashgrep',
       },
     ],
   },
@@ -1495,41 +1495,8 @@ export const forbiddenContentRules = [
         message: 'remote search must use the ID-bound workspace object, never reselect a workspace by a path',
       },
       {
-        regex: /\bconst\s+REMOTE_FLASHGREP_INSTALL_DIR\b/,
-        message:
-          'core remote workspace search must not own remote flashgrep install facts; use openbitfun-services-integrations::remote_ssh::workspace_search',
-      },
-      {
-        regex: /\bconst\s+REMOTE_(?:OS|ARCHITECTURE)_PROBES\b/,
-        message:
-          'core remote workspace search must not own remote probe facts; use openbitfun-services-integrations::remote_ssh::workspace_search',
-      },
-      {
-        regex: /\bstruct\s+LocalFlashgrepBundle\b/,
-        message:
-          'core remote workspace search must not own local remote-search bundle DTOs; use openbitfun-services-integrations::remote_ssh::workspace_search',
-      },
-      {
-        regex:
-          /\bfn\s+(?:build_remote_scope|normalize_remote_scope_path|remote_flashgrep_install_dir|parse_remote_architecture_output|parse_remote_os_output|local_flashgrep_bundle_for_arch|remote_stdio_search_mode|should_retry_remote_scan_fallback_as_files_with_matches|join_remote_path|shell_escape)\b/,
-        message:
-          'core remote workspace search must not re-own provider-neutral remote search strategy helpers',
-      },
-      {
-        regex: /\b(?:RemoteStdioRepoSession|RemoteStdioDaemonClient|RemoteSearchContext|REMOTE_STDIO_SESSIONS|REMOTE_SEARCH_CONTEXTS)\b/,
-        message:
-          'core remote workspace search must not own remote flashgrep session/context lifecycle; use openbitfun-services-integrations::remote_ssh::workspace_search',
-      },
-      {
-        regex: /\bfn\s+(?:ensure_remote_search_context|convert_stdio_search_results|remote_stdio_session_key|remote_search_context_key|schedule_remote_stdio_session_release)\b/,
-        message:
-          'core remote workspace search must not re-own remote search concrete lifecycle helpers',
-      },
-      {
-        regex:
-          /\b(?:ProtocolClient|drain_content_length_messages|log_flashgrep_stderr_line_with_context|FLASHGREP_LOG_TARGET)\b/,
-        message:
-          'core remote workspace search must not depend on flashgrep protocol internals; use RemoteWorkspaceSearchStdioProtocol',
+        regex: /\b(?:open_workspace_stdio|RemoteWorkspaceSearchStdioProtocol)\b/,
+        message: 'remote Flashgrep must refuse requests before opening any subprocess transport',
       },
     ],
   },
@@ -1544,13 +1511,11 @@ export const forbiddenContentRules = [
     ],
   },
   {
-    path: 'src/crates/services/services-integrations/src/remote_ssh/workspace_search/mod.rs',
+    path: 'src/crates/services/services-integrations/src/remote_ssh/workspace_search/service.rs',
     patterns: [
       {
-        regex:
-          /\bpub\s+(?:const|struct|fn)\s+(?:REMOTE_OS_PROBES|REMOTE_ARCHITECTURE_PROBES|LocalFlashgrepBundle|build_remote_scope|remote_flashgrep_install_dir|remote_workspace_search_storage_root|looks_like_linux_workspace_root|parse_remote_architecture_output|parse_remote_os_output|local_flashgrep_bundle_for_arch|remote_stdio_search_mode|should_retry_remote_scan_fallback_as_files_with_matches|join_remote_path|shell_escape)\b/,
-        message:
-          'remote workspace-search helper APIs must stay crate-internal; expose only reviewed provider/service contracts',
+        regex: /\b(?:LocalFlashgrepBundle|spawn_stdio_daemon|ensure_remote_flashgrep_binary)\b/,
+        message: 'remote indexed search must not restore Flashgrep binary installation',
       },
     ],
   },

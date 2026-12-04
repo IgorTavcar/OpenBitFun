@@ -4435,23 +4435,15 @@ export function runManifestParserSelfTest({
     },
     {
       path: 'src/crates/assembly/core/src/service/search/remote.rs',
-      contracts: ['ServiceRemoteWorkspaceSearchService', 'impl RemoteWorkspaceSearchProvider for CoreRemoteWorkspaceSearchProvider', 'require_workspace(workspace_id)', 'open_workspace_stdio', 'RemoteWorkspaceSearchStdioProtocol'],
+      contracts: ['ServiceRemoteWorkspaceSearchService', 'require_workspace(workspace_id)'],
     },
     {
       path: 'src/crates/services/services-integrations/src/remote_ssh/workspace_search/mod.rs',
-      contracts: [
-        'not(feature = "remote-ssh-concrete")',
-        'pub mod disabled',
-        'build_remote_scope',
-        'shell_escape',
-        'should_retry_remote_scan_fallback_as_files_with_matches',
-        'remote_workspace_search_paths_preserve_current_contract',
-        'remote_scan_fallback_retry_policy_preserves_current_contract',
-      ],
+      contracts: ['not(feature = "remote-ssh-concrete")', 'pub mod disabled'],
     },
     {
       path: 'src/crates/services/services-integrations/src/remote_ssh/workspace_search/service.rs',
-      contracts: ['RemoteWorkspaceSearchProvider', 'RemoteWorkspaceSearchService', 'RemoteWorkspaceSearchStdioProtocol', 'REMOTE_STDIO_SESSIONS', 'ensure_remote_search_context', 'fallback_query', 'remote_search_rejects_non_linux_before_stdio_open'],
+      contracts: ['RemoteWorkspaceSearchService', 'Flashgrep is not supported for remote workspaces', 'remote_flashgrep_operations_report_unsupported'],
     },
     {
       path: 'src/crates/assembly/core/src/service/search/mod.rs',
