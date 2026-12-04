@@ -192,8 +192,7 @@ used by:
 
 - non-TTY remote execution, including stdin writes;
 - local and remote Docker file streams;
-- remote ACP subprocesses; and
-- remote content and file-name search.
+- remote ACP subprocesses.
 
 For non-TTY Docker processes, the command shell records the child PID inside
 the container and uses `setsid` when available. Interrupt and kill requests

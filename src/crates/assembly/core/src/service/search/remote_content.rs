@@ -1,7 +1,7 @@
 //! Interactive content search for remote workspaces.
 //!
-//! Flashgrep only ships for the host platform, so the search box cannot use it for a
-//! remote root. This runs the same workspace-stream search as the agent Grep tool
+//! Indexed Flashgrep search runs on the OpenBitFun host for local workspaces.
+//! For remote roots, this uses the same workspace-stream search as the agent Grep tool
 //! through the workspace's own file and shell providers: target `rg` or `grep` select
 //! candidate files when available, and the native matcher produces every result. It
 //! never touches the controller filesystem, so failures reach the caller as errors.
