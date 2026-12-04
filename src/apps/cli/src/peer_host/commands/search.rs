@@ -6,8 +6,8 @@ use std::sync::Arc;
 use openbitfun_core::infrastructure::{FileSearchOutcome, FileSearchResult, SearchMatchType};
 use openbitfun_core::service::filesystem::FileSearchOptions;
 use openbitfun_core::service::search::{
-    workspace_search_daemon_available, workspace_search_feature_enabled, ContentSearchOutputMode,
-    ContentSearchRequest, ContentSearchResult, WorkspaceSearchBackend, WorkspaceSearchRepoPhase,
+    workspace_search_feature_enabled, ContentSearchOutputMode, ContentSearchRequest,
+    ContentSearchResult, WorkspaceSearchBackend, WorkspaceSearchRepoPhase,
 };
 use openbitfun_core::service::workspace::{WorkspaceInfo, WorkspaceKind};
 use serde::{Deserialize, Serialize};
@@ -268,7 +268,7 @@ fn repo_status_error_message(error: impl std::fmt::Display) -> String {
     format!("Failed to get search repository status: {message}")
 }
 
-async fn require_workspace_search_daemon(
+async fn require_workspace_search(
     state: &PeerHostState,
     request: &SearchRepoIndexRequest,
 ) -> Result<String, String> {
@@ -286,12 +286,6 @@ async fn require_workspace_search_daemon(
                 .to_string(),
         );
     }
-    if !workspace_search_daemon_available() {
-        return Err(
-            "Workspace search daemon is unavailable. OpenBitFun will continue using legacy search."
-                .to_string(),
-        );
-    }
     Ok(workspace.root_path.to_string_lossy().into_owned())
 }
 
@@ -304,7 +298,7 @@ async fn try_workspace_content_search(
     whole_word: bool,
     max_results: usize,
 ) -> Option<Result<ContentSearchResult, String>> {
-    if !workspace_search_feature_enabled().await || !workspace_search_daemon_available() {
+    if !workspace_search_feature_enabled().await {
         return None;
     }
     let request = ContentSearchRequest {
@@ -547,7 +541,7 @@ pub(crate) async fn search_get_repo_status(
 ) -> Result<Value, String> {
     let request: SearchRepoIndexRequest = serde_json::from_value(request_value(args).clone())
         .map_err(|error| format!("Invalid search_get_repo_status request: {error}"))?;
-    let root_path = require_workspace_search_daemon(state, &request).await?;
+    let root_path = require_workspace_search(state, &request).await?;
     state
         .workspace_search_service
         .get_index_status(&root_path)
@@ -562,7 +556,7 @@ pub(crate) async fn search_build_index(
 ) -> Result<Value, String> {
     let request: SearchRepoIndexRequest = serde_json::from_value(request_value(args).clone())
         .map_err(|error| format!("Invalid search_build_index request: {error}"))?;
-    let root_path = require_workspace_search_daemon(state, &request).await?;
+    let root_path = require_workspace_search(state, &request).await?;
     state
         .workspace_search_service
         .build_index(&root_path)
@@ -577,7 +571,7 @@ pub(crate) async fn search_rebuild_index(
 ) -> Result<Value, String> {
     let request: SearchRepoIndexRequest = serde_json::from_value(request_value(args).clone())
         .map_err(|error| format!("Invalid search_rebuild_index request: {error}"))?;
-    let root_path = require_workspace_search_daemon(state, &request).await?;
+    let root_path = require_workspace_search(state, &request).await?;
     state
         .workspace_search_service
         .rebuild_index(&root_path)

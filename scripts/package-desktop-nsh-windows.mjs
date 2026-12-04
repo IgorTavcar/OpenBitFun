@@ -15,7 +15,6 @@
 //   nsh\{bundle.nshc,app.json,assets,icon.ico}   the UI bundle (app.json: product id/name)
 //   nsh-web\                             the same UI for browsers/phones (OBP)
 //   resources\{worker_host.js,ext-host\extension-host.js,dsh-profile\}
-//   flashgrep\flashgrep-<triple>.exe     workspace search daemon
 // `<Name>.package.json` next to the directory records the profile, target and
 // product it was built for.
 //
@@ -34,7 +33,6 @@ import {
   copyResources,
   copyUiBundle,
   dshProfileResource,
-  flashgrepResource,
   parseArgs,
   productIcon,
   requireFiles,
@@ -83,7 +81,6 @@ writeWebBundleManifest(join(webOut, "OpenBitFun"), identity);
 copyResources(
   backendResources({
     webSite: join(webOut, "OpenBitFun"),
-    flashgrep: flashgrepResource(options.target),
     dshProfile: dshProfileResource(),
   }),
   app,

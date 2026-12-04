@@ -14,7 +14,6 @@
 //   resources/ext-host/               OpenCode extension Host
 //   resources/dsh-profile/            DeepSeek Harness bridge
 //                                     (`acp/src/client/dsh_profile.rs::bundled_profile_source`)
-//   flashgrep/flashgrep-<triple>      workspace search daemon
 //                                     (`services-integrations/src/workspace_search/service.rs`)
 //
 // Product customization: `--product-config <path>` selects a product
@@ -54,7 +53,6 @@ import {
 import { baseSource, platformSource } from "./nsh-motion-runtime.mjs";
 import { buildWithCargoInventory } from "./cargo-build-inventory.mjs";
 import { runGcBestEffort } from "./cargo-target-gc.mjs";
-import { ensureFlashgrepBinary, flashgrepBinaryName } from "./prepare-flashgrep-resource.mjs";
 import { prepareWhiteboardRendererAsset, syncVendorAssets } from "./sync-nsh-vendor-assets.mjs";
 import { extractProductConfigArg } from "./product-customization/cli.mjs";
 import {
@@ -495,8 +493,6 @@ export async function buildAll({ profile, target, nshOut, webOut, productEnv = {
     runAsync(process.execPath, ["scripts/prepare-dsh-profile.mjs"]),
     // Ensure the OpenCode extension Host bundle exists when Bun is available.
     runAsync(process.execPath, ["scripts/prepare-plugin-host.mjs", "--optional"]),
-    // Pre-warm the pinned Flashgrep daemon download/verification in parallel.
-    runAsync(process.execPath, ["scripts/prepare-flashgrep-resource.mjs", ...(target ? ["--target", target] : [])]),
   ];
 
   const backendTask = buildDesktopCargo({ profile, target,
@@ -526,18 +522,6 @@ export function packageTargetTriple(target) {
 }
 
 /**
- * The workspace search daemon of `target`: the pinned Flashgrep release
- * (`resources/flashgrep/VERSION.json`), downloaded and verified once into
- * `resources/flashgrep/`. Returns `[source, "flashgrep/<name>"]`. Without it
- * workspace search reports the daemon as missing, so packaging fails instead.
- */
-export function flashgrepResource(target, { ensure = ensureFlashgrepBinary } = {}) {
-  const triple = packageTargetTriple(target);
-  const binary = ensure({ target: triple });
-  return [binary, `flashgrep/${flashgrepBinaryName({ target: triple })}`];
-}
-
-/**
  * The compiled DeepSeek Harness profile, `[source, "resources/dsh-profile"]`,
  * or null when it was never built. An unstamped directory (a deliberate
  * `OPENBITFUN_SKIP_DSH_PROFILE=1` build) is still copied: the backend rejects
@@ -556,10 +540,9 @@ export function dshProfileResource(source = DSH_PROFILE_DIR) {
 
 /**
  * `[source, destination relative to the resource root]` the backend reads.
- * `flashgrep` and `dshProfile` come from `flashgrepResource` and
- * `dshProfileResource`.
+ * `dshProfile` comes from `dshProfileResource`.
  */
-export function backendResources({ webSite, flashgrep = null, dshProfile = null }) {
+export function backendResources({ webSite, dshProfile = null }) {
   const desktop = join(root, "src/apps/desktop");
   return [
     [webSite, "nsh-web"],
@@ -570,7 +553,6 @@ export function backendResources({ webSite, flashgrep = null, dshProfile = null 
     [join(root, "THIRD_PARTY_NOTICES.md"), "THIRD_PARTY_NOTICES.md"],
     [join(root, "src/crates/services/services-integrations/assets/models-dev.LICENSE.txt"), "third-party/models.dev/LICENSE.txt"],
     [join(root, "src/crates/services/services-integrations/assets/models-dev.provenance.json"), "third-party/models.dev/provenance.json"],
-    ...(flashgrep ? [flashgrep] : []),
     ...(dshProfile ? [dshProfile] : []),
   ];
 }

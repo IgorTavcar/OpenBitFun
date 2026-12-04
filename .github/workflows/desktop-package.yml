@@ -762,7 +762,7 @@ jobs:
           $archive = "target/desktop-nsh/OpenBitFun-nsh_${env:RELEASE_VERSION}_x64-windows.zip"
           if (-not (Test-Path "$app/openbitfun-desktop.exe")) { throw 'The native Windows package was not produced.' }
           if ($env:WINDOWS_CERTIFICATE_THUMBPRINT) {
-            foreach ($file in @('openbitfun-desktop.exe', 'openbitfun_desktop_lib.dll', 'flashgrep/flashgrep-x86_64-pc-windows-msvc.exe')) {
+            foreach ($file in @('openbitfun-desktop.exe', 'openbitfun_desktop_lib.dll')) {
               $path = Join-Path $app $file
               if (Test-Path $path) { & ./scripts/ci/sign-windows.ps1 -Path (Resolve-Path $path).Path }
             }

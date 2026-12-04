@@ -378,8 +378,8 @@ pub struct WorkspaceSearchHit {
 
 /// Outcome of OpenBitFun's automatic-index policy for a workspace.
 ///
-/// flashgrep reports `needs_index` both while the policy is still evaluating a workspace and
-/// after it has deliberately declined to build one, so the daemon's phase alone cannot explain
+/// Flashgrep reports `needs_index` while the policy is evaluating a workspace and
+/// after it has declined to build one, so the index phase alone cannot explain
 /// to a user why nothing is happening. This carries that OpenBitFun-side decision to the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -401,7 +401,8 @@ pub struct WorkspaceSearchAutoIndexStatus {
     /// Indexable-file count the policy requires before it builds an index.
     pub threshold: usize,
     /// Exact for `BelowThreshold`. For `Eligible` the count stops as soon as the threshold is
-    /// reached, so it is a lower bound there. `None` for `Pending` and `Unsupported`.
+    /// reached. Previously indexed workspaces qualify without counting files.
+    /// No count is available for `Pending` or `Unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexable_files: Option<usize>,
     /// Set for `Unsupported` only.

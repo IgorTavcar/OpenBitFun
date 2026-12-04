@@ -5,8 +5,8 @@ use openbitfun_core::infrastructure::{
 };
 use openbitfun_core::service::search::{
     remote_workspace_search_service_for_workspace, search_remote_workspace_contents,
-    workspace_search_daemon_available, workspace_search_feature_enabled, ContentSearchRequest,
-    ContentSearchResult, RemoteContentSearch, RemoteWorkspaceSearchService, WorkspaceSearchBackend,
+    workspace_search_feature_enabled, ContentSearchRequest, ContentSearchResult,
+    RemoteContentSearch, RemoteWorkspaceSearchService, WorkspaceSearchBackend,
     WorkspaceSearchRepoPhase,
 };
 use openbitfun_core::service::workspace::{WorkspaceInfo, WorkspaceKind};
@@ -118,13 +118,6 @@ async fn local_workspace_search_unavailable_message(root_path: &str) -> Option<S
     if !workspace_search_feature_enabled().await {
         return Some(
             "Workspace search is disabled. Enable it in Settings > Session Config to use accelerated workspace search.".to_string(),
-        );
-    }
-
-    if !workspace_search_daemon_available() {
-        return Some(
-            "Workspace search daemon is unavailable. OpenBitFun will continue using legacy search."
-                .to_string(),
         );
     }
 

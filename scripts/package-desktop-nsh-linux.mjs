@@ -10,7 +10,6 @@
 //   nsh/{bundle.nshc,app.json,assets}    the UI bundle (app.json: product id/name)
 //   nsh-web/                             the same UI for browsers/phones (OBP)
 //   resources/{worker_host.js,ext-host/extension-host.js,dsh-profile/}
-//   flashgrep/flashgrep-<triple>-musl    workspace search daemon
 //   <productId>.desktop, <productId>.png desktop entry and icon for an installer
 //   <productId>-nsh.apparmor             WebKit sandbox profile for /opt/<productId>
 //
@@ -29,7 +28,6 @@ import {
   copyResources,
   copyUiBundle,
   dshProfileResource,
-  flashgrepResource,
   parseArgs,
   productIcon,
   requireFiles,
@@ -73,7 +71,6 @@ const flashgrep = flashgrepResource(options.target);
 copyResources(
   backendResources({
     webSite: join(webOut, "OpenBitFun"),
-    flashgrep,
     dshProfile: dshProfileResource(),
   }),
   app,

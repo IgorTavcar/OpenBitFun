@@ -41,9 +41,9 @@ backend (`scripts/ci/desktop-release-env.mjs`). Each release publishes:
 (hardened runtime, timestamp), notarizes and staples it, builds the DMG and the
 updater archive, and signs the archive with the release key; Apple verification
 then notarizes and staples the DMG. Windows signs `openbitfun-desktop.exe` (the
-NSH runner, named like the Tauri executable it replaces), the backend DLL, the
-MiniApp shell and the bundled Flashgrep daemon with Authenticode before the zip is
-rebuilt. No NSIS installer, deb, rpm or AppImage is produced. The custom Windows
+NSH runner, named like the Tauri executable it replaces), the backend DLL, and
+the MiniApp shell with Authenticode before rebuilding the ZIP. No NSIS
+installer, deb, rpm or AppImage is produced. The custom Windows
 Installer (`OpenBitFun-Installer`, `pnpm --dir OpenBitFun-Installer run
 installer:build`) installs this native package directory, but the release does
 not build or publish it yet.
@@ -54,11 +54,13 @@ Local packaging requires Python 3.11 or newer with pip. Set
 `OPENBITFUN_DMG_PYTHON` if the interpreter is outside your normal PATH.
 
 Every package carries what the backend resolves next to its executable
-(`Contents/Resources` on macOS): the pinned Flashgrep workspace search daemon of
-the target (`flashgrep/flashgrep-<triple>`, `resources/flashgrep/VERSION.json`),
-the DeepSeek Harness profile (`resources/dsh-profile`, compiled by
-`scripts/prepare-dsh-profile.mjs`; `OPENBITFUN_SKIP_DSH_PROFILE=1` opts out
-deliberately), the extension Host, the worker host and the web/mobile UI bundles.
+(`Contents/Resources` on macOS). The package includes the DeepSeek Harness
+profile (`resources/dsh-profile`), the extension Host, the worker host, and the
+web/mobile UI bundles. Set `OPENBITFUN_SKIP_DSH_PROFILE=1` to skip compiling the
+profile with `scripts/prepare-dsh-profile.mjs`.
+The backend links the Flashgrep crate for workspace search. When Desktop opens
+a workspace with accelerated search enabled, it rebuilds any older index
+format in the background.
 `--product-config <product.jsonc>` packages a branded product definition: name,
 bundle identifier / NSH app id (`nsh/app.json`), legacy executable name, icons and
 the backend's compile-time data namespace come from the definition

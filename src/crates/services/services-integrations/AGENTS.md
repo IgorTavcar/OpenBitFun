@@ -108,9 +108,9 @@ slices that are outside pure product logic but still platform-neutral.
   Docker install / GitHub sync so mainland China hosts use configured mirrors.
   Operator guide: `src/apps/relay-server/README.md`. The product wizard is retired. Desktop Tauri
   wrapper: `src/apps/desktop/src/api/relay_deploy_api.rs`.
-- Workspace search owns the local flashgrep daemon/session lifecycle and
+- Workspace search owns the local embedded Flashgrep session lifecycle and
   indexed-search result conversion behind `workspace-search`; product config
-  and workspace bootstrap stay in the core facade as injected hooks. The daemon
+  and workspace bootstrap stay in the core facade as injected hooks. Flashgrep
   returns match positions only, so content output uses
   `search/grouped_line_matches` and hydrates line text from disk in
   `workspace_search/line_hydration.rs`; the preview primitives it shares with

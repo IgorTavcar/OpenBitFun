@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use openbitfun_services_core::process_manager;
 use tokio::task::spawn_blocking;
 
+use super::index_budget;
+
 pub(crate) const DEFAULT_AUTO_INDEX_MIN_FILES: usize = 2_000;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AutoIndexPolicy {
@@ -22,9 +24,10 @@ impl Default for AutoIndexPolicy {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AutoIndexDecision {
     /// Counting stops as soon as the threshold is reached, so this is a lower
-    /// bound rather than the workspace's real indexable file count.
+    /// bound rather than the workspace's real indexable file count. Reopening
+    /// a workspace with a previous index does not require counting its files.
     Eligible {
-        indexable_files_at_least: usize,
+        indexable_files_at_least: Option<usize>,
     },
     BelowThreshold {
         indexable_files: usize,
@@ -43,7 +46,7 @@ pub(crate) async fn evaluate(repo_root: PathBuf, policy: AutoIndexPolicy) -> Aut
     }
 }
 
-/// Checks the local indexed-search prerequisite without opening a daemon session
+/// Checks the local indexed-search prerequisite without opening a Flashgrep session
 /// or counting files. Callers must route remote paths before using this probe.
 /// A negative result lets content-search callers use their local filesystem backend.
 pub async fn workspace_search_supports_local_root(repo_root: impl AsRef<Path>) -> bool {
@@ -54,9 +57,20 @@ pub async fn workspace_search_supports_local_root(repo_root: impl AsRef<Path>) -
 }
 
 fn evaluate_blocking(repo_root: &Path, policy: AutoIndexPolicy) -> AutoIndexDecision {
+    // Flashgrep can reject an older index format on open. Rebuild previously
+    // indexed workspaces even when they are below the threshold for new indexes.
+    if index_budget::storage_root(repo_root)
+        .join("base-snapshot/BASE_SNAPSHOT_META.json")
+        .is_file()
+    {
+        return AutoIndexDecision::Eligible {
+            indexable_files_at_least: None,
+        };
+    }
+
     if policy.min_indexable_files == 0 {
         return AutoIndexDecision::Eligible {
-            indexable_files_at_least: 0,
+            indexable_files_at_least: Some(0),
         };
     }
 
@@ -69,7 +83,7 @@ fn evaluate_blocking(repo_root: &Path, policy: AutoIndexPolicy) -> AutoIndexDeci
 fn decision_for_count(count: usize, threshold: usize) -> AutoIndexDecision {
     if count >= threshold {
         AutoIndexDecision::Eligible {
-            indexable_files_at_least: count,
+            indexable_files_at_least: Some(count),
         }
     } else {
         AutoIndexDecision::BelowThreshold {
@@ -226,6 +240,21 @@ mod tests {
         // Tracked files alone reach this threshold, so the untracked walk is
         // skipped and `untracked.txt` is never counted.
         assert_eq!(git_indexable_file_count(repo.path(), policy(1, 100)), Ok(1));
+
+        assert!(matches!(
+            evaluate_blocking(repo.path(), policy(10, 100)),
+            AutoIndexDecision::BelowThreshold { .. }
+        ));
+        let base_snapshot = index_budget::storage_root(repo.path()).join("base-snapshot");
+        std::fs::create_dir_all(&base_snapshot).expect("create previous index directory");
+        write(base_snapshot.join("BASE_SNAPSHOT_META.json"), "{}")
+            .expect("write previous index marker");
+        assert_eq!(
+            evaluate_blocking(repo.path(), policy(10, 100)),
+            AutoIndexDecision::Eligible {
+                indexable_files_at_least: None
+            }
+        );
     }
 
     #[test]

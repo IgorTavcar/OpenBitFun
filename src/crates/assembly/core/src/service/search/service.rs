@@ -108,12 +108,12 @@ impl WorkspaceSearchService {
         self.inner.remove_workspace_index(repo_root).await;
     }
 
-    pub async fn shutdown_all_daemons(&self) {
-        self.inner.shutdown_all_daemons().await;
+    pub async fn shutdown(&self) {
+        self.inner.shutdown().await;
     }
 
-    pub async fn stop_all_daemons(&self) {
-        self.inner.stop_all_daemons().await;
+    pub async fn stop(&self) {
+        self.inner.stop().await;
     }
 
     pub fn shutdown_blocking(self: &Arc<Self>) {
@@ -182,22 +182,6 @@ pub fn get_global_workspace_search_service() -> Option<Arc<WorkspaceSearchServic
     global.upgrade()
 }
 
-pub fn workspace_search_daemon_binary_names() -> &'static [&'static str] {
-    owner::workspace_search_daemon_binary_names()
-}
-
-pub fn workspace_search_daemon_binary_name() -> &'static str {
-    owner::workspace_search_daemon_binary_name()
-}
-
-pub fn workspace_search_daemon_missing_hint() -> String {
-    owner::workspace_search_daemon_missing_hint()
-}
-
-pub fn workspace_search_daemon_available() -> bool {
-    owner::workspace_search_daemon_available()
-}
-
 pub async fn workspace_search_feature_enabled() -> bool {
     match get_global_config_service().await {
         Ok(config_service) => config_service
@@ -209,11 +193,7 @@ pub async fn workspace_search_feature_enabled() -> bool {
 }
 
 pub async fn workspace_search_runtime_available() -> bool {
-    workspace_search_feature_enabled().await && workspace_search_daemon_available()
-}
-
-pub fn resolve_workspace_search_daemon_program_path() -> Option<PathBuf> {
-    owner::resolve_workspace_search_daemon_program_path()
+    workspace_search_feature_enabled().await
 }
 
 fn map_workspace_search_error(error: String) -> OpenBitFunError {

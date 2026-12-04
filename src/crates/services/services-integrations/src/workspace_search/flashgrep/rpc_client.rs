@@ -7,13 +7,12 @@ use std::sync::{
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::timeout;
 
-use super::error::{AppError, Result};
 use super::protocol::{Request, RequestEnvelope, Response, ResponseEnvelope, ServerMessage};
 use super::FLASHGREP_LOG_TARGET;
+use flashgrep::{AppError, Result};
 
 const JSONRPC_VERSION: &str = "2.0";
 
@@ -181,42 +180,6 @@ impl fmt::Debug for ProtocolClient {
             .field("closed", &self.is_closed())
             .finish_non_exhaustive()
     }
-}
-
-pub(super) async fn read_content_length_message<R>(reader: &mut R) -> Result<Option<ServerMessage>>
-where
-    R: AsyncBufRead + AsyncRead + Unpin,
-{
-    let mut content_length = None;
-
-    loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 {
-            return Ok(None);
-        }
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        let Some((name, value)) = trimmed.split_once(':') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case("Content-Length") {
-            let length = value.trim().parse::<usize>().map_err(|error| {
-                AppError::Protocol(format!("invalid Content-Length header: {error}"))
-            })?;
-            content_length = Some(length);
-        }
-    }
-
-    let content_length =
-        content_length.ok_or_else(|| AppError::Protocol("missing Content-Length header".into()))?;
-    let mut body = vec![0u8; content_length];
-    reader.read_exact(&mut body).await?;
-    serde_json::from_slice(&body)
-        .map_err(|error| AppError::Protocol(format!("failed to decode daemon message: {error}")))
 }
 
 pub(crate) fn drain_content_length_messages(buffer: &mut Vec<u8>) -> Result<Vec<ServerMessage>> {

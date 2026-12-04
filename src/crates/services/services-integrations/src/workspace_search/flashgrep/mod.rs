@@ -1,18 +1,16 @@
-#![cfg_attr(not(feature = "remote-ssh"), allow(unused_imports, dead_code))]
-
 mod client;
-pub(crate) mod error;
+#[cfg(feature = "remote-ssh")]
+pub(crate) use flashgrep::error;
+#[cfg(feature = "remote-ssh")]
 pub(crate) mod protocol;
 mod repo_session;
+#[cfg(feature = "remote-ssh")]
 mod rpc_client;
 pub(crate) mod types;
 
 pub(crate) const FLASHGREP_LOG_TARGET: &str = "flashgrep";
 
-pub(crate) fn log_flashgrep_stderr_line(line: &str) {
-    log_flashgrep_stderr_line_with_context(None, line);
-}
-
+#[cfg(feature = "remote-ssh")]
 pub(crate) fn log_flashgrep_stderr_line_with_context(context: Option<&str>, line: &str) {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -45,16 +43,22 @@ pub(crate) fn log_flashgrep_stderr_line_with_context(context: Option<&str>, line
     }
 }
 
-pub(crate) use client::{ManagedClient, RepoSession};
+pub(crate) use client::{EmbeddedClient, RepoSession};
+#[cfg(feature = "remote-ssh")]
+pub(crate) use flashgrep::daemon::protocol::{GlobParams, Response, SearchParams};
+#[cfg(feature = "remote-ssh")]
 pub(crate) use protocol::{
-    ClientCapabilities, ClientInfo, GlobParams, InitializeParams, RepoRef, Request, Response,
-    SearchParams, TaskRef,
+    ClientCapabilities, ClientInfo, InitializeParams, RepoRef, Request, TaskRef,
 };
 pub(crate) use repo_session::FlashgrepRepoSession;
+#[cfg(feature = "remote-ssh")]
 pub(crate) use rpc_client::{drain_content_length_messages, ProtocolClient};
 pub(crate) use types::{
-    DirtyFileStats, FileCount, GlobOutcome, GlobRequest, GroupedLineMatchResults, OpenRepoParams,
-    PathScope, QuerySpec, RefreshPolicyConfig, RepoConfig, RepoPhase, RepoStatus, SearchBackend,
-    SearchModeConfig, SearchOutcome, SearchRequest, SearchResults, TaskKind, TaskPhase, TaskState,
-    TaskStatus, WorkspaceOverlayStatus,
+    DirtyFileStats, FileCount, GlobRequest, OpenRepoParams, PathScope, QuerySpec,
+    RefreshPolicyConfig, RepoConfig, RepoPhase, RepoStatus, SearchBackend, SearchModeConfig,
+    SearchRequest, SearchResults, TaskKind, TaskPhase, TaskState, TaskStatus,
+    WorkspaceOverlayStatus,
 };
+
+#[cfg(feature = "remote-ssh")]
+pub(crate) use types::{GlobOutcome, GroupedLineMatchResults, SearchOutcome};

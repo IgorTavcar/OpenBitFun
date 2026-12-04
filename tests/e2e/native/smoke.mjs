@@ -667,7 +667,7 @@ async function main() {
     });
 
     if (launch.packaged) {
-      await step('content search runs on the bundled Flashgrep daemon', async () => {
+      await step('content search runs on embedded Flashgrep', async () => {
         await session.call('set_config', {
           request: { path: 'app.ai_experience.enable_workspace_search', value: true },
         });

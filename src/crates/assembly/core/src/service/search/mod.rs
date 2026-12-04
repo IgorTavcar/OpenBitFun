@@ -23,9 +23,6 @@ pub use remote_disabled::{
     remote_workspace_search_service_for_workspace, RemoteWorkspaceSearchService,
 };
 pub use service::{
-    get_global_workspace_search_service, resolve_workspace_search_daemon_program_path,
-    set_global_workspace_search_service, workspace_search_daemon_available,
-    workspace_search_daemon_binary_name, workspace_search_daemon_binary_names,
-    workspace_search_daemon_missing_hint, workspace_search_feature_enabled,
-    workspace_search_runtime_available, WorkspaceSearchService,
+    get_global_workspace_search_service, set_global_workspace_search_service,
+    workspace_search_feature_enabled, workspace_search_runtime_available, WorkspaceSearchService,
 };

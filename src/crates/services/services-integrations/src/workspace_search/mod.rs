@@ -16,10 +16,8 @@ mod types;
 pub use auto_index::workspace_search_supports_local_root;
 pub use index_queue::WorkspaceSearchAutoIndexPriority;
 pub use service::{
-    resolve_workspace_search_daemon_program_path, workspace_search_daemon_available,
-    workspace_search_daemon_binary_name, workspace_search_daemon_binary_names,
-    workspace_search_daemon_missing_hint, WorkspaceSearchRepoConfig, WorkspaceSearchResult,
-    WorkspaceSearchRuntimeHooks, WorkspaceSearchService,
+    WorkspaceSearchRepoConfig, WorkspaceSearchResult, WorkspaceSearchRuntimeHooks,
+    WorkspaceSearchService,
 };
 pub use types::{
     ContentSearchOutputMode, ContentSearchRequest, ContentSearchResult, GlobSearchRequest,

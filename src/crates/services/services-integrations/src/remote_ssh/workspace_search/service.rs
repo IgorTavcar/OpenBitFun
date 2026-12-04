@@ -641,6 +641,7 @@ impl RemoteWorkspaceSearchService {
             max_count: None,
             global_max_results: max_results,
             search_mode: primary_search_mode,
+            freshness: Default::default(),
         };
 
         let output_mode = request.output_mode;
@@ -702,6 +703,7 @@ impl RemoteWorkspaceSearchService {
                 max_count: None,
                 global_max_results: max_results,
                 search_mode: SearchModeConfig::FilesWithMatches,
+                freshness: Default::default(),
             };
             match session.search(fallback_query, scope).await {
                 Ok((_, _, fallback_results)) => {

@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 
-use super::error::Result;
 use super::types::{
     GlobOutcome, GlobRequest, RepoStatus, SearchOutcome, SearchRequest, TaskStatus,
 };
+use flashgrep::Result;
 
 #[async_trait]
 pub(crate) trait FlashgrepRepoSession: Send + Sync {

@@ -246,8 +246,6 @@ pub(crate) struct BackendCore {
     pub(crate) scheduler: Arc<openbitfun_core::agentic::coordination::DialogScheduler>,
     pub(crate) event_queue: Arc<openbitfun_core::agentic::events::EventQueue>,
     pub(crate) event_router: Arc<openbitfun_core::agentic::events::EventRouter>,
-    pub(crate) workspace_search_enabled: bool,
-    pub(crate) startup_flashgrep_path: Option<PathBuf>,
     pub(crate) app_state: AppState,
     pub(crate) session_event_journal: Arc<SessionEventJournal>,
     pub(crate) desktop_runtime: runtime::DesktopRuntimeContext,
@@ -449,22 +447,6 @@ pub(crate) async fn bootstrap_backend_core() -> Result<BackendCore, StartupFailu
     startup_trace.record_elapsed_step("native_bootstrap", "init_function_agents", step_started);
 
     let step_started = Instant::now();
-    let workspace_search_enabled =
-        openbitfun_core::service::search::workspace_search_feature_enabled().await;
-    startup_trace.record_elapsed_step(
-        "native_bootstrap",
-        "workspace_search_feature_enabled",
-        step_started,
-    );
-    let step_started = Instant::now();
-    let startup_flashgrep_path = configure_workspace_search_daemon_env();
-    startup_trace.record_elapsed_step(
-        "native_bootstrap",
-        "configure_workspace_search_daemon_env",
-        step_started,
-    );
-
-    let step_started = Instant::now();
     let app_state = match AppState::new_async(token_usage_service).await {
         Ok(state) => state,
         Err(e) => {
@@ -558,8 +540,6 @@ pub(crate) async fn bootstrap_backend_core() -> Result<BackendCore, StartupFailu
         scheduler,
         event_queue,
         event_router,
-        workspace_search_enabled,
-        startup_flashgrep_path,
         app_state,
         session_event_journal,
         desktop_runtime,
@@ -1748,14 +1728,6 @@ pub(crate) fn perform_process_exit_cleanup_emergency() -> bool {
     true
 }
 
-fn configure_workspace_search_daemon_env() -> Option<std::path::PathBuf> {
-    let path = openbitfun_core::service::search::resolve_workspace_search_daemon_program_path();
-    if let Some(path) = path.as_ref() {
-        std::env::set_var("FLASHGREP_DAEMON_BIN", path);
-    }
-    path
-}
-
 /// Deliver one event to the WebView and, when peer controllers are attached,
 /// fan it out to paired devices. Text chunks arrive here already coalesced by
 /// `TextChunkCoalescer`.
@@ -2163,22 +2135,9 @@ fn spawn_workspace_search_feature_listener(app_handle: HostHandle) {
                     }
 
                     if !next_enabled {
-                        workspace_search_service.stop_all_daemons().await;
-                        log::info!(
-                            "Workspace search feature disabled; stopped flashgrep daemon and cleared sessions"
-                        );
+                        workspace_search_service.stop().await;
+                        log::info!("Workspace search disabled and Flashgrep sessions released");
                         feature_enabled = false;
-                        continue;
-                    }
-
-                    let resolved_path = configure_workspace_search_daemon_env();
-                    if !openbitfun_core::service::search::workspace_search_daemon_available() {
-                        log::warn!(
-                            "Workspace search feature enabled but daemon is unavailable: path={:?}, hint={}",
-                            resolved_path.as_ref().map(|path| path.display().to_string()),
-                            openbitfun_core::service::search::workspace_search_daemon_missing_hint()
-                        );
-                        feature_enabled = true;
                         continue;
                     }
 

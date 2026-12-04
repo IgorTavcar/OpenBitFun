@@ -35,6 +35,7 @@ openbitfun-services-core = { path = "../services-core", optional = true }
 bzip2 = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 dunce = { workspace = true, optional = true }
+flashgrep = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 glob = { workspace = true, optional = true }
@@ -423,12 +424,10 @@ workspace-search = [
     "openbitfun-services-core/filesystem",
     "openbitfun-services-core/process-runtime",
     "dunce",
-    "thiserror",
-    "tokio/io-util",
+    "dep:flashgrep",
     "tokio/rt",
     "tokio/sync",
     "tokio/time",
-    "which",
 ]
 process-tree = ["openbitfun-services-core/process-runtime"]
 script-tool-runtime = [
