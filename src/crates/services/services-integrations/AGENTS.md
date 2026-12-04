@@ -115,8 +115,9 @@ slices that are outside pure product logic but still platform-neutral.
   `search/grouped_line_matches` and hydrates line text from disk in
   `workspace_search/line_hydration.rs`; the preview primitives it shares with
   the ripgrep path live in `openbitfun-services-core::filesystem::content_preview`.
-- Remote SSH workspace-search returns an explicit unsupported result for indexed
-  operations. Remote file-name and content search use the workspace transport.
+- Remote SSH workspace-search invokes the target OpenBitFun CLI over the
+  existing workspace shell. The versioned stdin protocol embeds Flashgrep,
+  keeps the index on the target, and reports unavailable CLI versions explicitly.
 - Browser-control owns provider-neutral browser detection, CDP endpoint HTTP
   probing/page creation, and CDP launch process handling behind
   `browser-control`; product profile paths and tool request/result types stay in higher

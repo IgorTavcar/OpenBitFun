@@ -121,6 +121,22 @@ impl RepoSession {
         .await
     }
 
+    pub(crate) async fn refresh(&self) -> Result<()> {
+        self.send_repo_request(
+            Request::RefreshRepo {
+                params: flashgrep::daemon::protocol::RefreshRepoParams {
+                    repo_id: self.repo_id.clone(),
+                    force: true,
+                },
+            },
+            |response| match response {
+                Response::RepoStatus { .. } => Ok(()),
+                other => unexpected_response("refresh_repo", other),
+            },
+        )
+        .await
+    }
+
     pub(crate) async fn search(&self, request: SearchRequest) -> Result<SearchOutcome> {
         self.send_repo_request(
             Request::Search {

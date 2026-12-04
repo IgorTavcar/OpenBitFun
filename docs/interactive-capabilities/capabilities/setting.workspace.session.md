@@ -40,12 +40,12 @@ Configure the Default agent execution mode for new sessions, automatic session t
   - Why & how: Displays a context-aware follow-up suggestion inside the chat input after a turn finishes—press Tab or Right Arrow to accept and edit, or turn it off for a clean composer.
 - **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 远程工作区明确走远端搜索数据面，绝不静默回退到本机文件
   - Use an explicit remote-workspace search path without silently falling back to local files
-  - 说明：当当前项目位于 SSH 或容器远程工作区时，系统会自动隐藏仅限本机的索引开关并在远端主机执行搜索，杜绝本机与远端内容混淆。
-  - Why & how: When working in an SSH or container remote workspace, local-only index toggles hide automatically and searches execute on the remote host without leaking local files.
-- **智能体可直接控制 / Direct Agent control** · 为本地工作区启用 Flashgrep 加速搜索
-  - Enable Flashgrep-backed accelerated search for local workspaces
-  - 说明：位于“设置 → 编程与开发 → 工作区与 Git”中的“加速工作区搜索”区块，开启“启用加速工作区搜索”即可为本地大型代码库显著提速文件名与全文检索。
-  - Why & how: Located under Settings → Programming & Development → Workspace & Git as Enable accelerated workspace search, speeding up filename and full-text search across large local repositories.
+  - 说明：当当前项目位于 SSH 或容器远程工作区时，搜索在选定的远程环境中执行。目标环境装有支持索引搜索的 OpenBitFun CLI 时可使用 Flashgrep。
+  - Why & how: When working in an SSH or container remote workspace, search runs in the selected remote environment. Flashgrep indexing requires a compatible OpenBitFun CLI installed there.
+- **智能体可直接控制 / Direct Agent control** · 启用 Flashgrep 加速工作区搜索
+  - Enable Flashgrep-backed accelerated workspace search
+  - 说明：位于“设置 → 编程与开发 → 工作区与 Git”中的“加速工作区搜索”区块，开启“启用加速工作区搜索”即可为大型代码库加速检索。SSH、Docker 和 WSL 工作区需要在目标环境安装兼容的 OpenBitFun CLI。
+  - Why & how: Located under Settings → Programming & Development → Workspace & Git as Enable accelerated workspace search, speeding up search across large repositories. SSH, Docker, and WSL workspaces require a compatible OpenBitFun CLI in the target environment.
 - **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 后台自动维护本地 Flashgrep 搜索索引并在文件搜索入口查看状态
   - Maintain local Flashgrep search indexes automatically and inspect status from search surfaces
   - 说明：开启“启用加速工作区搜索”后索引会在后台自动构建与增量更新（设置页本身只提供启用开关，不设手动重建按钮；如需查看仓库索引状态或触发重建，可通过文件搜索服务完成）。
@@ -74,7 +74,7 @@ Configure the Default agent execution mode for new sessions, automatic session t
 | --- | --- | --- | --- |
 | 自动生成会话标题 / Automatic session titles | `boolean` | 在新会话首轮交流后自动生成简明易辨认的标题。 | Automatically summarize early conversation turns into a recognizable session title. |
 | 候选输入建议 / Next input suggestion | `boolean` | 智能体答复完成后，在聊天输入框中提示一句话的下一步追问建议（按 Tab 或 → 采纳）。 | Suggest a one-sentence follow-up in the chat input after an agent reply (press Tab or → to accept). |
-| 启用加速工作区搜索 / Enable accelerated workspace search | `boolean` | 为本地工作区启用 Flashgrep 加速索引搜索（位于“编程与开发 → 工作区与 Git”，远程工作区自动停用隐藏）。 | Enable Flashgrep-backed indexed search for local workspaces (under Programming & Development → Workspace & Git; hidden on remote workspaces). |
+| 启用加速工作区搜索 / Enable accelerated workspace search | `boolean` | 启用 Flashgrep 索引搜索。远程工作区需要在目标环境安装兼容的 OpenBitFun CLI。 | Enable Flashgrep indexed search. Remote workspaces require a compatible OpenBitFun CLI in the target environment. |
 
 ## 可以直接对智能体说 / Try saying
 

@@ -672,7 +672,10 @@ impl Tool for GrepTool {
         let context_lines_requested = Self::context_lines_requested(input);
 
         if resolved.uses_remote_workspace_backend() {
-            if !context_lines_requested && workspace_search_feature_enabled().await {
+            if focused_excluded_paths.is_none()
+                && !context_lines_requested
+                && workspace_search_feature_enabled().await
+            {
                 let remote_workspace_search_result = async {
                     let (request, output_mode, show_line_numbers, offset, head_limit) =
                         self.build_workspace_search_request(input, context)?;

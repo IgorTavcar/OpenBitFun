@@ -1,4 +1,6 @@
-use crate::service::remote_ssh::workspace_state::RemoteWorkspaceEntry;
+use crate::service::remote_ssh::workspace_state::{
+    get_remote_workspace_manager, RemoteWorkspaceEntry,
+};
 use crate::service::search::{
     ContentSearchRequest, ContentSearchResult, GlobSearchRequest, GlobSearchResult,
     IndexTaskHandle, WorkspaceIndexStatus,
@@ -19,14 +21,17 @@ impl RemoteWorkspaceSearchService {
     }
 
     pub async fn get_index_status(&self, root_path: &str) -> Result<WorkspaceIndexStatus, String> {
+        self.resolve_remote_workspace_entry(root_path).await?;
         self.inner.get_index_status(root_path).await
     }
 
     pub async fn build_index(&self, root_path: &str) -> Result<IndexTaskHandle, String> {
+        self.resolve_remote_workspace_entry(root_path).await?;
         self.inner.build_index(root_path).await
     }
 
     pub async fn rebuild_index(&self, root_path: &str) -> Result<IndexTaskHandle, String> {
+        self.resolve_remote_workspace_entry(root_path).await?;
         self.inner.rebuild_index(root_path).await
     }
 
@@ -34,10 +39,14 @@ impl RemoteWorkspaceSearchService {
         &self,
         request: ContentSearchRequest,
     ) -> Result<ContentSearchResult, String> {
+        self.resolve_remote_workspace_entry(&request.repo_root.to_string_lossy())
+            .await?;
         self.inner.search_content(request).await
     }
 
     pub async fn glob(&self, request: GlobSearchRequest) -> Result<GlobSearchResult, String> {
+        self.resolve_remote_workspace_entry(&request.repo_root.to_string_lossy())
+            .await?;
         self.inner.glob(request).await
     }
 
@@ -99,8 +108,24 @@ pub async fn remote_workspace_search_service_for_workspace(
     workspace_id: &str,
 ) -> Result<RemoteWorkspaceSearchService, String> {
     let workspace = resolve_search_workspace(workspace_id).await?;
+    let manager =
+        get_remote_workspace_manager().ok_or("Remote workspace manager is unavailable")?;
+    let ssh = manager
+        .get_ssh_manager()
+        .await
+        .ok_or("SSH manager unavailable")?;
+    let files = manager
+        .get_file_service()
+        .await
+        .ok_or("Remote file service unavailable")?;
+    let services = openbitfun_services_integrations::remote_ssh::remote_workspace_services(
+        workspace.connection_id.clone(),
+        files,
+        ssh,
+        workspace.remote_root.clone(),
+    );
     Ok(RemoteWorkspaceSearchService {
-        inner: ServiceRemoteWorkspaceSearchService,
+        inner: ServiceRemoteWorkspaceSearchService::new(services.shell),
         preferred_connection_id: Some(workspace.connection_id.clone()),
         workspace,
     })

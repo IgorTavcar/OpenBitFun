@@ -10833,8 +10833,8 @@
           "id": "remote-behavior",
           "titleZh": "远程工作区明确走远端搜索数据面，绝不静默回退到本机文件",
           "titleEn": "Use an explicit remote-workspace search path without silently falling back to local files",
-          "descriptionZh": "当当前项目位于 SSH 或容器远程工作区时，系统会自动隐藏仅限本机的索引开关并在远端主机执行搜索，杜绝本机与远端内容混淆。",
-          "descriptionEn": "When working in an SSH or container remote workspace, local-only index toggles hide automatically and searches execute on the remote host without leaking local files.",
+          "descriptionZh": "当当前项目位于 SSH 或容器远程工作区时，搜索在选定的远程环境中执行。目标环境装有支持索引搜索的 OpenBitFun CLI 时可使用 Flashgrep。",
+          "descriptionEn": "When working in an SSH or container remote workspace, search runs in the selected remote environment. Flashgrep indexing requires a compatible OpenBitFun CLI installed there.",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
@@ -10848,10 +10848,10 @@
         },
         {
           "id": "accelerated-search",
-          "titleZh": "为本地工作区启用 Flashgrep 加速搜索",
-          "titleEn": "Enable Flashgrep-backed accelerated search for local workspaces",
-          "descriptionZh": "位于“设置 → 编程与开发 → 工作区与 Git”中的“加速工作区搜索”区块，开启“启用加速工作区搜索”即可为本地大型代码库显著提速文件名与全文检索。",
-          "descriptionEn": "Located under Settings → Programming & Development → Workspace & Git as Enable accelerated workspace search, speeding up filename and full-text search across large local repositories.",
+          "titleZh": "启用 Flashgrep 加速工作区搜索",
+          "titleEn": "Enable Flashgrep-backed accelerated workspace search",
+          "descriptionZh": "位于“设置 → 编程与开发 → 工作区与 Git”中的“加速工作区搜索”区块，开启“启用加速工作区搜索”即可为大型代码库加速检索。SSH、Docker 和 WSL 工作区需要在目标环境安装兼容的 OpenBitFun CLI。",
+          "descriptionEn": "Located under Settings → Programming & Development → Workspace & Git as Enable accelerated workspace search, speeding up search across large repositories. SSH, Docker, and WSL workspaces require a compatible OpenBitFun CLI in the target environment.",
           "control": {
             "kind": "direct",
             "operations": [],
@@ -10943,8 +10943,8 @@
           "id": "workspace-search",
           "titleZh": "启用加速工作区搜索",
           "titleEn": "Enable accelerated workspace search",
-          "descriptionZh": "为本地工作区启用 Flashgrep 加速索引搜索（位于“编程与开发 → 工作区与 Git”，远程工作区自动停用隐藏）。",
-          "descriptionEn": "Enable Flashgrep-backed indexed search for local workspaces (under Programming & Development → Workspace & Git; hidden on remote workspaces)."
+          "descriptionZh": "启用 Flashgrep 索引搜索。远程工作区需要在目标环境安装兼容的 OpenBitFun CLI。",
+          "descriptionEn": "Enable Flashgrep indexed search. Remote workspaces require a compatible OpenBitFun CLI in the target environment."
         }
       ]
     },

@@ -2062,6 +2062,29 @@ fn main() {
         }
         return;
     }
+    use openbitfun_core::service::search::{
+        serve_workspace_search_stdio, WORKSPACE_SEARCH_STDIO_COMMAND,
+    };
+    if std::env::args_os()
+        .skip(1)
+        .eq([WORKSPACE_SEARCH_STDIO_COMMAND])
+    {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+            .and_then(|runtime| {
+                runtime.block_on(serve_workspace_search_stdio(
+                    std::io::stdin().lock(),
+                    std::io::stdout().lock(),
+                ))
+            });
+        if let Err(error) = result {
+            eprintln!("Workspace search failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Install the workspace-owned ring CryptoProvider before any TLS-capable
     // work (OBP and Link TLS, reqwest rustls paths, Feishu wss) so every client uses
     // the same explicit process-level provider.

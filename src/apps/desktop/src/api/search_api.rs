@@ -103,17 +103,6 @@ fn repo_status_error_message(error: impl std::fmt::Display) -> String {
     format!("Failed to get search repository status: {message}")
 }
 
-async fn workspace_search_unavailable_message(
-    _state: &State<'_, AppState>,
-    workspace: &WorkspaceInfo,
-) -> Option<String> {
-    if workspace.workspace_kind == WorkspaceKind::Remote {
-        return Some("Flashgrep is not supported for remote workspaces".to_string());
-    }
-
-    local_workspace_search_unavailable_message(&workspace.root_path.to_string_lossy()).await
-}
-
 async fn local_workspace_search_unavailable_message(root_path: &str) -> Option<String> {
     if !workspace_search_feature_enabled().await {
         return Some(
@@ -133,12 +122,13 @@ async fn local_workspace_search_unavailable_message(root_path: &str) -> Option<S
 }
 
 pub(crate) async fn should_use_workspace_search(
-    state: &State<'_, AppState>,
+    _state: &State<'_, AppState>,
     workspace: &WorkspaceInfo,
 ) -> bool {
-    workspace_search_unavailable_message(state, workspace)
-        .await
-        .is_none()
+    workspace.workspace_kind != WorkspaceKind::Remote
+        && local_workspace_search_unavailable_message(&workspace.root_path.to_string_lossy())
+            .await
+            .is_none()
 }
 
 /// Builds the failure sentence used when a remote workspace cannot be searched over SSH.
@@ -193,8 +183,7 @@ pub(crate) async fn remote_content_search_target(
     }
 }
 
-/// Runs a content search on the remote host. Flashgrep is never selected for a remote root, and
-/// a failure stays a failure: nothing here can fall back to the controller filesystem.
+/// Runs content search through the selected workspace transport.
 pub(crate) async fn search_remote_contents(
     target: RemoteContentSearchTarget,
     query: RemoteContentSearchQuery,
@@ -331,10 +320,10 @@ pub(crate) fn search_metadata_from_content_result(
     }
 }
 
-async fn index_workspace_root(
+async fn index_workspace(
     state: &State<'_, AppState>,
     request: &SearchRepoIndexRequest,
-) -> Result<String, String> {
+) -> Result<WorkspaceInfo, String> {
     let workspace = if let Some(id) = request.workspace_id.as_deref() {
         state
             .workspace_service
@@ -349,14 +338,16 @@ async fn index_workspace_root(
             .map_err(|e| e.to_string())?
             .ok_or("Legacy search workspace cannot be resolved; select its ID")?
     };
-    if workspace.workspace_kind == openbitfun_core::service::workspace::WorkspaceKind::Remote {
-        return Err("Flashgrep is not supported for remote workspaces".into());
-    }
-    let root = workspace.root_path.to_string_lossy().into_owned();
-    if let Some(message) = local_workspace_search_unavailable_message(&root).await {
+    if workspace.workspace_kind == WorkspaceKind::Remote {
+        if !workspace_search_feature_enabled().await {
+            return Err("Accelerated workspace search is disabled".into());
+        }
+    } else if let Some(message) =
+        local_workspace_search_unavailable_message(&workspace.root_path.to_string_lossy()).await
+    {
         return Err(message);
     }
-    Ok(root)
+    Ok(workspace)
 }
 
 // @backend-command
@@ -364,12 +355,21 @@ pub async fn search_get_repo_status(
     state: State<'_, AppState>,
     request: SearchRepoIndexRequest,
 ) -> Result<serde_json::Value, String> {
-    let root_path = index_workspace_root(&state, &request).await?;
-
-    state
-        .workspace_search_service
-        .get_index_status(&root_path)
-        .await
+    let workspace = index_workspace(&state, &request).await?;
+    let root = workspace.root_path.to_string_lossy();
+    let result = if workspace.workspace_kind == WorkspaceKind::Remote {
+        remote_workspace_search_service(&state, &workspace)
+            .await?
+            .get_index_status(&root)
+            .await
+    } else {
+        state
+            .workspace_search_service
+            .get_index_status(&workspace.root_path)
+            .await
+            .map_err(|error| error.to_string())
+    };
+    result
         .map(|status| serde_json::to_value(status).unwrap_or_else(|_| serde_json::json!({})))
         .map_err(repo_status_error_message)
 }
@@ -379,12 +379,21 @@ pub async fn search_build_index(
     state: State<'_, AppState>,
     request: SearchRepoIndexRequest,
 ) -> Result<serde_json::Value, String> {
-    let root_path = index_workspace_root(&state, &request).await?;
-
-    state
-        .workspace_search_service
-        .build_index(&root_path)
-        .await
+    let workspace = index_workspace(&state, &request).await?;
+    let root = workspace.root_path.to_string_lossy();
+    let result = if workspace.workspace_kind == WorkspaceKind::Remote {
+        remote_workspace_search_service(&state, &workspace)
+            .await?
+            .build_index(&root)
+            .await
+    } else {
+        state
+            .workspace_search_service
+            .build_index(&workspace.root_path)
+            .await
+            .map_err(|error| error.to_string())
+    };
+    result
         .map(|task| serde_json::to_value(task).unwrap_or_else(|_| serde_json::json!({})))
         .map_err(|error| format!("Failed to build workspace index: {}", error))
 }
@@ -394,12 +403,21 @@ pub async fn search_rebuild_index(
     state: State<'_, AppState>,
     request: SearchRepoIndexRequest,
 ) -> Result<serde_json::Value, String> {
-    let root_path = index_workspace_root(&state, &request).await?;
-
-    state
-        .workspace_search_service
-        .rebuild_index(&root_path)
-        .await
+    let workspace = index_workspace(&state, &request).await?;
+    let root = workspace.root_path.to_string_lossy();
+    let result = if workspace.workspace_kind == WorkspaceKind::Remote {
+        remote_workspace_search_service(&state, &workspace)
+            .await?
+            .rebuild_index(&root)
+            .await
+    } else {
+        state
+            .workspace_search_service
+            .rebuild_index(&workspace.root_path)
+            .await
+            .map_err(|error| error.to_string())
+    };
+    result
         .map(|task| serde_json::to_value(task).unwrap_or_else(|_| serde_json::json!({})))
         .map_err(|error| format!("Failed to rebuild workspace index: {}", error))
 }

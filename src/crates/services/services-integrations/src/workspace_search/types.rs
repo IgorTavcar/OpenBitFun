@@ -10,7 +10,8 @@ use super::flashgrep::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ContentSearchOutputMode {
     Content,
     FilesWithMatches,
@@ -27,7 +28,7 @@ impl ContentSearchOutputMode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContentSearchRequest {
     pub repo_root: PathBuf,
     pub search_path: Option<PathBuf>,
@@ -46,7 +47,7 @@ pub struct ContentSearchRequest {
     pub exclude_file_types: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobSearchRequest {
     pub repo_root: PathBuf,
     pub search_path: Option<PathBuf>,

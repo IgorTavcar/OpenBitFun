@@ -1496,7 +1496,7 @@ export const forbiddenContentRules = [
       },
       {
         regex: /\b(?:open_workspace_stdio|RemoteWorkspaceSearchStdioProtocol)\b/,
-        message: 'remote Flashgrep must refuse requests before opening any subprocess transport',
+        message: 'Core must delegate remote Flashgrep transport to services-integrations',
       },
     ],
   },

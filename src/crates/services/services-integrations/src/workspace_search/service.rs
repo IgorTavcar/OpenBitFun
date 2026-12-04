@@ -81,6 +81,7 @@ struct SessionEntry {
 pub struct WorkspaceSearchService {
     client: EmbeddedClient,
     lifecycle: RwLock<()>,
+    storage_root: fn(&Path) -> PathBuf,
     sessions: RwLock<HashMap<PathBuf, SessionEntry>>,
     open_guards: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     auto_index_queue: Arc<AutoIndexQueue>,
@@ -104,6 +105,7 @@ impl WorkspaceSearchService {
         Self {
             client: EmbeddedClient::default(),
             lifecycle: RwLock::new(()),
+            storage_root: default_storage_root,
             sessions: RwLock::new(HashMap::new()),
             open_guards: Mutex::new(HashMap::new()),
             auto_index_queue: Arc::new(AutoIndexQueue::default()),
@@ -112,6 +114,46 @@ impl WorkspaceSearchService {
             session_idle_grace: DEFAULT_SESSION_IDLE_GRACE,
             hooks,
         }
+    }
+
+    pub(super) fn for_remote_worker(storage_root: fn(&Path) -> PathBuf) -> Self {
+        Self {
+            storage_root,
+            ..Self::new()
+        }
+    }
+
+    pub(super) async fn refresh_remote_snapshot(
+        &self,
+        repo_root: &Path,
+    ) -> WorkspaceSearchResult<()> {
+        self.get_or_open_session(repo_root)
+            .await?
+            .refresh()
+            .await
+            .map_err(map_flashgrep_error(
+                "Failed to refresh the remote workspace index",
+            ))
+    }
+
+    pub(super) async fn finish_index_task(
+        &self,
+        repo_root: &Path,
+        mut handle: IndexTaskHandle,
+    ) -> WorkspaceSearchResult<IndexTaskHandle> {
+        let session = self.get_or_open_session(repo_root).await?;
+        wait_for_index_task(&session, handle.task.task_id.clone()).await?;
+        handle.task = session
+            .task_status(handle.task.task_id)
+            .await
+            .map_err(map_flashgrep_error("Failed to read workspace index task"))?
+            .into();
+        handle.repo_status = session
+            .status()
+            .await
+            .map_err(map_flashgrep_error("Failed to read workspace index status"))?
+            .into();
+        Ok(handle)
     }
 
     pub async fn open_repo(
@@ -713,7 +755,7 @@ impl WorkspaceSearchService {
         }
         let params = OpenRepoParams {
             repo_path: repo_root.clone(),
-            storage_root: Some(default_storage_root(&repo_root)),
+            storage_root: Some((self.storage_root)(&repo_root)),
             config: repo_config,
             refresh: RefreshPolicyConfig::default(),
         };
@@ -792,10 +834,11 @@ impl WorkspaceSearchService {
     }
 
     /// Returns whether this call actually produced index data on disk.
-    async fn auto_index_repo(&self, repo_root: &Path) -> WorkspaceSearchResult<bool> {
+    pub(super) async fn auto_index_repo(&self, repo_root: &Path) -> WorkspaceSearchResult<bool> {
         let repo_config = self.hooks.repo_config().await;
         let decision = auto_index::evaluate(
             repo_root.to_path_buf(),
+            (self.storage_root)(repo_root),
             AutoIndexPolicy {
                 min_indexable_files: auto_index::DEFAULT_AUTO_INDEX_MIN_FILES,
                 max_file_size: repo_config.max_file_size,

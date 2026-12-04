@@ -3,8 +3,6 @@ use std::path::{Path, PathBuf};
 use openbitfun_services_core::process_manager;
 use tokio::task::spawn_blocking;
 
-use super::index_budget;
-
 pub(crate) const DEFAULT_AUTO_INDEX_MIN_FILES: usize = 2_000;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AutoIndexPolicy {
@@ -37,8 +35,12 @@ pub(crate) enum AutoIndexDecision {
     },
 }
 
-pub(crate) async fn evaluate(repo_root: PathBuf, policy: AutoIndexPolicy) -> AutoIndexDecision {
-    match spawn_blocking(move || evaluate_blocking(&repo_root, policy)).await {
+pub(crate) async fn evaluate(
+    repo_root: PathBuf,
+    storage_root: PathBuf,
+    policy: AutoIndexPolicy,
+) -> AutoIndexDecision {
+    match spawn_blocking(move || evaluate_blocking(&repo_root, &storage_root, policy)).await {
         Ok(decision) => decision,
         Err(error) => AutoIndexDecision::Unsupported {
             reason: format!("file-count worker failed: {error}"),
@@ -56,10 +58,14 @@ pub async fn workspace_search_supports_local_root(repo_root: impl AsRef<Path>) -
         .unwrap_or(false)
 }
 
-fn evaluate_blocking(repo_root: &Path, policy: AutoIndexPolicy) -> AutoIndexDecision {
+fn evaluate_blocking(
+    repo_root: &Path,
+    storage_root: &Path,
+    policy: AutoIndexPolicy,
+) -> AutoIndexDecision {
     // Flashgrep can reject an older index format on open. Rebuild previously
     // indexed workspaces even when they are below the threshold for new indexes.
-    if index_budget::storage_root(repo_root)
+    if storage_root
         .join("base-snapshot/BASE_SNAPSHOT_META.json")
         .is_file()
     {
@@ -151,7 +157,7 @@ fn git_ls_files_indexable_count(
     Ok(count)
 }
 
-fn git_worktree_root(repo_root: &Path) -> Result<PathBuf, String> {
+pub(super) fn git_worktree_root(repo_root: &Path) -> Result<PathBuf, String> {
     let output = process_manager::create_command("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(repo_root)
@@ -164,7 +170,7 @@ fn git_worktree_root(repo_root: &Path) -> Result<PathBuf, String> {
         ));
     }
     let root = String::from_utf8_lossy(&output.stdout);
-    let root = root.trim();
+    let root = root.trim_end_matches(['\r', '\n']);
     if root.is_empty() {
         return Err("git worktree discovery returned an empty root".to_string());
     }
@@ -190,6 +196,7 @@ fn is_indexable_file(path: &Path, max_file_size: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace_search::index_budget;
     use std::fs::write;
     use tempfile::TempDir;
 
@@ -242,7 +249,11 @@ mod tests {
         assert_eq!(git_indexable_file_count(repo.path(), policy(1, 100)), Ok(1));
 
         assert!(matches!(
-            evaluate_blocking(repo.path(), policy(10, 100)),
+            evaluate_blocking(
+                repo.path(),
+                &index_budget::storage_root(repo.path()),
+                policy(10, 100)
+            ),
             AutoIndexDecision::BelowThreshold { .. }
         ));
         let base_snapshot = index_budget::storage_root(repo.path()).join("base-snapshot");
@@ -250,7 +261,11 @@ mod tests {
         write(base_snapshot.join("BASE_SNAPSHOT_META.json"), "{}")
             .expect("write previous index marker");
         assert_eq!(
-            evaluate_blocking(repo.path(), policy(10, 100)),
+            evaluate_blocking(
+                repo.path(),
+                &index_budget::storage_root(repo.path()),
+                policy(10, 100)
+            ),
             AutoIndexDecision::Eligible {
                 indexable_files_at_least: None
             }
@@ -260,7 +275,11 @@ mod tests {
     #[test]
     fn non_git_workspaces_are_explicitly_unsupported() {
         let repo = TempDir::new().expect("temp repo");
-        let decision = evaluate_blocking(repo.path(), policy(2, 100));
+        let decision = evaluate_blocking(
+            repo.path(),
+            &index_budget::storage_root(repo.path()),
+            policy(2, 100),
+        );
         assert!(matches!(decision, AutoIndexDecision::Unsupported { .. }));
     }
 
@@ -273,7 +292,11 @@ mod tests {
             .status()
             .expect("git should be available");
 
-        let decision = evaluate_blocking(repo.path(), policy(1, 100));
+        let decision = evaluate_blocking(
+            repo.path(),
+            &index_budget::storage_root(repo.path()),
+            policy(1, 100),
+        );
         assert!(matches!(decision, AutoIndexDecision::Unsupported { .. }));
     }
 }

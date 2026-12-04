@@ -1,10 +1,8 @@
 //! Interactive content search for remote workspaces.
 //!
-//! Indexed Flashgrep search runs on the OpenBitFun host for local workspaces.
-//! For remote roots, this uses the same workspace-stream search as the agent Grep tool
-//! through the workspace's own file and shell providers: target `rg` or `grep` select
-//! candidate files when available, and the native matcher produces every result. It
-//! never touches the controller filesystem, so failures reach the caller as errors.
+//! Search routes to the workspace's OpenBitFun CLI when indexed search is enabled
+//! and available. The workspace file and shell providers handle ordinary content
+//! searches on the same target.
 
 use openbitfun_services_core::filesystem::FileSearchOutcome;
 use std::sync::atomic::AtomicBool;
@@ -45,6 +43,53 @@ pub async fn search_remote_workspace_contents(
         ssh_manager,
         root_path.clone(),
     );
+    #[cfg(feature = "workspace-search")]
+    if super::workspace_search_feature_enabled().await {
+        use openbitfun_services_integrations::{
+            remote_ssh::workspace_search::RemoteWorkspaceSearchService,
+            workspace_search::{ContentSearchOutputMode, ContentSearchRequest},
+        };
+
+        let remote = RemoteWorkspaceSearchService::new(Arc::clone(&services.shell));
+        let request = ContentSearchRequest {
+            repo_root: root_path.clone().into(),
+            search_path: None,
+            pattern: search.pattern.clone(),
+            output_mode: ContentSearchOutputMode::Content,
+            case_sensitive: search.case_sensitive,
+            use_regex: search.use_regex,
+            whole_word: search.whole_word,
+            multiline: false,
+            max_results: Some(search.limit),
+            globs: Vec::new(),
+            file_types: Vec::new(),
+            exclude_file_types: Vec::new(),
+        };
+        let result = if let Some(flag) = search.cancel_flag.as_ref() {
+            tokio::select! {
+                result = remote.try_search_content(request) => result,
+                _ = async {
+                    while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                } => return Err("Remote content search was cancelled".into()),
+            }
+        } else {
+            remote.try_search_content(request).await
+        };
+        if let Some(result) = result? {
+            let physical_root = result.repo_status.repo_path;
+            let mut outcome = result.outcome;
+            for item in &mut outcome.results {
+                item.path = enabled::rebase_result_path(
+                    std::mem::take(&mut item.path),
+                    &physical_root,
+                    &root_path,
+                );
+            }
+            return Ok(outcome);
+        }
+    }
     enabled::search_through_providers(
         services.fs.as_ref(),
         services.shell.as_ref(),
@@ -136,7 +181,7 @@ mod enabled {
 
     /// Callers know the workspace by its logical root, so a symlinked root keeps that
     /// spelling in results. A relative root stays physical: it could not be opened anyway.
-    fn rebase_result_path(path: String, resolved_root: &str, root: &str) -> String {
+    pub(super) fn rebase_result_path(path: String, resolved_root: &str, root: &str) -> String {
         if resolved_root == root || !root.starts_with('/') {
             return path;
         }

@@ -4443,7 +4443,7 @@ export function runManifestParserSelfTest({
     },
     {
       path: 'src/crates/services/services-integrations/src/remote_ssh/workspace_search/service.rs',
-      contracts: ['RemoteWorkspaceSearchService', 'Flashgrep is not supported for remote workspaces', 'remote_flashgrep_operations_report_unsupported'],
+      contracts: ['RemoteWorkspaceSearchService', 'WORKSPACE_SEARCH_STDIO_COMMAND', 'remote_search_falls_back_when_target_cli_lacks_the_protocol'],
     },
     {
       path: 'src/crates/assembly/core/src/service/search/mod.rs',

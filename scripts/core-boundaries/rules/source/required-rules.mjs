@@ -8178,18 +8178,18 @@ export const requiredContentRules = [
   },
   {
     path: 'src/crates/services/services-integrations/src/remote_ssh/workspace_search/service.rs',
-    reason: 'Remote indexed search must report its availability explicitly',
+    reason: 'Remote indexed search must negotiate the installed CLI through the workspace transport',
     patterns: [
       {
         regex: /\bpub struct RemoteWorkspaceSearchService\b/,
         message: 'missing remote workspace search service owner',
       },
       {
-        regex: /Flashgrep is not supported for remote workspaces/,
-        message: 'missing explicit unsupported remote Flashgrep diagnostic',
+        regex: /\bWORKSPACE_SEARCH_STDIO_COMMAND\b/,
+        message: 'missing versioned remote Flashgrep entrypoint',
       },
       {
-        regex: /\bremote_flashgrep_operations_report_unsupported\b/,
+        regex: /\bremote_search_falls_back_when_target_cli_lacks_the_protocol\b/,
         message: 'missing remote Flashgrep availability regression test',
       },
     ],
