@@ -126,7 +126,7 @@ jsonrepair-rs = { version = "0.2.7", default-features = false }
 serde_yaml = "0.9"
 
 # Workspace search
-flashgrep = "0.2.19"
+flashgrep = "0.2.21"
 
 # Document conversion
 anydoc = "=0.2.4"
