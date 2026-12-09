@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "digest": "fnv1a64:4cb1a686d7ac7206",
+  "digest": "fnv1a64:1fcfa27e7268f22a",
   "capabilities": {
     "ids": [
       "model_routing_v1",
@@ -60,7 +60,8 @@
       "git_tracked_change_count_v1",
       "file_text_encoding_v1",
       "miniapp_market_listing_id_v1",
-      "miniapp_market_summaries_v1"
+      "miniapp_market_summaries_v1",
+      "snapshot_storage_v1"
     ],
     "desktop": [
       "model_routing_v1",
@@ -119,7 +120,8 @@
       "git_tracked_change_count_v1",
       "file_text_encoding_v1",
       "miniapp_market_listing_id_v1",
-      "miniapp_market_summaries_v1"
+      "miniapp_market_summaries_v1",
+      "snapshot_storage_v1"
     ],
     "cli": [
       "model_routing_v1",
@@ -1064,11 +1066,11 @@
       "surface": "tauri_command",
       "remoteWorkspace": "WorkspaceAgnostic",
       "peer": {
-        "kind": "controller_local"
+        "kind": "proxied"
       },
       "cliPeer": {
         "kind": "unsupported",
-        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+        "reason": "the CLI peer host has no handler for this command"
       }
     },
     {
@@ -4624,11 +4626,11 @@
       "surface": "tauri_command",
       "remoteWorkspace": "WorkspaceAgnostic",
       "peer": {
-        "kind": "controller_local"
+        "kind": "proxied"
       },
       "cliPeer": {
         "kind": "unsupported",
-        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+        "reason": "the CLI peer host has no handler for this command"
       }
     },
     {
@@ -5848,6 +5850,18 @@
       }
     },
     {
+      "id": "open_file_in_external_app",
+      "surface": "tauri_command",
+      "remoteWorkspace": "RemoteUnsupported",
+      "peer": {
+        "kind": "controller_local"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
       "id": "open_html_file_in_browser",
       "surface": "tauri_command",
       "remoteWorkspace": "LocalOnly",
@@ -6049,6 +6063,18 @@
       },
       "cliPeer": {
         "kind": "handled"
+      }
+    },
+    {
+      "id": "read_bundled_renderer_asset",
+      "surface": "tauri_command",
+      "remoteWorkspace": "WorkspaceAgnostic",
+      "peer": {
+        "kind": "controller_local"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
       }
     },
     {
@@ -6758,6 +6784,17 @@
       "cliPeer": {
         "kind": "unsupported",
         "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
+      "id": "resolve_file_open_action",
+      "surface": "tauri_command",
+      "remoteWorkspace": "RemoteRouted",
+      "peer": {
+        "kind": "proxied"
+      },
+      "cliPeer": {
+        "kind": "handled"
       }
     },
     {
@@ -8148,6 +8185,18 @@
       "cliPeer": {
         "kind": "unsupported",
         "reason": "the CLI peer host does not run this desktop IDE surface"
+      }
+    },
+    {
+      "id": "stage_controller_attachments",
+      "surface": "tauri_command",
+      "remoteWorkspace": "RemoteRouted",
+      "peer": {
+        "kind": "controller_local"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
       }
     },
     {
@@ -9695,7 +9744,8 @@
     {
       "id": "clean_snapshot_storage",
       "route": {
-        "kind": "entry_local"
+        "kind": "by_target",
+        "reason": "snapshot cleanup targets the chosen device's snapshot store, which may include closed or removed workspaces absent from the active fleet index"
       }
     },
     {
@@ -11543,7 +11593,7 @@
     {
       "id": "inspect_snapshot_storage",
       "route": {
-        "kind": "entry_local"
+        "kind": "by_target"
       }
     },
     {
@@ -12199,6 +12249,12 @@
       }
     },
     {
+      "id": "open_file_in_external_app",
+      "route": {
+        "kind": "entry_local"
+      }
+    },
+    {
       "id": "open_html_file_in_browser",
       "route": {
         "kind": "by_target"
@@ -12699,6 +12755,14 @@
       "id": "resolve_ai_model_request_url",
       "route": {
         "kind": "entry_local"
+      }
+    },
+    {
+      "id": "resolve_file_open_action",
+      "route": {
+        "kind": "by_owner",
+        "entity": "workspace",
+        "path": "request.workspaceId"
       }
     },
     {
@@ -13527,6 +13591,12 @@
       "id": "ssh_test_connection",
       "route": {
         "kind": "by_target"
+      }
+    },
+    {
+      "id": "stage_controller_attachments",
+      "route": {
+        "kind": "entry_local"
       }
     },
     {
