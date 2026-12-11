@@ -4,7 +4,7 @@
   "title": "OpenBitFun Playbook",
   "origin": "https://playbook.openbitfun.com",
   "source": "src/shared/interactive-capabilities/catalog.json",
-  "digest": "437f2f8f5dfaa71d5159d4a2add6514cc9929b0b36edcb405b69b29017d87553",
+  "digest": "186b3330098003f4a193316b978f01d28a998d9c5897bb346fa07e67f635f2a2",
   "ownerDigest": "74ad242ae5057a2e21db19f2f93257f66274812b9d6e10a4375c3e144c1e449f",
   "searchAcceptance": [
     {
@@ -39877,8 +39877,8 @@
         },
         {
           "id": "accelerated-search",
-          "titleZh": "为本地工作区启用 Flashgrep 加速搜索",
-          "titleEn": "Enable Flashgrep-backed accelerated search for local workspaces",
+          "titleZh": "启用 Flashgrep 加速工作区搜索",
+          "titleEn": "Enable Flashgrep-backed accelerated workspace search",
           "control": {
             "kind": "direct",
             "operations": [],
@@ -39965,8 +39965,8 @@
           "id": "workspace-search",
           "titleZh": "启用加速工作区搜索",
           "titleEn": "Enable accelerated workspace search",
-          "descriptionZh": "为本地工作区启用 Flashgrep 加速索引搜索（位于“编程与开发 → 工作区与 Git”，远程工作区自动停用隐藏）。",
-          "descriptionEn": "Enable Flashgrep-backed indexed search for local workspaces (under Programming & Development → Workspace & Git; hidden on remote workspaces).",
+          "descriptionZh": "启用 Flashgrep 索引搜索。远程工作区需要在目标环境安装兼容的 OpenBitFun CLI。",
+          "descriptionEn": "Enable Flashgrep indexed search. Remote workspaces require a compatible OpenBitFun CLI in the target environment.",
           "valueSchema": {
             "type": "boolean"
           },
@@ -40019,8 +40019,8 @@
         "Enable or disable the one-sentence next-step suggestion in the chat input after replies",
         "远程工作区明确走远端搜索数据面，绝不静默回退到本机文件",
         "Use an explicit remote-workspace search path without silently falling back to local files",
-        "为本地工作区启用 Flashgrep 加速搜索",
-        "Enable Flashgrep-backed accelerated search for local workspaces",
+        "启用 Flashgrep 加速工作区搜索",
+        "Enable Flashgrep-backed accelerated workspace search",
         "后台自动维护本地 Flashgrep 搜索索引并在文件搜索入口查看状态",
         "Maintain local Flashgrep search indexes automatically and inspect status from search surfaces",
         "关闭答复后的候选输入建议",

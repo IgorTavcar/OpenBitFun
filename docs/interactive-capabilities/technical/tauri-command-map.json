@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
-  "catalogDigest": "437f2f8f5dfaa71d5159d4a2add6514cc9929b0b36edcb405b69b29017d87553",
+  "catalogDigest": "186b3330098003f4a193316b978f01d28a998d9c5897bb346fa07e67f635f2a2",
   "commandCount": 736,
   "coverage": {
     "commandCount": 736,
@@ -9316,7 +9316,7 @@
       "rustPath": "search_build_index",
       "sourceFile": "src/apps/desktop/src/api/search_api.rs",
       "signature": "fn search_build_index( state: State<'_, AppState>, request: SearchRepoIndexRequest, ) -> Result<serde_json::Value, String>",
-      "remoteWorkspacePolicy": "RemoteUnsupported"
+      "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
       "id": "search_file_contents",
@@ -9382,7 +9382,7 @@
       "rustPath": "search_get_repo_status",
       "sourceFile": "src/apps/desktop/src/api/search_api.rs",
       "signature": "fn search_get_repo_status( state: State<'_, AppState>, request: SearchRepoIndexRequest, ) -> Result<serde_json::Value, String>",
-      "remoteWorkspacePolicy": "RemoteUnsupported"
+      "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
       "id": "search_rebuild_index",
@@ -9400,7 +9400,7 @@
       "rustPath": "search_rebuild_index",
       "sourceFile": "src/apps/desktop/src/api/search_api.rs",
       "signature": "fn search_rebuild_index( state: State<'_, AppState>, request: SearchRepoIndexRequest, ) -> Result<serde_json::Value, String>",
-      "remoteWorkspacePolicy": "RemoteUnsupported"
+      "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
       "id": "search_referenceable_sessions",
