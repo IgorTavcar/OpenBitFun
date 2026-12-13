@@ -52,7 +52,7 @@ function nativeRelease(t, version = '1.2.3') {
     writeUpdaterArchive(path.join(bundle, 'macos', `OpenBitFun-nsh_${version}_${arch}.app.tar.gz`));
     writeSigned(path.join(bundle, 'dmg', `OpenBitFun_${version}_${dmgArch}.dmg`), `dmg ${arch}`);
   }
-  writeSigned(path.join(assets, 'windows-x64', `OpenBitFun-nsh_${version}_x64-windows.zip`), 'windows zip');
+  writeSigned(path.join(assets, 'windows-x64', `OpenBitFun-nsh_${version}_x64-windows-installer.exe`), 'windows installer');
   writeSigned(path.join(assets, 'linux-x64', `OpenBitFun-nsh_${version}_x86_64-linux.tar.gz`), 'linux x64');
   writeSigned(path.join(assets, 'linux-arm64', `OpenBitFun-nsh_${version}_aarch64-linux.tar.gz`), 'linux arm64');
   return { temp, assets, updater: path.join(temp, 'release-updater-assets'), out: path.join(temp, 'latest-v1.json') };
@@ -123,7 +123,7 @@ test('native release manifest bridges installed Tauri builds to the native macOS
     url: `${base}/OpenBitFun_1.2.3_aarch64.dmg`, signature_url: `${base}/OpenBitFun_1.2.3_aarch64.dmg.sig`,
   });
   assert.equal(manifest.manual_installers['darwin-x86_64'].url, `${base}/OpenBitFun_1.2.3_x64.dmg`);
-  assert.equal(manifest.manual_installers['windows-x86_64'].url, `${base}/OpenBitFun-nsh_1.2.3_x64-windows.zip`);
+  assert.equal(manifest.manual_installers['windows-x86_64'].url, `${base}/OpenBitFun-nsh_1.2.3_x64-windows-installer.exe`);
   assert.equal(manifest.manual_installers['linux-x86_64'].url, `${base}/OpenBitFun-nsh_1.2.3_x86_64-linux.tar.gz`);
   assert.equal(manifest.manual_installers['linux-aarch64'].url, `${base}/OpenBitFun-nsh_1.2.3_aarch64-linux.tar.gz`);
 
@@ -153,16 +153,16 @@ test('Stable rejects Windows and Linux updater keys and a diverging bridge', (t)
   assert.notEqual(verify(release.out).status, 0);
 });
 
-test('requested Windows and Linux native keys use the signed portable downloads', (t) => {
+test('requested native keys use the signed Windows Installer and Linux archives', (t) => {
   const version = '2.0.0';
   const release = nativeRelease(t, version);
   assert.equal(collect(release, version).status, 0);
-  const portable = ['windows-x86_64', 'linux-x86_64', 'linux-aarch64'];
-  const keys = [...NATIVE_UPDATER_PLATFORMS.split(','), ...portable.map(platform => `${platform}-nsh`)].join(',');
+  const targets = ['windows-x86_64', 'linux-x86_64', 'linux-aarch64'];
+  const keys = [...NATIVE_UPDATER_PLATFORMS.split(','), ...targets.map(platform => `${platform}-nsh`)].join(',');
   const generated = generate(release, version, ['--required-platforms', keys]);
   assert.equal(generated.status, 0, generated.stderr);
   const manifest = JSON.parse(fs.readFileSync(release.out, 'utf8'));
-  for (const platform of portable) {
+  for (const platform of targets) {
     const update = manifest.platforms[`${platform}-nsh`];
     assert.equal(update.url, manifest.manual_installers[platform].url);
     assert.equal(update.signature, `signature of ${path.basename(update.url)}`);
@@ -175,13 +175,13 @@ test('requested Windows and Linux native keys use the signed portable downloads'
   assert.equal(verified.status, 0, verified.stderr);
 });
 
-test('a Windows-only feed keeps the installer separate from the portable archive', (t) => {
+test('a Windows-only feed ignores old ZIP assets and keeps the setup field for installed clients', (t) => {
   const version = '2.0.0-updater-test.6';
   const release = nativeRelease(t, version);
   fs.mkdirSync(release.updater);
   const installer = `OpenBitFun-nsh_${version}_x64-windows-installer.exe`;
   const installerFile = path.join(release.assets, 'windows-x64', installer);
-  writeSigned(installerFile, 'test installer');
+  writeSigned(path.join(release.assets, 'windows-x64', `OpenBitFun-nsh_${version}_x64-windows.zip`), 'old ZIP');
   const platform = 'windows-x86_64-nsh';
   const generated = generate(release, version, [
     '--required-platforms', platform, '--required-manual-platforms', 'windows-x86_64',
@@ -189,7 +189,8 @@ test('a Windows-only feed keeps the installer separate from the portable archive
   assert.equal(generated.status, 0, generated.stderr);
   const manifest = JSON.parse(fs.readFileSync(release.out, 'utf8'));
   assert.deepEqual(Object.keys(manifest.platforms), [platform]);
-  assert.match(manifest.platforms[platform].url, /-windows\.zip$/);
+  assert.match(manifest.platforms[platform].url, /-windows-installer\.exe$/);
+  assert.equal(manifest.manual_installers['windows-x86_64'].url, manifest.platforms[platform].url);
   assert.deepEqual(manifest.platforms[platform].setup, {
     url: `https://github.com/GCWing/OpenBitFun/releases/download/v${version}/${installer}`,
     signature: `signature of ${installer}`,
@@ -198,10 +199,16 @@ test('a Windows-only feed keeps the installer separate from the portable archive
     '--manifest', release.out, '--version', version, '--required-platforms', platform,
   ]);
   assert.equal(verified.status, 0, verified.stderr);
+  const { setup: _setup, ...withoutSetup } = manifest.platforms[platform];
+  manifest.platforms[platform] = withoutSetup;
+  fs.writeFileSync(release.out, JSON.stringify(manifest));
+  const rejected = run('scripts/verify-tauri-latest-json.mjs', ['--manifest', release.out]);
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /available to clients that read setup/);
   fs.unlinkSync(`${installerFile}.sig`);
   assert.match(generate(release, version, [
     '--required-platforms', platform, '--required-manual-platforms', 'windows-x86_64',
-  ]).stderr, /Missing signed Windows setup pair/);
+  ]).stderr, /Missing signed manual installer pair/);
 });
 
 test('native updater collection rejects archives either updater would refuse', (t) => {
@@ -240,12 +247,12 @@ test('native updater collection rejects archives either updater would refuse', (
 test('every manual download must be present and signed', (t) => {
   const release = nativeRelease(t);
   assert.equal(collect(release).status, 0);
-  const zip = path.join(release.assets, 'windows-x64', 'OpenBitFun-nsh_1.2.3_x64-windows.zip');
-  fs.unlinkSync(`${zip}.sig`);
+  const installer = path.join(release.assets, 'windows-x64', 'OpenBitFun-nsh_1.2.3_x64-windows-installer.exe');
+  fs.unlinkSync(`${installer}.sig`);
   let result = generate(release);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /Missing signed manual installer pair/);
-  fs.unlinkSync(zip);
+  fs.unlinkSync(installer);
   result = generate(release);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /Missing required manual installers: windows-x86_64/);

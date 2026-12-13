@@ -571,7 +571,7 @@ test('website download manifest uses installer while updater manifest keeps setu
   assert.equal(website.platforms['windows-x86_64'].kind, 'installer');
 });
 
-test('website downloads of a native desktop release come from manual installers only', (t) => {
+test('native website downloads use the Windows Installer and Linux tarball', (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'openbitfun-native-downloads-'));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const versionDir = path.join(temp, 'release', '1.3.0');
@@ -579,12 +579,17 @@ test('website downloads of a native desktop release come from manual installers 
   const base = 'https://openbitfun.test/release/1.3.0';
   const archive = { url: `${base}/OpenBitFun-nsh_1.3.0_aarch64.app.tar.gz`, signature: 'sig' };
   const manual = (name) => ({ url: `${base}/${name}`, signature_url: `${base}/${name}.sig` });
+  const setup = { url: `${base}/OpenBitFun-nsh_1.3.0_x64-windows-installer.exe`, signature: 'installer-sig' };
   const updater = {
     version: '1.3.0',
-    platforms: { 'darwin-aarch64': archive, 'darwin-aarch64-nsh': archive },
+    platforms: {
+      'darwin-aarch64': archive,
+      'darwin-aarch64-nsh': archive,
+      'windows-x86_64-nsh': { ...setup, setup },
+    },
     manual_installers: {
       'darwin-aarch64': manual('OpenBitFun_1.3.0_aarch64.dmg'),
-      'windows-x86_64': manual('OpenBitFun-nsh_1.3.0_x64-windows.zip'),
+      'windows-x86_64': manual('OpenBitFun-nsh_1.3.0_x64-windows-installer.exe'),
       'linux-x86_64': manual('OpenBitFun-nsh_1.3.0_x86_64-linux.tar.gz'),
     },
   };
@@ -604,18 +609,17 @@ test('website downloads of a native desktop release come from manual installers 
   assert.equal(result.status, 0, result.stderr);
   const website = JSON.parse(fs.readFileSync(path.join(versionDir, 'downloads.json'), 'utf8'));
   assert.deepEqual(Object.keys(website.platforms).sort(), ['darwin-aarch64', 'linux-x86_64', 'windows-x86_64']);
-  assert.equal(website.platforms['windows-x86_64'].url, `${base}/OpenBitFun-nsh_1.3.0_x64-windows.zip`);
-  assert.equal(website.platforms['windows-x86_64'].signatureUrl, `${base}/OpenBitFun-nsh_1.3.0_x64-windows.zip.sig`);
+  assert.equal(website.platforms['windows-x86_64'].url, `${base}/OpenBitFun-nsh_1.3.0_x64-windows-installer.exe`);
+  assert.equal(website.platforms['windows-x86_64'].signatureUrl, `${base}/OpenBitFun-nsh_1.3.0_x64-windows-installer.exe.sig`);
   assert.equal(website.platforms['linux-x86_64'].url, `${base}/OpenBitFun-nsh_1.3.0_x86_64-linux.tar.gz`);
   assert.equal(website.platforms['darwin-aarch64'].url, `${base}/OpenBitFun_1.3.0_aarch64.dmg`);
-  // The website labels the native Windows zip and Linux tarball as archives to
-  // extract and names the program to start (the runner of each package).
+  // The website runs the Windows installer and tells Linux users which binary to launch.
   const describe = ({ fileName, format, kind, entry }) => ({ fileName, format, kind, entry });
   assert.deepEqual(describe(website.platforms['windows-x86_64']), {
-    fileName: 'OpenBitFun-nsh_1.3.0_x64-windows.zip',
-    format: 'zip',
-    kind: 'archive',
-    entry: 'OpenBitFun/openbitfun-desktop.exe',
+    fileName: 'OpenBitFun-nsh_1.3.0_x64-windows-installer.exe',
+    format: 'exe',
+    kind: 'installer',
+    entry: undefined,
   });
   assert.deepEqual(describe(website.platforms['linux-x86_64']), {
     fileName: 'OpenBitFun-nsh_1.3.0_x86_64-linux.tar.gz',
@@ -630,7 +634,20 @@ test('website downloads of a native desktop release come from manual installers 
     entry: undefined,
   });
 
+  // An existing release can still have a portable primary asset and a signed
+  // setup asset. The download page should offer the latter.
+  const windowsZip = `OpenBitFun-nsh_1.3.0_x64-windows.zip`;
+  updater.manual_installers['windows-x86_64'] = manual(windowsZip);
+  updater.platforms['windows-x86_64-nsh'] = {
+    url: `${base}/${windowsZip}`, signature: 'zip-sig', setup,
+  };
+  fs.writeFileSync(path.join(versionDir, 'latest-v1.json'), `${JSON.stringify(updater, null, 2)}\n`);
+  assert.equal(write().status, 0);
+  const dualDownloads = JSON.parse(fs.readFileSync(path.join(versionDir, 'downloads.json'), 'utf8'));
+  assert.deepEqual(dualDownloads.platforms['windows-x86_64'], website.platforms['windows-x86_64']);
+
   delete updater.manual_installers['windows-x86_64'];
+  delete updater.platforms['windows-x86_64-nsh'];
   fs.writeFileSync(path.join(versionDir, 'latest-v1.json'), `${JSON.stringify(updater, null, 2)}\n`);
   const missing = write();
   assert.notEqual(missing.status, 0);

@@ -54,14 +54,11 @@ pub(crate) fn start_automatic_updates(host: &Arc<NativeHost>) {
     let host = Arc::downgrade(host);
     tokio::spawn(async move {
         use std::time::Duration;
-        let mut delay = Duration::from_secs(20);
+        let mut delay = Duration::from_secs(5);
         loop {
             tokio::time::sleep(delay).await;
             let Some(host) = host.upgrade() else { return };
-            if !host.shell().attached() {
-                delay = Duration::from_secs(60);
-                continue;
-            }
+            // Discovery records availability for a shell that attaches after startup.
             delay = match check_automatic_update(&host).await {
                 Ok(true) => Duration::from_secs(6 * 60 * 60),
                 Ok(false) => Duration::from_secs(60),
@@ -154,7 +151,7 @@ struct DownloadAsset {
 #[derive(Debug, Clone, Deserialize)]
 struct ManifestPlatform {
     #[serde(flatten)]
-    portable: DownloadAsset,
+    primary: DownloadAsset,
     #[serde(default)]
     setup: Option<DownloadAsset>,
 }
@@ -199,8 +196,15 @@ fn release_from_manifest(
         platform: manifest.platforms.get(platform).and_then(|entry| {
             if kind == WINDOWS_SETUP_KIND {
                 entry.setup.clone()
+            } else if kind == "nsh-zip"
+                && entry
+                    .setup
+                    .as_ref()
+                    .is_some_and(|setup| setup.url == entry.primary.url)
+            {
+                None
             } else {
-                Some(entry.portable.clone())
+                Some(entry.primary.clone())
             }
         }),
     }))
@@ -917,6 +921,13 @@ mod tests {
             asset(&platforms, "nsh-zip").unwrap().signature,
             "zip-signature"
         );
+        platforms[key]["url"] = platforms[key]["setup"]["url"].clone();
+        platforms[key]["signature"] = platforms[key]["setup"]["signature"].clone();
+        assert_eq!(
+            asset(&platforms, WINDOWS_SETUP_KIND).unwrap().signature,
+            "setup-signature"
+        );
+        assert!(asset(&platforms, "nsh-zip").is_none());
     }
 
     #[test]

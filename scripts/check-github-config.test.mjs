@@ -989,7 +989,7 @@ test('nightly validates generated inputs and projected lockfiles before packagin
   const verifyOutputs = steps.find((step) => step.name === 'Verify package outputs');
   // Every producer emits the native package its publishing caller collects.
   assert.match(verifyOutputs?.run ?? '', /OpenBitFun-nsh_\*-linux\.tar\.gz/);
-  assert.match(verifyOutputs?.run ?? '', /OpenBitFun-nsh_\*-windows\.zip/);
+  assert.match(verifyOutputs?.run ?? '', /OpenBitFun-nsh_\*-windows-installer\.exe/);
   assert.match(verifyOutputs?.run ?? '', /OpenBitFun-nsh_\*\.app\.tar\.gz/);
   assert.match(verifyOutputs?.run ?? '', /dmg\/\*\.dmg/);
   assert.doesNotMatch(verifyOutputs?.run ?? '', /AppImage|openbitfun-installer\.exe|\.deb|\.rpm/);
@@ -1748,11 +1748,6 @@ test('Desktop release and nightly share native Linux desktop build dependencies 
 test('Desktop recovery selects one platform and cannot publish an incomplete release', (t) => {
   const workflow = yaml.parse(readFileSync(path.join(repoRoot, '.github/workflows/desktop-package.yml'), 'utf8'));
   const step = workflow.jobs.prepare.steps.find((entry) => entry.name === 'Select Desktop package platforms');
-  const windows = workflow.jobs.package.steps.find((entry) => entry.name === 'Sign and archive Windows package');
-  assert.equal(windows.if, "runner.os == 'Windows'");
-  // Authenticode signs the files the archive is rebuilt around.
-  assert.ok(windows.run.indexOf('sign-windows.ps1') < windows.run.indexOf('Compress-Archive'));
-  assert.match(windows.run, /OpenBitFun-nsh_\$\{env:RELEASE_VERSION\}_x64-windows\.zip/);
   const root = mkdtempSync(path.join(tmpdir(), 'openbitfun-platform-recovery-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (const target of ['all', 'macos-arm64', 'macos-x64', 'windows-x64', 'unknown']) {
@@ -1823,15 +1818,17 @@ test('Desktop releases publish a verified Inno Setup installer alongside the Win
   const steps = jobs.package.steps;
   const step = (name) => steps.find((entry) => entry.name === name);
   const build = step('Build desktop app');
-  const archive = step('Sign and archive Windows package');
+  const signBinaries = step('Sign Windows application binaries');
   const installer = step('Build and sign Windows installer');
   const smoke = step('Smoke-test the signed Windows installer');
   const upload = step('Upload bundles');
-  const order = [build, archive, installer, smoke, upload].map((entry) => steps.indexOf(entry));
+  const order = [build, signBinaries, installer, smoke, upload].map((entry) => steps.indexOf(entry));
   assert.ok(order.every((index, i) => index >= 0 && (i === 0 || index > order[i - 1])));
   assert.match(build.run, /runner\.os == 'Windows' && ' --no-installer'/);
   const requireCert = "runner.os == 'Windows' && steps.windows-signing.outputs.enabled == 'true'";
-  assert.equal(installer.if, requireCert);
+  assert.equal(signBinaries.if, requireCert);
+  assert.equal(installer.if, "runner.os == 'Windows'");
+  assert.match(installer.run, /if \(\$env:WINDOWS_CERTIFICATE_THUMBPRINT\)/);
   assert.equal(smoke.if, requireCert);
   assert.ok(installer.run.indexOf('buildWindowsInstaller({') < installer.run.indexOf('sign-windows.ps1'));
   assert.match(smoke.run, /Start-Process -FilePath \$installer/);
@@ -1847,6 +1844,7 @@ test('Desktop releases publish a verified Inno Setup installer alongside the Win
   assert.match(recovery.steps[3].with.name, /-windows-x64-installer$/);
 
   const release = jobs['upload-release-assets'].steps;
+  assert.doesNotMatch(JSON.stringify([...steps, ...release]), /-windows\.zip|Compress-Archive/);
   assert.match(release.find((entry) => entry.name === 'Sign installer packages').run, /OpenBitFun-nsh_\*-windows-installer\.exe/);
   assert.match(release.find((entry) => entry.name === 'Stage release assets').run, /windows-installer\.exe[^\n]*\n[^\n]+windows-installer\.exe\.sig/);
 });
@@ -2154,20 +2152,20 @@ test('Relay image rebuild resolves the release tag instead of the newer workflow
   }
 });
 
-test('Desktop finalization publishes the native bridge and no Windows or Linux updater keys', () => {
+test('Desktop finalization publishes the native bridge and the Windows Installer update key', () => {
   const workflow = yaml.parse(readFileSync(path.join(repoRoot, '.github/workflows/desktop-package.yml'), 'utf8'));
   const job = workflow.jobs['upload-release-assets'];
   // `darwin-<arch>-nsh` is the native updater; `darwin-<arch>` carries the same
-  // archive to installed Tauri builds. Windows and Linux ship manual packages.
-  assert.equal(job.env.REQUIRED_UPDATER_PLATFORMS, 'darwin-aarch64-nsh,darwin-x86_64-nsh,darwin-aarch64,darwin-x86_64');
+  // archive to installed Tauri builds. Inno Setup uses its native-only key.
+  assert.equal(job.env.REQUIRED_UPDATER_PLATFORMS, 'darwin-aarch64-nsh,darwin-x86_64-nsh,darwin-aarch64,darwin-x86_64,windows-x86_64-nsh');
   assert.equal(job.env.BRIDGE_UPDATER_PLATFORMS, 'darwin-aarch64,darwin-x86_64');
-  assert.equal(job.env.FORBIDDEN_UPDATER_PLATFORM_PREFIXES, 'windows-,linux-');
+  assert.equal(job.env.FORBIDDEN_UPDATER_PLATFORM_PREFIXES, 'linux-');
   assert.equal(job.env.REQUIRED_MANUAL_PLATFORMS, 'darwin-aarch64,darwin-x86_64,windows-x86_64,linux-x86_64,linux-aarch64');
   const step = (name) => job.steps.find((entry) => entry.name === name);
   assert.match(step('Collect updater assets').run, /--required-platforms darwin-aarch64-nsh,darwin-x86_64-nsh/);
   assert.doesNotMatch(JSON.stringify(job.steps), /prepare-windows-installer-asset|release-manual-assets|windows-installer-dir/);
   const sign = step('Sign installer packages').run;
-  for (const pattern of ["'*.dmg'", "'OpenBitFun-nsh_*-windows.zip'", "'OpenBitFun-nsh_*-linux.tar.gz'"]) {
+  for (const pattern of ["'*.dmg'", "'OpenBitFun-nsh_*-windows-installer.exe'", "'OpenBitFun-nsh_*-linux.tar.gz'"]) {
     assert.ok(sign.includes(pattern), pattern);
   }
   const generate = step('Generate updater manifest').run;
@@ -2177,7 +2175,7 @@ test('Desktop finalization publishes the native bridge and no Windows or Linux u
     .map((name) => job.steps.indexOf(step(name)));
   assert.deepEqual([...order].sort((a, b) => a - b), order);
   const stage = step('Stage release assets').run;
-  for (const pattern of ['release-assets/**/OpenBitFun-nsh_*-windows.zip.sig', 'release-assets/**/OpenBitFun-nsh_*-linux.tar.gz.sig', 'release-assets/**/*.dmg.sig']) {
+  for (const pattern of ['release-assets/**/OpenBitFun-nsh_*-windows-installer.exe.sig', 'release-assets/**/OpenBitFun-nsh_*-linux.tar.gz.sig', 'release-assets/**/*.dmg.sig']) {
     assert.ok(stage.includes(pattern), pattern);
   }
   // The macOS package job leaves the canonical bundle layout verification,
@@ -2194,7 +2192,7 @@ test('Desktop finalization publishes the native bridge and no Windows or Linux u
   assert.match(packageSteps[indexOf('Smoke-test the native app')].run, /^node tests\/e2e\/native\/smoke\.mjs --app /);
   assert.ok(indexOf('Install NSH CLI') < indexOf('Build desktop app'));
   const uploadPaths = packageSteps.find((entry) => entry.name === 'Upload bundles').with.path;
-  for (const pattern of ['target/*/release/bundle', 'target/desktop-nsh/OpenBitFun-nsh_*-windows.zip', 'target/desktop-nsh/OpenBitFun-nsh_*-linux.tar.gz']) {
+  for (const pattern of ['target/*/release/bundle', 'target/desktop-nsh/OpenBitFun-nsh_*-windows-installer.exe', 'target/desktop-nsh/OpenBitFun-nsh_*-linux.tar.gz']) {
     assert.ok(uploadPaths.includes(pattern), pattern);
   }
   assert.doesNotMatch(JSON.stringify(packageSteps), /desktop-tauri-build|installer:build|makensis|AppImage/);

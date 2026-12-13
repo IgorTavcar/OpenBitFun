@@ -11,10 +11,10 @@
 //       bundle carries that name as a link to its runner) and `Info.plist`.
 //   OpenBitFun_<version>_<aarch64|x64>.dmg (+ .sig)
 //       macOS manual installer (`manual_installers["darwin-<arch>"]`).
-//   OpenBitFun-nsh_<version>_<x64|arm64>-windows.zip (+ .sig)
+//   OpenBitFun-nsh_<version>_<x64|arm64>-windows-installer.exe (+ .sig)
+//       Windows installer and in-app update.
 //   OpenBitFun-nsh_<version>_<x86_64|aarch64>-linux.tar.gz (+ .sig)
-//       Windows and Linux portable downloads. An updater manifest can also
-//       list these archives under native `*-nsh` platform keys.
+//       Linux portable download and optionally the native in-app update.
 import { basename } from 'node:path';
 
 const NATIVE_UPDATER = /^OpenBitFun-nsh_(.+)_(aarch64|x86_64)\.app\.tar\.gz$/;
@@ -42,7 +42,7 @@ export function legacyBridgePlatform(arch) {
 /**
  * Classifies one release file by name:
  * - `native-updater`  { platform, arch, version }
- * - `manual`          { platform, version } (DMG, Windows zip, Linux tarball)
+ * - `manual`          { platform, version } (DMG, Linux tarball, or historical Windows ZIP)
  * - `windows-setup`   { platform, version } (Inno Setup executable)
  * - `tauri-updater`   a Tauri bundler output that must not be published
  * - `other`           anything else (signatures, files inside an .app, CLI archives)
