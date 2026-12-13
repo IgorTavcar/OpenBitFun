@@ -183,7 +183,11 @@ async function runParent(outcome) {
     assert.equal(
       exit.code,
       0,
-      `real Host smoke worker failed: ${captured.stderr}`,
+      [
+        `real Host smoke worker (${outcome}) failed at ${lastWorkerPhase(captured.stdout)} after ${String(requestCount)} model requests:`,
+        captured.stderr,
+        formatRequestTraces(requestTraces, apiKey),
+      ].join("\n"),
     );
     assert.equal(requestCount, embedded ? 5 : 4);
     const catalog = JSON.parse(await readFile(join(userRoot, "data", "workspace_data.json"), "utf8"));
@@ -256,7 +260,9 @@ async function runWorker() {
   });
   process.stdout.write("phase:client_started\n");
   let query;
+  let queryClosed = false;
   let sessionId;
+  let runError;
   try {
     query = await client.query({ prompt: "Return the fixture response" });
     process.stdout.write("phase:query_started\n");
@@ -275,6 +281,10 @@ async function runWorker() {
     assert.equal(result.outputText, "OpenBitFun SDK fixture response");
     assert.equal(JSON.stringify(items).includes(apiKey), false);
     process.stdout.write("phase:result_received\n");
+
+    await query.close();
+    queryClosed = true;
+    process.stdout.write("phase:query_closed\n");
 
     const session = await client.sessions.create({ sessionName: "SDK file read" });
     sessionId = session.id;
@@ -304,13 +314,30 @@ async function runWorker() {
     }
     await read.close();
     await session.close();
+  } catch (error) {
+    runError = error;
+    throw error;
   } finally {
-    if (query !== undefined) {
-      await query.close();
-      process.stdout.write("phase:query_closed\n");
+    if (query !== undefined && !queryClosed) {
+      try {
+        await query.close();
+        process.stdout.write("phase:query_closed\n");
+      } catch (closeError) {
+        if (runError === undefined) {
+          throw closeError;
+        }
+        process.stderr.write(`cleanup query.close() after error: ${String(closeError)}\n`);
+      }
     }
-    await client.close();
-    process.stdout.write("phase:client_closed\n");
+    try {
+      await client.close();
+      process.stdout.write("phase:client_closed\n");
+    } catch (closeError) {
+      if (runError === undefined) {
+        throw closeError;
+      }
+      process.stderr.write(`cleanup client.close() after error: ${String(closeError)}\n`);
+    }
   }
 
   if (process.env.OPENBITFUN_SMOKE_RUST_CONSUMER) {

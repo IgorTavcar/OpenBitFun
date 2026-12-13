@@ -275,13 +275,24 @@ test("sending before initial transcript load returns still loads settled history
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
   await openSession(app, "Initial session");
   const switchSession = app.press("id:sidebar-session-session-fast-send >> nth=0");
-  await app.waitUntil(() => transcriptCalls.length >= 1, { timeout: 5_000 });
-  await app.waitFor("text:Loading…", { timeout: 5_000 });
+  let typing: Promise<void> | undefined;
+  let sending: Promise<void> | undefined;
+  try {
+    await app.waitUntil(() => transcriptCalls.length >= 1, { timeout: 5_000 });
+    await app.waitFor("text:Loading…", { timeout: 5_000 });
 
-  // User types and sends before the initial transcript read resolves.
-  await app.type("composer", "Immediate question before load finishes");
-  await app.press("label:Send");
-  await app.waitUntil(() => inProgressTurn !== null, { timeout: 5_000 });
+    // User types and sends before the initial transcript read resolves.
+    // Do not await `app.type`/`app.press` before releasing `initialGate`: each
+    // action waits for in-flight host invokes to settle against the held read.
+    typing = app.type("composer", "Immediate question before load finishes");
+    await app.waitFor("Immediate question before load finishes", { timeout: 5_000 });
+    sending = app.press("label:Send");
+    await app.waitUntil(() => inProgressTurn !== null, { timeout: 5_000 });
+  } finally {
+    // Release the initial read (which returned only the unsettled Turn 6 with hasEarlier=true).
+    releaseInitialLoad();
+  }
+  await Promise.all([switchSession, typing, sending]);
   await app.host.send("openbitfun.event", {
     event: "agentic://dialog-turn-started",
     payload: {
@@ -290,10 +301,6 @@ test("sending before initial transcript load returns still loads settled history
       userInput: "Immediate question before load finishes",
     },
   });
-
-  // Now release the initial read (which returned only the unsettled Turn 6 with hasEarlier=true).
-  releaseInitialLoad();
-  await switchSession;
 
   // Window MUST immediately backfill settled historical turns above the running Turn 6!
   await app.waitUntil(
