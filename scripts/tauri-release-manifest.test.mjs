@@ -176,7 +176,7 @@ test('requested native keys use the signed Windows Installer and Linux archives'
 });
 
 test('a Windows-only feed ignores old ZIP assets and keeps the setup field for installed clients', (t) => {
-  const version = '2.0.0-updater-test.6';
+  const version = '2.0.0';
   const release = nativeRelease(t, version);
   fs.mkdirSync(release.updater);
   const installer = `OpenBitFun-nsh_${version}_x64-windows-installer.exe`;
