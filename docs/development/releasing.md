@@ -57,19 +57,18 @@ backend (`scripts/ci/desktop-release-env.mjs`). Each release publishes:
 | Platform | Release assets | In-app update |
 |---|---|---|
 | macOS arm64 / x64 | `OpenBitFun_<version>_<aarch64\|x64>.dmg` (+ `.sig`); `OpenBitFun-nsh_<version>_<aarch64\|x86_64>.app.tar.gz` (+ `.sig`) | yes, from the `.app.tar.gz` |
-| Windows x64 | `OpenBitFun-nsh_<version>_x64-windows-installer.exe` and `OpenBitFun-nsh_<version>_x64-windows.zip` (both with `.sig`) | not yet: manual download |
+| Windows x64 | `OpenBitFun-nsh_<version>_x64-windows-installer.exe` (+ `.sig`) | the same signed Installer |
 | Linux x64 / arm64 | `OpenBitFun-nsh_<version>_<x86_64\|aarch64>-linux.tar.gz` (+ `.sig`) | not yet: manual download |
 
 `scripts/ci/package-native-macos-release.sh` signs the app with Developer ID
 (hardened runtime, timestamp), notarizes and staples it, builds the DMG and the
 updater archive, and signs the archive with the release key; Apple verification
 then notarizes and staples the DMG. Windows signs `openbitfun-desktop.exe` (the
-NSH runner, named like the Tauri executable it replaces), the backend DLL, the
-MiniApp shell and the bundled Flashgrep daemon with Authenticode before the zip is
-rebuilt. No NSIS installer, deb, rpm or AppImage is produced. The custom Windows
-Installer (`OpenBitFun-Installer`, `pnpm --dir OpenBitFun-Installer run
-installer:build`) installs this native package directory, but the release does
-not build or publish it yet.
+NSH runner, named like the Tauri executable it replaces), the backend DLL and
+the bundled Flashgrep daemon with Authenticode before building the Inno Setup
+Installer. The release job adds the detached Minisign signature to the
+Installer. Users of an existing Windows ZIP build must install the Installer
+once to receive subsequent updates in the app.
 
 The macOS DMG builds its Retina background with Swift and writes the Finder
 layout using pinned Python tooling, without opening Finder on the runner.
@@ -100,22 +99,20 @@ default product only.
   old launch-at-login entry also starts it). Same bundle identifier
   (`com.openbitfun.desktop`), same data directories, same minisign key. Release
   collection rejects an archive without that link or the native UI bundle.
-- No `windows-*` or `linux-*` key. The manifest has one `version`, so pointing
-  those keys at an older Tauri package would make installed Tauri apps reinstall
-  it in a loop. Without a key, their update check reports that no package
-  exists for the platform. Windows and Linux users install the native package
-  manually; release notes should say so.
-- `manual_installers` lists the DMGs, the Windows zip and both Linux tarballs;
+- `platforms["windows-x86_64-nsh"]`: the signed Windows Installer. Its nested
+  `setup` field carries the same URL and signature for installed NSH clients.
+  The older Windows Tauri key is omitted from this feed.
+- Linux tarballs on this feed are available through the manual download.
+- `manual_installers` lists the DMGs, the Windows Installer and both Linux tarballs;
   the mirror and the website `downloads.json` offer them. Each `downloads.json`
   entry also carries `fileName`, `format` (`dmg`, `zip`, `tar.gz`, ...) and `kind`:
-  `installer`, or `archive` for the Windows zip and Linux tarball, which are
-  extracted and started in place from `entry` (`OpenBitFun/openbitfun-desktop.exe`,
-  `OpenBitFun/openbitfun-nsh`).
+  `installer`, or `archive` for the Linux tarballs, which are extracted and
+  started in place from `entry` (`OpenBitFun/openbitfun-nsh`).
 - Release notes come from `scripts/release-notes/<version>.md`; upgrade notes
   (behavior changes users must act on) go first.
 
 `verify-tauri-latest-json.mjs --bridge-platforms ... --forbidden-platform-prefixes
-windows-,linux-` enforces this layout before and after publication.
+linux-` enforces this layout before and after publication.
 
 ## Release infrastructure after the repository transfer
 
@@ -392,7 +389,7 @@ Delivery is complete only after the workflow and published assets are verified:
   and the signed `relay-image.json` are downloadable. The multi-platform Relay
   image is anonymously pullable.
 - `latest-v1.json` reports the version, carries identical `darwin-<arch>` and
-  `darwin-<arch>-nsh` entries and no `windows-*`/`linux-*` keys, and references
+  `darwin-<arch>-nsh` entries and a `windows-x86_64-nsh` Installer entry, and references
   downloadable signed artifacts.
   Legacy `latest.json` and `linux-binaries.json` still report `0.2.19`.
 - Verify the mirror and eligible beta pointer after synchronization, then

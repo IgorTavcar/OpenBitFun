@@ -973,21 +973,6 @@ function AccountAvatar(props: { size: number; testID?: string }) {
           {accountDisplay().identity?.initial ?? ""}
         </Text>
       </If>
-      {/* An update that is ready: a 6 px accent dot on the avatar, no banner. */}
-      <If when={updatePhase() === "ready"}>
-        <View
-          accessibilityLabel="account-update-ready"
-          style={{
-            position: "absolute",
-            right: -space.hair,
-            top: -space.hair,
-            width: space.chip,
-            height: space.chip,
-            borderRadius: radii.pill,
-            backgroundColor: onChrome() ? palette().chromeAccent : palette().accent,
-          }}
-        />
-      </If>
     </View>
   );
 }
@@ -1020,7 +1005,7 @@ function accountMenuItems(): DropdownMenuItem[] {
       label: tr("shell.restartToUpdate"),
       icon: "refresh",
       accessibilityLabel: "footer-update-install",
-      onSelect: () => void installAppUpdate(),
+      onSelect: openAppUpdatePrompt,
     });
   } else if (inAppUpdatesAvailable()) {
     items.push({ ...updateMenuItem() });
@@ -1075,7 +1060,23 @@ function AccountRow() {
         <NavigationItem label="account-row" expanded={accountMenuOpen()} style={{ flex: 1 }}
           onPress={() => accountMenuOpen.update(open => !open)}
           leading={<AccountAvatar size={space.xl} testID="sidebar-account-avatar" />}
-          endContent={<If when={isUpdateDownloading()}><AppUpdateProgress /></If>}>
+          endContent={<If when={isUpdateDownloading()}><AppUpdateProgress /></If>}
+          actions={<>
+            <If when={updatePhase() === "available"}>
+              <IconButton icon="download" size="xs" variant="primary" shape="circle"
+                testID="account-update-download"
+                accessibilityLabel={tr("shell.updates.download", { version: updateVersion() })}
+                tooltip={tr("shell.updates.download", { version: updateVersion() })}
+                onPress={() => void downloadAppUpdate()} />
+            </If>
+            <If when={updatePhase() === "ready"}>
+              <IconButton icon="refresh" size="xs" variant="primary" shape="circle"
+                testID="account-update-restart"
+                accessibilityLabel={tr("shell.restartToUpdate")}
+                tooltip={tr("shell.restartToUpdate")}
+                onPress={openAppUpdatePrompt} />
+            </If>
+          </>}>
           <NavigationLabel testID="sidebar-account-label">{accountLabel()}</NavigationLabel>
         </NavigationItem>
       </UiTheme.Provider>
@@ -1423,12 +1424,17 @@ function errorText(error: unknown): string {
 type UpdatePhase = "idle" | "checking" | "available" | "downloading" | "verifying" | "ready" | "installing";
 type UpdateDownload = { version: string; phase: "downloading" | "verifying"; fraction: number | null };
 type PendingAppUpdate = { version?: string; installError?: string };
-type AppUpdateStatus = { download: UpdateDownload | null; pending: PendingAppUpdate | null };
+type AppUpdateStatus = {
+  download: UpdateDownload | null;
+  pending: PendingAppUpdate | null;
+  available?: { latestVersion?: string } | null;
+};
 const updatePhase = signal<UpdatePhase>("idle");
 const updateVersion = signal<string>("");
 const updateFraction = signal<number | null>(null);
 const updateUpToDate = signal<boolean>(false);
 const updateError = signal<string>("");
+const updatePromptOpen = signal(false);
 let updateRevision = 0;
 
 function isUpdateDownloading(): boolean {
@@ -1474,10 +1480,22 @@ function applyUpdateDownload(download: UpdateDownload): void {
   updateUpToDate.set(false);
   updateVersion.set(download.version);
   updateFraction.set(download.fraction);
+  updatePromptOpen.set(false);
   updatePhase.set(download.phase);
 }
 
-function showReadyUpdate(pending: PendingAppUpdate | null, notify: boolean): void {
+function showAvailableUpdate(version: string): void {
+  updateUpToDate.set(false);
+  updatePromptOpen.set(false);
+  updateVersion.set(version);
+  updatePhase.set("available");
+}
+
+function openAppUpdatePrompt(): void {
+  if (updatePhase() === "ready") updatePromptOpen.set(true);
+}
+
+function showReadyUpdate(pending: PendingAppUpdate | null, prompt: boolean): void {
   if (!pending?.version || updatePhase() === "installing") return;
   const changed = pending.version !== updateVersion() || updatePhase() !== "ready";
   updateUpToDate.set(false);
@@ -1489,13 +1507,11 @@ function showReadyUpdate(pending: PendingAppUpdate | null, notify: boolean): voi
     pushToast(tr("shell.updates.failed", { error: message }), "error");
   } else {
     updateError.set("");
-    if (notify && changed) {
-      pushToast(tr("shell.updates.readyVersion", { version: pending.version }), "info");
-    }
+    if (prompt && changed) openAppUpdatePrompt();
   }
 }
 
-async function readPendingUpdate(notify = false): Promise<void> {
+async function readPendingUpdate(prompt = false, recoverMissingDownload = false): Promise<void> {
   if (!inAppUpdatesAvailable()) return;
   const revision = ++updateRevision;
   try {
@@ -1504,11 +1520,22 @@ async function readPendingUpdate(notify = false): Promise<void> {
     });
     if (revision !== updateRevision) return;
     if (status && "download" in status) {
-      if (status.download) applyUpdateDownload(status.download);
-      else if (status.pending) showReadyUpdate(status.pending, notify);
-      else if (isUpdateDownloading()) updatePhase.set("available");
+      if (status.download) {
+        applyUpdateDownload(status.download);
+        return;
+      }
+      if (updatePhase() === "installing" || (isUpdateDownloading() && !prompt && !recoverMissingDownload)) return;
+      if (status.available?.latestVersion) {
+        showAvailableUpdate(status.available.latestVersion);
+      } else if (status.pending) {
+        showReadyUpdate(status.pending, prompt);
+      } else if (isUpdateDownloading()) {
+        updatePhase.set("available");
+      } else if (status.available === null && updatePhase() === "available") {
+        updatePhase.set("idle");
+      }
     } else {
-      showReadyUpdate(status, notify);
+      showReadyUpdate(status, prompt);
     }
   } catch (error) {
     console.warn("Failed to read pending update", error);
@@ -1537,8 +1564,7 @@ async function checkForAppUpdates(): Promise<void> {
         updatePhase.set("ready");
         pushToast(tr("shell.updates.readyVersion", { version: result.latestVersion }), "info");
       } else {
-        updateVersion.set(result.latestVersion);
-        updatePhase.set("available");
+        showAvailableUpdate(result.latestVersion);
         pushToast(tr("shell.updates.available", { version: result.latestVersion }), "info");
       }
     } else {
@@ -1567,7 +1593,7 @@ async function downloadAppUpdate(): Promise<void> {
     const pending = await invokeCommand<PendingAppUpdate>("download_update", {
       expectedVersion: expected,
     });
-    if (isUpdateDownloading() && updateVersion() !== expected && updateVersion() !== pending?.version) return;
+    if (updateVersion() !== expected && updateVersion() !== pending?.version) return;
     showReadyUpdate(pending?.version ? pending : { version: expected }, true);
   } catch (error) {
     showUpdateDownloadFailure(expected, error);
@@ -1587,6 +1613,7 @@ async function installAppUpdate(): Promise<void> {
   const version = updateVersion();
   if (!version || updatePhase() !== "ready") return;
   updateRevision++;
+  updatePromptOpen.set(false);
   updateError.set("");
   updatePhase.set("installing");
   try {
@@ -1608,7 +1635,7 @@ function aboutUpdateState(): AboutUpdateState {
     error: updateError(),
     onCheck: () => void checkForAppUpdates(),
     onDownload: () => void downloadAppUpdate(),
-    onInstall: () => void installAppUpdate(),
+    onInstall: openAppUpdatePrompt,
   };
 }
 
@@ -1643,7 +1670,7 @@ function updateMenuItem(): DropdownMenuItem {
         label: tr("shell.updates.install", { version: updateVersion() }),
         icon: "refresh",
         accessibilityLabel: "footer-update-install",
-        onSelect: () => void installAppUpdate(),
+        onSelect: openAppUpdatePrompt,
       };
     case "installing":
       return { id: "footer-updates", label: tr("shell.updates.installing"), icon: "refresh", disabled: true };
@@ -3628,6 +3655,23 @@ function AppUpdateProgressNotice() {
   );
 }
 
+function AppUpdateRestartPrompt() {
+  return (
+    <ModalDialog open={updatePromptOpen()} size="sm" accessibilityLabel="app-update-restart-prompt"
+      title={tr("shell.updates.readyVersion", { version: updateVersion() })}
+      onClose={() => updatePromptOpen.set(false)}
+      footer={<View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+        <Button size="sm" variant="secondary" label={tr("shell.updates.later")}
+          accessibilityLabel="app-update-restart-later" onPress={() => updatePromptOpen.set(false)} />
+        <Button size="sm" variant="primary" label={tr("shell.restartToUpdate")}
+          accessibilityLabel="app-update-restart-confirm" onPress={() => void installAppUpdate()} />
+      </View>}
+    >
+      <Text style={textStyle("body", { color: palette().textSecondary })}>{tr("shell.updates.restartMessage")}</Text>
+    </ModalDialog>
+  );
+}
+
 /** The connected device or fleet now ships a newer web UI bundle; reload on the user's cue. */
 function WebUiUpdateNotice() {
   const label = () => {
@@ -3671,8 +3715,11 @@ function StudioApp() {
     cleanup(listenEvent("openbitfun-update-ready", (_, meta) => {
       if (localUpdateEvent(meta.origin)) void readPendingUpdate(true);
     }));
-    cleanup(listenEvent("backend://events-dropped", (_, meta) => {
+    cleanup(listenEvent("update://availability", (_, meta) => {
       if (localUpdateEvent(meta.origin)) void readPendingUpdate();
+    }));
+    cleanup(listenEvent("backend://events-dropped", (_, meta) => {
+      if (localUpdateEvent(meta.origin)) void readPendingUpdate(false, true);
     }));
     untracked(() => { void readPendingUpdate(); });
   });
@@ -4155,6 +4202,7 @@ function StudioApp() {
         <LazySshWorkspaceModals />
       </If>
       <AboutDialog update={inAppUpdatesAvailable() ? aboutUpdateState() : undefined} />
+      <AppUpdateRestartPrompt />
       <LanWebUiDialog />
       <CloseAskDialog />
       <ImageLightboxHost />

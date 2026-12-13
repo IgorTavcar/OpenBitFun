@@ -12,9 +12,9 @@
 # Desktop / CLI auto-update reads latest-v1.json and linux-binaries-v1.json.
 # Those files always name the current version, so the updater never needs a
 # retained older directory. downloads.json is website-only and substitutes
-# each manual_installers entry (macOS .dmg, native Windows zip and Linux
+# each manual_installers entry (macOS .dmg, Windows Installer and Linux
 # tarball) for the corresponding updater package, and describes each download
-# (`fileName`, `format`, `kind`, and for the zip/tarball the `entry` to start).
+# (`fileName`, `format`, `kind`, and for archives the `entry` to start).
 #
 # Cron (every 10 minutes). Run the in-repo script from the OpenBitFun checkout so a
 # new host only needs this repository, not a detached AutoUpdate copy:
@@ -130,25 +130,29 @@ publish_file_atomically() {
   mv "$tmp" "$dest"
 }
 
-# Mirror the Windows website download: the declared manual installer (the native
-# Windows package; older releases: the custom Tauri installer).
+# Mirror the Windows website download: Inno Setup, or the custom Tauri
+# installer for an older release.
 # RELEASE_ASSET_BASE_URL is derived from latest-v1.json rather than from
 # /releases/latest/download so the installer and setup package cannot come from
 # different releases while GitHub is advancing the latest-release pointer.
+windows_installer_metadata() {
+  printf '%s' "$1" | "$PYTHON" -c "
+import json, sys
+data = json.load(sys.stdin)
+entry = data.get('platforms', {}).get('windows-x86_64-nsh', {}).get('setup') or data.get('manual_installers', {}).get('windows-x86_64')
+if entry:
+    print(entry['url'])
+    print(entry.get('signature_url', entry['url'] + '.sig'))
+"
+}
+
 mirror_windows_installer() {
   local installer_url signature_url metadata
   installer_url="${WINDOWS_INSTALLER_URL:-${RELEASE_ASSET_BASE_URL}/${WINDOWS_INSTALLER_FILENAME}}"
   signature_url="${WINDOWS_INSTALLER_SIGNATURE_URL:-${installer_url}.sig}"
 
   if [ -n "${LATEST_JSON:-}" ]; then
-    metadata=$(printf '%s' "$LATEST_JSON" | "$PYTHON" -c "
-import json, sys
-data = json.load(sys.stdin)
-entry = data.get('manual_installers', {}).get('windows-x86_64')
-if entry:
-    print(entry['url'])
-    print(entry.get('signature_url', entry['url'] + '.sig'))
-")
+    metadata=$(windows_installer_metadata "$LATEST_JSON")
     if [ -n "$metadata" ]; then
       installer_url=$(printf '%s\n' "$metadata" | sed -n '1p')
       signature_url=$(printf '%s\n' "$metadata" | sed -n '2p')
@@ -210,6 +214,12 @@ for target, manual in updater.get("manual_installers", {}).items():
         "signatureUrl": manual.get("signature_url", manual["url"] + ".sig"),
     }
 
+# Releases that carried both Windows packages exposed the ZIP as the manual
+# download. Prefer their signed Installer as well when rebuilding downloads.json.
+setup = updater.get("platforms", {}).get("windows-x86_64-nsh", {}).get("setup")
+if setup:
+    platforms["windows-x86_64"] = {"url": setup["url"], "signatureUrl": setup["url"] + ".sig"}
+
 # Older Tauri manifests listed the Windows updater package without a declared
 # manual installer; the website then offers the mirrored custom installer.
 windows = platforms.get("windows-x86_64")
@@ -221,8 +231,8 @@ if "windows-x86_64" not in platforms:
 
 # What the website tells the person downloading (additive fields of schema 1):
 # `format` and `kind` ("installer" runs a setup; "archive" is extracted and its
-# `entry` started in place: the native Windows zip and Linux tarball, which have
-# no installer yet; "update-package" is an in-app update archive).
+# `entry` started in place: Linux tarballs and older Windows ZIPs;
+# "update-package" is an in-app update archive).
 def describe(url):
     name = url.rsplit("/", 1)[-1]
     lower = name.lower()
@@ -654,14 +664,7 @@ print(bases.pop())
   GITHUB_LINUX_BINARIES_URL="${RELEASE_ASSET_BASE_URL}/linux-binaries-v1.json"
   GITHUB_CLI_BINARIES_URL="${RELEASE_ASSET_BASE_URL}/cli-binaries-v1.json"
 
-  INSTALLER_METADATA=$(printf '%s' "$LATEST_JSON" | "$PYTHON" -c "
-import json, sys
-data = json.load(sys.stdin)
-entry = data.get('manual_installers', {}).get('windows-x86_64')
-if entry:
-    print(entry['url'])
-    print(entry.get('signature_url', entry['url'] + '.sig'))
-") || {
+  INSTALLER_METADATA=$(windows_installer_metadata "$LATEST_JSON") || {
     log "ERROR: Failed to resolve the manual Windows installer from latest-v1.json"
     exit 1
   }
@@ -745,6 +748,9 @@ base = '${OPENBITFUN_BASE_URL}/' + version
 for p, info in data.get('platforms', {}).items():
     fname = info['url'].split('/')[-1]
     info['url'] = base + '/' + fname
+    if info.get('setup'):
+        setup = info['setup']
+        setup['url'] = base + '/' + setup['url'].split('/')[-1]
 for p, info in data.get('manual_installers', {}).items():
     for key in ('url', 'signature_url'):
         if info.get(key):

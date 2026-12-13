@@ -385,6 +385,16 @@ jobs:
       - name: Resolve release channel build environment
         run: node scripts/ci/desktop-release-env.mjs
 
+      - name: Ensure Inno Setup on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          node --input-type=module -e "import { findIscc } from './scripts/windows-installer.mjs'; process.exit(findIscc() ? 0 : 1)"
+          if ($LASTEXITCODE -ne 0) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 6 could not be installed.' }
+          }
+
       - name: Build desktop app
         shell: bash
         env:
@@ -553,7 +563,7 @@ jobs:
               test -s "${cli_archives[0]}.sha256"
               ;;
             windows-x64)
-              require_one 'native Windows package' target/desktop-nsh/OpenBitFun-nsh_*-windows.zip
+              require_one 'Windows Installer' target/desktop-nsh/OpenBitFun-nsh_*-windows-installer.exe
               ;;
             *)
               echo "Unsupported package platform: ${{ matrix.platform }}" >&2
@@ -572,7 +582,7 @@ jobs:
             target/*/release/bundle/dmg
             target/*/release/bundle/macos/OpenBitFun-nsh_*.app.tar.gz
             target/*/release/bundle/macos/OpenBitFun-nsh_*.app.tar.gz.sig
-            target/desktop-nsh/OpenBitFun-nsh_*-windows.zip
+            target/desktop-nsh/OpenBitFun-nsh_*-windows-installer.exe
             target/desktop-nsh/OpenBitFun-nsh_*-linux.tar.gz
             openbitfun-cli-*-apple-darwin.tar.gz
             openbitfun-cli-*-apple-darwin.tar.gz.sha256

@@ -276,7 +276,7 @@ jobs:
           mapfile -t assets < <(
             find release-assets -type f -not -path '*.app/*' \
               \( -name '*.dmg' -o -name 'OpenBitFun-nsh_*.app.tar.gz' \
-                 -o -name 'OpenBitFun-nsh_*-windows.zip' \
+                 -o -name 'OpenBitFun-nsh_*-windows-installer.exe' \
                  -o -name 'OpenBitFun-nsh_*-linux.tar.gz' \) | sort
           )
           if [[ "${#assets[@]}" -eq 0 ]]; then
@@ -307,7 +307,12 @@ jobs:
           files: |
             release-assets/**/*.dmg
             release-assets/**/*.dmg.sig
-            release-assets/**/OpenBitFun-nsh_*
+            release-assets/**/OpenBitFun-nsh_*.app.tar.gz
+            release-assets/**/OpenBitFun-nsh_*.app.tar.gz.sig
+            release-assets/**/OpenBitFun-nsh_*-windows-installer.exe
+            release-assets/**/OpenBitFun-nsh_*-windows-installer.exe.sig
+            release-assets/**/OpenBitFun-nsh_*-linux.tar.gz
+            release-assets/**/OpenBitFun-nsh_*-linux.tar.gz.sig
             release-assets/minisign.pub
             release-assets/**/openbitfun-cli-*-apple-darwin.tar.gz
             release-assets/**/openbitfun-cli-*-apple-darwin.tar.gz.sha256

@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Packages the native NSH desktop app for Windows:
 //   - `target/desktop-nsh/windows/<Name>/`
-//   - `target/desktop-nsh/<Name>-nsh_<version>_<arch>-windows.zip`
 //   - `target/desktop-nsh/<Name>-nsh_<version>_<arch>-windows-installer.exe`
 // (`OpenBitFun` for the default product).
 //
@@ -58,6 +57,12 @@ if (process.platform !== "win32" && !crossTarget) {
   process.exit(1);
 }
 
+const buildInstaller = !options.noInstaller && process.platform === "win32";
+const isccPath = buildInstaller ? findIscc() : null;
+if (buildInstaller && !isccPath) {
+  throw new Error("Inno Setup 6 (ISCC.exe) is required. Install it or set ISCC_PATH.");
+}
+
 const outDir = join(root, "target/desktop-nsh");
 const nshOut = join(outDir, "nsh-release");
 const webOut = join(outDir, "web-release");
@@ -91,49 +96,22 @@ copyResources(
 
 const arch = (options.target ?? process.arch).includes("aarch64") || process.arch === "arm64" ? "arm64" : "x64";
 writePackageInfo(app, { ...options, identity, version: pkg.version, inBundle: true, executable });
-const archive = join(outDir, `${appName}-nsh_${pkg.version}_${arch}-windows.zip`);
-rmSync(archive, { force: true });
-if (!options.noArchive) {
-  if (process.platform === "win32") {
-    run("powershell.exe", [
-      "-NoProfile",
-      "-Command",
-      `Compress-Archive -Path '${app}' -DestinationPath '${archive}'`,
-    ]);
-  } else {
-    run("zip", ["-qr", archive, appName], { cwd: join(outDir, "windows") });
-  }
+console.log(`packaged ${app}`);
+if (buildInstaller) {
+  const installer = buildWindowsInstaller({
+    sourceDir: app,
+    outputDir: outDir,
+    identity,
+    version: pkg.version,
+    arch,
+    executable,
+    iconPath: existsSync(icon) ? icon : undefined,
+    isccPath,
+    run,
+  });
+  if (!installer.built) throw new Error(`Cannot build Windows installer: ${installer.reason}`);
+  console.log(`installer ${installer.outputPath}`);
 }
-
-let installer = null;
-if (!options.noInstaller && process.platform === "win32") {
-  const isccPath = findIscc();
-  if (isccPath) {
-    const result = buildWindowsInstaller({
-      sourceDir: app,
-      outputDir: outDir,
-      identity,
-      version: pkg.version,
-      arch,
-      executable,
-      iconPath: existsSync(icon) ? icon : undefined,
-      isccPath,
-      run,
-    });
-    installer = result.outputPath;
-  } else {
-    console.warn(
-      "[desktop-package] Inno Setup 6 (ISCC.exe) not found; skipping Windows installer. "
-        + "Install via `winget install JRSoftware.InnoSetup` or set ISCC_PATH.",
-    );
-  }
-}
-
-console.log(
-  installer
-    ? `packaged ${app}\narchive ${archive}\ninstaller ${installer}`
-    : `packaged ${app}\narchive ${archive}`,
-);
 if (!options.skipBuild) {
   runDesktopTargetGc({ profile: options.profileDir, target: options.target, productEnv });
 }

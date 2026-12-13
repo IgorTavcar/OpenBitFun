@@ -128,3 +128,25 @@ pub(crate) fn handoff_portable_update(
 ) -> Result<PortableHandoff, String> {
     windows::handoff(path, version, receipt).map_err(|error| error.to_string())
 }
+
+#[cfg(windows)]
+pub(crate) fn windows_setup_managed() -> Result<bool, String> {
+    let runner = std::env::current_exe().map_err(|error| error.to_string())?;
+    let target = runner.parent().ok_or("Missing installation directory")?;
+    portable::is_setup_managed(target).map_err(|error| error.to_string())
+}
+
+#[cfg(windows)]
+pub(crate) fn validate_windows_setup(path: &std::path::Path) -> Result<(), String> {
+    windows::validate_setup(path).map_err(|error| error.to_string())
+}
+
+#[cfg(windows)]
+pub(crate) fn handoff_windows_setup_update(
+    path: &std::path::Path,
+    record: &crate::api::update_api::PendingUpdateRecord,
+    pubkey: &str,
+    receipt: &std::path::Path,
+) -> Result<PortableHandoff, String> {
+    windows::handoff_setup(path, record, pubkey, receipt)
+}

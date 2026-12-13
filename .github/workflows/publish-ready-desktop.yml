@@ -98,10 +98,10 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends minisign
-          # Windows and Linux ship the native app as manual downloads only:
-          # there is no updater artifact to collect for them.
+          # This partial release offers manual downloads until the complete
+          # release can publish the updater feed.
           mapfile -t packages < <(find release-assets -type f \( \
-            -name "OpenBitFun-nsh_${RELEASE_VERSION}_*-windows.zip" -o \
+            -name "OpenBitFun-nsh_${RELEASE_VERSION}_*-windows-installer.exe" -o \
             -name "OpenBitFun-nsh_${RELEASE_VERSION}_*-linux.tar.gz" \) | sort)
           test "${#packages[@]}" -eq 3
           bash scripts/sign-release-assets.sh "${packages[@]}"
@@ -120,7 +120,7 @@ jobs:
           # Verify existing producer signatures as well as the freshly signed files.
           for asset in release-upload-assets/*; do
             case "$asset" in
-              *.zip|*.tar.gz|*.sha256|*/relay-image.json)
+              *.exe|*.tar.gz|*.sha256|*/relay-image.json)
                 test -s "$asset.sig"
                 base64 -d < "$asset.sig" > verify.minisig
                 minisign -Vm "$asset" -p release-upload-assets/minisign.pub -x verify.minisig

@@ -88,7 +88,6 @@ export function parseArgs(argv = process.argv.slice(2)) {
     skipBuild: forwardArgs.includes("--skip-build"),
     updaterArchive: forwardArgs.includes("--updater-archive"),
     noInstaller: forwardArgs.includes("--no-installer"),
-    noArchive: forwardArgs.includes("--no-archive"),
     profileDir: profile === "dev" ? "debug" : profile,
     productConfig,
   };

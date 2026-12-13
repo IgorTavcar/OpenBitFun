@@ -152,13 +152,8 @@ pub(super) fn stage(
         ));
     }
     #[cfg(windows)]
-    for entry in fs::read_dir(target)? {
-        let filename = entry?.file_name().to_string_lossy().to_ascii_lowercase();
-        if filename.starts_with("unins") && filename.ends_with(".dat") {
-            return Err(invalid(
-                "This application is managed by its setup program; use the installer to update it",
-            ));
-        }
+    if is_setup_managed(target)? {
+        return Err(invalid("This application is managed by its setup program"));
     }
     let data_dir = openbitfun_core::infrastructure::get_path_manager_arc().user_data_dir();
     if data_dir.starts_with(target)
@@ -210,9 +205,33 @@ pub(super) fn stage(
     Ok((stage, lock, target.into(), staged))
 }
 
+#[cfg(any(windows, test))]
+pub(super) fn is_setup_managed(target: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(target)? {
+        let entry = entry?;
+        let filename = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if filename.starts_with("unins")
+            && filename.ends_with(".dat")
+            && entry.file_type()?.is_file()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_installer_payloads_with_an_uninstall_record_are_setup_managed() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("openbitfun-desktop.exe"), b"").unwrap();
+        assert!(!is_setup_managed(dir.path()).unwrap());
+        fs::write(dir.path().join("UNINS000.DAT"), b"").unwrap();
+        assert!(is_setup_managed(dir.path()).unwrap());
+    }
 
     #[test]
     fn portable_paths_are_confined_to_one_product_tree() {

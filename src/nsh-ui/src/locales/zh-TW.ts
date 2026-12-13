@@ -3245,6 +3245,8 @@ export const zhTWMessages: Record<MessageKey, string> = {
   "shell.updates.upToDate": "OpenBitFun {{version}} 已是最新版本",
   "shell.updates.available": "有可用更新 {{version}}",
   "shell.updates.download": "下載更新 {{version}}",
+  "shell.updates.restartMessage": "重新啟動 OpenBitFun 以安裝已下載的更新。",
+  "shell.updates.later": "稍後",
   "shell.updates.downloading": "正在下載更新…",
   "shell.updates.verifying": "正在驗證更新…",
   "shell.updates.readyVersion": "更新 {{version}} 已可安裝",
