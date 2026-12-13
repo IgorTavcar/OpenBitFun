@@ -37,6 +37,15 @@ for (const [platform, entry] of Object.entries(manifest.platforms)) {
   if (!entry.signature || typeof entry.signature !== 'string') {
     fail(`Missing signature for ${platform}`);
   }
+  if (entry.setup !== undefined) {
+    const setup = entry.setup;
+    if (!/^windows-(aarch64|x86_64)-nsh$/.test(platform) ||
+        typeof setup?.url !== 'string' || !setup.url.endsWith('-windows-installer.exe') ||
+        typeof setup.signature !== 'string' || !setup.signature ||
+        setup.url.slice(0, setup.url.lastIndexOf('/')) !== entry.url.slice(0, entry.url.lastIndexOf('/'))) {
+      fail(`Invalid signed Windows setup entry for ${platform}`);
+    }
+  }
 }
 
 for (const platform of bridgePlatforms) {
@@ -88,6 +97,7 @@ for (const [platform, entry] of Object.entries(manualInstallers)) {
 if (checkUrls) {
   for (const [platform, entry] of Object.entries(manifest.platforms)) {
     await assertUrlAvailable(platform, entry.url);
+    if (entry.setup) await assertUrlAvailable(`${platform} setup`, entry.setup.url);
   }
   for (const [platform, entry] of Object.entries(manualInstallers)) {
     await assertUrlAvailable(`manual installer ${platform}`, entry.url);
