@@ -56,7 +56,7 @@ pub(crate) fn start_automatic_updates(host: &Arc<NativeHost>) {
                 delay = Duration::from_secs(60);
                 continue;
             }
-            delay = match check_and_stage_automatic_update(&host).await {
+            delay = match check_automatic_update(&host).await {
                 Ok(true) => Duration::from_secs(6 * 60 * 60),
                 Ok(false) => Duration::from_secs(60),
                 Err(error) => {
@@ -68,7 +68,7 @@ pub(crate) fn start_automatic_updates(host: &Arc<NativeHost>) {
     });
 }
 
-async fn check_and_stage_automatic_update(host: &NativeHost) -> Result<bool, String> {
+async fn check_automatic_update(host: &NativeHost) -> Result<bool, String> {
     let state = host.command_state::<crate::api::app_state::AppState>("automatic update")?;
     let enabled: bool = state
         .config_service
@@ -78,14 +78,8 @@ async fn check_and_stage_automatic_update(host: &NativeHost) -> Result<bool, Str
     if !enabled {
         return Ok(false);
     }
-    let release = latest_release(&http_client()?).await?;
-    let Some(release) = release.filter(|release| release.platform.is_some()) else {
-        return Ok(true);
-    };
-    let request = update_api::DownloadUpdateRequest {
-        expected_version: Some(release.version.to_string()),
-    };
-    download(host, request, Some(release)).await?;
+    discover_update().await?;
+    let _ = host.emit("update://availability", Value::Null);
     Ok(true)
 }
 
@@ -230,7 +224,7 @@ async fn latest_release(client: &reqwest::Client) -> Result<Option<Release>, Str
     Err(format!("Could not reach the update service: {last_error}"))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CheckResponse {
     update_available: bool,
@@ -259,6 +253,45 @@ fn check_response(release: Option<&Release>) -> CheckResponse {
     }
 }
 
+static AVAILABLE_UPDATE: std::sync::Mutex<Option<CheckResponse>> = std::sync::Mutex::new(None);
+
+async fn discover_update() -> Result<CheckResponse, String> {
+    static CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _check = CHECK.lock().await;
+    let release = latest_release(&http_client()?).await?;
+    if let Some(release) = release
+        .as_ref()
+        .filter(|release| release.platform.is_none())
+    {
+        log::info!(
+            "A newer release has no native desktop package yet: version={}, platform={}",
+            release.version,
+            platform_key()
+        );
+    }
+    let response = check_response(release.as_ref());
+    *AVAILABLE_UPDATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) =
+        response.update_available.then(|| response.clone());
+    Ok(response)
+}
+
+fn available_after(
+    available: Option<CheckResponse>,
+    pending: Option<&str>,
+) -> Option<CheckResponse> {
+    let available = available?;
+    let latest = semver::Version::parse(available.latest_version.as_deref()?).ok()?;
+    if pending
+        .and_then(|version| semver::Version::parse(version).ok())
+        .is_some_and(|version| version >= latest)
+    {
+        return None;
+    }
+    Some(available)
+}
+
 pub(in crate::backend_protocol) fn check_for_updates(
     host: &Arc<NativeHost>,
     args: Value,
@@ -268,18 +301,7 @@ pub(in crate::backend_protocol) fn check_for_updates(
         if release_pubkey().is_none() {
             return Err(NO_RELEASE_KEY.to_string());
         }
-        let release = latest_release(&http_client()?).await?;
-        if let Some(release) = release
-            .as_ref()
-            .filter(|release| release.platform.is_none())
-        {
-            log::info!(
-                "A newer release has no native desktop package yet: version={}, platform={}",
-                release.version,
-                platform_key()
-            );
-        }
-        serde_json::to_value(check_response(release.as_ref())).map_err(|error| error.to_string())
+        serde_json::to_value(discover_update().await?).map_err(|error| error.to_string())
     })
 }
 
@@ -317,7 +339,15 @@ pub(in crate::backend_protocol) fn get_pending_update(
         .await
         .map_err(|error| error.to_string())??;
         if request.include_download {
-            Ok(json!({ "pending": pending, "download": null }))
+            let available = AVAILABLE_UPDATE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let available = available_after(
+                available,
+                pending.as_ref().map(|record| record.version.as_str()),
+            );
+            Ok(json!({ "pending": pending, "download": null, "available": available }))
         } else {
             serde_json::to_value(pending).map_err(|error| error.to_string())
         }
@@ -380,27 +410,20 @@ impl Drop for DownloadActivity<'_> {
 async fn download(
     host: &NativeHost,
     request: update_api::DownloadUpdateRequest,
-    checked: Option<Release>,
 ) -> Result<update_api::PendingUpdateResponse, String> {
     let current = current_version()?;
     if !local_update_supported() {
         return Err(UNSUPPORTED_IN_PLACE_UPDATE.to_string());
     }
     let pubkey = release_pubkey().ok_or_else(|| NO_RELEASE_KEY.to_string())?;
-    let automatic = checked.is_some();
     let _operation = UPDATE.get_or_init(Default::default).lock().await;
     let dir = cache_dir()?;
     // A second request may have waited for the first download to finish.
     // Reuse the staged version even if the feed advances or goes offline.
-    let expected = checked
-        .as_ref()
-        .map(|release| release.version.clone())
-        .or_else(|| {
-            request
-                .expected_version
-                .as_deref()
-                .and_then(|value| semver::Version::parse(value).ok())
-        });
+    let expected = request
+        .expected_version
+        .as_deref()
+        .and_then(|value| semver::Version::parse(value).ok());
     let cached = tokio::task::spawn_blocking({
         let dir = dir.clone();
         move || {
@@ -411,37 +434,23 @@ async fn download(
                 package_kind(),
             )?;
             if let Some(record) = &record {
-                if !automatic {
-                    update_api::verify_package_file(
-                        &dir.join(record.package_name()?),
-                        record,
-                        pubkey,
-                    )?;
-                }
+                update_api::verify_package_file(&dir.join(record.package_name()?), record, pubkey)?;
             }
             Ok::<_, String>(record)
         }
     })
     .await
     .map_err(|error| error.to_string())?;
-    // An automatic check preserves an unreadable record. A manual retry can
-    // replace it after verifying a fresh download.
-    let cached = if automatic {
-        cached?
-    } else {
-        cached.ok().flatten()
-    };
+    // A requested download replaces an unreadable record only after verification.
+    let cached = cached.ok().flatten();
     if let (Some(record), Some(expected)) = (&cached, &expected) {
         if staged_version_satisfies(record, expected) {
             return Ok(record.response());
         }
     }
-    let release = match checked {
-        Some(release) => release,
-        None => latest_release(&http_client()?)
-            .await?
-            .ok_or_else(|| "No update available".to_string())?,
-    };
+    let release = latest_release(&http_client()?)
+        .await?
+        .ok_or_else(|| "No update available".to_string())?;
     let version = release.version.to_string();
     request.validate_version(&version)?;
     if let Some(record) = cached {
@@ -663,7 +672,7 @@ pub(in crate::backend_protocol) fn download_update(
     Box::pin(async move {
         let request: update_api::DownloadUpdateRequest =
             arg_or_default(&args, "request", "download_update")?;
-        let response = download(host, request, None).await?;
+        let response = download(host, request).await?;
         serde_json::to_value(response).map_err(|error| error.to_string())
     })
 }
@@ -823,6 +832,22 @@ mod tests {
             serde_json::to_value(check_response(None)).unwrap()["updateAvailable"],
             false
         );
+    }
+
+    #[test]
+    fn a_newer_discovery_takes_precedence_over_a_staged_update() {
+        let release = release_from_manifest(
+            manifest("2.0.0-beta.10", json!({
+                "darwin-aarch64-nsh": { "url": "https://example.test/update.tar.gz", "signature": "s" },
+            })),
+            &semver::Version::parse("2.0.0-beta.8").unwrap(),
+            "darwin-aarch64-nsh",
+        ).unwrap().unwrap();
+        let available = check_response(Some(&release));
+        assert!(available_after(Some(available.clone()), None).is_some());
+        assert!(available_after(Some(available.clone()), Some("2.0.0-beta.9")).is_some());
+        assert!(available_after(Some(available.clone()), Some("2.0.0-beta.10")).is_none());
+        assert!(available_after(Some(available), Some("2.0.0-beta.11")).is_none());
     }
 
     #[test]

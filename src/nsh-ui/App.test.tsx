@@ -4598,7 +4598,7 @@ test("About dialog transitions cleanly from check to available, download progres
   await app.waitFor("id:about-update-panel >> text:Ready to install");
   await app.waitFor("id:about-update-panel >> text:1.5.0");
 
-  await app.press("id:about-update-action");
+  await app.press("label:app-update-restart-confirm");
   await app.waitUntil(() => installedVersion === "1.5.0");
 });
 
@@ -4631,16 +4631,14 @@ test("the account menu checks for updates, offers the download and then the rest
   await app.waitFor("label:Update 1.5.0 available", { state: "gone" });
   await app.press("label:account-row");
   await app.press("Download update 1.5.0");
-  await app.waitFor("Update 1.5.0 is ready to install");
-  await app.press("label:Update 1.5.0 is ready to install >> id:toast-dismiss");
-  await app.waitFor("label:Update 1.5.0 is ready to install", { state: "gone" });
-  // A ready update puts one accent dot on the avatar and "Restart to update" in the menu; no banner.
-  await app.waitFor("label:account-update-ready");
+  await app.waitFor("label:app-update-restart-prompt");
+  await app.press("label:app-update-restart-later");
+  await app.waitFor("label:account-update-restart");
   await app.press("label:account-row");
   await app.waitFor("Restart to update");
 });
 
-test("an automatic update shows download progress and offers restart without a second download", async () => {
+test("a background download from an older host still shows progress and asks before restarting", async () => {
   const backend = createBackend();
   const native = nativeWindowHandlers(backend, "windows");
   let version: string | null = null;
@@ -4702,10 +4700,84 @@ test("an automatic update shows download progress and offers restart without a s
   });
   await app.waitFor("Update 2.0.1 is ready to install");
   await app.waitFor("id:app-update-progress", { state: "gone" });
-  await app.press("label:Update 2.0.1 is ready to install >> id:toast-dismiss");
-  await app.waitFor("label:account-update-ready");
+  await app.press("label:app-update-restart-later");
+  await app.waitFor("label:account-update-restart");
   await app.press("label:account-row");
   await app.waitFor("Restart to update");
+});
+
+test("automatic update discovery offers downloads and supersedes a postponed restart", async () => {
+  const backend = createBackend();
+  const native = nativeWindowHandlers(backend, "macos");
+  let available: string | null = null;
+  let pending: string | null = null;
+  let finishDownload: (() => void) | undefined;
+  const downloads: string[] = [];
+  const installs: string[] = [];
+  const app = await open("./App.tsx", {
+    ...DESKTOP,
+    host: { handlers: {
+      ...native.handlers,
+      "openbitfun.invoke": (data: unknown) => {
+        const args = (data ?? {}) as { action?: string; request?: { expectedVersion?: string; version?: string } };
+        if (args.action === "get_pending_update") {
+          return { ok: true, value: {
+            download: null,
+            pending: pending ? { version: pending } : null,
+            available: available ? { latestVersion: available } : null,
+          } };
+        }
+        if (args.action === "download_update" && args.request?.expectedVersion) {
+          const version = args.request.expectedVersion;
+          downloads.push(version);
+          return new Promise(resolve => {
+            finishDownload = () => {
+              pending = version;
+              available = null;
+              resolve({ ok: true, value: { version } });
+            };
+          });
+        }
+        if (args.action === "install_pending_update" && args.request?.version) {
+          installs.push(args.request.version);
+          return { ok: true, value: null };
+        }
+        return backend.handlers["openbitfun.invoke"](data);
+      },
+    } },
+  });
+  await app.waitFor("label:account-row");
+
+  const discover = async (version: string) => {
+    available = version;
+    await app.host.send("openbitfun.event", { event: "update://availability", payload: null });
+    await app.waitFor("label:account-update-download");
+  };
+  const download = async (count: number) => {
+    const click = app.press("label:account-update-download");
+    await app.waitUntil(() => downloads.length === count);
+    await app.waitFor("id:app-update-progress");
+    finishDownload?.();
+    await click;
+    await app.waitFor("label:app-update-restart-prompt");
+  };
+
+  await discover("2.0.1");
+  expect(downloads).toEqual([]);
+  await download(1);
+  await app.press("label:app-update-restart-later");
+  await app.waitFor("label:account-update-restart");
+  await app.press("label:account-update-restart");
+  await app.waitFor("label:app-update-restart-prompt");
+  await app.press("label:app-update-restart-later");
+  expect(installs).toEqual([]);
+
+  await discover("2.0.2");
+  await app.waitFor("label:account-update-restart", { state: "gone" });
+  expect(downloads).toEqual(["2.0.1"]);
+  await download(2);
+  await app.press("label:app-update-restart-confirm");
+  await app.waitUntil(() => installs[0] === "2.0.2");
 });
 
 test("the local updater restores an in-flight download and offers retry on failure", async () => {
