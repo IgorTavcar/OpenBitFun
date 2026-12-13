@@ -40,6 +40,12 @@ pub use events::{
 /// The protocol version this crate speaks.
 pub const OBP_PROTOCOL_VERSION: u32 = 1;
 
+/// Maximum single WebSocket message and frame payload size on OBP connections
+/// (both directions, client and server). Keeping `max_frame_size` aligned with
+/// `max_message_size` prevents tungstenite's 16 MiB default single-frame limit
+/// from prematurely terminating connections on 16-32 MiB messages.
+pub const OBP_MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+
 /// The error-text prefix of a command a host does not run (registered
 /// nowhere, retired, or not available on this kind of host). The server types
 /// such errors `data.kind = "unsupported"`; UIs degrade on it.

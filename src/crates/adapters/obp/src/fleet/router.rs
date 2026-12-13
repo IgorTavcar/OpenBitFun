@@ -48,6 +48,10 @@ pub const FLEET_ROUTER_COMMANDS: &[&str] = &[
     "fleet_prompts",
 ];
 
+/// Callback fired when a forwarded call fails on the link, so the sync layer
+/// can reconcile the device's health promptly instead of waiting for anti-entropy.
+pub type OnLinkFailedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Serves the fleet verbs of one host.
 pub struct FleetRouter {
     backend: Arc<dyn FleetBackend>,
@@ -57,6 +61,7 @@ pub struct FleetRouter {
     /// device is never dialed, and a call aimed at one is refused as
     /// `fleet_device_offline: <id> (device_network_off)`.
     local_only: bool,
+    on_link_failed: Option<OnLinkFailedHook>,
 }
 
 /// The `fleet_device_offline` reason while this host's device network is
@@ -96,6 +101,24 @@ impl FleetRouter {
             index,
             peers,
             local_only: false,
+            on_link_failed: None,
+        })
+    }
+
+    /// Same as [`Self::new`], plus a hook fired whenever a forwarded call fails
+    /// on the link so replication can probe/recover promptly.
+    pub fn with_on_link_failed(
+        backend: Arc<dyn FleetBackend>,
+        index: Arc<FleetIndex>,
+        peers: Arc<dyn FleetPeerTransport>,
+        on_link_failed: OnLinkFailedHook,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            backend,
+            index,
+            peers,
+            local_only: false,
+            on_link_failed: Some(on_link_failed),
         })
     }
 
@@ -112,6 +135,7 @@ impl FleetRouter {
             index,
             peers,
             local_only: true,
+            on_link_failed: None,
         })
     }
 
@@ -237,17 +261,29 @@ impl FleetRouter {
                     // The owner's own errors pass through unchanged.
                     Err(error) if !error.is_transport() => Err(error),
                     Err(error) => {
-                        log::info!(
-                            "Fleet forward failed on the link: target={}, command={}",
+                        log::warn!(
+                            "Fleet forward failed on the link: target={}, command={}, error={}",
                             target,
-                            request.command
+                            request.command,
+                            error.message
                         );
                         self.index.mark_link_failed(&target, &error.message);
+                        if let Some(hook) = &self.on_link_failed {
+                            hook(&target);
+                        }
                         let refusal = FleetCallRefusal::DeviceOffline {
-                            device_id: target,
+                            device_id: target.clone(),
                             reason: "link_failed",
                         };
-                        Err(FleetCallError::refusal(refusal.prefix(), refusal.message()))
+                        let mut refusal_err =
+                            FleetCallError::refusal(refusal.prefix(), refusal.message());
+                        refusal_err.data = Some(serde_json::json!({
+                            "kind": refusal.prefix(),
+                            "deviceId": target,
+                            "reason": "link_failed",
+                            "detail": error.message,
+                        }));
+                        Err(refusal_err)
                     }
                 }
             }

@@ -554,6 +554,22 @@ pub struct ReadFileContentRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ReadFileChunkRequest {
+    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
+    pub workspace_id: Option<String>,
+    #[serde(rename = "filePath", alias = "path")]
+    pub file_path: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default, rename = "expectedRevision", alias = "expected_revision")]
+    pub expected_revision: Option<String>,
+    #[serde(default, rename = "remoteConnectionId", alias = "remote_connection_id")]
+    pub remote_connection_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportAgentCompanionPetPackageRequest {
     #[serde(default)]
@@ -2681,6 +2697,26 @@ pub async fn read_file_content(
         &request.file_path,
         request.encoding.as_deref(),
         request.text_encoding,
+        request.remote_connection_id.as_deref(),
+        request.workspace_id.as_deref(),
+    )
+    .await
+}
+
+// @backend-command
+pub async fn read_file_chunk(
+    state: State<'_, AppState>,
+    request: ReadFileChunkRequest,
+) -> Result<openbitfun_core::service::filesystem::path_operations::ReadFileChunkResult, String> {
+    let limit = request.limit.unwrap_or(
+        openbitfun_core::service::filesystem::path_operations::MAX_READ_FILE_CHUNK_BYTES,
+    );
+    super::path_target::read_file_chunk_target(
+        &state,
+        &request.file_path,
+        request.offset,
+        limit,
+        request.expected_revision.as_deref(),
         request.remote_connection_id.as_deref(),
         request.workspace_id.as_deref(),
     )

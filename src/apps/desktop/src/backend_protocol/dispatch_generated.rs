@@ -507,6 +507,7 @@ pub const NATIVE_COMMANDS: &[(&str, NativeCommandSupport)] = &[
     ("quit_app", NativeCommandSupport::Adapter),
     ("read_background_command_output", NativeCommandSupport::Native),
     ("read_bundled_renderer_asset", NativeCommandSupport::Native),
+    ("read_file_chunk", NativeCommandSupport::Native),
     ("read_file_content", NativeCommandSupport::Native),
     ("read_mcp_resource", NativeCommandSupport::Native),
     ("record_voice_exchange", NativeCommandSupport::Native),
@@ -1255,6 +1256,7 @@ pub(super) fn dispatch<'a>(
         "quit_app" => super::native_commands::quit_app(host, args),
         "read_background_command_output" => command_read_background_command_output(host, args),
         "read_bundled_renderer_asset" => command_read_bundled_renderer_asset(host, args),
+        "read_file_chunk" => command_read_file_chunk(host, args),
         "read_file_content" => command_read_file_content(host, args),
         "read_mcp_resource" => command_read_mcp_resource(host, args),
         "record_voice_exchange" => command_record_voice_exchange(host, args),
@@ -6436,6 +6438,17 @@ fn command_read_bundled_renderer_asset(host: &Arc<NativeHost>, args: Value) -> D
     Box::pin(async move {
         let result = crate::backend_protocol::ws::read_bundled_renderer_asset(
             arg(&args, "request", "read_bundled_renderer_asset")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_read_file_chunk(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::read_file_chunk(
+            host.command_state("read_file_chunk")?,
+            arg(&args, "request", "read_file_chunk")?,
         ).await;
         CommandResponse(result).finish()
     })

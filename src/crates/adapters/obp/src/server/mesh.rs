@@ -701,36 +701,36 @@ pub(super) async fn account_device_upgrade(
         scope.wire_name()
     );
     let served = Arc::clone(&server);
-    let mut response =
-        upgrade
-            .max_message_size(32 * 1024 * 1024)
-            .on_upgrade(move |socket| async move {
-                let (id, stop) = served.register_connection(scope.clone());
-                struct UnregisterGuard {
-                    server: Arc<ObpServer>,
-                    id: u64,
+    let mut response = upgrade
+        .max_message_size(crate::OBP_MAX_MESSAGE_BYTES)
+        .max_frame_size(crate::OBP_MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| async move {
+            let (id, stop) = served.register_connection(scope.clone());
+            struct UnregisterGuard {
+                server: Arc<ObpServer>,
+                id: u64,
+            }
+            impl Drop for UnregisterGuard {
+                fn drop(&mut self) {
+                    self.server.unregister_connection(self.id);
                 }
-                impl Drop for UnregisterGuard {
-                    fn drop(&mut self) {
-                        self.server.unregister_connection(self.id);
-                    }
-                }
-                let _guard = UnregisterGuard {
-                    server: Arc::clone(&served),
-                    id,
-                };
-                let context = ConnectionContext {
-                    backend: Arc::clone(&served.backend),
-                    scope,
-                    instance_id: served.instance_id.clone(),
-                    registry_digest: served.registry_digest.clone(),
-                    limits: served.options.limits.clone(),
-                    ui_bundle_id: served.ui_bundle.cached_bundle_id(),
-                    fleet_clients: Arc::clone(&served.fleet_clients),
-                    stop,
-                };
-                connection::serve(socket, context).await;
-            });
+            }
+            let _guard = UnregisterGuard {
+                server: Arc::clone(&served),
+                id,
+            };
+            let context = ConnectionContext {
+                backend: Arc::clone(&served.backend),
+                scope,
+                instance_id: served.instance_id.clone(),
+                registry_digest: served.registry_digest.clone(),
+                limits: served.options.limits.clone(),
+                ui_bundle_id: served.ui_bundle.cached_bundle_id(),
+                fleet_clients: Arc::clone(&served.fleet_clients),
+                stop,
+            };
+            connection::serve(socket, context).await;
+        });
     if let Ok(value) = HeaderValue::from_str(&server_proof) {
         response
             .headers_mut()

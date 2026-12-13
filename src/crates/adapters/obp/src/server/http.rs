@@ -27,7 +27,7 @@ use super::store::secrets_equal;
 use super::{ObpServer, OBP_PROTOCOL_VERSION};
 
 /// Largest inbound message (a call carrying an attachment).
-const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = crate::OBP_MAX_MESSAGE_BYTES;
 
 /// The page's Content-Security-Policy. NSH 0.8+'s web runtime needs
 /// `script-src 'self' 'wasm-unsafe-eval' blob: 'unsafe-inline'` (it injects an
@@ -471,6 +471,7 @@ async fn upgrade(
     let via_mesh = matches!(state.kind, ListenerKind::Mesh { .. });
     upgrade
         .max_message_size(MAX_MESSAGE_BYTES)
+        .max_frame_size(MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let (id, stop) = server.register_connection_via(scope.clone(), via_mesh);
             struct UnregisterGuard {

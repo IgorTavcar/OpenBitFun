@@ -6,7 +6,7 @@
 //! browsing workspaces/models/sessions/prompts, creating/driving/waiting on
 //! sessions, answering prompts, and pulling workspace files back to this host.
 
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,16 @@ const DEFAULT_READ_FILE_MAX_CHARS: usize = 32_000;
 const MAX_TURN_ASSISTANT_CHARS: usize = 6_000;
 const MAX_TOOL_CALLS_PER_TURN: usize = 24;
 const PUSH_FILE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const PULL_FILE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum file size allowed on the legacy single-RPC `read_file_content` pull
+/// fallback (10 MiB raw -> ~13.3 MiB base64, safely below legacy 16 MiB OBP
+/// single-frame limits so an unupgraded peer never tears down the mesh link).
+const LEGACY_SINGLE_RPC_PULL_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const TRANSFER_CHUNK_MAX_RETRIES: usize = 3;
+#[cfg(not(test))]
+const TRANSFER_CHUNK_RETRY_BACKOFFS_MS: [u64; TRANSFER_CHUNK_MAX_RETRIES] = [500, 1500, 3000];
+#[cfg(test)]
+const TRANSFER_CHUNK_RETRY_BACKOFFS_MS: [u64; TRANSFER_CHUNK_MAX_RETRIES] = [1, 1, 1];
 
 /// Host adapter supplied by Desktop or CLI to the shared Fleet control executor.
 #[async_trait]
@@ -206,11 +216,18 @@ fn resolve_target_device(
         [device] => {
             let current = is_local_device(device, local_device_id);
             if require_online && !current && device.state != FleetDeviceState::Online {
+                let detail = device
+                    .state_reason
+                    .as_deref()
+                    .filter(|reason| !reason.trim().is_empty())
+                    .map(|reason| format!(" ({reason})"))
+                    .unwrap_or_default();
                 bail!(
-                    "Fleet device '{}' ({}) is {:?}; no local fallback was attempted",
+                    "Fleet device '{}' ({}) is {:?}{}; no local fallback was attempted",
                     device.name,
                     device.device_id,
-                    device.state
+                    device.state,
+                    detail
                 );
             }
             Ok(ResolvedDevice {
@@ -1474,6 +1491,80 @@ fn is_unsupported_command_error(error: &anyhow::Error) -> bool {
         || lower.contains("not implemented")
         || lower.contains("unhandled command")
         || lower.contains("method not found")
+}
+
+fn is_transient_transfer_error(error: &anyhow::Error) -> bool {
+    let lower = error.to_string().to_ascii_lowercase();
+    if lower.contains("response_too_large")
+        || lower.contains("request_too_large")
+        || lower.contains("file_changed")
+        || lower.contains("file_conflict")
+        || lower.contains("device_network_off")
+        || lower.contains("device_unknown")
+        || lower.contains("(device_offline)")
+    {
+        return false;
+    }
+    lower.contains("link_failed")
+        || lower.contains("device_stale")
+        || lower.contains("peer_reconnecting")
+        || lower.contains("peer_unreachable")
+        || lower.contains("the mesh connection")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+}
+
+/// Generates a 64-character lowercase hex transfer id matching
+/// `openbitfun_services_core::workspace_transfer`'s 32-random-byte contract.
+fn new_hex_transfer_id() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+fn stream_file_sha256(path: &Path) -> anyhow::Result<(u64, String)> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("open local source file {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let count = file
+            .read(&mut buf)
+            .with_context(|| format!("read local source file {}", path.display()))?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buf[..count]);
+        total = total
+            .checked_add(count as u64)
+            .ok_or_else(|| anyhow!("Local source file size overflow"))?;
+    }
+    Ok((total, format!("{:x}", hasher.finalize())))
+}
+
+async fn call_chunk_with_retry(
+    host: &dyn FleetControlHost,
+    device_id: &str,
+    command: &str,
+    args: &Value,
+) -> anyhow::Result<Value> {
+    let mut attempt = 0usize;
+    loop {
+        match host.fleet_call(device_id, command, args.clone()).await {
+            Ok(value) => return Ok(value),
+            Err(err)
+                if attempt < TRANSFER_CHUNK_MAX_RETRIES && is_transient_transfer_error(&err) =>
+            {
+                let delay_ms = TRANSFER_CHUNK_RETRY_BACKOFFS_MS[attempt];
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Older 2.0.0 peers wired `execute_tool` with a listing-only `ToolUseContext`
@@ -3546,34 +3637,61 @@ pub async fn execute_fleet_control(
                     }
                     let resolved_remote_path =
                         resolve_remote_workspace_path(resolved_ws_path.as_deref(), &remote_path);
-                    let mut req = json!({
-                        "filePath": resolved_remote_path,
-                        "encoding": "base64",
-                    });
+
+                    // Pre-stat before transferring bytes so directories, missing
+                    // files, and oversized files fail fast with zero wasted payload.
+                    let mut stat_req = json!({ "path": resolved_remote_path });
                     if let Some(ref ws_id) = resolved_ws_id {
-                        req["workspaceId"] = Value::String(ws_id.clone());
+                        stat_req["workspaceId"] = Value::String(ws_id.clone());
                     }
-                    let encoded = host
+                    let pre_stat_size = match host
                         .fleet_call(
                             &resolved.device_id,
-                            "read_file_content",
-                            json!({ "request": req }),
+                            "get_file_metadata",
+                            json!({ "request": stat_req }),
                         )
-                        .await?;
-                    let encoded_str = encoded.as_str().ok_or_else(|| {
-                        anyhow!(
-                            "Source device returned an unexpected payload for base64 read_file_content"
-                        )
-                    })?;
-                    let bytes = base64::engine::general_purpose::STANDARD
-                        .decode(encoded_str)
-                        .context("decode base64 payload from source device")?;
-                    if bytes.len() as u64 > max_bytes {
-                        bail!(
-                            "Pulled file ({} bytes) exceeds maxBytes ({max_bytes} bytes); for very large build artifacts use detached-dispatch:fetch-file",
-                            bytes.len()
-                        );
-                    }
+                        .await
+                    {
+                        Ok(meta) => {
+                            let is_dir = meta
+                                .get("isDir")
+                                .or_else(|| meta.get("isDirectory"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if is_dir {
+                                bail!(
+                                    "Remote path '{}' on '{}' is a directory; pass a file path",
+                                    resolved_remote_path,
+                                    resolved.name
+                                );
+                            }
+                            let is_remote = meta
+                                .get("isRemote")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let is_file = meta.get("isFile").and_then(Value::as_bool);
+                            let is_symlink = meta.get("isSymlink").and_then(Value::as_bool);
+                            if is_remote && is_file == Some(false) && is_symlink == Some(false) {
+                                bail!(
+                                    "Remote file '{}' does not exist on '{}'",
+                                    resolved_remote_path,
+                                    resolved.name
+                                );
+                            }
+                            let size = meta.get("size").and_then(Value::as_u64);
+                            if let Some(reported) = size {
+                                if reported > max_bytes {
+                                    bail!(
+                                        "Remote file ({reported} bytes) exceeds maxBytes ({max_bytes} bytes); pass a larger maxBytes (up to {HARD_MAX_FLEET_PULL_FILE_BYTES}) if intentional"
+                                    );
+                                }
+                            }
+                            size
+                        }
+                        Err(err) if is_unsupported_command_error(&err) => None,
+                        Err(err) => return Err(err),
+                    };
+
                     let parent = dest
                         .parent()
                         .ok_or_else(|| anyhow!("localPath has no parent directory"))?;
@@ -3592,7 +3710,172 @@ pub async fn execute_fleet_control(
                         .write(true)
                         .open(&temp_path)
                         .with_context(|| format!("create staging file {}", temp_path.display()))?;
-                    output.write_all(&bytes)?;
+
+                    let mut offset = 0u64;
+                    let mut expected_revision: Option<String> = None;
+                    let mut total_size: Option<u64> = None;
+                    let mut chunks = 0u64;
+                    let mut hasher = Sha256::new();
+                    let mut use_legacy_fallback = false;
+
+                    loop {
+                        let mut chunk_req = json!({
+                            "filePath": resolved_remote_path,
+                            "offset": offset,
+                            "limit": PULL_FILE_CHUNK_BYTES,
+                        });
+                        if let Some(ref ws_id) = resolved_ws_id {
+                            chunk_req["workspaceId"] = Value::String(ws_id.clone());
+                        }
+                        if let Some(ref rev) = expected_revision {
+                            chunk_req["expectedRevision"] = Value::String(rev.clone());
+                        }
+                        let chunk = match call_chunk_with_retry(
+                            host,
+                            &resolved.device_id,
+                            "read_file_chunk",
+                            &json!({ "request": chunk_req }),
+                        )
+                        .await
+                        {
+                            Ok(chunk) => chunk,
+                            Err(err) if offset == 0 && is_unsupported_command_error(&err) => {
+                                use_legacy_fallback = true;
+                                break;
+                            }
+                            Err(err) => return Err(err),
+                        };
+
+                        let reported_total = chunk
+                            .get("totalSize")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| {
+                                anyhow!("Source device chunk response omitted totalSize")
+                            })?;
+                        if reported_total > max_bytes {
+                            bail!(
+                                "Remote file ({reported_total} bytes) exceeds maxBytes ({max_bytes} bytes); pass a larger maxBytes (up to {HARD_MAX_FLEET_PULL_FILE_BYTES}) if intentional"
+                            );
+                        }
+                        if let Some(prev_total) = total_size {
+                            if reported_total != prev_total {
+                                bail!(
+                                    "Remote file size changed during transfer ({prev_total} -> {reported_total})"
+                                );
+                            }
+                        } else {
+                            total_size = Some(reported_total);
+                        }
+                        let revision = chunk
+                            .get("revision")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .ok_or_else(|| {
+                                anyhow!("Source device chunk response omitted revision")
+                            })?;
+                        match &expected_revision {
+                            None => expected_revision = Some(revision.to_string()),
+                            Some(expected) if expected != revision => {
+                                bail!(
+                                    "Remote file revision changed during transfer; retry after the remote file settles"
+                                );
+                            }
+                            _ => {}
+                        }
+                        let encoded = chunk
+                            .get("contentBase64")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                anyhow!("Source device chunk response omitted contentBase64")
+                            })?;
+                        let decoded = base64::engine::general_purpose::STANDARD
+                            .decode(encoded)
+                            .context("decode base64 chunk payload from source device")?;
+                        let reported_chunk_size = chunk
+                            .get("chunkSize")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(decoded.len() as u64);
+                        if decoded.len() as u64 != reported_chunk_size {
+                            bail!(
+                                "Decoded chunk size ({}) did not match reported chunkSize ({reported_chunk_size})",
+                                decoded.len()
+                            );
+                        }
+                        if reported_total > 0 && decoded.is_empty() && offset < reported_total {
+                            bail!(
+                                "Remote file transfer stalled at offset {offset} of {reported_total}"
+                            );
+                        }
+                        let next_offset = offset
+                            .checked_add(decoded.len() as u64)
+                            .ok_or_else(|| anyhow!("File offset overflow"))?;
+                        if next_offset > reported_total {
+                            bail!(
+                                "Source device returned more bytes than declared totalSize ({reported_total})"
+                            );
+                        }
+                        if !decoded.is_empty() {
+                            output.write_all(&decoded)?;
+                            hasher.update(&decoded);
+                        }
+                        offset = next_offset;
+                        chunks += 1;
+                        let eof = chunk
+                            .get("eof")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(offset >= reported_total);
+                        if eof || offset >= reported_total {
+                            break;
+                        }
+                    }
+
+                    let transport = if use_legacy_fallback {
+                        if let Some(size) = pre_stat_size {
+                            if size > LEGACY_SINGLE_RPC_PULL_MAX_BYTES {
+                                bail!(
+                                    "Remote peer '{}' does not support chunked read_file_chunk yet (file is {size} bytes; legacy single-RPC pull is limited to {LEGACY_SINGLE_RPC_PULL_MAX_BYTES} bytes to protect the OBP link). Upgrade OpenBitFun on '{}' or split the file.",
+                                    resolved.name,
+                                    resolved.name
+                                );
+                            }
+                        }
+                        let mut req = json!({
+                            "filePath": resolved_remote_path,
+                            "encoding": "base64",
+                        });
+                        if let Some(ref ws_id) = resolved_ws_id {
+                            req["workspaceId"] = Value::String(ws_id.clone());
+                        }
+                        let encoded = host
+                            .fleet_call(
+                                &resolved.device_id,
+                                "read_file_content",
+                                json!({ "request": req }),
+                            )
+                            .await?;
+                        let encoded_str = encoded.as_str().ok_or_else(|| {
+                            anyhow!(
+                                "Source device returned an unexpected payload for base64 read_file_content"
+                            )
+                        })?;
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(encoded_str)
+                            .context("decode base64 payload from source device")?;
+                        if bytes.len() as u64 > max_bytes {
+                            bail!(
+                                "Pulled file ({} bytes) exceeds maxBytes ({max_bytes} bytes); pass a larger maxBytes (up to {HARD_MAX_FLEET_PULL_FILE_BYTES}) if intentional",
+                                bytes.len()
+                            );
+                        }
+                        output.write_all(&bytes)?;
+                        hasher.update(&bytes);
+                        offset = bytes.len() as u64;
+                        chunks = 1;
+                        "read_file_content"
+                    } else {
+                        "read_file_chunk"
+                    };
+
                     output.sync_all()?;
                     drop(output);
                     #[cfg(windows)]
@@ -3602,7 +3885,7 @@ pub async fn execute_fleet_control(
                     std::fs::rename(&temp_path, dest)?;
                     temp_guard.commit();
 
-                    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+                    let sha256 = format!("{:x}", hasher.finalize());
                     Ok(json!({
                         "direction": "pull",
                         "deviceId": resolved.device_id,
@@ -3612,8 +3895,10 @@ pub async fn execute_fleet_control(
                         "remotePath": remote_path,
                         "resolvedRemotePath": resolved_remote_path,
                         "localPath": dest.to_string_lossy(),
-                        "size": bytes.len() as u64,
+                        "size": offset,
                         "sha256": sha256,
+                        "transport": transport,
+                        "chunks": chunks,
                     }))
                 }
                 FleetTransferDirection::Push => {
@@ -3631,14 +3916,16 @@ pub async fn execute_fleet_control(
                     }
                     if metadata.len() > max_bytes {
                         bail!(
-                            "Source file ({} bytes) exceeds maxBytes ({max_bytes} bytes)",
+                            "Source file ({} bytes) exceeds maxBytes ({max_bytes} bytes); pass a larger maxBytes (up to {HARD_MAX_FLEET_PULL_FILE_BYTES}) if intentional",
                             metadata.len()
                         );
                     }
-                    let bytes = std::fs::read(src)
-                        .with_context(|| format!("read local source file {}", src.display()))?;
-                    let total_bytes = bytes.len() as u64;
-                    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+                    let (total_bytes, sha256) = stream_file_sha256(src)?;
+                    if total_bytes > max_bytes {
+                        bail!(
+                            "Source file ({total_bytes} bytes) exceeds maxBytes ({max_bytes} bytes); pass a larger maxBytes (up to {HARD_MAX_FLEET_PULL_FILE_BYTES}) if intentional"
+                        );
+                    }
 
                     let (resolved_ws_id, resolved_ws_path) = resolve_workspace_refs(
                         &nav,
@@ -3657,7 +3944,7 @@ pub async fn execute_fleet_control(
                     let resolved_remote_path =
                         resolve_remote_workspace_path(resolved_ws_path.as_deref(), &remote_path);
 
-                    let transfer_id = uuid::Uuid::new_v4().to_string();
+                    let transfer_id = new_hex_transfer_id();
                     let mut begin_req = json!({
                         "action": "begin",
                         "transferId": transfer_id,
@@ -3679,18 +3966,45 @@ pub async fn execute_fleet_control(
                         begin_req["expectedHash"] = Value::String(hash.to_string());
                     }
 
-                    let transport = match host
-                        .fleet_call(
-                            &resolved.device_id,
-                            "workspace_file_upload",
-                            json!({ "request": begin_req }),
-                        )
-                        .await
+                    let transport = match call_chunk_with_retry(
+                        host,
+                        &resolved.device_id,
+                        "workspace_file_upload",
+                        &json!({ "request": begin_req }),
+                    )
+                    .await
                     {
                         Ok(_) => {
+                            let mut file = std::fs::File::open(src).with_context(|| {
+                                format!("open local source file {}", src.display())
+                            })?;
+                            let mut buf = vec![0u8; PUSH_FILE_CHUNK_BYTES];
                             let mut offset = 0u64;
                             let mut upload_err: Option<anyhow::Error> = None;
-                            for chunk in bytes.chunks(PUSH_FILE_CHUNK_BYTES) {
+
+                            while offset < total_bytes {
+                                file.seek(SeekFrom::Start(offset)).with_context(|| {
+                                    format!("seek local source file {}", src.display())
+                                })?;
+                                let remaining = (total_bytes - offset) as usize;
+                                let to_read = remaining.min(PUSH_FILE_CHUNK_BYTES);
+                                let mut filled = 0usize;
+                                while filled < to_read {
+                                    let n = file.read(&mut buf[filled..to_read]).with_context(
+                                        || format!("read local source file {}", src.display()),
+                                    )?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    filled += n;
+                                }
+                                if filled == 0 {
+                                    upload_err = Some(anyhow!(
+                                        "Local source file was truncated during upload at offset {offset} of {total_bytes}"
+                                    ));
+                                    break;
+                                }
+                                let chunk = &buf[..filled];
                                 let mut append_req = json!({
                                     "action": "append",
                                     "transferId": transfer_id,
@@ -3704,18 +4018,77 @@ pub async fn execute_fleet_control(
                                 if let Some(ref ws_path) = resolved_ws_path {
                                     append_req["workspacePath"] = Value::String(ws_path.clone());
                                 }
-                                if let Err(err) = host
-                                    .fleet_call(
-                                        &resolved.device_id,
-                                        "workspace_file_upload",
-                                        json!({ "request": append_req }),
-                                    )
-                                    .await
-                                {
-                                    upload_err = Some(err);
+                                let append_args = json!({ "request": append_req });
+
+                                let mut attempt = 0usize;
+                                let mut chunk_committed = false;
+                                loop {
+                                    match host
+                                        .fleet_call(
+                                            &resolved.device_id,
+                                            "workspace_file_upload",
+                                            append_args.clone(),
+                                        )
+                                        .await
+                                    {
+                                        Ok(_) => {
+                                            chunk_committed = true;
+                                            break;
+                                        }
+                                        Err(err)
+                                            if attempt < TRANSFER_CHUNK_MAX_RETRIES
+                                                && is_transient_transfer_error(&err) =>
+                                        {
+                                            let delay_ms =
+                                                TRANSFER_CHUNK_RETRY_BACKOFFS_MS[attempt];
+                                            attempt += 1;
+                                            tokio::time::sleep(Duration::from_millis(delay_ms))
+                                                .await;
+                                            // Reconcile server offset in case the peer committed
+                                            // the chunk right before the link dropped.
+                                            let mut status_req = json!({
+                                                "action": "status",
+                                                "transferId": transfer_id,
+                                                "path": resolved_remote_path,
+                                            });
+                                            if let Some(ref ws_id) = resolved_ws_id {
+                                                status_req["workspaceId"] =
+                                                    Value::String(ws_id.clone());
+                                            }
+                                            if let Some(ref ws_path) = resolved_ws_path {
+                                                status_req["workspacePath"] =
+                                                    Value::String(ws_path.clone());
+                                            }
+                                            if let Ok(status) = host
+                                                .fleet_call(
+                                                    &resolved.device_id,
+                                                    "workspace_file_upload",
+                                                    json!({ "request": status_req }),
+                                                )
+                                                .await
+                                            {
+                                                if status
+                                                    .get("nextOffset")
+                                                    .and_then(Value::as_u64)
+                                                    .is_some_and(|next| {
+                                                        next >= offset + filled as u64
+                                                    })
+                                                {
+                                                    chunk_committed = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            upload_err = Some(err);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !chunk_committed {
                                     break;
                                 }
-                                offset += chunk.len() as u64;
+                                offset += filled as u64;
                             }
                             if let Some(err) = upload_err {
                                 let mut cancel_req = json!({
@@ -3725,6 +4098,9 @@ pub async fn execute_fleet_control(
                                 });
                                 if let Some(ref ws_id) = resolved_ws_id {
                                     cancel_req["workspaceId"] = Value::String(ws_id.clone());
+                                }
+                                if let Some(ref ws_path) = resolved_ws_path {
+                                    cancel_req["workspacePath"] = Value::String(ws_path.clone());
                                 }
                                 let _ = host
                                     .fleet_call(
@@ -3746,10 +4122,11 @@ pub async fn execute_fleet_control(
                             if let Some(ref ws_path) = resolved_ws_path {
                                 finish_req["workspacePath"] = Value::String(ws_path.clone());
                             }
-                            host.fleet_call(
+                            call_chunk_with_retry(
+                                host,
                                 &resolved.device_id,
                                 "workspace_file_upload",
-                                json!({ "request": finish_req }),
+                                &json!({ "request": finish_req }),
                             )
                             .await?;
                             "workspace_file_upload"
@@ -3758,8 +4135,11 @@ pub async fn execute_fleet_control(
                             let lower = error.to_string().to_ascii_lowercase();
                             let can_fallback = (is_unsupported_command_error(&error)
                                 || lower.contains("sign in"))
-                                && bytes.len() <= MAX_FLEET_WRITE_FILE_BYTES;
+                                && total_bytes <= MAX_FLEET_WRITE_FILE_BYTES as u64;
                             if can_fallback {
+                                let bytes = std::fs::read(src).with_context(|| {
+                                    format!("read local source file {}", src.display())
+                                })?;
                                 if let Ok(text) = std::str::from_utf8(&bytes) {
                                     let mut write_req = json!({
                                         "filePath": resolved_remote_path,
@@ -4441,6 +4821,28 @@ mod tests {
                     } else {
                         Ok(Value::String("line1\nline2\nline3\n".to_string()))
                     }
+                }
+                "read_file_chunk" => {
+                    let payload = b"MZ-win-binary";
+                    let offset = args
+                        .pointer("/request/offset")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    let limit = args
+                        .pointer("/request/limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(payload.len() as u64) as usize;
+                    let end = offset.saturating_add(limit).min(payload.len());
+                    let slice = &payload[offset.min(payload.len())..end];
+                    Ok(json!({
+                        "path": args.pointer("/request/filePath").cloned().unwrap_or(Value::Null),
+                        "offset": offset as u64,
+                        "chunkSize": slice.len() as u64,
+                        "totalSize": payload.len() as u64,
+                        "revision": format!("{}:1000", payload.len()),
+                        "contentBase64": base64::engine::general_purpose::STANDARD.encode(slice),
+                        "eof": end >= payload.len(),
+                    }))
                 }
                 "git_get_repository" => Ok(json!({
                     "path": args.pointer("/request/repositoryPath").cloned().unwrap_or(Value::Null),
@@ -5686,5 +6088,361 @@ mod tests {
             sent["resolvedModel"]["modelRef"],
             "fleet:mac-local/claude-sonnet-cfg"
         );
+    }
+
+    struct TransferScenarioHost {
+        base: FakeFleetHost,
+        metadata: Value,
+        remote_bytes: Vec<u8>,
+        chunk_cap: usize,
+        read_chunk_unsupported: bool,
+        fail_chunk_calls: AtomicUsize,
+        fail_append_once: AtomicBool,
+        upload_committed_offset: Mutex<u64>,
+        recorded_transfer_ids: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl FleetControlHost for TransferScenarioHost {
+        fn local_device_id(&self) -> Option<String> {
+            self.base.local_device_id()
+        }
+        async fn navigator(&self) -> anyhow::Result<FleetNavigator> {
+            self.base.navigator().await
+        }
+        async fn device_detail(&self, device_id: &str) -> anyhow::Result<FleetDeviceDetail> {
+            self.base.device_detail(device_id).await
+        }
+        async fn models(&self, device_id: Option<&str>) -> anyhow::Result<FleetModels> {
+            self.base.models(device_id).await
+        }
+        async fn prompts(&self) -> anyhow::Result<FleetPromptsResponse> {
+            self.base.prompts().await
+        }
+        async fn fleet_call(
+            &self,
+            target_device_id: &str,
+            command: &str,
+            args: Value,
+        ) -> anyhow::Result<Value> {
+            self.base.calls.lock().unwrap().push((
+                target_device_id.to_string(),
+                command.to_string(),
+                args.clone(),
+            ));
+            match command {
+                "get_file_metadata" => Ok(self.metadata.clone()),
+                "read_file_chunk" => {
+                    if self.read_chunk_unsupported {
+                        bail!("unsupported_in_native_host: read_file_chunk");
+                    }
+                    let offset = args
+                        .pointer("/request/offset")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    if offset > 0
+                        && self
+                            .fail_chunk_calls
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                            .is_ok()
+                    {
+                        bail!("fleet_device_offline: {target_device_id} (link_failed)");
+                    }
+                    let limit = args
+                        .pointer("/request/limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(self.chunk_cap as u64) as usize;
+                    let step = limit.min(self.chunk_cap);
+                    let end = offset.saturating_add(step).min(self.remote_bytes.len());
+                    let slice = &self.remote_bytes[offset..end];
+                    Ok(json!({
+                        "path": args.pointer("/request/filePath").cloned().unwrap_or(Value::Null),
+                        "offset": offset as u64,
+                        "chunkSize": slice.len() as u64,
+                        "totalSize": self.remote_bytes.len() as u64,
+                        "revision": format!("{}:42", self.remote_bytes.len()),
+                        "contentBase64": base64::engine::general_purpose::STANDARD.encode(slice),
+                        "eof": end >= self.remote_bytes.len(),
+                    }))
+                }
+                "read_file_content" => Ok(Value::String(
+                    base64::engine::general_purpose::STANDARD.encode(&self.remote_bytes),
+                )),
+                "workspace_file_upload" => {
+                    let action = args
+                        .pointer("/request/action")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let tid = args
+                        .pointer("/request/transferId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    assert_eq!(
+                        tid.len(),
+                        64,
+                        "transferId must be 64 hex chars for workspace_transfer::valid_hash, got {tid:?}"
+                    );
+                    assert!(
+                        tid.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "transferId must be valid hex, got {tid:?}"
+                    );
+                    self.recorded_transfer_ids.lock().unwrap().push(tid.clone());
+                    match action {
+                        "begin" => Ok(json!({
+                            "transferId": tid,
+                            "nextOffset": 0,
+                            "completed": false,
+                        })),
+                        "append" => {
+                            let offset = args
+                                .pointer("/request/offset")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let encoded = args
+                                .pointer("/request/contentBase64")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let bytes = base64::engine::general_purpose::STANDARD
+                                .decode(encoded)
+                                .unwrap();
+                            let next = offset + bytes.len() as u64;
+                            *self.upload_committed_offset.lock().unwrap() = next;
+                            // Simulate link drop right AFTER peer committed the chunk.
+                            if self.fail_append_once.swap(false, Ordering::SeqCst) {
+                                bail!("fleet_device_offline: {target_device_id} (link_failed)");
+                            }
+                            Ok(json!({
+                                "transferId": tid,
+                                "nextOffset": next,
+                                "completed": false,
+                            }))
+                        }
+                        "status" => Ok(json!({
+                            "transferId": tid,
+                            "nextOffset": *self.upload_committed_offset.lock().unwrap(),
+                            "completed": false,
+                        })),
+                        "finish" => Ok(json!({
+                            "transferId": tid,
+                            "nextOffset": *self.upload_committed_offset.lock().unwrap(),
+                            "completed": true,
+                        })),
+                        _ => Ok(json!({ "ok": true })),
+                    }
+                }
+                _ => Ok(json!({ "ok": true })),
+            }
+        }
+        async fn dispatch_answer(
+            &self,
+            target_device_id: &str,
+            payload: Value,
+        ) -> anyhow::Result<Value> {
+            self.base.dispatch_answer(target_device_id, payload).await
+        }
+    }
+
+    #[tokio::test]
+    async fn transfer_file_pull_streams_chunks_retries_transient_errors_and_pre_stats() {
+        let payload: Vec<u8> = (0..12_345u32).map(|i| (i % 251) as u8).collect();
+        let host = TransferScenarioHost {
+            base: sample_host(),
+            metadata: json!({ "size": payload.len() as u64, "isFile": true, "isDir": false }),
+            remote_bytes: payload.clone(),
+            chunk_cap: 4096,
+            read_chunk_unsupported: false,
+            fail_chunk_calls: AtomicUsize::new(2),
+            fail_append_once: AtomicBool::new(false),
+            upload_committed_offset: Mutex::new(0),
+            recorded_transfer_ids: Mutex::new(Vec::new()),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("streamed.bin");
+        let pulled = execute_fleet_control(
+            &host,
+            FleetControlRequest::TransferFile {
+                target: "Win Desktop".into(),
+                direction: FleetTransferDirection::Pull,
+                remote_path: "/tmp/archive.zip".into(),
+                local_path: out.to_string_lossy().into_owned(),
+                workspace_id: None,
+                workspace_path: None,
+                overwrite: false,
+                expected_hash: None,
+                max_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pulled["transport"], "read_file_chunk");
+        assert_eq!(pulled["chunks"], 4);
+        assert_eq!(pulled["size"], payload.len() as u64);
+        assert_eq!(std::fs::read(&out).unwrap(), payload);
+        assert_eq!(pulled["sha256"], format!("{:x}", Sha256::digest(&payload)));
+
+        // Pre-stat rejects oversized files before transferring any chunks.
+        let out_big = tmp.path().join("too-big.bin");
+        let calls_before = host.base.calls.lock().unwrap().len();
+        let err = execute_fleet_control(
+            &host,
+            FleetControlRequest::TransferFile {
+                target: "Win Desktop".into(),
+                direction: FleetTransferDirection::Pull,
+                remote_path: "/tmp/archive.zip".into(),
+                local_path: out_big.to_string_lossy().into_owned(),
+                workspace_id: None,
+                workspace_path: None,
+                overwrite: false,
+                expected_hash: None,
+                max_bytes: Some(1024),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds maxBytes"), "{err}");
+        let new_cmds: Vec<String> = host.base.calls.lock().unwrap()[calls_before..]
+            .iter()
+            .map(|(_, cmd, _)| cmd.clone())
+            .collect();
+        assert_eq!(new_cmds, vec!["get_file_metadata"]);
+    }
+
+    #[tokio::test]
+    async fn transfer_file_pull_legacy_peer_falls_back_for_small_and_refuses_large_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Small file on legacy peer falls back cleanly to read_file_content.
+        let small = b"legacy-small-payload".to_vec();
+        let small_host = TransferScenarioHost {
+            base: sample_host(),
+            metadata: json!({ "size": small.len() as u64, "isFile": true, "isDir": false }),
+            remote_bytes: small.clone(),
+            chunk_cap: 4096,
+            read_chunk_unsupported: true,
+            fail_chunk_calls: AtomicUsize::new(0),
+            fail_append_once: AtomicBool::new(false),
+            upload_committed_offset: Mutex::new(0),
+            recorded_transfer_ids: Mutex::new(Vec::new()),
+        };
+        let small_out = tmp.path().join("legacy-small.bin");
+        let pulled = execute_fleet_control(
+            &small_host,
+            FleetControlRequest::TransferFile {
+                target: "Win Desktop".into(),
+                direction: FleetTransferDirection::Pull,
+                remote_path: "/tmp/small.bin".into(),
+                local_path: small_out.to_string_lossy().into_owned(),
+                workspace_id: None,
+                workspace_path: None,
+                overwrite: false,
+                expected_hash: None,
+                max_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pulled["transport"], "read_file_content");
+        assert_eq!(std::fs::read(&small_out).unwrap(), small);
+
+        // 2. Large file (> 10 MiB) on legacy peer is refused cleanly WITHOUT calling
+        // read_file_content so we never trigger a >16 MiB WebSocket frame kill.
+        let large_host = TransferScenarioHost {
+            base: sample_host(),
+            metadata: json!({ "size": 50 * 1024 * 1024_u64, "isFile": true, "isDir": false }),
+            remote_bytes: Vec::new(),
+            chunk_cap: 4096,
+            read_chunk_unsupported: true,
+            fail_chunk_calls: AtomicUsize::new(0),
+            fail_append_once: AtomicBool::new(false),
+            upload_committed_offset: Mutex::new(0),
+            recorded_transfer_ids: Mutex::new(Vec::new()),
+        };
+        let large_out = tmp.path().join("legacy-large.bin");
+        let err = execute_fleet_control(
+            &large_host,
+            FleetControlRequest::TransferFile {
+                target: "Win Desktop".into(),
+                direction: FleetTransferDirection::Pull,
+                remote_path: "/tmp/big.zip".into(),
+                local_path: large_out.to_string_lossy().into_owned(),
+                workspace_id: None,
+                workspace_path: None,
+                overwrite: false,
+                expected_hash: None,
+                max_bytes: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not support chunked read_file_chunk"),
+            "{err}"
+        );
+        assert!(
+            !large_host
+                .base
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, cmd, _)| cmd == "read_file_content"),
+            "must never invoke read_file_content for >10 MiB files on legacy peers"
+        );
+    }
+
+    #[tokio::test]
+    async fn transfer_file_push_uses_64_hex_transfer_id_and_reconciles_retry_status() {
+        let host = TransferScenarioHost {
+            base: sample_host(),
+            metadata: json!({ "size": 0, "isFile": true, "isDir": false }),
+            remote_bytes: Vec::new(),
+            chunk_cap: 4096,
+            read_chunk_unsupported: false,
+            fail_chunk_calls: AtomicUsize::new(0),
+            fail_append_once: AtomicBool::new(true),
+            upload_committed_offset: Mutex::new(0),
+            recorded_transfer_ids: Mutex::new(Vec::new()),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("push.bin");
+        let data = b"chunked-streaming-push-payload".to_vec();
+        std::fs::write(&src, &data).unwrap();
+
+        let pushed = execute_fleet_control(
+            &host,
+            FleetControlRequest::TransferFile {
+                target: "Win Desktop".into(),
+                direction: FleetTransferDirection::Push,
+                local_path: src.to_string_lossy().into_owned(),
+                remote_path: "dist/push.bin".into(),
+                workspace_id: Some("ws-win".into()),
+                workspace_path: None,
+                overwrite: false,
+                expected_hash: None,
+                max_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pushed["transport"], "workspace_file_upload");
+        assert_eq!(pushed["size"], data.len() as u64);
+        let actions: Vec<String> = host
+            .base
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, cmd, _)| cmd == "workspace_file_upload")
+            .filter_map(|(_, _, a)| {
+                a.pointer("/request/action")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        // begin -> append (drops after commit) -> status (sees committed offset) -> finish!
+        assert_eq!(actions, vec!["begin", "append", "status", "finish"]);
     }
 }

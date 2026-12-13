@@ -1468,3 +1468,114 @@ async fn fleet_bots_projection_migration_rollback_and_force_unbind() {
     b.fleet.shutdown();
     fleet.shutdown();
 }
+
+/// Real end-to-end `PeerLinks` drop + reconnect between two `FleetHost` instances:
+/// stopping and restarting B's mesh listener drops the WebSocket; `PeerLinks`
+/// reconnects automatically, `LinksPeerTransport::pump_index_events` emits
+/// `Disconnected` then `Reconnected`, and A's `FleetIndex` returns B to `Online`
+/// in ~1s instead of stalling on the 5-minute `anti_entropy` timer.
+#[tokio::test]
+async fn real_peer_links_reconnect_restores_online_without_waiting_for_anti_entropy() {
+    let ports: Ports = Arc::default();
+    let a = host("rec-a", "rec-b", &ports).await;
+    let b = host("rec-b", "rec-a", &ports).await;
+
+    // Wait for initial sync so rec-b is Online on rec-a.
+    let mut online = false;
+    for _ in 0..100 {
+        if a.fleet
+            .index()
+            .device_facts("rec-b")
+            .is_some_and(|f| f.state == FleetDeviceState::Online)
+        {
+            online = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(online, "rec-b should reach Online initially");
+
+    // Tear down B's mesh listener (simulating a dropped OBP connection).
+    b.server.stop_mesh();
+    let mut stale = false;
+    for _ in 0..100 {
+        if a.fleet
+            .index()
+            .device_facts("rec-b")
+            .is_some_and(|f| f.state == FleetDeviceState::Stale)
+        {
+            stale = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        stale,
+        "rec-b should transition to Stale when the OBP link drops"
+    );
+    assert_eq!(
+        a.fleet
+            .index()
+            .device_facts("rec-b")
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("9.9.9-fleet-host"),
+        "cached live hello version must survive transient disconnect"
+    );
+
+    // Bring B's mesh listener back up on a new ephemeral port and update the connector.
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let new_port = listener.local_addr().unwrap().port();
+    let addr = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, new_port));
+    b.server
+        .start_mesh_with(
+            Arc::new(SharedKey("rec-b".into())),
+            Arc::new(EphemeralIncoming {
+                listener,
+                port: new_port,
+            }),
+            addr,
+        )
+        .await
+        .unwrap();
+    ports.lock().unwrap().insert("rec-b".into(), new_port);
+
+    // PeerLinks reconnects and emits Reconnected -> FleetSync immediately heals rec-b to Online.
+    let mut recovered = false;
+    for _ in 0..150 {
+        if a.fleet
+            .index()
+            .device_facts("rec-b")
+            .is_some_and(|f| f.state == FleetDeviceState::Online)
+        {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        recovered,
+        "rec-b must recover from Stale to Online promptly after PeerLinks reconnects"
+    );
+
+    // Forwarded call works immediately after recovery.
+    let res = a
+        .fleet
+        .router()
+        .fleet_call(FleetCallRequest {
+            target: Some("rec-b".into()),
+            command: "list_miniapps".into(),
+            args: json!({ "request": { "count": 0 } }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res["published"], 0);
+
+    a.fleet.shutdown();
+    b.fleet.shutdown();
+    a.server.stop_mesh();
+    b.server.stop_mesh();
+}

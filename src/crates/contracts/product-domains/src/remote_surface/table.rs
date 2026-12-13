@@ -693,6 +693,7 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     // controller's single `nsh-web` bundle so `desktop-nsh` does not ship a
     // duplicate copy of `assets/vendor`.
     op("read_bundled_renderer_asset",                                Agnostic,    ControllerLocal,  REFUSED),
+    op("read_file_chunk",                                            Routed,      Proxied,          HANDLED),
     op("read_file_content",                                          Routed,      Proxied,          HANDLED),
     op("read_mcp_resource",                                          Unaudited,   Proxied,          HANDLED),
     op("record_voice_exchange", Agnostic, Proxied, HANDLED),

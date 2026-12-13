@@ -28,10 +28,10 @@ pub const MAX_FLEET_WRITE_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_FLEET_WAIT_SECONDS: u64 = 60;
 /// Maximum wait timeout for `feature.fleet:wait-session` (seconds).
 pub const MAX_FLEET_WAIT_SECONDS: u64 = 300;
-/// Default ceiling when pulling or pushing a workspace file (64 MiB).
-pub const DEFAULT_FLEET_PULL_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
-/// Hard ceiling for `transfer-file` (128 MiB; larger binaries use `detached-dispatch:fetch-file`).
-pub const HARD_MAX_FLEET_PULL_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// Default ceiling when pulling or pushing a file via `feature.fleet:transfer-file` (512 MiB).
+pub const DEFAULT_FLEET_PULL_FILE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Hard ceiling for `feature.fleet:transfer-file` (2 GiB, streamed in bounded chunks).
+pub const HARD_MAX_FLEET_PULL_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -307,7 +307,7 @@ pub enum FleetControlRequest {
         #[serde(default)]
         workspace_path: Option<String>,
     },
-    /// Binary/large file transfer (up to 128 MiB with SHA-256 verification) between this host and a remote online peer (`pull` or `push`).
+    /// Binary/large file transfer (streamed in bounded chunks up to 2 GiB with SHA-256 verification) between this host and a remote online peer (`pull` or `push`).
     TransferFile {
         /// Required remote peer selector (deviceId, `device:<id>`, or exact device name).
         target: String,

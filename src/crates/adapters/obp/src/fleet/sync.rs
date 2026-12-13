@@ -77,8 +77,21 @@ impl FleetPeerLinkInfo {
 /// What arrives on an index link.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FleetPeerSignal {
-    Event { event: String, payload: Value },
-    Closed { reason: String },
+    Event {
+        event: String,
+        payload: Value,
+    },
+    /// The underlying peer link lost its connection and is reconnecting.
+    Disconnected {
+        reason: String,
+    },
+    /// The underlying peer link reconnected with fresh `hello` metadata.
+    Reconnected {
+        link: FleetPeerLinkInfo,
+    },
+    Closed {
+        reason: String,
+    },
 }
 
 /// An open index link: the peer's hello and its event signals. Dropping the
@@ -115,6 +128,10 @@ pub trait FleetPeerTransport: Send + Sync + 'static {
     /// else reported name), if the latest presence read saw one.
     fn self_display_name(&self) -> Option<String> {
         None
+    }
+    /// Latest `hello` link metadata for an open peer link, if known.
+    fn link_info(&self, _device_id: &str) -> FleetFuture<'_, Option<FleetPeerLinkInfo>> {
+        Box::pin(async { None })
     }
     /// Drops any cached directory snapshot so the next [`Self::presence`]
     /// reads fresh names and membership from the account directory.
@@ -388,7 +405,7 @@ impl FleetSync {
                     last_logged_error = None;
                     backoff = self.config.retry_min;
                     let reason = self
-                        .follow(&device_id, subscription, &hint, &mut stop)
+                        .follow(&device_id, subscription, &hint, &mut retry_rx, &mut stop)
                         .await;
                     match reason {
                         None => return,
@@ -443,44 +460,63 @@ impl FleetSync {
         device_id: &str,
         mut subscription: FleetPeerSubscription,
         hint: &Notify,
+        retry_rx: &mut watch::Receiver<u64>,
         stop: &mut watch::Receiver<bool>,
     ) -> Option<String> {
-        let link = subscription.link.clone();
-        let fleet = link.serves_fleet();
+        let mut link = subscription.link.clone();
+        let mut fleet = link.serves_fleet();
         // The account's cloud node has no workspaces to poll (it serves its
         // own `superagent_*` commands): the link only carries its presence
         // and, while a client follows it, its events.
-        let presence_only = !fleet
-            && self
-                .index
-                .device_facts(device_id)
-                .is_some_and(|facts| facts.host_kind == FleetHostKind::Cloud);
+        let is_cloud = self
+            .index
+            .device_facts(device_id)
+            .is_some_and(|facts| facts.host_kind == FleetHostKind::Cloud);
         self.index.set_link(device_id, link.clone());
         let period = self.config.anti_entropy;
         let mut force_full = false;
+        let mut reconnecting = false;
         loop {
-            let outcome = if fleet {
-                // A reconnect to the same instance resumes with a delta.
-                self.pull_digest(device_id, &link, force_full).await
-            } else if presence_only {
-                Ok(FleetApply::Applied { changed: false })
-            } else {
-                return Some("fleet_v1_required".to_string());
-            };
-            force_full = false;
-            if let Err(error) = outcome {
-                if error.is_transport() {
-                    return Some(error.message);
+            if !reconnecting {
+                let presence_only = !fleet && is_cloud;
+                let outcome = if fleet {
+                    // A reconnect to the same instance resumes with a delta.
+                    self.pull_digest(device_id, &link, force_full).await
+                } else if presence_only {
+                    self.index.mark_presence_synced(device_id);
+                    Ok(FleetApply::Applied { changed: false })
+                } else {
+                    return Some("fleet_v1_required".to_string());
+                };
+                force_full = false;
+                if let Err(error) = outcome {
+                    if error.is_transport() {
+                        // When the underlying PeerLinks is already reconnecting in place,
+                        // keep the subscription alive and wait for Reconnected/Closed
+                        // instead of tearing down the link and stalling on peer_loop backoff.
+                        if error.message.starts_with("peer_reconnecting") {
+                            reconnecting = true;
+                            self.index.mark_link_failed(device_id, &error.message);
+                        } else {
+                            return Some(error.message);
+                        }
+                    } else {
+                        log::warn!(
+                            "Fleet sync of a device failed: device_id={device_id}, error={error}"
+                        );
+                    }
                 }
-                log::warn!("Fleet sync of a device failed: device_id={device_id}, error={error}");
+                let _ = self.index.flush();
             }
-            let _ = self.index.flush();
             let deadline = tokio::time::sleep(period);
             tokio::pin!(deadline);
             loop {
                 tokio::select! {
                     signal = subscription.signals.recv() => match signal {
                         Some(FleetPeerSignal::Event { event, .. }) => {
+                            if reconnecting {
+                                continue;
+                            }
                             if fleet && event == crate::events::EVENTS_DROPPED_EVENT {
                                 force_full = true;
                                 break;
@@ -489,11 +525,51 @@ impl FleetSync {
                                 break;
                             }
                         }
+                        Some(FleetPeerSignal::Disconnected { reason }) => {
+                            reconnecting = true;
+                            self.index.mark_link_failed(device_id, &reason);
+                        }
+                        Some(FleetPeerSignal::Reconnected { link: fresh }) => {
+                            reconnecting = false;
+                            link = fresh;
+                            fleet = link.serves_fleet();
+                            self.index.set_link(device_id, link.clone());
+                            break;
+                        }
                         Some(FleetPeerSignal::Closed { reason }) => return Some(reason),
                         None => return Some("link_closed".to_string()),
                     },
-                    _ = hint.notified() => break,
+                    _ = hint.notified() => {
+                        if reconnecting {
+                            continue;
+                        }
+                        if self.index.needs_link_retry(device_id) {
+                            if let Some(fresh) = self.peers.link_info(device_id).await {
+                                link = fresh;
+                                fleet = link.serves_fleet();
+                            }
+                            self.index.set_link(device_id, link.clone());
+                        }
+                        break;
+                    }
+                    changed = retry_rx.changed() => {
+                        if changed.is_err() {
+                            return None;
+                        }
+                        if reconnecting || !self.index.needs_link_retry(device_id) {
+                            continue;
+                        }
+                        if let Some(fresh) = self.peers.link_info(device_id).await {
+                            link = fresh;
+                            fleet = link.serves_fleet();
+                        }
+                        self.index.set_link(device_id, link.clone());
+                        break;
+                    }
                     _ = &mut deadline => {
+                        if reconnecting {
+                            continue;
+                        }
                         force_full = true;
                         break;
                     }

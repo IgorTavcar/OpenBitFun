@@ -49,7 +49,7 @@ use super::sync::{
 use super::views::FleetViews;
 use super::{FleetCallError, FleetFuture};
 use crate::authority::{MeshAuthority, MeshIo};
-use crate::client::links::{ConnectFuture, LinkState, PeerConnector, PeerLinks};
+use crate::client::links::{ConnectFuture, LinkState, LinkStateSnapshot, PeerConnector, PeerLinks};
 use crate::client::{MeshConnectOptions, MeshConnector, MeshDialer, MeshOpenFuture, MeshTarget};
 use crate::events::EventHub;
 
@@ -717,59 +717,139 @@ fn link_info(
     }
 }
 
-/// Forwards the events of the index link to `device_id` until the
-/// subscriber goes away or the link closes. A reconnect of the link is
-/// invisible here (the link resumes); a new peer instance shows as an
-/// `events-dropped` notice, which the sync answers with a full pull.
+async fn read_peer_link_info(links: &PeerLinks, device_id: &str) -> Option<FleetPeerLinkInfo> {
+    let info = links.info_of(device_id).await?;
+    let hello = links.hello_of(device_id).await.unwrap_or_default();
+    Some(link_info(&hello, info.capabilities, info.host_capabilities))
+}
+
+/// Forwards events and link-lifecycle transitions of the index link to
+/// `device_id` until the subscriber goes away or the link closes. When
+/// `PeerLinks` drops and reconnects in place, emits `Disconnected` followed by
+/// `Reconnected` with fresh `hello` metadata so `FleetSync` restores `Online`
+/// immediately instead of waiting for the 5-minute anti-entropy timer.
 async fn pump_index_events(
     links: Arc<PeerLinks>,
     device_id: String,
     tx: mpsc::UnboundedSender<FleetPeerSignal>,
     generations: Arc<Mutex<HashMap<String, u64>>>,
     generation: u64,
+    mut state_rx: Option<tokio::sync::watch::Receiver<LinkStateSnapshot>>,
 ) {
     let mut cursor: Option<u64> = None;
     let mut instance: Option<String> = None;
+    let (mut last_state, mut last_generation) = state_rx
+        .as_ref()
+        .map(|rx| {
+            let snap = rx.borrow();
+            (snap.state.clone(), snap.generation)
+        })
+        .unwrap_or((LinkState::Connected, 0));
     loop {
         if tx.is_closed() {
             break;
         }
-        let batch = match links
-            .events(&device_id, cursor, instance.as_deref(), MAX_EVENTS_WAIT)
-            .await
-        {
-            Ok(batch) => batch,
-            Err(error) => {
+        enum Wake {
+            Batch(Result<crate::client::links::PeerEventsBatch, String>),
+            StateChanged(bool),
+        }
+        let wake = tokio::select! {
+            batch = links.events(&device_id, cursor, instance.as_deref(), MAX_EVENTS_WAIT) => {
+                Wake::Batch(batch)
+            }
+            changed = async {
+                match state_rx.as_mut() {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            } => Wake::StateChanged(changed),
+        };
+        match wake {
+            Wake::StateChanged(false) => {
+                let _ = tx.send(FleetPeerSignal::Closed {
+                    reason: "the link to the device closed".to_string(),
+                });
+                break;
+            }
+            Wake::StateChanged(true) => {
+                let Some(snapshot) = state_rx.as_mut().map(|rx| rx.borrow_and_update().clone())
+                else {
+                    continue;
+                };
+                match snapshot.state {
+                    LinkState::Closed => {
+                        let _ = tx.send(FleetPeerSignal::Closed {
+                            reason: snapshot
+                                .error
+                                .unwrap_or_else(|| "the link to the device closed".to_string()),
+                        });
+                        break;
+                    }
+                    LinkState::Reconnecting => {
+                        if last_state != LinkState::Reconnecting {
+                            let reason = snapshot.error.unwrap_or_else(|| {
+                                format!(
+                                    "peer_reconnecting: the mesh connection to device {device_id} dropped; reconnecting"
+                                )
+                            });
+                            if tx.send(FleetPeerSignal::Disconnected { reason }).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    LinkState::Connected => {
+                        if snapshot.generation != last_generation
+                            || last_state != LinkState::Connected
+                        {
+                            if let Some(link) = read_peer_link_info(&links, &device_id).await {
+                                if tx.send(FleetPeerSignal::Reconnected { link }).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                last_state = snapshot.state;
+                last_generation = snapshot.generation;
+            }
+            Wake::Batch(Err(error)) => {
                 let _ = tx.send(FleetPeerSignal::Closed { reason: error });
                 break;
             }
-        };
-        if batch.instance_id.is_some() {
-            instance = batch.instance_id.clone();
-        }
-        for event in batch.events {
-            if let Some(seq) = event["seq"].as_u64() {
-                cursor = Some(seq);
+            Wake::Batch(Ok(batch)) => {
+                if batch.instance_id.is_some() {
+                    instance = batch.instance_id.clone();
+                }
+                let mut closed = false;
+                for event in batch.events {
+                    if let Some(seq) = event["seq"].as_u64() {
+                        cursor = Some(seq);
+                    }
+                    let name = event["event"].as_str().unwrap_or_default().to_string();
+                    let payload = event.get("payload").cloned().unwrap_or(Value::Null);
+                    if tx
+                        .send(FleetPeerSignal::Event {
+                            event: name,
+                            payload,
+                        })
+                        .is_err()
+                    {
+                        closed = true;
+                        break;
+                    }
+                }
+                if closed {
+                    break;
+                }
+                if batch.state == LinkState::Closed {
+                    let _ = tx.send(FleetPeerSignal::Closed {
+                        reason: batch
+                            .error
+                            .unwrap_or_else(|| "the link to the device closed".to_string()),
+                    });
+                    break;
+                }
             }
-            let name = event["event"].as_str().unwrap_or_default().to_string();
-            let payload = event.get("payload").cloned().unwrap_or(Value::Null);
-            if tx
-                .send(FleetPeerSignal::Event {
-                    event: name,
-                    payload,
-                })
-                .is_err()
-            {
-                break;
-            }
-        }
-        if batch.state == LinkState::Closed {
-            let _ = tx.send(FleetPeerSignal::Closed {
-                reason: batch
-                    .error
-                    .unwrap_or_else(|| "the link to the device closed".to_string()),
-            });
-            break;
         }
     }
     let newest = generations
@@ -800,6 +880,7 @@ impl FleetPeerTransport for LinksPeerTransport {
         let device_id = device_id.to_string();
         Box::pin(async move {
             let info = self.links.connect_index(&device_id).await?;
+            let state_rx = self.links.subscribe_state(&device_id).await;
             let hello = self.links.hello_of(&device_id).await.unwrap_or_default();
             let link = link_info(&hello, info.capabilities, info.host_capabilities);
             let (tx, signals) = mpsc::unbounded_channel();
@@ -815,6 +896,7 @@ impl FleetPeerTransport for LinksPeerTransport {
                 tx,
                 Arc::clone(&self.generations),
                 generation,
+                state_rx,
             ));
             Ok(FleetPeerSubscription { link, signals })
         })
@@ -847,6 +929,11 @@ impl FleetPeerTransport for LinksPeerTransport {
 
     fn self_display_name(&self) -> Option<String> {
         self.presence.self_display_name()
+    }
+
+    fn link_info(&self, device_id: &str) -> FleetFuture<'_, Option<FleetPeerLinkInfo>> {
+        let device_id = device_id.to_string();
+        Box::pin(async move { read_peer_link_info(&self.links, &device_id).await })
     }
 
     fn invalidate_directory(&self) {
@@ -1137,6 +1224,12 @@ impl FleetHost {
         });
         let transport: Arc<dyn FleetPeerTransport> =
             LinksPeerTransport::new(Arc::clone(&links), presence);
+        let sync = FleetSync::new(
+            Arc::clone(&index),
+            Arc::clone(&backend),
+            Arc::clone(&transport),
+            config,
+        );
         let router = if local_only {
             FleetRouter::new_local_only(
                 Arc::clone(&backend),
@@ -1144,22 +1237,22 @@ impl FleetHost {
                 Arc::clone(&transport),
             )
         } else {
-            FleetRouter::new(
+            let sync_weak = Arc::downgrade(&sync);
+            FleetRouter::with_on_link_failed(
                 Arc::clone(&backend),
                 Arc::clone(&index),
                 Arc::clone(&transport),
+                Arc::new(move |target| {
+                    if let Some(sync) = sync_weak.upgrade() {
+                        sync.hint(target);
+                    }
+                }),
             )
         };
         let attention = FleetAttention::new(
             Arc::clone(&index),
             Arc::clone(&transport),
             Some(Arc::clone(&hub) as Arc<dyn super::FleetEventSink>),
-        );
-        let sync = FleetSync::new(
-            Arc::clone(&index),
-            Arc::clone(&backend),
-            Arc::clone(&transport),
-            config,
         );
         sync.start();
         let mux = FleetMux::new(authority, Arc::clone(&hub), Arc::clone(&links));

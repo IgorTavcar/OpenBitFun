@@ -260,24 +260,28 @@ pub async fn connect(
     );
     headers.insert(handshake::HEADER_TIME, header(claims.time_ms.to_string())?);
     headers.insert(handshake::HEADER_NONCE, header(claims.nonce.clone())?);
-    let (socket, response) = tokio_tungstenite::client_async(request, tls)
-        .await
-        .map_err(|error| match error {
-            tokio_tungstenite::tungstenite::Error::Http(response) => {
-                let body = response
-                    .body()
-                    .as_ref()
-                    .map(|body| String::from_utf8_lossy(body).into_owned())
-                    .unwrap_or_default();
-                format!(
-                    "mesh_refused: device {} refused the connection ({}): {}",
-                    dial.target_device_id,
-                    response.status(),
-                    body
-                )
-            }
-            other => format!("mesh OBP upgrade failed: {other}"),
-        })?;
+    let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(crate::OBP_MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(crate::OBP_MAX_MESSAGE_BYTES));
+    let (socket, response) =
+        tokio_tungstenite::client_async_with_config(request, tls, Some(ws_config))
+            .await
+            .map_err(|error| match error {
+                tokio_tungstenite::tungstenite::Error::Http(response) => {
+                    let body = response
+                        .body()
+                        .as_ref()
+                        .map(|body| String::from_utf8_lossy(body).into_owned())
+                        .unwrap_or_default();
+                    format!(
+                        "mesh_refused: device {} refused the connection ({}): {}",
+                        dial.target_device_id,
+                        response.status(),
+                        body
+                    )
+                }
+                other => format!("mesh OBP upgrade failed: {other}"),
+            })?;
     let server_proof = response
         .headers()
         .get(handshake::HEADER_SERVER_PROOF)
@@ -983,7 +987,25 @@ async fn pump<S: ObpSocket>(
                     next_id += 1;
                     let frame = json!({"jsonrpc": "2.0", "id": id, "method": "call",
                         "params": {"command": command, "args": args}});
-                    if let Err(error) = sink.send(Message::Text(frame.to_string().into())).await {
+                    let serialized = frame.to_string();
+                    if serialized.len() > crate::OBP_MAX_MESSAGE_BYTES {
+                        let _ = reply.send(Err(MeshCallError {
+                            code: -32602,
+                            message: format!(
+                                "request_too_large: command `{command}` request is {} bytes, exceeding OBP's {} byte message limit; use a chunked transfer command",
+                                serialized.len(),
+                                crate::OBP_MAX_MESSAGE_BYTES
+                            ),
+                            data: Some(json!({
+                                "kind": "request_too_large",
+                                "command": command,
+                                "bytes": serialized.len(),
+                                "limitBytes": crate::OBP_MAX_MESSAGE_BYTES,
+                            })),
+                        }));
+                        continue;
+                    }
+                    if let Err(error) = sink.send(Message::Text(serialized.into())).await {
                         let _ = reply.send(Err(MeshCallError::transport(format!("mesh send failed: {error}"))));
                         break "the mesh connection failed".to_string();
                     }

@@ -67,6 +67,10 @@ impl ObpBackend for EchoBackend {
         Box::pin(async move {
             match command.as_str() {
                 "open_workspace" => Ok(json!({ "command": command, "args": args })),
+                "read_file_content" => {
+                    let size = args.get("bytes").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    Ok(Value::String("a".repeat(size)))
+                }
                 // A registry `Proxied` command stands in for any command that
                 // produces events (non-owner scopes run registry commands only).
                 "list_miniapps" => {
@@ -1372,6 +1376,104 @@ async fn client_refreshes_stale_peer_key_after_401_refusal_and_reconnects() {
         .unwrap();
     assert_eq!(connection.hello()["scope"], "account-device");
     assert_eq!(client_authority.refresh_count(), 1);
+    connection.close().await;
+    server.stop_mesh();
+}
+
+#[tokio::test]
+async fn obp_mesh_handles_18mib_frames_and_rejects_oversized_messages_without_dropping_link() {
+    let _range = SHARED_DEVICE_ID_RANGE.lock().await;
+    const KEY: [u8; 32] = [55; 32];
+    let target_id = "frame-guard-bob";
+    let client_id = "frame-guard-alice";
+
+    let server_authority = RefreshingAuthority::new(target_id, &[(client_id, KEY)], &[]);
+    let (server, _hub, _dir) =
+        server_with_authority(Arc::clone(&server_authority) as Arc<dyn MeshAuthority>).await;
+    let addr = server.mesh_addr().unwrap();
+
+    let client_authority = RefreshingAuthority::new(client_id, &[(target_id, KEY)], &[]);
+    let client = MeshDialer {
+        connector: Arc::new(LoopbackConnector),
+        authority: Arc::clone(&client_authority) as Arc<dyn MeshAuthority>,
+    };
+    let target = MeshTarget {
+        device_id: target_id.to_string(),
+        virtual_ip: Ipv4Addr::LOCALHOST,
+        port: Some(addr.port()),
+    };
+    let connection = client
+        .connect(&target, MeshConnectOptions::default())
+        .await
+        .unwrap();
+
+    // 1. Single frame > 16 MiB (legacy tungstenite default max_frame_size) and < 32 MiB succeeds
+    // in both directions now that client and server align max_frame_size to OBP_MAX_MESSAGE_BYTES.
+    let mid_payload = 18 * 1024 * 1024;
+    let echoed = connection
+        .call("read_file_content", json!({ "bytes": mid_payload }))
+        .await
+        .unwrap();
+    assert_eq!(echoed.as_str().unwrap().len(), mid_payload);
+
+    let big_req = "b".repeat(18 * 1024 * 1024);
+    let echoed_req = connection
+        .call("open_workspace", json!({ "blob": big_req }))
+        .await
+        .unwrap();
+    assert_eq!(
+        echoed_req["args"]["blob"].as_str().unwrap().len(),
+        18 * 1024 * 1024
+    );
+
+    // 2. Oversized server response (> 32 MiB) returns a clean non-transport JSON-RPC error
+    // instead of poisoning the WebSocket connection.
+    let err = connection
+        .call(
+            "read_file_content",
+            json!({ "bytes": crate::OBP_MAX_MESSAGE_BYTES + 1024 }),
+        )
+        .await
+        .unwrap_err();
+    assert_ne!(
+        err.code, 0,
+        "oversized response must not be a transport error: {err:?}"
+    );
+    assert!(
+        err.message.contains("response_too_large"),
+        "expected response_too_large error, got: {err:?}"
+    );
+    assert_eq!(
+        err.data.as_ref().and_then(|d| d["kind"].as_str()),
+        Some("response_too_large")
+    );
+
+    // 3. Oversized client request (> 32 MiB) fails locally as a non-transport error without
+    // closing the connection.
+    let req_err = connection
+        .call(
+            "open_workspace",
+            json!({ "blob": "c".repeat(crate::OBP_MAX_MESSAGE_BYTES + 1024) }),
+        )
+        .await
+        .unwrap_err();
+    assert_ne!(
+        req_err.code, 0,
+        "oversized request must not be a transport error: {req_err:?}"
+    );
+    assert!(
+        req_err.message.contains("request_too_large"),
+        "expected request_too_large error, got: {req_err:?}"
+    );
+
+    // 4. Connection is still alive and healthy for subsequent calls.
+    let alive = connection
+        .call("open_workspace", json!({ "ok": true }))
+        .await
+        .unwrap();
+    assert_eq!(alive["args"]["ok"], true);
+    assert!(connection.closed().is_none());
+
     connection.close().await;
     server.stop_mesh();
 }
