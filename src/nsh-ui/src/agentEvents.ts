@@ -319,6 +319,15 @@ export const secondaryLiveTurn = secondarySlot.liveTurn;
 /** True while any buffered live text or thinking is still smoothly draining. */
 export const isStreamDraining = signal<boolean>(false);
 
+/**
+ * Local estimate of the streaming round's output rate (tokens/second) for each
+ * pane, or `null` while it is not measurable yet (below the minimum window).
+ * The wire carries no token count mid-stream, so this is estimated from local
+ * text arrival; the settled footer metrics use host-reported tokens instead.
+ */
+export const liveStreamRate = signal<number | null>(null);
+export const secondaryStreamRate = signal<number | null>(null);
+
 export const hasLiveText = computed<boolean>(() => primarySlot.hasText());
 export const hasLiveThinking = computed<boolean>(() => primarySlot.hasThinking());
 export const hasLiveTools = computed<boolean>(() => {
@@ -629,6 +638,7 @@ function clearSlotStreams(slot: LivePaneSlot): void {
     resetChannel(entry.thinking);
   }
   slot.roundStreams.clear();
+  clearSlotStreamRate(slot);
   if (slot.hasText()) slot.hasText.set(false);
   if (slot.hasThinking()) slot.hasThinking.set(false);
   stopDrainIfIdle();
@@ -1184,6 +1194,11 @@ function swapLiveSlots(): void {
     else if (info.slot === secondarySlot) info.slot = primarySlot;
   }
 
+  // The streams changed panes; drop both rate estimates so each pane re-measures
+  // its own stream from the next chunk rather than inheriting the other's rate.
+  clearSlotStreamRate(primarySlot);
+  clearSlotStreamRate(secondarySlot);
+
   batch(() => {
     primarySlot.hasText.set(sHasText);
     primarySlot.hasThinking.set(sHasThinking);
@@ -1204,6 +1219,8 @@ function promoteSecondaryLiveSlot(previousPrimaryId: string | null, previousPrim
   const sStreams = secondarySlot.roundStreams;
 
   clearSlotStreams(primarySlot);
+  // The promoted stream re-measures in Pane 0; Pane 1 keeps no rate of its own.
+  clearSlotStreamRate(secondarySlot);
   primarySlot.roundStreams = sStreams;
   secondarySlot.roundStreams = new Map<string, RoundStreamEntry>();
 
@@ -1628,6 +1645,89 @@ export function hydrateSecondaryRunningTurn(
 
 // ── Slot event reducers (one shared implementation for Primary & Secondary) ──
 
+// ── Live streaming rate estimate ─────────────────────────────────────────────
+//
+// The host reports token counts only when a round completes, so a live rate has
+// to be estimated locally from text arrival. The estimate counts CJK-range
+// characters as one token each and every other non-whitespace character as a
+// quarter token (the common ~4-characters-per-token ratio). It is display-only
+// ephemeral state: it is never persisted, never fed back to the backend, and a
+// settled turn always re-renders from the host's own timing and tokens.
+
+/** Do not paint a rate from less than this much streaming time (too noisy). */
+const RATE_MIN_WINDOW_MS = 400;
+/** Repaint the rate at most this often, so a fast stream does not thrash. */
+const RATE_PAINT_MIN_GAP_MS = 300;
+
+interface SlotRateProbe {
+  roundId: string;
+  /** Estimated output tokens received so far for this round. */
+  tokens: number;
+  /** First-chunk timestamp (ms) of this round; the rate window starts here. */
+  startedMs: number;
+  lastPaintMs: number;
+}
+
+const rateProbes = new Map<LivePaneSlot, SlotRateProbe>();
+
+function slotRateSignal(slot: LivePaneSlot): Signal<number | null> {
+  return slot.pane === 0 ? liveStreamRate : secondaryStreamRate;
+}
+
+/**
+ * Estimated output tokens in a streamed chunk. Iterates code points so an
+ * astral character counts once; CJK and related wide scripts count as one
+ * token per character, other non-whitespace as a quarter token.
+ */
+function estimateStreamedTokens(text: string): number {
+  let tokens = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.codePointAt(i) ?? 0;
+    if (code > 0xffff) i += 1; // skip the low surrogate of a pair
+    if (code <= 0x20) continue; // ASCII whitespace and control
+    if (
+      (code >= 0x1100 && code <= 0x11ff) ||
+      (code >= 0x2e80 && code <= 0x303f) ||
+      (code >= 0x3040 && code <= 0x30ff) ||
+      (code >= 0x3400 && code <= 0x4dbf) ||
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0xac00 && code <= 0xd7af) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xff00 && code <= 0xff60)
+    ) {
+      tokens += 1;
+    } else {
+      tokens += 0.25;
+    }
+  }
+  return tokens;
+}
+
+function trackSlotStreamRate(slot: LivePaneSlot, roundId: string, chunk: string): void {
+  if (!roundId || !chunk) return;
+  // Wall-clock ms, the same source the elapsed-time UI reads, so the headless
+  // fake clock drives it and the window stays testable.
+  const now = Date.now();
+  let probe = rateProbes.get(slot);
+  if (!probe || probe.roundId !== roundId) {
+    probe = { roundId, tokens: 0, startedMs: now, lastPaintMs: 0 };
+    rateProbes.set(slot, probe);
+    const rate = slotRateSignal(slot);
+    if (rate() !== null) rate.set(null);
+  }
+  probe.tokens += estimateStreamedTokens(chunk);
+  const elapsedMs = now - probe.startedMs;
+  if (elapsedMs < RATE_MIN_WINDOW_MS || now - probe.lastPaintMs < RATE_PAINT_MIN_GAP_MS) return;
+  probe.lastPaintMs = now;
+  slotRateSignal(slot).set(probe.tokens / (elapsedMs / 1000));
+}
+
+function clearSlotStreamRate(slot: LivePaneSlot): void {
+  if (!rateProbes.delete(slot)) return;
+  const rate = slotRateSignal(slot);
+  if (rate() !== null) rate.set(null);
+}
+
 function applyTextChunkToSlot(slot: LivePaneSlot, sessionId: string, payload: TextChunkPayload): void {
   const attemptId = attemptOf(payload);
   const isThinking = payload.contentType === "thinking";
@@ -1653,6 +1753,10 @@ function applyTextChunkToSlot(slot: LivePaneSlot, sessionId: string, payload: Te
     }
     return;
   }
+
+  // Measure arrival for the live rate estimate before any structural work; this
+  // is display-only and never affects the rendered transcript content.
+  trackSlotStreamRate(slot, roundId, chunk);
 
   const key = keyOf(sessionId);
   const turnId = turnOf(payload) ?? slot.getRunningTurnId(key);
@@ -1807,6 +1911,8 @@ function applyAttemptSupersededToSlot(slot: LivePaneSlot, payload: ModelRoundEve
       resetChannel(entry.thinking);
       resetChannel(entry.text);
     }
+    // The accepted attempt changed; restart the live rate estimate for the round.
+    clearSlotStreamRate(slot);
     const updated = upsertSlotRoundMeta(slot, current, roundId, meta => ({
       ...meta,
       tools: [],
@@ -2222,6 +2328,8 @@ export function subscribeAgentEvents(): void {
 
     batch(() => {
       slot.setRunningTurnId?.(null);
+      // The turn stopped streaming; the settled record carries real metrics.
+      clearSlotStreamRate(slot);
       const currentLive = slot.liveTurn();
       if (currentLive && (!effectiveTurnId || !currentLive.turnId || currentLive.turnId === effectiveTurnId)) {
         slot.liveTurn.set({ ...currentLive, settling: true });

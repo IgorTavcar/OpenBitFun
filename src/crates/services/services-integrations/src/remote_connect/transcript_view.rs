@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     make_slim_tool_params, project_remote_plan_tool, ChatImageAttachment, ChatMessage,
-    ChatMessageItem, RemoteChatHistoryTurn, RemotePlanTool, RemoteToolStatus,
+    ChatMessageItem, RemoteChatHistoryRound, RemoteChatHistoryTurn, RemotePlanTool,
+    RemoteToolStatus,
 };
 
 /// Tool names whose full input travels to mobile clients (they render it).
@@ -598,6 +599,25 @@ pub enum TranscriptItemView {
     },
 }
 
+/// Model timing of one turn, projected for the conversation footer's rate
+/// metrics. Additive: older clients ignore it, and a turn whose rounds carry
+/// no usable timing omits the field entirely instead of recording zeros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptTurnTiming {
+    /// Request start to first effective output of the turn's first model
+    /// round. Later tool-driven calls are not added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    /// Sum of the turn's model round request durations (request start to
+    /// stream completion, including TTFT, excluding tool execution and
+    /// permission waits). Omitted when any round lacks usable timing or
+    /// retried, where the aggregate would mix all attempts' tokens with one
+    /// attempt's time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_time_ms: Option<u64>,
+}
+
 /// Net file change recorded by snapshots for one dialog turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -636,6 +656,10 @@ pub struct TranscriptTurnView {
     pub effective_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Model timing for footer rate metrics; omitted when the turn's rounds
+    /// carry no usable timing. Additive: older clients ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<TranscriptTurnTiming>,
     pub start_time_ms: u64,
     /// When the assistant last wrote: the last round's end (or start), else the
     /// turn's start.
@@ -850,6 +874,40 @@ pub fn build_transcript_view(turns: Vec<RemoteChatHistoryTurn>) -> Vec<Transcrip
     turns.into_iter().map(transcript_turn_view).collect()
 }
 
+/// Footer rate timing of one turn's rounds. TTFT is the first model round's;
+/// the aggregate model time is only summed when every round carries a positive
+/// duration and none retried, mirroring the retired web UI's rate rule (timing
+/// covers the accepted attempt while tokens cover all attempts). Returns
+/// `None` when neither value is usable, so the view omits the field.
+fn turn_timing(rounds: &[RemoteChatHistoryRound]) -> Option<TranscriptTurnTiming> {
+    let ttft_ms = rounds.first().and_then(|round| round.ttft_ms);
+    let mut model_time_ms: Option<u64> = None;
+    if !rounds.is_empty() {
+        let mut total: u64 = 0;
+        let mut usable = true;
+        for round in rounds {
+            if round.attempt_count.unwrap_or(1) > 1 {
+                usable = false;
+                break;
+            }
+            match round.duration_ms {
+                Some(duration) if duration > 0 => total = total.saturating_add(duration),
+                _ => {
+                    usable = false;
+                    break;
+                }
+            }
+        }
+        if usable && total > 0 {
+            model_time_ms = Some(total);
+        }
+    }
+    (ttft_ms.is_some() || model_time_ms.is_some()).then(|| TranscriptTurnTiming {
+        ttft_ms,
+        model_time_ms,
+    })
+}
+
 fn transcript_turn_view(turn: RemoteChatHistoryTurn) -> TranscriptTurnView {
     let mut ordered = Vec::new();
     let mut sequence = 0usize;
@@ -878,6 +936,7 @@ fn transcript_turn_view(turn: RemoteChatHistoryTurn) -> TranscriptTurnView {
             .collect::<Vec<_>>();
         (!durations.is_empty()).then(|| durations.iter().sum())
     });
+    let timing = turn_timing(&turn.rounds);
 
     for (round_idx, round) in turn.rounds.into_iter().enumerate() {
         for item in round.thinking_items {
@@ -1059,6 +1118,7 @@ fn transcript_turn_view(turn: RemoteChatHistoryTurn) -> TranscriptTurnView {
         error_detail: turn.error_detail,
         effective_model,
         duration_ms,
+        timing,
         start_time_ms: turn.start_time_ms,
         assistant_timestamp_ms,
         token_usage: turn.token_usage,
@@ -1480,6 +1540,8 @@ mod tests {
                 end_time_ms: Some(2_500),
                 effective_model_name: Some("model-a".to_string()),
                 duration_ms: Some(1_400),
+                ttft_ms: Some(300),
+                attempt_count: Some(1),
                 text_items: vec![
                     RemoteChatHistoryTextItem {
                         id: "text-sub".to_string(),
@@ -2230,5 +2292,82 @@ mod tests {
         assert_eq!(legacy.subagent_session_id, None);
         assert_eq!(legacy.subagent_model_id, None);
         assert_eq!(legacy.subagent_model_display_name, None);
+    }
+
+    fn timed_round(
+        duration_ms: Option<u64>,
+        ttft_ms: Option<u64>,
+        attempt_count: Option<u32>,
+    ) -> RemoteChatHistoryRound {
+        RemoteChatHistoryRound {
+            id: "round".into(),
+            start_time_ms: 1_100,
+            end_time_ms: Some(2_500),
+            duration_ms,
+            ttft_ms,
+            attempt_count,
+            effective_model_name: Some("model-a".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn turn_timing_sums_model_time_and_reads_the_first_round_ttft() {
+        let mut turn = history_turn(0, false);
+        turn.rounds = vec![
+            timed_round(Some(1_000), Some(300), Some(1)),
+            timed_round(Some(2_000), Some(120), None),
+        ];
+        let projected = build_transcript_view(vec![turn]).remove(0);
+        assert_eq!(
+            projected.timing,
+            Some(TranscriptTurnTiming {
+                ttft_ms: Some(300),
+                model_time_ms: Some(3_000),
+            }),
+            "TTFT is the first model round's; the rate denominator sums every round"
+        );
+        let wire = serde_json::to_value(&projected).unwrap();
+        assert_eq!(
+            wire["timing"],
+            serde_json::json!({ "ttftMs": 300, "modelTimeMs": 3000 })
+        );
+    }
+
+    #[test]
+    fn a_retried_round_keeps_ttft_but_omits_the_aggregate_model_time() {
+        let mut turn = history_turn(0, false);
+        turn.rounds = vec![
+            timed_round(Some(1_000), Some(300), Some(2)),
+            timed_round(Some(2_000), Some(120), Some(1)),
+        ];
+        let projected = build_transcript_view(vec![turn]).remove(0);
+        assert_eq!(
+            projected.timing,
+            Some(TranscriptTurnTiming {
+                ttft_ms: Some(300),
+                model_time_ms: None,
+            }),
+            "timing covers the accepted attempt while tokens cover all attempts"
+        );
+    }
+
+    #[test]
+    fn missing_round_timing_is_omitted_and_legacy_payloads_deserialize() {
+        let mut turn = history_turn(0, false);
+        turn.rounds = vec![timed_round(None, None, None)];
+        let projected = build_transcript_view(vec![turn]).remove(0);
+        assert_eq!(projected.timing, None);
+        let wire = serde_json::to_value(&projected).unwrap();
+        assert!(
+            wire.get("timing").is_none(),
+            "a turn without usable timing never travels a fake zero"
+        );
+        // A record written before the field existed still reads.
+        let restored: TranscriptTurnView = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored.timing, None);
+        // An untimed turn with no rounds at all also omits the field.
+        let empty = build_transcript_view(vec![RemoteChatHistoryTurn::default()]).remove(0);
+        assert_eq!(empty.timing, None);
     }
 }

@@ -350,6 +350,8 @@ export function fakeTranscriptTurns(rawTurns: unknown[]): FixtureRecord[] {
     else if (sawDuration) view.durationMs = roundDuration;
     const usage = asRecord(pick(turn, "tokenUsage", "token_usage"));
     if (usage) view.tokenUsage = usage;
+    const timing = asRecord(pick(turn, "timing"));
+    if (timing) view.timing = timing;
     const recovery = asRecord(pick(turn, "recovery"));
     if (recovery) {
       view.recovery = {

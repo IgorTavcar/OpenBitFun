@@ -419,6 +419,8 @@ export function turnSignature(turn: unknown): string {
     String(view.assistantTimestampMs ?? ""),
     String(view.durationMs ?? ""),
     String(view.effectiveModel ?? ""),
+    String(view.timing?.ttftMs ?? ""),
+    String(view.timing?.modelTimeMs ?? ""),
     String(view.error ?? ""),
     `${userText.length}:${userText.slice(0, 24)}:${userText.slice(-16)}:${userImages}`,
     String(view.tokenUsage?.totalTokens ?? ""),

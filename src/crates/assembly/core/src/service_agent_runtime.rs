@@ -1286,6 +1286,8 @@ fn remote_chat_history_turn_from_core_turn(
             start_time_ms: round.start_time,
             end_time_ms: round.end_time,
             duration_ms: round.duration_ms,
+            ttft_ms: round.ttft_ms,
+            attempt_count: round.attempt_count,
             effective_model_name: round.effective_model_name.clone(),
             text_items: round
                 .text_items

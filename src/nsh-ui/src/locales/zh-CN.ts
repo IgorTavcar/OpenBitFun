@@ -2958,6 +2958,8 @@ export const zhCNMessages: Record<MessageKey, string> = {
   "chat.tokensIn": "输入 {{count}}",
   "chat.tokensOut": "输出 {{count}}",
   "chat.tokensCached": "缓存 {{count}}",
+  "chat.turnTtft": "TTFT {{value}}",
+  "chat.turnRate": "{{value}} t/s",
   "chat.failureProvider": "提供方 {{value}}",
   "chat.failureCode": "错误码 {{value}}",
   "chat.failureRequest": "请求 {{value}}",

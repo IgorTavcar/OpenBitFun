@@ -56,8 +56,10 @@ import {
   getSecondaryLiveRoundThinking,
   hasLiveContent,
   hasVisibleTextFrom,
+  liveStreamRate,
   liveTurn,
   secondaryLiveTurn,
+  secondaryStreamRate,
   turnStartedAt,
   type LiveModelRound,
 } from "../agentEvents";
@@ -194,9 +196,11 @@ import {
   formatDuration,
   formatPercent,
   formatPlural,
+  formatRate,
   formatTime,
   formatTimestamp,
   formatTokens,
+  formatTtft,
   LARGE_MARKDOWN_CHARS,
   lineCountOf,
   markdownPreviewCut,
@@ -205,7 +209,9 @@ import {
   todosOf,
   toolCallsOf,
   turnItems,
+  turnOutputRate,
   turnParts,
+  turnTtftMs,
   type FoldedProcessItem,
   type ToolCallView,
   type TranscriptItem,
@@ -3852,6 +3858,33 @@ function TurnWaitingIndicator(props: {
   );
 }
 
+/**
+ * The pane's live streaming output-rate estimate, drawn in the footer's reserve
+ * slot while its round streams (spec §3). It replaces the empty reserve spacer
+ * at the same height so the row never shifts, and stays hidden until the rate
+ * is measurable; the settled footer reports the host's own timing instead.
+ */
+function LiveStreamRateLabel(props: { pane: 0 | 1 }) {
+  const label = computed(() => {
+    const rate = props.pane === 1 ? secondaryStreamRate() : liveStreamRate();
+    return rate === null ? "" : formatRate(rate);
+  });
+  return (
+    <If when={label()} else={<View style={{ height: controlHeight.xs }} />}>
+      {text => (
+        <View
+          accessibilityLabel={tr("chat.turnRate", { value: text() })}
+          style={[transcriptRowStyle(false), { minHeight: controlHeight.xs, paddingVertical: 0 }]}
+        >
+          <Text style={textStyle("caption", { color: palette().textMuted, tabular: true })}>
+            {tr("chat.turnRate", { value: text() })}
+          </Text>
+        </View>
+      )}
+    </If>
+  );
+}
+
 /** Cheap O(items) check so TurnFooter never strips/joins markdown on mount. */
 function turnHasAssistantText(turn: unknown): boolean {
   if (!turn || typeof turn !== "object") return false;
@@ -3889,6 +3922,20 @@ function turnTokenLabel(turn: unknown): string {
   if (typeof input === "number") parts.push(tr("chat.tokensIn", { count: formatTokens(input) }));
   if (typeof output === "number") parts.push(tr("chat.tokensOut", { count: formatTokens(output) }));
   if (typeof cached === "number") parts.push(tr("chat.tokensCached", { count: formatTokens(cached) }));
+  return parts.join(" · ");
+}
+
+/**
+ * The turn's rate metrics ("TTFT 1.09s · 82.4 t/s"). Each part hides when the
+ * host recorded no usable timing or tokens, so a turn without them shows
+ * neither a zero nor an empty separator.
+ */
+function turnRateLabel(turn: unknown): string {
+  const parts: string[] = [];
+  const ttft = formatTtft(turnTtftMs(turn));
+  if (ttft) parts.push(tr("chat.turnTtft", { value: ttft }));
+  const rate = formatRate(turnOutputRate(turn));
+  if (rate) parts.push(tr("chat.turnRate", { value: rate }));
   return parts.join(" · ");
 }
 
@@ -3947,7 +3994,9 @@ function TurnFooter(props: { turn: unknown; visible?: boolean; allowFork?: boole
   const hasAnswer = computed(() => turnHasAssistantText(props.turn));
   const turnId = computed(() => turnKeyOf(props.turn));
   const meta = computed(() =>
-    [turnMetadataLabel(props.turn), turnTokenLabel(props.turn)].filter(Boolean).join(" · "),
+    [turnMetadataLabel(props.turn), turnTokenLabel(props.turn), turnRateLabel(props.turn)]
+      .filter(Boolean)
+      .join(" · "),
   );
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   cleanup(() => {
@@ -4936,7 +4985,7 @@ function TranscriptBlockCell(props: {
                 </>
               }
             >
-              <If when={r().liveMode === "waiting"} else={<View style={{ height: controlHeight.xs }} />}>
+              <If when={r().liveMode === "waiting"} else={<LiveStreamRateLabel pane={props.pane ?? 0} />}>
                 <TurnWaitingIndicator
                   startedAt={r().waitingStartedAt}
                   accessibilityLabel={r().waitingAccessibilityLabel ?? "turn-waiting-indicator"}

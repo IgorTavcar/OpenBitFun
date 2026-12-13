@@ -2583,6 +2583,12 @@ pub struct RemoteChatHistoryRound {
     pub start_time_ms: u64,
     pub end_time_ms: Option<u64>,
     pub duration_ms: Option<u64>,
+    /// Request start to first effective output of the accepted attempt,
+    /// carried into the turn view's timing for footer rate metrics.
+    pub ttft_ms: Option<u64>,
+    /// Attempts the round needed; a retried round makes an aggregate rate
+    /// unreliable because timing covers one attempt while tokens cover all.
+    pub attempt_count: Option<u32>,
     pub effective_model_name: Option<String>,
     pub text_items: Vec<RemoteChatHistoryTextItem>,
     pub thinking_items: Vec<RemoteChatHistoryThinkingItem>,

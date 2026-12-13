@@ -2959,6 +2959,8 @@ export const enUSMessages = {
   "chat.tokensIn": "{{count}} in",
   "chat.tokensOut": "{{count}} out",
   "chat.tokensCached": "{{count}} cached",
+  "chat.turnTtft": "TTFT {{value}}",
+  "chat.turnRate": "{{value}} t/s",
   "chat.failureProvider": "provider {{value}}",
   "chat.failureCode": "code {{value}}",
   "chat.failureRequest": "request {{value}}",

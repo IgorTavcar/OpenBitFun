@@ -2958,6 +2958,8 @@ export const zhTWMessages: Record<MessageKey, string> = {
   "chat.tokensIn": "輸入 {{count}}",
   "chat.tokensOut": "輸出 {{count}}",
   "chat.tokensCached": "快取 {{count}}",
+  "chat.turnTtft": "TTFT {{value}}",
+  "chat.turnRate": "{{value}} t/s",
   "chat.failureProvider": "提供者 {{value}}",
   "chat.failureCode": "錯誤碼 {{value}}",
   "chat.failureRequest": "請求 {{value}}",

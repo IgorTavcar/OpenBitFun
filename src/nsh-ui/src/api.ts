@@ -305,6 +305,14 @@ export interface TranscriptTurnView {
   errorDetail?: Record<string, unknown>;
   effectiveModel?: string;
   durationMs?: number;
+  /**
+   * Model timing for the footer's rate metrics, when the host recorded it.
+   * Additive: an older host omits it and the footer degrades to hidden fields.
+   * `ttftMs` is the first model round's time to first token; `modelTimeMs` is
+   * the sum of model request durations (the rate denominator), omitted when a
+   * round retried or lacks usable timing.
+   */
+  timing?: { ttftMs?: number; modelTimeMs?: number };
   startTimeMs: number;
   assistantTimestampMs: number;
   tokenUsage?: { inputTokens: number; outputTokens?: number; cachedTokens?: number; totalTokens: number };
