@@ -75,8 +75,10 @@ fn forward_subagent_invocation_context(
     context: &ToolUseContext,
     subagent_context: &mut HashMap<String, String>,
 ) {
+    use crate::agentic::tools::tool_context_runtime::normalize_permission_approval_strategy;
     use openbitfun_agent_runtime::permission::{
-        AUTO_APPROVE_ASK_CONTEXT_KEY, PERMISSION_MODE_CONTEXT_KEY,
+        AUTO_APPROVE_ASK_CONTEXT_KEY, PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY,
+        PERMISSION_MODE_CONTEXT_KEY,
     };
     use openbitfun_agent_runtime::remote_file_delivery::{
         TOOL_CONTEXT_PEER_DEVICE_CONTROL_KEY, TOOL_CONTEXT_REMOTE_FILE_DELIVERY_KEY,
@@ -115,6 +117,23 @@ fn forward_subagent_invocation_context(
         subagent_context.insert(
             PERMISSION_MODE_CONTEXT_KEY.to_string(),
             mode.as_str().to_string(),
+        );
+    }
+
+    // Carry any valid invocation-scoped approval strategy override into the
+    // child (e.g. `immediate_allow` from `exec --auto`). Static denies and the
+    // parent runtime ceiling are still enforced independently before ask
+    // approval is ever consulted.
+    subagent_context.remove(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY);
+    if let Some(strategy) = context
+        .custom_data
+        .get(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY)
+        .and_then(Value::as_str)
+        .and_then(normalize_permission_approval_strategy)
+    {
+        subagent_context.insert(
+            PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+            strategy.to_string(),
         );
     }
 }
@@ -1631,5 +1650,168 @@ mod target_context_tests {
         assert!(!child.contains_key(USER_INPUT_AVAILABLE_CONTEXT_KEY));
         assert!(!child.contains_key("parent_tool_runtime_state"));
         assert_eq!(child["deep_review_subagent_role"], "reviewer");
+    }
+
+    #[test]
+    fn child_context_inherits_valid_permission_approval_strategies() {
+        use openbitfun_agent_runtime::permission::PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY;
+
+        for (raw, expected) in [
+            ("immediate_allow", "immediate_allow"),
+            (" IMMEDIATE_ALLOW ", "immediate_allow"),
+            ("model", "model"),
+            ("Model", "model"),
+            ("interactive", "interactive"),
+        ] {
+            let mut parent = parent_tool_context();
+            parent.custom_data.insert(
+                PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+                Value::String(raw.to_string()),
+            );
+            let mut child = HashMap::new();
+
+            forward_subagent_invocation_context(&parent, &mut child);
+
+            assert_eq!(
+                child
+                    .get(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY)
+                    .map(String::as_str),
+                Some(expected),
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn child_context_rejects_invalid_and_clears_stale_permission_approval_strategy() {
+        use openbitfun_agent_runtime::permission::PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY;
+
+        for invalid in [
+            Value::String(String::new()),
+            Value::String("   ".to_string()),
+            Value::String("always_allow".to_string()),
+            Value::Bool(true),
+        ] {
+            let mut parent = parent_tool_context();
+            parent.custom_data.insert(
+                PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+                invalid.clone(),
+            );
+            let mut child = HashMap::from([(
+                PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+                "immediate_allow".to_string(),
+            )]);
+
+            forward_subagent_invocation_context(&parent, &mut child);
+
+            assert!(
+                !child.contains_key(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY),
+                "invalid={invalid:?}"
+            );
+        }
+
+        let parent = parent_tool_context();
+        let mut child = HashMap::from([(
+            PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+            "immediate_allow".to_string(),
+        )]);
+        forward_subagent_invocation_context(&parent, &mut child);
+        assert!(!child.contains_key(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY));
+    }
+
+    #[test]
+    fn immediate_allow_submission_propagates_from_turn_metadata_into_delegated_child() {
+        use crate::agentic::coordination::coordinator::copy_turn_control_context;
+        use crate::agentic::core::ToolCall;
+        use crate::agentic::tools::pipeline::{
+            ToolExecutionContext, ToolExecutionOptions, ToolTask,
+        };
+        use crate::agentic::tools::tool_context_runtime::build_tool_use_context_for_task;
+        use crate::agentic::tools::ToolRuntimeRestrictions;
+        use openbitfun_agent_runtime::permission::{
+            PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY, PERMISSION_MODE_CONTEXT_KEY,
+        };
+        use openbitfun_runtime_ports::DelegationPolicy;
+        use serde_json::json;
+        use tokio_util::sync::CancellationToken;
+        use tool_runtime::context::PrimaryModelFacts;
+
+        // Matches `approval_metadata(CliApprovalPolicy::ImmediateAllow)` emitted by `openbitfun exec --auto`.
+        let submission_metadata = json!({
+            USER_INPUT_AVAILABLE_CONTEXT_KEY: false,
+            AUTO_APPROVE_ASK_CONTEXT_KEY: true,
+            PERMISSION_MODE_CONTEXT_KEY: "auto_approve",
+            PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY: "immediate_allow",
+        });
+        let mut parent_context_vars = HashMap::new();
+        copy_turn_control_context(&mut parent_context_vars, Some(&submission_metadata));
+        // Mirror per-round mode resolution written by ExecutionEngine::context_vars_for_round.
+        parent_context_vars.insert(
+            PERMISSION_MODE_CONTEXT_KEY.to_string(),
+            "auto_approve".to_string(),
+        );
+
+        let task = ToolTask::new(
+            ToolCall {
+                tool_id: "call_spawn_1".to_string(),
+                tool_name: "AgentSpawn".to_string(),
+                arguments: json!({ "prompt": "check status" }),
+                ..ToolCall::default()
+            },
+            ToolExecutionContext {
+                session_id: "parent-session".to_string(),
+                dialog_turn_id: "parent-turn".to_string(),
+                round_id: "parent-round".to_string(),
+                attempt_id: None,
+                attempt_index: None,
+                agent_type: "agentic".to_string(),
+                workspace: None,
+                model_client: None,
+                primary_model_facts: PrimaryModelFacts::default(),
+                context_vars: parent_context_vars,
+                subagent_parent_info: None,
+                permission_delegation: None,
+                delegation_policy: DelegationPolicy::top_level(),
+                deferred_tools: Vec::new(),
+                loaded_deferred_tool_specs: Vec::new(),
+                allowed_tools: vec!["AgentSpawn".to_string()],
+                runtime_tool_restrictions: ToolRuntimeRestrictions::default(),
+                steering_interrupt: None,
+                workspace_services: None,
+                terminal_port: None,
+                remote_exec_port: None,
+            },
+            ToolExecutionOptions::default(),
+        );
+
+        let tool_use_context =
+            build_tool_use_context_for_task(&task, None, CancellationToken::new());
+        let mut child_context = HashMap::new();
+        forward_subagent_invocation_context(&tool_use_context, &mut child_context);
+
+        assert_eq!(
+            child_context
+                .get(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY)
+                .map(String::as_str),
+            Some("immediate_allow")
+        );
+        assert_eq!(
+            child_context
+                .get(PERMISSION_MODE_CONTEXT_KEY)
+                .map(String::as_str),
+            Some("auto_approve")
+        );
+        assert_eq!(
+            child_context
+                .get(AUTO_APPROVE_ASK_CONTEXT_KEY)
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            child_context
+                .get(USER_INPUT_AVAILABLE_CONTEXT_KEY)
+                .map(String::as_str),
+            Some("false")
+        );
     }
 }
