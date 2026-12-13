@@ -53,6 +53,7 @@ import {
   trafficLightInsetPx,
   usesNativeDragRegions,
   windowControlsRightInsetPx,
+  windowFullscreen,
   windowMaximized,
   windowPlatform,
   windowShellId,
@@ -2836,9 +2837,11 @@ const sidebarDocked = computed(() => drawerOpen() && !compactShell() && !overlay
 const nativeWindowsCanvas = computed(() => nativeWindow() && windowPlatform() === "windows");
 const nativeMacCanvas = computed(() => nativeWindow() && windowPlatform() === "macos" && !compactShell());
 const windowToolbarBottomPadding = computed(() => nativeMacCanvas() ? macToolbarBottomPadding : 0);
-// The desktop scene and sidebar share the caption row. A compact window cannot
-// reserve the system buttons' width in its touch-sized scene headers.
-const hasWindowsTitleBar = computed(() => nativeWindowsCanvas() && compactShell() && windowControlsRightInsetPx() > 0);
+// Windows hosts the native minimize/maximize/close caption buttons in a dedicated
+// top title bar row so scene toolbars and headers stay unobstructed below it.
+const hasWindowsTitleBar = computed(() =>
+  nativeWindowsCanvas() && !windowFullscreen() && !pageDrawsWindowControls(),
+);
 const workspaceCaptionInset = computed(() => hasWindowsTitleBar() ? 0 : windowControlsRightInsetPx());
 const joinedWindowsCanvas = computed(() => nativeWindowsCanvas() && sidebarDocked());
 const floatingCanvas = computed(() => !compactShell() && !nativeWindowsCanvas());
@@ -2929,7 +2932,7 @@ const sceneCanHostNavigation = computed(() => {
   }
 });
 const inlineSceneNavigation = computed(() =>
-  !compactShell() && !sidebarDocked() && !pageDrawsWindowControls() && sceneCanHostNavigation(),
+  !hasWindowsTitleBar() && !compactShell() && !sidebarDocked() && !pageDrawsWindowControls() && sceneCanHostNavigation(),
 );
 const collapsedSceneNavigation = {
   inset: collapsedNavInset,
@@ -2974,7 +2977,10 @@ function sceneCaptionInset(): number {
 const dockedAuxMaxHeight = computed(() => {
   const height = shellHeight();
   if (height <= 0) return AUX_MAX_HEIGHT;
-  const canvasHeight = Math.max(0, height - (nativeWindowsCanvas() ? 0 : layout.canvasInset * 2) - layout.topBarHeight);
+  const canvasHeight = Math.max(
+    0,
+    height - (hasWindowsTitleBar() ? layout.topBarHeight : 0) - (nativeWindowsCanvas() ? 0 : layout.canvasInset * 2) - layout.topBarHeight,
+  );
   const maxByCol = Math.floor(canvasHeight * 0.68) - 9;
   return Math.max(AUX_MIN_HEIGHT, Math.min(AUX_MAX_HEIGHT, maxByCol));
 });
