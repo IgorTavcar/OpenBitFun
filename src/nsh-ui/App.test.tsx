@@ -2975,7 +2975,10 @@ test("external agents report why a client cannot run, and the document is writte
   const picker = column("permission-opencode");
   expect(picker.width).toBeGreaterThan(0);
   expect(column("permission-codex")).toEqual(picker);
-  expect(column("download-codex")).toEqual(column("stop-opencode"));
+  const stopBtn = column("stop-opencode");
+  const downloadBtn = column("download-codex");
+  expect(stopBtn.x + stopBtn.width).toBeLessThan(picker.x);
+  expect(downloadBtn.x + downloadBtn.width).toBe(stopBtn.x + stopBtn.width);
 
   // The adapter download refreshes the requirements before updating the row.
   await app.press("Download adapter");
@@ -3008,10 +3011,10 @@ test("external agents report why a client cannot run, and the document is writte
   expect(app.value("acp-json")).toBe(empty);
 });
 
-test("ACP presets require an explicit add and stop offering configured agents", async () => {
+test("ACP presets offer one-click add rows aligned flush right and stop offering configured agents", async () => {
   const backend = createBackend({ acpClients: [], acpProbes: [
     { id: "claude-code", presetName: "Claude Code", runnable: true },
-    { id: "codex", presetName: "Codex", runnable: true },
+    { id: "codex", presetName: "Codex", adapter: { name: "codex-acp", installed: false }, runnable: false },
   ] });
   const invoke = backend.handlers["openbitfun.invoke"];
   const writes: string[] = [];
@@ -3029,22 +3032,19 @@ test("ACP presets require an explicit add and stop offering configured agents", 
   const app = await open("./App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
   await app.press("Settings");
   await app.press("nav-settings-page-external-agents");
-  await app.waitFor("id:acp-preset-select");
-  expect(app.enabled("id:acp-add-preset")).toBe(false);
-  await app.press("id:acp-preset-select");
-  await app.press("acp-preset-codex");
-  expect(writes).toHaveLength(0);
-  await app.press("id:acp-add-preset");
-  await app.waitUntil(() => writes.length > 0 && app.enabled("id:acp-preset-select"));
+  await app.waitFor("id:acp-add-preset-codex");
+  await app.waitFor("id:acp-add-preset-claude-code");
+  await app.waitFor("text:Installed on this device");
+  await app.waitFor("text:Install codex-acp to use this agent");
+  expect(app.enabled("id:acp-add-preset-codex")).toBe(true);
+  await app.press("id:acp-add-preset-codex");
+  await app.waitUntil(() => writes.length > 0 && app.shows("id:acp-permission-codex"));
   expect(writes).toEqual(["codex"]);
-  const preset = app.layout("id:acp-preset-select")!;
+  expect(app.shows("id:acp-add-preset-codex")).toBe(false);
+  expect(app.shows("id:acp-add-preset-claude-code")).toBe(true);
+  const presetAdd = app.layout("id:acp-add-preset-claude-code")!;
   const permission = app.layout("id:acp-permission-codex")!;
-  expect(permission.x).toBe(preset.x);
-  expect(permission.width).toBe(preset.width);
-  expect(app.enabled("id:acp-add-preset")).toBe(false);
-  await app.press("id:acp-preset-select");
-  await app.waitFor("acp-preset-claude-code");
-  expect(app.shows("acp-preset-codex")).toBe(false);
+  expect(Math.abs((permission.x + permission.width) - (presetAdd.x + presetAdd.width))).toBeLessThanOrEqual(1);
 });
 
 test("a host without ACP commands hides the external-agents section", async () => {

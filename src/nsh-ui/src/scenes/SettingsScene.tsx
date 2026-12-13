@@ -147,6 +147,7 @@ import {
   acpNotice,
   acpProbing,
   acpProbes,
+  acpPresetStatus,
   acpRowStatus,
   availableAcpPresets,
   addAcpPreset,
@@ -3975,169 +3976,173 @@ function McpSection() {
   );
 }
 
-/** Keep the action column even for an idle agent, so changing its state never moves the picker. */
-function AcpSettingsRow(props: {
-  label: string;
-  description?: string;
-  marker?: JSX.Element;
-  first?: boolean;
-  picker: JSX.Element;
-  pickerHint?: string;
-  children?: JSX.Element;
-}) {
-  return <ConfigRow label={props.label} description={props.description} labelTrailing={props.marker}
-    topDivider={!props.first} divider={false} padding={space.md}
-    controlWidth={textSize(320)} controlStyle={{ flexWrap: "nowrap", gap: space.sm }}>
-    <View tooltip={props.pickerHint} style={{ flex: 1, minWidth: 0 }}>{props.picker}</View>
-    <View style={{ width: textSize(currentLocale() === "en-US" ? 144 : 108), maxWidth: "46%", flexShrink: 0, gap: space.xs }}>
-      {props.children}
-    </View>
-  </ConfigRow>;
-}
-
-/** Choosing a preset is a draft. Adding it explicitly updates the device's agent list. */
-function AcpPresetRow() {
-  const choice = signal("");
-  const preset = () => availableAcpPresets().find(item => item.id === choice());
-  const add = async () => {
-    const id = preset()?.id;
-    if (!id || acpBusy()) return;
-    await addAcpPreset(id);
-    if (!preset()) choice.set("");
-  };
-  return <AcpSettingsRow label={tr("settings.acp.availablePresets")}
-    picker={
-      <SelectDropdown size="sm" fullWidth align="end" testID="acp-preset-select"
-        accessibilityLabel={tr("settings.acp.availablePresets")} placeholder={tr("settings.acp.choosePreset")}
-        value={preset()?.id ?? null} disabled={Boolean(acpBusy()) || acpProbing()}
-        options={availableAcpPresets().map(item => ({
-          value: item.id, label: item.presetName, accessibilityLabel: "acp-preset-" + item.id,
-        }))} onChange={choice.set} />
-    }>
-    <Button size="sm" fullWidth variant="primary" leadingIcon="plus" label={tr("common.add")}
-      testID="acp-add-preset" disabled={!preset() || Boolean(acpBusy()) || acpProbing()}
-      loading={Boolean(choice()) && acpBusy() === choice()} onPress={() => void add()} />
-  </AcpSettingsRow>;
-}
-
 function AcpSection() {
   enterAcpSettings();
   cleanup(closeAcpJson);
   return (
     <If when={acpSupported() !== false}>
-      <SettingsSection
-        flush={true}
-        title={tr("settings.acp.title")}
-        subtitle={tr("settings.acp.subtitle")}
-        extra={
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-            <If when={acpProbing()}>
-              <Spinner size={13} color={palette().accent} />
+      <View style={{ gap: layout.sectionGap }}>
+        <SettingsSection
+          flush={true}
+          title={tr("settings.acp.title")}
+          subtitle={tr("settings.acp.subtitle")}
+          extra={
+            <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+              <If when={acpProbing()}>
+                <Spinner size={13} color={palette().accent} />
+              </If>
+              <Button
+                label={tr("settings.mcp.json")}
+                variant="ghost"
+                size="sm"
+                leadingIcon="file-code"
+                disabled={Boolean(acpBusy()) || acpSupported() !== true}
+                accessibilityLabel="acp-json-toggle"
+                onPress={() => void openAcpJson()}
+              />
+              <IconButton
+                icon="refresh"
+                size="sm"
+                tooltip={acpProbing() ? tr("settings.acp.probing") : tr("settings.acp.reload")}
+                disabled={Boolean(acpBusy()) || acpProbing()}
+                accessibilityLabel="acp-reload"
+                onPress={() => {
+                  void loadAcpClients();
+                  void probeAcpClients(true);
+                }}
+              />
+            </View>
+          }
+        >
+          <View>
+            <If when={acpNotice()}>
+              {notice => (
+                <FloatingNotice tone="info" message={localizeHostError(notice())} />
+              )}
             </If>
-            <Button
-              label={tr("settings.mcp.json")}
-              variant="ghost"
-              size="sm"
-              leadingIcon="file-code"
-              disabled={Boolean(acpBusy()) || acpSupported() !== true}
-              accessibilityLabel="acp-json-toggle"
-              onPress={() => void openAcpJson()}
-            />
-            <IconButton
-              icon="refresh"
-              size="sm"
-              tooltip={acpProbing() ? tr("settings.acp.probing") : tr("settings.acp.reload")}
-              disabled={Boolean(acpBusy()) || acpProbing()}
-              accessibilityLabel="acp-reload"
-              onPress={() => {
-                void loadAcpClients();
-                void probeAcpClients(true);
-              }}
-            />
-          </View>
-        }
-      >
-        <View>
-          <If when={acpNotice()}>
-            {notice => (
-              <FloatingNotice tone="info" message={localizeHostError(notice())} />
-            )}
-          </If>
 
-          <If when={acpListError()}>
-            {message => <FloatingNotice tone="danger" message={localizeHostError(message())} />}
-          </If>
-          <If when={acpSupported() === null && !acpListError()}><SettingsLoadingLine /></If>
-          <If when={acpSupported() === true && !acpListError() && acpClients().length === 0}>
-            <SettingsEmptyState icon="agent" message={tr(availableAcpPresets().length > 0
-              ? "settings.acp.empty" : "settings.acp.emptyCustom")} />
-          </If>
-          <Each of={acpClients()} key={client => client.id}>
-            {(client, index) => (
-              <AcpSettingsRow first={index() === 0} label={client().name || client().id}
-                description={acpRowStatus(client())}
-                marker={<>
-                  <StateMark state={client().status === "running" || client().status === "starting" ? "working"
-                    : acpProbes()[client().id]?.runnable === false ? "needs_you" : "idle"} size={12} />
-                  <If when={!client().enabled && acpProbes()[client().id]?.runnable === false}>
-                    <Text style={textStyle("caption")}>{tr("common.disabled")}</Text>
+            <If when={acpListError()}>
+              {message => <FloatingNotice tone="danger" message={localizeHostError(message())} />}
+            </If>
+            <If when={acpSupported() === null && !acpListError()}><SettingsLoadingLine /></If>
+            <If when={acpSupported() === true && !acpListError() && acpClients().length === 0}>
+              <SettingsEmptyState icon="agent" message={tr(availableAcpPresets().length > 0
+                ? "settings.acp.empty" : "settings.acp.emptyCustom")} />
+            </If>
+            <Each of={acpClients()} key={client => client.id}>
+              {(client, index) => (
+                <ConfigRow
+                  label={client().name || client().id}
+                  description={acpRowStatus(client())}
+                  labelTrailing={
+                    <>
+                      <StateMark state={client().status === "running" || client().status === "starting" ? "working"
+                        : acpProbes()[client().id]?.runnable === false ? "needs_you" : "idle"} size={12} />
+                      <If when={!client().enabled && acpProbes()[client().id]?.runnable === false}>
+                        <Text style={textStyle("caption")}>{tr("common.disabled")}</Text>
+                      </If>
+                    </>
+                  }
+                  topDivider={index() !== 0}
+                  divider={false}
+                  padding={space.md}
+                  controlStyle={{
+                    justifyContent: settingsCompact() ? "flex-start" : "flex-end",
+                    gap: space.sm,
+                  }}
+                >
+                  <If when={client().status === "running" || client().status === "starting"}>
+                    <Button label={tr("common.stop")} variant="outline" size="sm" pill={false}
+                      testID={`acp-stop-${client().id}`} disabled={Boolean(acpBusy())}
+                      onPress={() => void stopAcpClient(client().id)} />
                   </If>
-                </>}
-                pickerHint={tr("settings.acp.permissions")}
-                picker={
-                  <SelectDropdown size="sm" fullWidth
-                    value={client().permissionMode || "ask"}
-                    options={ACP_PERMISSION_MODES.map(mode => ({
-                      value: mode,
-                      label: mode === "allow_once" ? tr("settings.acp.permissionAllowOnce")
-                        : mode === "reject_once" ? tr("settings.acp.permissionRejectOnce") : tr("settings.acp.permissionAsk"),
-                      accessibilityLabel: `acp-permission-${client().id}-${mode}`,
-                    }))}
-                    testID={`acp-permission-${client().id}`}
-                    accessibilityLabel={`${client().name || client().id} · ${tr("settings.acp.permissions")}`}
-                    disabled={Boolean(acpBusy())}
-                    align="end"
-                    onChange={mode => void setAcpPermissionMode(client().id, mode)}
-                  />
-                }>
-                <If when={client().status === "running" || client().status === "starting"}>
-                  <Button label={tr("common.stop")} variant="ghost" size="sm" fullWidth
-                    testID={`acp-stop-${client().id}`} disabled={Boolean(acpBusy())}
-                    onPress={() => void stopAcpClient(client().id)} />
-                </If>
-                <If when={acpProbes()[client().id]?.cliInstallable && !acpProbes()[client().id]?.tool?.installed}>
-                  <Button label={acpBusy() === client().id ? tr("common.installing") : tr("settings.acp.installCli")}
-                    variant="ghost" size="sm" fullWidth
-                    testID={`acp-install-${client().id}`} disabled={Boolean(acpBusy())}
-                    onPress={() => void installAcpClient(client().id)} />
-                </If>
-                <If when={acpProbes()[client().id]?.adapter?.installed === false}>
-                  <Button label={tr("settings.acp.downloadAdapter")} size="sm" variant="ghost" fullWidth
-                    testID={`acp-download-${client().id}`} disabled={Boolean(acpBusy())}
-                    onPress={() => void downloadAcpAdapter(client().id)} />
-                </If>
-              </AcpSettingsRow>
-            )}
-          </Each>
-          <If when={acpSupported() === true && !acpListError() && availableAcpPresets().length > 0}>
-            <AcpPresetRow />
-          </If>
-        </View>
+                  <If when={acpProbes()[client().id]?.cliInstallable && !acpProbes()[client().id]?.tool?.installed}>
+                    <Button label={acpBusy() === client().id ? tr("common.installing") : tr("settings.acp.installCli")}
+                      variant="outline" size="sm" pill={false}
+                      testID={`acp-install-${client().id}`} disabled={Boolean(acpBusy())}
+                      onPress={() => void installAcpClient(client().id)} />
+                  </If>
+                  <If when={acpProbes()[client().id]?.adapter?.installed === false}>
+                    <Button label={tr("settings.acp.downloadAdapter")} variant="outline" size="sm" pill={false}
+                      testID={`acp-download-${client().id}`} disabled={Boolean(acpBusy())}
+                      onPress={() => void downloadAcpAdapter(client().id)} />
+                  </If>
+                  <View
+                    tooltip={tr("settings.acp.permissions")}
+                    style={{
+                      width: settingsCompact() ? undefined : textSize(176),
+                      flexGrow: settingsCompact() ? 1 : 0,
+                      flexShrink: 0,
+                      minWidth: settingsCompact() ? textSize(160) : 0,
+                    }}
+                  >
+                    <SelectDropdown size="sm" fullWidth
+                      value={client().permissionMode || "ask"}
+                      options={ACP_PERMISSION_MODES.map(mode => ({
+                        value: mode,
+                        label: mode === "allow_once" ? tr("settings.acp.permissionAllowOnce")
+                          : mode === "reject_once" ? tr("settings.acp.permissionRejectOnce") : tr("settings.acp.permissionAsk"),
+                        accessibilityLabel: `acp-permission-${client().id}-${mode}`,
+                      }))}
+                      testID={`acp-permission-${client().id}`}
+                      accessibilityLabel={`${client().name || client().id} · ${tr("settings.acp.permissions")}`}
+                      disabled={Boolean(acpBusy())}
+                      align="end"
+                      onChange={mode => void setAcpPermissionMode(client().id, mode)}
+                    />
+                  </View>
+                </ConfigRow>
+              )}
+            </Each>
+          </View>
+        </SettingsSection>
 
-        <JsonConfigDialog open={acpJsonOpen()} ready={acpJsonReady()} dirty={acpJsonDirty()} saving={acpJsonSaving()}
-          title={tr("settings.acp.jsonTitle")} subtitle={tr("settings.acp.jsonSubtitle")}
-          dialogLabel="acp-json-modal" inputLabel="acp-json"
-          status={acpJsonDirty() ? tr("settings.acp.unsavedChanges")
-            : acpJsonReady() ? tr("settings.acp.loaded") : acpJsonNotice() ? "" : tr("common.loading")}
-          value={acpJsonText()} readOnly={acpJsonSaving()} canSave={canSaveAcpJson()}
-          cancelLabel={tr("common.discard")} cancelAccessibilityLabel="acp-json-discard" saveAccessibilityLabel="acp-json-save"
-          onChange={editAcpJson} onClose={() => requestSettingsTransition({ kind: "acp-close" })}
-          onCancel={closeAcpJson} onSave={() => void saveAcpJson()}>
-          <If when={acpJsonNotice()}>
-            {notice => <FloatingNotice tone="danger" message={localizeHostError(notice())} />}
-          </If>
-        </JsonConfigDialog>
-      </SettingsSection>
+        <If when={acpSupported() === true && !acpListError() && availableAcpPresets().length > 0}>
+          <SettingsSection flush={true} title={tr("settings.acp.availablePresets")}>
+            <View>
+              <Each of={availableAcpPresets()} key={preset => preset.id}>
+                {(preset, index) => (
+                  <ConfigRow
+                    label={preset().presetName}
+                    description={acpPresetStatus(preset()) || undefined}
+                    topDivider={index() !== 0}
+                    divider={false}
+                    padding={space.md}
+                    wrap={false}
+                  >
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      pill={false}
+                      leadingIcon="plus"
+                      label={tr("common.add")}
+                      testID={`acp-add-preset-${preset().id}`}
+                      accessibilityLabel={`${tr("common.add")} ${preset().presetName}`}
+                      disabled={Boolean(acpBusy()) || acpProbing()}
+                      loading={acpBusy() === preset().id}
+                      onPress={() => void addAcpPreset(preset().id)}
+                    />
+                  </ConfigRow>
+                )}
+              </Each>
+            </View>
+          </SettingsSection>
+        </If>
+      </View>
+
+      <JsonConfigDialog open={acpJsonOpen()} ready={acpJsonReady()} dirty={acpJsonDirty()} saving={acpJsonSaving()}
+        title={tr("settings.acp.jsonTitle")} subtitle={tr("settings.acp.jsonSubtitle")}
+        dialogLabel="acp-json-modal" inputLabel="acp-json"
+        status={acpJsonDirty() ? tr("settings.acp.unsavedChanges")
+          : acpJsonReady() ? tr("settings.acp.loaded") : acpJsonNotice() ? "" : tr("common.loading")}
+        value={acpJsonText()} readOnly={acpJsonSaving()} canSave={canSaveAcpJson()}
+        cancelLabel={tr("common.discard")} cancelAccessibilityLabel="acp-json-discard" saveAccessibilityLabel="acp-json-save"
+        onChange={editAcpJson} onClose={() => requestSettingsTransition({ kind: "acp-close" })}
+        onCancel={closeAcpJson} onSave={() => void saveAcpJson()}>
+        <If when={acpJsonNotice()}>
+          {notice => <FloatingNotice tone="danger" message={localizeHostError(notice())} />}
+        </If>
+      </JsonConfigDialog>
     </If>
   );
 }

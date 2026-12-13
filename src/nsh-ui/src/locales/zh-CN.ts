@@ -3185,7 +3185,7 @@ export const zhCNMessages: Record<MessageKey, string> = {
   "settings.acp.missing": "需安装 {{name}}",
   "settings.acp.unavailable": "无法启动，请检查 JSON 中的启动命令。",
   "settings.acp.emptyCustom": "尚未添加智能体。可在 JSON 配置中添加 ACP 智能体。",
-  "settings.acp.choosePreset": "选择智能体",
+  "settings.acp.presetReady": "本地已安装",
   // end settings (round 4)
   // App shell & navigation (round 4)
   "shell.window.minimize": "最小化",

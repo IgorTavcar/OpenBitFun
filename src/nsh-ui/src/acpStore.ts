@@ -336,6 +336,13 @@ export async function installAcpClient(clientId: string): Promise<void> {
   await clientAction("install_acp_client_cli", clientId, tr("settings.acp.installed"));
 }
 
+function missingRequirements(probe: AcpProbe): string[] {
+  const missing: string[] = [];
+  if (probe.tool && !probe.tool.installed) missing.push(probe.tool.name || "CLI");
+  if (probe.adapter && !probe.adapter.installed) missing.push(probe.adapter.name || tr("settings.acp.adapter"));
+  return missing;
+}
+
 /** The one-line state a row shows: a running client, or why it cannot run. */
 export function acpRowStatus(client: AcpClient): string {
   if (client.status === "running") return tr("common.running");
@@ -344,12 +351,17 @@ export function acpRowStatus(client: AcpClient): string {
   const probe = acpProbes()[client.id];
   if (!probe) return !client.enabled ? tr("common.disabled") : client.command ? tr("common.enabled") : tr("settings.acp.noCommand");
   if (probe.runnable) return tr(client.enabled ? "settings.acp.ready" : "common.disabled");
-  const missing: string[] = [];
-  if (probe.tool && !probe.tool.installed) missing.push(probe.tool.name || "CLI");
-  if (probe.adapter && !probe.adapter.installed) missing.push(probe.adapter.name || tr("settings.acp.adapter"));
+  const missing = missingRequirements(probe);
   return missing.length > 0
     ? tr("settings.acp.missing", { name: missing.join(", ") })
     : tr("settings.acp.unavailable");
+}
+
+/** The one-line availability hint for an unconfigured preset. */
+export function acpPresetStatus(probe: AcpProbe): string {
+  if (probe.runnable) return tr("settings.acp.presetReady");
+  const missing = missingRequirements(probe);
+  return missing.length > 0 ? tr("settings.acp.missing", { name: missing.join(", ") }) : "";
 }
 
 /** True when `archive_session` reports that a stale ACP session has no persisted metadata. */
