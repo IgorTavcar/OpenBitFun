@@ -268,10 +268,9 @@ impl ModelsDevCatalogService {
                 refresh_state.last_attempt = Some(now);
                 drop(refresh_state);
 
-                let client = match crate::reqwest_client_builder()
-                    .timeout(Duration::from_secs(10))
-                    .build()
-                {
+                let client = match crate::build_reqwest_client(|builder| {
+                    builder.timeout(Duration::from_secs(10))
+                }) {
                     Ok(client) => client,
                     Err(error) => {
                         warn!("Failed to create models.dev HTTP client: {}", error);

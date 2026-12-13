@@ -520,16 +520,17 @@ impl RemoteMCPTransport {
             None
         };
 
-        let http_client = crate::reqwest_client_builder()
-            .connect_timeout(Duration::from_secs(10))
-            .danger_accept_invalid_certs(false)
-            .tls_backend_rustls()
-            .default_headers(default_headers.clone())
-            .build()
-            .unwrap_or_else(|e| {
-                warn!("Failed to create HTTP client, using default config: {}", e);
-                crate::reqwest_client()
-            });
+        let http_client = crate::build_reqwest_client(|builder| {
+            builder
+                .connect_timeout(Duration::from_secs(10))
+                .danger_accept_invalid_certs(false)
+                .tls_backend_rustls()
+                .default_headers(default_headers.clone())
+        })
+        .unwrap_or_else(|e| {
+            warn!("Failed to create HTTP client, using default config: {}", e);
+            crate::reqwest_client()
+        });
 
         let transport = StreamableHttpClientTransport::with_client(
             OpenBitFunStreamableHttpClient {

@@ -8,7 +8,10 @@ use super::lifecycle::{
 };
 use super::patch::write_patch_to_path;
 use super::patch::{git_diff_base, untracked_files};
-use super::verification::{changed_files, detect_verify_command, needs_change_baseline};
+use super::verification::{
+    changed_files, detect_verify_command, is_always_ignored_verification_path,
+    is_untracked_scratch_path, needs_change_baseline,
+};
 use crate::diagnostics::ExitKind;
 use openbitfun_agent_runtime::sdk::{
     PermissionDelegationContext, PermissionRequest, PermissionRequestSource,
@@ -885,4 +888,82 @@ fn automatic_verifier_checks_the_nearest_cargo_package_and_test_target() {
     assert!(command.contains(
         "cargo check --manifest-path 'Cargo.toml' -p 'fixture' --test 'integration' --message-format=short"
     ));
+}
+
+#[test]
+fn automatic_verifier_excludes_scratch_and_internal_temp_files_while_keeping_real_changes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path();
+    std::fs::create_dir_all(workspace.join("src")).expect("src");
+    std::fs::create_dir_all(workspace.join("tmp")).expect("tracked tmp dir");
+    std::fs::write(workspace.join("src/app.py"), "value = 1\n").expect("tracked app.py");
+    std::fs::write(workspace.join("tmp/tracked_fixture.py"), "x = 1\n").expect("tracked tmp file");
+    commit_verification_fixture(workspace);
+
+    let base = git_diff_base(workspace).expect("execution base");
+    let initial_untracked = untracked_files(workspace);
+
+    // Create untracked scratch/temp/internal files (including broken syntax) that must be ignored.
+    for (rel, content) in [
+        (".scratch/dbg.py", "def broken(:\n"),
+        ("nested/.scratch/probe.py", "def broken(:\n"),
+        (".openbitfun/helper.py", "def broken(:\n"),
+        (".tmp/repro.js", "function (\n"),
+        ("tmp/untracked_dbg.py", "def broken(:\n"),
+        ("scratch/experiment.py", "def broken(:\n"),
+        ("__pycache__/cached.py", "def broken(:\n"),
+    ] {
+        let full = workspace.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(full, content).expect("write scratch file");
+    }
+
+    // With only scratch/temp untracked files present, no verifier command should be emitted.
+    assert!(changed_files(workspace, Some(&base), &initial_untracked).is_empty());
+    assert!(detect_verify_command(workspace, Some(&base), &initial_untracked).is_none());
+
+    // Real workspace edits and new real files (even with `scratch` or `tmp` in the filename,
+    // or a tracked file under `tmp/`) must still be verified.
+    std::fs::write(workspace.join("src/app.py"), "value = 2\n").expect("edit app.py");
+    std::fs::write(workspace.join("src/scratch.py"), "ok = True\n").expect("new real file");
+    std::fs::write(workspace.join("tmp/tracked_fixture.py"), "x = 2\n")
+        .expect("edit tracked tmp file");
+
+    let changed = changed_files(workspace, Some(&base), &initial_untracked);
+    assert_eq!(
+        changed,
+        vec![
+            "src/app.py".to_string(),
+            "src/scratch.py".to_string(),
+            "tmp/tracked_fixture.py".to_string(),
+        ]
+    );
+
+    let command =
+        detect_verify_command(workspace, Some(&base), &initial_untracked).expect("verifier");
+    assert!(command.contains("'src/app.py'"), "{command}");
+    assert!(command.contains("'src/scratch.py'"), "{command}");
+    assert!(command.contains("'tmp/tracked_fixture.py'"), "{command}");
+    assert!(!command.contains(".scratch"), "{command}");
+    assert!(!command.contains(".openbitfun"), "{command}");
+    assert!(!command.contains("untracked_dbg.py"), "{command}");
+}
+
+#[test]
+fn scratch_path_classifier_handles_absolute_tmp_and_normal_dotfiles() {
+    assert!(is_always_ignored_verification_path(".scratch/dbg.py"));
+    assert!(is_always_ignored_verification_path(
+        ".openbitfun/cache/x.py"
+    ));
+    assert!(is_always_ignored_verification_path("/tmp/dbg.py"));
+    assert!(is_always_ignored_verification_path("/var/tmp/dbg.py"));
+    assert!(is_untracked_scratch_path("tmp/dbg.py"));
+    assert!(is_untracked_scratch_path("scratch/dbg.py"));
+
+    // Do not hide tracked `tmp/` files or normal dotfiles / source filenames.
+    assert!(!is_always_ignored_verification_path("tmp/tracked.py"));
+    assert!(!is_untracked_scratch_path("src/scratch.py"));
+    assert!(!is_untracked_scratch_path(".github/scripts/check.py"));
 }

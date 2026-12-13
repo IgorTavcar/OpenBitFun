@@ -1,5 +1,7 @@
+use super::active_sessions::unregister_active_local_exec_session;
 use super::completion::{exec_command_local_completion, exec_command_remote_completion};
 use super::progress::ExecOutputProgressBridge;
+use super::self_kill_guard::{check_self_kill_command, HostProcessIdentity};
 use crate::agentic::tools::framework::{
     PermissionIntent, Tool, ToolResult, ToolUseContext, ValidationResult,
 };
@@ -48,6 +50,14 @@ impl WriteStdinTool {
         let parsed_input = write_stdin_input_from_input(input).ok_or_else(|| {
             OpenBitFunError::tool("session_id is required for WriteStdin".to_string())
         })?;
+        if !parsed_input.chars.is_empty() {
+            let host = HostProcessIdentity::current();
+            if let Some(violation) = check_self_kill_command(&parsed_input.chars, &host) {
+                return Err(OpenBitFunError::Validation(
+                    violation.format_rejection_message(&host),
+                ));
+            }
+        }
         let session_id = parsed_input.session_id;
         let request = RemoteWriteStdinRequest {
             session_id,
@@ -221,6 +231,25 @@ impl Tool for WriteStdinTool {
                 meta: None,
             };
         }
+        if let Some(chars) = input.get("chars").and_then(Value::as_str) {
+            if !context.is_some_and(ToolUseContext::is_remote) {
+                let host = HostProcessIdentity::current();
+                if let Some(violation) = check_self_kill_command(chars, &host) {
+                    return ValidationResult {
+                        result: false,
+                        message: Some(violation.format_rejection_message(&host)),
+                        error_code: Some(403),
+                        meta: Some(json!({
+                            "blocks_input_rewrite": true,
+                            "executed": false,
+                            "failure_kind": "self_kill_guard",
+                            "command": violation.command,
+                            "match_target": violation.match_target,
+                        })),
+                    };
+                }
+            }
+        }
         if let (Some(context), Some(chars)) = (context, input.get("chars").and_then(Value::as_str))
         {
             if let Some(rejection) =
@@ -263,6 +292,14 @@ impl Tool for WriteStdinTool {
         let parsed_input = write_stdin_input_from_input(input).ok_or_else(|| {
             OpenBitFunError::tool("session_id is required for WriteStdin".to_string())
         })?;
+        if !parsed_input.chars.is_empty() {
+            let host = HostProcessIdentity::current();
+            if let Some(violation) = check_self_kill_command(&parsed_input.chars, &host) {
+                return Err(OpenBitFunError::Validation(
+                    violation.format_rejection_message(&host),
+                ));
+            }
+        }
         let session_id = parsed_input.session_id;
         let request = TerminalWriteStdinRequest {
             session_id,
@@ -289,6 +326,7 @@ impl Tool for WriteStdinTool {
         let response = match response_result {
             Ok(response) => response,
             Err(error) if error.kind == PortErrorKind::NotFound => {
+                unregister_active_local_exec_session(terminal_port, session_id);
                 return Ok(Self::session_not_found_result(session_id, false));
             }
             Err(error) => {
@@ -298,6 +336,9 @@ impl Tool for WriteStdinTool {
                 )));
             }
         };
+        if response.session_id.is_none() {
+            unregister_active_local_exec_session(terminal_port, session_id);
+        }
 
         let mut data = write_stdin_result_value(ExecCommandResultFields {
             chunk_id: response.chunk_id,

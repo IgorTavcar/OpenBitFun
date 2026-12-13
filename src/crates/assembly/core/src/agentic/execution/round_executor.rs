@@ -8,7 +8,7 @@ use super::stream_processor::{
     StreamProcessError, StreamProcessOptions, StreamProcessor, StreamResult,
 };
 use super::types::{coordinator_owns_cancel_lifecycle, RoundContext, RoundResult};
-use crate::agentic::core::{Message, MessageContent, ToolCall};
+use crate::agentic::core::{render_system_reminder, Message, MessageContent, ToolCall};
 use crate::agentic::events::{
     AgenticEvent, EventPriority, EventQueue, ModelRoundAttemptDiagnostic,
     ModelRoundAttemptToolDiagnostic, ToolEventData,
@@ -286,9 +286,50 @@ impl RoundExecutor {
     }
 
     const MAX_STREAM_ATTEMPTS: usize = openbitfun_agent_stream::retry::MAX_MODEL_ATTEMPTS;
+    const MAX_REASONING_TRUNCATION_RECOVERIES: usize = 2;
 
     fn should_retry_provider_error(category: &ErrorCategory) -> bool {
         openbitfun_agent_stream::retry::should_retry(category)
+    }
+
+    fn reasoning_token_limit_recovery_prompt(
+        recovery_attempt: usize,
+        has_tools: bool,
+        finish_reason: &str,
+    ) -> String {
+        let body = match (recovery_attempt, has_tools) {
+            (1, true) => format!(
+                "Your previous attempt exhausted the output token limit (finish_reason={finish_reason}) during internal reasoning before emitting any tool call or visible response. Stop deliberating exhaustively, keep your remaining reasoning concise, and immediately emit either one concrete tool call to advance/verify the next step or your concise direct answer."
+            ),
+            (1, false) => format!(
+                "Your previous attempt exhausted the output token limit (finish_reason={finish_reason}) during internal reasoning before emitting any visible response. Keep your reasoning brief and immediately write your direct response now."
+            ),
+            (_, true) => format!(
+                "Your previous attempts exhausted the output token limit (finish_reason={finish_reason}) during internal reasoning with no tool call or visible output. Limit your internal reasoning to a few short sentences at most and immediately emit one small, concrete tool call or a brief direct answer now."
+            ),
+            (_, false) => format!(
+                "Your previous attempts exhausted the output token limit (finish_reason={finish_reason}) during internal reasoning with no visible response. Limit your internal reasoning to a few short sentences at most and immediately write a concise direct response now."
+            ),
+        };
+        render_system_reminder(&body)
+    }
+
+    fn reasoning_truncation_exhausted_error(
+        finish_reason: &str,
+        attempts: usize,
+        pool_selected: bool,
+    ) -> OpenBitFunError {
+        let message = format!(
+            "Model exhausted its output token limit during internal reasoning (finish_reason={finish_reason}) without producing visible text or tool calls after {attempts} attempts"
+        );
+        if pool_selected {
+            OpenBitFunError::AIProvider(AiProviderError::classified(
+                message,
+                ErrorCategory::ModelError,
+            ))
+        } else {
+            OpenBitFunError::AIClient(message)
+        }
     }
 
     fn prefer_pool_alternative(
@@ -1056,6 +1097,11 @@ impl RoundExecutor {
         let max_attempts = Self::MAX_STREAM_ATTEMPTS;
         let mut retry_reason = None;
         let mut attempts = ModelAttempts::new(max_attempts);
+        let mut reasoning_truncation_recoveries = 0usize;
+        let mut reasoning_recovery_nudge: Option<AIMessage> = None;
+        let has_tools = tool_definitions
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty());
         let (
             stream_result,
             send_to_stream_ms,
@@ -1188,7 +1234,7 @@ impl RoundExecutor {
             debug!(
                 "Sending request: model={}, messages={}, tools={}, round_attempt={}, local_retry={}/{}",
                 context.effective_model_name,
-                ai_messages.len(),
+                ai_messages.len() + usize::from(reasoning_recovery_nudge.is_some()),
                 tool_definitions.as_ref().map(|t| t.len()).unwrap_or(0),
                 attempt_number,
                 local_attempt_index + 1,
@@ -1199,9 +1245,13 @@ impl RoundExecutor {
                 .clone()
                 .map(|config| config.with_round_attempt(attempt_id.clone(), attempt_number));
             let request_context = context.model_request_context.clone();
+            let mut request_messages = ai_messages.clone();
+            if let Some(nudge) = &reasoning_recovery_nudge {
+                request_messages.push(nudge.clone());
+            }
             let send_future = self.models.send_once(
                 &ai_client,
-                ai_messages.clone(),
+                request_messages,
                 tool_definitions.clone(),
                 request_context,
                 request_trace_config,
@@ -1393,6 +1443,8 @@ impl RoundExecutor {
                     let ttft_ms = result.first_visible_output_ms.map(|first_output_ms| {
                         request_to_stream_processing_ms.saturating_add(first_output_ms)
                     });
+                    let reasoning_token_limit_truncated =
+                        result.is_reasoning_only_token_limit_truncation();
                     let disposition = attempts.resolve_stream(
                         lifecycle,
                         StreamObservation {
@@ -1406,7 +1458,21 @@ impl RoundExecutor {
                         },
                     );
                     usage_context.response_model = result.response_model.clone();
-                    self.record_attempt_usage(&context, &usage_context, result.usage.as_ref(), if result.partial_recovery_reason.is_some() { openbitfun_services_core::token_usage::types::ModelRequestOutcome::Failed } else { openbitfun_services_core::token_usage::types::ModelRequestOutcome::Completed }, context_window, is_subagent).await;
+                    self.record_attempt_usage(
+                        &context,
+                        &usage_context,
+                        result.usage.as_ref(),
+                        if result.partial_recovery_reason.is_some()
+                            || reasoning_token_limit_truncated
+                        {
+                            openbitfun_services_core::token_usage::types::ModelRequestOutcome::Failed
+                        } else {
+                            openbitfun_services_core::token_usage::types::ModelRequestOutcome::Completed
+                        },
+                        context_window,
+                        is_subagent,
+                    )
+                    .await;
                     let structured_stream_error = if context
                         .model_request_context
                         .output_schema
@@ -1426,6 +1492,85 @@ impl RoundExecutor {
                         // Report this round's usage before failing, without replaying the model
                         // request or dispatching even well-formed tool calls from it.
                         _ if structured_stream_error.is_some() => {}
+                        // The model exhausted its completion token limit purely inside
+                        // reasoning. Rather than burning up to 10 identical-prompt retries,
+                        // append a concise ephemeral nudge while preserving the cached prefix.
+                        _ if reasoning_token_limit_truncated => {
+                            let finish_reason = result.finish_reason.as_deref().unwrap_or("length");
+                            let detail = format!(
+                                "Model exhausted its output token limit during internal reasoning (finish_reason={finish_reason}) without producing visible text or tool calls"
+                            );
+                            if reasoning_truncation_recoveries
+                                < Self::MAX_REASONING_TRUNCATION_RECOVERIES
+                                && attempts.remaining() > 0
+                            {
+                                reasoning_truncation_recoveries += 1;
+                                reasoning_recovery_nudge = Some(AIMessage::user(
+                                    Self::reasoning_token_limit_recovery_prompt(
+                                        reasoning_truncation_recoveries,
+                                        has_tools,
+                                        finish_reason,
+                                    ),
+                                ));
+                                self.record_retry_diagnostic(
+                                    &context,
+                                    &round_id,
+                                    attempt_id.clone(),
+                                    attempt_number,
+                                    "reasoning_token_limit_truncation",
+                                    Some(detail.clone()),
+                                    &result.tool_calls,
+                                )
+                                .await;
+                                Self::complete_model_exchange_trace(
+                                    trace_config.as_ref(),
+                                    trace_handle.as_ref(),
+                                    Self::error_trace_response_from_stream_result(
+                                        "partial", detail, &result,
+                                    ),
+                                )
+                                .await;
+                                warn!(
+                                    "Recovering from reasoning-only output token limit truncation: session_id={}, round_id={}, attempt={}, recovery={}/{}, finish_reason={}, thinking_chars={}",
+                                    context.session_id,
+                                    round_id,
+                                    attempt_number,
+                                    reasoning_truncation_recoveries,
+                                    Self::MAX_REASONING_TRUNCATION_RECOVERIES,
+                                    finish_reason,
+                                    result.full_thinking.len()
+                                );
+                                if cancel_token.is_cancelled() {
+                                    return Err(OpenBitFunError::Cancelled(
+                                        "Execution cancelled".to_string(),
+                                    ));
+                                }
+                                retry_reason = Some(ErrorCategory::ModelError);
+                                continue;
+                            }
+                            Self::complete_model_exchange_trace(
+                                trace_config.as_ref(),
+                                trace_handle.as_ref(),
+                                Self::error_trace_response_from_stream_result(
+                                    "error", detail, &result,
+                                ),
+                            )
+                            .await;
+                            warn!(
+                                "Stopping after repeated reasoning-only output token limit truncations: session_id={}, round_id={}, attempts={}, recoveries={}, finish_reason={}, thinking_chars={}",
+                                context.session_id,
+                                round_id,
+                                local_attempt_index + 1,
+                                reasoning_truncation_recoveries,
+                                finish_reason,
+                                result.full_thinking.len()
+                            );
+                            return Err(Self::reasoning_truncation_exhausted_error(
+                                finish_reason,
+                                local_attempt_index + 1,
+                                pool_attempt.is_some(),
+                            ));
+                        }
                         StreamDisposition::Accept => {}
                         StreamDisposition::Retry { partial: true, .. }
                             if result.tool_calls.is_empty()
@@ -5805,6 +5950,7 @@ pub(super) mod tests {
             first_chunk_ms: Some(10),
             first_visible_output_ms: None,
             partial_recovery_reason: Some("tool arguments invalid".to_string()),
+            finish_reason: Some("tool_calls".to_string()),
         };
 
         let trace = RoundExecutor::error_trace_response_from_stream_result(
@@ -6533,5 +6679,335 @@ pub(super) mod tests {
             dir.path().join("state.json"),
         );
         assert_eq!(next.reservation.binding.model_id, "a");
+    }
+
+    fn reasoning_only_length_reply(reasoning: &str, trailing_text: Option<&str>) -> (u16, String) {
+        let mut chunks = vec![format!(
+            "data: {}\n\n",
+            json!({
+                "id": "reasoning-length",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "retry-test-model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"reasoning_content": reasoning},
+                    "finish_reason": null
+                }]
+            })
+        )];
+        if let Some(text) = trailing_text {
+            chunks.push(format!(
+                "data: {}\n\n",
+                json!({
+                    "id": "reasoning-length",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "retry-test-model",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": text},
+                        "finish_reason": null
+                    }]
+                })
+            ));
+        }
+        chunks.push(format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "id": "reasoning-length",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "retry-test-model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "length"
+                }],
+                "usage": {
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 65536,
+                    "total_tokens": 66536,
+                    "completion_tokens_details": {"reasoning_tokens": 65536}
+                }
+            })
+        ));
+        (200, chunks.concat())
+    }
+
+    fn retry_test_tool_call_success() -> (u16, String) {
+        (
+            200,
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "tool-call-success",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "retry-test-model",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_recover_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "Read",
+                                    "arguments": r#"{"path":"proof.v"}"#
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_length_truncation_recovers_with_ephemeral_nudge_and_tool_call() {
+        let truncated_reasoning = "Exhaustive Coq proof attempt that hit max_tokens...";
+        let server = RetryTestServer::new(vec![
+            reasoning_only_length_reply(truncated_reasoning, None),
+            retry_test_tool_call_success(),
+        ]);
+        let executor = test_round_executor();
+        let initial_messages = vec![
+            super::AIMessage::system("You are a theorem proving assistant.".to_string()),
+            super::AIMessage::user("Prove lemma block_bound in proof.v".to_string()),
+        ];
+        let tools = Some(vec![super::ToolDefinition {
+            name: "Read".to_string(),
+            description: "Read a file".to_string(),
+            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }]);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            executor.execute_round(
+                server.client(),
+                test_round_context(),
+                initial_messages,
+                tools,
+                None,
+            ),
+        )
+        .await
+        .expect("reasoning length recovery should finish promptly without backoff")
+        .expect("round should recover on guided second attempt");
+
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].tool_name, "Read");
+        assert_eq!(result.tool_calls[0].arguments, json!({"path": "proof.v"}));
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let first_messages = requests[0]["messages"].as_array().unwrap();
+        let second_messages = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(first_messages.len(), 2);
+        assert_eq!(second_messages.len(), 3);
+        assert_eq!(
+            &second_messages[..first_messages.len()],
+            first_messages.as_slice(),
+            "recovery must preserve the exact message prefix for KV-cache reuse"
+        );
+        assert_eq!(second_messages[2]["role"], json!("user"));
+        let nudge = second_messages[2]["content"].as_str().unwrap();
+        assert!(nudge.contains("<system_reminder>"));
+        assert!(nudge.contains("output token limit"));
+        assert!(nudge.contains("tool call"));
+        assert!(
+            !nudge.contains(truncated_reasoning),
+            "truncated reasoning trace must not be replayed into the recovery prompt"
+        );
+
+        let events = executor.event_queue.dequeue_batch(64).await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    &event.event,
+                    AgenticEvent::ModelRoundAttemptSuperseded { diagnostic, .. }
+                        if diagnostic.category == "reasoning_token_limit_truncation"
+                ))
+                .count(),
+            1
+        );
+        assert!(events.iter().any(|event| matches!(
+            &event.event,
+            AgenticEvent::ModelRoundCompleted {
+                attempt_count: Some(2),
+                has_tool_calls: true,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_length_truncation_without_tools_recovers_with_text_answer() {
+        let server = RetryTestServer::new(vec![
+            reasoning_only_length_reply("Long reasoning with whitespace tail...", Some("\n\n ")),
+            retry_test_success(),
+        ]);
+        let executor = test_round_executor();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            executor.execute_round(
+                server.client(),
+                test_round_context(),
+                vec![super::AIMessage::user("Answer directly".to_string())],
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("recovery should finish promptly")
+        .expect("round should recover with direct text");
+
+        assert!(result.had_assistant_text);
+        assert!(result.tool_calls.is_empty());
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let second_messages = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(second_messages.len(), 2);
+        let nudge = second_messages[1]["content"].as_str().unwrap();
+        assert!(nudge.contains("<system_reminder>"));
+        assert!(nudge.contains("direct response"));
+        assert!(
+            !nudge.contains("tool call"),
+            "tool-free recovery nudge must not tell the model to call a tool"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_reasoning_only_length_truncation_stops_after_bounded_recoveries() {
+        let server = RetryTestServer::new(vec![reasoning_only_length_reply(
+            "Still spiraling inside reasoning...",
+            None,
+        )]);
+        let executor = test_round_executor();
+        let mut lifecycle = ModelRoundLifecycle::new();
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            executor.execute_round_with_lifecycle(
+                server.client(),
+                test_round_context(),
+                vec![super::AIMessage::user("Solve hard proof".to_string())],
+                None,
+                None,
+                &mut lifecycle,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("bounded reasoning recovery should not stall for 10 retries")
+        .expect_err("repeated reasoning-only truncation should fail cleanly");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("output token limit during internal reasoning")
+                && message.contains("finish_reason=length")
+                && message.contains("3 attempts"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            !message.contains("No effective output received") && !message.contains("10 attempts"),
+            "must not fall through to 10-attempt empty-stream failure: {message}"
+        );
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            1 + RoundExecutor::MAX_REASONING_TRUNCATION_RECOVERIES
+        );
+        assert_eq!(lifecycle.attempts_started(), 3);
+        let req0 = requests[0]["messages"].as_array().unwrap();
+        let req1 = requests[1]["messages"].as_array().unwrap();
+        let req2 = requests[2]["messages"].as_array().unwrap();
+        assert_eq!(req0.len(), 1);
+        assert_eq!(req1.len(), 2);
+        assert_eq!(
+            req2.len(),
+            2,
+            "escalated recovery nudge should replace prior ephemeral nudge instead of stacking"
+        );
+        assert_eq!(req1[0], req0[0]);
+        assert_eq!(req2[0], req0[0]);
+        assert_ne!(req1[1], req2[1]);
+    }
+
+    #[tokio::test]
+    async fn genuine_empty_stream_still_retries_without_reasoning_nudge() {
+        let stop_reasoning_only = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "id": "stop-thinking",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "retry-test-model",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "Hmm"}, "finish_reason": null}]
+            }),
+            json!({
+                "id": "stop-thinking",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "retry-test-model",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+            })
+        );
+        let length_zero_reasoning = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "id": "empty-length",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "retry-test-model",
+                "choices": [{"index": 0, "delta": {"reasoning_content": ""}, "finish_reason": "length"}]
+            })
+        );
+
+        for (label, empty_body) in [
+            ("empty done stream", "data: [DONE]\n\n".to_string()),
+            ("non-length stop reasoning only", stop_reasoning_only),
+            ("length with zero reasoning", length_zero_reasoning),
+        ] {
+            let server = RetryTestServer::new(vec![(200, empty_body), retry_test_success()]);
+            let executor = test_round_executor();
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                executor.execute_round(
+                    server.client(),
+                    test_round_context(),
+                    vec![super::AIMessage::user("Normal retry".to_string())],
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .expect("empty stream retry should complete")
+            .expect("empty stream should recover on retry");
+
+            assert!(result.had_assistant_text, "case={label}");
+            let requests = server.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2, "case={label}");
+            assert_eq!(
+                requests[1]["messages"], requests[0]["messages"],
+                "case={label} must keep normal identical retry without reasoning nudge"
+            );
+            let events = executor.event_queue.dequeue_batch(64).await;
+            assert!(
+                events.iter().any(|event| matches!(
+                    &event.event,
+                    AgenticEvent::ModelRoundAttemptSuperseded { diagnostic, .. }
+                        if diagnostic.category == "no_effective_output"
+                )),
+                "case={label} must still classify as no_effective_output"
+            );
+        }
     }
 }

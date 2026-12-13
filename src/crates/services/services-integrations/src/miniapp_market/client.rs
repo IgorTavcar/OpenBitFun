@@ -89,11 +89,12 @@ impl MarketClient {
                 "The MiniApp market API must use HTTPS.",
             ));
         }
-        let client = crate::reqwest_client_builder()
-            .user_agent(format!("OpenBitFun-Desktop/{}", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| local_error("market_client_init_failed", error.to_string()))?;
+        let client = crate::build_reqwest_client(|builder| {
+            builder
+                .user_agent(format!("OpenBitFun-Desktop/{}", env!("CARGO_PKG_VERSION")))
+                .redirect(reqwest::redirect::Policy::none())
+        })
+        .map_err(|error| local_error("market_client_init_failed", error.to_string()))?;
         let identity = AccountIdentityClient::new(base_url.clone()).await?;
         Ok(Self {
             base_url,

@@ -62,7 +62,9 @@ use crate::agentic::skill_agent_snapshot::{
 use crate::agentic::tools::pipeline::{
     PrimaryModelFacts, SubagentParentInfo, ToolExecutionContext, ToolExecutionOptions, ToolPipeline,
 };
-use crate::agentic::tools::tool_context_runtime::set_tool_presentation_context;
+use crate::agentic::tools::tool_context_runtime::{
+    normalize_permission_approval_strategy, set_tool_presentation_context,
+};
 use crate::agentic::tools::{miniapp_agent_run_tool_restrictions, ToolRuntimeRestrictions};
 use crate::agentic::workspace::WorkspaceServices;
 use crate::agentic::WorkspaceBinding;
@@ -90,7 +92,8 @@ use dashmap::DashMap;
 use log::{debug, error, info, warn};
 use openbitfun_agent_runtime::deep_review::FocusedReviewAssignment;
 use openbitfun_agent_runtime::permission::{
-    AUTO_APPROVE_ASK_CONTEXT_KEY, PERMISSION_MODE_CONTEXT_KEY,
+    AUTO_APPROVE_ASK_CONTEXT_KEY, PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY,
+    PERMISSION_MODE_CONTEXT_KEY,
 };
 use openbitfun_agent_runtime::prompt_suggestion::{
     prompt_suggestion_source_eligible, PROMPT_SUGGESTION_ELIGIBLE_CONTEXT_KEY,
@@ -662,9 +665,18 @@ fn metadata_bool(metadata: Option<&serde_json::Value>, key: &str) -> Option<bool
         .and_then(serde_json::Value::as_bool)
 }
 
+fn permission_approval_strategy_from_metadata(
+    metadata: Option<&serde_json::Value>,
+) -> Option<&'static str> {
+    metadata
+        .and_then(|metadata| metadata.get(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY))
+        .and_then(serde_json::Value::as_str)
+        .and_then(normalize_permission_approval_strategy)
+}
+
 /// Rebuild control facts from this turn's metadata, including on recovery.
 /// Session history and host-wide controller attachments are not its origin.
-fn copy_turn_control_context(
+pub(crate) fn copy_turn_control_context(
     context: &mut HashMap<String, String>,
     metadata: Option<&serde_json::Value>,
 ) {
@@ -686,6 +698,13 @@ fn copy_turn_control_context(
         if let Some(value) = metadata_bool(metadata, key) {
             context.insert(key.to_string(), value.to_string());
         }
+    }
+    context.remove(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY);
+    if let Some(strategy) = permission_approval_strategy_from_metadata(metadata) {
+        context.insert(
+            PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+            strategy.to_string(),
+        );
     }
 }
 

@@ -71,23 +71,43 @@ pub async fn fetch_credentials(
 
 fn build_http_client(roots: TlsRoots) -> Result<reqwest::Client, String> {
     openbitfun_services_core::tls_provider::ensure_ring_crypto_provider();
-    let builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none());
-    let builder = match roots {
-        TlsRoots::Platform => builder,
-        TlsRoots::Bundled => {
-            let roots =
-                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            openbitfun_services_core::tls_provider::ensure_ring_crypto_provider();
-            let tls = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            builder.tls_backend_preconfigured(tls)
-        }
+    let make_builder = || {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
     };
-    builder.build().map_err(|error| error.to_string())
+    let build_bundled = || {
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        openbitfun_services_core::tls_provider::ensure_ring_crypto_provider();
+        let mut tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        make_builder()
+            .tls_backend_preconfigured(tls)
+            .build()
+            .map_err(|error| error.to_string())
+    };
+    match roots {
+        TlsRoots::Platform => match make_builder().build() {
+            Ok(client) => Ok(client),
+            Err(error)
+                if error.is_builder()
+                    && openbitfun_services_core::tls_provider::is_platform_verifier_init_error(
+                        &error,
+                    ) =>
+            {
+                log::warn!(
+                    "System CA certificates unavailable ({error}); falling back to bundled webpki roots for Link issuer client"
+                );
+                build_bundled()
+            }
+            Err(error) => Err(error.to_string()),
+        },
+        TlsRoots::Bundled => build_bundled(),
+    }
 }
 
 fn http_client(roots: TlsRoots) -> Result<reqwest::Client, String> {

@@ -15,8 +15,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub use openbitfun_agent_stream::{
-    HiddenTextBlock, HiddenTextTag, ModelResponseReplayCapture, StreamProcessOptions,
-    StreamProcessorError, ToolCall as StreamToolCall,
+    is_token_limit_finish_reason, HiddenTextBlock, HiddenTextTag, ModelResponseReplayCapture,
+    StreamProcessOptions, StreamProcessorError, ToolCall as StreamToolCall,
 };
 
 const MEMORY_CITATION_HIDDEN_TEXT_TAG: &str = "memory_citation";
@@ -39,6 +39,27 @@ pub struct StreamResult {
     pub first_chunk_ms: Option<u64>,
     pub first_visible_output_ms: Option<u64>,
     pub partial_recovery_reason: Option<String>,
+    pub finish_reason: Option<String>,
+}
+
+impl StreamResult {
+    /// True when the provider terminated the stream at the output token limit
+    /// after producing only internal reasoning (no visible assistant text and
+    /// no tool calls).
+    pub fn is_reasoning_only_token_limit_truncation(&self) -> bool {
+        openbitfun_agent_stream::is_reasoning_only_token_limit_truncation(
+            self.partial_recovery_reason.as_deref(),
+            !self.tool_calls.is_empty(),
+            &self.full_text,
+            self.finish_reason.as_deref(),
+            &self.full_thinking,
+            self.thinking_signature.as_deref(),
+            self.model_response_replay.as_ref(),
+            self.usage
+                .as_ref()
+                .and_then(|usage| usage.reasoning_token_count),
+        )
+    }
 }
 
 impl From<openbitfun_agent_stream::StreamResult> for StreamResult {
@@ -59,6 +80,7 @@ impl From<openbitfun_agent_stream::StreamResult> for StreamResult {
             first_chunk_ms: result.first_chunk_ms,
             first_visible_output_ms: result.first_visible_output_ms,
             partial_recovery_reason: result.partial_recovery_reason,
+            finish_reason: result.finish_reason,
         }
     }
 }
@@ -522,5 +544,43 @@ mod tests {
             &env.event,
             crate::agentic::events::AgenticEvent::DialogTurnFailed { .. }
         )));
+    }
+
+    #[tokio::test]
+    async fn core_stream_result_preserves_finish_reason_for_reasoning_length_truncation() {
+        use futures::StreamExt;
+
+        let event_queue = Arc::new(EventQueue::new(Default::default()));
+        let processor = StreamProcessor::new(event_queue);
+        let stream = futures::stream::iter(vec![
+            Ok(openbitfun_ai_adapters::UnifiedResponse {
+                reasoning_content: Some("Exhausting reasoning budget...".into()),
+                ..Default::default()
+            }),
+            Ok(openbitfun_ai_adapters::UnifiedResponse {
+                finish_reason: Some("length".into()),
+                ..Default::default()
+            }),
+        ]);
+
+        let result = processor
+            .process_stream(
+                stream.boxed(),
+                None,
+                None,
+                "session".into(),
+                "turn".into(),
+                "round".into(),
+                "attempt".into(),
+                1,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("stream result");
+
+        assert_eq!(result.finish_reason.as_deref(), Some("length"));
+        assert!(result.partial_recovery_reason.is_none());
+        assert!(!result.has_effective_output);
+        assert!(result.is_reasoning_only_token_limit_truncation());
     }
 }

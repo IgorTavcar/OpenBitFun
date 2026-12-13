@@ -321,11 +321,12 @@ impl JevPermissionDecisionProvider {
         if config.endpoint.trim().is_empty() || config.api_key.trim().is_empty() {
             return Err("Jev endpoint and API key are required".into());
         }
-        crate::tls_provider::ensure_ring_crypto_provider();
-        Ok(Self {
-            client: reqwest::Client::new(),
-            config,
-        })
+        let client =
+            crate::client::http::build_http_client_with_tls_fallback(false, false, |builder| {
+                builder
+            })
+            .map_err(|error| format!("Failed to initialize Jev HTTP client: {error}"))?;
+        Ok(Self { client, config })
     }
 
     async fn evaluate_one(

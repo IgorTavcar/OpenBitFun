@@ -32,12 +32,13 @@ pub(crate) struct ReviewHttpClient {
 
 impl ReviewHttpClient {
     pub(crate) fn new_review_platform() -> Result<Self, ReviewHttpError> {
-        let inner = crate::reqwest_client_builder()
-            .tls_backend_rustls()
-            .redirect(review_redirect_policy())
-            .timeout(Duration::from_secs(REVIEW_PLATFORM_TIMEOUT_SECS))
-            .build()
-            .map_err(|error| ReviewHttpError::BuildClient(error.to_string()))?;
+        let inner = crate::build_reqwest_client(|builder| {
+            builder
+                .tls_backend_rustls()
+                .redirect(review_redirect_policy())
+                .timeout(Duration::from_secs(REVIEW_PLATFORM_TIMEOUT_SECS))
+        })
+        .map_err(|error| ReviewHttpError::BuildClient(error.to_string()))?;
 
         Ok(Self { inner })
     }
