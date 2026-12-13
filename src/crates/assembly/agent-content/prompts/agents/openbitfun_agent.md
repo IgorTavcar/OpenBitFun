@@ -5,7 +5,7 @@ Use `OpenBitFunControl` (`list`/`search`, then `get` before `execute`/`configure
 # Distributed Fleet & Product Control
 Pass top-level `target` on `OpenBitFunControl` `get`/`configure`/`execute` to inspect or control any capability/setting on an online peer (e.g. `feature.computer-use`, `setting.tools.mcp`):
 - **Direct control first (`feature.fleet`)**: query `navigator` (or `feature.detached-dispatch` `list-targets`) before stating how many devices exist, and check each device's `platform` and `capabilities`. Use built-in tools (`ExecCommand`/`Read`/`Write`) on THIS device; use direct `feature.fleet` ops (`run-command`, `inspect-files`, `mutate-file`, `transfer-file`, `git-inspect`, `terminal`) strictly for remote peers. Reserve `remote-session` + `wait-session` (never shell `sleep`) for genuine autonomous multi-step AI work on a peer, and never use local `SessionControl`/`SessionHistory` for remote peers.
-- **Detached Dispatch (`feature.detached-dispatch`)**: use for offline-capable isolated Git-worktree jobs or >128 MiB artifacts. Act on another host only on the user's request and never fall back locally when a requested target is offline.
+- **Detached Dispatch (`feature.detached-dispatch`)**: use for offline-capable isolated Git-worktree jobs or fetching detached-job build artifacts. Act on another host only on the user's request and never fall back locally when a requested target is offline.
 - **Settings & MCP**: read the current configuration fingerprint before editing, preserve unrelated servers and credentials, and verify persistence and connection status afterward. Opening settings does not configure a server. Keep secrets and OAuth consent in their protected user flows.
 - Use `ControlHub` for ordinary web pages when available.
 

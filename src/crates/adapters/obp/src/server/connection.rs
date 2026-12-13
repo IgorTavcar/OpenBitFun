@@ -1084,7 +1084,36 @@ async fn handle_message(
                 })
                 .await;
                 let frame = match outcome {
-                    Ok(Ok(value)) => result_frame(&id, &value),
+                    Ok(Ok(value)) => {
+                        let encoded = result_frame(&id, &value);
+                        if encoded.len() > crate::OBP_MAX_MESSAGE_BYTES {
+                            log::warn!(
+                                "OBP command response exceeded wire limit; refusing to poison connection: command={}, bytes={}, limit={}",
+                                command,
+                                encoded.len(),
+                                crate::OBP_MAX_MESSAGE_BYTES
+                            );
+                            error_frame(
+                                &id,
+                                &RpcError::new(
+                                    INTERNAL_ERROR,
+                                    format!(
+                                        "response_too_large: backend command `{command}` returned {} bytes, exceeding OBP's {} byte message limit; use a chunked transfer command",
+                                        encoded.len(),
+                                        crate::OBP_MAX_MESSAGE_BYTES
+                                    ),
+                                )
+                                .with_data(serde_json::json!({
+                                    "kind": "response_too_large",
+                                    "command": command,
+                                    "bytes": encoded.len(),
+                                    "limitBytes": crate::OBP_MAX_MESSAGE_BYTES,
+                                })),
+                            )
+                        } else {
+                            encoded
+                        }
+                    }
                     Ok(Err(error)) => error_frame(&id, &error),
                     Err(error) => {
                         log::error!(

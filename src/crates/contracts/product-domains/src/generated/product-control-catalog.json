@@ -4,8 +4,8 @@
   "title": "OpenBitFun Playbook",
   "origin": "https://playbook.openbitfun.com",
   "source": "src/shared/interactive-capabilities/catalog.json",
-  "digest": "a654cbdcf3973fd81f80de6068b42493d0a9ffb600fb7f48e52285cff9882c42",
-  "ownerDigest": "74ad242ae5057a2e21db19f2f93257f66274812b9d6e10a4375c3e144c1e449f",
+  "digest": "37f3ebffe45f9146686c6583ff9953c37b25c80dd4ab6f67d89c5eb04594a685",
+  "ownerDigest": "87ea50e687de48945d45026746609bf2ea3ac9c2923450e2641dd915b4902458",
   "searchAcceptance": [
     {
       "id": "native-office-generation",
@@ -14274,7 +14274,7 @@
             "type": "string"
           },
           "maxBytes": {
-            "maximum": 134217728,
+            "maximum": 2147483648,
             "minimum": 1,
             "type": "integer"
           },
@@ -35377,8 +35377,8 @@
           "id": "transfer-file",
           "titleZh": "跨设备双向传输文件（拉取/推送）",
           "titleEn": "Pull or push files between this host and a remote peer",
-          "descriptionZh": "在本机（localPath）与远端在线设备（remotePath）之间双向传输文本或二进制文件（最高 128 MiB，带 SHA-256 校验）：direction=\"pull\" 拉回本地（如截图、日志、产物），direction=\"push\" 分块上传到远端。超大文件用 feature.detached-dispatch。",
-          "descriptionEn": "Transfer text or binary files (up to 128 MiB, SHA-256 verified) between localPath on this host and remotePath on a remote online peer: direction=\"pull\" downloads locally (e.g. screenshots, logs, artifacts) and direction=\"push\" uploads in chunks. Use feature.detached-dispatch for >128 MiB artifacts.",
+          "descriptionZh": "在本机（localPath）与远端在线设备（remotePath）之间双向流式分块传输文本或二进制文件（默认 512 MiB、最高 2 GiB，带 SHA-256 校验与断块自动重试）：direction=\"pull\" 分块拉回本地（如截图、日志、应用包/构建产物），direction=\"push\" 分块上传到远端。",
+          "descriptionEn": "Stream text or binary files in bounded chunks (default 512 MiB, up to 2 GiB, SHA-256 verified with per-chunk retry) between localPath on this host and remotePath on a remote online peer: direction=\"pull\" downloads locally (e.g. screenshots, logs, archives, build artifacts) and direction=\"push\" uploads in chunks.",
           "risk": "write",
           "inputSchema": {
             "additionalProperties": false,
@@ -35404,7 +35404,7 @@
                 "type": "string"
               },
               "maxBytes": {
-                "maximum": 134217728,
+                "maximum": 2147483648,
                 "minimum": 1,
                 "type": "integer"
               },

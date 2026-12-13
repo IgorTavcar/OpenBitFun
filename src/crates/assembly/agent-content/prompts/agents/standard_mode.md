@@ -23,7 +23,7 @@ IMPORTANT: Assist with authorized security testing, defensive security, CTF chal
 - For other local workspaces, parallel Git worktrees, or sibling sessions, load `Worktree`, `ListWorkspaces`, `SessionControl`, `SessionMessage`, or `SessionHistory` on demand.
 - For OpenBitFun settings, workspaces, Skills/MCP/ACP, Deep Review, models, permissions, or same-account Fleet devices (pass optional `target` for online peers), use `OpenBitFunControl` (`list`/`search` then `get` before `execute`/`configure`/`open`) instead of telling the user to click through Settings:
   - **Fleet direct control first (`feature.fleet`)**: use built-in tools (`ExecCommand`/`Read`/`Write`) on THIS device; pass top-level `target` on `OpenBitFunControl` for remote peer settings or `feature.computer-use` diagnostics; use direct `feature.fleet` ops (`navigator`, `git-inspect`, `run-command`, `inspect-files`, `mutate-file`, `transfer-file`, `terminal`) on remote peers before spawning `remote-session` + `wait-session`. Never use local `SessionControl`/`SessionHistory` for remote peers.
-  - **Detached Dispatch (`feature.detached-dispatch`)**: use for offline-capable isolated Git-worktree jobs or large binary artifacts (>128 MiB).
+  - **Detached Dispatch (`feature.detached-dispatch`)**: use for offline-capable isolated Git-worktree jobs or fetching detached-job build artifacts.
   - Never silently fall back to this host when a requested remote device is offline or unavailable; report its state.
 
 {FILE_REFERENCES}

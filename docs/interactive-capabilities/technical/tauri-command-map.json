@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
-  "catalogDigest": "a654cbdcf3973fd81f80de6068b42493d0a9ffb600fb7f48e52285cff9882c42",
-  "commandCount": 736,
+  "catalogDigest": "37f3ebffe45f9146686c6583ff9953c37b25c80dd4ab6f67d89c5eb04594a685",
+  "commandCount": 737,
   "coverage": {
-    "commandCount": 736,
-    "documentedCommandCount": 643,
+    "commandCount": 737,
+    "documentedCommandCount": 644,
     "implementationCommandCount": 93,
     "implementationDigest": "bb69d64c4768f0cf76c2e415d6951b2c7ada4bc3cc56fec4e26a689667e1bb18"
   },
@@ -7643,6 +7643,22 @@
       "sourceFile": "src/apps/desktop/src/backend_protocol/ws/obp_api.rs",
       "signature": "fn read_bundled_renderer_asset( request: ReadBundledRendererAssetRequest, ) -> Result<String, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "read_file_chunk",
+      "moduleId": "commands",
+      "capabilityId": "feature.fleet",
+      "capabilityIds": [
+        "feature.fleet"
+      ],
+      "documentedItemIds": [
+        "feature.fleet:direct-file-management"
+      ],
+      "visibility": "documented",
+      "rustPath": "read_file_chunk",
+      "sourceFile": "src/apps/desktop/src/api/commands.rs",
+      "signature": "fn read_file_chunk( state: State<'_, AppState>, request: ReadFileChunkRequest, ) -> Result<openbitfun_core::service::filesystem::path_operations::ReadFileChunkResult, String>",
+      "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
       "id": "read_file_content",

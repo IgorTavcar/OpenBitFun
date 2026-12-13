@@ -761,6 +761,7 @@ backend_commands![
     desktop_cards::desktop_card_api::desktop_card_set_always_on_top,
     desktop_cards::desktop_card_api::desktop_card_set_bounds,
     read_file_content,
+    read_file_chunk,
     write_file_content,
     workspace_file_upload,
     reset_workspace_persona_files,

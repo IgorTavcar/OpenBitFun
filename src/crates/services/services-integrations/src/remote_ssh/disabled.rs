@@ -646,6 +646,16 @@ impl RemoteFileService {
         Err(unsupported())
     }
 
+    pub async fn read_file_range(
+        &self,
+        _connection_id: &str,
+        _path: &str,
+        _offset: u64,
+        _limit: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        Err(unsupported())
+    }
+
     pub async fn read_file_with_progress(
         &self,
         _connection_id: &str,

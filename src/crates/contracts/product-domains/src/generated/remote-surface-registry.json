@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "digest": "fnv1a64:6520b912e5c6d54e",
+  "digest": "fnv1a64:79a6795717947e8e",
   "capabilities": {
     "ids": [
       "model_routing_v1",
@@ -59,6 +59,7 @@
       "terminal_cursor_replay_v1",
       "git_tracked_change_count_v1",
       "file_text_encoding_v1",
+      "file_chunk_read_v1",
       "miniapp_market_listing_id_v1",
       "miniapp_market_summaries_v1",
       "snapshot_storage_v1"
@@ -119,6 +120,7 @@
       "ssh_none_auth_v1",
       "git_tracked_change_count_v1",
       "file_text_encoding_v1",
+      "file_chunk_read_v1",
       "miniapp_market_listing_id_v1",
       "miniapp_market_summaries_v1",
       "snapshot_storage_v1"
@@ -162,7 +164,8 @@
       "user_question_interaction_v1",
       "terminal_cursor_replay_v1",
       "git_tracked_change_count_v1",
-      "file_text_encoding_v1"
+      "file_text_encoding_v1",
+      "file_chunk_read_v1"
     ]
   },
   "operations": [
@@ -6075,6 +6078,17 @@
       "cliPeer": {
         "kind": "unsupported",
         "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
+      "id": "read_file_chunk",
+      "surface": "tauri_command",
+      "remoteWorkspace": "RemoteRouted",
+      "peer": {
+        "kind": "proxied"
+      },
+      "cliPeer": {
+        "kind": "handled"
       }
     },
     {
@@ -12375,6 +12389,14 @@
       "id": "read_bundled_renderer_asset",
       "route": {
         "kind": "entry_local"
+      }
+    },
+    {
+      "id": "read_file_chunk",
+      "route": {
+        "kind": "by_owner",
+        "entity": "workspace",
+        "path": "request.workspaceId"
       }
     },
     {

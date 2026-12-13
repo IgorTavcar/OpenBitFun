@@ -591,7 +591,7 @@ pub fn owner_definitions() -> Vec<ProductControlOwnerDefinition> {
                 "workspacePath": {"type": "string", "minLength": 1, "maxLength": 2048},
                 "overwrite": {"type": "boolean", "description": "Allow replacing existing localPath on direction=pull"},
                 "expectedHash": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Optional target SHA-256 guard on direction=push"},
-                "maxBytes": {"type": "integer", "minimum": 1, "maximum": 134217728_u64}
+                "maxBytes": {"type": "integer", "minimum": 1, "maximum": 2147483648_u64}
             }, "required": ["target", "direction", "remotePath", "localPath"], "additionalProperties": false}),
             &[("localPath", ProductHostLocal)],
             operation_provider("fleet", "transfer-file"),

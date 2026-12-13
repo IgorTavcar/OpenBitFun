@@ -1402,3 +1402,125 @@ fn index_revisions_are_strictly_monotonic_across_instances_and_preserve_known_na
     account.set_presence(&[presence("dev-b", "UBUNTU-2", FleetHostKind::Desktop)]);
     assert_eq!(account.device_facts("dev-b").unwrap().name, "UBUNTU-2");
 }
+
+#[tokio::test]
+async fn link_reconnect_and_router_failure_recover_online_without_waiting_for_anti_entropy() {
+    // Use the production 5-minute anti-entropy interval to prove recovery does
+    // not stall on the anti-entropy timer.
+    let local = FakeOwner::new("dev-a", "inst-a");
+    let backend: Arc<dyn FleetBackend> = Arc::new(FakeBackend {
+        device_id: "dev-a".into(),
+        owner: Arc::clone(&local),
+    });
+    let index = FleetIndex::new("dev-a".into(), None, None);
+    let transport = Arc::new(FakeTransport::default());
+    let owner_b = FakeOwner::new("dev-b", "inst-b");
+    owner_b.put_session(session("ws-b", "sess-b", 100));
+
+    // Directory reports an outdated version ("1.0.12") while live OBP hello reports "2.0.0".
+    let mut p = presence("dev-b", "MacBookPro", FleetHostKind::Cli);
+    p.version = Some("1.0.12".into());
+    transport.add(p, Some(FakePeer::Fleet(Arc::clone(&owner_b))));
+
+    let sync = FleetSync::new(
+        Arc::clone(&index),
+        Arc::clone(&backend),
+        Arc::clone(&transport) as _,
+        FleetSyncConfig {
+            anti_entropy: Duration::from_secs(5 * 60),
+            presence_poll: Duration::from_secs(60),
+            ..Default::default()
+        },
+    );
+    let sync_weak = Arc::downgrade(&sync);
+    let router = FleetRouter::with_on_link_failed(
+        backend,
+        Arc::clone(&index),
+        Arc::clone(&transport) as _,
+        Arc::new(move |target| {
+            if let Some(sync) = sync_weak.upgrade() {
+                sync.hint(target);
+            }
+        }),
+    );
+    sync.start();
+
+    // Initial sync brings dev-b Online with live version "2.0.0" (FakeTransport hello version).
+    wait_until(|| {
+        index
+            .device_facts("dev-b")
+            .is_some_and(|f| f.state == FleetDeviceState::Online)
+    })
+    .await;
+    let live_version = index.device_facts("dev-b").unwrap().version.clone();
+    assert_ne!(live_version.as_deref(), Some("1.0.12"));
+
+    // 1. Underlying PeerLinks drops (`Disconnected`) -> Stale, keeping live cached_version!
+    transport.signal(
+        "dev-b",
+        FleetPeerSignal::Disconnected {
+            reason: "peer_reconnecting: dropped".into(),
+        },
+    );
+    wait_until(|| {
+        index
+            .device_facts("dev-b")
+            .is_some_and(|f| f.state == FleetDeviceState::Stale)
+    })
+    .await;
+    assert_eq!(
+        index.device_facts("dev-b").unwrap().version,
+        live_version,
+        "transient disconnect must not regress device version back to stale directory metadata"
+    );
+
+    // 2. PeerLinks reconnects (`Reconnected`) -> immediately Online without waiting 5 minutes!
+    transport.signal(
+        "dev-b",
+        FleetPeerSignal::Reconnected {
+            link: FleetPeerLinkInfo {
+                instance_id: Some("inst-b".into()),
+                capabilities: vec![FLEET_V1_CAPABILITY.into()],
+                host_capabilities: Vec::new(),
+                version: live_version.clone(),
+                platform: Some("macos".into()),
+            },
+        },
+    );
+    wait_until(|| {
+        index
+            .device_facts("dev-b")
+            .is_some_and(|f| f.state == FleetDeviceState::Online)
+    })
+    .await;
+
+    // 3. Simulate a transient transport error on fleet_call (race where link is already back
+    // when FleetRouter calls mark_link_failed): router wakes sync via hint and recovers Online.
+    transport.unreachable.lock().unwrap().insert("dev-b".into());
+    let err = call(&router, Some("dev-b"), "get_file_metadata", json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.starts_with("fleet_device_offline: dev-b"),
+        "{err:?}"
+    );
+    assert!(
+        err.data
+            .as_ref()
+            .and_then(|d| d["detail"].as_str())
+            .is_some_and(|detail| !detail.is_empty()),
+        "transport refusal should retain underlying detail in error.data: {err:?}"
+    );
+    // Clear unreachability right away: router's on_link_failed hook wakes sync promptly.
+    transport.unreachable.lock().unwrap().remove("dev-b");
+    sync.hint("dev-b");
+    wait_until(|| {
+        index
+            .device_facts("dev-b")
+            .is_some_and(|f| f.state == FleetDeviceState::Online)
+    })
+    .await;
+    assert_eq!(index.device_facts("dev-b").unwrap().version, live_version);
+
+    sync.shutdown();
+}

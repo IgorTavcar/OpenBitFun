@@ -401,6 +401,39 @@ pub(crate) async fn read_file_content(
     read_file_content_with(&state.filesystem_service, &state.workspace_service, args).await
 }
 
+pub(crate) async fn read_file_chunk(state: &PeerHostState, args: &Value) -> Result<Value, String> {
+    read_file_chunk_with(&state.filesystem_service, &state.workspace_service, args).await
+}
+
+async fn read_file_chunk_with(
+    files: &FileSystemService,
+    workspaces: &WorkspaceService,
+    args: &Value,
+) -> Result<Value, String> {
+    let request = request_value(args);
+    let path = optional_string(request, "filePath")
+        .or_else(|| optional_string(request, "path"))
+        .ok_or_else(|| "Missing required field: filePath".to_string())?;
+    let offset = request.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let limit = request
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(path_operations::MAX_READ_FILE_CHUNK_BYTES);
+    let expected_revision = optional_string(request, "expectedRevision")
+        .or_else(|| optional_string(request, "expected_revision"));
+    let (resolved, hint) = resolve_peer_file_target(workspaces, request, &path).await?;
+    let chunk = path_operations::read_chunk(
+        files,
+        &resolved,
+        offset,
+        limit,
+        expected_revision.as_deref(),
+        hint.as_deref(),
+    )
+    .await?;
+    serde_json::to_value(chunk).map_err(|error| format!("Failed to serialize file chunk: {error}"))
+}
+
 async fn read_file_content_with(
     files: &FileSystemService,
     workspaces: &WorkspaceService,
@@ -960,5 +993,61 @@ mod tests {
             oversized_err.contains("external application"),
             "{oversized_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_file_chunk_streams_binary_ranges_and_verifies_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("chunked.bin");
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file, &payload).unwrap();
+
+        let files = FileSystemService::default();
+        let workspaces = WorkspaceService::new_isolated_for_tests(root.path().join("user")).await;
+        let first = read_file_chunk_with(
+            &files,
+            &workspaces,
+            &json!({
+                "request": {
+                    "filePath": file.to_string_lossy(),
+                    "offset": 0,
+                    "limit": 1500
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first["offset"], 0);
+        assert_eq!(first["chunkSize"], 1500);
+        assert_eq!(first["totalSize"], 4096);
+        assert_eq!(first["eof"], false);
+        let revision = first["revision"].as_str().unwrap().to_string();
+        let mut out = BASE64
+            .decode(first["contentBase64"].as_str().unwrap())
+            .unwrap();
+
+        let second = read_file_chunk_with(
+            &files,
+            &workspaces,
+            &json!({
+                "request": {
+                    "filePath": file.to_string_lossy(),
+                    "offset": 1500,
+                    "limit": 3000,
+                    "expectedRevision": revision
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second["offset"], 1500);
+        assert_eq!(second["chunkSize"], 2596);
+        assert_eq!(second["eof"], true);
+        out.extend_from_slice(
+            &BASE64
+                .decode(second["contentBase64"].as_str().unwrap())
+                .unwrap(),
+        );
+        assert_eq!(out, payload);
     }
 }

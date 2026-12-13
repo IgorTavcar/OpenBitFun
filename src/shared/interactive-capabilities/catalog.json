@@ -7364,6 +7364,7 @@
             "command:get_directory_children_paginated",
             "command:search_files",
             "command:read_file_content",
+            "command:read_file_chunk",
             "command:write_file_content",
             "command:workspace_file_upload"
           ]
@@ -7534,8 +7535,8 @@
           "id": "transfer-file",
           "titleZh": "跨设备双向传输文件（拉取/推送）",
           "titleEn": "Pull or push files between this host and a remote peer",
-          "descriptionZh": "在本机（localPath）与远端在线设备（remotePath）之间双向传输文本或二进制文件（最高 128 MiB，带 SHA-256 校验）：direction=\"pull\" 拉回本地（如截图、日志、产物），direction=\"push\" 分块上传到远端。超大文件用 feature.detached-dispatch。",
-          "descriptionEn": "Transfer text or binary files (up to 128 MiB, SHA-256 verified) between localPath on this host and remotePath on a remote online peer: direction=\"pull\" downloads locally (e.g. screenshots, logs, artifacts) and direction=\"push\" uploads in chunks. Use feature.detached-dispatch for >128 MiB artifacts."
+          "descriptionZh": "在本机（localPath）与远端在线设备（remotePath）之间双向流式分块传输文本或二进制文件（默认 512 MiB、最高 2 GiB，带 SHA-256 校验与断块自动重试）：direction=\"pull\" 分块拉回本地（如截图、日志、应用包/构建产物），direction=\"push\" 分块上传到远端。",
+          "descriptionEn": "Stream text or binary files in bounded chunks (default 512 MiB, up to 2 GiB, SHA-256 verified with per-chunk retry) between localPath on this host and remotePath on a remote online peer: direction=\"pull\" downloads locally (e.g. screenshots, logs, archives, build artifacts) and direction=\"push\" uploads in chunks."
         },
         {
           "id": "inspect-sessions",
@@ -7599,12 +7600,12 @@
       "tipsZh": [
         "清晰分工不绕圈：本机操作只用内置 ExecCommand/Read/Write；远端 OpenBitFun 设置/权限/诊断直接给 OpenBitFunControl 传顶层 target（不要对 feature.fleet 传顶层 target）；远端命令/文件/Git/PTY 用 feature.fleet 直接原语；远端会话 remote-session 仅作最后兜底。",
         "不要传未展开路径：远端路径请使用相对工作区路径或绝对路径，切勿传 ~/... 或 %TEMP% 等未展开的 shell 占位符；先看 navigator 返回的 platform 再决定跨平台命令语法。",
-        "跨设备模型共享与安全降级：remote-session 默认经 Fleet 模型中继继承主控模型（凭证不离开主控机），离线设备直接报错不静默回退本机；超过 128 MiB 产物或断网续跑任务请用 feature.detached-dispatch。"
+        "跨设备模型共享与安全降级：remote-session 默认经 Fleet 模型中继继承主控模型（凭证不离开主控机），离线设备直接报错不静默回退本机；transfer-file 支持最高 2 GiB 流式分块传文件，断网续跑的隔离 Git 任务请用 feature.detached-dispatch。"
       ],
       "tipsEn": [
         "One clear tool per job: use built-in ExecCommand/Read/Write on THIS device; pass top-level target on OpenBitFunControl for remote peer settings/capabilities (such as feature.computer-use); use feature.fleet direct ops for remote peer commands/files/Git/PTY; reserve remote-session as last resort.",
         "Use real remote paths: pass workspace-relative or absolute paths (never unexpanded shell tokens like ~/... or %TEMP%), and check each peer's platform from navigator before choosing OS-specific commands.",
-        "Model sharing & loud errors: remote-session auto-inherits this controller's working model via Fleet relay (credentials stay local), offline targets fail loudly with no local fallback, and >128 MiB artifacts or offline-capable jobs belong on feature.detached-dispatch."
+        "Model sharing & loud errors: remote-session auto-inherits this controller's working model via Fleet relay (credentials stay local), offline targets fail loudly with no local fallback, transfer-file streams chunks up to 2 GiB directly, and offline-capable isolated Git jobs belong on feature.detached-dispatch."
       ],
       "relatedIds": [
         "feature.detached-dispatch",
