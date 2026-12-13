@@ -3185,7 +3185,7 @@ export const zhTWMessages: Record<MessageKey, string> = {
   "settings.acp.missing": "需要安裝 {{name}}",
   "settings.acp.unavailable": "無法啟動，請檢查 JSON 中的啟動指令。",
   "settings.acp.emptyCustom": "尚未加入代理程式。可在 JSON 設定中加入 ACP 代理程式。",
-  "settings.acp.choosePreset": "選擇智慧體",
+  "settings.acp.presetReady": "本機已安裝",
   // end settings (round 4)
   // App shell & navigation (round 4)
   "shell.window.minimize": "最小化",

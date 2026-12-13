@@ -3186,7 +3186,7 @@ export const enUSMessages = {
   "settings.acp.missing": "Install {{name}} to use this agent",
   "settings.acp.unavailable": "Unable to start. Check the command in the JSON configuration.",
   "settings.acp.emptyCustom": "No agents configured. Add an ACP agent in the JSON configuration.",
-  "settings.acp.choosePreset": "Choose an agent",
+  "settings.acp.presetReady": "Installed on this device",
   // end settings (round 4)
   // App shell & navigation (round 4)
   "shell.window.minimize": "Minimize",
