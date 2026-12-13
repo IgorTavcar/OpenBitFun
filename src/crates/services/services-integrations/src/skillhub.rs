@@ -66,11 +66,12 @@ impl SkillHubClient {
             return Err("SkillHub URL must be an HTTP(S) deployment root without credentials, query or fragment".into());
         }
         base.set_path(&format!("{}/", base.path().trim_end_matches('/')));
-        let client = crate::reqwest_client_builder()
-            .timeout(Duration::from_secs(60))
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| "Failed to initialize SkillHub client")?;
+        let client = crate::build_reqwest_client(|builder| {
+            builder
+                .timeout(Duration::from_secs(60))
+                .connect_timeout(Duration::from_secs(10))
+        })
+        .map_err(|_| "Failed to initialize SkillHub client")?;
         Ok(Self {
             base,
             client,

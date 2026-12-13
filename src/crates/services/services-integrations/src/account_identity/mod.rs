@@ -148,13 +148,14 @@ fn shared_account_client() -> Result<reqwest::Client, MarketClientError> {
         std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            crate::reqwest_client_builder()
-                .user_agent(format!("OpenBitFun/{}", env!("CARGO_PKG_VERSION")))
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(DEFAULT_HTTP_CONNECT_TIMEOUT)
-                .timeout(DEFAULT_HTTP_TIMEOUT)
-                .build()
-                .map_err(|error| error.to_string())
+            crate::build_reqwest_client(|builder| {
+                builder
+                    .user_agent(format!("OpenBitFun/{}", env!("CARGO_PKG_VERSION")))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(DEFAULT_HTTP_CONNECT_TIMEOUT)
+                    .timeout(DEFAULT_HTTP_TIMEOUT)
+            })
+            .map_err(|error| error.to_string())
         })
         .clone()
         .map_err(|error| local_error("market_client_init_failed", error))
@@ -165,12 +166,13 @@ fn shared_verify_client() -> Result<reqwest::Client, MarketClientError> {
         std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            crate::reqwest_client_builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(std::time::Duration::from_secs(3))
-                .timeout(std::time::Duration::from_secs(5))
-                .build()
-                .map_err(|error| error.to_string())
+            crate::build_reqwest_client(|builder| {
+                builder
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(std::time::Duration::from_secs(3))
+                    .timeout(std::time::Duration::from_secs(5))
+            })
+            .map_err(|error| error.to_string())
         })
         .clone()
         .map_err(|error| local_error("identity_client_failed", error))

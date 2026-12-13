@@ -34,12 +34,13 @@ impl MarketImageCache {
             "{}/screenshots/",
             url.as_str().trim_end_matches('/')
         )];
-        let client = crate::reqwest_client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|error| error.to_string())?;
+        let client = crate::build_reqwest_client(|builder| {
+            builder
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(20))
+        })
+        .map_err(|error| error.to_string())?;
         Ok(Self {
             root,
             prefixes,

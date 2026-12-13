@@ -16,6 +16,7 @@ image-generation = ["dep:base64", "reqwest/form", "reqwest/multipart"]
 [dependencies]
 obf-agent-core = { version = "0.1.0", path = "../core", features = ["stream-assembly"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+webpki-roots = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true, optional = true }

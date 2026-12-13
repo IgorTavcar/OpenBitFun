@@ -71,18 +71,17 @@ impl BufferedRelayResponse {
 pub(crate) fn relay_http_client() -> reqwest::Client {
     RELAY_HTTP_CLIENT
         .get_or_init(|| {
-            crate::reqwest_client_builder()
-                .timeout(RELAY_HTTP_TIMEOUT)
-                .connect_timeout(RELAY_HTTP_CONNECT_TIMEOUT)
-                .read_timeout(RELAY_HTTP_READ_TIMEOUT)
-                .pool_idle_timeout(Duration::from_secs(90))
-                .build()
-                .unwrap_or_else(|error| {
-                    warn!(
-                        "Failed to build shared relay HTTP client; using reqwest defaults: {error}"
-                    );
-                    crate::reqwest_client()
-                })
+            crate::build_reqwest_client(|builder| {
+                builder
+                    .timeout(RELAY_HTTP_TIMEOUT)
+                    .connect_timeout(RELAY_HTTP_CONNECT_TIMEOUT)
+                    .read_timeout(RELAY_HTTP_READ_TIMEOUT)
+                    .pool_idle_timeout(Duration::from_secs(90))
+            })
+            .unwrap_or_else(|error| {
+                warn!("Failed to build shared relay HTTP client; using reqwest defaults: {error}");
+                crate::reqwest_client()
+            })
         })
         .clone()
 }
@@ -314,7 +313,7 @@ mod tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let client = crate::reqwest_client_builder().no_proxy().build().unwrap();
+        let client = crate::build_reqwest_client(|builder| builder.no_proxy()).unwrap();
 
         let response = send_with_retry(
             "test-safe-read",
@@ -349,7 +348,7 @@ mod tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let client = crate::reqwest_client_builder().no_proxy().build().unwrap();
+        let client = crate::build_reqwest_client(|builder| builder.no_proxy()).unwrap();
 
         let response = send_with_retry(
             "test-truncated-body",
@@ -382,7 +381,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let client = crate::reqwest_client_builder().no_proxy().build().unwrap();
+        let client = crate::build_reqwest_client(|builder| builder.no_proxy()).unwrap();
 
         let response = send_with_retry(
             "test-truncated-error-body",

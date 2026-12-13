@@ -51,6 +51,7 @@ members = ["src/crates/core", "src/crates/providers", "src/crates/runtime"]
 "regex" = "1"
 "reqwest" = { "version" = "0.13.4", "default-features" = false }
 "rustls" = { "version" = "0.23", "default-features" = false }
+"webpki-roots" = "1"
 "schemars" = { "version" = "1.2.2", "default-features" = false, "features" = ["std"] }
 "serde" = { "version" = "1.0", "features" = ["derive"] }
 "serde_json" = "1.0"

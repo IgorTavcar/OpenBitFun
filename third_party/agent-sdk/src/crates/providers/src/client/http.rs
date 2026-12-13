@@ -22,17 +22,18 @@ pub(crate) fn create_router_http_client_with_connection_mode(
     skip_ssl_verify: bool,
     direct: bool,
 ) -> Result<Client> {
-    crate::tls_provider::ensure_ring_crypto_provider();
-    let builder = Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .danger_accept_invalid_certs(skip_ssl_verify);
-    let builder = if direct {
-        builder.no_proxy()
-    } else {
-        apply_proxy_policy(builder, proxy_config)
-    };
-    Ok(builder.build()?)
+    let client = build_http_client_with_tls_fallback(false, skip_ssl_verify, |builder| {
+        let builder = builder
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .danger_accept_invalid_certs(skip_ssl_verify);
+        if direct {
+            builder.no_proxy()
+        } else {
+            apply_proxy_policy(builder, proxy_config.clone())
+        }
+    })?;
+    Ok(client)
 }
 
 pub(crate) fn create_http_client(
@@ -123,20 +124,6 @@ fn create_transport_client(
     prevent_redirects: bool,
 ) -> Client {
     crate::tls_provider::ensure_ring_crypto_provider();
-    let mut builder = Client::builder()
-        .tls_backend_rustls()
-        .connect_timeout(std::time::Duration::from_secs(
-            AIClient::STREAM_CONNECT_TIMEOUT_SECS,
-        ))
-        .user_agent("OpenBitFun/1.0")
-        .pool_idle_timeout(std::time::Duration::from_secs(
-            AIClient::HTTP_POOL_IDLE_TIMEOUT_SECS,
-        ))
-        .pool_max_idle_per_host(4)
-        .tcp_keepalive(Some(std::time::Duration::from_secs(
-            AIClient::HTTP_TCP_KEEPALIVE_SECS,
-        )))
-        .danger_accept_invalid_certs(skip_ssl_verify);
 
     if skip_ssl_verify {
         warn!(
@@ -164,19 +151,69 @@ fn create_transport_client(
             apply_proxy_policy(builder, proxy_config.clone())
         }
     };
-    builder = apply_policy(builder);
 
-    match builder.build() {
+    let primary = build_http_client_with_tls_fallback(websocket, skip_ssl_verify, |builder| {
+        let builder = builder
+            .tls_backend_rustls()
+            .connect_timeout(std::time::Duration::from_secs(
+                AIClient::STREAM_CONNECT_TIMEOUT_SECS,
+            ))
+            .user_agent("OpenBitFun/1.0")
+            .pool_idle_timeout(std::time::Duration::from_secs(
+                AIClient::HTTP_POOL_IDLE_TIMEOUT_SECS,
+            ))
+            .pool_max_idle_per_host(4)
+            .tcp_keepalive(Some(std::time::Duration::from_secs(
+                AIClient::HTTP_TCP_KEEPALIVE_SECS,
+            )))
+            .danger_accept_invalid_certs(skip_ssl_verify);
+        apply_policy(builder)
+    });
+
+    match primary {
         Ok(client) => client,
         Err(e) => {
             error!(
                 "HTTP client initialization failed: {}, using default transport options",
                 e
             );
-            apply_policy(Client::builder())
-                .build()
-                .expect("Failed to initialize HTTP client with configured connection policy")
+            build_http_client_with_tls_fallback(websocket, skip_ssl_verify, |builder| {
+                apply_policy(builder.danger_accept_invalid_certs(skip_ssl_verify))
+            })
+            .expect("Failed to initialize HTTP client with configured connection policy")
         }
+    }
+}
+
+pub(crate) fn build_http_client_with_tls_fallback(
+    http1_only: bool,
+    skip_ssl_verify: bool,
+    configure: impl Fn(ClientBuilder) -> ClientBuilder,
+) -> std::result::Result<Client, reqwest::Error> {
+    crate::tls_provider::ensure_ring_crypto_provider();
+    match configure(Client::builder()).build() {
+        Ok(client) => Ok(client),
+        Err(primary_err)
+            if !skip_ssl_verify
+                && primary_err.is_builder()
+                && crate::tls_provider::is_platform_verifier_init_error(&primary_err) =>
+        {
+            static LOG_ONCE: std::sync::Once = std::sync::Once::new();
+            LOG_ONCE.call_once(|| {
+                warn!(
+                    "System CA certificates unavailable ({primary_err}); falling back to bundled webpki roots for AI HTTP clients"
+                );
+            });
+            let alpn: &[&[u8]] = if http1_only {
+                &[b"http/1.1"]
+            } else {
+                &[b"h2", b"http/1.1"]
+            };
+            configure(Client::builder())
+                .tls_backend_preconfigured(crate::tls_provider::bundled_tls_client_config(alpn))
+                .build()
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -715,5 +752,126 @@ mod tests {
         };
 
         assert!(build_proxy(&config).is_ok());
+    }
+
+    #[tokio::test]
+    async fn ai_http_clients_fall_back_to_bundled_roots_when_system_ca_certs_are_missing() {
+        use std::time::Duration;
+        use tokio::process::Command;
+
+        const CHILD: &str = "OPENBITFUN_TLS_FALLBACK_PROVIDERS_CHILD";
+        const TARGET_URL: &str = "OPENBITFUN_TLS_FALLBACK_PROVIDERS_URL";
+        const TEST_NAME: &str =
+            "client::http::tests::ai_http_clients_fall_back_to_bundled_roots_when_system_ca_certs_are_missing";
+
+        if std::env::var(CHILD).as_deref() == Ok("1") {
+            let target_url = std::env::var(TARGET_URL).unwrap();
+            crate::tls_provider::ensure_ring_crypto_provider();
+            #[cfg(target_os = "linux")]
+            {
+                let raw_err = reqwest::Client::builder()
+                    .build()
+                    .expect_err("raw platform verifier should fail when CA certs are absent");
+                assert!(
+                    crate::tls_provider::is_platform_verifier_init_error(&raw_err),
+                    "expected platform verifier init error, got: {raw_err:?}"
+                );
+            }
+
+            let http_client = super::create_http_client(None, false);
+            assert_eq!(
+                http_client
+                    .get(&target_url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap(),
+                "plain-http-ok"
+            );
+
+            let ws_client = super::create_websocket_http_client(None, false, &target_url);
+            assert_eq!(
+                ws_client
+                    .get(&target_url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap(),
+                "plain-http-ok"
+            );
+
+            let router_client =
+                super::create_router_http_client(Duration::from_secs(3), None, false)
+                    .expect("router HTTP client should succeed with bundled webpki roots");
+            assert_eq!(
+                router_client
+                    .get(&target_url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap(),
+                "plain-http-ok"
+            );
+
+            let _jev = crate::permission::JevPermissionDecisionProvider::new(
+                crate::permission::JevPermissionDecisionConfig {
+                    endpoint: target_url,
+                    api_key: "test-key".to_string(),
+                    model: "test-model".to_string(),
+                    timeout: Duration::from_secs(3),
+                },
+            )
+            .expect("JevPermissionDecisionProvider should succeed without system CA certs");
+            return;
+        }
+
+        let (target_url, server) = response_fixture("plain-http-ok").await;
+        let missing_base = std::env::temp_dir().join(format!(
+            "openbitfun-missing-ca-{}",
+            std::process::id()
+        ));
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        #[cfg(windows)]
+        child.creation_flags(0x08000000);
+        child.args(["--exact", TEST_NAME, "--nocapture"]);
+        for key in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ] {
+            child.env_remove(key);
+        }
+        let output = tokio::time::timeout(
+            Duration::from_secs(20),
+            child
+                .env(CHILD, "1")
+                .env(TARGET_URL, target_url)
+                .env("SSL_CERT_FILE", missing_base.join("missing-ca.crt"))
+                .env("SSL_CERT_DIR", missing_base.join("missing-certs"))
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("isolated TLS fallback test timed out")
+        .unwrap();
+        server.abort();
+        assert!(
+            output.status.success(),
+            "isolated TLS fallback test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }
 }

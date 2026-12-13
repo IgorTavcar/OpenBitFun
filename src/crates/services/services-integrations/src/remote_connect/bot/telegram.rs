@@ -377,9 +377,9 @@ impl TelegramBotApi {
         &self,
         last_update_id: i64,
     ) -> Result<(i64, Vec<TelegramIncomingMessage>)> {
-        let client = crate::reqwest_client_builder()
-            .timeout(std::time::Duration::from_secs(35))
-            .build()?;
+        let client = crate::build_reqwest_client(|builder| {
+            builder.timeout(std::time::Duration::from_secs(35))
+        })?;
 
         let resp = client
             .get(self.api_url("getUpdates"))
