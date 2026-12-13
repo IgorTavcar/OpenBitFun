@@ -32,6 +32,7 @@ const MAX_DISPATCH_STDIN_BYTES: u64 = 24 * 1024 * 1024;
 
 pub(crate) struct ExecCommandArgs {
     pub message: Option<String>,
+    pub prompt_file: Option<std::path::PathBuf>,
     pub agent: String,
     pub continue_last: bool,
     pub resume: Option<String>,
@@ -131,7 +132,7 @@ pub(crate) async fn handle_exec_command(config: CliConfig, args: ExecCommandArgs
         tracing::info!("Workspace path set: {:?}", ws_path);
     }
 
-    let message = match resolve_exec_message(args.message) {
+    let message = match resolve_exec_message(args.message, args.prompt_file.as_deref()) {
         Ok(message) => message,
         Err(error) => return exec_preflight_error(args.output_format, error),
     };
@@ -247,19 +248,44 @@ fn exec_preflight_error<T>(output_format: ExecOutputFormat, error: anyhow::Error
     Err(error)
 }
 
-fn resolve_exec_message(message: Option<String>) -> Result<String> {
-    let mut combined = message.unwrap_or_default();
-    if !std::io::stdin().is_terminal() {
+fn resolve_exec_message(message: Option<String>, prompt_file: Option<&Path>) -> Result<String> {
+    let stdin_content = if !std::io::stdin().is_terminal() {
         use std::io::Read;
-        let mut stdin_content = String::new();
-        std::io::stdin().read_to_string(&mut stdin_content)?;
-        let stdin_content = stdin_content.trim_end().to_string();
+        let mut raw = String::new();
+        std::io::stdin().read_to_string(&mut raw)?;
+        Some(raw)
+    } else {
+        None
+    };
+
+    resolve_exec_message_with_stdin(message, prompt_file, stdin_content.as_deref())
+}
+
+fn resolve_exec_message_with_stdin(
+    message: Option<String>,
+    prompt_file: Option<&Path>,
+    piped_stdin: Option<&str>,
+) -> Result<String> {
+    if message.is_some() && prompt_file.is_some() {
+        anyhow::bail!("Cannot combine positional message with --prompt-file");
+    }
+
+    let mut combined = match (message, prompt_file) {
+        (Some(text), None) => text,
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read prompt file '{}'", path.display()))?,
+        (None, None) => String::new(),
+        (Some(_), Some(_)) => unreachable!(),
+    };
+
+    if let Some(raw_stdin) = piped_stdin {
+        let stdin_content = raw_stdin.trim_end();
         if !stdin_content.is_empty() {
             if combined.is_empty() {
-                combined = stdin_content;
+                combined = stdin_content.to_string();
             } else {
                 combined.push('\n');
-                combined.push_str(&stdin_content);
+                combined.push_str(stdin_content);
             }
         }
     }
@@ -1090,5 +1116,67 @@ mod external_ecosystem_selection_tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("unsupported and safely off"));
+    }
+}
+
+#[cfg(test)]
+mod exec_prompt_file_tests {
+    use super::resolve_exec_message_with_stdin;
+
+    #[test]
+    fn reads_utf8_prompt_from_file_without_touching_argv() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let prompt_path = temp.path().join("instruction.md");
+        std::fs::write(
+            &prompt_path,
+            "  Fix vinext dev and vinext start\n第二行指令  \n",
+        )
+        .expect("write prompt file");
+
+        let resolved = resolve_exec_message_with_stdin(None, Some(&prompt_path), Some(""))
+            .expect("resolve prompt from file");
+        assert_eq!(resolved, "Fix vinext dev and vinext start\n第二行指令");
+    }
+
+    #[test]
+    fn combines_prompt_file_with_non_empty_piped_stdin() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let prompt_path = temp.path().join("prompt.md");
+        std::fs::write(&prompt_path, "Review this diff:").expect("write prompt");
+
+        let resolved =
+            resolve_exec_message_with_stdin(None, Some(&prompt_path), Some("+added line\n"))
+                .expect("combine prompt file and stdin");
+        assert_eq!(resolved, "Review this diff:\n+added line");
+    }
+
+    #[test]
+    fn rejects_missing_empty_invalid_utf8_and_conflicting_prompt_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        let missing = temp.path().join("does-not-exist.md");
+        let err = resolve_exec_message_with_stdin(None, Some(&missing), None)
+            .expect_err("missing prompt file must fail");
+        assert!(err.to_string().contains("Failed to read prompt file"));
+
+        let empty = temp.path().join("empty.md");
+        std::fs::write(&empty, "   \n\t  ").expect("write whitespace");
+        let err = resolve_exec_message_with_stdin(None, Some(&empty), None)
+            .expect_err("empty prompt file must fail");
+        assert!(err.to_string().contains("Prompt cannot be empty"));
+
+        let invalid = temp.path().join("invalid.bin");
+        std::fs::write(&invalid, [0xff, 0xfe, 0xfd]).expect("write invalid utf8");
+        let err = resolve_exec_message_with_stdin(None, Some(&invalid), None)
+            .expect_err("invalid UTF-8 prompt file must fail");
+        assert!(err.to_string().contains("Failed to read prompt file"));
+
+        let valid = temp.path().join("valid.md");
+        std::fs::write(&valid, "from file").expect("write valid");
+        let err = resolve_exec_message_with_stdin(Some("inline".to_string()), Some(&valid), None)
+            .expect_err("combining positional message and prompt file must fail");
+        assert!(err
+            .to_string()
+            .contains("Cannot combine positional message with --prompt-file"));
     }
 }
