@@ -174,10 +174,12 @@ process.
   the shared tokens and keeps the editor mounted as the actions move between
   the single-line and expanded layouts. New sessions, drafts with attachments,
   and drafts that wrap open expanded. Touch layouts keep the larger hit targets.
-- On Windows, the main window uses `frame: "none"` so the workbench can use
-  the full width of the top row. Empty header regions still support window
-  dragging, and system close requests follow the configured close behavior.
-  The floating compact chat window keeps its own title bar and caption buttons.
+- On Windows, a full-width NSH title bar sits above the workspace in both the
+  main window and the native floating compact chat window, hosting the native
+  minimize/maximize/close caption buttons and window drag region. Navigation,
+  session splits, inspector sheets, and the compact chat header stay below it
+  with full toolbar width. When the sidebar is collapsed, its navigation buttons
+  move into the title bar.
 - Transcript tools use the shared `ToolCardFrame` for ambient rows and
   prominent cards, with the same geometry and semantic colors as the design
   system. Prominent actions and approval states remain visible between folded

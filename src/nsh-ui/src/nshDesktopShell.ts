@@ -59,9 +59,6 @@ export function mainWindow(): WindowRef | null {
 }
 
 export function mainWindowChrome(os: typeof platform.os): Partial<WindowAttributes> {
-  // A hidden Windows title bar still draws caption buttons over the toolbar.
-  // Removing the frame keeps resizing and the window's system commands enabled.
-  if (os === "windows") return { frame: "none" };
   if (os === "macos") {
     return {
       titleBar: {
@@ -293,8 +290,8 @@ export function createNshDesktopShell(deps: NshDesktopShellDeps = {}): WindowShe
     inAppUpdates: true,
     menuShortcutIds: MENU_SHORTCUT_IDS,
     async probe(sink: WindowChromeSink) {
-      // Neither macOS traffic lights nor a frameless Windows window needs
-      // fallback buttons, including before the main window registers.
+      // macOS traffic lights and the Windows hidden title bar's native caption
+      // buttons are drawn by the OS, so the page should not draw fallback controls.
       const shellOwnsControls = os === "macos" || os === "windows";
       sink.setSystemWindowControls(shellOwnsControls);
       sink.setNative(isAvailable);
@@ -314,7 +311,8 @@ export function createNshDesktopShell(deps: NshDesktopShellDeps = {}): WindowShe
         if (!win) return;
         const bar = win.titleBar();
         const state = win.state();
-        // Use the host's actual clearance, including zero after the frame goes away.
+        // The title bar is hidden (nsh.json `window.titleBar`): on Windows the
+        // native caption buttons live in the dedicated top title bar row.
         sink.setTitleBarInsets({ left: bar.left, right: bar.right });
         sink.setOverlayTitlebar(os === "macos" && bar.left > 0);
         sink.setSystemWindowControls(shellOwnsControls || bar.right > 0 || bar.height === 0);
