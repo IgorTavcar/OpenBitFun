@@ -4633,7 +4633,7 @@ test("the account menu checks for updates, offers the download and then the rest
   await app.press("Download update 1.5.0");
   await app.waitFor("label:app-update-restart-prompt");
   await app.press("label:app-update-restart-later");
-  await app.waitFor("label:account-update-restart");
+  await app.waitFor("id:account-update-restart");
   await app.press("label:account-row");
   await app.waitFor("Restart to update");
 });
@@ -4701,7 +4701,7 @@ test("a background download from an older host still shows progress and asks bef
   await app.waitFor("Update 2.0.1 is ready to install");
   await app.waitFor("id:app-update-progress", { state: "gone" });
   await app.press("label:app-update-restart-later");
-  await app.waitFor("label:account-update-restart");
+  await app.waitFor("id:account-update-restart");
   await app.press("label:account-row");
   await app.waitFor("Restart to update");
 });
@@ -4751,10 +4751,10 @@ test("automatic update discovery offers downloads and supersedes a postponed res
   const discover = async (version: string) => {
     available = version;
     await app.host.send("openbitfun.event", { event: "update://availability", payload: null });
-    await app.waitFor("label:account-update-download");
+    await app.waitFor("id:account-update-download");
   };
   const download = async (count: number) => {
-    const click = app.press("label:account-update-download");
+    const click = app.press("id:account-update-download");
     await app.waitUntil(() => downloads.length === count);
     await app.waitFor("id:app-update-progress");
     finishDownload?.();
@@ -4766,14 +4766,14 @@ test("automatic update discovery offers downloads and supersedes a postponed res
   expect(downloads).toEqual([]);
   await download(1);
   await app.press("label:app-update-restart-later");
-  await app.waitFor("label:account-update-restart");
-  await app.press("label:account-update-restart");
+  await app.waitFor("id:account-update-restart");
+  await app.press("id:account-update-restart");
   await app.waitFor("label:app-update-restart-prompt");
   await app.press("label:app-update-restart-later");
   expect(installs).toEqual([]);
 
   await discover("2.0.2");
-  await app.waitFor("label:account-update-restart", { state: "gone" });
+  await app.waitFor("id:account-update-restart", { state: "gone" });
   expect(downloads).toEqual(["2.0.1"]);
   await download(2);
   await app.press("label:app-update-restart-confirm");

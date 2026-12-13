@@ -3246,8 +3246,6 @@ export const enUSMessages = {
   "shell.updates.upToDate": "OpenBitFun {{version}} is up to date",
   "shell.updates.available": "Update {{version}} available",
   "shell.updates.download": "Download update {{version}}",
-  "shell.updates.downloadAction": "Download",
-  "shell.updates.restartAction": "Restart",
   "shell.updates.restartMessage": "Restart OpenBitFun to install the downloaded update.",
   "shell.updates.later": "Later",
   "shell.updates.downloading": "Downloading update…",

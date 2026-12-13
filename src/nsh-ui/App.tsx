@@ -1062,12 +1062,18 @@ function AccountRow() {
           endContent={<If when={isUpdateDownloading()}><AppUpdateProgress /></If>}
           actions={<>
             <If when={updatePhase() === "available"}>
-              <Button size="xs" variant="secondary" label={tr("shell.updates.downloadAction")}
-                accessibilityLabel="account-update-download" onPress={() => void downloadAppUpdate()} />
+              <IconButton icon="download" size="xs" variant="primary" shape="circle"
+                testID="account-update-download"
+                accessibilityLabel={tr("shell.updates.download", { version: updateVersion() })}
+                tooltip={tr("shell.updates.download", { version: updateVersion() })}
+                onPress={() => void downloadAppUpdate()} />
             </If>
             <If when={updatePhase() === "ready"}>
-              <Button size="xs" variant="secondary" label={tr("shell.updates.restartAction")}
-                accessibilityLabel="account-update-restart" onPress={openAppUpdatePrompt} />
+              <IconButton icon="refresh" size="xs" variant="primary" shape="circle"
+                testID="account-update-restart"
+                accessibilityLabel={tr("shell.restartToUpdate")}
+                tooltip={tr("shell.restartToUpdate")}
+                onPress={openAppUpdatePrompt} />
             </If>
           </>}>
           <NavigationLabel testID="sidebar-account-label">{accountLabel()}</NavigationLabel>
