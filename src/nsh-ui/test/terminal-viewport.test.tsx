@@ -106,13 +106,12 @@ test("the terminal panel keeps redocking controls clear of the Windows caption b
     const dock = app.layout("aux-dock-toggle")!;
     const expand = app.layout("aux-expand")!;
     const close = app.layout("aux-close")!;
-    const canvas = app.layout("id:shell-canvas")!;
-    const edge = pane.y < 44 ? Math.min(pane.x + pane.width, canvas.x + canvas.width - 160) : pane.x + pane.width;
+    expect(pane.y).toBeGreaterThanOrEqual(44);
     const [left, middle, right] = [dock, expand, close].sort((a, b) => a.x - b.x);
     expect(left.x).toBeGreaterThanOrEqual(pane.x);
     expect(left.x + left.width).toBeLessThanOrEqual(middle.x);
     expect(middle.x + middle.width).toBeLessThanOrEqual(right.x);
-    expect(right.x + right.width).toBeLessThanOrEqual(edge);
+    expect(right.x + right.width).toBeLessThanOrEqual(pane.x + pane.width);
   };
   await app.waitFor("aux-split-handle-right");
   verifyControls();
@@ -130,7 +129,8 @@ test("the terminal panel keeps redocking controls clear of the Windows caption b
   verifyControls();
   await app.press("aux-close");
   await app.waitUntil(() => !app.shows("id:aux-pane-header"));
-  expect(app.shows("id:window-caption-divider")).toBe(true);
+  expect(app.shows("id:windows-title-bar")).toBe(true);
+  expect(app.shows("id:window-caption-divider")).toBe(false);
 });
 
 const rgb = (prefix: 38 | 48, [r, g, b]: readonly number[]) => `${prefix};2;${r};${g};${b}`;
