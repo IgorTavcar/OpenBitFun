@@ -254,6 +254,14 @@ mod tests {
         let built = service.build_index(root_path).await.unwrap();
         let reopened = service.get_index_status(root_path).await.unwrap();
         assert!(built.repo_status.snapshot_key.is_some());
+        assert!(!root.join(".gitignore").exists());
+        let index_file =
+            std::path::Path::new(&reopened.repo_status.storage_root).join("worker.lock");
+        git(&[
+            "check-ignore",
+            "-q",
+            index_file.strip_prefix(&root).unwrap().to_str().unwrap(),
+        ]);
         assert_eq!(
             built.repo_status.snapshot_key,
             reopened.repo_status.snapshot_key

@@ -104,11 +104,15 @@ async fn embedded_search_builds_indexes_and_hydrates_line_previews() {
     git(&repo_root, &["init"]);
     git(&repo_root, &["config", "user.email", "test@example.com"]);
     git(&repo_root, &["config", "user.name", "test"]);
+    std::fs::create_dir_all(repo_root.join(".openbitfun")).unwrap();
+    let host_ignore = "/*\n!/agents/\n!/skills/\n";
+    std::fs::write(repo_root.join(".openbitfun/.gitignore"), host_ignore).unwrap();
     std::fs::write(
         repo_root.join("needle.rs"),
         "fn main() {}\nlet answer = compute_needle_value(41 + 1);\n",
     )
     .expect("fixture file should be written");
+    std::fs::write(repo_root.join(".gitignore"), "*.log\n").unwrap();
     git(&repo_root, &["add", "."]);
     git(
         &repo_root,
@@ -188,6 +192,14 @@ async fn embedded_search_builds_indexes_and_hydrates_line_previews() {
     assert_eq!(matched.preview_before.as_deref(), Some("let answer = "));
     assert_eq!(matched.preview_after.as_deref(), Some("(41 + 1);"));
 
+    git(
+        &repo_root,
+        &["diff", "--exit-code", "HEAD", "--", ".gitignore"],
+    );
+    assert_eq!(
+        std::fs::read(repo_root.join(".openbitfun/.gitignore")).unwrap(),
+        host_ignore.as_bytes()
+    );
     let usage = service
         .index_usage(&repo_root, vec![repo_root.clone(), repo_root.clone()])
         .await

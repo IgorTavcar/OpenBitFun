@@ -2832,9 +2832,9 @@ checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 
 [[package]]
 name = "flashgrep"
-version = "0.2.21"
+version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5fd529c68f4d9a7a88f2be57eab2af56e9dbf65bed4ac973b8d516ea32f8db3"
+checksum = "82afa92efed886ead4bc878c88dc747432ea1e782708b7d4aff69de29827c169"
 dependencies = [
  "aho-corasick",
  "clap",
