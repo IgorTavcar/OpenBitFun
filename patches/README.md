@@ -112,3 +112,15 @@ the repository root with a patched host, for example on the web:
 NSH_RUNTIME=$(node --input-type=module -e 'import { webRuntimeEnv } from "./scripts/nsh-motion-runtime.mjs"; console.log(webRuntimeEnv(process.env, true).NSH_RUNTIME)') \
   nsh test --target web tests/e2e/native/copy-focus/selection.test.tsx
 ```
+
+## NSH 0.9.0 Windows DirectWrite text clarity
+
+Stock `nsh-platform-windows` forces grayscale antialiasing (`clearTypeLevel = 0.0`,
+`DWRITE_PIXEL_GEOMETRY_FLAT`) and `DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC`, which
+blurs small CJK and unhinted `HarmonyOS Sans SC` glyphs on 100%–125% DPI Windows
+displays. `patches/nsh-0.9.0/windows.patch` updates `build_rendering_params` in
+`src/text.rs` to preserve the monitor's ClearType level, pixel geometry, and
+default DirectWrite rendering mode (while keeping `DWRITE_RENDERING_MODE_ALIASED`
+when font smoothing is off) and enables DirectWrite grid fitting when the monitor
+uses `DWRITE_GRID_FIT_MODE_DEFAULT`. Translucent layers and canvas recordings
+continue to use grayscale antialiasing automatically.
