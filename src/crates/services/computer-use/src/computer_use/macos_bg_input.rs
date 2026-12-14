@@ -653,6 +653,17 @@ pub(super) fn bg_click(
     click_count: u32,
     modifiers: &[BgModifier],
 ) -> OpenBitFunResult<()> {
+    bg_click_with_hold(pid, point, button, click_count, modifiers, None)
+}
+
+pub(super) fn bg_click_with_hold(
+    pid: i32,
+    point: (f64, f64),
+    button: BgMouseButton,
+    click_count: u32,
+    modifiers: &[BgModifier],
+    hold_ms: Option<u32>,
+) -> OpenBitFunResult<()> {
     let _release = InputReleaseGuard;
     if click_count == 0 {
         return Ok(());
@@ -668,7 +679,7 @@ pub(super) fn bg_click(
     let started = Instant::now();
     info!(
         target: "computer_use::bg_input",
-        "bg_click.enter pid={} self_pid={} same_process={} frontmost_pid={:?} is_frontmost={} x={:.2} y={:.2} button={:?} click_count={} modifiers={:?}",
+        "bg_click.enter pid={} self_pid={} same_process={} frontmost_pid={:?} is_frontmost={} x={:.2} y={:.2} button={:?} click_count={} modifiers={:?} hold_ms={:?}",
         pid,
         self_pid,
         pid == self_pid,
@@ -678,7 +689,8 @@ pub(super) fn bg_click(
         point.1,
         button,
         click_count,
-        modifiers
+        modifiers,
+        hold_ms
     );
     // One session-state source per gesture; routing remains process/window local.
     let src = match mouse_source("click") {
@@ -697,6 +709,10 @@ pub(super) fn bg_click(
     mv.set_flags(flags);
     post_mouse(pid, &mv)?;
 
+    let hold_dur = hold_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| Duration::from_millis(u64::from(ms.min(5_000))));
+
     for i in 1..=click_count {
         let down = CGEvent::new_mouse_event(src.clone(), button.down(), pt, button.cg())
             .map_err(|_| OpenBitFunError::tool("CGEvent MouseDown failed".to_string()))?;
@@ -708,6 +724,10 @@ pub(super) fn bg_click(
         );
         down.set_flags(flags);
         post_mouse(pid, &down)?;
+
+        if let Some(dur) = hold_dur {
+            thread::sleep(dur);
+        }
 
         let up = CGEvent::new_mouse_event(src.clone(), button.up(), pt, button.cg())
             .map_err(|_| OpenBitFunError::tool("CGEvent MouseUp failed".to_string()))?;
@@ -724,6 +744,21 @@ pub(super) fn bg_click(
         pid,
         started.elapsed().as_millis() as u64
     );
+    Ok(())
+}
+
+/// Directed background pointer hover: posts a window-targeted `MouseMoved`
+/// event without moving the physical cursor or stealing focus.
+pub(super) fn bg_hover(pid: i32, point: (f64, f64)) -> OpenBitFunResult<()> {
+    let pt = CGPoint {
+        x: point.0,
+        y: point.1,
+    };
+    let src = mouse_source("hover")?;
+    let mv = CGEvent::new_mouse_event(src, CGEventType::MouseMoved, pt, CGMouseButton::Left)
+        .map_err(|_| OpenBitFunError::tool("CGEvent MouseMoved (hover) failed".to_string()))?;
+    mv.set_flags(CGEventFlags::CGEventFlagNull);
+    post_mouse(pid, &mv)?;
     Ok(())
 }
 

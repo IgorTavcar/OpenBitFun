@@ -50,6 +50,15 @@ pub(super) struct ComputerUseSessionMutableState {
     /// display instead of "screen under the mouse pointer". The model
     /// uses this to disambiguate multi-monitor targets explicitly.
     pub(super) preferred_display_id: Option<u32>,
+    /// Last non-truncated AX snapshot baseline for `show_diff: true`. Cleared
+    /// automatically on control scope change or target rebind.
+    pub(super) ax_tree_baseline: Option<crate::computer_use::ax_tree_diff::AxTreeBaseline>,
+    /// External human activity observed during background execution (focus,
+    /// cursor, or window-order change), surfaced once on the next observation.
+    pub(super) pending_external_activity: Option<String>,
+    /// Sequence number of the last `BackgroundObservation` already inspected
+    /// for external activity notices so the same notice is never repeated.
+    pub(super) last_reported_bg_seq: u64,
     /// Most-recent Set-of-Mark interactive view per pid. Used to resolve
     /// `interactive_*` numeric `i` indices back to AX node indices and to
     /// detect stale-view usage via `before_view_digest`.
@@ -89,6 +98,9 @@ impl ComputerUseSessionMutableState {
         self.pending_verify_screenshot = false;
         self.last_mutation_kind = None;
         self.optimizer.clear_history();
+        self.ax_tree_baseline = None;
+        self.pending_external_activity = None;
+        self.last_reported_bg_seq = 0;
         #[cfg(target_os = "windows")]
         {
             self.moved_to = None;
@@ -110,6 +122,9 @@ impl ComputerUseSessionMutableState {
             optimizer: ComputerUseOptimizer::new(),
             last_mutation_kind: None,
             preferred_display_id: None,
+            ax_tree_baseline: None,
+            pending_external_activity: None,
+            last_reported_bg_seq: 0,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             interactive_view_cache: std::collections::HashMap::new(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]

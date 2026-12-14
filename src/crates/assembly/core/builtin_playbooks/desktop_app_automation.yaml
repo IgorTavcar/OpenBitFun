@@ -23,5 +23,6 @@ steps:
   - domain: computer_use
     action: get_app_state
     params:
-      app: "{{app_name}}"
+      app:
+        name: "{{app_name}}"
     description: "Observe the app's AX tree and screenshot before acting on '{{task_description}}'"

@@ -738,6 +738,56 @@ fn normalize_windows_key(token: &str) -> String {
     }
 }
 
+/// Options for reading an application's accessibility tree (`get_app_state`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppStateReadOptions {
+    /// Maximum traversal depth (default 32; host clamps to platform ceiling).
+    #[serde(default = "AppStateReadOptions::default_max_depth")]
+    pub max_depth: u32,
+    /// Maximum number of visited/emitted elements. `None` uses the platform
+    /// default (macOS 5000, Windows/Linux 2000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_elements: Option<u32>,
+    /// When true (default), scope to the focused/bound window; when false,
+    /// walk app-wide.
+    #[serde(default = "default_focus_window_only_true")]
+    pub focus_window_only: bool,
+    /// Whether to attach a focused-window screenshot (default true).
+    #[serde(default = "default_true")]
+    pub include_image: bool,
+    /// When true, emit an incremental diff (`~`/`+`/`>`/`Removed`) against the
+    /// previous non-truncated observation of the same target & options. Falls
+    /// back automatically to the full tree if larger or incompatible.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub show_diff: bool,
+    /// When true, expand menu bar / closed menu subtrees where supported.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_menus: bool,
+    /// When true, include extra per-node geometry/attribute details in `tree_text`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub details: bool,
+}
+
+impl AppStateReadOptions {
+    fn default_max_depth() -> u32 {
+        32
+    }
+}
+
+impl Default for AppStateReadOptions {
+    fn default() -> Self {
+        Self {
+            max_depth: Self::default_max_depth(),
+            max_elements: None,
+            focus_window_only: true,
+            include_image: true,
+            show_diff: false,
+            include_menus: false,
+            details: false,
+        }
+    }
+}
+
 /// Snapshot of an application's AX tree. Returned by
 /// `ComputerUseHost::get_app_state` and as the after-state of every
 /// `app_*` mutation so the model can verify changes in one round-trip.
@@ -780,6 +830,22 @@ pub struct AppStateSnapshot {
     /// **very next** turn rather than retry the failing target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_warning: Option<String>,
+    /// True when the accessibility walk hit `max_elements` or `max_depth`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// True when one or more child elements could not be read during traversal.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_unreadable_elements: bool,
+    /// True when `tree_text` is an incremental diff from `previous_observation_id`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tree_diff_applied: bool,
+    /// Baseline `observation_id` that `tree_text` was diffed against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_observation_id: Option<String>,
+    /// Structured notice when external human activity (focus, cursor, or window-order
+    /// change) occurred since the previous observation or during background work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_activity_notice: Option<String>,
 }
 
 // =====================================================================
@@ -1174,6 +1240,118 @@ pub enum ClickTarget {
     /// fallback when the AX tree does not expose the desired element
     /// (e.g. inside a Canvas / WebGL / custom-drawn surface).
     OcrText { needle: String },
+    /// Window-relative thousandths coordinates in `0..=999` (`0` = top/left edge,
+    /// `999` = bottom/right edge; `1000` is rejected). Works on both visual and
+    /// AX-only observations without screenshot pixel arithmetic.
+    RelXy { x: u16, y: u16 },
+}
+
+/// How `app_select_text` positions the selection range around the matched substring.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSelectionMode {
+    /// Highlight the matched substring itself.
+    #[default]
+    Text,
+    /// Place a zero-length caret immediately before the matched substring.
+    CursorBefore,
+    /// Place a zero-length caret immediately after the matched substring.
+    CursorAfter,
+}
+
+/// Maximum allowed button hold duration for `app_click` (`hold_ms`), matching
+/// safe long-press bounds so a mouse button is never held indefinitely.
+pub const MAX_CLICK_HOLD_MS: u32 = 5_000;
+
+/// Find a unique literal occurrence of `needle` inside `haystack`, optionally
+/// disambiguated by immediate `prefix` / `suffix`, and return the resulting
+/// UTF-16 code-unit `(location, length)` range for macOS AX (`AXSelectedTextRange`)
+/// and Windows UIA (`TextPattern`).
+pub fn find_utf16_text_selection(
+    haystack: &str,
+    needle: &str,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    mode: TextSelectionMode,
+) -> Result<(usize, usize), String> {
+    let (byte_start, byte_len) = find_unique_text_span_bytes(haystack, needle, prefix, suffix)?;
+    let utf16_start = haystack[..byte_start].encode_utf16().count();
+    let utf16_len = haystack[byte_start..byte_start + byte_len]
+        .encode_utf16()
+        .count();
+    Ok(apply_selection_mode(utf16_start, utf16_len, mode))
+}
+
+/// Same as [`find_utf16_text_selection`], returning Unicode scalar (`char`)
+/// offsets for Linux AT-SPI `Text::add_selection` / `set_caret_offset`.
+pub fn find_char_text_selection(
+    haystack: &str,
+    needle: &str,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    mode: TextSelectionMode,
+) -> Result<(usize, usize), String> {
+    let (byte_start, byte_len) = find_unique_text_span_bytes(haystack, needle, prefix, suffix)?;
+    let char_start = haystack[..byte_start].chars().count();
+    let char_len = haystack[byte_start..byte_start + byte_len].chars().count();
+    Ok(apply_selection_mode(char_start, char_len, mode))
+}
+
+fn apply_selection_mode(start: usize, len: usize, mode: TextSelectionMode) -> (usize, usize) {
+    match mode {
+        TextSelectionMode::Text => (start, len),
+        TextSelectionMode::CursorBefore => (start, 0),
+        TextSelectionMode::CursorAfter => (start + len, 0),
+    }
+}
+
+fn find_unique_text_span_bytes(
+    haystack: &str,
+    needle: &str,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+) -> Result<(usize, usize), String> {
+    if needle.is_empty() {
+        return Err("[INVALID_PARAMS] select_text requires a non-empty literal `text`".into());
+    }
+    let prefix = prefix.filter(|s| !s.is_empty());
+    let suffix = suffix.filter(|s| !s.is_empty());
+    let mut matches = Vec::new();
+    let mut search_from = 0usize;
+    while search_from <= haystack.len() {
+        let Some(rel) = haystack[search_from..].find(needle) else {
+            break;
+        };
+        let start = search_from + rel;
+        let end = start + needle.len();
+        let prefix_ok = prefix.is_none_or(|p| haystack[..start].ends_with(p));
+        let suffix_ok = suffix.is_none_or(|s| haystack[end..].starts_with(s));
+        if prefix_ok && suffix_ok {
+            matches.push(start);
+        }
+        // Advance by one UTF-8 scalar so overlapping occurrences (e.g. "aba" in "ababa") are found.
+        if let Some(ch) = haystack[start..].chars().next() {
+            search_from = start + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    match matches.len() {
+        0 => Err(format!(
+            "[TEXT_NOT_FOUND] Literal text {:?} was not found in the element{}",
+            needle,
+            if prefix.is_some() || suffix.is_some() {
+                " with the given prefix/suffix"
+            } else {
+                ""
+            }
+        )),
+        1 => Ok((matches[0], needle.len())),
+        n => Err(format!(
+            "[AMBIGUOUS_TEXT] Literal text {:?} matched {} times; pass `prefix` and/or `suffix` to disambiguate",
+            needle, n
+        )),
+    }
 }
 
 /// Parameters for `ComputerUseHost::app_click`.
@@ -1190,6 +1368,9 @@ pub struct AppClickParams {
     /// Modifier names held during the click (e.g. `["command"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modifier_keys: Vec<String>,
+    /// Optional button hold duration in milliseconds (`0..=5000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_ms: Option<u32>,
     /// Optional settle delay before returning the after-state screenshot.
     /// Useful for game boards, WebViews, animations, and delayed AI moves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1220,14 +1401,33 @@ pub enum AppInputAction {
         #[serde(default)]
         modifier_keys: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_ms_after: Option<u32>,
     },
+    #[serde(rename = "app_hover")]
+    Hover { target: ClickTarget },
     #[serde(rename = "app_type_text")]
     TypeText {
         text: String,
         #[serde(default)]
         focus: Option<ClickTarget>,
     },
+    #[serde(rename = "app_set_value")]
+    SetValue { idx: u32, value: String },
+    #[serde(rename = "app_select_text")]
+    SelectText {
+        idx: u32,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suffix: Option<String>,
+        #[serde(default)]
+        selection_type: TextSelectionMode,
+    },
+    #[serde(rename = "app_perform_action")]
+    PerformAction { idx: u32, ax_action: String },
     #[serde(rename = "app_key_chord")]
     KeyChord {
         keys: Vec<String>,
@@ -1368,7 +1568,11 @@ impl AppInputAction {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Click { .. } => "app_click",
+            Self::Hover { .. } => "app_hover",
             Self::TypeText { .. } => "app_type_text",
+            Self::SetValue { .. } => "app_set_value",
+            Self::SelectText { .. } => "app_select_text",
+            Self::PerformAction { .. } => "app_perform_action",
             Self::KeyChord { .. } => "app_key_chord",
             Self::Scroll { .. } => "app_scroll",
             Self::Drag { .. } => "app_drag",
@@ -1380,12 +1584,33 @@ impl AppInputAction {
             Self::Click {
                 click_count,
                 mouse_button,
+                hold_ms,
                 ..
-            } if !(1..=3).contains(click_count)
-                || !matches!(mouse_button.as_str(), "left" | "right" | "middle") =>
-            {
+            } => {
+                if !(1..=3).contains(click_count)
+                    || !matches!(mouse_button.as_str(), "left" | "right" | "middle")
+                {
+                    return Err(
+                        "click_count must be 1..3 and mouse_button must be left/right/middle"
+                            .into(),
+                    );
+                }
+                if let Some(ms) = hold_ms {
+                    if *ms > MAX_CLICK_HOLD_MS {
+                        return Err(format!(
+                            "[INVALID_PARAMS] hold_ms must be within 0..={MAX_CLICK_HOLD_MS}, got {ms}"
+                        ));
+                    }
+                }
+            }
+            Self::SelectText { text, .. } if text.is_empty() => {
                 return Err(
-                    "click_count must be 1..3 and mouse_button must be left/right/middle".into(),
+                    "[INVALID_PARAMS] app_select_text requires a non-empty literal `text`".into(),
+                );
+            }
+            Self::PerformAction { ax_action, .. } if ax_action.trim().is_empty() => {
+                return Err(
+                    "[INVALID_PARAMS] app_perform_action requires a non-empty `ax_action`".into(),
                 );
             }
             Self::KeyChord { keys, .. }
@@ -1399,13 +1624,22 @@ impl AppInputAction {
                 mouse_button,
                 duration_ms,
             } => {
-                if !matches!((from, to), (
-                    ClickTarget::ImageXy { screenshot_id: Some(a), .. },
-                    ClickTarget::ImageXy { screenshot_id: Some(b), .. }
-                ) if a == b)
-                {
+                let valid_pair = matches!(
+                    (from, to),
+                    (
+                        ClickTarget::ImageXy {
+                            screenshot_id: Some(a),
+                            ..
+                        },
+                        ClickTarget::ImageXy {
+                            screenshot_id: Some(b),
+                            ..
+                        }
+                    ) if a == b
+                ) || matches!((from, to), (ClickTarget::RelXy { .. }, ClickTarget::RelXy { .. }));
+                if !valid_pair {
                     return Err(
-                        "drag endpoints must use image_xy coordinates from the same screenshot_id"
+                        "drag endpoints must use image_xy coordinates from the same screenshot_id or window-relative rel_xy pairs (0..=999)"
                             .into(),
                     );
                 }
@@ -1418,7 +1652,7 @@ impl AppInputAction {
             _ => {}
         }
         match self {
-            Self::Click { target, .. } => target.validate(),
+            Self::Click { target, .. } | Self::Hover { target } => target.validate(),
             Self::TypeText {
                 focus: Some(target),
                 ..
@@ -1507,6 +1741,9 @@ impl ClickTarget {
             }
             ClickTarget::ScreenXy { x, y } if !x.is_finite() || !y.is_finite() => {
                 return Err("screen_xy coordinates must be finite".into())
+            }
+            ClickTarget::RelXy { x, y } if *x > 999 || *y > 999 => {
+                return Err("[INVALID_COORDINATES] rel_xy coordinates must be integers in 0..=999 (thousandths of the target window)".into());
             }
             _ => {}
         }
@@ -2328,6 +2565,150 @@ mod app_input_program_tests {
             .unwrap()
             .validate()
             .is_err());
+    }
+
+    #[test]
+    fn rel_xy_validates_strict_thousandths_and_works_for_drag() {
+        assert!(ClickTarget::RelXy { x: 0, y: 999 }.validate().is_ok());
+        assert!(ClickTarget::RelXy { x: 1000, y: 0 }.validate().is_err());
+        assert!(ClickTarget::RelXy { x: 500, y: 1000 }.validate().is_err());
+
+        let drag = json!({
+            "action": "app_drag",
+            "from": {"kind": "rel_xy", "x": 100, "y": 200},
+            "to": {"kind": "rel_xy", "x": 850, "y": 750}
+        });
+        assert!(serde_json::from_value::<AppInputAction>(drag)
+            .unwrap()
+            .validate()
+            .is_ok());
+
+        let mixed = json!({
+            "action": "app_drag",
+            "from": {"kind": "rel_xy", "x": 100, "y": 200},
+            "to": {"kind": "image_xy", "x": 10, "y": 20, "screenshot_id": "s1"}
+        });
+        assert!(serde_json::from_value::<AppInputAction>(mixed)
+            .unwrap()
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn click_hold_ms_and_semantic_actions_validate_and_round_trip() {
+        let valid_hold = json!({
+            "action": "app_click",
+            "target": {"kind": "rel_xy", "x": 500, "y": 500},
+            "hold_ms": 1200
+        });
+        let step: AppInputAction = serde_json::from_value(valid_hold).unwrap();
+        assert!(step.validate().is_ok());
+        assert_eq!(
+            serde_json::from_value::<AppInputAction>(serde_json::to_value(&step).unwrap()).unwrap(),
+            step
+        );
+
+        let too_long = json!({
+            "action": "app_click",
+            "target": {"kind": "rel_xy", "x": 500, "y": 500},
+            "hold_ms": 5001
+        });
+        assert!(serde_json::from_value::<AppInputAction>(too_long)
+            .unwrap()
+            .validate()
+            .is_err());
+
+        for payload in [
+            json!({"action": "app_hover", "target": {"kind": "node_idx", "idx": 5}}),
+            json!({"action": "app_set_value", "idx": 3, "value": "hello"}),
+            json!({"action": "app_select_text", "idx": 4, "text": "world", "prefix": "hello ", "selection_type": "cursor_after"}),
+            json!({"action": "app_perform_action", "idx": 2, "ax_action": "AXShowMenu"}),
+        ] {
+            let parsed: AppInputAction = serde_json::from_value(payload).unwrap();
+            assert!(parsed.validate().is_ok(), "failed validation: {parsed:?}");
+        }
+    }
+
+    #[test]
+    fn utf16_and_char_text_selection_handles_surrogates_and_disambiguation() {
+        // '😀' is 1 char, 2 UTF-16 code units, 4 UTF-8 bytes.
+        let haystack = "hi 😀 foo bar foo";
+        // Ambiguous without prefix/suffix
+        assert!(
+            find_utf16_text_selection(haystack, "foo", None, None, TextSelectionMode::Text)
+                .unwrap_err()
+                .contains("[AMBIGUOUS_TEXT]")
+        );
+        // Disambiguated with prefix
+        assert_eq!(
+            find_utf16_text_selection(
+                haystack,
+                "foo",
+                Some("😀 "),
+                None,
+                TextSelectionMode::Text
+            )
+            .unwrap(),
+            (6, 3)
+        );
+        assert_eq!(
+            find_char_text_selection(
+                haystack,
+                "foo",
+                Some("😀 "),
+                None,
+                TextSelectionMode::Text
+            )
+            .unwrap(),
+            (5, 3)
+        );
+        // CursorBefore / CursorAfter
+        assert_eq!(
+            find_utf16_text_selection(
+                haystack,
+                "foo",
+                Some("bar "),
+                None,
+                TextSelectionMode::CursorBefore
+            )
+            .unwrap(),
+            (14, 0)
+        );
+        assert_eq!(
+            find_utf16_text_selection(
+                haystack,
+                "foo",
+                Some("bar "),
+                None,
+                TextSelectionMode::CursorAfter
+            )
+            .unwrap(),
+            (17, 0)
+        );
+        // Overlapping matches detected
+        assert!(
+            find_utf16_text_selection("ababa", "aba", None, None, TextSelectionMode::Text)
+                .unwrap_err()
+                .contains("[AMBIGUOUS_TEXT]")
+        );
+        // Not found
+        assert!(
+            find_utf16_text_selection(haystack, "missing", None, None, TextSelectionMode::Text)
+                .unwrap_err()
+                .contains("[TEXT_NOT_FOUND]")
+        );
+    }
+
+    #[test]
+    fn legacy_read_options_defaults_are_backward_compatible() {
+        let opts: AppStateReadOptions = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(opts, AppStateReadOptions::default());
+        assert_eq!(opts.max_depth, 32);
+        assert!(opts.focus_window_only);
+        assert!(opts.include_image);
+        assert!(!opts.show_diff);
+        assert!(!opts.include_menus);
+        assert!(!opts.details);
     }
 }
 

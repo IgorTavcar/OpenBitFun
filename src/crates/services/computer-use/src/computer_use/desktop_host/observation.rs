@@ -11,15 +11,28 @@ impl NativeComputerUseHost {
         focus_window_only: bool,
         capture_screenshot: bool,
     ) -> OpenBitFunResult<AppStateSnapshot> {
+        let options = openbitfun_agent_tools::computer_use_host::AppStateReadOptions {
+            max_depth,
+            focus_window_only,
+            include_image: capture_screenshot,
+            ..Default::default()
+        };
+        self.get_app_state_with_read_options_inner(app, options)
+            .await
+    }
+
+    pub(crate) async fn get_app_state_with_read_options_inner(
+        &self,
+        app: AppSelector,
+        options: openbitfun_agent_tools::computer_use_host::AppStateReadOptions,
+    ) -> OpenBitFunResult<AppStateSnapshot> {
         #[cfg(target_os = "linux")]
         if !app.is_empty() {
             crate::computer_use::linux_control_ax::bind_app_selector(&app).await?;
         }
         let scope = crate::computer_use::control_session::observation_scope()
             .map_err(OpenBitFunError::tool)?;
-        let mut snapshot = self
-            .get_native_app_state_inner(app, max_depth, focus_window_only, capture_screenshot)
-            .await?;
+        let mut snapshot = self.get_native_app_state_inner(app, &options).await?;
         let pid = snapshot.app.pid.ok_or_else(|| {
             OpenBitFunError::tool("[APP_IDENTITY_UNAVAILABLE] Observation has no process identity")
         })?;
@@ -30,6 +43,47 @@ impl NativeComputerUseHost {
                 .record_application(pid)
                 .map_err(OpenBitFunError::tool)?,
         );
+        // Apply incremental AX tree diffing when requested (`show_diff: true`),
+        // preserving stable node IDs and storing `display_id -> native_idx` so
+        // follow-up actions always address the exact native node safely.
+        let diff_outcome = crate::computer_use::ax_tree_diff::apply_ax_tree_diff(
+            pid,
+            &options,
+            state.ax_tree_baseline.as_ref(),
+            &mut snapshot,
+        );
+        state.ax_tree_baseline = diff_outcome.next_baseline;
+        state
+            .observations
+            .set_node_idx_map(pid, diff_outcome.display_to_native);
+
+        // Surface any external human activity witnessed during background
+        // execution since the prior observation (focus, cursor, or window-order shift).
+        if let Some(bg) = crate::computer_use::control_session::snapshot().background_observation {
+            if bg.sequence > state.last_reported_bg_seq {
+                state.last_reported_bg_seq = bg.sequence;
+                let mut changes = Vec::new();
+                if !bg.foreground_unchanged {
+                    changes.push("foreground app");
+                }
+                if bg.cursor_unchanged == Some(false) {
+                    changes.push("cursor position");
+                }
+                if bg.window_order_unchanged == Some(false) {
+                    changes.push("window z-order");
+                }
+                if !changes.is_empty() {
+                    state.pending_external_activity = Some(format!(
+                        "External user activity observed during background execution ({} changed); re-verify target state before destructive actions.",
+                        changes.join(", ")
+                    ));
+                }
+            }
+        }
+        if let Some(notice) = state.pending_external_activity.take() {
+            snapshot.external_activity_notice = Some(notice);
+        }
+
         if let Some(shot) = snapshot.screenshot.as_ref() {
             let pixels = {
                 use std::hash::{Hash, Hasher};
@@ -60,10 +114,11 @@ impl NativeComputerUseHost {
     async fn get_native_app_state_inner(
         &self,
         app: AppSelector,
-        max_depth: u32,
-        focus_window_only: bool,
-        capture_screenshot: bool,
+        options: &openbitfun_agent_tools::computer_use_host::AppStateReadOptions,
     ) -> OpenBitFunResult<AppStateSnapshot> {
+        let max_depth = options.max_depth;
+        let focus_window_only = options.focus_window_only;
+        let capture_screenshot = options.include_image;
         #[cfg(target_os = "macos")]
         {
             // Pre-flight: without Accessibility trust macOS silently truncates
@@ -86,6 +141,9 @@ impl NativeComputerUseHost {
                 return Err(OpenBitFunError::tool("[SHARED_TARGET_ONLY] Accessibility observation requires the shared application"));
             }
             let focus_window_only = focus_window_only || shared.sharing.is_some();
+            let max_nodes = options.max_elements.map(|v| v as usize).unwrap_or(5_000);
+            let include_closed_menus = options.include_menus;
+            let details = options.details;
             debug!(
                 "Computer Use AX observation started: pid={pid}, same_process={}",
                 pid == std::process::id() as i32
@@ -102,8 +160,10 @@ impl NativeComputerUseHost {
                         pid,
                         crate::computer_use::macos_ax_dump::DumpOpts {
                             max_depth,
+                            max_nodes,
                             focus_window_only,
-                            ..Default::default()
+                            include_closed_menus,
+                            details,
                         },
                     )
                 })
@@ -142,14 +202,12 @@ impl NativeComputerUseHost {
         #[cfg(target_os = "windows")]
         {
             let (pid, hwnd_raw) = self.windows_target(&app).await?;
+            let read_opts = options.clone();
 
             let mut snap = crate::computer_use::control_session::spawn_blocking(move || {
                 let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void);
-                crate::computer_use::windows_ax_ui::get_app_state_snapshot_for_window(
-                    hwnd,
-                    pid as u32,
-                    max_depth,
-                    focus_window_only,
+                crate::computer_use::windows_ax_ui::get_app_state_snapshot_for_window_with_options(
+                    hwnd, pid as u32, &read_opts,
                 )
             })
             .await
@@ -181,8 +239,8 @@ impl NativeComputerUseHost {
         }
         #[cfg(target_os = "linux")]
         {
-            let _ = capture_screenshot;
-            crate::computer_use::linux_control_ax::snapshot(app, max_depth, focus_window_only).await
+            let _ = (max_depth, focus_window_only, capture_screenshot);
+            crate::computer_use::linux_control_ax::snapshot_with_options(app, options).await
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {

@@ -23,12 +23,12 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChildWindowFromPointEx, GetAncestor, GetClassLongW, GetClientRect, GetWindowThreadProcessId,
-    IsChild, IsIconic, IsWindowVisible, PostMessageW, WindowFromPoint, CS_DBLCLKS,
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE, HWND_BROADCAST,
-    WHEEL_DELTA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
-    WM_RBUTTONUP,
+    ChildWindowFromPointEx, GetAncestor, GetClassLongW, GetClientRect, GetGUIThreadInfo,
+    GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible, PostMessageW, WindowFromPoint,
+    CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE,
+    GUITHREADINFO, HWND_BROADCAST, WHEEL_DELTA, WM_CHAR, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 use super::{control_session, overlay_windows, windows_capture, windows_overlay};
@@ -478,6 +478,18 @@ pub(super) fn post_click_screen(
     click_count: usize,
     modifier_keys: &[String],
 ) -> OpenBitFunResult<()> {
+    post_click_screen_with_hold(root, sx, sy, button, click_count, modifier_keys, None)
+}
+
+pub(super) fn post_click_screen_with_hold(
+    root: HWND,
+    sx: i32,
+    sy: i32,
+    button: &str,
+    click_count: usize,
+    modifier_keys: &[String],
+    hold_ms: Option<u32>,
+) -> OpenBitFunResult<()> {
     if !(1..=3).contains(&click_count) {
         return Err(OpenBitFunError::tool(
             "[INVALID_PARAMS] click_count must be between 1 and 3",
@@ -487,16 +499,93 @@ pub(super) fn post_click_screen(
     let mods = modifier_flags(modifier_keys)?;
     let _dpi = super::windows_dpi::physical_pixels()?;
     let target = PointerTarget::resolve(root, POINT { x: sx, y: sy })?;
+    let hold_delay = hold_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| u64::from(ms.min(5_000)))
+        .unwrap_or(CLICK_DELAY_MS);
     for index in 0..click_count {
         if index != 0 {
             sleep(Duration::from_millis(MULTI_CLICK_DELAY_MS));
         }
         let mut press = Press::begin(&target, button, mods, index)
             .map_err(|error| pointer_error(error, index != 0))?;
-        sleep(Duration::from_millis(CLICK_DELAY_MS));
+        sleep(Duration::from_millis(hold_delay));
         press
             .release()
             .map_err(|error| pointer_error(error, true))?;
+    }
+    Ok(())
+}
+
+/// Directed background hover via `WM_MOUSEMOVE` without moving the user's
+/// physical cursor or raising the window.
+pub(super) fn post_hover_screen(root: HWND, sx: i32, sy: i32) -> OpenBitFunResult<()> {
+    let _dpi = super::windows_dpi::physical_pixels()?;
+    let target = PointerTarget::resolve(root, POINT { x: sx, y: sy })?;
+    let point = target.message_point(target.screen, false)?;
+    target.post(Phase::AtPoint, WM_MOUSEMOVE, WPARAM(0), point)
+}
+
+/// Background UTF-16 `WM_CHAR` typing fallback for Win32 / Chromium / Electron
+/// / WebView2 windows where `EM_REPLACESEL` is unavailable (inspired by
+/// `dsh-cua-windows/Input.cs`). Never steals foreground focus or falls back to
+/// global `SendInput`.
+pub(super) fn post_type_text_wm_char(root: HWND, text: &str) -> OpenBitFunResult<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let bound = Window::read(root)?;
+    bound.authorize()?;
+    let _process = check_integrity(bound.pid)?;
+    if !unsafe { IsWindowVisible(root) }.as_bool() || unsafe { IsIconic(root) }.as_bool() {
+        return Err(target_changed());
+    }
+
+    let mut gti = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let focused = if unsafe { GetGUIThreadInfo(bound.thread, &mut gti) }.is_ok()
+        && !gti.hwndFocus.is_invalid()
+        && (gti.hwndFocus == root || unsafe { IsChild(root, gti.hwndFocus) }.as_bool())
+    {
+        gti.hwndFocus
+    } else {
+        root
+    };
+    let recipient = Window::read(focused)?;
+    if recipient.pid != bound.pid {
+        return Err(target_changed());
+    }
+    if !unsafe { IsWindowEnabled(recipient.hwnd) }.as_bool() {
+        return Err(OpenBitFunError::tool(
+            "[BACKGROUND_TEXT_UNAVAILABLE] Target window is disabled",
+        ));
+    }
+
+    let mut submitted = false;
+    for unit in text.encode_utf16() {
+        let code = if unit == b'\n' as u16 {
+            b'\r' as u16
+        } else {
+            unit
+        };
+        bound.authorize().map_err(|e| pointer_error(e, submitted))?;
+        unsafe {
+            PostMessageW(
+                Some(recipient.hwnd),
+                WM_CHAR,
+                WPARAM(usize::from(code)),
+                LPARAM(1),
+            )
+        }
+        .map_err(|e| {
+            pointer_error(
+                OpenBitFunError::service(format!("PostMessageW(WM_CHAR) failed: {e}")),
+                submitted,
+            )
+        })?;
+        submitted = true;
     }
     Ok(())
 }

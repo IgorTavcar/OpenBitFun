@@ -158,6 +158,45 @@ mod ocr_match_tests {
             .unwrap();
         assert_eq!((hit.center_x, hit.center_y), (-375.0, 450.0));
     }
+
+    #[test]
+    fn multi_word_span_matching_computes_tight_union_bounds_for_english_and_cjk() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t1\t1\t1\t1\t200\t240\t60\t40\t90\tClick\n\
+5\t1\t1\t1\t1\t2\t300\t240\t40\t40\t92\tSave\n\
+5\t1\t1\t1\t1\t3\t350\t240\t50\t40\t88\treport\n\
+5\t1\t1\t1\t1\t4\t420\t240\t40\t40\t90\tnow\n\
+5\t1\t1\t1\t2\t1\t300\t340\t30\t40\t95\t保\n\
+5\t1\t1\t1\t2\t2\t335\t340\t30\t40\t91\t存\n";
+        let word_lines = tesseract_word_lines_from_tsv(tsv);
+        let hits = find_line_and_span_matches(&shot(), &word_lines, "Save report");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, "Save report");
+        // Tight union of Save (300..340) + report (350..400) => 300..400, NOT Click..now!
+        assert_eq!((hits[0].center_x, hits[0].center_y), (-375.0, 190.0));
+        assert_eq!((hits[0].bounds_width, hits[0].bounds_height), (50.0, 20.0));
+
+        // CJK split across two OCR words still matches "保存" tightly.
+        let cjk = find_line_and_span_matches(&shot(), &word_lines, "保存");
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(cjk[0].text, "保 存");
+    }
+
+    #[test]
+    fn utf16_substring_range_handles_spaces_case_and_surrogates() {
+        assert_eq!(
+            find_utf16_substring_range("Click Save Report now", "save report"),
+            Some((6, 11))
+        );
+        // CJK with spaces between glyphs
+        assert_eq!(
+            find_utf16_substring_range("请点击 确 定 按钮", "确定"),
+            Some((4, 3))
+        );
+        // Surrogate pair '😀' occupies 2 UTF-16 code units before "OK".
+        assert_eq!(find_utf16_substring_range("😀 OK!", "ok"), Some((3, 2)));
+        assert_eq!(find_utf16_substring_range("abc", "xyz"), None);
+    }
 }
 
 fn rank_matches(mut matches: Vec<OcrTextMatch>, query: &str) -> Vec<OcrTextMatch> {
@@ -309,20 +348,184 @@ pub(super) fn image_box_to_global_match(
     })
 }
 
-/// Tesseract TSV word rows include page/block/paragraph/line identity. Group
-/// those words into complete lines without re-running OCR for each rectangle.
-#[cfg(any(target_os = "linux", test))]
-pub(super) fn tesseract_lines_from_tsv(shot: &ComputerScreenshot, tsv: &str) -> Vec<OcrTextMatch> {
-    use std::collections::BTreeMap;
-    struct Line {
-        text: Vec<String>,
-        left: f64,
-        top: f64,
-        right: f64,
-        bottom: f64,
-        confidence: f64,
+/// One recognized word in **image pixel** space (top-left origin), used by
+/// Windows WinRT OCR and Linux Tesseract TSV to support both single-word and
+/// contiguous multi-word phrase matching with tight union bounding boxes.
+#[derive(Debug, Clone)]
+pub(super) struct OcrWordBox {
+    pub text: String,
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+    pub confidence: f32,
+}
+
+/// Find the tightest UTF-16 `(location, length)` range matching `query` inside
+/// `text`, stripping whitespace and matching case-insensitively so CJK UIs
+/// with interspersed spaces (e.g. `"保 存"`) still map accurately to the phrase
+/// span inside a wider recognized line.
+pub(super) fn find_utf16_substring_range(text: &str, query: &str) -> Option<(usize, usize)> {
+    let q_norm = normalize_for_match(query);
+    if q_norm.is_empty() {
+        return None;
     }
-    let mut lines: BTreeMap<[u32; 4], Line> = BTreeMap::new();
+    let mut norm_chars = String::with_capacity(text.len());
+    // For each char in `norm_chars`, record its original UTF-16 (start, end) offsets.
+    let mut utf16_spans: Vec<(usize, usize)> = Vec::new();
+    let mut utf16_pos = 0usize;
+    for ch in text.chars() {
+        let len16 = ch.len_utf16();
+        let start16 = utf16_pos;
+        let end16 = utf16_pos + len16;
+        utf16_pos = end16;
+        if ch.is_whitespace() {
+            continue;
+        }
+        for lower in ch.to_lowercase() {
+            norm_chars.push(lower);
+            utf16_spans.push((start16, end16));
+        }
+    }
+    let byte_idx = norm_chars.find(&q_norm)?;
+    let start_char = norm_chars[..byte_idx].chars().count();
+    let q_chars = q_norm.chars().count();
+    if q_chars == 0 || start_char + q_chars > utf16_spans.len() {
+        return None;
+    }
+    let loc = utf16_spans[start_char].0;
+    let end = utf16_spans[start_char + q_chars - 1].1;
+    (end > loc).then_some((loc, end - loc))
+}
+
+/// Match `query` against lines of OCR word boxes (single words, contiguous
+/// multi-word spans with tight union bounding boxes, and full-line fuzzy
+/// fallbacks), then project and rank matches identically across platforms.
+pub(super) fn find_line_and_span_matches(
+    shot: &ComputerScreenshot,
+    lines: &[Vec<OcrWordBox>],
+    query: &str,
+) -> Vec<OcrTextMatch> {
+    let nq = normalize_for_match(query);
+    if nq.is_empty() {
+        return Vec::new();
+    }
+    let q_words = query.split_whitespace().count().max(1);
+    let max_span = (q_words + 4).clamp(6, 16);
+    let mut candidates = Vec::new();
+
+    for words in lines {
+        if words.is_empty() {
+            continue;
+        }
+        let mut exact_sub_hits = Vec::new();
+        let mut fuzzy_hits = Vec::new();
+        // Scan shortest spans first so tight phrases win over bloated supersets.
+        let n = words.len();
+        for span_len in 1..=n.min(max_span) {
+            for start in 0..=(n - span_len) {
+                let slice = &words[start..start + span_len];
+                let joined = join_words(slice);
+                let nt = normalize_for_match(&joined);
+                if nt.is_empty() {
+                    continue;
+                }
+                let is_sub = nt.contains(&nq);
+                if is_sub {
+                    // Avoid emitting a bloated span when a strict inner sub-span
+                    // already contains the query (e.g. "Click Save report now" when
+                    // "Save report" already matched).
+                    if span_len > 1 {
+                        let without_first = normalize_for_match(&join_words(&slice[1..]));
+                        let without_last = normalize_for_match(&join_words(&slice[..span_len - 1]));
+                        if without_first.contains(&nq) || without_last.contains(&nq) {
+                            continue;
+                        }
+                    }
+                    if let Some(hit) = word_slice_to_match(shot, slice, joined) {
+                        exact_sub_hits.push(hit);
+                    }
+                } else if span_len == 1 && fuzzy_text_matches_query(&joined, query) {
+                    if let Some(hit) = word_slice_to_match(shot, slice, joined) {
+                        fuzzy_hits.push(hit);
+                    }
+                }
+            }
+        }
+        if !exact_sub_hits.is_empty() {
+            candidates.extend(exact_sub_hits);
+        } else if !fuzzy_hits.is_empty() {
+            candidates.extend(fuzzy_hits);
+        } else if words.len() > 1 {
+            // Full-line fuzzy fallback when no tight span matched.
+            let joined = join_words(words);
+            if fuzzy_text_matches_query(&joined, query) {
+                if let Some(hit) = word_slice_to_match(shot, words, joined) {
+                    candidates.push(hit);
+                }
+            }
+        }
+    }
+
+    filter_and_rank(query, candidates)
+}
+
+fn join_words(words: &[OcrWordBox]) -> String {
+    words
+        .iter()
+        .map(|w| w.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn word_slice_to_match(
+    shot: &ComputerScreenshot,
+    words: &[OcrWordBox],
+    text: String,
+) -> Option<OcrTextMatch> {
+    if words.is_empty() || text.trim().is_empty() {
+        return None;
+    }
+    let mut left = f64::INFINITY;
+    let mut top = f64::INFINITY;
+    let mut right = f64::NEG_INFINITY;
+    let mut bottom = f64::NEG_INFINITY;
+    let mut conf_sum = 0.0f64;
+    for w in words {
+        if ![w.left, w.top, w.width, w.height]
+            .iter()
+            .all(|v| v.is_finite())
+            || w.width <= 0.0
+            || w.height <= 0.0
+            || !w.confidence.is_finite()
+        {
+            return None;
+        }
+        left = left.min(w.left);
+        top = top.min(w.top);
+        right = right.max(w.left + w.width);
+        bottom = bottom.max(w.top + w.height);
+        conf_sum += f64::from(w.confidence.clamp(0.0, 1.0));
+    }
+    image_box_to_global_match(
+        shot,
+        text,
+        (conf_sum / words.len() as f64) as f32,
+        left,
+        top,
+        right - left,
+        bottom - top,
+    )
+}
+
+/// Parse Tesseract TSV level-5 word rows grouped by `(page, block, par, line)`
+/// in reading order, usable for both full-line reading and multi-word span search
+/// in a single OCR pass.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn tesseract_word_lines_from_tsv(tsv: &str) -> Vec<Vec<OcrWordBox>> {
+    use std::collections::BTreeMap;
+    let mut lines: BTreeMap<[u32; 4], Vec<OcrWordBox>> = BTreeMap::new();
     for row in tsv.lines() {
         let fields: Vec<&str> = row.splitn(12, '\t').collect();
         if fields.len() != 12 || fields[0] != "5" || fields[11].trim().is_empty() {
@@ -351,35 +554,30 @@ pub(super) fn tesseract_lines_from_tsv(shot: &ComputerScreenshot, tsv: &str) -> 
         let Some(identity) = identity else {
             continue;
         };
-        let line = lines
+        lines
             .entry([identity[0], identity[1], identity[2], identity[3]])
-            .or_insert_with(|| Line {
-                text: Vec::new(),
+            .or_default()
+            .push(OcrWordBox {
+                text: fields[11].trim().to_owned(),
                 left,
                 top,
-                right: left + width,
-                bottom: top + height,
-                confidence: 0.0,
+                width,
+                height,
+                confidence: (confidence / 100.0) as f32,
             });
-        line.left = line.left.min(left);
-        line.top = line.top.min(top);
-        line.right = line.right.max(left + width);
-        line.bottom = line.bottom.max(top + height);
-        line.confidence += confidence;
-        line.text.push(fields[11].trim().to_owned());
     }
-    let mut output: Vec<_> = lines
-        .into_values()
-        .filter_map(|line| {
-            image_box_to_global_match(
-                shot,
-                line.text.join(" "),
-                (line.confidence / line.text.len() as f64 / 100.0) as f32,
-                line.left,
-                line.top,
-                line.right - line.left,
-                line.bottom - line.top,
-            )
+    lines.into_values().collect()
+}
+
+/// Tesseract TSV word rows include page/block/paragraph/line identity. Group
+/// those words into complete lines without re-running OCR for each rectangle.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn tesseract_lines_from_tsv(shot: &ComputerScreenshot, tsv: &str) -> Vec<OcrTextMatch> {
+    let mut output: Vec<_> = tesseract_word_lines_from_tsv(tsv)
+        .into_iter()
+        .filter_map(|words| {
+            let joined = join_words(&words);
+            word_slice_to_match(shot, &words, joined)
         })
         .collect();
     output.sort_by(|a, b| {

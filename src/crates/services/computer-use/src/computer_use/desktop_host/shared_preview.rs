@@ -172,13 +172,16 @@ fn validate_preview_input(input: &AppInputAction) -> Result<(), String> {
         )
     };
     let valid = match input {
-        AppInputAction::Click { target, .. } => image(target),
+        AppInputAction::Click { target, .. } | AppInputAction::Hover { target } => image(target),
         AppInputAction::TypeText { focus, .. } | AppInputAction::Scroll { focus, .. } => {
             focus.as_ref().is_none_or(image)
         }
         AppInputAction::KeyChord { focus_idx, .. } => focus_idx.is_none(),
         AppInputAction::Drag { from, to, .. } => image(from) && image(to),
-        AppInputAction::Wait { .. } => false,
+        AppInputAction::SetValue { .. }
+        | AppInputAction::SelectText { .. }
+        | AppInputAction::PerformAction { .. }
+        | AppInputAction::Wait { .. } => false,
     };
     if valid {
         Ok(())
@@ -263,6 +266,10 @@ async fn portal_input(input: AppInputAction) -> OpenBitFunResult<()> {
             }
             Ok(())
         }
+        AppInputAction::Hover { target } => {
+            let (x, y) = point(target)?;
+            host().mouse_move_global_f64(x, y).await
+        }
         AppInputAction::TypeText { text, focus: None } => host().type_text(&text).await,
         AppInputAction::KeyChord { keys, .. } => host().key_chord(keys).await,
         AppInputAction::Scroll { dx, dy, focus } => {
@@ -302,13 +309,25 @@ mod tests {
             },
         ] {
             assert!(validate_preview_input(&AppInputAction::Click {
-                target,
+                target: target.clone(),
                 click_count: 1,
                 mouse_button: "left".into(),
                 modifier_keys: vec![],
-                wait_ms_after: None
+                wait_ms_after: None,
+                hold_ms: None,
             })
             .is_err());
+            assert!(validate_preview_input(&AppInputAction::Hover { target }).is_err());
         }
+        assert!(validate_preview_input(&AppInputAction::SetValue {
+            idx: 1,
+            value: "hello".into(),
+        })
+        .is_err());
+        assert!(validate_preview_input(&AppInputAction::PerformAction {
+            idx: 1,
+            ax_action: "invoke".into(),
+        })
+        .is_err());
     }
 }

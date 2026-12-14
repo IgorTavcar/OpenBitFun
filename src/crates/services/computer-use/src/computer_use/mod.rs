@@ -1,11 +1,13 @@
 //! Desktop Computer Use: portable admission/observation lifecycle, native OS providers.
 
 mod ax_snapshot_digest;
+mod ax_tree_diff;
 pub mod control_session;
 mod debug_overlay;
 mod desktop_host;
 mod displays;
 pub mod grants;
+mod input_gap;
 mod interactive_filter;
 #[cfg(target_os = "linux")]
 mod linux_ax_ui;

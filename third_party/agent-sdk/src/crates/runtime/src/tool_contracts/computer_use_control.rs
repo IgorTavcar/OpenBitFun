@@ -138,11 +138,16 @@ impl ControlActionPolicy {
             | "build_interactive_view"
             | "build_visual_mark_view" => (true, false, true, true),
             "app_click"
+            | "app_hover"
             | "app_type_text"
+            | "app_set_value"
+            | "app_select_text"
+            | "app_perform_action"
             | "app_scroll"
             | "app_key_chord"
             | "app_drag"
             | "app_batch"
+            | "show_window"
             | "interactive_click"
             | "interactive_type_text"
             | "interactive_scroll"
@@ -227,6 +232,11 @@ mod tests {
             assert!(!action_is_observation(action));
         }
         assert!(!action_requires_foreground("app_click"));
+        assert!(!action_requires_foreground("app_hover"));
+        assert!(!action_requires_foreground("app_select_text"));
+        assert!(!action_requires_foreground("app_set_value"));
+        assert!(!action_requires_foreground("app_perform_action"));
+        assert!(!action_requires_foreground("show_window"));
         assert!(!action_requires_foreground("open_app"));
         assert!(action_is_observation("get_app_state"));
     }

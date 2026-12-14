@@ -7,12 +7,10 @@ use super::macos;
 use super::NativeComputerUseHost;
 use crate::computer_use::displays::Screen;
 use image::codecs::jpeg::JpegEncoder;
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
 use image::DynamicImage;
 use image::RgbImage;
 use openbitfun_agent_tools::computer_use_geometry::CaptureGeometry;
 use openbitfun_agent_tools::computer_use_host::error::{OpenBitFunError, OpenBitFunResult};
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
 use openbitfun_agent_tools::computer_use_host::ComputerUseZoomRegion;
 use openbitfun_agent_tools::computer_use_host::{
     ComputerScreenshot, ComputerUseDisplayInfo, ComputerUseImageContentRect,
@@ -76,7 +74,6 @@ impl PointerMap {
         Ok(selected)
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
     fn window_region(
         geometry: CaptureGeometry,
         window_offset: [f64; 2],
@@ -92,7 +89,6 @@ impl PointerMap {
 
     /// The region of the window, relative to its origin, covered by an image
     /// pixel rectangle of this observation.
-    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
     fn window_region_of(&self, region: &ComputerUseZoomRegion) -> OpenBitFunResult<[f64; 4]> {
         let global = self
             .geometry
@@ -166,6 +162,60 @@ impl PointerMap {
             .normalized_to_global(x, y)
             .map_err(OpenBitFunError::tool)
     }
+
+    /// Map strict window-relative thousandths (`0..=999`) to global coordinates
+    /// against the full bound window frame (not just a zoomed sub-rect).
+    pub(super) fn map_rel_thousandths_to_global_f64(
+        &self,
+        x: u16,
+        y: u16,
+    ) -> OpenBitFunResult<(f64, f64)> {
+        let bounds = self.window_global_bounds();
+        openbitfun_agent_tools::computer_use_geometry::relative_thousandths_in_bounds(&bounds, x, y)
+            .map_err(OpenBitFunError::tool)
+    }
+
+    pub(super) fn window_global_bounds(&self) -> ComputerUseImageGlobalBounds {
+        let b = self.geometry.bounds();
+        ComputerUseImageGlobalBounds {
+            left: b[0] - self.window_offset[0],
+            top: b[1] - self.window_offset[1],
+            width: self.window_size[0],
+            height: self.window_size[1],
+        }
+    }
+}
+
+/// Adaptive model-friendly screenshot sizing and byte-budget limits (inspired
+/// by `dsh-cua`). Normal 1080p/1440p windows pass untouched; 4K/5K HiDPI
+/// captures are bounded cleanly while `CaptureGeometry` preserves 100% exact
+/// coordinate mapping.
+const MAX_MODEL_IMAGE_LONG_EDGE: u32 = 2048;
+const MAX_MODEL_IMAGE_PIXELS: u64 = 2048 * 2048;
+const SOFT_JPEG_BYTES: usize = 2 * 1024 * 1024;
+const HARD_JPEG_BYTES: usize = 4 * 1024 * 1024;
+const JPEG_QUALITY_LADDER: [u8; 3] = [85, 75, 60];
+
+fn fit_model_image_dimensions(width: u32, height: u32) -> (u32, u32) {
+    let w = f64::from(width.max(1));
+    let h = f64::from(height.max(1));
+    let long_edge = w.max(h);
+    let mut scale = 1.0_f64;
+    if long_edge > f64::from(MAX_MODEL_IMAGE_LONG_EDGE) {
+        scale = scale.min(f64::from(MAX_MODEL_IMAGE_LONG_EDGE) / long_edge);
+    }
+    let pixels = (w * scale) * (h * scale);
+    if pixels > MAX_MODEL_IMAGE_PIXELS as f64 {
+        scale *= (MAX_MODEL_IMAGE_PIXELS as f64 / pixels).sqrt();
+    }
+    if scale >= 1.0 {
+        (width, height)
+    } else {
+        (
+            (w * scale).round().max(1.0) as u32,
+            (h * scale).round().max(1.0) as u32,
+        )
+    }
 }
 
 impl NativeComputerUseHost {
@@ -182,10 +232,47 @@ impl NativeComputerUseHost {
         Ok(buf)
     }
 
-    /// JPEG for OCR only: **no** pointer overlay — raw capture pixels.
-    const OCR_RAW_JPEG_QUALITY: u8 = 85;
+    fn encode_model_jpeg(rgb: RgbImage) -> OpenBitFunResult<(Vec<u8>, u32, u32)> {
+        let (target_w, target_h) = fit_model_image_dimensions(rgb.width(), rgb.height());
+        let mut current = if (target_w, target_h) == rgb.dimensions() {
+            rgb
+        } else {
+            image::imageops::resize(
+                &rgb,
+                target_w,
+                target_h,
+                image::imageops::FilterType::CatmullRom,
+            )
+        };
 
-    /// Build [`ComputerScreenshot`] from a raw RGB crop; image pixels map 1:1 to `native_*` at `display_origin_*`.
+        // Quality ladder + bounded downscale if an unusually noisy high-res
+        // frame still exceeds the hard payload cap.
+        for attempt in 0..3 {
+            let mut last_bytes = Vec::new();
+            for &quality in &JPEG_QUALITY_LADDER {
+                let bytes = Self::encode_jpeg(&current, quality)?;
+                if bytes.len() <= SOFT_JPEG_BYTES {
+                    return Ok((bytes, current.width(), current.height()));
+                }
+                last_bytes = bytes;
+            }
+            if last_bytes.len() <= HARD_JPEG_BYTES || attempt == 2 {
+                return Ok((last_bytes, current.width(), current.height()));
+            }
+            let nw = ((current.width() as f64) * 0.8).round().max(320.0) as u32;
+            let nh = ((current.height() as f64) * 0.8).round().max(320.0) as u32;
+            if (nw, nh) == current.dimensions() {
+                return Ok((last_bytes, current.width(), current.height()));
+            }
+            current =
+                image::imageops::resize(&current, nw, nh, image::imageops::FilterType::CatmullRom);
+        }
+        unreachable!("loop returns on attempt == 2")
+    }
+
+    /// Build [`ComputerScreenshot`] from a raw RGB crop, applying adaptive
+    /// model-friendly sizing/compression while preserving exact linear mapping
+    /// between `image_content_rect` and `image_global_bounds`.
     fn raw_shot_from_rgb_crop(
         rgb: RgbImage,
         display_origin_x: i32,
@@ -193,9 +280,12 @@ impl NativeComputerUseHost {
         native_w: u32,
         native_h: u32,
     ) -> OpenBitFunResult<ComputerScreenshot> {
-        let jpeg_bytes = Self::encode_jpeg(&rgb, Self::OCR_RAW_JPEG_QUALITY)?;
-        let iw = rgb.width();
-        let ih = rgb.height();
+        let orig_w = rgb.width().max(1);
+        let orig_h = rgb.height().max(1);
+        let (jpeg_bytes, iw, ih) = Self::encode_model_jpeg(rgb)?;
+        let vision_scale = (f64::from(iw) / f64::from(orig_w))
+            .min(f64::from(ih) / f64::from(orig_h))
+            .min(1.0);
         Ok(ComputerScreenshot {
             capture_frame: None,
             screenshot_id: Some(Self::next_screenshot_id()),
@@ -207,7 +297,7 @@ impl NativeComputerUseHost {
             native_height: native_h,
             display_origin_x,
             display_origin_y,
-            vision_scale: 1.0_f64,
+            vision_scale,
             pointer_image_x: None,
             pointer_image_y: None,
             screenshot_crop_center: None,
@@ -414,16 +504,12 @@ impl NativeComputerUseHost {
 }
 
 /// Zoomed image size, in output pixels per window unit (macOS points,
-/// Windows physical pixels): the long edge is enlarged toward a legible size
-/// but kept below the size at which vision models downscale images again.
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+/// Windows physical pixels, Linux portal logical pixels): the long edge is
+/// enlarged toward a legible size while staying below vision downscale caps.
 const ZOOM_TARGET_LONG_EDGE: f64 = 1024.0;
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
 const ZOOM_MAX_LONG_EDGE: f64 = 1568.0;
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
 const ZOOM_MAX_SCALE: f64 = 8.0;
 
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
 fn zoom_scale(region_width: f64, region_height: f64, source_scale: f64) -> f64 {
     let long_edge = region_width.max(region_height);
     (ZOOM_TARGET_LONG_EDGE / long_edge)
@@ -433,13 +519,11 @@ fn zoom_scale(region_width: f64, region_height: f64, source_scale: f64) -> f64 {
 
 /// A window-relative region cut from a full-window frame. The region snaps
 /// outward to whole source pixels, so the image and its mapping agree.
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
 struct ZoomCrop {
     image: RgbImage,
     region: [f64; 4],
 }
 
-#[cfg(any(test, target_os = "macos", target_os = "windows"))]
 fn zoom_crop(
     source: &image::RgbaImage,
     window_size: [f64; 2],
@@ -634,6 +718,110 @@ impl NativeComputerUseHost {
         let image = image::RgbaImage::from_raw(cap.width, cap.height, cap.rgba)
             .ok_or_else(|| OpenBitFunError::tool("[CAPTURE_INVALID_FRAME] Invalid RGBA buffer"))?;
         Ok((image, bounds, cap.auxiliary))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl NativeComputerUseHost {
+    /// Zoom into a region of the already-authorized Linux portal stream frame.
+    /// Never captures outside the consented PipeWire surface.
+    pub(super) async fn zoom_observation_impl(
+        &self,
+        _app: openbitfun_agent_tools::computer_use_host::AppSelector,
+        region: ComputerUseZoomRegion,
+    ) -> OpenBitFunResult<ComputerScreenshot> {
+        crate::computer_use::control_session::capture_allowed().map_err(OpenBitFunError::tool)?;
+        let snapshot = crate::computer_use::control_session::snapshot();
+        if snapshot.state != "active" {
+            return Err(OpenBitFunError::tool(
+                "[CONTROL_STOPPED] Zoom requires an active control session",
+            ));
+        }
+        let target = snapshot.target.ok_or_else(|| {
+            OpenBitFunError::tool(
+                "[TARGET_REQUIRED] Observe the bound portal surface before zooming",
+            )
+        })?;
+        crate::computer_use::control_session::target_allowed(&target)
+            .map_err(OpenBitFunError::tool)?;
+        let session = crate::computer_use::linux_control::session()
+            .map_err(OpenBitFunError::tool)?
+            .ok_or_else(|| {
+                OpenBitFunError::tool(
+                    "[CAPTURE_REQUIRED] Start an authorized portal capture session before zooming",
+                )
+            })?;
+        if target != session.target_identity() {
+            return Err(OpenBitFunError::tool(
+                "[CAPTURE_TARGET_MISMATCH] Portal stream does not match the bound target; zoom refused",
+            ));
+        }
+        let scope = crate::computer_use::control_session::observation_scope()
+            .map_err(OpenBitFunError::tool)?;
+        let (window_region, window_size) = {
+            let state = self.state_for_scope(&scope)?;
+            let source = state
+                .observations
+                .image(Some(&region.screenshot_id))
+                .map_err(OpenBitFunError::tool)?;
+            if !state
+                .observations
+                .latest_image()
+                .is_some_and(|current| current.same_window_projection(&source))
+            {
+                return Err(OpenBitFunError::tool(
+                    "[STALE_CAPTURE] Screenshot does not match the portal stream's current geometry; observe again before zooming",
+                ));
+            }
+            (source.window_region_of(&region)?, source.window_size)
+        };
+        let jpeg = session.capture().await.map_err(OpenBitFunError::tool)?;
+        crate::computer_use::control_session::validate_observation_scope(&scope)
+            .map_err(OpenBitFunError::tool)?;
+        let rgba = image::load_from_memory(&jpeg)
+            .map_err(|e| OpenBitFunError::tool(format!("[CAPTURE_INVALID_FRAME] {e}")))?
+            .to_rgba8();
+        let (logical_w, logical_h) = session
+            .logical_size()
+            .filter(|(w, h)| *w > 0 && *h > 0)
+            .map(|(w, h)| (f64::from(w), f64::from(h)))
+            .ok_or_else(|| {
+                OpenBitFunError::tool(
+                    "[COORDINATES_UNAVAILABLE] Portal stream has no logical geometry; zoom cannot map coordinates",
+                )
+            })?;
+        if [logical_w, logical_h] != window_size {
+            return Err(OpenBitFunError::tool(
+                "[STALE_CAPTURE] Portal stream resized; observe again before zooming",
+            ));
+        }
+        let crop = zoom_crop(&rgba, window_size, window_region)?;
+        let [x, y, width, height] = crop.region;
+        let mut shot = Self::raw_shot_from_rgb_crop(
+            crop.image,
+            x.round() as i32,
+            y.round() as i32,
+            width.round().max(1.0) as u32,
+            height.round().max(1.0) as u32,
+        )?;
+        shot.image_global_bounds = Some(ComputerUseImageGlobalBounds {
+            left: x,
+            top: y,
+            width,
+            height,
+        });
+        let map = PointerMap::window_region(
+            PointerMap::from_screenshot(&shot)?.geometry,
+            [x, y],
+            window_size,
+        );
+        crate::computer_use::control_session::validate_observation_scope(&scope)
+            .map_err(OpenBitFunError::tool)?;
+        self.state_for_scope(&scope)?.transition_after_screenshot(
+            shot.screenshot_id.clone().expect("capture identity"),
+            map,
+        );
+        Ok(shot)
     }
 }
 
@@ -1257,5 +1445,29 @@ mod window_projection_tests {
         );
 
         assert!(super::zoom_crop(&source, [180.0, 120.0], [180.0, 0.0, 10.0, 10.0]).is_err());
+    }
+
+    #[test]
+    fn adaptive_model_image_sizing_caps_4k_frames_and_preserves_mapping() {
+        assert_eq!(super::fit_model_image_dimensions(1920, 1080), (1920, 1080));
+        let (w, h) = super::fit_model_image_dimensions(3840, 2160);
+        assert!(w <= super::MAX_MODEL_IMAGE_LONG_EDGE);
+        assert!(h <= super::MAX_MODEL_IMAGE_LONG_EDGE);
+        assert_eq!((w, h), (2048, 1152));
+
+        let large = image::RgbImage::from_fn(2400, 1200, |x, y| {
+            image::Rgb([(x & 0xff) as u8, (y & 0xff) as u8, 64])
+        });
+        let shot = NativeComputerUseHost::raw_shot_from_rgb_crop(large, 100, 50, 1200, 600)
+            .expect("encode large shot");
+        assert_eq!((shot.image_width, shot.image_height), (2048, 1024));
+        assert!(shot.vision_scale < 1.0 && shot.vision_scale > 0.8);
+        let map = PointerMap::from_screenshot(&shot).unwrap();
+        // Relative thousandths map accurately against logical window bounds.
+        assert_eq!(
+            map.map_rel_thousandths_to_global_f64(500, 500).unwrap(),
+            (700.0, 350.0)
+        );
+        assert!(map.map_rel_thousandths_to_global_f64(1000, 0).is_err());
     }
 }

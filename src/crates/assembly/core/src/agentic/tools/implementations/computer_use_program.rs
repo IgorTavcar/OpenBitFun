@@ -2,7 +2,7 @@
 //! Never retries a submitted step; a new model decision starts a new program.
 use crate::agentic::tools::computer_use_host::{
     AppInputAction, AppInputSettle, AppInputSettlePolicy, AppInputSettleStatus, AppSelector,
-    AppStateSnapshot, AppWindowInfo, ComputerUseHost, ControlSnapshot,
+    AppStateReadOptions, AppStateSnapshot, AppWindowInfo, ComputerUseHost, ControlSnapshot,
 };
 use crate::agentic::tools::framework::ToolUseContext;
 use serde_json::{json, Value};
@@ -18,12 +18,27 @@ pub(super) fn validate_step(step: &AppInputAction) -> Result<(), String> {
     step.validate()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn execute(
     host: &dyn ComputerUseHost,
     app: AppSelector,
     steps: Vec<AppInputAction>,
     context: Option<&ToolUseContext>,
     include_image: bool,
+) -> ProgramObservation {
+    let read_options = AppStateReadOptions {
+        include_image,
+        ..AppStateReadOptions::default()
+    };
+    execute_with_options(host, app, steps, context, read_options).await
+}
+
+pub(super) async fn execute_with_options(
+    host: &dyn ComputerUseHost,
+    app: AppSelector,
+    steps: Vec<AppInputAction>,
+    context: Option<&ToolUseContext>,
+    read_options: AppStateReadOptions,
 ) -> ProgramObservation {
     let initial_control = host.control_snapshot();
     let started = std::time::Instant::now();
@@ -100,7 +115,7 @@ pub(super) async fn execute(
         &initial_control,
         &host.control_snapshot(),
     ) {
-        observe_after_input(host, app.clone(), context, include_image).await
+        observe_after_input_with_options(host, app.clone(), context, read_options).await
     } else {
         (None, Some("CONTROL_CHANGED_DURING_INPUT: No observation was taken after control stopped or changed scope. Submitted inputs were not replayed.".into()))
     };
@@ -210,12 +225,27 @@ async fn settle_after_input(
 
 /// A recovery read must preserve cancellation and native Stop Sharing. It never
 /// resubmits input, even when the preceding action failed after partial delivery.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn observe_after_input(
     host: &dyn ComputerUseHost,
     app: AppSelector,
     context: Option<&ToolUseContext>,
     include_image: bool,
 ) -> (Option<AppStateSnapshot>, Option<String>) {
+    let read_options = AppStateReadOptions {
+        include_image,
+        ..AppStateReadOptions::default()
+    };
+    observe_after_input_with_options(host, app, context, read_options).await
+}
+
+pub(super) async fn observe_after_input_with_options(
+    host: &dyn ComputerUseHost,
+    app: AppSelector,
+    context: Option<&ToolUseContext>,
+    read_options: AppStateReadOptions,
+) -> (Option<AppStateSnapshot>, Option<String>) {
+    let include_image = read_options.include_image;
     let cancelled = context
         .and_then(ToolUseContext::cancellation_token)
         .is_some_and(|token| token.is_cancelled());
@@ -227,7 +257,7 @@ pub(super) async fn observe_after_input(
         );
     }
     let observation = host
-        .get_app_state_with_options(app, 32, true, include_image)
+        .get_app_state_with_read_options(app, read_options)
         .await;
     // A read can outlive Stop Sharing, cancellation, or a new control generation.
     // Never attach pixels from an observation that lost its control scope while

@@ -1013,18 +1013,91 @@ impl ComputerUseHost for NativeComputerUseHost {
     }
 
     async fn activate_app(&self, _app: AppSelector) -> OpenBitFunResult<()> {
-        crate::computer_use::control_session::spawn_blocking(Self::activate_prepared_window)
-            .await
-            .map_err(|e| OpenBitFunError::tool(e.to_string()))?
+        crate::computer_use::input_gap::wait_for_quiet_period(
+            crate::computer_use::input_gap::InputGapKind::Activate,
+        )
+        .await
+        .map_err(OpenBitFunError::tool)?;
+        let res =
+            crate::computer_use::control_session::spawn_blocking(Self::activate_prepared_window)
+                .await
+                .map_err(|e| OpenBitFunError::tool(e.to_string()))?;
+        if res.is_ok() {
+            crate::computer_use::input_gap::record_agent_foreground_input();
+        }
+        res
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     async fn zoom_observation(
         &self,
         app: AppSelector,
         region: openbitfun_agent_tools::computer_use_host::ComputerUseZoomRegion,
     ) -> OpenBitFunResult<ComputerScreenshot> {
         self.zoom_observation_impl(app, region).await
+    }
+
+    async fn show_window(&self, app: AppSelector) -> OpenBitFunResult<bool> {
+        app.validate_window_target()
+            .map_err(OpenBitFunError::tool)?;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let bound_window = |pid: i32| {
+            app.window_id.or_else(|| {
+                crate::computer_use::control_session::snapshot()
+                    .target
+                    .as_deref()
+                    .and_then(foreground::parse_native_target)
+                    .filter(|(bound_pid, _)| *bound_pid == pid)
+                    .map(|(_, window)| window)
+            })
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let pid = resolve_pid_macos(self, &app).await?;
+            let window = bound_window(pid)
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| {
+                    OpenBitFunError::tool(
+                        "[INVALID_PARAMS] window_id exceeds the macOS window ID range",
+                    )
+                })?;
+            crate::computer_use::control_session::spawn_blocking(move || {
+                let window = match window {
+                    Some(w) => Some(w),
+                    None => crate::computer_use::macos_capture::default_window(pid).ok(),
+                };
+                macos::catch_objc_local(|| {
+                    crate::computer_use::macos_ax_write::show_window_background(pid, window)
+                })
+            })
+            .await
+            .map_err(|e| OpenBitFunError::tool(e.to_string()))?
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let pid = resolve_pid(self, &app).await?;
+            let window = bound_window(pid)
+                .map(usize::try_from)
+                .transpose()
+                .map_err(|_| {
+                    OpenBitFunError::tool(
+                        "[INVALID_PARAMS] window_id exceeds the native window handle range",
+                    )
+                })?;
+            crate::computer_use::control_session::spawn_blocking(move || {
+                crate::computer_use::windows_list_apps::show_window_background(pid as u32, window)
+            })
+            .await
+            .map_err(|e| OpenBitFunError::tool(e.to_string()))?
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = app;
+            Err(OpenBitFunError::tool(
+                "[SHOW_WINDOW_UNSUPPORTED] Background non-activating window restore is not supported on this platform",
+            ))
+        }
     }
 
     async fn restore_window(&self, app: AppSelector) -> OpenBitFunResult<bool> {
@@ -1857,6 +1930,15 @@ impl ComputerUseHost for NativeComputerUseHost {
             .await
     }
 
+    async fn get_app_state_with_read_options(
+        &self,
+        app: AppSelector,
+        options: openbitfun_agent_tools::computer_use_host::AppStateReadOptions,
+    ) -> OpenBitFunResult<AppStateSnapshot> {
+        self.get_app_state_with_read_options_inner(app, options)
+            .await
+    }
+
     fn supports_app_shortcuts(&self) -> bool {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
@@ -1981,6 +2063,37 @@ async fn resolve_pid(host: &NativeComputerUseHost, app: &AppSelector) -> OpenBit
             return Ok(pid);
         }
         let apps = host.list_apps(true).await?;
+        if let Some(bid) = app
+            .bundle_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut matches: Vec<i32> = apps
+                .iter()
+                .filter(|a| {
+                    a.bundle_id
+                        .as_deref()
+                        .is_some_and(|b| b.eq_ignore_ascii_case(bid))
+                })
+                .filter_map(|a| a.pid.filter(|p| *p > 0))
+                .collect();
+            matches.sort_unstable();
+            matches.dedup();
+            if let Some(bound) = control_target_pid().filter(|p| matches.contains(p)) {
+                return Ok(bound);
+            }
+            if matches.len() == 1 {
+                return Ok(matches[0]);
+            }
+            if matches.len() > 1 {
+                return Err(OpenBitFunError::tool(format!(
+                    "[APP_AMBIGUOUS] Multiple processes match bundle_id {:?} (pids: {:?}). Use list_windows with query and select the intended pid and window_id.",
+                    bid,
+                    &matches[..matches.len().min(12)]
+                )));
+            }
+        }
         if let Some(name) = app.name.as_deref() {
             return resolve_windows_name(name, &apps, control_target_pid());
         }

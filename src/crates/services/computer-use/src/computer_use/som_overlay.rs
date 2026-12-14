@@ -126,27 +126,20 @@ const BADGE_BORDER: Rgba<u8> = Rgba([0, 0, 0, 255]);
 const BADGE_TEXT: Rgba<u8> = Rgba([255, 255, 255, 255]);
 
 fn role_color(role: &str, subrole: Option<&str>) -> Rgba<u8> {
-    if let Some(sr) = subrole {
-        match sr {
-            "AXCloseButton" | "AXMinimizeButton" | "AXFullScreenButton" => {
-                return Rgba([200, 80, 80, 255])
-            }
-            "AXSecureTextField" => return Rgba([90, 110, 220, 255]),
-            _ => {}
+    use super::interactive_filter::{classify_role, NormalizedControlKind};
+    match classify_role(role, subrole) {
+        NormalizedControlKind::WindowChromeButton => Rgba([200, 80, 80, 255]),
+        NormalizedControlKind::Button => Rgba([220, 60, 60, 255]),
+        NormalizedControlKind::TextInput => Rgba([60, 110, 220, 255]),
+        NormalizedControlKind::Toggle => Rgba([200, 130, 30, 255]),
+        NormalizedControlKind::Link => Rgba([60, 160, 220, 255]),
+        NormalizedControlKind::Tab => Rgba([130, 80, 200, 255]),
+        NormalizedControlKind::Menu => Rgba([180, 90, 180, 255]),
+        NormalizedControlKind::Range => Rgba([60, 170, 130, 255]),
+        NormalizedControlKind::Row => Rgba([100, 140, 100, 255]),
+        NormalizedControlKind::Disclosure | NormalizedControlKind::NonInteractive => {
+            Rgba([90, 90, 90, 255])
         }
-    }
-    match role {
-        "AXButton" | "AXMenuButton" | "AXPopUpButton" => Rgba([220, 60, 60, 255]),
-        "AXTextField" | "AXSecureTextField" | "AXSearchField" | "AXTextArea" => {
-            Rgba([60, 110, 220, 255])
-        }
-        "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXToggle" => Rgba([200, 130, 30, 255]),
-        "AXLink" => Rgba([60, 160, 220, 255]),
-        "AXTab" | "AXTabGroup" => Rgba([130, 80, 200, 255]),
-        "AXMenu" | "AXMenuItem" | "AXMenuBarItem" => Rgba([180, 90, 180, 255]),
-        "AXSlider" | "AXIncrementor" | "AXStepper" => Rgba([60, 170, 130, 255]),
-        "AXRow" | "AXOutlineRow" | "AXCell" => Rgba([100, 140, 100, 255]),
-        _ => Rgba([90, 90, 90, 255]),
     }
 }
 

@@ -175,6 +175,7 @@ impl Drop for OcrOwner {
         unsafe { obf_tess_release(self.0) };
     }
 }
+#[allow(dead_code)]
 pub(super) struct RecognizedWord {
     pub text: String,
     pub x: i32,
@@ -185,7 +186,9 @@ pub(super) struct RecognizedWord {
 }
 pub(super) struct Recognition {
     pub tsv: String,
+    #[allow(dead_code)]
     pub words: Vec<RecognizedWord>,
+    #[allow(dead_code)]
     pub region_count: usize,
 }
 pub(super) fn recognize(image: &[u8], words: bool) -> Result<Recognition, String> {

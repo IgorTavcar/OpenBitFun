@@ -658,18 +658,36 @@ impl NativeComputerUseHost {
                 })?;
                 if let Some(wait) = wait_ms_after_detection {
                     if *wait > 0 {
-                        tokio::time::sleep(Duration::from_millis(*wait as u64)).await;
+                        crate::computer_use::control_session::wait(*wait as u64)
+                            .await
+                            .map_err(OpenBitFunError::tool)?;
                     }
                 }
                 self.map_app_image_coords_to_pointer_f64(pid, ix, iy, shot.screenshot_id.as_deref())
             }
             ClickTarget::NodeIdx { idx } => {
-                let idx = *idx;
+                let native_idx = self.resolve_native_node_idx(pid, *idx)?;
                 crate::computer_use::control_session::spawn_blocking(move || {
-                    crate::computer_use::windows_ax_ui::cached_node_center(hwnd_raw, idx)
+                    crate::computer_use::windows_ax_ui::cached_node_center(hwnd_raw, native_idx)
                 })
                 .await
                 .map_err(|e| OpenBitFunError::tool(e.to_string()))?
+            }
+            ClickTarget::RelXy { x, y } => {
+                let [wx, wy, ww, wh] = crate::computer_use::windows_capture::window_bounds(
+                    windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void),
+                )?;
+                openbitfun_agent_tools::computer_use_geometry::relative_thousandths_in_bounds(
+                    &openbitfun_agent_tools::computer_use_host::ComputerUseImageGlobalBounds {
+                        left: wx,
+                        top: wy,
+                        width: ww,
+                        height: wh,
+                    },
+                    *x,
+                    *y,
+                )
+                .map_err(OpenBitFunError::tool)
             }
             ClickTarget::OcrText { needle } => {
                 let matches = self.ocr_find_text_matches(needle, None).await?;
@@ -837,7 +855,14 @@ impl NativeComputerUseHost {
     pub(super) async fn mouse_click_impl(&self, button: &str) -> OpenBitFunResult<()> {
         debug!("computer_use: mouse_click button={}", button);
         ComputerUseHost::computer_use_guard_click_allowed(self)?;
-        self.mouse_click_at_current_pointer(button).await
+        crate::computer_use::input_gap::wait_for_quiet_period(
+            crate::computer_use::input_gap::InputGapKind::ForegroundInput,
+        )
+        .await
+        .map_err(OpenBitFunError::tool)?;
+        self.mouse_click_at_current_pointer(button).await?;
+        crate::computer_use::input_gap::record_agent_foreground_input();
+        Ok(())
     }
 
     pub(super) async fn mouse_click_authoritative_impl(
@@ -926,6 +951,11 @@ impl NativeComputerUseHost {
         duration_ms: u64,
     ) -> OpenBitFunResult<()> {
         Self::ensure_foreground_target()?;
+        crate::computer_use::input_gap::wait_for_quiet_period(
+            crate::computer_use::input_gap::InputGapKind::ForegroundInput,
+        )
+        .await
+        .map_err(OpenBitFunError::tool)?;
         debug!(
             "computer_use: drag from=({:.1},{:.1}) to=({:.1},{:.1}) button={} dur={}ms",
             from.0, from.1, to.0, to.1, button, duration_ms
@@ -958,11 +988,19 @@ impl NativeComputerUseHost {
                     break;
                 }
                 if step < 24 {
-                    tokio::time::sleep(Duration::from_millis(duration_ms.min(10_000) / 24)).await;
+                    let step_ms = duration_ms.min(10_000) / 24;
+                    if step_ms > 0 {
+                        if let Err(err) = crate::computer_use::control_session::wait(step_ms).await
+                        {
+                            result = Err(err);
+                            break;
+                        }
+                    }
                 }
             }
             let release = session.button(code, false).await;
             result.and(release).map_err(OpenBitFunError::tool)?;
+            crate::computer_use::input_gap::record_agent_foreground_input();
             ComputerUseHost::computer_use_after_pointer_mutation(self);
             ComputerUseHost::computer_use_after_committed_ui_action(self);
             return Ok(());
@@ -976,7 +1014,13 @@ impl NativeComputerUseHost {
             crate::computer_use::control_session::foreground_allowed()
                 .map_err(OpenBitFunError::tool)?;
             if crate::computer_use::macos_bg_input::supports_background_input() {
-                if let Some(pid) = crate::computer_use::macos_bg_input::frontmost_pid_macos() {
+                // Use the bound control target PID, never a drifted frontmost PID.
+                let bound_pid = crate::computer_use::control_session::snapshot()
+                    .target
+                    .as_deref()
+                    .and_then(super::foreground::parse_native_target)
+                    .map(|(pid, _)| pid);
+                if let Some(pid) = bound_pid {
                     let bg_button = match button {
                         "right" => crate::computer_use::macos_bg_input::BgDragButton::Right,
                         "middle" => crate::computer_use::macos_bg_input::BgDragButton::Middle,
@@ -1006,6 +1050,7 @@ impl NativeComputerUseHost {
                     })
                     .await
                     .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+                    crate::computer_use::input_gap::record_agent_foreground_input();
                     return Ok(());
                 }
             }
@@ -1064,6 +1109,11 @@ impl NativeComputerUseHost {
         if delta_x == 0 && delta_y == 0 {
             return Ok(());
         }
+        crate::computer_use::input_gap::wait_for_quiet_period(
+            crate::computer_use::input_gap::InputGapKind::ForegroundInput,
+        )
+        .await
+        .map_err(OpenBitFunError::tool)?;
         #[cfg(target_os = "linux")]
         if let Some(session) =
             crate::computer_use::linux_control::session().map_err(OpenBitFunError::tool)?
@@ -1106,6 +1156,7 @@ impl NativeComputerUseHost {
         })
         .await
         .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+        crate::computer_use::input_gap::record_agent_foreground_input();
         ComputerUseHost::computer_use_after_pointer_mutation(self);
         ComputerUseHost::computer_use_after_committed_ui_action(self);
         ComputerUseHost::computer_use_record_mutation(self, ComputerUseLastMutationKind::Scroll);
@@ -1121,6 +1172,11 @@ impl NativeComputerUseHost {
                 "[INVALID_PARAMS] Return/Enter must be the final key of a single chord.",
             ));
         }
+        crate::computer_use::input_gap::wait_for_quiet_period(
+            crate::computer_use::input_gap::InputGapKind::ForegroundInput,
+        )
+        .await
+        .map_err(OpenBitFunError::tool)?;
         debug!("computer_use: key_chord keys={:?}", keys);
         if Self::is_enter_key(main) {
             self.guard_enter()?;
@@ -1158,11 +1214,9 @@ impl NativeComputerUseHost {
                     main,
                     || {
                         if has_modifier {
-                            // Let the OS/IME register modifiers before the main key.
-                            #[cfg(target_os = "macos")]
-                            std::thread::sleep(Duration::from_millis(160));
-                            #[cfg(not(target_os = "macos"))]
-                            std::thread::sleep(Duration::from_millis(55));
+                            // Brief settle so OS/IME registers modifiers before main key
+                            // without stalling foreground responsiveness.
+                            std::thread::sleep(Duration::from_millis(16));
                         }
                         // Focus may have changed during the modifier delay.
                         if !modifiers.is_empty() {
@@ -1177,13 +1231,14 @@ impl NativeComputerUseHost {
                     },
                 )?;
                 if has_modifier {
-                    std::thread::sleep(Duration::from_millis(35));
+                    std::thread::sleep(Duration::from_millis(16));
                 }
                 Ok(())
             })
         })
         .await
         .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+        crate::computer_use::input_gap::record_agent_foreground_input();
         ComputerUseHost::computer_use_after_pointer_mutation(self);
         ComputerUseHost::computer_use_after_committed_ui_action(self);
         ComputerUseHost::computer_use_record_mutation(self, ComputerUseLastMutationKind::KeyChord);
@@ -1195,6 +1250,11 @@ impl NativeComputerUseHost {
         if text.is_empty() {
             return Ok(());
         }
+        crate::computer_use::input_gap::wait_for_quiet_period(
+            crate::computer_use::input_gap::InputGapKind::ForegroundInput,
+        )
+        .await
+        .map_err(OpenBitFunError::tool)?;
         #[cfg(target_os = "linux")]
         if let Some(session) =
             crate::computer_use::linux_control::session().map_err(OpenBitFunError::tool)?
@@ -1232,6 +1292,7 @@ impl NativeComputerUseHost {
                         })
                         .await
                         .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+                        crate::computer_use::input_gap::record_agent_foreground_input();
                         ComputerUseHost::computer_use_after_committed_ui_action(self);
                         ComputerUseHost::computer_use_trust_pointer_after_text_input(self);
                         ComputerUseHost::computer_use_record_mutation(
@@ -1255,6 +1316,7 @@ impl NativeComputerUseHost {
         })
         .await
         .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+        crate::computer_use::input_gap::record_agent_foreground_input();
         // Typing does not move the pointer; do not set click_needs (would block Enter after search).
         ComputerUseHost::computer_use_after_committed_ui_action(self);
         ComputerUseHost::computer_use_trust_pointer_after_text_input(self);

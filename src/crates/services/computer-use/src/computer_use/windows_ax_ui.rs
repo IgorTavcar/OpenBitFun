@@ -38,7 +38,8 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
     UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId, UIA_NamePropertyId, UIA_RangeValuePatternId, UIA_ScrollPatternId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
+    UIA_RangeValuePatternId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
     UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -138,6 +139,7 @@ unsafe fn build_cache_request(
         UIA_HelpTextPropertyId,
         UIA_IsEnabledPropertyId,
         UIA_IsOffscreenPropertyId,
+        UIA_IsPasswordPropertyId,
         UIA_BoundingRectanglePropertyId,
         windows::Win32::UI::Accessibility::UIA_HasKeyboardFocusPropertyId,
         windows::Win32::UI::Accessibility::UIA_ValueValuePropertyId,
@@ -289,6 +291,16 @@ fn read_cached_is_enabled(element: &IUIAutomationElement) -> bool {
     }
 }
 
+fn read_cached_is_password(element: &IUIAutomationElement) -> bool {
+    unsafe {
+        element
+            .CachedIsPassword()
+            .ok()
+            .map(|b| b.0 != 0)
+            .unwrap_or(false)
+    }
+}
+
 fn read_cached_is_offscreen(element: &IUIAutomationElement) -> bool {
     unsafe {
         element
@@ -404,6 +416,7 @@ fn control_type_name(id: i32) -> String {
 pub(super) struct TreeBudget {
     remaining: usize,
     max_depth: usize,
+    truncated: bool,
 }
 
 impl TreeBudget {
@@ -411,6 +424,7 @@ impl TreeBudget {
         Self {
             remaining: max_elements.saturating_sub(1),
             max_depth,
+            truncated: false,
         }
     }
 
@@ -420,10 +434,19 @@ impl TreeBudget {
 
     pub(super) fn take_child(&mut self, depth: usize) -> bool {
         if !self.can_descend(depth) {
+            self.truncated = true;
             return false;
         }
         self.remaining -= 1;
         true
+    }
+
+    pub(super) fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+
+    pub(super) fn is_truncated(&self) -> bool {
+        self.truncated
     }
 }
 
@@ -433,6 +456,15 @@ unsafe fn walk_tree_full(
     max_elements: usize,
     max_depth: usize,
 ) -> OpenBitFunResult<Vec<UiaNode>> {
+    let (nodes, _) = unsafe { walk_tree_full_with_status(hwnd, max_elements, max_depth) }?;
+    Ok(nodes)
+}
+
+unsafe fn walk_tree_full_with_status(
+    hwnd: HWND,
+    max_elements: usize,
+    max_depth: usize,
+) -> OpenBitFunResult<(Vec<UiaNode>, bool)> {
     let automation = create_automation()?;
 
     let cache_req = unsafe { build_cache_request(&automation) }?;
@@ -448,13 +480,14 @@ unsafe fn walk_tree_full(
 
     let mut nodes = Vec::new();
     let mut budget = TreeBudget::new(max_elements, max_depth);
-    walk_cached_bounded(&root_elem, 0, None, &mut nodes, &mut budget)?;
-    Ok(nodes)
+    walk_cached_bounded(&root_elem, 0, 0, None, &mut nodes, &mut budget)?;
+    Ok((nodes, budget.is_truncated()))
 }
 
 fn walk_cached_bounded(
     element: &IUIAutomationElement,
     depth: usize,
+    render_depth: usize,
     parent_idx: Option<u32>,
     nodes: &mut Vec<UiaNode>,
     budget: &mut TreeBudget,
@@ -462,24 +495,29 @@ fn walk_cached_bounded(
     request_checkpoint("walk_cached_tree")?;
     let control_type = read_cached_control_type(element);
     let name = read_cached_name(element);
-    let value = read_cached_value(element).or_else(|| unsafe {
-        use windows::Win32::UI::Accessibility::*;
-        let state = element
-            .GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-            .ok()?
-            .CachedToggleState()
-            .ok()?;
-        Some(
-            if state == ToggleState_On {
-                "on"
-            } else if state == ToggleState_Off {
-                "off"
-            } else {
-                "mixed"
-            }
-            .into(),
-        )
-    });
+    let is_password = read_cached_is_password(element);
+    let value = if is_password {
+        None
+    } else {
+        read_cached_value(element).or_else(|| unsafe {
+            use windows::Win32::UI::Accessibility::*;
+            let state = element
+                .GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .ok()?
+                .CachedToggleState()
+                .ok()?;
+            Some(
+                if state == ToggleState_On {
+                    "on"
+                } else if state == ToggleState_Off {
+                    "off"
+                } else {
+                    "mixed"
+                }
+                .into(),
+            )
+        })
+    };
     let focused = unsafe {
         element
             .CachedHasKeyboardFocus()
@@ -525,31 +563,47 @@ fn walk_cached_bounded(
             .as_deref()
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
+    let transparent_wrapper = depth > 0
+        && !is_actionable
+        && !has_content
+        && !focused
+        && matches!(
+            control_type.as_str(),
+            "Group" | "Pane" | "Custom" | "Unknown"
+        );
 
-    let mut emitted_parent = parent_idx;
-    if is_actionable || has_content || focused {
-        let rect = read_cached_rect(element);
-        emitted_parent = Some(nodes.len() as u32);
-        nodes.push(UiaNode {
-            control_type,
-            name,
-            value,
-            automation_id,
-            help_text,
-            actions: if is_actionable { actions } else { vec![] },
-            element: element.cast().ok(),
-            rect,
-            msaa_role: None,
-            depth,
-            parent_idx,
-            enabled,
-            focused,
-            selected,
-            expanded,
-        });
-    }
+    let (emitted_parent, next_render_depth) =
+        if !transparent_wrapper && (is_actionable || has_content || focused) {
+            let rect = read_cached_rect(element);
+            let new_parent = Some(nodes.len() as u32);
+            nodes.push(UiaNode {
+                control_type,
+                name,
+                value,
+                automation_id,
+                help_text,
+                actions: if is_actionable { actions } else { vec![] },
+                element: element.cast().ok(),
+                rect,
+                msaa_role: None,
+                depth: render_depth,
+                parent_idx,
+                enabled,
+                focused,
+                selected,
+                expanded,
+            });
+            (new_parent, render_depth + 1)
+        } else {
+            (parent_idx, render_depth)
+        };
 
     if !budget.can_descend(depth) {
+        if let Ok(children) = unsafe { element.GetCachedChildren() } {
+            if unsafe { children.Length() }.unwrap_or(0) > 0 {
+                budget.mark_truncated();
+            }
+        }
         return Ok(());
     }
     // SAFETY: this is a cached UIA element and its own array bounds the indices.
@@ -561,7 +615,14 @@ fn walk_cached_bounded(
             }
             request_checkpoint("walk_cached_child")?;
             if let Ok(child) = unsafe { children.GetElement(i) } {
-                walk_cached_bounded(&child, depth + 1, emitted_parent, nodes, budget)?;
+                walk_cached_bounded(
+                    &child,
+                    depth + 1,
+                    next_render_depth,
+                    emitted_parent,
+                    nodes,
+                    budget,
+                )?;
             }
         }
     }
@@ -933,14 +994,19 @@ fn element_belongs_to_window(
 
 // ── AppStateSnapshot builder ────────────────────────────────────────────────
 
+const DEFAULT_UIA_MAX_ELEMENTS: usize = 2_000;
+const MAX_UIA_ELEMENTS_CEILING: usize = 10_000;
+const MAX_UIA_DEPTH_CEILING: usize = 100;
+
 /// Build a full [`AppStateSnapshot`] for an explicit top-level HWND selected by
-/// the caller.
+/// the caller, appending any live popup/menu HWNDs above the bound window.
 fn snapshot_and_nodes(
     hwnd: windows::Win32::Foundation::HWND,
     expected_pid: u32,
     max_depth: u32,
+    max_elements: Option<u32>,
     focus_window_only: bool,
-) -> OpenBitFunResult<(AppStateSnapshot, Vec<UiaNode>)> {
+) -> OpenBitFunResult<(AppStateSnapshot, Vec<UiaNode>, Vec<isize>)> {
     if !target_window_matches(hwnd, expected_pid) {
         return Err(OpenBitFunError::tool(
             "[TARGET_WINDOW_UNAVAILABLE] The observed window no longer belongs to this application.",
@@ -949,32 +1015,84 @@ fn snapshot_and_nodes(
     let _ = focus_window_only; // Windows UIA walk is always rooted at the given HWND.
 
     let hwnd_raw = hwnd.0 as isize;
+    let max_depth = (max_depth as usize).clamp(1, MAX_UIA_DEPTH_CEILING);
+    let max_elements = max_elements
+        .map(|v| v as usize)
+        .unwrap_or(DEFAULT_UIA_MAX_ELEMENTS)
+        .clamp(50, MAX_UIA_ELEMENTS_CEILING);
 
     // Primary: UIA control-view walk. Fallback: MSAA for SAL/VCL windows
     // (LibreOffice / OpenOffice) whose UIA provider hangs on
     // `BuildUpdatedCache(Subtree)` or returns an empty tree, OR whenever the
     // UIA walk errors / yields nothing on a SAL/VCL class.
-    let uia_nodes = match unsafe { walk_tree_full(hwnd, 500, max_depth as usize) } {
-        Ok(nodes) if !nodes.is_empty() => nodes,
-        primary => {
-            checkpoint("legacy_observation_fallback")?;
-            if !target_window_matches(hwnd, expected_pid) {
-                return Err(OpenBitFunError::tool(
-                    "[TARGET_WINDOW_UNAVAILABLE] The target changed before legacy observation.",
-                ));
-            }
-            if super::windows_msaa::is_sal_vcl_window(hwnd_raw) {
-                match super::windows_msaa::walk_msaa_tree(hwnd_raw, max_depth as usize) {
-                    Ok(nodes) if !nodes.is_empty() => nodes,
-                    _ => primary?,
+    let (mut uia_nodes, mut truncated) =
+        match unsafe { walk_tree_full_with_status(hwnd, max_elements, max_depth) } {
+            Ok((nodes, trunc)) if !nodes.is_empty() => (nodes, trunc),
+            primary => {
+                checkpoint("legacy_observation_fallback")?;
+                if !target_window_matches(hwnd, expected_pid) {
+                    return Err(OpenBitFunError::tool(
+                        "[TARGET_WINDOW_UNAVAILABLE] The target changed before legacy observation.",
+                    ));
                 }
-            } else {
-                primary?
+                if super::windows_msaa::is_sal_vcl_window(hwnd_raw) {
+                    match super::windows_msaa::walk_msaa_tree(hwnd_raw, max_depth) {
+                        Ok(nodes) if !nodes.is_empty() => (nodes, false),
+                        _ => primary?,
+                    }
+                } else {
+                    primary?
+                }
+            }
+        };
+
+    // Also walk live same-process popup/menu HWNDs above the bound window
+    // (matching macOS `popup_ax_roots`) so menus & dropdowns are addressable.
+    let mut popup_hwnds: Vec<isize> = Vec::new();
+    let mut has_unreadable_elements = false;
+    if let Ok(bound_bounds) = super::windows_capture::window_bounds(hwnd) {
+        let popups = super::windows_overlay::popups_above(hwnd, bound_bounds);
+        for popup in popups {
+            let popup_raw = popup.window_id as usize as isize;
+            if popup_raw == 0 || popup_raw == hwnd_raw {
+                continue;
+            }
+            let remaining = max_elements.saturating_sub(uia_nodes.len());
+            if remaining < 16 {
+                truncated = true;
+                break;
+            }
+            let popup_hwnd = HWND(popup_raw as *mut _);
+            match unsafe { walk_tree_full_with_status(popup_hwnd, remaining, max_depth) } {
+                Ok((mut extra, extra_trunc)) if !extra.is_empty() => {
+                    let base_offset = uia_nodes.len() as u32;
+                    for node in &mut extra {
+                        node.parent_idx = node.parent_idx.map(|p| p + base_offset);
+                    }
+                    uia_nodes.extend(extra);
+                    popup_hwnds.push(popup_raw);
+                    truncated |= extra_trunc;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    has_unreadable_elements = true;
+                }
             }
         }
-    };
+    }
 
-    let (nodes, tree_text) = project_observation(&uia_nodes);
+    let (nodes, mut tree_text) = project_observation(&uia_nodes);
+    if !popup_hwnds.is_empty() {
+        tree_text.push_str(&format!(
+            "\n[note] {} open popup/menu window(s) of this window are listed as additional top-level nodes and accept app_click.\n",
+            popup_hwnds.len()
+        ));
+    }
+    if truncated {
+        tree_text.push_str(&format!(
+            "\n[note] UIA tree truncated (max_elements={max_elements}, max_depth={max_depth}); narrow focus or increase max_elements/max_depth if needed.\n"
+        ));
+    }
 
     // Compute digest — same algorithm as macOS `compute_digest`.
     let digest = compute_digest(&nodes);
@@ -1005,8 +1123,14 @@ fn snapshot_and_nodes(
                 .as_millis() as u64,
             screenshot: None,
             loop_warning: None,
+            truncated,
+            has_unreadable_elements,
+            tree_diff_applied: false,
+            previous_observation_id: None,
+            external_activity_notice: None,
         },
         uia_nodes,
+        popup_hwnds,
     ))
 }
 
@@ -1057,11 +1181,21 @@ pub(super) fn foreground_window_pid() -> Option<u32> {
 enum SemanticAction {
     Invoke(u32),
     Insert(u32, String),
+    SetValue(u32, String),
+    SelectText {
+        idx: u32,
+        text: String,
+        prefix: Option<String>,
+        suffix: Option<String>,
+        selection_type: openbitfun_agent_tools::computer_use_host::TextSelectionMode,
+    },
+    PerformAction(u32, String),
     Scroll(u32, i32, i32),
     Center(u32),
 }
 struct ObservedWindow {
     hwnd: isize,
+    popup_hwnds: Vec<isize>,
     scope: openbitfun_agent_tools::computer_use_control::ObservationScope,
     pid: u32,
     digest: String,
@@ -1256,15 +1390,36 @@ pub(super) fn get_app_state_snapshot_for_window(
     max_depth: u32,
     focus_window_only: bool,
 ) -> OpenBitFunResult<AppStateSnapshot> {
+    let options = openbitfun_agent_tools::computer_use_host::AppStateReadOptions {
+        max_depth,
+        focus_window_only,
+        ..Default::default()
+    };
+    get_app_state_snapshot_for_window_with_options(hwnd, expected_pid, &options)
+}
+
+pub(super) fn get_app_state_snapshot_for_window_with_options(
+    hwnd: HWND,
+    expected_pid: u32,
+    options: &openbitfun_agent_tools::computer_use_host::AppStateReadOptions,
+) -> OpenBitFunResult<AppStateSnapshot> {
     let hwnd = hwnd.0 as isize;
+    let max_depth = options.max_depth;
+    let max_elements = options.max_elements;
+    let focus_window_only = options.focus_window_only;
     run_uia("observe", move |state| {
         state.observed = None;
         let scope = super::control_session::observation_scope().map_err(OpenBitFunError::tool)?;
         super::control_session::target_admissible(&format!("pid:{expected_pid}/window:{hwnd}"))
             .map_err(OpenBitFunError::tool)?;
         let handle = HWND(hwnd as *mut _);
-        let (snapshot, nodes) =
-            snapshot_and_nodes(handle, expected_pid, max_depth, focus_window_only)?;
+        let (snapshot, nodes, popup_hwnds) = snapshot_and_nodes(
+            handle,
+            expected_pid,
+            max_depth,
+            max_elements,
+            focus_window_only,
+        )?;
         checkpoint("publish_observation")?;
         super::control_session::validate_observation_scope(&scope)
             .map_err(OpenBitFunError::tool)?;
@@ -1282,6 +1437,7 @@ pub(super) fn get_app_state_snapshot_for_window(
             })?;
         state.observed = Some(ObservedWindow {
             hwnd,
+            popup_hwnds,
             scope,
             pid: expected_pid,
             digest: snapshot.digest.clone(),
@@ -1526,6 +1682,9 @@ fn dispatch_semantic(hwnd: isize, action: SemanticAction) -> OpenBitFunResult<(f
     let operation = match &action {
         SemanticAction::Invoke(_) => "invoke",
         SemanticAction::Insert(_, _) => "insert",
+        SemanticAction::SetValue(_, _) => "set_value",
+        SemanticAction::SelectText { .. } => "select_text",
+        SemanticAction::PerformAction(_, _) => "perform_action",
         SemanticAction::Scroll(_, _, _) => "scroll",
         SemanticAction::Center(_) => "center",
     };
@@ -1544,6 +1703,36 @@ pub(super) fn invoke_cached_node(hwnd: isize, idx: u32) -> OpenBitFunResult<()> 
 pub(super) fn insert_cached_text(hwnd: isize, idx: u32, text: &str) -> OpenBitFunResult<()> {
     dispatch_semantic(hwnd, SemanticAction::Insert(idx, text.into())).map(|_| ())
 }
+pub(super) fn set_cached_value(hwnd: isize, idx: u32, value: &str) -> OpenBitFunResult<()> {
+    dispatch_semantic(hwnd, SemanticAction::SetValue(idx, value.into())).map(|_| ())
+}
+pub(super) fn select_cached_text(
+    hwnd: isize,
+    idx: u32,
+    text: &str,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    selection_type: openbitfun_agent_tools::computer_use_host::TextSelectionMode,
+) -> OpenBitFunResult<()> {
+    dispatch_semantic(
+        hwnd,
+        SemanticAction::SelectText {
+            idx,
+            text: text.into(),
+            prefix: prefix.map(str::to_owned),
+            suffix: suffix.map(str::to_owned),
+            selection_type,
+        },
+    )
+    .map(|_| ())
+}
+pub(super) fn perform_cached_action(
+    hwnd: isize,
+    idx: u32,
+    ax_action: &str,
+) -> OpenBitFunResult<()> {
+    dispatch_semantic(hwnd, SemanticAction::PerformAction(idx, ax_action.into())).map(|_| ())
+}
 pub(super) fn scroll_cached_node(hwnd: isize, idx: u32, dx: i32, dy: i32) -> OpenBitFunResult<()> {
     dispatch_semantic(hwnd, SemanticAction::Scroll(idx, dx, dy)).map(|_| ())
 }
@@ -1556,9 +1745,13 @@ fn apply_semantic(
     action: SemanticAction,
 ) -> OpenBitFunResult<(f64, f64)> {
     use windows::Win32::UI::Accessibility::{
-        IUIAutomationInvokePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
-        IUIAutomationTogglePattern, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
-        ScrollAmount_SmallIncrement,
+        ExpandCollapseState_Expanded, IUIAutomationExpandCollapsePattern,
+        IUIAutomationInvokePattern, IUIAutomationRangeValuePattern, IUIAutomationScrollItemPattern,
+        IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTextPattern,
+        IUIAutomationTogglePattern, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
+        ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
+        ScrollAmount_SmallIncrement, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+        TextUnit_Character,
     };
     super::control_session::capture_allowed().map_err(OpenBitFunError::tool)?;
     if !cache.response.response_accepted() {
@@ -1579,6 +1772,9 @@ fn apply_semantic(
     let idx = match &action {
         SemanticAction::Invoke(i)
         | SemanticAction::Insert(i, _)
+        | SemanticAction::SetValue(i, _)
+        | SemanticAction::SelectText { idx: i, .. }
+        | SemanticAction::PerformAction(i, _)
         | SemanticAction::Scroll(i, _, _)
         | SemanticAction::Center(i) => *i,
     };
@@ -1598,7 +1794,16 @@ fn apply_semantic(
     let native = |e: windows::core::Error| OpenBitFunError::tool(format!("[AX_ACTION_FAILED] {e}"));
     checkpoint("semantic_preflight")?;
     unsafe {
-        if !element_belongs_to_window(&element, HWND(hwnd as *mut _), cache.pid)? {
+        let mut owned = element_belongs_to_window(&element, HWND(hwnd as *mut _), cache.pid)?;
+        if !owned {
+            for &popup_raw in &cache.popup_hwnds {
+                if element_belongs_to_window(&element, HWND(popup_raw as *mut _), cache.pid)? {
+                    owned = true;
+                    break;
+                }
+            }
+        }
+        if !owned {
             return Err(OpenBitFunError::tool(
                 "[AX_STALE_ELEMENT] The observed control no longer belongs to the bound window",
             ));
@@ -1651,12 +1856,235 @@ fn apply_semantic(
                     super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
                     begin_input("select")?;
                     pattern.Select().map_err(native)?;
+                } else if let Some(pattern) = current_pattern::<IUIAutomationExpandCollapsePattern>(
+                    &element,
+                    UIA_ExpandCollapsePatternId,
+                    "expand_collapse_pattern",
+                )? {
+                    let state = pattern.CurrentExpandCollapseState().map_err(native)?;
+                    super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
+                    begin_input("expand_collapse")?;
+                    if state == ExpandCollapseState_Expanded {
+                        pattern.Collapse().map_err(native)?;
+                    } else {
+                        pattern.Expand().map_err(native)?;
+                    }
                 } else {
-                    return Err(OpenBitFunError::tool("[AX_ACTION_UNSUPPORTED] Control exposes no invoke, toggle or selection pattern"));
+                    return Err(OpenBitFunError::tool("[AX_ACTION_UNSUPPORTED] Control exposes no invoke, toggle, selection, or expand/collapse pattern"));
                 }
             }
             SemanticAction::Insert(_, text) => {
                 replace_native_edit_selection(&element, HWND(hwnd as *mut _), cache.pid, &text)?;
+            }
+            SemanticAction::SetValue(_, value) => {
+                if let Some(pattern) = current_pattern::<IUIAutomationValuePattern>(
+                    &element,
+                    UIA_ValuePatternId,
+                    "set_value_pattern",
+                )? {
+                    if pattern.CurrentIsReadOnly().map_err(native)?.as_bool() {
+                        return Err(OpenBitFunError::tool(
+                            "[BACKGROUND_TEXT_UNAVAILABLE] UIA control is read-only",
+                        ));
+                    }
+                    super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
+                    begin_input("set_value")?;
+                    let bstr = windows::core::BSTR::from(value.as_str());
+                    pattern.SetValue(&bstr).map_err(native)?;
+                } else if let Some(pattern) = current_pattern::<IUIAutomationRangeValuePattern>(
+                    &element,
+                    UIA_RangeValuePatternId,
+                    "range_value_pattern",
+                )? {
+                    if pattern.CurrentIsReadOnly().map_err(native)?.as_bool() {
+                        return Err(OpenBitFunError::tool(
+                            "[BACKGROUND_ACTION_UNAVAILABLE] UIA range control is read-only",
+                        ));
+                    }
+                    let num: f64 = value.trim().parse().map_err(|_| {
+                        OpenBitFunError::tool(format!(
+                            "[INVALID_PARAMS] RangeValuePattern expects a numeric value, got {:?}",
+                            value
+                        ))
+                    })?;
+                    super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
+                    begin_input("set_range_value")?;
+                    pattern.SetValue(num).map_err(native)?;
+                } else {
+                    return Err(OpenBitFunError::tool(
+                        "[AX_ACTION_UNSUPPORTED] Control exposes neither ValuePattern nor RangeValuePattern",
+                    ));
+                }
+            }
+            SemanticAction::SelectText {
+                text,
+                prefix,
+                suffix,
+                selection_type,
+                ..
+            } => {
+                if element.CurrentIsPassword().is_ok_and(|b| b.as_bool()) {
+                    return Err(OpenBitFunError::tool(
+                        "[PASSWORD_REDACTED] Cannot read or select text inside a password field",
+                    ));
+                }
+                let pattern = current_pattern::<IUIAutomationTextPattern>(
+                    &element,
+                    UIA_TextPatternId,
+                    "text_pattern",
+                )?
+                .ok_or_else(|| {
+                    OpenBitFunError::tool(
+                        "[BACKGROUND_TEXT_UNAVAILABLE] Control does not expose UIA TextPattern",
+                    )
+                })?;
+                let doc = pattern.DocumentRange().map_err(native)?;
+                let full_text = doc.GetText(-1).map_err(native)?.to_string();
+                let (loc, len) =
+                    openbitfun_agent_tools::computer_use_host::find_utf16_text_selection(
+                        &full_text,
+                        &text,
+                        prefix.as_deref(),
+                        suffix.as_deref(),
+                        selection_type,
+                    )
+                    .map_err(OpenBitFunError::tool)?;
+                let target_range = doc.Clone().map_err(native)?;
+                // Collapse to start, then position Start and End by UTF-16 character units.
+                let _ = target_range
+                    .MoveEndpointByRange(
+                        TextPatternRangeEndpoint_End,
+                        &target_range,
+                        TextPatternRangeEndpoint_Start,
+                    )
+                    .map_err(native)?;
+                let start_i32 = i32::try_from(loc).map_err(|_| {
+                    OpenBitFunError::tool("[INVALID_PARAMS] Selection offset out of range")
+                })?;
+                let len_i32 = i32::try_from(len).map_err(|_| {
+                    OpenBitFunError::tool("[INVALID_PARAMS] Selection length out of range")
+                })?;
+                if start_i32 > 0 {
+                    target_range
+                        .MoveEndpointByUnit(
+                            TextPatternRangeEndpoint_End,
+                            TextUnit_Character,
+                            start_i32,
+                        )
+                        .map_err(native)?;
+                    target_range
+                        .MoveEndpointByRange(
+                            TextPatternRangeEndpoint_Start,
+                            &target_range,
+                            TextPatternRangeEndpoint_End,
+                        )
+                        .map_err(native)?;
+                }
+                if len_i32 > 0 {
+                    target_range
+                        .MoveEndpointByUnit(
+                            TextPatternRangeEndpoint_End,
+                            TextUnit_Character,
+                            len_i32,
+                        )
+                        .map_err(native)?;
+                }
+                super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
+                begin_input("select_text")?;
+                target_range.Select().map_err(native)?;
+            }
+            SemanticAction::PerformAction(_, ax_action) => {
+                let name = ax_action.trim().to_ascii_lowercase();
+                match name.as_str() {
+                    "invoke" | "axpress" | "press" => {
+                        let p = current_pattern::<IUIAutomationInvokePattern>(
+                            &element,
+                            UIA_InvokePatternId,
+                            "invoke_pattern",
+                        )?
+                        .ok_or_else(|| {
+                            OpenBitFunError::tool("[AX_ACTION_UNSUPPORTED] No InvokePattern")
+                        })?;
+                        super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
+                        begin_input("perform_invoke")?;
+                        p.Invoke().map_err(native)?;
+                    }
+                    "toggle" => {
+                        let p = current_pattern::<IUIAutomationTogglePattern>(
+                            &element,
+                            UIA_TogglePatternId,
+                            "toggle_pattern",
+                        )?
+                        .ok_or_else(|| {
+                            OpenBitFunError::tool("[AX_ACTION_UNSUPPORTED] No TogglePattern")
+                        })?;
+                        super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
+                        begin_input("perform_toggle")?;
+                        p.Toggle().map_err(native)?;
+                    }
+                    "select" | "axpick" => {
+                        let p = current_pattern::<IUIAutomationSelectionItemPattern>(
+                            &element,
+                            UIA_SelectionItemPatternId,
+                            "selection_pattern",
+                        )?
+                        .ok_or_else(|| {
+                            OpenBitFunError::tool("[AX_ACTION_UNSUPPORTED] No SelectionItemPattern")
+                        })?;
+                        super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
+                        begin_input("perform_select")?;
+                        p.Select().map_err(native)?;
+                    }
+                    "expand" => {
+                        let p = current_pattern::<IUIAutomationExpandCollapsePattern>(
+                            &element,
+                            UIA_ExpandCollapsePatternId,
+                            "expand_pattern",
+                        )?
+                        .ok_or_else(|| {
+                            OpenBitFunError::tool(
+                                "[AX_ACTION_UNSUPPORTED] No ExpandCollapsePattern",
+                            )
+                        })?;
+                        super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
+                        begin_input("perform_expand")?;
+                        p.Expand().map_err(native)?;
+                    }
+                    "collapse" => {
+                        let p = current_pattern::<IUIAutomationExpandCollapsePattern>(
+                            &element,
+                            UIA_ExpandCollapsePatternId,
+                            "collapse_pattern",
+                        )?
+                        .ok_or_else(|| {
+                            OpenBitFunError::tool(
+                                "[AX_ACTION_UNSUPPORTED] No ExpandCollapsePattern",
+                            )
+                        })?;
+                        super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
+                        begin_input("perform_collapse")?;
+                        p.Collapse().map_err(native)?;
+                    }
+                    "scroll_into_view" | "axscrolltovisible" => {
+                        let p = current_pattern::<IUIAutomationScrollItemPattern>(
+                            &element,
+                            UIA_ScrollItemPatternId,
+                            "scroll_item_pattern",
+                        )?
+                        .ok_or_else(|| {
+                            OpenBitFunError::tool("[AX_ACTION_UNSUPPORTED] No ScrollItemPattern")
+                        })?;
+                        super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
+                        begin_input("perform_scroll_into_view")?;
+                        p.ScrollIntoView().map_err(native)?;
+                    }
+                    _ => {
+                        return Err(OpenBitFunError::tool(format!(
+                            "[AX_ACTION_UNSUPPORTED] Unsupported Windows UIA action {:?}; supported: invoke, toggle, select, expand, collapse, scroll_into_view",
+                            ax_action
+                        )));
+                    }
+                }
             }
             SemanticAction::Scroll(_, dx, dy) => {
                 let pattern = current_pattern::<IUIAutomationScrollPattern>(
@@ -1669,18 +2097,57 @@ fn apply_semantic(
                         "[AX_ACTION_UNSUPPORTED] Control has no background Scroll pattern",
                     )
                 })?;
-                let amount = |delta: i32| {
-                    if delta > 0 {
-                        ScrollAmount_SmallIncrement
-                    } else if delta < 0 {
-                        ScrollAmount_SmallDecrement
-                    } else {
-                        ScrollAmount_NoAmount
+                let large_x = dx.abs() >= 5;
+                let large_y = dy.abs() >= 5;
+                if large_x || large_y {
+                    let amt = |delta: i32, large: bool| {
+                        if delta > 0 {
+                            if large {
+                                ScrollAmount_LargeIncrement
+                            } else {
+                                ScrollAmount_SmallIncrement
+                            }
+                        } else if delta < 0 {
+                            if large {
+                                ScrollAmount_LargeDecrement
+                            } else {
+                                ScrollAmount_SmallDecrement
+                            }
+                        } else {
+                            ScrollAmount_NoAmount
+                        }
+                    };
+                    super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
+                    begin_input("scroll")?;
+                    pattern
+                        .Scroll(amt(dx, large_x), amt(dy, large_y))
+                        .map_err(native)?;
+                } else {
+                    let steps = dx.abs().max(dy.abs()).clamp(1, 5);
+                    for step in 0..steps {
+                        let hx = if step < dx.abs() {
+                            if dx > 0 {
+                                ScrollAmount_SmallIncrement
+                            } else {
+                                ScrollAmount_SmallDecrement
+                            }
+                        } else {
+                            ScrollAmount_NoAmount
+                        };
+                        let vy = if step < dy.abs() {
+                            if dy > 0 {
+                                ScrollAmount_SmallIncrement
+                            } else {
+                                ScrollAmount_SmallDecrement
+                            }
+                        } else {
+                            ScrollAmount_NoAmount
+                        };
+                        super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
+                        begin_input("scroll")?;
+                        pattern.Scroll(hx, vy).map_err(native)?;
                     }
-                };
-                super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
-                begin_input("scroll")?;
-                pattern.Scroll(amount(dx), amount(dy)).map_err(native)?;
+                }
             }
             SemanticAction::Center(_) => unreachable!(),
         }

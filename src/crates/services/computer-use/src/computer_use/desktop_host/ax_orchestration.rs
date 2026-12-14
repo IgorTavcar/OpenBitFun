@@ -296,6 +296,23 @@ impl NativeComputerUseHost {
         .await
     }
 
+    /// Translate a model-facing `node_idx` (which may be a preserved stable ID
+    /// from an incremental `show_diff` observation) back into the native AX
+    /// backend's dense cache index for `pid`.
+    pub(super) fn resolve_native_node_idx(
+        &self,
+        pid: i32,
+        display_idx: u32,
+    ) -> OpenBitFunResult<u32> {
+        let scope = crate::computer_use::control_session::observation_scope()
+            .map_err(OpenBitFunError::tool)?;
+        let state = self.state_for_scope(&scope)?;
+        state
+            .observations
+            .resolve_native_node_idx(pid, display_idx)
+            .map_err(OpenBitFunError::tool)
+    }
+
     pub(super) async fn dispatch_app_input_impl(
         &self,
         app: AppSelector,
@@ -309,6 +326,7 @@ impl NativeComputerUseHost {
                 click_count,
                 mouse_button,
                 modifier_keys,
+                hold_ms,
                 wait_ms_after,
             } => {
                 self.dispatch_app_click_impl(AppClickParams {
@@ -317,12 +335,43 @@ impl NativeComputerUseHost {
                     click_count,
                     mouse_button,
                     modifier_keys,
+                    hold_ms,
                     wait_ms_after,
                 })
                 .await
             }
+            AppInputAction::Hover { target } => {
+                super::background_guard::run(self.dispatch_app_hover_native(app, target)).await
+            }
             AppInputAction::TypeText { text, focus } => {
                 self.dispatch_app_type_text_impl(app, &text, focus).await
+            }
+            AppInputAction::SetValue { idx, value } => {
+                super::background_guard::run(self.dispatch_app_set_value_native(app, idx, value))
+                    .await
+            }
+            AppInputAction::SelectText {
+                idx,
+                text,
+                prefix,
+                suffix,
+                selection_type,
+            } => {
+                super::background_guard::run(self.dispatch_app_select_text_native(
+                    app,
+                    idx,
+                    text,
+                    prefix,
+                    suffix,
+                    selection_type,
+                ))
+                .await
+            }
+            AppInputAction::PerformAction { idx, ax_action } => {
+                super::background_guard::run(
+                    self.dispatch_app_perform_action_native(app, idx, ax_action),
+                )
+                .await
             }
             AppInputAction::KeyChord { keys, focus_idx } => {
                 self.dispatch_app_key_chord_impl(app, keys, focus_idx).await
@@ -343,6 +392,300 @@ impl NativeComputerUseHost {
         }
     }
 
+    async fn dispatch_app_hover_native(
+        &self,
+        app: AppSelector,
+        target: ClickTarget,
+    ) -> OpenBitFunResult<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let pid = resolve_pid_macos(self, &app).await?;
+            if let ClickTarget::NodeIdx { idx } = target {
+                let native_idx = self.resolve_native_node_idx(pid, idx)?;
+                let semantic_ok = crate::computer_use::control_session::spawn_blocking(move || {
+                    macos::catch_objc_local(|| {
+                        let Some(elem) = crate::computer_use::macos_ax_dump::retained_cached_target(
+                            pid, native_idx,
+                        ) else {
+                            return Err(OpenBitFunError::tool(format!(
+                                "[AX_IDX_STALE] node_idx={idx} is not in the current snapshot"
+                            )));
+                        };
+                        Ok(matches!(
+                            crate::computer_use::macos_ax_write::try_ax_hover(elem.reference()),
+                            crate::computer_use::macos_ax_write::AxWriteOutcome::Ok
+                        ))
+                    })
+                })
+                .await
+                .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+                if semantic_ok {
+                    return Ok(());
+                }
+            }
+            require_macos_background_input()?;
+            let (x, y) = self
+                .resolve_macos_pointer_target(pid, &target, None, None)
+                .await?;
+            crate::computer_use::control_session::spawn_blocking(move || {
+                macos::catch_objc(|| crate::computer_use::macos_bg_input::bg_hover(pid, (x, y)))
+            })
+            .await
+            .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+            crate::computer_use::control_session::record_pointer(x, y, false);
+            Ok(())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let (pid, hwnd_raw) = self.windows_target(&app).await?;
+            let (x, y) = self
+                .resolve_click_target_windows(&target, pid, hwnd_raw)
+                .await?;
+            let (sx, sy) = super::windows_input::physical_point(x, y)?;
+            crate::computer_use::control_session::spawn_blocking(move || {
+                let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void);
+                crate::computer_use::windows_bg_input::post_hover_screen(hwnd, sx, sy)?;
+                crate::computer_use::control_session::record_pointer(x, y, false);
+                Ok::<_, OpenBitFunError>(())
+            })
+            .await
+            .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (app, target);
+            Err(OpenBitFunError::tool(
+                "[BACKGROUND_HOVER_UNAVAILABLE] Background hover is unavailable on this platform",
+            ))
+        }
+    }
+
+    async fn dispatch_app_set_value_native(
+        &self,
+        app: AppSelector,
+        idx: u32,
+        value: String,
+    ) -> OpenBitFunResult<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let pid = resolve_pid_macos(self, &app).await?;
+            let native_idx = self.resolve_native_node_idx(pid, idx)?;
+            crate::computer_use::control_session::spawn_blocking(move || {
+                macos::catch_objc_local(|| {
+                    let elem = crate::computer_use::macos_ax_dump::retained_cached_target(
+                        pid,
+                        native_idx,
+                    )
+                    .ok_or_else(|| {
+                        OpenBitFunError::tool(format!(
+                            "[AX_IDX_STALE] node_idx={idx} is not in the current snapshot"
+                        ))
+                    })?;
+                    match crate::computer_use::macos_ax_write::try_ax_set_value(
+                        elem.reference(),
+                        &value,
+                    ) {
+                        crate::computer_use::macos_ax_write::AxWriteOutcome::Ok => Ok(()),
+                        crate::computer_use::macos_ax_write::AxWriteOutcome::Unavailable(st) => {
+                            Err(OpenBitFunError::tool(format!(
+                                "[AX_ACTION_UNSUPPORTED] AXValue write failed on node_idx={idx} (status={st})"
+                            )))
+                        }
+                    }
+                })
+            })
+            .await
+            .map_err(|e| OpenBitFunError::tool(e.to_string()))?
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let (pid, hwnd_raw) = self.windows_target(&app).await?;
+            let native_idx = self.resolve_native_node_idx(pid, idx)?;
+            crate::computer_use::control_session::spawn_blocking(move || {
+                crate::computer_use::windows_ax_ui::set_cached_value(hwnd_raw, native_idx, &value)
+            })
+            .await
+            .map_err(|e| OpenBitFunError::tool(e.to_string()))?
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let pid = app.pid.or_else(|| {
+                crate::computer_use::linux_control_ax::bound_app_selector()
+                    .ok()
+                    .and_then(|s| s.pid)
+            });
+            let native_idx = match pid {
+                Some(p) => self.resolve_native_node_idx(p, idx)?,
+                None => idx,
+            };
+            crate::computer_use::linux_control_ax::set_value(&app, native_idx, &value).await
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (app, idx, value);
+            Err(OpenBitFunError::tool(
+                "[AX_ACTION_UNSUPPORTED] app_set_value is unavailable on this platform",
+            ))
+        }
+    }
+
+    async fn dispatch_app_select_text_native(
+        &self,
+        app: AppSelector,
+        idx: u32,
+        text: String,
+        prefix: Option<String>,
+        suffix: Option<String>,
+        selection_type: openbitfun_agent_tools::computer_use_host::TextSelectionMode,
+    ) -> OpenBitFunResult<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let pid = resolve_pid_macos(self, &app).await?;
+            let native_idx = self.resolve_native_node_idx(pid, idx)?;
+            crate::computer_use::control_session::spawn_blocking(move || {
+                macos::catch_objc_local(|| {
+                    let elem =
+                        crate::computer_use::macos_ax_dump::retained_cached_target(pid, native_idx)
+                            .ok_or_else(|| {
+                                OpenBitFunError::tool(format!(
+                                    "[AX_IDX_STALE] node_idx={idx} is not in the current snapshot"
+                                ))
+                            })?;
+                    crate::computer_use::macos_ax_write::select_text_in_target(
+                        elem.reference(),
+                        &text,
+                        prefix.as_deref(),
+                        suffix.as_deref(),
+                        selection_type,
+                    )
+                })
+            })
+            .await
+            .map_err(|e| OpenBitFunError::tool(e.to_string()))?
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let (pid, hwnd_raw) = self.windows_target(&app).await?;
+            let native_idx = self.resolve_native_node_idx(pid, idx)?;
+            crate::computer_use::control_session::spawn_blocking(move || {
+                crate::computer_use::windows_ax_ui::select_cached_text(
+                    hwnd_raw,
+                    native_idx,
+                    &text,
+                    prefix.as_deref(),
+                    suffix.as_deref(),
+                    selection_type,
+                )
+            })
+            .await
+            .map_err(|e| OpenBitFunError::tool(e.to_string()))?
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let pid = app.pid.or_else(|| {
+                crate::computer_use::linux_control_ax::bound_app_selector()
+                    .ok()
+                    .and_then(|s| s.pid)
+            });
+            let native_idx = match pid {
+                Some(p) => self.resolve_native_node_idx(p, idx)?,
+                None => idx,
+            };
+            crate::computer_use::linux_control_ax::select_text(
+                &app,
+                native_idx,
+                &text,
+                prefix.as_deref(),
+                suffix.as_deref(),
+                selection_type,
+            )
+            .await
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (app, idx, text, prefix, suffix, selection_type);
+            Err(OpenBitFunError::tool(
+                "[AX_ACTION_UNSUPPORTED] app_select_text is unavailable on this platform",
+            ))
+        }
+    }
+
+    async fn dispatch_app_perform_action_native(
+        &self,
+        app: AppSelector,
+        idx: u32,
+        ax_action: String,
+    ) -> OpenBitFunResult<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let pid = resolve_pid_macos(self, &app).await?;
+            let native_idx = self.resolve_native_node_idx(pid, idx)?;
+            crate::computer_use::control_session::spawn_blocking(move || {
+                macos::catch_objc_local(|| {
+                    let elem = crate::computer_use::macos_ax_dump::retained_cached_target(
+                        pid,
+                        native_idx,
+                    )
+                    .ok_or_else(|| {
+                        OpenBitFunError::tool(format!(
+                            "[AX_IDX_STALE] node_idx={idx} is not in the current snapshot"
+                        ))
+                    })?;
+                    match crate::computer_use::macos_ax_write::try_ax_action(
+                        elem.reference(),
+                        &ax_action,
+                    ) {
+                        crate::computer_use::macos_ax_write::AxWriteOutcome::Ok => Ok(()),
+                        crate::computer_use::macos_ax_write::AxWriteOutcome::Unavailable(st) => {
+                            Err(OpenBitFunError::tool(format!(
+                                "[AX_ACTION_UNSUPPORTED] AX action {:?} failed on node_idx={idx} (status={st})",
+                                ax_action
+                            )))
+                        }
+                    }
+                })
+            })
+            .await
+            .map_err(|e| OpenBitFunError::tool(e.to_string()))?
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let (pid, hwnd_raw) = self.windows_target(&app).await?;
+            let native_idx = self.resolve_native_node_idx(pid, idx)?;
+            crate::computer_use::control_session::spawn_blocking(move || {
+                crate::computer_use::windows_ax_ui::perform_cached_action(
+                    hwnd_raw, native_idx, &ax_action,
+                )
+            })
+            .await
+            .map_err(|e| OpenBitFunError::tool(e.to_string()))?
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let pid = app.pid.or_else(|| {
+                crate::computer_use::linux_control_ax::bound_app_selector()
+                    .ok()
+                    .and_then(|s| s.pid)
+            });
+            let native_idx = match pid {
+                Some(p) => self.resolve_native_node_idx(p, idx)?,
+                None => idx,
+            };
+            crate::computer_use::linux_control_ax::perform_named_action(
+                &app, native_idx, &ax_action,
+            )
+            .await
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (app, idx, ax_action);
+            Err(OpenBitFunError::tool(
+                "[AX_ACTION_UNSUPPORTED] app_perform_action is unavailable on this platform",
+            ))
+        }
+    }
+
     async fn dispatch_app_drag_native(
         &self,
         app: AppSelector,
@@ -357,11 +700,49 @@ impl NativeComputerUseHost {
             let pid = resolve_pid_macos(self, &app).await?;
             #[cfg(target_os = "windows")]
             let (pid, hwnd) = self.windows_target(&app).await?;
-            // Both endpoints refer to observed pixels from this same window.
+            // Both endpoints refer to observed pixels or window-relative thousandths from this same window.
             let point = |target: ClickTarget| -> OpenBitFunResult<(f64, f64)> {
                 match target {
                     ClickTarget::ImageXy {x, y, screenshot_id} => self.map_app_image_coords_to_pointer_f64(pid, x, y, screenshot_id.as_deref()),
-                    _ => Err(OpenBitFunError::tool("[INVALID_DRAG_TARGET] Drag endpoints require image_xy and screenshot_id from the observed app window")),
+                    ClickTarget::RelXy { x, y } => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let wid = crate::computer_use::macos_capture::bound_window_id(pid)
+                                .map_err(OpenBitFunError::tool)?;
+                            let [wx, wy, ww, wh] =
+                                crate::computer_use::macos_capture::window_bounds(pid, wid)
+                                    .map_err(OpenBitFunError::tool)?;
+                            openbitfun_agent_tools::computer_use_geometry::relative_thousandths_in_bounds(
+                                &openbitfun_agent_tools::computer_use_host::ComputerUseImageGlobalBounds {
+                                    left: wx,
+                                    top: wy,
+                                    width: ww,
+                                    height: wh,
+                                },
+                                x,
+                                y,
+                            )
+                            .map_err(OpenBitFunError::tool)
+                        }
+                        #[cfg(target_os = "windows")]
+                        {
+                            let [wx, wy, ww, wh] = crate::computer_use::windows_capture::window_bounds(
+                                windows::Win32::Foundation::HWND(hwnd as *mut std::ffi::c_void),
+                            )?;
+                            openbitfun_agent_tools::computer_use_geometry::relative_thousandths_in_bounds(
+                                &openbitfun_agent_tools::computer_use_host::ComputerUseImageGlobalBounds {
+                                    left: wx,
+                                    top: wy,
+                                    width: ww,
+                                    height: wh,
+                                },
+                                x,
+                                y,
+                            )
+                            .map_err(OpenBitFunError::tool)
+                        }
+                    }
+                    _ => Err(OpenBitFunError::tool("[INVALID_DRAG_TARGET] Drag endpoints require image_xy+screenshot_id or window-relative rel_xy pairs")),
                 }
             };
             let (x0, y0) = point(from)?;
@@ -473,13 +854,16 @@ impl NativeComputerUseHost {
             let mut image_coordinates = None;
             let ax_ok = match &params.target {
                 ClickTarget::NodeIdx { idx } => {
-                    let idx = *idx;
+                    let native_idx = self.resolve_native_node_idx(pid, *idx)?;
                     let semantic = params.mouse_button == "left"
                         && params.click_count == 1
-                        && params.modifier_keys.is_empty();
+                        && params.modifier_keys.is_empty()
+                        && params.hold_ms.unwrap_or(0) == 0;
                     node_coordinates =
                         crate::computer_use::control_session::spawn_blocking(move || {
-                            macos::catch_objc_local(|| resolve_macos_node_click(pid, idx, semantic))
+                            macos::catch_objc_local(|| {
+                                resolve_macos_node_click(pid, native_idx, semantic)
+                            })
                         })
                         .await
                         .map_err(|error| OpenBitFunError::tool(error.to_string()))??;
@@ -489,11 +873,12 @@ impl NativeComputerUseHost {
                     x,
                     y,
                     screenshot_id,
-                } if is_plain_activation_click(
-                    &params.mouse_button,
-                    params.click_count,
-                    &params.modifier_keys,
-                ) =>
+                } if params.hold_ms.unwrap_or(0) == 0
+                    && is_plain_activation_click(
+                        &params.mouse_button,
+                        params.click_count,
+                        &params.modifier_keys,
+                    ) =>
                 {
                     let (x, y) = self.map_app_image_coords_to_pointer_f64(
                         pid,
@@ -512,7 +897,8 @@ impl NativeComputerUseHost {
                 | ClickTarget::ImageXy { .. }
                 | ClickTarget::ImageGrid { .. }
                 | ClickTarget::VisualGrid { .. }
-                | ClickTarget::OcrText { .. } => false,
+                | ClickTarget::OcrText { .. }
+                | ClickTarget::RelXy { .. } => false,
             };
             if !ax_ok {
                 require_macos_background_input()?;
@@ -571,11 +957,13 @@ impl NativeComputerUseHost {
                 let mods_for_bg = mods.clone();
                 let win_bounds_for_click = win_bounds;
                 let wid_for_click = win_id;
+                let hold_ms = params.hold_ms;
                 crate::computer_use::control_session::spawn_blocking(move || {
                     macos::catch_objc(|| {
-                        // This Chromium recipe encodes a left button. Other
-                        // buttons use the ordinary directed event path.
+                        // This Chromium recipe encodes a plain left button click.
+                        // Long-holds and other buttons use the directed path with hold_ms.
                         if is_chromium
+                            && hold_ms.unwrap_or(0) == 0
                             && btn == crate::computer_use::macos_bg_input::BgMouseButton::Left
                         {
                             let [wx, wy, _, _] = win_bounds_for_click;
@@ -590,12 +978,13 @@ impl NativeComputerUseHost {
                                 &mods_for_bg,
                             );
                         }
-                        crate::computer_use::macos_bg_input::bg_click(
+                        crate::computer_use::macos_bg_input::bg_click_with_hold(
                             pid,
                             (x, y),
                             btn,
                             cnt,
                             &mods_for_bg,
+                            hold_ms,
                         )
                     })
                 })
@@ -625,16 +1014,21 @@ impl NativeComputerUseHost {
         #[cfg(target_os = "windows")]
         {
             let (pid, hwnd_raw) = self.windows_target(&params.app).await?;
-            if let ClickTarget::NodeIdx { idx } = &params.target {
+            let use_semantic_node = matches!(&params.target, ClickTarget::NodeIdx { .. })
+                && params.hold_ms.unwrap_or(0) == 0;
+            if use_semantic_node {
+                let ClickTarget::NodeIdx { idx } = &params.target else {
+                    unreachable!()
+                };
                 if params.mouse_button != "left"
                     || params.click_count != 1
                     || !params.modifier_keys.is_empty()
                 {
                     return Err(OpenBitFunError::tool("[AX_ACTION_UNSUPPORTED] Semantic activation supports one unmodified left click"));
                 }
-                let idx = *idx;
+                let native_idx = self.resolve_native_node_idx(pid, *idx)?;
                 crate::computer_use::control_session::spawn_blocking(move || {
-                    crate::computer_use::windows_ax_ui::invoke_cached_node(hwnd_raw, idx)
+                    crate::computer_use::windows_ax_ui::invoke_cached_node(hwnd_raw, native_idx)
                 })
                 .await
                 .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
@@ -646,10 +1040,11 @@ impl NativeComputerUseHost {
                 let button = params.mouse_button.clone();
                 let count = params.click_count as usize;
                 let modifiers = params.modifier_keys.clone();
+                let hold_ms = params.hold_ms;
                 crate::computer_use::control_session::spawn_blocking(move || {
                     let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void);
-                    crate::computer_use::windows_bg_input::post_click_screen(
-                        hwnd, sx, sy, &button, count, &modifiers,
+                    crate::computer_use::windows_bg_input::post_click_screen_with_hold(
+                        hwnd, sx, sy, &button, count, &modifiers, hold_ms,
                     )?;
                     crate::computer_use::control_session::record_pointer(x, y, true);
                     Ok::<_, OpenBitFunError>(())
@@ -670,13 +1065,23 @@ impl NativeComputerUseHost {
             if params.click_count != 1
                 || params.mouse_button != "left"
                 || !params.modifier_keys.is_empty()
+                || params.hold_ms.unwrap_or(0) > 0
             {
-                return Err(OpenBitFunError::tool("[BACKGROUND_ACTION_UNAVAILABLE] AT-SPI default actions support one semantic activation without mouse modifiers."));
+                return Err(OpenBitFunError::tool("[BACKGROUND_ACTION_UNAVAILABLE] AT-SPI default actions support one semantic activation without mouse modifiers or hold_ms."));
             }
             let ClickTarget::NodeIdx { idx } = params.target else {
                 return Err(OpenBitFunError::tool("[FOREGROUND_REQUIRED] Linux background app actions require an observed AT-SPI node. Coordinate input requires an authorized foreground portal session."));
             };
-            crate::computer_use::linux_control_ax::press(&params.app, idx).await?;
+            let pid = params.app.pid.or_else(|| {
+                crate::computer_use::linux_control_ax::bound_app_selector()
+                    .ok()
+                    .and_then(|s| s.pid)
+            });
+            let native_idx = match pid {
+                Some(p) => self.resolve_native_node_idx(p, idx)?,
+                None => idx,
+            };
+            crate::computer_use::linux_control_ax::press(&params.app, native_idx).await?;
             if let Some(delay) = params.wait_ms_after {
                 crate::computer_use::control_session::wait(delay as u64)
                     .await
@@ -724,7 +1129,7 @@ impl NativeComputerUseHost {
             ),
         };
         let index = if let ClickTarget::NodeIdx { idx } = target {
-            Some(*idx)
+            Some(self.resolve_native_node_idx(pid, *idx)?)
         } else {
             None
         };
@@ -780,6 +1185,7 @@ impl NativeComputerUseHost {
                         click_count: 1,
                         mouse_button: "left".to_string(),
                         modifier_keys: vec![],
+                        hold_ms: None,
                         wait_ms_after: None,
                     };
                     // The outer focus-and-type action already witnesses the
@@ -832,22 +1238,52 @@ impl NativeComputerUseHost {
         {
             let (pid, hwnd_raw) = self.windows_target(&app).await?;
             let (index, point) = match focus {
-                Some(ClickTarget::NodeIdx { idx }) => (Some(idx), None),
-                Some(target @ (ClickTarget::ImageXy { .. } | ClickTarget::ImageGrid { .. })) => {
-                    (None, Some(self.resolve_click_target_windows(&target, pid, hwnd_raw).await?))
+                Some(ClickTarget::NodeIdx { idx }) => {
+                    (Some(self.resolve_native_node_idx(pid, idx)?), None)
                 }
-                Some(ClickTarget::ScreenXy { x, y }) => (None, Some((x,y))),
+                Some(
+                    target @ (ClickTarget::ImageXy { .. }
+                    | ClickTarget::ImageGrid { .. }
+                    | ClickTarget::RelXy { .. }),
+                ) => (
+                    None,
+                    Some(
+                        self.resolve_click_target_windows(&target, pid, hwnd_raw)
+                            .await?,
+                    ),
+                ),
+                Some(ClickTarget::ScreenXy { x, y }) => (None, Some((x, y))),
                 None => (None, None),
-                _ => return Err(OpenBitFunError::tool("[BACKGROUND_TEXT_UNAVAILABLE] Windows text targeting requires an observed node, image pixel or bound native focus")),
+                _ => return Err(OpenBitFunError::tool("[BACKGROUND_TEXT_UNAVAILABLE] Windows text targeting requires an observed node, image pixel, rel_xy, or bound native focus")),
             };
             let text = text.to_owned();
+            let had_no_explicit_point = index.is_none() && point.is_none();
             crate::computer_use::control_session::spawn_blocking(move || match index {
                 Some(idx) => {
                     crate::computer_use::windows_ax_ui::insert_cached_text(hwnd_raw, idx, &text)
                 }
-                None => crate::computer_use::windows_ax_ui::insert_text_at_bound_target(
-                    hwnd_raw, point, &text,
-                ),
+                None => {
+                    match crate::computer_use::windows_ax_ui::insert_text_at_bound_target(
+                        hwnd_raw, point, &text,
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(err)
+                            if had_no_explicit_point
+                                && err.to_string().contains("[BACKGROUND_TEXT_UNAVAILABLE]") =>
+                        {
+                            // Preflight-only fallback for Chromium / Electron / WebView2 /
+                            // custom Win32 controls that do not expose EM_REPLACESEL:
+                            // post UTF-16 WM_CHAR directly to the bound window's focused
+                            // child without stealing foreground focus.
+                            let hwnd =
+                                windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void);
+                            crate::computer_use::windows_bg_input::post_type_text_wm_char(
+                                hwnd, &text,
+                            )
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
             })
             .await
             .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
@@ -858,7 +1294,16 @@ impl NativeComputerUseHost {
             let Some(ClickTarget::NodeIdx { idx }) = focus else {
                 return Err(OpenBitFunError::tool("[BACKGROUND_TEXT_UNAVAILABLE] Linux background text insertion requires an explicit observed EditableText node; implicit system focus is not used."));
             };
-            crate::computer_use::linux_control_ax::insert_text(&app, idx, text).await?;
+            let pid = app.pid.or_else(|| {
+                crate::computer_use::linux_control_ax::bound_app_selector()
+                    .ok()
+                    .and_then(|s| s.pid)
+            });
+            let native_idx = match pid {
+                Some(p) => self.resolve_native_node_idx(p, idx)?,
+                None => idx,
+            };
+            crate::computer_use::linux_control_ax::insert_text(&app, native_idx, text).await?;
             Ok(())
         }
     }
@@ -918,7 +1363,9 @@ impl NativeComputerUseHost {
                 })?;
                 if let Some(wait) = wait_ms_after_detection {
                     if *wait > 0 {
-                        tokio::time::sleep(Duration::from_millis(*wait as u64)).await;
+                        crate::computer_use::control_session::wait(*wait as u64)
+                            .await
+                            .map_err(OpenBitFunError::tool)?;
                     }
                 }
                 self.map_app_image_coords_to_pointer_f64(
@@ -931,9 +1378,9 @@ impl NativeComputerUseHost {
             ClickTarget::NodeIdx { idx } => match node_coordinates {
                 Some(point) => point,
                 None => {
-                    let idx = *idx;
+                    let native_idx = self.resolve_native_node_idx(pid, *idx)?;
                     crate::computer_use::control_session::spawn_blocking(move || {
-                        macos::catch_objc_local(|| resolve_macos_node_click(pid, idx, false))
+                        macos::catch_objc_local(|| resolve_macos_node_click(pid, native_idx, false))
                     })
                     .await
                     .map_err(|error| OpenBitFunError::tool(error.to_string()))??
@@ -942,6 +1389,23 @@ impl NativeComputerUseHost {
                     })?
                 }
             },
+            ClickTarget::RelXy { x, y } => {
+                let wid = crate::computer_use::macos_capture::bound_window_id(pid)
+                    .map_err(OpenBitFunError::tool)?;
+                let [wx, wy, ww, wh] = crate::computer_use::macos_capture::window_bounds(pid, wid)
+                    .map_err(OpenBitFunError::tool)?;
+                openbitfun_agent_tools::computer_use_geometry::relative_thousandths_in_bounds(
+                    &openbitfun_agent_tools::computer_use_host::ComputerUseImageGlobalBounds {
+                        left: wx,
+                        top: wy,
+                        width: ww,
+                        height: wh,
+                    },
+                    *x,
+                    *y,
+                )
+                .map_err(OpenBitFunError::tool)?
+            }
             ClickTarget::OcrText { needle } => {
                 // Codex parity: when the AX tree doesn't expose the
                 // target widget (Canvas, WebGL, custom-drawn cell),
@@ -1021,22 +1485,41 @@ impl NativeComputerUseHost {
             let (pid, hwnd) = self.windows_target(&app).await?;
             match focus {
                 Some(ClickTarget::NodeIdx { idx }) => {
+                    let native_idx = self.resolve_native_node_idx(pid, idx)?;
                     crate::computer_use::control_session::spawn_blocking(move || {
-                        crate::computer_use::windows_ax_ui::scroll_cached_node(hwnd, idx, dx, dy)
-                    }).await.map_err(|e| OpenBitFunError::tool(e.to_string()))?
+                        crate::computer_use::windows_ax_ui::scroll_cached_node(
+                            hwnd, native_idx, dx, dy,
+                        )
+                    })
+                    .await
+                    .map_err(|e| OpenBitFunError::tool(e.to_string()))?
                 }
-                Some(target @ (ClickTarget::ImageXy { .. } | ClickTarget::ImageGrid { .. })) => {
-                    let (x,y) = self.resolve_click_target_windows(&target, pid, hwnd).await?;
-                    let (sx, sy) = super::windows_input::physical_point(x,y)?;
+                Some(
+                    target @ (ClickTarget::ImageXy { .. }
+                    | ClickTarget::ImageGrid { .. }
+                    | ClickTarget::RelXy { .. }),
+                ) => {
+                    let (x, y) = self.resolve_click_target_windows(&target, pid, hwnd).await?;
+                    let (sx, sy) = super::windows_input::physical_point(x, y)?;
                     crate::computer_use::control_session::spawn_blocking(move || {
                         crate::computer_use::windows_bg_input::post_scroll_screen(
-                            windows::Win32::Foundation::HWND(hwnd as *mut _), sx, sy, dx, dy,
+                            windows::Win32::Foundation::HWND(hwnd as *mut _),
+                            sx,
+                            sy,
+                            dx,
+                            dy,
                         )?;
-                        crate::computer_use::control_session::record_pointer(sx.into(), sy.into(), false);
+                        crate::computer_use::control_session::record_pointer(
+                            sx.into(),
+                            sy.into(),
+                            false,
+                        );
                         Ok(())
-                    }).await.map_err(|e| OpenBitFunError::tool(e.to_string()))?
+                    })
+                    .await
+                    .map_err(|e| OpenBitFunError::tool(e.to_string()))?
                 }
-                _ => Err(OpenBitFunError::tool("[BACKGROUND_SCROLL_UNAVAILABLE] On Windows, set focus to an observed scrollable node_idx or an image_xy point with its screenshot_id. No input was sent.")),
+                _ => Err(OpenBitFunError::tool("[BACKGROUND_SCROLL_UNAVAILABLE] On Windows, set focus to an observed scrollable node_idx, image_xy+screenshot_id, or rel_xy. No input was sent.")),
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1068,6 +1551,7 @@ impl NativeComputerUseHost {
                         click_count: 1,
                         mouse_button: "left".to_string(),
                         modifier_keys: vec![],
+                        hold_ms: None,
                         wait_ms_after: None,
                     };
                     // The outer chord action already witnesses this focus click.
@@ -1147,8 +1631,14 @@ impl NativeComputerUseHost {
                     )))?);
                     return Ok(snap);
                 }
-                tokio::time::sleep(poll.min(deadline.saturating_duration_since(Instant::now())))
-                    .await;
+                let sleep_ms = poll
+                    .min(deadline.saturating_duration_since(Instant::now()))
+                    .as_millis() as u64;
+                if sleep_ms > 0 {
+                    crate::computer_use::control_session::wait(sleep_ms)
+                        .await
+                        .map_err(OpenBitFunError::tool)?;
+                }
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1294,6 +1784,7 @@ impl NativeComputerUseHost {
                     click_count: params.click_count.max(1),
                     mouse_button: params.mouse_button.clone(),
                     modifier_keys: params.modifier_keys.clone(),
+                    hold_ms: None,
                     wait_ms_after: params.wait_ms_after,
                 })
                 .await?;
@@ -1456,6 +1947,7 @@ impl NativeComputerUseHost {
                     click_count: params.click_count.max(1),
                     mouse_button: params.mouse_button.clone(),
                     modifier_keys: params.modifier_keys.clone(),
+                    hold_ms: None,
                     wait_ms_after: params.wait_ms_after,
                 })
                 .await?;
@@ -1516,6 +2008,7 @@ impl NativeComputerUseHost {
                             click_count: 1,
                             mouse_button: "left".to_string(),
                             modifier_keys: vec![],
+                            hold_ms: None,
                             wait_ms_after: Some(60),
                         })
                         .await?;
@@ -1568,7 +2061,11 @@ impl NativeComputerUseHost {
             }
 
             if let Some(wait) = params.wait_ms_after {
-                tokio::time::sleep(Duration::from_millis(wait.min(5_000) as u64)).await;
+                if wait > 0 {
+                    crate::computer_use::control_session::wait(wait.min(5_000) as u64)
+                        .await
+                        .map_err(OpenBitFunError::tool)?;
+                }
             }
 
             let view = if params.return_view {
@@ -1613,7 +2110,11 @@ impl NativeComputerUseHost {
                 .app_scroll_impl(app.clone(), focus, params.dx, params.dy)
                 .await?;
             if let Some(wait) = params.wait_ms_after {
-                tokio::time::sleep(Duration::from_millis(wait.min(5_000) as u64)).await;
+                if wait > 0 {
+                    crate::computer_use::control_session::wait(wait.min(5_000) as u64)
+                        .await
+                        .map_err(OpenBitFunError::tool)?;
+                }
             }
             let view = if params.return_view {
                 Some(

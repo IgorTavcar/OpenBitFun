@@ -86,6 +86,21 @@ impl CaptureGeometry {
         ))
     }
 
+    /// Window-relative thousandths coordinates (`0..=999`, `1000` rejected)
+    /// mapped cleanly inside the captured surface bounds.
+    pub fn relative_thousandths_to_global(&self, x: u16, y: u16) -> Result<(f64, f64), String> {
+        relative_thousandths_in_bounds(
+            &ComputerUseImageGlobalBounds {
+                left: self.bounds[0],
+                top: self.bounds[1],
+                width: self.bounds[2],
+                height: self.bounds[3],
+            },
+            x,
+            y,
+        )
+    }
+
     pub fn image_delta_to_global(&self, dx: i32, dy: i32) -> (f64, f64) {
         (
             f64::from(dx) * self.bounds[2] / f64::from(self.content[2]),
@@ -201,6 +216,33 @@ impl CaptureGeometry {
     pub fn bounds(&self) -> [f64; 4] {
         self.bounds
     }
+}
+
+/// Map strict window-relative thousandths (`0..=999`, rejecting `>= 1000`) to
+/// a global point inside `bounds`, usable even on AX-only observations with no
+/// attached screenshot.
+pub fn relative_thousandths_in_bounds(
+    bounds: &ComputerUseImageGlobalBounds,
+    x: u16,
+    y: u16,
+) -> Result<(f64, f64), String> {
+    if x > 999 || y > 999 {
+        return Err(
+            "[INVALID_COORDINATES] rel_xy coordinates must be integers in 0..=999 (thousandths of the target window)"
+                .into(),
+        );
+    }
+    let rect = [bounds.left, bounds.top, bounds.width, bounds.height];
+    if !valid_bounds(rect) {
+        return Err("[INVALID_GEOMETRY] Window bounds must be finite and positive".into());
+    }
+    let axis = |origin: f64, span: f64, value: u16| {
+        origin + (f64::from(value) / 1000.0 * span).min((span - 1.0).max(0.0))
+    };
+    Ok((
+        axis(bounds.left, bounds.width, x),
+        axis(bounds.top, bounds.height, y),
+    ))
 }
 
 fn valid_bounds(bounds: [f64; 4]) -> bool {
@@ -369,6 +411,24 @@ mod tests {
         );
         assert!(map.normalized_to_global(-1, 0).is_err());
         assert!(map.normalized_to_global(0, 1001).is_err());
+    }
+
+    #[test]
+    fn relative_thousandths_rejects_1000_and_stays_inside_window_bounds() {
+        let map = geometry();
+        assert_eq!(
+            map.relative_thousandths_to_global(0, 0).unwrap(),
+            (-1200.25, 40.5)
+        );
+        assert_eq!(
+            map.relative_thousandths_to_global(500, 500).unwrap(),
+            (-1000.25, 115.5)
+        );
+        let (rx, ry) = map.relative_thousandths_to_global(999, 999).unwrap();
+        assert!(rx < -1200.25 + 400.0 && rx >= -1200.25 + 399.0);
+        assert!(ry < 40.5 + 150.0 && ry >= 40.5 + 149.0);
+        assert!(map.relative_thousandths_to_global(1000, 0).is_err());
+        assert!(map.relative_thousandths_to_global(0, 1000).is_err());
     }
 
     #[test]

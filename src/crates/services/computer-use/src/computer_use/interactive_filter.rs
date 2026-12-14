@@ -94,12 +94,7 @@ pub(crate) fn build_interactive_elements_with_count(
             frame_image,
             enabled: n.enabled,
             focused: n.focused,
-            ax_actionable: n.actions.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "AXPress" | "AXConfirm" | "AXOpen" | "AXShowMenu" | "AXPick"
-                )
-            }),
+            ax_actionable: n.actions.iter().any(|a| is_actionable_action(a)),
             area: gw * gh,
         });
     }
@@ -207,6 +202,93 @@ struct Staged {
     area: f64,
 }
 
+/// Cross-platform semantic widget category shared by Set-of-Mark filtering and
+/// badge color coding across macOS AX, Windows UIA, and Linux AT-SPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NormalizedControlKind {
+    WindowChromeButton,
+    Button,
+    TextInput,
+    Toggle,
+    Link,
+    Tab,
+    Menu,
+    Range,
+    Row,
+    Disclosure,
+    NonInteractive,
+}
+
+/// Normalize a macOS AX, Windows UIA, or Linux AT-SPI role/subrole string into
+/// a platform-agnostic control category.
+pub(crate) fn classify_role(role: &str, subrole: Option<&str>) -> NormalizedControlKind {
+    if let Some(sr) = subrole {
+        match sr {
+            "AXCloseButton" | "AXMinimizeButton" | "AXFullScreenButton" | "AXZoomButton" => {
+                return NormalizedControlKind::WindowChromeButton;
+            }
+            "AXSecureTextField" => return NormalizedControlKind::TextInput,
+            _ => {}
+        }
+    }
+    let stripped = role.strip_prefix("AX").unwrap_or(role);
+    let lower = stripped.to_ascii_lowercase();
+    let normalized = lower.replace([' ', '_', '-'], "");
+    match normalized.as_str() {
+        "button" | "pushbutton" | "menubutton" | "popupbutton" | "splitbutton" => {
+            NormalizedControlKind::Button
+        }
+        "textfield" | "securetextfield" | "searchfield" | "textarea" | "edit" | "text"
+        | "entry" | "passwordtext" | "combobox" | "documenttext" => {
+            NormalizedControlKind::TextInput
+        }
+        "checkbox" | "radiobutton" | "switch" | "toggle" | "togglebutton" => {
+            NormalizedControlKind::Toggle
+        }
+        "link" | "hyperlink" => NormalizedControlKind::Link,
+        "tab" | "tabitem" | "tabgroup" | "pagetab" | "pagetablist" => NormalizedControlKind::Tab,
+        "menu" | "menuitem" | "menubaritem" | "checkmenuitem" | "radiomenuitem" => {
+            NormalizedControlKind::Menu
+        }
+        "slider" | "incrementor" | "stepper" | "spinner" | "spinbutton" => {
+            NormalizedControlKind::Range
+        }
+        "row" | "outlinerow" | "cell" | "listitem" | "treeitem" | "dataitem" | "tablecell" => {
+            NormalizedControlKind::Row
+        }
+        "disclosuretriangle" | "expander" => NormalizedControlKind::Disclosure,
+        _ => NormalizedControlKind::NonInteractive,
+    }
+}
+
+/// True when an action string exposed by macOS AX, Windows UIA, or Linux AT-SPI
+/// represents direct semantic invocation/activation.
+pub(crate) fn is_actionable_action(action: &str) -> bool {
+    let lower = action.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "axpress"
+            | "axconfirm"
+            | "axopen"
+            | "axshowmenu"
+            | "axpick"
+            | "axincrement"
+            | "axdecrement"
+            | "invoke"
+            | "toggle"
+            | "select"
+            | "expand"
+            | "collapse"
+            | "set_value"
+            | "click"
+            | "press"
+            | "activate"
+            | "jump"
+            | "open"
+            | "show"
+    )
+}
+
 /// Heuristic — keep elements a sighted user would consider "clickable" /
 /// "fillable" / "selectable", and explicit text containers that are large
 /// enough to be primary targets (so the model can disambiguate "the
@@ -215,44 +297,8 @@ fn is_interactive(n: &AxNode) -> bool {
     if !n.enabled {
         return false;
     }
-    let role = n.role.as_str();
-
-    // Always interactive roles.
-    matches!(
-        role,
-        "AXButton"
-            | "AXMenuButton"
-            | "AXPopUpButton"
-            | "AXCheckBox"
-            | "AXRadioButton"
-            | "AXSwitch"
-            | "AXToggle"
-            | "AXTextField"
-            | "AXSecureTextField"
-            | "AXSearchField"
-            | "AXTextArea"
-            | "AXComboBox"
-            | "AXLink"
-            | "AXTab"
-            | "AXTabGroup"
-            | "AXSlider"
-            | "AXIncrementor"
-            | "AXStepper"
-            | "AXMenu"
-            | "AXMenuItem"
-            | "AXMenuBarItem"
-            | "AXDisclosureTriangle"
-            | "AXRow"
-            | "AXOutlineRow"
-            | "AXCell"
-    ) ||
-    // Or: any node that exposes an actionable AX action.
-    n.actions.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "AXPress" | "AXConfirm" | "AXOpen" | "AXShowMenu" | "AXPick" | "AXIncrement" | "AXDecrement"
-        )
-    })
+    classify_role(&n.role, n.subrole.as_deref()) != NormalizedControlKind::NonInteractive
+        || n.actions.iter().any(|a| is_actionable_action(a))
 }
 
 fn best_label(n: &AxNode) -> Option<String> {
@@ -494,6 +540,42 @@ mod tests {
         let mut lines = text.lines();
         assert_eq!(lines.next(), Some("[0] Button \"label-0\""));
         assert_eq!(lines.next(), Some("[1] TextField \"label-1\""));
+    }
+
+    #[test]
+    fn recognizes_windows_uia_and_linux_atspi_interactive_controls() {
+        let mut win_btn = node(0, "Button", Some((10.0, 10.0, 60.0, 24.0)));
+        win_btn.actions = vec!["invoke".into()];
+        let mut win_edit = node(1, "Edit", Some((10.0, 40.0, 120.0, 24.0)));
+        win_edit.actions = vec!["set_value".into()];
+        let mut win_pane = node(2, "Pane", Some((0.0, 0.0, 200.0, 200.0)));
+        win_pane.actions.clear();
+
+        let mut linux_btn = node(3, "push button", Some((10.0, 80.0, 60.0, 24.0)));
+        linux_btn.actions = vec!["click".into()];
+        let mut linux_entry = node(4, "entry", Some((10.0, 110.0, 120.0, 24.0)));
+        linux_entry.actions.clear();
+        let mut linux_filler = node(5, "filler", Some((0.0, 0.0, 200.0, 200.0)));
+        linux_filler.actions.clear();
+
+        let out = build_interactive_elements(
+            &[
+                win_btn,
+                win_edit,
+                win_pane,
+                linux_btn,
+                linux_entry,
+                linux_filler,
+            ],
+            Some(&screenshot()),
+            &FilterOpts::default(),
+        );
+        let idxs: Vec<u32> = out.iter().map(|e| e.node_idx).collect();
+        assert_eq!(idxs, vec![0, 1, 3, 4]);
+        assert!(out[0].ax_actionable);
+        assert!(out[1].ax_actionable);
+        assert!(out[2].ax_actionable);
+        assert!(!out[3].ax_actionable);
     }
 
     #[test]

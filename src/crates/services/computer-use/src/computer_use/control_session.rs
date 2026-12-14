@@ -164,6 +164,9 @@ fn projected(r: &Resource) -> ControlSnapshot {
         "observation-id-v1".into(),
         "app-sharing-v1".into(),
         "permission-requests-v1".into(),
+        "ax-tree-diff-v1".into(),
+        "rel-xy-v1".into(),
+        "app-semantic-actions-v1".into(),
     ];
     // Backend routes, not a claim that every control implements them. These
     // facts let the agent plan before sending unsupported canvas operations.
@@ -173,6 +176,7 @@ fn projected(r: &Resource) -> ControlSnapshot {
             "window-capture",
             "window-target-v1",
             "activate-app-v1",
+            "show-window-v1",
             "app-zoom-v1",
             "background-ax-semantic-input",
             "background-directed-keyboard",
@@ -188,6 +192,7 @@ fn projected(r: &Resource) -> ControlSnapshot {
             "window-capture",
             "window-target-v1",
             "activate-app-v1",
+            "show-window-v1",
             "app-zoom-v1",
             "background-uia-semantic-input",
             "background-window-messages",
@@ -201,6 +206,7 @@ fn projected(r: &Resource) -> ControlSnapshot {
     s.capabilities.extend(
         [
             "portal-capture",
+            "app-zoom-v1",
             "background-atspi-semantic-input",
             "foreground-portal-seat-input",
         ]
