@@ -219,6 +219,10 @@ export function DocumentTabs(props: {
   const tabSizing = () => row()
     ? { minWidth: Math.min(size() * 4, resolvedTabWidth()), maxWidth: resolvedTabWidth() }
     : { width: resolvedTabWidth() };
+  // Balance row tabs with a leading icon against the opposite close button:
+  // space(2) (8px) matches the leading icon's vertical margin and aligns its
+  // edge clearance with the 14px xmark centered inside the 20px close button.
+  const rowLeadingInset = (hasLeading: boolean) => (hasLeading ? space(2) : inset());
   const closeInset = () => Math.max(inset(), actionSize() + actionInset() + (row() ? space(1) : 0));
   const tabRadius = () => sizeToken(row() ? "radius.md" : "radius.pill");
   const activeAppearance = () => props.activeAppearance ?? useAppearance();
@@ -275,7 +279,7 @@ export function DocumentTabs(props: {
             <View
               onLongPress={props.onContextMenu ? event => props.onContextMenu?.(id, event?.pagePosition ?? { x: 0, y: 0 }) : undefined}
               style={{ flexGrow: 1, flexShrink: 1, minWidth: 0, height: "100%",
-                paddingLeft: row() ? inset() : closeInset(), paddingRight: closeInset(),
+                paddingLeft: row() ? rowLeadingInset(item().leading != null) : closeInset(), paddingRight: closeInset(),
                 flexDirection: "row", alignItems: "center", justifyContent: row() ? "flex-start" : "center",
                 gap: sizeToken("control.tabGroup.itemGap") }}>
               <If when={item().leading != null}>
