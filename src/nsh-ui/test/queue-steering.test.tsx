@@ -237,3 +237,22 @@ test("refusing a second steering message restores its draft and keeps the accept
   expect(composerValue(app)).toBe("Second follow-up");
   expect(app.shows(`id:user-message-surface-pending-${refusedTurnId}`)).toBe(false);
 });
+
+test("queued items align their leading index and text with the queue header", async () => {
+  const { backend, run } = steeringBackend();
+  const app = await open("../App.tsx", { ...desktop, host: { handlers: backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  run(firstSession, "active-turn");
+  await showRunning(app, firstSession, "active-turn");
+  await queueMessage(app, "Aligned follow-up");
+
+  await app.waitFor("id:queued-panel-leading-icon");
+  await app.waitFor("id:queued-item-index-1");
+  const headerIcon = app.layout("id:queued-panel-leading-icon")!;
+  const itemBadge = app.layout("id:queued-item-index-1")!;
+  const headerTitle = app.layout("label:queued-panel >> text:Queued 1")!;
+  const itemMessage = app.layout("label:queued-panel >> text:Aligned follow-up")!;
+
+  expect(Math.abs((headerIcon.x + headerIcon.width / 2) - (itemBadge.x + itemBadge.width / 2))).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(headerTitle.x - itemMessage.x)).toBeLessThanOrEqual(0.5);
+});

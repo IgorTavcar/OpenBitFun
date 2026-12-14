@@ -13778,7 +13778,7 @@ function QueuedPanel() {
             title={tr("sessions.queuedSummary", { count: formatCount(queuedForActive().length) })}
             count={formatCount(queuedForActive().length)}
             controlHeight={compactLayout() ? layout.touchTarget : 28}
-            leading={<Icon name="clock" size={12} color={palette().textMuted} />}
+            leading={<Icon name="clock" size={14} color={palette().textMuted} testID="queued-panel-leading-icon" />}
             actions={
               <If when={queuedForActive().length > 1}>
                 <View
@@ -13822,9 +13822,10 @@ function QueuedPanel() {
                       integrated
                       leading={
                         <View
+                          testID={`queued-item-index-${index() + 1}`}
                           style={{
-                            width: 18,
-                            height: 18,
+                            width: 16,
+                            height: 16,
                             borderRadius: radii.xs,
                             backgroundColor: palette().surfaceSubtle,
                             alignItems: "center",
