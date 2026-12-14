@@ -83,9 +83,10 @@ switcher in the main flow.
   Permissions with this device's `superagent` switches, Execution, Session and memory,
   Editor, Terminal, Workspace, MCP, ...) for the device the scope chip names.
   On desktop, the docked workbench sidebar displays Settings navigation while
-  the settings scene owns a single content column. On Windows, a dedicated
-  top title bar row hosts the native minimize/maximize/close caption buttons
-  above the workbench and above the floating compact chat window.
+  the settings scene owns a single content column. On Windows, the title bar
+  keeps navigation on the left and native window controls
+  on the right. The sidebar and scene toolbars start below it.
+  The floating compact chat window uses its own title bar.
 - Tools: `files`, `git`, `terminal`, `browser`, full width with "{workspace} on
   {device}" (`ui/toolPane.tsx`) or in the inspector beside a session. The older ids
   (`home`, `assistants`, `agents`, `skills`, `routines`, `spaces`, `devices`) resolve

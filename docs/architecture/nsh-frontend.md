@@ -174,12 +174,11 @@ process.
   the shared tokens and keeps the editor mounted as the actions move between
   the single-line and expanded layouts. New sessions, drafts with attachments,
   and drafts that wrap open expanded. Touch layouts keep the larger hit targets.
-- On Windows, a full-width NSH title bar sits above the workspace in both the
-  main window and the native floating compact chat window, hosting the native
-  minimize/maximize/close caption buttons and window drag region. Navigation,
-  session splits, inspector sheets, and the compact chat header stay below it
-  with full toolbar width. When the sidebar is collapsed, its navigation buttons
-  move into the title bar.
+- On Windows, the main window uses an NSH `TitleBar` with sidebar, back and
+  forward controls on the left, a draggable center and system caption buttons
+  on the right. Application shortcuts stay registered without a visible menu
+  bar. The sidebar, session tabs and inspector start below this row. The
+  floating compact chat window keeps its own title bar.
 - Transcript tools use the shared `ToolCardFrame` for ambient rows and
   prominent cards, with the same geometry and semantic colors as the design
   system. Prominent actions and approval states remain visible between folded

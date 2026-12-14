@@ -8,7 +8,7 @@ import { expect, open, test } from "nsh/test";
 import { createHost } from "../host.js";
 import { mainWindowChrome } from "../src/nshDesktopShell";
 import { createTextChunkCoalescer } from "../src/textChunkCoalescer";
-import { space } from "../src/theme";
+import { layout, space } from "../src/theme";
 import { showAllSessions, openSession, createBackend, type Backend } from "./support";
 
 const DESKTOP = { width: 1440, height: 900, platform: "macos" as const };
@@ -149,7 +149,9 @@ test("a backend that failed to start says so instead of rendering an empty app",
 });
 
 test("the main window keeps native window chrome on Windows, macOS and Linux", () => {
-  expect(mainWindowChrome("windows")).toEqual({});
+  expect(mainWindowChrome("windows")).toEqual({
+    frame: "default", titleBar: { style: "hidden", height: layout.windowsTitleBarHeight },
+  });
   expect(mainWindowChrome("macos").frame).toBeUndefined();
   expect(mainWindowChrome("linux").frame).toBeUndefined();
 });
@@ -165,8 +167,18 @@ test("Windows hosts native caption buttons in a dedicated top title bar and hand
   expect(app.shows("id:window-caption-divider")).toBe(false);
   const titleBar = app.layout("id:windows-title-bar")!;
   expect(titleBar.y).toBe(0);
-  expect(titleBar.height).toBe(44);
-  expect(app.layout("id:session-header")!.y).toBe(44);
+  expect(titleBar.height).toBe(layout.windowsTitleBarHeight);
+  expect(app.shows("id:windows-traffic-lights")).toBe(false);
+  expect(app.shows("id:docked-sidebar >> label:toggle-drawer")).toBe(false);
+  expect(app.shows("id:windows-menu-bar")).toBe(false);
+  for (const label of ["File", "Edit", "View", "Help"]) {
+    expect(app.shows("id:windows-title-bar >> text:" + label)).toBe(false);
+  }
+  await app.keyboard.press("mod+b");
+  await app.waitUntil(() => !app.shows("id:docked-sidebar"));
+  await app.press("toggle-drawer");
+  await app.waitFor("id:docked-sidebar");
+  expect(app.layout("id:session-header")!.y).toBe(titleBar.height);
   const expectToolsAtEdge = () => {
     const tools = app.layout("id:session-tools-toggle")!;
     expect(DESKTOP.width - tools.x - tools.width).toBe(space.md);

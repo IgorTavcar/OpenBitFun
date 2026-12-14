@@ -22,7 +22,7 @@ import {
   type ViewRef,
   untracked,
 } from "nsh";
-import { Button as NativeButton } from "nsh/base";
+import { Button as NativeButton, TitleBar } from "nsh/base";
 import {
   backendConnection,
   bindWindowShell,
@@ -60,7 +60,7 @@ import {
 } from "./src/bridge";
 import { SessionWhiteboard } from "./src/ui/SessionWhiteboard";
 import { bindWhiteboardInspector } from "./src/sessionWhiteboard";
-import { CaptionActionStrip, SceneAtWindowTop, SceneCaptionInset, SceneLeadingNavigation, SceneToolbarBottomPadding, SceneWorkbenchTabs, WindowsChromeTitleBar } from "./src/ui/titleBar";
+import { CaptionActionStrip, SceneAtWindowTop, SceneCaptionInset, SceneLeadingNavigation, SceneToolbarBottomPadding, SceneWorkbenchTabs } from "./src/ui/titleBar";
 import { ToolbarSeparator } from "./src/ui/Toolbar";
 import { closeActiveWorkbenchTab, moveWorkbenchSelection, trackWorkbenchTabs, workbenchTabCount, WorkbenchTabs } from "./src/ui/workbenchTabs";
 import { UiTheme } from "../../design-system/packages/nsh-ui/src/appearance";
@@ -2117,7 +2117,7 @@ function resolveAuxDockTarget(dx: number, dy: number, pos: PanPoint | null): Aux
   const w = shellWidth();
   const h = shellHeight();
   const current = auxPaneSide();
-  if (h > 0 && pos && pos.y >= (hasWindowsTitleBar() ? layout.topBarHeight : 0) + h * 0.66) {
+  if (h > 0 && pos && pos.y >= (hasWindowsTitleBar() ? layout.windowsTitleBarHeight : 0) + h * 0.66) {
     return "bottom";
   }
   if (current !== "bottom" && dy > 72 && Math.abs(dy) >= Math.abs(dx) * 0.8) {
@@ -2963,7 +2963,7 @@ const inlineSceneNavigation = computed(() =>
 );
 const collapsedSceneNavigation = {
   inset: collapsedNavInset,
-  actions: () => <CollapsedNavActions />,
+  actions: () => <TopBarNavActions />,
 };
 const sceneLeadingNavigation = () => inlineSceneNavigation() && !drawerOpen() ? collapsedSceneNavigation : null;
 
@@ -3006,7 +3006,7 @@ const dockedAuxMaxHeight = computed(() => {
   if (height <= 0) return AUX_MAX_HEIGHT;
   const canvasHeight = Math.max(
     0,
-    height - (hasWindowsTitleBar() ? layout.topBarHeight : 0) - (nativeWindowsCanvas() ? 0 : layout.canvasInset * 2) - layout.topBarHeight,
+    height - (nativeWindowsCanvas() ? 0 : layout.canvasInset * 2) - layout.topBarHeight,
   );
   const maxByCol = Math.floor(canvasHeight * 0.68) - 9;
   return Math.max(AUX_MIN_HEIGHT, Math.min(AUX_MAX_HEIGHT, maxByCol));
@@ -3045,9 +3045,9 @@ const sheetAuxMaxWidth = computed(() => {
 /** Effective overlay sheet width backed by `auxPaneWidth()` and clamped to the viewport. */
 const sheetAuxWidth = computed(() => Math.max(AUX_MIN_WIDTH, Math.min(sheetAuxMaxWidth(), auxPaneWidth())));
 
-function CollapsedNavActions(props: { surface?: ControlSurface; showDivider?: boolean }) {
+function TopBarNavActions(props: { surface?: ControlSurface; showDivider?: boolean }) {
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: space.hair, flexShrink: 0 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: hasWindowsTitleBar() ? space.sm + space.hair : space.hair, flexShrink: 0 }}>
       <IconButton
         icon="panel-left"
         size="xs"
@@ -3083,15 +3083,16 @@ function CollapsedNavActions(props: { surface?: ControlSurface; showDivider?: bo
 
 function WindowsTitleBar() {
   return (
-    <WindowsChromeTitleBar
-      testID="windows-title-bar"
-      title={() => tr("product.name")}
-      leading={
-        <If when={!compactShell() && !drawerOpen()}>
-          <CollapsedNavActions surface="chrome" />
+    <UiTheme.Provider value={componentChromeAppearance()}>
+      <TitleBar testID="windows-title-bar" style={{
+        height: layout.windowsTitleBarHeight, flexShrink: 0, alignItems: "center",
+        backgroundColor: palette().chromeBg, paddingLeft: space.sm,
+      }}>
+        <If when={!compactShell()}>
+          <TopBarNavActions surface="chrome" showDivider={false} />
         </If>
-      }
-    />
+      </TitleBar>
+    </UiTheme.Provider>
   );
 }
 
@@ -3121,7 +3122,7 @@ function SceneTopBar() {
       }}
     >
       <If when={!drawerOpen()}>
-        <CollapsedNavActions showDivider={showWorkbenchTabStrip()} />
+        <TopBarNavActions showDivider={showWorkbenchTabStrip()} />
       </If>
       <If when={showWorkbenchTabStrip()} else={<View
         focusable={false}
@@ -3401,7 +3402,7 @@ function CompactDrawer(props: { open: () => boolean }) {
 function OverlaySidebarDrawer(props: { open: () => boolean }) {
   return <NavigationDrawer open={props.open} width={() => layout.navDrawerWidth} label={tr("tree.workspaces")}
     panelLabel="overlay-sidebar" dismissLabel="overlay-sidebar-scrim">
-    <NavBar />
+    <If when={!hasWindowsTitleBar()}><NavBar /></If>
     <NavPanel onNavigate={() => drawerOpen.set(false)} />
   </NavigationDrawer>;
 }
@@ -3992,7 +3993,7 @@ function StudioApp() {
                 // sidebar inward keeps the divider and the canvas in place.
                 width: navWidth() - canvasTopInset(),
                 marginLeft: canvasTopInset(),
-                marginTop: canvasTopInset(),
+                marginTop: hasWindowsTitleBar() ? space.sm : canvasTopInset(),
                 flexShrink: 1,
                 minWidth: layout.navMinWidth - canvasTopInset(),
                 maxWidth: layout.navMaxWidth - canvasTopInset(),
@@ -4001,7 +4002,7 @@ function StudioApp() {
                 backgroundColor: palette().chromeBg,
               }}
             >
-              <NavBar windowInset={canvasTopInset()} />
+              <If when={!hasWindowsTitleBar()}><NavBar windowInset={canvasTopInset()} /></If>
               <NavPanel />
             </View>
             <SplitHandle

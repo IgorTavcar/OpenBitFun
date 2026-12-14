@@ -316,7 +316,7 @@ test("bottom-left Settings button highlights without a border and toggles Settin
   expect(app.accessibility("Settings")?.selected).toBe(false);
 });
 
-test("Windows hosts the native caption buttons in a dedicated top title bar above the workbench", async () => {
+test("Windows keeps navigation in the system caption row above the workbench", async () => {
   const backend = createBackend();
   const app = await open("./fixtures/windowsCaptionApp.tsx", {
     platform: "windows", width: 1440, height: 900, host: { handlers: backend.handlers },
@@ -326,20 +326,22 @@ test("Windows hosts the native caption buttons in a dedicated top title bar abov
   expect(titleBar.x).toBe(0);
   expect(titleBar.y).toBe(0);
   expect(titleBar.width).toBe(1440);
-  expect(titleBar.height).toBe(44);
+  expect(titleBar.height).toBe(layout.windowsTitleBarHeight);
   const canvas = app.layout("id:shell-canvas")!;
-  expect(canvas.y).toBe(44);
-  expect(canvas.height).toBe(900 - 44);
-  expect(app.layout("toggle-drawer")!.y).toBeGreaterThanOrEqual(44);
-  expect(app.layout("toggle-drawer")!.y).toBeLessThan(88);
+  expect(canvas.y).toBe(titleBar.height);
+  expect(canvas.height).toBe(900 - titleBar.height);
+  const toggle = app.layout("toggle-drawer")!;
+  expect(toggle.y + toggle.height).toBeLessThanOrEqual(titleBar.height);
+  expect(app.layout("topbar-nav-forward")!.x).toBeGreaterThan(toggle.x);
+  expect(app.shows("nav-back")).toBe(false);
 
   await openSession(app, "NSH skeleton");
   await app.waitFor("id:session-title");
   expect(app.layout("id:session-title")!.width).toBeGreaterThan(0);
   await app.press("id:session-split-toggle");
   await app.waitFor("session-pane-close-1");
-  expect(app.layout("id:session-header")!.y).toBe(44);
-  expect(app.layout("id:secondary-session-header")!.y).toBe(44);
+  expect(app.layout("id:session-header")!.y).toBe(titleBar.height);
+  expect(app.layout("id:secondary-session-header")!.y).toBe(titleBar.height);
   expect(app.shows("id:window-caption-divider")).toBe(false);
   await app.press("session-pane-close-1");
   await app.waitUntil(() => !app.shows("id:secondary-session-header"));
@@ -347,14 +349,14 @@ test("Windows hosts the native caption buttons in a dedicated top title bar abov
 
   await app.press("Settings");
   await app.waitFor("nav-settings-page-general");
-  expect(app.layout("settings-scope-list")!.y).toBe(88);
+  expect(app.layout("settings-scope-list")!.y).toBe(titleBar.height + space.sm);
   expect(app.layout("settings-scope-list")!.x).toBe(0);
-  expect(app.layout("id:settings-caption-drag-strip")!.y).toBe(44);
+  expect(app.layout("id:settings-caption-drag-strip")!.y).toBe(titleBar.height);
   expect(app.shows("id:window-caption-divider")).toBe(false);
   await app.press("toggle-drawer");
   await app.waitFor("topbar-nav-back");
-  expect(app.layout("toggle-drawer")!.y).toBeLessThan(44);
-  expect(app.layout("topbar-nav-back")!.y).toBeLessThan(44);
+  expect(app.layout("toggle-drawer")).toEqual(toggle);
+  expect(app.layout("topbar-nav-back")!.y).toBeLessThan(titleBar.height);
   expect(app.shows("id:scene-top-bar")).toBe(false);
   expect(app.layout("id:shell-canvas")!.x).toBe(0);
   await app.press("toggle-drawer");
@@ -365,6 +367,42 @@ test("Windows hosts the native caption buttons in a dedicated top title bar abov
   await app.setViewport(960, 800);
   expect(app.shows("id:windows-title-bar")).toBe(true);
   expect(app.layout("id:windows-title-bar")!.width).toBe(960);
+});
+
+test("Windows keeps the tool picker label at its natural width when the inspector narrows", async () => {
+  const cases = [
+    ["zh-CN", "更改", 14],
+    ["zh-TW", "瀏覽器", 20],
+    ["en-US", "Whiteboard", 14],
+    ["en-US", "Whiteboard", 20],
+  ] as const;
+  for (const [language, label, fontSize] of cases) {
+    const backend = createBackend({
+      configs: { app: { language } },
+      fontPreference: { uiSize: { level: "custom", customPx: fontSize } },
+    });
+    const app = await open("./fixtures/windowsCaptionApp.tsx", {
+      platform: "windows", width: 1440, height: 900, host: { handlers: backend.handlers },
+      storage: { "openbitfun.nsh.locale.v1": language },
+    });
+    await openSession(app, "NSH skeleton");
+    await app.press("id:session-tools-toggle");
+    await app.waitFor("aux-split-handle-right");
+    await app.drag("aux-split-handle-right", { x: 100 });
+    await app.waitFor("id:aux-tab-picker");
+    await app.press("id:aux-tab-picker");
+    await app.press(`role:listbox >> label:${label}`);
+    const text = `id:aux-tab-picker >> text:${label}`;
+    await app.waitFor(text);
+    const naturalWidth = app.layout(text)!.width;
+    expect(naturalWidth).toBeGreaterThan(fontSize);
+    await app.drag("aux-split-handle-right", { x: 400 });
+    expect(app.layout(text)!.width).toBeGreaterThanOrEqual(naturalWidth - 1);
+    const picker = app.layout("id:aux-tab-picker")!;
+    expect(picker.x + picker.width).toBeLessThanOrEqual(app.layout("aux-dock-toggle")!.x);
+    const close = app.layout("aux-close")!;
+    expect(close.x + close.width).toBeLessThanOrEqual(1440);
+  }
 });
 
 test("desktop workbench tabs keep leading icons aligned as close buttons and dividers appear", async () => {
@@ -614,8 +652,8 @@ test("desktop workbench tabs keep sessions, Home, and the task board reachable f
   await app.waitFor("id:personal-overview");
   await app.waitUntil(() => backend.calls.some(call => call.action === "get_personal_overview"));
   const overviewTabY = app.layout("id:workbench-scene-overview")!.y;
-  expect(overviewTabY).toBeGreaterThanOrEqual(44);
-  expect(overviewTabY).toBeLessThan(88);
+  expect(overviewTabY).toBeGreaterThanOrEqual(layout.windowsTitleBarHeight);
+  expect(overviewTabY).toBeLessThan(layout.windowsTitleBarHeight + layout.topBarHeight);
   await app.press("id:overview-agents");
   await app.waitFor("id:workbench-library-agents");
   await app.waitFor("agents-toolbar");
