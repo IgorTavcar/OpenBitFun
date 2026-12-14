@@ -23,9 +23,6 @@ import {
 } from "../agentEvents";
 import {
   foldNonTextRuns,
-  formatCompactDuration,
-  turnDurationMs,
-  turnEffectiveModel,
   turnFailureOf,
   turnItems,
   turnParts,
@@ -277,12 +274,6 @@ export function turnTimestampOf(turn: unknown): number | undefined {
   return typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0 ? candidate : undefined;
 }
 
-export function turnMetadataLabel(turn: unknown): string {
-  const model = turnEffectiveModel(turn) ?? "";
-  const duration = formatCompactDuration(turnDurationMs(turn));
-  return [model, duration].filter(Boolean).join(" · ");
-}
-
 export function turnPartKey(turn: unknown, part: { role: string; text: string }): string {
   return `${turnKeyOf(turn)}|${part.role}|${part.text}`;
 }
@@ -423,6 +414,8 @@ export function turnSignature(turn: unknown): string {
     String(view.timing?.modelTimeMs ?? ""),
     String(view.error ?? ""),
     `${userText.length}:${userText.slice(0, 24)}:${userText.slice(-16)}:${userImages}`,
+    String(view.tokenUsage?.inputTokens ?? ""),
+    String(view.tokenUsage?.outputTokens ?? ""),
     String(view.tokenUsage?.totalTokens ?? ""),
     String(view.tokenUsage?.cachedTokens ?? ""),
     `${view.recovery?.status ?? ""}:${view.recovery?.executionGeneration ?? ""}`,

@@ -54,6 +54,10 @@ Configure interface language, launch at login, sleep prevention during active ru
   - Independently toggle turn-completion and permission-request notifications
   - 说明：两项默认均开启。当你切到浏览器或终端干别的事时，智能体跑完任务或卡在权限审批上都会发系统通知提醒你，避免干等。
   - Why & how: Both are enabled by default. When OpenBitFun is in the background, you get a native OS notification as soon as a turn finishes or an agent needs approval.
+- **智能体可直接控制 / Direct Agent control** · 选择轮次末尾显示的信息
+  - Choose which details appear below each reply
+  - 说明：默认显示模型名、轮次耗时和 Token 用量。可单独开启首个 Token 延迟和平均输出速率。
+  - Why & how: Model name, duration and token usage appear by default. You can also show time to first token and average output rate independently.
 
 ## 怎么用 / How to use it
 
@@ -82,6 +86,11 @@ Configure interface language, launch at login, sleep prevention during active ru
 | 关闭按钮行为 / Close button behavior | `ask` / `minimize_to_tray` / `quit` | 控制点击主窗口关闭按钮时是最小化到托盘（默认）、直接退出应用，还是每次弹窗询问。 | Choose whether clicking the window close button minimizes to tray (default), quits the app, or asks each time. |
 | 任务完成通知 / Completion notifications | `boolean` | 当窗口不在前台且智能体完成当前回合时发送系统通知（默认开启）。 | Send a desktop notification when a session turn finishes while the window is unfocused (on by default). |
 | 权限请求通知 / Permission request notifications | `boolean` | 当智能体暂停等待你批准工具或命令权限时发送系统通知（默认开启）。 | Send a desktop notification when an agent is waiting for your permission approval (on by default). |
+| 模型名 / Model name | `boolean` | 显示本轮实际使用的模型。 | Show the model used for this turn. |
+| 轮次耗时 / Turn duration | `boolean` | 显示本轮从开始到结束的总耗时。 | Show the total time from the start to the end of this turn. |
+| Token 用量 / Token usage | `boolean` | 显示输入、输出和缓存的 Token 数。 | Show input, output and cached token counts. |
+| 首个 Token 延迟（TTFT） / Time to first token (TTFT) | `boolean` | 显示本轮首次模型请求到首次有效输出的时间。 | Show the time from the first model request to its first output. |
+| 平均输出速率（t/s） / Average output rate (t/s) | `boolean` | 显示模型每秒平均输出的 Token 数，不计工具执行时间。 | Show average output tokens per second, excluding tool execution time. |
 
 ## 可以直接对智能体说 / Try saying
 

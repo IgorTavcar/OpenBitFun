@@ -43,7 +43,7 @@ test("settled rate metrics read the host timing and never fabricate a zero", () 
   expect(formatTtft(null)).toBe("");
 });
 
-test("a settled turn's footer reports the host's TTFT and average rate", async () => {
+function backendWithTimedTurn() {
   const backend = createBackend();
   const baseInvoke = backend.handlers["openbitfun.invoke"];
   backend.handlers["openbitfun.invoke"] = (data: unknown) => {
@@ -77,6 +77,11 @@ test("a settled turn's footer reports the host's TTFT and average rate", async (
     }
     return baseInvoke(data);
   };
+  return backend;
+}
+
+test("a settled turn follows the synced footer preferences for its device", async () => {
+  const backend = backendWithTimedTurn();
   const entry = fleetObpHost(backend, {
     fleet: ENTRY,
     navigator: {
@@ -101,15 +106,81 @@ test("a settled turn's footer reports the host's TTFT and average rate", async (
   await app.waitFor("label:NSH skeleton");
   await app.press("label:NSH skeleton");
   await app.waitFor("turn-footer-turn-1");
-  // 164 output tokens over 2s of model time: "TTFT 1.09s · 82 t/s" joins the meta line.
-  expect(
-    app.shows("label:turn-footer-turn-1 >> text:DeepSeek-Flash · 5s · 100 in · 164 out · TTFT 1.09s · 82 t/s"),
-  ).toBe(true);
+  const footer = "label:turn-footer-turn-1 >> text:";
+  await app.waitFor(footer + "DeepSeek-Flash · 5s · 100 in · 164 out");
+  expect(app.texts().join("\n")).not.toContain("TTFT");
+  expect(app.texts().join("\n")).not.toContain(" t/s");
+
+  let seq = 0;
+  const sync = async (key: string, value: boolean) => {
+    const path = "app.flow_chat.turn_footer." + key;
+    backend.handlers["openbitfun.invoke"]({ action: "set_config", request: { path, value } });
+    await app.host.send("openbitfun.obpFrames", [JSON.stringify({
+      jsonrpc: "2.0", method: "event", params: {
+        seq: ++seq, origin: "dev-a", event: "account://settings-applied", payload: { keys: [path] },
+      },
+    })]);
+  };
+  await sync("ttft", true);
+  await app.waitFor(footer + "DeepSeek-Flash · 5s · 100 in · 164 out · TTFT 1.09s");
+  await sync("output_rate", true);
+  await app.waitFor(footer + "DeepSeek-Flash · 5s · 100 in · 164 out · TTFT 1.09s · 82 t/s");
   // The legacy turn shows neither metric, and nothing paints a fake zero.
   expect(app.shows("label:turn-footer-turn-2")).toBe(true);
   expect(app.texts().filter(text => text.includes("TTFT"))).toHaveLength(1);
   expect(app.texts().filter(text => text.includes("t/s"))).toHaveLength(1);
   expect(app.texts().join("\n")).not.toContain("0 t/s");
+
+  await sync("token_usage", false);
+  await app.waitFor(footer + "DeepSeek-Flash · 5s · TTFT 1.09s · 82 t/s");
+  await sync("model", false);
+  await sync("duration", false);
+  await sync("ttft", false);
+  await app.waitFor(footer + "82 t/s");
+  await sync("output_rate", false);
+  await app.waitFor(footer + "82 t/s", { state: "gone" });
+  expect(app.shows("label:copy-answer-turn-1")).toBe(true);
+});
+
+test("General saves each turn footer switch independently", async () => {
+  const backend = backendWithTimedTurn();
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  await app.waitFor("label:turn-footer-turn-1 >> text:DeepSeek-Flash · 5s · 100 in · 164 out");
+  await app.press("Settings");
+  await app.press("nav-settings-page-general");
+  await app.waitFor("Turn footer details");
+  await app.waitUntil(() => app.enabled("id:turn-footer-model"));
+  for (const id of ["model", "duration", "token-usage", "ttft", "output-rate"]) {
+    await app.press("id:turn-footer-" + id);
+  }
+  expect(backend.settingsWrites.filter(entry => entry.path.startsWith("app.flow_chat"))).toEqual([
+    { path: "app.flow_chat.turn_footer.model", value: false },
+    { path: "app.flow_chat.turn_footer.duration", value: false },
+    { path: "app.flow_chat.turn_footer.token_usage", value: false },
+    { path: "app.flow_chat.turn_footer.ttft", value: true },
+    { path: "app.flow_chat.turn_footer.output_rate", value: true },
+  ]);
+  await app.press("Settings");
+  await openSession(app, "NSH skeleton");
+  await app.waitFor("label:turn-footer-turn-1 >> text:TTFT 1.09s · 82 t/s");
+});
+
+test("a host without footer settings keeps the original metadata", async () => {
+  const backend = backendWithTimedTurn();
+  const invoke = backend.handlers["openbitfun.invoke"];
+  backend.handlers["openbitfun.invoke"] = data => {
+    const { action, request } = data as { action?: string; request?: { path?: string } };
+    if (action === "get_config" && request?.path === "app.flow_chat.turn_footer") {
+      return { ok: false, error: "Config path 'app.flow_chat.turn_footer' not found" };
+    }
+    return invoke(data);
+  };
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  await app.waitFor("label:turn-footer-turn-1 >> text:DeepSeek-Flash · 5s · 100 in · 164 out");
+  expect(app.texts().join("\n")).not.toContain("TTFT");
+  expect(app.texts().join("\n")).not.toContain(" t/s");
 });
 
 test("a streaming turn keeps the footer free of rate metrics", async () => {

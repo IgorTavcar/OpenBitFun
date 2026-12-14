@@ -1889,6 +1889,36 @@ pub fn owner_definitions() -> Vec<ProductControlOwnerDefinition> {
             config("app.notifications.permission_request_notify"),
         ),
         option(
+            "setting.application.general",
+            "turn-footer-model",
+            boolean(),
+            config("app.flow_chat.turn_footer.model"),
+        ),
+        option(
+            "setting.application.general",
+            "turn-footer-duration",
+            boolean(),
+            config("app.flow_chat.turn_footer.duration"),
+        ),
+        option(
+            "setting.application.general",
+            "turn-footer-token-usage",
+            boolean(),
+            config("app.flow_chat.turn_footer.token_usage"),
+        ),
+        option(
+            "setting.application.general",
+            "turn-footer-ttft",
+            boolean(),
+            config("app.flow_chat.turn_footer.ttft"),
+        ),
+        option(
+            "setting.application.general",
+            "turn-footer-output-rate",
+            boolean(),
+            config("app.flow_chat.turn_footer.output_rate"),
+        ),
+        option(
             "setting.application.appearance",
             "theme",
             string(),

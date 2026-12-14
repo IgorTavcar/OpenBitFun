@@ -763,6 +763,7 @@ export const SETTINGS_PAGE_GROUPS: readonly SettingsPageGroup[] = [
           { id: "general-language", labelKey: "settings.section.language" },
           { id: "general", labelKey: "settings.section.startup" },
           { id: "general-window", labelKey: "settings.section.windowNotifications" },
+          { id: "turn-footer", labelKey: "settings.section.turnFooter" },
         ],
       },
       {
@@ -8996,6 +8997,7 @@ function SettingsPageBody(props: { pageId: SettingsPageId }) {
           <FieldSection sectionId="general" leading={<LaunchAtLoginRow />} />
           <FieldSection sectionId="general-window" />
         </If>
+        <FieldSection sectionId="turn-footer" unavailable={spec => fieldMissing(spec) && defaultForField(spec) === undefined} />
       </View>
     );
   }

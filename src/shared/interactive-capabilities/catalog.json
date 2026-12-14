@@ -8163,7 +8163,12 @@
         "通知",
         "关闭按钮",
         "最小化到托盘",
-        "阻止睡眠"
+        "阻止睡眠",
+        "轮次末尾显示信息",
+        "輪次末尾顯示資訊",
+        "Token 用量",
+        "TTFT",
+        "平均输出速率"
       ],
       "keywordsEn": [
         "general settings",
@@ -8173,7 +8178,11 @@
         "notifications",
         "close button",
         "minimize to tray",
-        "prevent sleep"
+        "prevent sleep",
+        "turn footer details",
+        "token usage",
+        "TTFT",
+        "output rate"
       ],
       "highlightsZh": [
         "界面语言即时切换（简体中文 / English / 繁體中文）",
@@ -8337,6 +8346,38 @@
           "evidence": [
             "command:send_system_notification"
           ]
+        },
+        {
+          "id": "turn-footer",
+          "titleZh": "选择轮次末尾显示的信息",
+          "titleEn": "Choose which details appear below each reply",
+          "descriptionZh": "默认显示模型名、轮次耗时和 Token 用量。可单独开启首个 Token 延迟和平均输出速率。",
+          "descriptionEn": "Model name, duration and token usage appear by default. You can also show time to first token and average output rate independently.",
+          "control": {
+            "kind": "direct",
+            "operations": [],
+            "options": [
+              {
+                "id": "turn-footer-model"
+              },
+              {
+                "id": "turn-footer-duration"
+              },
+              {
+                "id": "turn-footer-token-usage"
+              },
+              {
+                "id": "turn-footer-ttft"
+              },
+              {
+                "id": "turn-footer-output-rate"
+              }
+            ]
+          },
+          "evidence": [
+            "source:src/nsh-ui/src/settingsStore.ts#\"app.flow_chat.turn_footer.token_usage\"",
+            "source:src/nsh-ui/src/scenes/SessionsScene.tsx#TurnFooter"
+          ]
         }
       ],
       "stepsZh": [
@@ -8422,6 +8463,41 @@
           "titleEn": "Permission request notifications",
           "descriptionZh": "当智能体暂停等待你批准工具或命令权限时发送系统通知（默认开启）。",
           "descriptionEn": "Send a desktop notification when an agent is waiting for your permission approval (on by default)."
+        },
+        {
+          "id": "turn-footer-model",
+          "titleZh": "模型名",
+          "titleEn": "Model name",
+          "descriptionZh": "显示本轮实际使用的模型。",
+          "descriptionEn": "Show the model used for this turn."
+        },
+        {
+          "id": "turn-footer-duration",
+          "titleZh": "轮次耗时",
+          "titleEn": "Turn duration",
+          "descriptionZh": "显示本轮从开始到结束的总耗时。",
+          "descriptionEn": "Show the total time from the start to the end of this turn."
+        },
+        {
+          "id": "turn-footer-token-usage",
+          "titleZh": "Token 用量",
+          "titleEn": "Token usage",
+          "descriptionZh": "显示输入、输出和缓存的 Token 数。",
+          "descriptionEn": "Show input, output and cached token counts."
+        },
+        {
+          "id": "turn-footer-ttft",
+          "titleZh": "首个 Token 延迟（TTFT）",
+          "titleEn": "Time to first token (TTFT)",
+          "descriptionZh": "显示本轮首次模型请求到首次有效输出的时间。",
+          "descriptionEn": "Show the time from the first model request to its first output."
+        },
+        {
+          "id": "turn-footer-output-rate",
+          "titleZh": "平均输出速率（t/s）",
+          "titleEn": "Average output rate (t/s)",
+          "descriptionZh": "显示模型每秒平均输出的 Token 数，不计工具执行时间。",
+          "descriptionEn": "Show average output tokens per second, excluding tool execution time."
         }
       ]
     },

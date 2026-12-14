@@ -26,6 +26,7 @@ import {
 } from "./i18n";
 import { errorText, invokeSettingsMutation } from "./settingsMutations";
 import { setPromptSuggestionsEnabled } from "./promptSuggestionStore";
+import { refreshTurnFooter, TURN_FOOTER_PATH } from "./transcript/turnFooter";
 import { TASK_MODEL_ROWS } from "./taskModelStore";
 import { currentDeviceScopeKey, isDeviceOnThisMachine } from "./shared/deviceScope";
 import { deviceContext, runStep } from "./state";
@@ -266,6 +267,54 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
       },
       // `telemetry`, `confirm_on_exit` and `restore_windows` are stored on the
       // host but nothing reads them, so they are not drawn.
+    ],
+  },
+  {
+    id: "turn-footer",
+    title: "Turn footer details",
+    titleKey: "settings.section.turnFooter",
+    page: "general",
+    fields: [
+      {
+        id: "turn-footer-model",
+        label: "Model name",
+        labelKey: "settings.field.turnFooterModel",
+        path: "app.flow_chat.turn_footer.model",
+        kind: "boolean",
+        optional: true,
+      },
+      {
+        id: "turn-footer-duration",
+        label: "Turn duration",
+        labelKey: "settings.field.turnFooterDuration",
+        path: "app.flow_chat.turn_footer.duration",
+        kind: "boolean",
+        optional: true,
+      },
+      {
+        id: "turn-footer-token-usage",
+        label: "Token usage",
+        labelKey: "settings.field.turnFooterTokenUsage",
+        path: "app.flow_chat.turn_footer.token_usage",
+        kind: "boolean",
+        optional: true,
+      },
+      {
+        id: "turn-footer-ttft",
+        label: "Time to first token (TTFT)",
+        labelKey: "settings.field.turnFooterTtft",
+        path: "app.flow_chat.turn_footer.ttft",
+        kind: "boolean",
+        optional: true,
+      },
+      {
+        id: "turn-footer-output-rate",
+        label: "Average output rate (t/s)",
+        labelKey: "settings.field.turnFooterOutputRate",
+        path: "app.flow_chat.turn_footer.output_rate",
+        kind: "boolean",
+        optional: true,
+      },
     ],
   },
   {
@@ -1615,6 +1664,7 @@ export async function writeField(spec: FieldSpec, value: unknown): Promise<boole
           await setConfig(path, storedValue, route);
         }
         ok = !spec.mutation || storedValue === value;
+        if (ok && path.startsWith(TURN_FOOTER_PATH + ".")) refreshTurnFooter(route.target);
         if (currentDeviceScopeKey() !== device) return;
         publishSavedFields({ [path]: storedValue, ...(spec.linkedBooleanPath ? { [spec.linkedBooleanPath]: storedValue } : {}) });
         if (!ok) {

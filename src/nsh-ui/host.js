@@ -476,6 +476,7 @@ let devConfigs = {
     default_mode_strategy: "follow_last",
     last_mode_id: "Standard",
     auto_show_selection_toolbar: true,
+    turn_footer: { model: true, duration: true, token_usage: true, ttft: false, output_rate: false },
     send_during_turn: "queue",
     file_link_open_behavior: "auto",
   },
@@ -1534,6 +1535,11 @@ const DEV_SETTINGS_DESCRIPTOR = {
   "app.auto_update": { constrained: true, default: true, type: "boolean" },
   "app.close_button_behavior": { constrained: true, default: "minimize_to_tray", enum: ["ask", "minimize_to_tray", "quit"], type: "string" },
   "app.flow_chat.auto_show_selection_toolbar": { constrained: true, default: true, type: "boolean" },
+  "app.flow_chat.turn_footer.model": { constrained: true, default: true, type: "boolean" },
+  "app.flow_chat.turn_footer.duration": { constrained: true, default: true, type: "boolean" },
+  "app.flow_chat.turn_footer.token_usage": { constrained: true, default: true, type: "boolean" },
+  "app.flow_chat.turn_footer.ttft": { constrained: true, default: false, type: "boolean" },
+  "app.flow_chat.turn_footer.output_rate": { constrained: true, default: false, type: "boolean" },
   "app.flow_chat.file_link_open_behavior": { constrained: true, default: "auto", enum: ["auto", "inline_preview", "external_app"], type: "string" },
   "app.hooks.enabled": { constrained: false, default: true },
   "app.hooks.project_hooks_enabled": { constrained: false, default: false },
@@ -2045,6 +2051,10 @@ const DEV_FIXTURES = {
       devConfigs.app = { ...devConfigs.app, language: canonical };
       devConfigs["app.language"] = canonical;
       devConfigs["appearance.language"] = canonical;
+      return null;
+    }
+    if (req.path.startsWith("app.flow_chat.turn_footer.")) {
+      devConfigs["app.flow_chat"].turn_footer[req.path.split(".").pop()] = req.value;
       return null;
     }
     devConfigs[req.path] = req.value;

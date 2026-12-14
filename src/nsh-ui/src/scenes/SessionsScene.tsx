@@ -76,7 +76,6 @@ import {
   shouldReserveLiveFooterSpace,
   turnFileChangesOf,
   turnKeyOf,
-  turnMetadataLabel,
   turnPartKey,
   turnReferenceDraft,
   turnSignature,
@@ -190,6 +189,7 @@ import {
   commandOf,
   diffOf,
   formatBytes,
+  formatCompactDuration,
   formatCount,
   formatDuration,
   formatPercent,
@@ -206,6 +206,8 @@ import {
   pathOf,
   todosOf,
   toolCallsOf,
+  turnDurationMs,
+  turnEffectiveModel,
   turnItems,
   turnOutputRate,
   turnParts,
@@ -215,6 +217,7 @@ import {
   type TranscriptItem,
   type TurnFailure,
 } from "../format";
+import { useTurnFooterPreferences, type TurnFooterPreferences, type TurnFooterReader } from "../transcript/turnFooter";
 import { openSessionUsage, SessionUsageDialog } from "../ui/SessionUsageDialog";
 import { localizeHostError, tr, type MessageKey } from "../i18n";
 import {
@@ -3937,18 +3940,22 @@ function turnTokenLabel(turn: unknown): string {
   return parts.join(" · ");
 }
 
-/**
- * The turn's rate metrics ("TTFT 1.09s · 82.4 t/s"). Each part hides when the
- * host recorded no usable timing or tokens, so a turn without them shows
- * neither a zero nor an empty separator.
- */
-function turnRateLabel(turn: unknown): string {
+/** Older hosts only supplied the original model, duration and token counts. */
+function turnMetadataLabel(turn: unknown, prefs: TurnFooterPreferences | null | undefined): string {
+  if (prefs === undefined) return "";
   const parts: string[] = [];
-  const ttft = formatTtft(turnTtftMs(turn));
-  if (ttft) parts.push(tr("chat.turnTtft", { value: ttft }));
-  const rate = formatRate(turnOutputRate(turn));
-  if (rate) parts.push(tr("chat.turnRate", { value: rate }));
-  return parts.join(" · ");
+  if (!prefs || prefs.model) parts.push(turnEffectiveModel(turn) ?? "");
+  if (!prefs || prefs.duration) parts.push(formatCompactDuration(turnDurationMs(turn)));
+  if (!prefs || prefs.token_usage) parts.push(turnTokenLabel(turn));
+  if (prefs?.ttft) {
+    const ttft = formatTtft(turnTtftMs(turn));
+    if (ttft) parts.push(tr("chat.turnTtft", { value: ttft }));
+  }
+  if (prefs?.output_rate) {
+    const rate = formatRate(turnOutputRate(turn));
+    if (rate) parts.push(tr("chat.turnRate", { value: rate }));
+  }
+  return parts.filter(Boolean).join(" · ");
 }
 
 function WhiteboardTurnReview(props: { turnId: () => string; sessionKey: () => string; attached: () => boolean; pane: 0 | 1 }) {
@@ -3997,19 +4004,20 @@ function WhiteboardTurnReview(props: { turnId: () => string; sessionKey: () => s
   </If>;
 }
 
-/** One footer per settled turn: copy the answer, fork from here, and what it cost. */
-/** Copy, fork and "{model} · {duration}": on hover only (spec §3 Assistant). */
-function TurnFooter(props: { turn: unknown; visible?: boolean; allowFork?: boolean; pane: 0 | 1 }) {
+/** Settled turns keep copy and fork available even when every detail is hidden. */
+function TurnFooter(props: {
+  turn: unknown;
+  preferences: TurnFooterReader;
+  visible?: boolean;
+  allowFork?: boolean;
+  pane: 0 | 1;
+}) {
   const secondary = props.pane === 1;
   const session = secondary ? secondarySessionKey : activeSessionKey;
   const running = secondary ? secondaryRunningTurnId : runningTurnId;
   const hasAnswer = computed(() => turnHasAssistantText(props.turn));
   const turnId = computed(() => turnKeyOf(props.turn));
-  const meta = computed(() =>
-    [turnMetadataLabel(props.turn), turnTokenLabel(props.turn), turnRateLabel(props.turn)]
-      .filter(Boolean)
-      .join(" · "),
-  );
+  const meta = computed(() => turnMetadataLabel(props.turn, props.preferences()));
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   cleanup(() => {
     if (copyTimer) {
@@ -4798,6 +4806,7 @@ function TranscriptTextRow(props: {
  * and item kinds never leaks stale UI state.
  */
 function TranscriptBlockCell(props: {
+  footerPreferences: TurnFooterReader;
   row: () => TranscriptBlockRow;
   pane?: 0 | 1;
   livePane?: LivePane;
@@ -5040,6 +5049,7 @@ function TranscriptBlockCell(props: {
                     {key => <WhiteboardTurnReview turnId={() => r().turnId} sessionKey={key} attached={() => Boolean(r().attachedWhiteboard)} pane={isSecondary ? 1 : 0} />}
                   </If>
                   <TurnFooter
+                    preferences={props.footerPreferences}
                     pane={props.pane ?? 0}
                     turn={r().turn}
                     visible={hoveredSignal() === r().turnKey || compactLayout()}
@@ -5156,6 +5166,7 @@ const FOLDED_STEP_REVEAL_ROOM = 96;
 function SessionTranscriptList(props: SessionTranscriptListProps) {
   const composer = props.isBtw ? btwSlash.pane : (props.pane === 1 ? secondarySlash : primarySlash).pane;
   const selection = useTranscriptSelection(composer.deviceId);
+  const footerPreferences = useTurnFooterPreferences(composer.deviceId);
   const quote = (text: string) => {
     composer.draft.update(draft => appendTranscriptQuote(draft, text));
     focusPane(props.pane);
@@ -5522,6 +5533,7 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
               {row => (
                 <TranscriptSelectionContext.Provider value={selection}>
                   <TranscriptBlockCell
+                    footerPreferences={footerPreferences}
                     row={row}
                     pane={props.pane}
                     livePane={props.livePane}

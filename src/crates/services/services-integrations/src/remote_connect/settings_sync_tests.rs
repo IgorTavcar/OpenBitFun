@@ -371,6 +371,22 @@ async fn two_devices_merge_their_edits() {
 }
 
 #[tokio::test]
+async fn turn_footer_switches_merge_independently_across_devices() {
+    let usage = "app.flow_chat.turn_footer.token_usage";
+    let rate = "app.flow_chat.turn_footer.output_rate";
+    let laptop = host("laptop", &[]);
+    let desktop = host("desktop", &[]);
+    settle(&[&laptop, &desktop]).await;
+    laptop.config.set(usage, json!(false));
+    desktop.config.set(rate, json!(true));
+    settle(&[&laptop, &desktop]).await;
+    for host in [&laptop, &desktop] {
+        assert_eq!(host.config.get(usage), Some(json!(false)));
+        assert_eq!(host.config.get(rate), Some(json!(true)));
+    }
+}
+
+#[tokio::test]
 async fn an_apply_does_not_echo_back_as_an_edit() {
     let laptop = host("laptop", &[]);
     let desktop = host("desktop", &[]);

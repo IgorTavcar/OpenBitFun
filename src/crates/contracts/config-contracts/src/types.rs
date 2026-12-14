@@ -147,6 +147,7 @@ impl GlobalConfig {
         flow_chat["send_during_turn"] = to_value(self.app.flow_chat.send_during_turn)?;
         flow_chat["file_link_open_behavior"] =
             to_value(self.app.flow_chat.file_link_open_behavior)?;
+        flow_chat["turn_footer"] = to_value(&self.app.flow_chat.turn_footer)?;
         let ai = &mut value["ai"];
         ai["enable_context_compression_prefetch"] =
             self.ai.enable_context_compression_prefetch.into();
@@ -501,6 +502,35 @@ pub struct ModelExchangeTracingConfig {
     pub mode: ModelExchangeTracingMode,
 }
 
+/// Metadata shown below a settled assistant reply.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TurnFooterConfig {
+    pub model: bool,
+    pub duration: bool,
+    pub token_usage: bool,
+    pub ttft: bool,
+    pub output_rate: bool,
+}
+
+impl Default for TurnFooterConfig {
+    fn default() -> Self {
+        Self {
+            model: true,
+            duration: true,
+            token_usage: true,
+            ttft: false,
+            output_rate: false,
+        }
+    }
+}
+
+impl TurnFooterConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// FlowChat UI preferences.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -541,6 +571,8 @@ pub struct AppFlowChatConfig {
     /// Automatically show excerpt actions after selecting transcript text.
     #[serde(default = "default_auto_show_selection_toolbar")]
     pub auto_show_selection_toolbar: bool,
+    #[serde(skip_serializing_if = "TurnFooterConfig::is_default")]
+    pub turn_footer: TurnFooterConfig,
     /// How the shared composer submits follow-ups to a running native session.
     #[serde(skip_serializing_if = "ChatInputSendDuringTurn::is_queue")]
     pub send_during_turn: ChatInputSendDuringTurn,
@@ -609,6 +641,7 @@ impl Default for AppFlowChatConfig {
             last_model_selection: None,
             show_permission_mode_control: default_show_permission_mode_control(),
             auto_show_selection_toolbar: default_auto_show_selection_toolbar(),
+            turn_footer: TurnFooterConfig::default(),
             send_during_turn: ChatInputSendDuringTurn::default(),
             file_link_open_behavior: SessionFileLinkOpenBehavior::default(),
         }
@@ -4392,6 +4425,37 @@ mod tests {
         assert!(global_written["app"]["flow_chat"]
             .get("tool_presentation_mode")
             .is_none());
+    }
+
+    #[test]
+    fn app_flow_chat_turn_footer_defaults_and_round_trips() {
+        use super::{AppFlowChatConfig, GlobalConfig};
+        use serde_json::json;
+
+        let legacy = json!({ "auto_show_selection_toolbar": false });
+        let config: AppFlowChatConfig = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&config).unwrap(), legacy);
+        let mut global = GlobalConfig::default();
+        global.app.flow_chat = config;
+        let defaults = json!({
+            "model": true, "duration": true, "token_usage": true,
+            "ttft": false, "output_rate": false
+        });
+        assert_eq!(
+            global.settings_value().unwrap()["app"]["flow_chat"]["turn_footer"],
+            defaults
+        );
+
+        let partial: AppFlowChatConfig = serde_json::from_value(json!({
+            "turn_footer": { "token_usage": false, "output_rate": true }
+        }))
+        .unwrap();
+        assert!(partial.turn_footer.model && partial.turn_footer.duration);
+        assert!(!partial.turn_footer.token_usage && !partial.turn_footer.ttft);
+        assert!(partial.turn_footer.output_rate);
+        let saved = serde_json::to_value(&partial).unwrap();
+        let restored: AppFlowChatConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.turn_footer, partial.turn_footer);
     }
 
     #[test]
