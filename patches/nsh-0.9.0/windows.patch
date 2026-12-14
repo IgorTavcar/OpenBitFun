@@ -84,3 +84,76 @@
          // Before the key acts: the focus it moves shows (`focus-visible:`).
          surface.control(|c| c.set_input_modality(InputModality::Keyboard));
      }
+--- a/src/text.rs
++++ b/src/text.rs
+@@ -63,12 +63,12 @@ use windows::{
+                 DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
+                 DWRITE_FONT_WEIGHT, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
+                 DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_GRID_FIT_MODE_DEFAULT,
+-                DWRITE_HIT_TEST_METRICS, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES,
+-                DWRITE_INLINE_OBJECT_METRICS, DWRITE_LINE_METRICS,
+-                DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
+-                DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS, DWRITE_PIXEL_GEOMETRY_FLAT,
++                DWRITE_GRID_FIT_MODE_ENABLED, DWRITE_HIT_TEST_METRICS,
++                DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, DWRITE_INLINE_OBJECT_METRICS,
++                DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX,
++                DWRITE_MEASURING_MODE, DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS,
+                 DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+-                DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
++                DWRITE_RENDERING_MODE_ALIASED,
+                 DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+                 DWRITE_TEXT_ALIGNMENT_JUSTIFIED, DWRITE_TEXT_ALIGNMENT_LEADING,
+                 DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
+@@ -3209,23 +3209,29 @@ fn build_rendering_params(monitor: HMONITOR) -> Option<IDWriteRenderingParams> {
+             .cast::<IDWriteRenderingParams1>()
+             .map_or(enhanced_contrast, |p1| p1.GetGrayscaleEnhancedContrast())
+             .max(MIN_TEXT_CONTRAST);
++        let clear_type_level = base.GetClearTypeLevel();
++        let pixel_geometry = base.GetPixelGeometry();
+         let base_mode = base.GetRenderingMode();
+-        let grid_fit_mode = base
++        let grid_fit_mode = match base
+             .cast::<IDWriteRenderingParams2>()
+-            .map_or(DWRITE_GRID_FIT_MODE_DEFAULT, |p2| p2.GetGridFitMode());
++            .map_or(DWRITE_GRID_FIT_MODE_DEFAULT, |p2| p2.GetGridFitMode())
++        {
++            DWRITE_GRID_FIT_MODE_DEFAULT => DWRITE_GRID_FIT_MODE_ENABLED,
++            mode => mode,
++        };
+         let rendering_mode =
+             if base_mode == DWRITE_RENDERING_MODE_ALIASED || !font_smoothing_enabled() {
+                 DWRITE_RENDERING_MODE_ALIASED
+             } else {
+-                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
++                base_mode
+             };
+         let custom = factory
+             .CreateCustomRenderingParams(
+                 gamma,
+                 enhanced_contrast,
+                 grayscale_contrast,
+-                0.0,
+-                DWRITE_PIXEL_GEOMETRY_FLAT,
++                clear_type_level,
++                pixel_geometry,
+                 rendering_mode,
+                 grid_fit_mode,
+             )
+@@ -5681,14 +5687,14 @@ mod tests {
+             assert!(params.GetEnhancedContrast() >= MIN_TEXT_CONTRAST);
+             let p1: IDWriteRenderingParams1 = params.cast().unwrap();
+             assert!(p1.GetGrayscaleEnhancedContrast() >= MIN_TEXT_CONTRAST);
+-            assert_eq!(params.GetPixelGeometry(), DWRITE_PIXEL_GEOMETRY_FLAT);
+-            assert_eq!(params.GetClearTypeLevel(), 0.0);
++            assert_eq!(params.GetPixelGeometry(), base.GetPixelGeometry());
++            assert_eq!(params.GetClearTypeLevel(), base.GetClearTypeLevel());
+             let expected_mode = if base.GetRenderingMode() == DWRITE_RENDERING_MODE_ALIASED
+                 || !font_smoothing_enabled()
+             {
+                 DWRITE_RENDERING_MODE_ALIASED
+             } else {
+-                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
++                base.GetRenderingMode()
+             };
+             assert_eq!(params.GetRenderingMode(), expected_mode);
+         }
