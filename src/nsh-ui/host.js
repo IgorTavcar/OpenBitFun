@@ -1735,6 +1735,7 @@ const DEV_FIXTURES = {
   reveal_session_storage_directory: () => {
     throw new Error("The development host has no file manager");
   },
+  render_session_markdown: args => `# ${payloadOf(args).session_id}\n`,
   export_session_transcript: args => {
     const req = payloadOf(args);
     return {

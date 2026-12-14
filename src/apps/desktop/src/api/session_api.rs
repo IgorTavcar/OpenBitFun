@@ -674,6 +674,31 @@ pub async fn export_session_transcript(
 }
 
 // @backend-command
+pub async fn render_session_markdown(
+    request: LoadPersistedSessionMetadataRequest,
+    runtime: State<'_, DesktopRuntimeContext>,
+) -> Result<String, String> {
+    runtime
+        .session_application()
+        .render_session_markdown(
+            desktop_session_scope(
+                request.workspace_id,
+                request.workspace_path,
+                request.remote_connection_id,
+                request.remote_ssh_host,
+            ),
+            &request.session_id,
+        )
+        .await
+        .map_err(|error| {
+            format!(
+                "Failed to render session Markdown: {}",
+                desktop_session_error(error)
+            )
+        })
+}
+
+// @backend-command
 pub async fn delete_persisted_session(
     request: DeletePersistedSessionRequest,
     runtime: State<'_, DesktopRuntimeContext>,

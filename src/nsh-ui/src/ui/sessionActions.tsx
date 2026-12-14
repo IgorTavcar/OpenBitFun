@@ -12,8 +12,7 @@
 // the machine this window runs on, and says why otherwise.
 
 import { Clipboard, signal, Text, View, type JSX } from "nsh";
-import { revealInExplorer } from "../api";
-import { backendConnection, entryDeviceId, fleetActive, invokeCommand, windowShellId } from "../bridge";
+import { backendConnection, entryDeviceId, fleetActive, invokeCommand, localTextFileExport, windowShellId } from "../bridge";
 import { forgetComposerDraft } from "../composerDraftStore";
 import { controllerPort } from "../controller/controllerPort";
 import { refreshLoadedWorkspacePage } from "../deviceTree";
@@ -173,40 +172,35 @@ async function revealSessionStorage(target: SessionActionTarget): Promise<void> 
   }
 }
 
-/** Writes the session's Markdown transcript on its device; locally reveals it, remotely downloads it here. */
+function sessionMarkdownFileName(target: SessionActionTarget): string {
+  const title = Array.from(target.title || target.sessionId)
+    .map(char => char < " " || '\\/:*?"<>|'.includes(char) ? " " : char)
+    .join("").replace(/\s+/g, " ").trim();
+  const stem = Array.from(title || "session").slice(0, 60).join("").trimEnd();
+  const stamp = new Date().toISOString().slice(0, 19).replace("T", "_").replace(/:/g, "-");
+  return `${stem}_${stamp}.md`;
+}
+
+/** The owning runtime renders the conversation. Only this controller saves it. */
 async function exportSessionMarkdown(target: SessionActionTarget): Promise<void> {
   try {
-    const route = routeOptions(target);
-    const exported = await invokeCommand<{ transcriptPath?: string; transcript_path?: string }>(
-      "export_session_transcript",
-      { session_id: target.sessionId, workspace_id: target.workspaceId, tools: true },
-      route,
+    const exporter = localTextFileExport();
+    if (!exporter) throw new Error(tr("error.unsupported"));
+    const text = await invokeCommand<string>(
+      "render_session_markdown",
+      { session_id: target.sessionId, workspace_id: target.workspaceId },
+      routeOptions(target),
     );
-    const path = exported?.transcriptPath ?? exported?.transcript_path ?? "";
-    if (path && sessionIsOnThisMachine(target)) {
+    const fileName = sessionMarkdownFileName(target);
+    const outcome = await exporter.run({
+      title: tr("shell.session.exportMarkdown"), fileName, text, mimeType: "text/markdown",
+    });
+    if (outcome === "cancelled") return;
+    if (outcome === "started") {
+      pushToast(tr("files.downloadStarted", { name: fileName }), "info");
+    } else {
       pushToast(tr("shell.session.exported", { title: target.title }), "success");
-      await revealInExplorer(path, target.workspaceId).catch(() => undefined);
-      return;
     }
-    if (path) {
-      const { downloadHostFileToController } = await import("../fileStore");
-      const delivered = await downloadHostFileToController(path, route);
-      if (delivered?.savedPath) {
-        pushToast(tr("files.downloadSaved", { path: delivered.savedPath }), "success");
-        return;
-      }
-      if (delivered?.mode === "save") {
-        pushToast(tr("files.downloadStarted", { name: delivered.fileName }), "info");
-        return;
-      }
-      if (delivered?.mode === "share") {
-        pushToast(tr("shell.session.exported", { title: target.title }), "success");
-        return;
-      }
-      pushToast(tr("shell.session.exportedAt", { title: target.title, path }), "success");
-      return;
-    }
-    pushToast(tr("shell.session.exported", { title: target.title }), "success");
   } catch (error) {
     pushToast(tr("shell.session.exportFailed", { error: errorText(error) }), "error");
   }

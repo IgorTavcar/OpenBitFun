@@ -1233,6 +1233,22 @@ pub(crate) async fn update_session_title(
     Ok(json!(trimmed_title))
 }
 
+pub(crate) async fn render_session_markdown(
+    state: &PeerHostState,
+    args: &Value,
+) -> Result<Value, String> {
+    let request = request_value(args);
+    let session_id = validated_session_id(request)?;
+    ensure_session_workspace_runtime_ownership(state, request).await?;
+    let storage_path = resolved_session_storage_path(state, request).await?;
+    state
+        .compatibility
+        .render_persisted_session_markdown(&storage_path, &session_id)
+        .await
+        .map(Value::String)
+        .map_err(|error| peer_core_session_error("Failed to render session Markdown", error))
+}
+
 pub(crate) async fn export_session_transcript(
     state: &PeerHostState,
     args: &Value,

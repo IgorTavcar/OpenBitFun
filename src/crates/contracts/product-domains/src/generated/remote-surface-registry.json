@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "digest": "fnv1a64:79a6795717947e8e",
+  "digest": "fnv1a64:95b4406eb97ddfb6",
   "capabilities": {
     "ids": [
       "model_routing_v1",
@@ -6653,6 +6653,17 @@
       }
     },
     {
+      "id": "render_session_markdown",
+      "surface": "tauri_command",
+      "remoteWorkspace": "RemoteRouted",
+      "peer": {
+        "kind": "proxied"
+      },
+      "cliPeer": {
+        "kind": "handled"
+      }
+    },
+    {
       "id": "reorder_opened_workspaces",
       "surface": "tauri_command",
       "remoteWorkspace": "WorkspaceAgnostic",
@@ -12697,6 +12708,14 @@
         "kind": "by_owner",
         "entity": "workspace",
         "path": "request.workspaceId"
+      }
+    },
+    {
+      "id": "render_session_markdown",
+      "route": {
+        "kind": "by_owner",
+        "entity": "session",
+        "path": "request.session_id"
       }
     },
     {
