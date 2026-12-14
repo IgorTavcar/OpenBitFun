@@ -1121,6 +1121,7 @@ export function SpacesScene(props: { embedded?: boolean }) {
           onTouchStart={stopRestoringCatalog}
           onKeyDown={stopRestoringCatalog}
           onScrollDragStart={stopRestoringCatalog}
+          scrollEventThrottle={64}
           onScroll={event => {
             if (appliedOffset !== null && Math.abs(event.offset.y - appliedOffset) < 1) stopRestoringCatalog();
             if (!installedDetail() && !marketDetailTarget() && restoreOffset === null) {

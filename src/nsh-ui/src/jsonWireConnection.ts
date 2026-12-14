@@ -224,7 +224,23 @@ export function createJsonWireConnection(
         }
         return;
       }
+      const deliverStarted = typeof performance !== "undefined" ? performance.now() : Date.now();
       deliver(batch);
+      const deliverElapsed = (typeof performance !== "undefined" ? performance.now() : Date.now()) - deliverStarted;
+      // Yield back to the display frame loop after heavy batches so sustained
+      // backend event bursts cannot starve 120Hz scrolling or animations.
+      if (!closed && (deliverElapsed >= 4 || batch.length >= 64) && typeof requestAnimationFrame === "function") {
+        await new Promise<void>(resolve => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+          requestAnimationFrame(finish);
+          setTimeout(finish, 16);
+        });
+      }
     }
     polling = false;
   }

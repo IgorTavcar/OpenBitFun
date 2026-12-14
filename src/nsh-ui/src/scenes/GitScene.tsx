@@ -2328,24 +2328,51 @@ function HistoryView(props: { compact?: boolean; stacked?: boolean }) {
           </View>
         </If>
 
-        <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }} contentStyle={{ paddingVertical: space.xs, paddingBottom: space.lg }}>
-          <If when={gitCommits().length === 0}>
-            <View style={{ padding: space.xl }}>
-              <EmptyStateCard icon="history" title={tr("git.noCommitsTitle")} subtitle={tr("git.noCommitsSubtitle")} />
+        <If
+          when={filteredCommits().length > 0}
+          else={
+            <View style={{ flex: 1, minHeight: 0, paddingVertical: space.xs, paddingBottom: space.lg }}>
+              <If when={gitCommits().length === 0}>
+                <View style={{ padding: space.xl }}>
+                  <EmptyStateCard icon="history" title={tr("git.noCommitsTitle")} subtitle={tr("git.noCommitsSubtitle")} />
+                </View>
+              </If>
+              <If when={gitCommits().length > 0}>
+                <Text
+                  style={{
+                    padding: space.lg,
+                    ...textStyle("caption", { color: palette().textMuted }),
+                    textAlign: "center",
+                  }}
+                >
+                  {tr("git.noHistoryMatches")}
+                </Text>
+              </If>
             </View>
-          </If>
-          <If when={gitCommits().length > 0 && filteredCommits().length === 0}>
-            <Text
-              style={{
-                padding: space.lg,
-                ...textStyle("caption", { color: palette().textMuted }),
-                textAlign: "center",
-              }}
-            >
-              {tr("git.noHistoryMatches")}
-            </Text>
-          </If>
-          <Each of={filteredCommits()} key={commit => commit.hash || commit.shortHash}>
+          }
+        >
+          <List<GitCommitRow>
+            smoothWheel
+            style={{ flex: 1, minHeight: 0 }}
+            contentStyle={{ paddingVertical: space.xs, paddingBottom: space.lg }}
+            each={filteredCommits()}
+            keyExtractor={commit => commit.hash || commit.shortHash}
+            estimatedItemSize={compactLayout() ? WORKBENCH_TOUCH_MIN : HISTORY_ROW_HEIGHT}
+            footer={
+              <If when={gitHistoryHasMore() && !historyFilter().trim()}>
+                <View style={{ alignItems: "center", paddingTop: space.sm }}>
+                  <Button
+                    label={gitHistoryLoadingMore() ? tr("common.loading") : tr("git.loadMoreCommits")}
+                    size="xs"
+                    variant="ghost"
+                    loading={gitHistoryLoadingMore()}
+                    accessibilityLabel="git-history-load-more"
+                    onPress={() => void loadMoreGitHistory()}
+                  />
+                </View>
+              </If>
+            }
+          >
             {(commit, index) => (
               <HistoryRow
                 commit={commit()}
@@ -2357,20 +2384,8 @@ function HistoryView(props: { compact?: boolean; stacked?: boolean }) {
                 paneWidth={listPaneWidth()}
               />
             )}
-          </Each>
-          <If when={gitHistoryHasMore() && !historyFilter().trim()}>
-            <View style={{ alignItems: "center", paddingTop: space.sm }}>
-              <Button
-                label={gitHistoryLoadingMore() ? tr("common.loading") : tr("git.loadMoreCommits")}
-                size="xs"
-                variant="ghost"
-                loading={gitHistoryLoadingMore()}
-                accessibilityLabel="git-history-load-more"
-                onPress={() => void loadMoreGitHistory()}
-              />
-            </View>
-          </If>
-        </Scroll>
+          </List>
+        </If>
       </View>
       </If>
       <If when={sideBySide()}>

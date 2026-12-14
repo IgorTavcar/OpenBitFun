@@ -1,4 +1,4 @@
-import { reduceMotion, signal, View, type JSX, type StyleProp, type TextStyle, type ViewProps, type ViewRef, type ViewStyle } from "nsh";
+import { effect, reduceMotion, signal, untracked, View, type JSX, type StyleProp, type TextStyle, type ViewProps, type ViewRef, type ViewStyle } from "nsh";
 import { focusPaint, ink, sizeToken, space, TextLabel, token, useAppearance, type Tone } from "./appearance";
 import { Icon, type LibraryIconName } from "./icon";
 import { MOTION_DURATION, paintTransition, tactileActiveStyle } from "./motion";
@@ -72,9 +72,24 @@ export function SegmentedControl<T extends string>(props: {
     const value = selection();
     return !pills() && !props.wrap && value !== undefined ? frames()[value] : undefined;
   };
+  let lastAnimatedSelection = untracked(selection);
+  const triggerThumbSpring = () => {
+    if (untracked(frame) && !reduceMotion()) {
+      pointer()?.animateLayout({ type: "spring", stiffness: 520, damping: 44 });
+    }
+  };
+  // Animate controlled external `props.value` updates as smoothly as pointer presses.
+  effect(() => {
+    const next = selection();
+    if (next !== lastAnimatedSelection) {
+      lastAnimatedSelection = next;
+      triggerThumbSpring();
+    }
+  });
   const select = (value: T) => {
     if (value === selection()) return;
-    if (frame() && !reduceMotion()) pointer()?.animateLayout({ type: "spring", stiffness: 520, damping: 44 });
+    lastAnimatedSelection = value;
+    triggerThumbSpring();
     if (props.value === undefined) internal.set(value);
     props.onValueChange?.(value);
   };

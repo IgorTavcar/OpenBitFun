@@ -1,4 +1,4 @@
-import { Canvas, computed, Image, Path2D, Text, context, type ImageProps, type JSX, type StyleProp, type TextStyle, type ViewStyle } from "nsh";
+import { computed, Image, Text, context, type ImageProps, type JSX, type StyleProp, type TextStyle, type ViewStyle } from "nsh";
 import { iconSource, type LibraryIconName } from "./iconArtwork";
 
 export interface UiAppearance {
@@ -103,14 +103,18 @@ export function TextLabel(props: {
 
 export type GlyphArtwork = readonly string[] | LibraryIconName;
 
-const paths = new Map<string, Path2D>();
+const pathSources = new Map<string, string>();
 
-function geometry(source: string): Path2D {
-  const existing = paths.get(source);
-  if (existing) return existing;
-  const path = new Path2D(source);
-  paths.set(source, path);
-  return path;
+function pathsSource(paths: readonly string[], strokeWidth: number): string {
+  const width = Number.isFinite(strokeWidth) && strokeWidth > 0 ? strokeWidth : 2;
+  const key = `${width}:${paths.join("|")}`;
+  const cached = pathSources.get(key);
+  if (cached) return cached;
+  const shapes = paths.map(path => `<path d="${path}"/>`).join("");
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${width}" stroke-linecap="round" stroke-linejoin="round">${shapes}</svg>`;
+  const url = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+  pathSources.set(key, url);
+  return url;
 }
 
 export function Glyph(props: {
@@ -121,21 +125,9 @@ export function Glyph(props: {
   width?: number;
 }) {
   const color = computed(() => props.color ?? token(ink[props.tone ?? "default"]));
-  return <If when={typeof props.paths === "string"} else={
-    <Canvas accessibilityElementsHidden style={{ width: props.size, height: props.size, flexShrink: 0, pointerEvents: "none" }}
-      draw={(ctx, size) => {
-        const scale = Math.min(size.width, size.height) / 24;
-        ctx.scale(scale, scale);
-        ctx.strokeStyle = color();
-        ctx.lineWidth = props.width ?? 2;
-        ctx.lineCap = "round";
-        ctx.lineJoin = "round";
-        if (typeof props.paths !== "string") {
-          for (const path of props.paths) ctx.stroke(geometry(path));
-        }
-      }} />
-  }>
-    <Image accessibilityElementsHidden src={iconSource(props.paths as LibraryIconName, props.width)}
-      style={{ width: props.size, height: props.size, flexShrink: 0, objectFit: "contain", tintColor: color(), pointerEvents: "none" }} />
-  </If>;
+  const src = () => typeof props.paths === "string"
+    ? iconSource(props.paths as LibraryIconName, props.width)
+    : pathsSource(props.paths, props.width ?? 2);
+  return <Image accessibilityElementsHidden src={src()}
+    style={{ width: props.size, height: props.size, flexShrink: 0, objectFit: "contain", tintColor: color(), pointerEvents: "none" }} />;
 }

@@ -393,9 +393,11 @@ export function PetWindowContent(props: PetWindowContentProps) {
           smoothWheel
           wheelLineHeight={wheelLineHeight}
           scrollbar={false}
+          scrollEventThrottle={16}
           scrollable={bubbles().length > MAX_PET_BUBBLES}
           onScroll={event => {
-            scrollOffsetY.set(event.offset.y);
+            const next = Math.round(event.offset.y);
+            if (next !== untracked(scrollOffsetY)) scrollOffsetY.set(next);
           }}
           style={{
             width: PET_BUBBLE_MAX_WIDTH,

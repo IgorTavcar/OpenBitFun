@@ -503,7 +503,7 @@ export function Spinner(props: SpinnerProps) {
         flexShrink: 0,
         alignItems: "center",
         justifyContent: "center",
-        animationName: "spin",
+        animationName: lifecycle() === "background" || motionReduced() ? "none" : "spin",
         animationDuration: MOTION_DURATION.loop,
         animationTimingFunction: "linear",
         animationIterationCount: "infinite",
@@ -779,11 +779,10 @@ export function ActiveFlowText(props: {
 }
 
 /**
- * Crisp left-to-right travelling specular glint across short active status labels
- * (e.g. "Running", "Spawning", "运行中"). Driven by a single UI-thread AnimatedValue
- * per label with per-glyph GPU opacity interpolation so it stays razor-sharp across
- * all Light & Dark themes and native/web targets, collapsing to a single static
- * `<Text>` when inactive, reduced-motion, backgrounded, or under headless tests.
+ * Lightweight UI-thread luminous flow for short active status labels
+ * (e.g. "Running", "Spawning", "运行中"). Uses a single `<Text>` node with a
+ * single GPU opacity pulse (preserving kerning, ligatures, and complex scripts
+ * instead of splitting text into per-character `<Text>` nodes).
  */
 export function GlintFlowText(props: {
   active: boolean | (() => boolean);
@@ -831,63 +830,53 @@ export function GlintFlowText(props: {
   });
 
   const resolvedText = computed(() => (typeof props.text === "function" ? props.text() : props.text));
-  const glyphs = computed(() => Array.from(resolvedText()).map((ch, idx) => ({ key: `${idx}:${ch}`, ch, idx })));
-
-  const glyphOpacity = (idx: number, total: number, light: boolean): AnimatedNode => {
-    const center = 0.14 + (total <= 1 ? 0.5 : idx / (total - 1)) * 0.54;
-    const width = total <= 4 ? 0.19 : 0.135;
-    if (light) {
-      const a = Math.max(0.001, center - width * 1.35);
-      const b = Math.max(a + 0.002, center - width * 0.55);
-      const c = Math.max(b + 0.002, center);
-      const d = Math.min(0.996, Math.max(c + 0.002, center + width * 0.55));
-      const e = Math.min(0.999, Math.max(d + 0.002, center + width * 1.35));
-      return sweep.interpolate({
-        inputRange: [0, a, b, c, d, e, 1],
-        outputRange: [0.54, 0.54, 0.18, 0.98, 0.18, 0.54, 0.54],
-      });
-    }
-    const a = Math.max(0.001, center - width);
-    const b = Math.max(a + 0.002, center);
-    const c = Math.min(0.999, Math.max(b + 0.002, center + width));
-    return sweep.interpolate({
-      inputRange: [0, a, b, c, 1],
-      outputRange: [0.42, 0.42, 1, 0.42, 0.42],
-    });
-  };
+  const breathOpacity = sweep.interpolate({
+    inputRange: [0, 0.45, 0.55, 1],
+    outputRange: [0.56, 1, 1, 0.56],
+  });
 
   return (
-    <If
-      when={animated()}
-      else={
-        <Text style={[props.style, { color: palette().textMuted }]}>
-          {resolvedText()}
-        </Text>
-      }
+    <Text
+      style={[
+        props.style,
+        {
+          color: animated() ? palette().text : palette().textMuted,
+          opacity: animated() ? breathOpacity : 1,
+        },
+      ]}
     >
-      <View
-        accessibilityLabel={resolvedText()}
-        style={{ flexDirection: "row", alignItems: "center", flexShrink: 0 }}
-      >
-        <Each of={glyphs()} key={item => item.key}>
-          {item => (
-            <Text
-              accessibilityElementsHidden
-              style={[
-                props.style,
-                {
-                  color: palette().text,
-                  opacity: glyphOpacity(item().idx, glyphs().length, isLightAppearance()),
-                },
-              ]}
-            >
-              {item().ch}
-            </Text>
-          )}
-        </Each>
-      </View>
-    </If>
+      {resolvedText()}
+    </Text>
   );
+}
+
+/** Single shared 1 Hz clock signal for all live elapsed-duration captions. */
+const sharedSecondNow = signal(Date.now());
+let secondClockSubscribers = 0;
+let secondClockTimer: ReturnType<typeof setInterval> | null = null;
+
+function stopSharedSecondClock(): void {
+  if (secondClockTimer !== null) {
+    clearInterval(secondClockTimer);
+    secondClockTimer = null;
+  }
+}
+
+function syncSharedSecondClock(): void {
+  if (secondClockSubscribers <= 0 || lifecycle() === "background") {
+    stopSharedSecondClock();
+    return;
+  }
+  if (secondClockTimer === null) {
+    sharedSecondNow.set(Date.now());
+    secondClockTimer = setInterval(() => {
+      if (secondClockSubscribers <= 0 || lifecycle() === "background") {
+        stopSharedSecondClock();
+        return;
+      }
+      sharedSecondNow.set(Date.now());
+    }, 1000);
+  }
 }
 
 /**
@@ -906,33 +895,33 @@ export function ElapsedDurationText(props: {
     const reported = props.startedAt?.();
     return typeof reported === "number" && reported > 0 ? reported : mountedAt;
   };
-  const elapsedSec = signal(Math.max(0, Math.floor((Date.now() - originMs()) / 1000)));
-  let timer: ReturnType<typeof setInterval> | null = null;
-  const stopTimer = () => {
-    if (timer !== null) {
-      clearInterval(timer);
-      timer = null;
-    }
+  let subscribed = false;
+  const release = () => {
+    if (!subscribed) return;
+    subscribed = false;
+    secondClockSubscribers = Math.max(0, secondClockSubscribers - 1);
+    syncSharedSecondClock();
   };
   effect(() => {
-    const running = props.active ? props.active() : true;
+    const running = (props.active ? props.active() : true) && lifecycle() !== "background";
     if (!running) {
-      stopTimer();
+      release();
       return;
     }
-    elapsedSec.set(Math.max(0, Math.floor((Date.now() - originMs()) / 1000)));
-    if (timer === null) {
-      timer = setInterval(() => {
-        elapsedSec.set(Math.max(0, Math.floor((Date.now() - originMs()) / 1000)));
-      }, 1000);
+    if (!subscribed) {
+      subscribed = true;
+      secondClockSubscribers += 1;
+      syncSharedSecondClock();
     }
   });
-  cleanup(stopTimer);
+  cleanup(release);
 
   const visibleText = computed(() => {
     const running = props.active ? props.active() : true;
-    if (!running || elapsedSec() < minSeconds) return "";
-    const formatted = formatDuration(elapsedSec() * 1000);
+    if (!running) return "";
+    const elapsedSec = Math.max(0, Math.floor((sharedSecondNow() - originMs()) / 1000));
+    if (elapsedSec < minSeconds) return "";
+    const formatted = formatDuration(elapsedSec * 1000);
     return formatted ? `${props.prefix ?? ""}${formatted}` : "";
   });
 

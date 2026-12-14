@@ -47,6 +47,7 @@ import {
   palette,
   radii,
   space,
+  springs,
   surfaceFocusColor,
   surfaceWorkingColor,
   textLineHeight,
@@ -557,7 +558,11 @@ export function ToggleSwitch(props: ToggleSwitchProps) {
       thumbColor={thumbColor()}
       style={pressTransition(MOTION_DURATION.fast)}
       trackStyle={paintTransition(MOTION_DURATION.fast)}
-      thumbStyle={{ transitionProperty: "transform", transitionDuration: MOTION_DURATION.fast, transitionTimingFunction: MOTION_EASE_STANDARD }}
+      thumbStyle={{
+        transitionProperty: motionReduced() ? "none" : "transform",
+        transitionDuration: motionReduced() ? 0 : MOTION_DURATION.base,
+        transitionTimingFunction: springs.toggle,
+      }}
       labelStyle={textStyle("label")}
       focusVisibleStyle={focusRingStyle()}
       disabledOpacity={disabledOpacity()}

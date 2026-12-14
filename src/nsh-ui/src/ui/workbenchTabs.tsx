@@ -363,6 +363,7 @@ export function WorkbenchTabs(props: { onNewSession?: () => void } = {}) {
     >
       {scrollButton("left")}
       <Scroll testID="workbench-tab-scroll" horizontal smoothWheel scrollbar={false}
+        scrollEventThrottle={16}
         ref={node => { scrollRef.set(node); }}
         onLayout={event => {
           const next = event.bounds.size;
@@ -371,7 +372,10 @@ export function WorkbenchTabs(props: { onNewSession?: () => void } = {}) {
             viewport.set(next);
           }
         }}
-        onScroll={event => scrollOffset.set(Math.max(0, event.offset.x))}
+        onScroll={event => {
+          const next = Math.max(0, Math.round(event.offset.x));
+          if (next !== untracked(scrollOffset)) scrollOffset.set(next);
+        }}
         style={{ minWidth: 0, flexShrink: 1, alignSelf: "stretch" }}
         contentStyle={{ flexDirection: "row", alignItems: "center" }}>
         <View style={{ flexDirection: "row", flexShrink: 0, paddingHorizontal: space.xs }}>

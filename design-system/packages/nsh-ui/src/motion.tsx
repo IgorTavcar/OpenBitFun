@@ -134,11 +134,24 @@ export function createPopupFade(
     const reduced = motionReduced();
     const enterMs = typeof enterDuration === "function" ? enterDuration() : enterDuration;
     const exitMs = typeof exitDuration === "function" ? exitDuration() : exitDuration;
-    const fade = Animated.timing(fadeValue(), {
-      toValue: opening ? 1 : 0,
-      duration: reduced ? REDUCED_MOTION_FADE_MS : opening ? enterMs : exitMs,
-      easing: reduced ? MOTION_EASE_STANDARD_BEZIER : easing,
-    });
+    const fade = reduced
+      ? Animated.timing(fadeValue(), {
+          toValue: opening ? 1 : 0,
+          duration: REDUCED_MOTION_FADE_MS,
+          easing: MOTION_EASE_STANDARD_BEZIER,
+        })
+      : !opening || enterMs === 0 || exitMs === 0
+        ? Animated.timing(fadeValue(), {
+            toValue: opening ? 1 : 0,
+            duration: opening ? enterMs : exitMs,
+            easing,
+          })
+        : Animated.spring(fadeValue(), {
+            toValue: 1,
+            stiffness: 1600,
+            damping: 76,
+            mass: 1,
+          });
     void fade.start(({ finished }) => {
       if (finished && !opening && !isOpen()) present.set(false);
     });
@@ -187,12 +200,16 @@ export function popupMenuTransform(
  * Tracks hover and keyboard focus via GPU `translateY` (`ease-out`) so the
  * highlight glides fluidly between rows instead of snapping row-by-row.
  */
+const ROW_SPRING_UNIT_PX = 200;
+
 export function SlidingRowHighlight(props: {
   activeRect: () => { y: number; height: number } | null;
   backgroundColor: () => string;
   radius?: number;
   instant?: boolean;
 }) {
+  // Store Y in 200px units so NSH's fixed 0.001 rest threshold lands at 0.2px
+  // instead of burning ~60 invisible frames chasing 0.001px on every hover move.
   const pillY = createAnimatedValue(0);
   const pillOpacity = createAnimatedValue(0);
   const pillHeight = signal(0);
@@ -228,7 +245,7 @@ export function SlidingRowHighlight(props: {
     if (!hadVisible || instant) {
       activeMove?.stop();
       activeFade?.stop();
-      pillY.set(rect.y);
+      pillY.set(rect.y / ROW_SPRING_UNIT_PX);
       pillHeight.set(rect.height);
       pillOpacity.set(1);
       hadVisible = true;
@@ -236,17 +253,19 @@ export function SlidingRowHighlight(props: {
     }
 
     activeMove?.stop();
-    activeMove = Animated.timing(pillY, {
-      toValue: rect.y,
-      duration: 90,
-      easing: MOTION_EASE_STANDARD_BEZIER,
+    activeMove = Animated.spring(pillY, {
+      toValue: rect.y / ROW_SPRING_UNIT_PX,
+      stiffness: 2000,
+      damping: 86,
+      mass: 1,
     });
     void activeMove.start();
 
     if (untracked(pillHeight) !== rect.height) {
       pillRef()?.animateLayout({
-        type: "easeInEaseOut",
-        duration: 90,
+        type: "spring",
+        stiffness: 2000,
+        damping: 86,
       });
       pillHeight.set(rect.height);
     }
@@ -270,7 +289,7 @@ export function SlidingRowHighlight(props: {
         borderCurve: "continuous",
         backgroundColor: props.backgroundColor(),
         opacity: pillOpacity,
-        transform: [{ translateY: pillY }],
+        transform: [{ translateY: pillY.mul(ROW_SPRING_UNIT_PX) }],
         pointerEvents: "none",
         ...paintTransition(115),
       }}

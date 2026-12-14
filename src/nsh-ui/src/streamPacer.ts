@@ -196,13 +196,13 @@ export interface StreamPacerProfile {
 }
 
 export const ANSWER_PACER_PROFILE: Readonly<StreamPacerProfile> = Object.freeze({
-  minUnitsPerSec: 112,
-  drainHorizonSec: 0.18,
+  minUnitsPerSec: 128,
+  drainHorizonSec: 0.16,
   softMaxUnitsPerSec: 680,
   hardMaxUnitsPerSec: 2800,
   heavyBacklogUnits: 280,
-  tauUpMs: 65,
-  tauDownMs: 180,
+  tauUpMs: 60,
+  tauDownMs: 170,
   idleDecayTauMs: 360,
   carryRetentionMs: 220,
   maxUnitsPerFrameNormal: 12,

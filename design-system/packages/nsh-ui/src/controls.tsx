@@ -79,7 +79,8 @@ export function Button(props: PressProps & {
   const hovered = signal(false);
   const paint = computed(() => textButtonPaint(variant(), props.tone === "danger",
     Boolean(props.disabled || (props.loading && !fieldSave())), Boolean(props.selected)));
-  const highlightsLabel = () => !disabled() && (hovered() || props.previewState === "hover");
+  const needsHoverJs = () => isText() || Boolean(paint().hoverContent);
+  const highlightsLabel = () => !disabled() && ((needsHoverJs() && hovered()) || props.previewState === "hover");
   const color = () => (highlightsLabel() ? paint().hoverContent : undefined) ?? paint().content;
   const basePaint = () => paint()[disabled() ? "resting" : props.previewState ?? "resting"];
   const padding = () => fieldSave() || quiet() ? space(3)
@@ -99,7 +100,8 @@ export function Button(props: PressProps & {
     tooltip={props.tooltip} hitSlop={props.hitSlop} selected={props.selected}
     accessibilityState={{ pressed: props.selected, expanded: props.expanded }} disabled={disabled()} focusable={props.focusable}
     busy={props.busy || props.loading} onPress={props.onPress} onPressDown={props.onPressDown} onPressUp={props.onPressUp}
-    onMouseEnter={() => hovered.set(true)} onMouseLeave={() => hovered.set(false)}
+    onMouseEnter={needsHoverJs() ? (() => hovered.set(true)) : undefined}
+    onMouseLeave={needsHoverJs() ? (() => hovered.set(false)) : undefined}
     focusVisibleStyle={focusPaint()} disabledStyle={props.disabledStyle}
     style={[{
       boxSizing: "border-box", width: props.fullWidth ? "100%" : "fit-content", maxWidth: "100%",
@@ -176,14 +178,16 @@ export function IconButton(props: PressProps & {
   const disabled = () => Boolean(props.disabled || props.loading);
   const hovered = signal(false);
   const paint = computed(() => iconButtonPaint(props.variant, props.tone === "danger", disabled(), Boolean(props.selected)));
+  const needsHoverJs = () => Boolean(paint().hoverContent);
   const radius = () => sizeToken(props.shape === "circle" ? "radius.pill" : level() === "xs" ? "radius.sm" : "radius.md");
   const color = () => (!disabled() ? props.iconColor : undefined) ??
-    (hovered() ? paint().hoverContent : undefined) ?? paint().content;
+    (needsHoverJs() && hovered() ? paint().hoverContent : undefined) ?? paint().content;
   return <NativeButton ref={node => props.buttonRef?.(node)} testID={props.testID} accessibilityLabel={props.accessibilityLabel ?? props.label}
     tooltip={props.tooltip} hitSlop={props.hitSlop} selected={props.selected}
     accessibilityState={{ selected: props.selected, expanded: props.expanded }} disabled={disabled()} focusable={props.focusable}
     busy={props.loading} onPress={props.onPress}
-    onMouseEnter={() => hovered.set(true)} onMouseLeave={() => hovered.set(false)}
+    onMouseEnter={needsHoverJs() ? (() => hovered.set(true)) : undefined}
+    onMouseLeave={needsHoverJs() ? (() => hovered.set(false)) : undefined}
     focusVisibleStyle={focusPaint()} disabledStyle={props.disabledStyle}
     style={[{ boxSizing: "border-box", width: size(), height: size(), flexShrink: 0, alignItems: "center", justifyContent: "center",
       borderRadius: radius(),

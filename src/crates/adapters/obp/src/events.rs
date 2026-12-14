@@ -17,6 +17,12 @@ pub const DEFAULT_EVENT_REPLAY_CAPACITY: usize = 2_000;
 /// events have been published.
 pub const DEFAULT_EVENT_REPLAY_MAX_BYTES: usize = 16 * 1024 * 1024;
 
+/// Default approximate byte budget for a single delivered event batch so a burst
+/// of large tool outputs or diffs cannot force a multi-megabyte synchronous
+/// `JSON.parse` stall on the frontend's single JS thread. Always admits at least
+/// one event so a single oversized payload still makes progress.
+pub const DEFAULT_EVENT_BATCH_MAX_BYTES: usize = 256 * 1024;
+
 /// Synthetic event delivered to a subscriber whose cursor fell out of the
 /// replay ring. Its payload names the first sequence number that is still
 /// available; the client must re-hydrate the state it derives from events.
@@ -190,11 +196,18 @@ impl EventHub {
         }
         let start = (after + 1).max(oldest);
         let skip = (start - oldest) as usize;
+        let mut batch_bytes = 0usize;
         for entry in inner.ring.iter().skip(skip) {
             if batch.events.len() >= max {
                 break;
             }
+            if !batch.events.is_empty()
+                && batch_bytes.saturating_add(entry.approx_bytes) > DEFAULT_EVENT_BATCH_MAX_BYTES
+            {
+                break;
+            }
             batch.last_seq = entry.event.seq;
+            batch_bytes = batch_bytes.saturating_add(entry.approx_bytes);
             batch.events.push(Arc::clone(&entry.event));
         }
         if batch.last_seq == after {
@@ -346,5 +359,40 @@ mod tests {
         assert_eq!(batch.events.len(), 2);
         assert_eq!(batch.events[1].seq, 2);
         assert_eq!(batch.events[1].event, "huge");
+    }
+
+    #[test]
+    fn events_after_splits_large_payload_bursts_by_byte_budget() {
+        let hub = EventHub::with_limits(32, 4 * 1024 * 1024);
+        let chunk = "z".repeat(160 * 1024);
+        hub.publish("big", Value::from(chunk.clone()));
+        hub.publish("big", Value::from(chunk.clone()));
+        hub.publish("big", Value::from(chunk));
+
+        let first = hub.events_after(0, 32);
+        assert_eq!(first.events.len(), 1);
+        assert_eq!(first.last_seq, 1);
+
+        let second = hub.events_after(first.last_seq, 32);
+        assert_eq!(second.events.len(), 1);
+        assert_eq!(second.last_seq, 2);
+
+        let third = hub.events_after(second.last_seq, 32);
+        assert_eq!(third.events.len(), 1);
+        assert_eq!(third.last_seq, 3);
+    }
+
+    #[test]
+    fn events_after_still_admits_single_event_exceeding_batch_budget() {
+        let hub = EventHub::with_limits(8, 2 * 1024 * 1024);
+        hub.publish(
+            "giant",
+            Value::from("g".repeat(DEFAULT_EVENT_BATCH_MAX_BYTES + 4096)),
+        );
+
+        let batch = hub.events_after(0, 8);
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].event, "giant");
+        assert_eq!(batch.last_seq, 1);
     }
 }

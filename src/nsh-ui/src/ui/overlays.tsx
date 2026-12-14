@@ -90,7 +90,7 @@ export type DropdownMenuProps = Omit<SharedDropdownMenuProps,
 export function DropdownMenu(props: DropdownMenuProps) {
   const nativePresented = signal(false);
   const useNativeSheet = () =>
-    nativeIOSPhone() && !props.items.some(item => item.header || item.confirmDelete || item.keepOpenOnSelect);
+    props.open && nativeIOSPhone() && !props.items.some(item => item.header || item.confirmDelete || item.keepOpenOnSelect);
   effect(() => {
     if (!useNativeSheet() || !props.open || props.anchor == null || nativePresented()) return;
     nativePresented.set(true);
@@ -117,11 +117,12 @@ export interface ContextMenuOverlayProps {
   items: ReadonlyArray<DropdownMenuItem>;
   itemShape?: DropdownMenuProps["itemShape"];
   onClose: () => void;
+  onExitComplete?: () => void;
 }
 
 export function ContextMenuOverlay(props: ContextMenuOverlayProps) {
   return <DropdownMenu open={props.open && props.position !== null} anchor={props.position} items={props.items}
-    itemShape={props.itemShape} maxHeight={400} offset={2} onClose={props.onClose} />;
+    itemShape={props.itemShape} maxHeight={400} offset={2} onClose={props.onClose} onExitComplete={props.onExitComplete} />;
 }
 
 export type SelectDropdownProps<T extends string = string> = Omit<SharedSelectDropdownProps<T>,

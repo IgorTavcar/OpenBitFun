@@ -835,7 +835,9 @@ function DiffBody(props: { call: ToolCallView; kind: ToolKind }) {
               fontSize={textSize(12)}
               lineHeight={lineHeight()}
               onScroll={({ contentSize }) => {
-                if (contentSize.height > 0) contentHeight.set(contentSize.height);
+                if (contentSize.height > 0 && contentSize.height !== untracked(contentHeight)) {
+                  contentHeight.set(contentSize.height);
+                }
               }}
               styles={createDiffViewStyles()}
               annotations={notes().map(note => ({ id: note.id, side: note.side, line: note.end }))}

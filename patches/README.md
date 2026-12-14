@@ -150,9 +150,16 @@ of the visible content and the view keeps moving in the old direction.
   device pixels in `src/view.rs` and `src/render.rs` (matching macOS and Linux
   so Direct2D geometry and DirectWrite grid-fitted glyph baselines move in
   lockstep), paints invalid surfaces directly on `Surface::tick()` (preventing
-  input messages from starving `WM_PAINT`), and routes discrete mouse-wheel
-  notches on non-snapping/non-paging/non-zooming scroll views through
-  `wheel_smooth` (matching Linux).
+  input messages from starving `WM_PAINT`), keeps partial damage tracking active
+  when cached off-screen WebViews hold a `Composition` with no visible portals
+  placed (falling back to a full-frame draw automatically the instant one
+  becomes visible), and routes discrete mouse-wheel notches on
+  non-snapping/non-paging/non-zooming scroll views through `wheel_smooth`
+  (matching Linux).
+- `patches/nsh-0.9.0/linux.patch` aligns GTK4 frame-clock animation ticks with
+  macOS and Windows by routing display-clock frames through
+  `Animator::tick_frame` (first-frame stall compensation) while keeping hidden
+  deadline timers on `Animator::tick`.
 - `patches/nsh-0.9.0/macos.patch` uses the same curve and reversal check for
   notches outside paging, snapping and zooming views. Trackpad and Magic
   Mouse precise-delta gestures keep their native path. It also avoids calling

@@ -731,7 +731,20 @@ function legacyVisualizeDirective(line: string): { path: string; title?: string;
 /** Returns whether a reply contains either the current or legacy figure marker. */
 export function hasVisualizeDirective(text: string): boolean {
   if (!text) return false;
-  return text.includes(VISUALIZE_START) || text.split(/\r?\n/).some(line => Boolean(legacyVisualizeDirective(line)));
+  if (text.includes(VISUALIZE_START)) return true;
+  // Fast reject: legacy directives always carry `visualize` and a `{...}` payload on the same line.
+  let pos = text.indexOf("visualize");
+  if (pos < 0 || !text.includes("{")) return false;
+  while (pos >= 0) {
+    const lineStart = text.lastIndexOf("\n", pos) + 1;
+    const rawLineEnd = text.indexOf("\n", pos);
+    const lineEnd = rawLineEnd < 0 ? text.length : rawLineEnd;
+    const line = text.slice(lineStart, lineEnd);
+    if (line.includes("{") && legacyVisualizeDirective(line)) return true;
+    if (rawLineEnd < 0) break;
+    pos = text.indexOf("visualize", rawLineEnd + 1);
+  }
+  return false;
 }
 
 function slugFromFigurePath(path: string): string {

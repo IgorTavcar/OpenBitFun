@@ -221,3 +221,38 @@
  }
 
  /// Cancels an active input-method composition in the focused input under
+--- a/src/surface.rs
++++ b/src/surface.rs
+@@ -983,7 +983,7 @@ impl Surface {
+             // GDK frame times are microseconds; the animation graph runs on
+             // seconds. Never before a frame a deadline ran meanwhile.
+             let now = clock.frame_time() as f64 / 1_000_000.0;
+-            surface.frame(now.max(surface.last_frame.get()));
++            surface.frame_step(now.max(surface.last_frame.get()), true);
+             if surface.wants_frames() {
+                 glib::ControlFlow::Continue
+             } else {
+@@ -1068,14 +1068,18 @@ impl Surface {
+     /// One frame at `now` (seconds, the frame clock's): the clock's, or
+     /// one a deadline ran without it.
+     fn frame(self: &Rc<Self>, now: f64) {
++        self.frame_step(now, false);
++    }
++
++    fn frame_step(self: &Rc<Self>, now: f64, display_frame: bool) {
+         self.last_frame.set(now);
+         self.frames.set(self.frames.get().wrapping_add(1));
+         if self.anim.borrow().animating() {
+-            // Frame clock frames and deadline runs both step here, so it
+-            // keeps the plain tick, without the first frame's stall
+-            // compensation (`Animator::tick_frame`) the other backends give
+-            // their display frames.
+-            self.anim.borrow_mut().tick(now);
++            if display_frame {
++                self.anim.borrow_mut().tick_frame(now);
++            } else {
++                self.anim.borrow_mut().tick(now);
++            }
+             self.write_animations();
+         }
+         let callbacks = std::mem::take(&mut *self.frame_callbacks.borrow_mut());

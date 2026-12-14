@@ -4,7 +4,7 @@
 // pick a state color of their own. The backend owns every state: these atoms
 // draw the value they are given and derive nothing.
 
-import { Canvas, Text, View, type StyleProp, type ViewStyle } from "nsh";
+import { Text, View, type StyleProp, type ViewStyle } from "nsh";
 import { Haptics, Icon as SystemTabIcon, TabBar as SystemTabBar, type TabIcon } from "nsh/mobile";
 import { nativeIOSPhone } from "./phone/phoneTokens";
 import { UiTheme } from "../../../../design-system/packages/nsh-ui/src/appearance";
@@ -476,7 +476,8 @@ export function PhoneTabBar(props: { tabs: PhoneTab[]; bottomInset?: number }) {
         pointerEvents: "box-none",
         zIndex: 1,
       }}>
-        <Canvas
+        <View
+          accessibilityElementsHidden
           style={{
             position: "absolute",
             top: -space.xxl,
@@ -484,15 +485,7 @@ export function PhoneTabBar(props: { tabs: PhoneTab[]; bottomInset?: number }) {
             right: 0,
             bottom: 0,
             pointerEvents: "none",
-          }}
-          draw={(context, size) => {
-            const canvas = palette().canvas;
-            const fade = context.createLinearGradient(0, 0, 0, size.height);
-            fade.addColorStop(0, `${canvas}00`);
-            fade.addColorStop(0.8, canvas);
-            fade.addColorStop(1, canvas);
-            context.fillStyle = fade;
-            context.fillRect(0, 0, size.width, size.height);
+            backgroundImage: `linear-gradient(to bottom, ${palette().canvas}00 0%, ${palette().canvas} 80%, ${palette().canvas} 100%)`,
           }}
         />
         <SystemTabBar

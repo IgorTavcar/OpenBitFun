@@ -3,7 +3,7 @@
 // a back control) and the quiet toolbar pieces. Every palette / text-size read
 // stays inside JSX bindings because NSH component bodies run once.
 
-import { horizontalSizeClass, signal, Text, untracked, View, type Bounds, type ViewStyle } from "nsh";
+import { computed, horizontalSizeClass, signal, Text, untracked, View, type Bounds, type ViewStyle } from "nsh";
 import { compactLayout, layout, palette, radii, space, textStyle } from "../theme";
 import { Icon } from "./icons";
 import { MOTION_DURATION, pressTransition, tactileActiveStyle } from "./motion";
@@ -68,6 +68,11 @@ export interface SceneWidth {
 export function createSceneWidth(): SceneWidth {
   const width = signal(0);
   const height = signal(0);
+  const stacked = computed(() => {
+    const current = width();
+    if (current > 0) return current < WORKBENCH_STACK_WIDTH;
+    return horizontalSizeClass() === "compact";
+  });
   return {
     onLayout: event => {
       const nextW = Math.round(event.bounds.size.width);
@@ -77,11 +82,7 @@ export function createSceneWidth(): SceneWidth {
     },
     width: () => width(),
     height: () => height(),
-    stacked: () => {
-      const current = width();
-      if (current > 0) return current < WORKBENCH_STACK_WIDTH;
-      return horizontalSizeClass() === "compact";
-    },
+    stacked: () => stacked(),
   };
 }
 

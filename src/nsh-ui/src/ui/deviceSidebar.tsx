@@ -198,7 +198,9 @@ function TreeRow(props: {
   onContextMenuOpenChange?: (open: boolean) => void;
 }) {
   const contextAt = signal<Point | null>(null);
+  const contextMounted = signal(false);
   const setContextAt = (point: Point | null) => {
+    if (point !== null) contextMounted.set(true);
     contextAt.set(point);
     props.onContextMenuOpenChange?.(point !== null);
   };
@@ -224,12 +226,17 @@ function TreeRow(props: {
       >
         {props.children}
       </NavigationItem>
-      <ContextMenuOverlay
-        open={Boolean(props.contextMenuItems && contextAt())}
-        position={contextAt()}
-        items={props.contextMenuItems?.() ?? []}
-        onClose={() => setContextAt(null)}
-      />
+      <If when={Boolean(props.contextMenuItems) && contextMounted()}>
+        <ContextMenuOverlay
+          open={Boolean(props.contextMenuItems && contextAt())}
+          position={contextAt()}
+          items={props.contextMenuItems?.() ?? []}
+          onClose={() => setContextAt(null)}
+          onExitComplete={() => {
+            if (untracked(contextAt) === null) contextMounted.set(false);
+          }}
+        />
+      </If>
     </>
   );
 }
@@ -255,8 +262,10 @@ function RowMenuButton(props: {
   onOpenChange?: (open: boolean) => void;
 }) {
   const open = signal(false);
+  const mounted = signal(false);
   const anchor = signal<ViewRef | null>(null);
   const setOpen = (next: boolean) => {
+    if (next) mounted.set(true);
     open.set(next);
     if (next) props.onOpenChange?.(true);
   };
@@ -269,14 +278,19 @@ function RowMenuButton(props: {
         {label => <Button label={label()} size="xs" variant="ghost" surface="chrome" trailingIcon="chevron-down"
           tooltip={props.tooltip} accessibilityLabel={props.accessibilityLabel} onPress={() => setOpen(!open())} />}
       </If>
-      <DropdownMenu
-        open={open()}
-        anchor={anchor()}
-        align="start"
-        items={props.items()}
-        onClose={() => setOpen(false)}
-        onExitComplete={() => props.onOpenChange?.(false)}
-      />
+      <If when={mounted()}>
+        <DropdownMenu
+          open={open()}
+          anchor={anchor()}
+          align="start"
+          items={props.items()}
+          onClose={() => setOpen(false)}
+          onExitComplete={() => {
+            if (!untracked(open)) mounted.set(false);
+            props.onOpenChange?.(false);
+          }}
+        />
+      </If>
     </View>
   );
 }

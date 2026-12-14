@@ -216,9 +216,58 @@
              };
              draw_view(cx, child, world, place);
          }
+@@ -1938,8 +1943,9 @@
+         .borrow()
+         .as_ref()
+         .is_some_and(|b| b.has_backdrops());
++    let composition_active = composition.is_some() && surface.has_composed();
+     let changed = damage
+-        .filter(|_| composition.is_none() && !backdrops)
++        .filter(|_| !composition_active && !backdrops)
+         .map(|rects| merged(pixel_rects(&rects, scale, size)));
+     // All of it outside the window (an animation scrolled away): the window
+     // already shows this frame, and drawing it whole would cost every frame.
+@@ -1976,6 +1982,25 @@
+         areas.as_deref(),
+         None,
+     );
++    let (drawn, changed, redraw) = match drawn {
++        Ok(drawn) if areas.is_some() && !drawn.composed.is_empty() => {
++            // A previously occluded composed visual (e.g. a cached WebView)
++            // just became visible inside the partial damage rect. Redraw the
++            // frame whole so composition layers stack cleanly above it.
++            let full = draw_into(
++                surface,
++                &gfx,
++                &target,
++                scale,
++                false,
++                composition.as_deref(),
++                None,
++                None,
++            );
++            (full, None, None)
++        }
++        other => (other, changed, redraw),
++    };
+     let painted = started.map(|s| s.elapsed());
+     match drawn {
+         Ok(drawn) => {
 --- a/src/surface.rs
 +++ b/src/surface.rs
-@@ -1677,6 +1677,20 @@
+@@ -1263,6 +1263,11 @@
+     /// The window's composition, if it has web views or composed components.
+     pub(crate) fn composition(&self) -> Option<Rc<crate::compose::Composition>> {
+         self.composition.borrow().upgrade()
+     }
++
++    /// Whether the previous frame placed any composed visuals (e.g. visible WebViews).
++    pub(crate) fn has_composed(&self) -> bool {
++        !self.composed.borrow().is_empty()
++    }
+ 
+     /// The window's composition, made for a web view or a composed component
+@@ -1677,6 +1682,20 @@
      /// One frame of the ticker (`WM_NSH_TICK`).
      pub(crate) fn tick(self: &Rc<Self>) {
          self.frame(true);
