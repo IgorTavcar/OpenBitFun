@@ -157,3 +157,117 @@
              };
              assert_eq!(params.GetRenderingMode(), expected_mode);
          }
+--- a/src/view.rs
++++ b/src/view.rs
+@@ -388,6 +388,33 @@
+         }
+     }
+ 
++    /// Like [`ViewState::child_place`], snapping a non-zoomed scroll view's
++    /// scroll translation (`origin - shift`) to device pixels at `scale`.
++    /// Every child shifts by the same integer number of device pixels so
++    /// Direct2D geometry and DirectWrite grid-fitted glyph baselines move in
++    /// lockstep during smooth scrolling (matching macOS and Linux).
++    pub(crate) fn child_place_snapped(
++        &self,
++        frame: Bounds<Points>,
++        shift: (f32, f32),
++        scale: f32,
++    ) -> Mat4 {
++        let Some(s) = self.scroll.as_ref() else {
++            return self.child_place(frame, shift);
++        };
++        if s.zooms() || s.zoom != 1.0 || !(scale > 0.0 && scale.is_finite()) {
++            return self.child_place(frame, shift);
++        }
++        let o = s.origin();
++        let dx = ((o.x.0 - shift.0) * scale).round() / scale;
++        let dy = ((o.y.0 - shift.1) * scale).round() / scale;
++        let mut x = frame.origin.x.0 - dx;
++        if s.mirrored {
++            x = self.frame.size.width.0 - x - frame.size.width.0;
++        }
++        Mat4::new().translate(x, frame.origin.y.0 - dy)
++    }
++
+     /// The transform from `child`'s coordinates to this view's: its place
+     /// ([`ViewState::child_place`]) and its own transform.
+     pub(crate) fn child_matrix(&self, child: &ViewState) -> Mat4 {
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -1554,6 +1554,7 @@
+ /// Draws the children of `view` (drawn at `world`); each leaves itself
+ /// out when it is out of sight ([`draw_view`]).
+ fn draw_children(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
++    let snap_scroll = world.is_pure_translation();
+     view.with_children(|children| {
+         for child in children {
+             let place = {
+@@ -1567,7 +1568,11 @@
+                     child.forget_painted();
+                     continue;
+                 }
+-                view.state().child_place(s.frame, s.shift)
++                if snap_scroll {
++                    view.state().child_place_snapped(s.frame, s.shift, cx.scale)
++                } else {
++                    view.state().child_place(s.frame, s.shift)
++                }
+             };
+             draw_view(cx, child, world, place);
+         }
+--- a/src/surface.rs
++++ b/src/surface.rs
+@@ -1677,6 +1677,20 @@
+     /// One frame of the ticker (`WM_NSH_TICK`).
+     pub(crate) fn tick(self: &Rc<Self>) {
+         self.frame(true);
++        let hwnd = self.hwnd();
++        if self.invalid.get()
++            && !self.painting.get()
++            && self.mounter.try_borrow().is_ok()
++            && !hwnd.is_invalid()
++            && crate::window::is_paintable(hwnd)
++        {
++            // Paint immediately on the VBlank tick instead of deferring to
++            // lowest-priority `WM_PAINT`, which high-rate input messages can
++            // starve and cause frame-pacing judder during smooth scrolling.
++            // SAFETY: a plain call on a window of this thread.
++            let _ = unsafe { windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None) };
++            self.paint();
++        }
+         if let Some(t) = &*self.ticker.borrow() {
+             if self.wants_frames() && self.composing() {
+                 t.ticked();
+--- a/src/scroll.rs
++++ b/src/scroll.rs
+@@ -566,9 +566,10 @@
+ }
+ 
+ /// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
+-/// each axis: in the view's own lines (`wheelLineHeight`), and gliding on
+-/// a `smoothWheel` view unless the system reduces motion. `None` once it
+-/// glides, else the notch for the platform's own wheel to take.
++/// each axis: in the view's own lines (`wheelLineHeight`), gliding on a
++/// `smoothWheel` view or on discrete whole-notch steps unless the system
++/// reduces motion (matching Linux). `None` once it glides, else the notch
++/// for the platform's own wheel to take.
+ pub(crate) fn wheel_notch(
+     surface: &Rc<Surface>,
+     view: &NshView,
+@@ -578,7 +579,14 @@
+ ) -> Option<(f32, f32)> {
+     let host = Host::new(surface, view);
+     let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
+-    if !surface.environment.get().reduce_motion && shared::smooth_wheel(&host) {
++    let discrete = (line.x.0 > 0.0 && dx.abs() >= line.x.0 * 0.999)
++        || (line.y.0 > 0.0 && dy.abs() >= line.y.0 * 0.999);
++    let can_glide = host
++        .scroll(|s, _| !s.zooms() && !s.behavior.snaps() && !s.behavior.paging)
++        .unwrap_or(false);
++    if !surface.environment.get().reduce_motion
++        && (shared::smooth_wheel(&host) || (discrete && can_glide))
++    {
+         shared::wheel_smooth(&host, d);
+         return None;
+     }

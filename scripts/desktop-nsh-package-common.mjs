@@ -51,7 +51,7 @@ import {
   readNshVersion,
   resolveNshEnvironment,
 } from "./build-desktop-web-ui.mjs";
-import { baseSource, platformSource } from "./nsh-motion-runtime.mjs";
+import { baseSource, coreSource, platformSource } from "./nsh-motion-runtime.mjs";
 import { buildWithCargoInventory, isManagedBuildDirCargo } from "./cargo-build-inventory.mjs";
 import { runGcBestEffort } from "./cargo-target-gc.mjs";
 import { ensureFlashgrepBinary, flashgrepBinaryName } from "./prepare-flashgrep-resource.mjs";
@@ -470,7 +470,7 @@ export function buildDesktopCargo({ runner = false, profile, target, devServer =
   if (runner) {
     const os = target || process.platform;
     const platform = os.includes("darwin") ? "macos" : os.includes("win") ? "windows" : "linux";
-    args.push("--config", `paths = ${JSON.stringify([baseSource(env), platformSource(platform, env)])}`);
+    args.push("--config", `paths = ${JSON.stringify([coreSource(env), baseSource(env), platformSource(platform, env)])}`);
   }
   return buildWithCargoInventory(args, {
     cwd: root, env, profileDir: cargoOutDir({ profileDir, target }, outEnv),

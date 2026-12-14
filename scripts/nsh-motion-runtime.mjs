@@ -19,6 +19,7 @@ const version = NSH_VERSION.slice(1);
 const patches = path.join(root, 'patches', `nsh-${version}`);
 const cache = path.join(root, 'target', 'nsh-runtime', version);
 const checksum = {
+  core: 'd347b52ef47ca3de1bbc95f616f3409116e7bc710b8ad2bd2f6865f7e12d599f',
   base: '4f3ae811d476a63b86f9f72e9faeb79fb5142905aa56fc1a1226dc3cacb9225f',
   macos: 'c227159a9ceec5acacb2e15b47e7dd87a8aa16650d73587be4f987dbaa2c8203',
   windows: 'cc4854f4c7d23fa6d0633adafcb60abbeeb3c626470ae142f008a3dc2018c999',
@@ -90,6 +91,12 @@ export function platformSource(platform, env = process.env) {
   return crateSource(`nsh-platform-${platform}`, checksum[platform], [path.join(patches, platform + '.patch')], env);
 }
 
+// Shared scroll-physics fixes (`wheel_glide` ease-out curve and stall-free
+// wheel settle) apply to every native desktop and mobile runner.
+export function coreSource(env = process.env) {
+  return crateSource('nsh-core', checksum.core, [path.join(patches, 'core.patch')], env);
+}
+
 // Only the desktop runner needs scheme-scoped TextView menu items.
 export function baseSource(env = process.env) {
   return crateSource('nsh-base', checksum.base, [path.join(patches, 'base.patch')], env);
@@ -152,7 +159,7 @@ function mobileCargoEnv(env, paths) {
 }
 
 export function iosRuntimeEnv(env) {
-  return mobileCargoEnv(env, [platformSource('ios', env)]);
+  return mobileCargoEnv(env, [coreSource(env), platformSource('ios', env)]);
 }
 
 // The HarmonyOS adapter is a separately locked NSH module. Give this build
@@ -212,7 +219,7 @@ export function androidRuntimeEnv(env) {
     }
     for (const file of ['classes', 'classes.jar', 'classes.dex', 'sources.txt']) rmSync(path.join(stage, file), { recursive: true });
   });
-  return mobileCargoEnv({ ...env, NSH_RUNTIME: runtime }, [source]);
+  return mobileCargoEnv({ ...env, NSH_RUNTIME: runtime }, [coreSource(env), source]);
 }
 
 export function runtimeEnv(target, env, development = false) {

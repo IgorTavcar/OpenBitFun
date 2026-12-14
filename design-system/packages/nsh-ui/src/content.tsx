@@ -195,11 +195,25 @@ export function ScrollArea(props: Pick<ScrollProps, "onScroll" | "smoothWheel" |
   onLayout?: ViewProps["onLayout"] }) {
   const hovered = signal(false);
   const horizontal = () => props.orientation === "horizontal";
-  const viewportExtent = signal(0);
-  const contentExtent = signal(0);
-  const scrollDistance = signal(0);
-  const before = () => scrollDistance() > 1;
-  const after = () => viewportExtent() > 0 && Math.max(0, contentExtent() - viewportExtent()) - scrollDistance() > 1;
+  let viewportLen = 0;
+  let contentLen = 0;
+  let scrollDist = 0;
+  let prevBefore = false;
+  let prevAfter = false;
+  const showBefore = signal(false);
+  const showAfter = signal(false);
+  const syncFade = () => {
+    const nextBefore = scrollDist > 1;
+    const nextAfter = viewportLen > 0 && Math.max(0, contentLen - viewportLen) - scrollDist > 1;
+    if (nextBefore !== prevBefore) {
+      prevBefore = nextBefore;
+      showBefore.set(nextBefore);
+    }
+    if (nextAfter !== prevAfter) {
+      prevAfter = nextAfter;
+      showAfter.set(nextAfter);
+    }
+  };
   const fade = (start: boolean) => <Canvas accessibilityElementsHidden
     style={[{ position: "absolute", pointerEvents: "none" }, horizontal()
       ? { top: 0, bottom: 0, width: 24, left: start ? 0 : undefined, right: start ? undefined : 0 }
@@ -215,27 +229,29 @@ export function ScrollArea(props: Pick<ScrollProps, "onScroll" | "smoothWheel" |
   return <View onLayout={props.onLayout} style={[{ minWidth: 0, minHeight: 0, position: "relative" }, props.style]}>
     <Scroll testID={props.testID} ref={node => { if (typeof props.scrollRef === "function") props.scrollRef(node); }}
       role={props.role} accessibilityLabel={props.label} horizontal={horizontal()}
-      smoothWheel={props.smoothWheel} pagingEnabled={props.pagingEnabled}
+      smoothWheel={props.smoothWheel ?? true} pagingEnabled={props.pagingEnabled}
       scrollbar={props.scrollbarVisibility !== "hidden" && (props.scrollbarVisibility !== "hover" || hovered())}
       onMouseEnter={() => hovered.set(true)} onMouseLeave={() => hovered.set(false)}
-      onLayout={event => {
-        if (!props.edgeFade) return;
+      onLayout={props.edgeFade ? (event => {
         const size = event.bounds.size;
-        viewportExtent.set(horizontal() ? size.width : size.height);
-      }}
-      onScroll={event => {
+        viewportLen = horizontal() ? size.width : size.height;
+        syncFade();
+      }) : undefined}
+      onScroll={props.onScroll || props.edgeFade ? (event => {
         props.onScroll?.(event);
         if (!props.edgeFade) return;
         const { offset, contentSize, size } = event;
-        scrollDistance.set(Math.abs(horizontal() ? offset.x : offset.y));
-        viewportExtent.set(horizontal() ? size.width : size.height);
-        contentExtent.set(horizontal() ? contentSize.width : contentSize.height);
-      }} style={{ flexGrow: 1, flexShrink: 1, minWidth: 0, minHeight: 0 }} contentStyle={props.edgeFade ? undefined : props.contentStyle}>
+        scrollDist = Math.abs(horizontal() ? offset.x : offset.y);
+        viewportLen = horizontal() ? size.width : size.height;
+        contentLen = horizontal() ? contentSize.width : contentSize.height;
+        syncFade();
+      }) : undefined} style={{ flexGrow: 1, flexShrink: 1, minWidth: 0, minHeight: 0 }} contentStyle={props.edgeFade ? undefined : props.contentStyle}>
       <If when={props.edgeFade} else={props.children}>
         <View
           onLayout={event => {
             const size = event.bounds.size;
-            contentExtent.set(horizontal() ? size.width : size.height);
+            contentLen = horizontal() ? size.width : size.height;
+            syncFade();
           }}
           style={[horizontal() ? { flexDirection: "row", alignItems: "center", flexShrink: 0 } : { flexDirection: "column", flexShrink: 0 }, props.contentStyle]}
         >
@@ -243,8 +259,8 @@ export function ScrollArea(props: Pick<ScrollProps, "onScroll" | "smoothWheel" |
         </View>
       </If>
     </Scroll>
-    <If when={props.edgeFade && before()}>{fade(true)}</If>
-    <If when={props.edgeFade && after()}>{fade(false)}</If>
+    <If when={props.edgeFade && showBefore()}>{fade(true)}</If>
+    <If when={props.edgeFade && showAfter()}>{fade(false)}</If>
   </View>;
 }
 

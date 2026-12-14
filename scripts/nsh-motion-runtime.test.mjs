@@ -66,8 +66,10 @@ test('applyPatch reports the failing patch path on mismatch', () => {
 
 test('.gitattributes pins patch files and patches/ assets to LF', () => {
   const checked = [
+    'patches/nsh-0.9.0/core.patch',
     'patches/nsh-0.9.0/base.patch',
     'patches/nsh-0.9.0/web.patch',
+    'patches/nsh-0.9.0/macos.patch',
     'patches/nsh-0.9.0/windows.patch',
     'patches/nsh-0.9.0/FrameAnimator.java',
     'patches/@xterm__xterm@6.1.0-beta.141.patch',
@@ -159,4 +161,59 @@ test('NSH web paints native input text only once and leaves ordinary text runs i
       }
     }
   }
+});
+
+test('NSH web scrollSmoothly and stepScroll stay monotonic when rAF timestamp precedes performance.now()', t => {
+  const nsh = findMatchingNsh();
+  const runtime = nsh && (process.env.NSH_RUNTIME || path.resolve(path.dirname(realpathSync(nsh.binary)), '../runtime'));
+  if (!runtime || !existsSync(path.join(runtime, 'web', 'nsh.js'))) {
+    return t.skip('NSH web component is not installed');
+  }
+  const staged = webRuntimeEnv(process.env, false).NSH_RUNTIME;
+  const source = readFileSync(path.join(staged, 'web', 'nsh.js'), 'utf8');
+  let now = 1000;
+  let rafQueue = [];
+  const prototype = runInNewContext(
+    source.replace(/^export /gm, '').replaceAll('import.meta.url', '""') + '\nPlayer.prototype',
+    {
+      document: {},
+      navigator: { userAgent: '' },
+      window: {},
+      performance: { now: () => now },
+      requestAnimationFrame: cb => { rafQueue.push(cb); return rafQueue.length; },
+      cancelAnimationFrame: () => {},
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      TextEncoder,
+      TextDecoder,
+    },
+  );
+  const player = Object.assign(Object.create(prototype), {
+    drive() {},
+    ownEnd() {},
+  });
+
+  // 1. scrollSmoothly: rAF callback timestamp 2 ms before performance.now() must never scroll backward
+  //    and must settle crisply within ~150 ms.
+  const el = { scrollLeft: 0, scrollTop: 0, scrollWidth: 200, clientWidth: 200, scrollHeight: 2000, clientHeight: 400 };
+  player.scrollSmoothly(el, 0, 100, true);
+  let prev = 0;
+  let frameTime = 998; // precedes performance.now() = 1000
+  for (let i = 0; i < 12 && rafQueue.length > 0; i++) {
+    const cb = rafQueue.shift();
+    cb(frameTime);
+    assert.ok(el.scrollTop >= prev, `scrollSmoothly moved backward: ${prev} -> ${el.scrollTop}`);
+    assert.ok(el.scrollTop <= 100, `scrollSmoothly overshot: ${el.scrollTop}`);
+    prev = el.scrollTop;
+    frameTime += 16.7;
+  }
+  assert.equal(el.scrollTop, 100);
+
+  // 2. stepScroll: rAF timestamp before a.start must clamp t >= 0 (never scroll backward).
+  rafQueue = [];
+  const el2 = { scrollLeft: 0, scrollTop: 50, scrollWidth: 200, clientWidth: 200, scrollHeight: 2000, clientHeight: 400 };
+  player.animateScroll(el2, 0, 250);
+  const firstStep = rafQueue.shift();
+  firstStep(995); // precedes a.start = 1000
+  assert.equal(el2.scrollTop, 50);
 });
