@@ -6,7 +6,7 @@
 // It draws the port's answers only: which devices exist, whether each can be
 // connected and why not are the server's.
 
-import { Scroll, cleanup, effect, keyboardFrame, safeArea, signal, Text, untracked, View, type JSX } from "nsh";
+import { Scroll, cleanup, effect, keyboardFrame, platform, safeArea, signal, Text, untracked, View, type JSX } from "nsh";
 import { connectionState } from "../bridge";
 import { fleetDevices } from "../fleetStore";
 import { formatRelativeTime } from "../format";
@@ -343,13 +343,15 @@ function Launcher() {
         flex: 1,
         minHeight: 0,
         backgroundColor: palette().canvas,
-        // Safe-area insets belong to the launcher steps; once connected, `StudioApp` owns them once.
         paddingTop: safeArea().top,
-        paddingBottom: Math.max(safeArea().bottom, phone() ? keyboardFrame().height : 0),
+        // HarmonyOS extends the launcher behind the navigation area, so its scroll content owns the inset instead.
+        paddingBottom: platform.name === "harmonyos" ? 0 : Math.max(safeArea().bottom, phone() ? keyboardFrame().height : 0),
         paddingLeft: safeArea().left,
         paddingRight: safeArea().right,
       }}
       contentStyle={{
+        // Scroll through the navigation area, with enough travel to expose the footer.
+        paddingBottom: platform.name === "harmonyos" ? Math.max(safeArea().bottom, phone() ? keyboardFrame().height : 0) : 0,
         flexGrow: 1,
         flexDirection: "column",
         alignItems: "stretch",

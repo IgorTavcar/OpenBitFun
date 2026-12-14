@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import { canonicalizeIcns } from './icns-container.mjs';
@@ -9,6 +12,35 @@ const GENERATED_ICNS_FILES = [
   'src/apps/desktop/icons/openbitfun-app-icon.icns',
 ];
 
+test('HarmonyOS launcher layers mask the corners and keep the mark at brand proportions', async t => {
+  const media = mkdtempSync(path.join(tmpdir(), 'openbitfun-icon-'));
+  t.after(() => rmSync(media, { recursive: true, force: true }));
+  const master = 'design-system/packages/ui/src/brand/assets/openbitfun-app-mark.png';
+  execFileSync(process.execPath, ['scripts/harmonyos-icon.mjs', master, media], { windowsHide: true });
+  const layers = JSON.parse(readFileSync(path.join(media, 'layered_icon.json')))['layered-image'];
+  for (const role of ['background', 'foreground']) {
+    assert.match(layers[role], /^\$media:\w+$/);
+    const png = sharp(path.join(media, layers[role].slice('$media:'.length) + '.png'));
+    const { width, height } = await png.metadata();
+    assert.deepEqual([width, height], [1024, 1024]);
+    if (role === 'background') {
+      // The launcher draws its own rounded mask, so the tile stays full bleed.
+      assert.equal((await png.stats()).isOpaque, true);
+    } else {
+      assert.equal((await png.stats()).isOpaque, false);
+      // The mark keeps the master's silhouette: scaled, centred and never
+      // stretched to the canvas, which would flatten it against the corners.
+      const { info } = await png.trim({ threshold: 0 }).raw().toBuffer({ resolveWithObject: true });
+      const source = await sharp(master).metadata();
+      const { info: mastered } = await sharp(master)
+        .trim({ threshold: 0 }).png().toBuffer({ resolveWithObject: true });
+      const scale = 1024 / source.width;
+      assert.ok(Math.abs(info.width - mastered.width * scale) <= 2, `width ${info.width}`);
+      assert.ok(Math.abs(info.height - mastered.height * scale) <= 2, `height ${info.height}`);
+      assert.ok(info.width < 1024 && info.height < 1024);
+    }
+  }
+});
 
 test('design-system brand masters and packaged icons agree with native projections', () => {
   const componentAssets = 'design-system/packages/ui/src/brand/assets';

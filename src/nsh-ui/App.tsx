@@ -10,6 +10,7 @@ import {
   lifecycle,
   mount,
   PanResponder,
+  platform,
   safeArea,
   Scroll,
   signal,
@@ -3146,6 +3147,16 @@ function phoneTabScenes(): ReadonlyArray<SceneId> {
   return superAgentUi() ? SUPER_AGENT_PHONE_TAB_SCENES : DEVICE_PHONE_TAB_SCENES;
 }
 
+// Tab bars, maximized inspectors and Settings scroll content own their bottom inset.
+function canvasBottomPadding(): number {
+  if (platform.name === "harmonyos") {
+    if (activeScene() === "settings") return 0;
+    if (compactShell() && (phoneTabScenes().includes(activeScene()) || (auxPaneOpen() && auxFillsScene()))) return 0;
+    return Math.max(0, safeArea().bottom - canvasEdgeInset());
+  }
+  return compactShell() ? keyboardFrame().height : 0;
+}
+
 /** The phone's first tab: where a pushed page goes back to when there is no history. */
 function phoneHomeScene(): SceneId {
   return phoneTabScenes()[0]!;
@@ -3468,6 +3479,7 @@ function AuxPaneSheet() {
           role="dialog"
           accessibilityLabel="aux-pane-sheet"
           style={{
+            paddingBottom: platform.name === "harmonyos" ? safeArea().bottom : 0,
             width: sheetAuxWidth(),
             height: "100%",
             minHeight: 0,
@@ -3994,6 +4006,7 @@ function StudioApp() {
                 width: navWidth() - canvasTopInset(),
                 marginLeft: canvasTopInset(),
                 marginTop: hasWindowsTitleBar() ? space.sm : canvasTopInset(),
+                paddingBottom: platform.name === "harmonyos" ? safeArea().bottom : 0,
                 flexShrink: 1,
                 minWidth: layout.navMinWidth - canvasTopInset(),
                 maxWidth: layout.navMaxWidth - canvasTopInset(),
@@ -4035,7 +4048,7 @@ function StudioApp() {
         floating={floatingCanvas()} joinsSidebar={joinedWindowsCanvas()}
         insetTop={canvasTopInset()} insetOutside={canvasEdgeInset()} insetLeading={canvasLeftInset()}
         paddingLeft={compactShell() ? safeArea().left : 0} paddingRight={compactShell() ? safeArea().right : 0}
-        paddingBottom={compactShell() ? keyboardFrame().height : 0}
+        paddingBottom={canvasBottomPadding()}
         radius={layout.canvasRadius} fill={palette().canvas} border={palette().borderSubtle} shadow={palette().shadowSceneEdge}
       >
         <If

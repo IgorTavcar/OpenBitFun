@@ -119,7 +119,8 @@ debug.openbitfun.mesh_disable_p2p 1` turns P2P off (relay only, like
 
 HarmonyOS packaging uses the community
 [`nsh-platform-harmonyos`](https://github.com/huacnlee/nsh-platform-harmonyos) module,
-which is pinned to `v0.7.0` in `nsh.json` and `nsh.lock`. Install the Rust target
+pinned in `nsh.json` and `nsh.lock` to the NSH 0.9 update from
+[adapter PR #79](https://github.com/huacnlee/nsh-platform-harmonyos/pull/79). Install the Rust target
 and DevEco Studio's command-line tools before building:
 
 ```sh

@@ -5,6 +5,8 @@ import {
   computed,
   effect,
   horizontalSizeClass,
+  platform,
+  safeArea,
   Scroll,
   signal,
   Text,
@@ -9233,6 +9235,10 @@ const settingsPageOffsets = new Map<SettingsPageId, number>();
 let settingsScrollDevice: string | null = null;
 let lastSettingsLocale: AppLocale | null = null;
 
+function settingsScrollBottomInset(): number {
+  return platform.name === "harmonyos" ? safeArea().bottom : 0;
+}
+
 function SettingsPageViewport(props: { pageId: SettingsPageId; deviceId: string; shellBackButton?: boolean }) {
   // The parent keys this viewport by page and device. Save offsets only in the
   // active device context, and let an explicit section request win over an offset.
@@ -9292,7 +9298,7 @@ function SettingsPageViewport(props: { pageId: SettingsPageId; deviceId: string;
         userSelect: "text", width: "100%", maxWidth: SETTINGS_CONTENT_MAX + settingsGutter() * 2, minWidth: 0,
         paddingHorizontal: settingsGutter(),
         paddingTop: settingsCompact() ? space.lg : space.xl,
-        paddingBottom: space.x5l, gap: pageId === "storage" ? (settingsCompact() ? space.xs : space.xl)
+        paddingBottom: space.x5l + settingsScrollBottomInset(), gap: pageId === "storage" ? (settingsCompact() ? space.xs : space.xl)
           : settingsCompact() ? space.x3l : space.x3l + space.xs,
       }}>
         <If when={!settingsCompact() || showBack() || showSync() || showTarget()}>
@@ -9728,7 +9734,7 @@ function SettingsNavigationPanel(props: { compact?: boolean; docked?: boolean })
       </View>
       <Scroll smoothWheel ref={node => { viewport = node; }} testID="settings-navigation-scroll"
         style={{ flex: 1, minHeight: 0 }} keyboardShouldPersistTaps="handled"
-        contentStyle={{ paddingHorizontal: inset(), paddingBottom: space.xl }}>
+        contentStyle={{ paddingHorizontal: inset(), paddingBottom: space.xl + (props.docked ? 0 : settingsScrollBottomInset()) }}>
         <If when={searchMode()} else={
           <View style={{ gap: props.compact ? space.lg : space.md }}>
             <Each of={SETTINGS_PAGE_GROUPS} key={group => group.id}>

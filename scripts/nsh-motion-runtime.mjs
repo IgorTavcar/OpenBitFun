@@ -168,7 +168,9 @@ export function harmonyRuntimeEnv(env) {
   const lock = path.join(root, 'src/apps/mobile-nsh/nsh.lock');
   const adapter = JSON.parse(readFileSync(lock, 'utf8')).packages.find(pkg => pkg.name === 'nsh-platform-harmonyos');
   const patch = path.join(patches, 'harmonyos.patch');
-  const home = prepare('harmonyos', [lock, patch], stage => {
+  const iconGenerator = path.join(root, 'scripts', 'harmonyos-icon.mjs');
+  const mark = path.join(root, 'design-system/packages/ui/src/brand/assets/openbitfun-app-mark.png');
+  const home = prepare('harmonyos', [lock, patch, iconGenerator, mark], stage => {
     const url = new URL(adapter.source.slice(4).split('?')[0]);
     const repository = path.join(env.NSH_HOME || path.join(homedir(), '.nsh'), 'nshms', '.git', url.hostname, url.pathname.slice(1));
     const archive = path.join(stage, 'source.tar');
@@ -187,6 +189,7 @@ export function harmonyRuntimeEnv(env) {
     run('tar', ['-xf', archive], dest, env);
     rmSync(archive);
     applyPatch(dest, patch);
+    run(process.execPath, [iconGenerator, mark, path.join(dest, 'template/AppScope/resources/base/media')], stage, env);
   });
   return { ...env, NSH_HOME: home };
 }
