@@ -56,10 +56,8 @@ import {
   getSecondaryLiveRoundThinking,
   hasLiveContent,
   hasVisibleTextFrom,
-  liveStreamRate,
   liveTurn,
   secondaryLiveTurn,
-  secondaryStreamRate,
   turnStartedAt,
   type LiveModelRound,
 } from "../agentEvents";
@@ -3858,33 +3856,6 @@ function TurnWaitingIndicator(props: {
   );
 }
 
-/**
- * The pane's live streaming output-rate estimate, drawn in the footer's reserve
- * slot while its round streams (spec §3). It replaces the empty reserve spacer
- * at the same height so the row never shifts, and stays hidden until the rate
- * is measurable; the settled footer reports the host's own timing instead.
- */
-function LiveStreamRateLabel(props: { pane: 0 | 1 }) {
-  const label = computed(() => {
-    const rate = props.pane === 1 ? secondaryStreamRate() : liveStreamRate();
-    return rate === null ? "" : formatRate(rate);
-  });
-  return (
-    <If when={label()} else={<View style={{ height: controlHeight.xs }} />}>
-      {text => (
-        <View
-          accessibilityLabel={tr("chat.turnRate", { value: text() })}
-          style={[transcriptRowStyle(false), { minHeight: controlHeight.xs, paddingVertical: 0 }]}
-        >
-          <Text style={textStyle("caption", { color: palette().textMuted, tabular: true })}>
-            {tr("chat.turnRate", { value: text() })}
-          </Text>
-        </View>
-      )}
-    </If>
-  );
-}
-
 /** Cheap O(items) check so TurnFooter never strips/joins markdown on mount. */
 function turnHasAssistantText(turn: unknown): boolean {
   if (!turn || typeof turn !== "object") return false;
@@ -4985,7 +4956,7 @@ function TranscriptBlockCell(props: {
                 </>
               }
             >
-              <If when={r().liveMode === "waiting"} else={<LiveStreamRateLabel pane={props.pane ?? 0} />}>
+              <If when={r().liveMode === "waiting"} else={<View style={{ height: controlHeight.xs }} />}>
                 <TurnWaitingIndicator
                   startedAt={r().waitingStartedAt}
                   accessibilityLabel={r().waitingAccessibilityLabel ?? "turn-waiting-indicator"}

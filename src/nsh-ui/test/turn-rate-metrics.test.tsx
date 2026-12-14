@@ -1,7 +1,4 @@
-// Per-turn rate metrics (issue #4167): the settled footer reports the host's
-// recorded TTFT and average output rate, the live footer shows a locally
-// estimated streaming rate while text streams, and a turn without usable
-// timing hides both fields instead of fabricating a zero.
+// Only settled turns with usable host data show TTFT and average output rate.
 import { expect, open, test } from "nsh/test";
 import { createBackend, fleetDeviceRow, fleetObpHost, fleetSessionRow, openSession } from "./support";
 import { formatRate, formatTtft, turnModelTimeMs, turnOutputRate, turnTtftMs } from "../src/format";
@@ -115,7 +112,7 @@ test("a settled turn's footer reports the host's TTFT and average rate", async (
   expect(app.texts().join("\n")).not.toContain("0 t/s");
 });
 
-test("a live turn shows the estimated streaming rate and clears it on settle", async () => {
+test("a streaming turn keeps the footer free of rate metrics", async () => {
   const sessionId = "session-rate";
   const turnId = "turn-rate";
   const backend = createBackend({
@@ -130,15 +127,10 @@ test("a live turn shows the estimated streaming rate and clears it on settle", a
   await send("agentic://dialog-turn-started", { userInput: "Stream something long" });
   await app.waitFor("label:turn-waiting-indicator");
 
-  // The first chunk starts the measurement window; no rate paints from zero elapsed time.
-  await send("agentic://text-chunk", { roundId: "r1", text: "Starting the answer with a first segment of text." });
-  expect(app.texts().join("\n")).not.toContain(" t/s");
-
+  await send("agentic://text-chunk", { roundId: "r1", text: "Starting the answer" });
   await app.clock!.fastForward(600);
-  await send("agentic://text-chunk", { roundId: "r1", text: " and continuing to stream the rest of the answer body." });
-  await app.waitUntil(() => app.texts().some(text => /\d+(?:\.\d+)? t\/s/.test(text)));
-
-  // Settling clears the local estimate; the settled footer takes over.
-  await send("agentic://dialog-turn-completed", {});
-  await app.waitUntil(() => !app.texts().some(text => /\d+(?:\.\d+)? t\/s/.test(text)));
+  await send("agentic://text-chunk", { roundId: "r1", text: " and still streaming." });
+  await app.waitFor("Starting the answer and still streaming.");
+  expect(app.texts().join("\n")).not.toContain(" t/s");
+  expect(app.texts().join("\n")).not.toContain("TTFT");
 });
