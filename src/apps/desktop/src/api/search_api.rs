@@ -17,6 +17,8 @@ use std::sync::Arc;
 #[serde(rename_all = "camelCase")]
 pub struct SearchRepoIndexRequest {
     #[serde(default)]
+    pub include_storage: bool,
+    #[serde(default)]
     pub workspace_id: Option<String>,
     /// Upgrade-only input for pre-ID hosts/clients.
     #[serde(default)]
@@ -106,7 +108,7 @@ fn repo_status_error_message(error: impl std::fmt::Display) -> String {
 async fn local_workspace_search_unavailable_message(root_path: &str) -> Option<String> {
     if !workspace_search_feature_enabled().await {
         return Some(
-            "Workspace search is disabled. Enable it in Settings > Session Config to use accelerated workspace search.".to_string(),
+            "Workspace search is disabled. Enable it in Settings > Workspace to use accelerated workspace search.".to_string(),
         );
     }
 
@@ -365,13 +367,39 @@ pub async fn search_get_repo_status(
     } else {
         state
             .workspace_search_service
-            .get_index_status(&workspace.root_path)
+            .local_index_status(
+                &workspace.root_path,
+                &state.workspace_service,
+                request.include_storage,
+            )
             .await
-            .map_err(|error| error.to_string())
     };
     result
         .map(|status| serde_json::to_value(status).unwrap_or_else(|_| serde_json::json!({})))
         .map_err(repo_status_error_message)
+}
+
+// @backend-command
+pub async fn search_clear_index(
+    state: State<'_, AppState>,
+    request: SearchRepoIndexRequest,
+) -> Result<(), String> {
+    let id = request
+        .workspace_id
+        .as_deref()
+        .ok_or("A workspace ID is required")?;
+    let workspace = state
+        .workspace_service
+        .require_workspace(id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if workspace.workspace_kind == WorkspaceKind::Remote {
+        return Err("Clearing a remote workspace index is unsupported".into());
+    }
+    state
+        .workspace_search_service
+        .remove_workspace_index(&workspace.root_path)
+        .await
 }
 
 // @backend-command

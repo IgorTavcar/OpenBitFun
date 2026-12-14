@@ -113,6 +113,8 @@ struct CancelSearchRequest {
 #[serde(rename_all = "camelCase")]
 struct SearchRepoIndexRequest {
     #[serde(default)]
+    include_storage: bool,
+    #[serde(default)]
     workspace_id: Option<String>,
     #[serde(default)]
     root_path: String,
@@ -281,7 +283,7 @@ async fn require_workspace_search(
     .await?;
     if !workspace_search_feature_enabled().await {
         return Err(
-            "Workspace search is disabled. Enable it in Settings > Session Config to use accelerated workspace search."
+            "Workspace search is disabled. Enable it in Settings > Workspace to use accelerated workspace search."
                 .to_string(),
         );
     }
@@ -563,13 +565,41 @@ pub(crate) async fn search_get_repo_status(
     } else {
         state
             .workspace_search_service
-            .get_index_status(&workspace.root_path)
+            .local_index_status(
+                &workspace.root_path,
+                &state.workspace_service,
+                request.include_storage,
+            )
             .await
-            .map_err(|error| error.to_string())
     };
     result
         .map(|status| serde_json::to_value(status).unwrap_or_else(|_| json!({})))
         .map_err(repo_status_error_message)
+}
+
+pub(crate) async fn search_clear_index(
+    state: &PeerHostState,
+    args: &Value,
+) -> Result<Value, String> {
+    let request: SearchRepoIndexRequest = serde_json::from_value(request_value(args).clone())
+        .map_err(|error| format!("Invalid search_clear_index request: {error}"))?;
+    let id = request
+        .workspace_id
+        .as_deref()
+        .ok_or("A workspace ID is required")?;
+    let workspace = state
+        .workspace_service
+        .require_workspace(id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if workspace.workspace_kind == WorkspaceKind::Remote {
+        return Err("Clearing a remote workspace index is unsupported".into());
+    }
+    state
+        .workspace_search_service
+        .remove_workspace_index(&workspace.root_path)
+        .await?;
+    Ok(Value::Null)
 }
 
 pub(crate) async fn search_build_index(

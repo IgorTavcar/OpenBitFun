@@ -754,6 +754,7 @@ const FLEET_ROUTES: &[FleetRouting] = &[
     target("save_web_search_credential"),
     owner("scan_workspace_info",                                       Workspace, "request.workspaceId"),
     owner("search_build_index",                                        Workspace, "request.workspaceId"),
+    owner("search_clear_index",                                        Workspace, "request.workspaceId"),
     owner("search_file_contents",                                      Workspace, "request.workspaceId"),
     owner("search_filenames",                                          Workspace, "request.workspaceId"),
     owner("search_files",                                              Workspace, "request.workspaceId"),

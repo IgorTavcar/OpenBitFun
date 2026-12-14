@@ -761,6 +761,7 @@ backend_commands![
     search_file_contents,
     search_get_repo_status,
     search_build_index,
+    search_clear_index,
     search_rebuild_index,
     start_search_filenames_stream,
     start_search_file_contents_stream,

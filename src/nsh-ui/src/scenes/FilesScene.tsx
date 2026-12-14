@@ -1,3 +1,4 @@
+import { WorkspaceIndexStatus } from "../ui/WorkspaceIndexStatus";
 import { DesignSystemProvider } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { ActionItem } from "../../../../design-system/packages/nsh-ui/src/actions";
 import { DataGrid } from "../../../../design-system/packages/nsh-ui/src/dataTable";
@@ -1831,6 +1832,7 @@ function FileTree(props: {
           />
           <InlineSearchModeToggle />
         </View>
+        <WorkspaceIndexStatus workspace={activeWorkspace()} deviceId={deviceContext()} />
 
         {/* Optional content match toggles (only shown when searching or in content mode) */}
         <If when={searchMode() === "content" || searchQuery().trim()}>

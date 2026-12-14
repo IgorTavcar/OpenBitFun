@@ -385,6 +385,8 @@ pub struct WorkspaceSearchHit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WorkspaceSearchAutoIndexDecision {
+    /// The automatic task failed before a usable snapshot was published.
+    Failed,
     /// The policy has not evaluated this workspace yet.
     Pending,
     /// The workspace qualifies; an index build was started.
@@ -406,9 +408,17 @@ pub struct WorkspaceSearchAutoIndexStatus {
     /// No count is available for `Pending` or `Unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexable_files: Option<usize>,
-    /// Set for `Unsupported` only.
+    /// Reason for an unsupported workspace or a failed build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceIndexStorage {
+    pub workspace_bytes: u64,
+    pub total_bytes: u64,
+    pub budget_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -419,6 +429,10 @@ pub struct WorkspaceIndexStatus {
     /// Absent on transports that have no OpenBitFun-side auto-index policy (remote SSH workspaces).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_index: Option<WorkspaceSearchAutoIndexStatus>,
+    #[serde(default)]
+    pub auto_index_queued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<WorkspaceIndexStorage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

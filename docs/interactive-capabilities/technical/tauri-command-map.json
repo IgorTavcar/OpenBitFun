@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
-  "catalogDigest": "186b3330098003f4a193316b978f01d28a998d9c5897bb346fa07e67f635f2a2",
-  "commandCount": 736,
+  "catalogDigest": "d2a6f40340ce0531ca7f61a246c3983a007fb5c4156f46d1a1e92c7656e8b421",
+  "commandCount": 737,
   "coverage": {
-    "commandCount": 736,
-    "documentedCommandCount": 643,
+    "commandCount": 737,
+    "documentedCommandCount": 644,
     "implementationCommandCount": 93,
     "implementationDigest": "bb69d64c4768f0cf76c2e415d6951b2c7ada4bc3cc56fec4e26a689667e1bb18"
   },
@@ -9310,13 +9310,30 @@
       ],
       "documentedItemIds": [
         "feature.files-editor:search-index-management",
-        "setting.workspace.session:accelerated-search"
+        "setting.workspace.session:accelerated-search",
+        "setting.workspace.session:search-index"
       ],
       "visibility": "documented",
       "rustPath": "search_build_index",
       "sourceFile": "src/apps/desktop/src/api/search_api.rs",
       "signature": "fn search_build_index( state: State<'_, AppState>, request: SearchRepoIndexRequest, ) -> Result<serde_json::Value, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
+    },
+    {
+      "id": "search_clear_index",
+      "moduleId": "search",
+      "capabilityId": "setting.workspace.session",
+      "capabilityIds": [
+        "setting.workspace.session"
+      ],
+      "documentedItemIds": [
+        "setting.workspace.session:search-index"
+      ],
+      "visibility": "documented",
+      "rustPath": "search_clear_index",
+      "sourceFile": "src/apps/desktop/src/api/search_api.rs",
+      "signature": "fn search_clear_index( state: State<'_, AppState>, request: SearchRepoIndexRequest, ) -> Result<(), String>",
+      "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
       "id": "search_file_contents",

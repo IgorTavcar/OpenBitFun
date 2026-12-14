@@ -48,8 +48,8 @@ Configure the Default agent execution mode for new sessions, automatic session t
   - Why & how: Located under Settings → Programming & Development → Workspace & Git as Enable accelerated workspace search, speeding up search across large repositories. SSH, Docker, and WSL workspaces require a compatible OpenBitFun CLI in the target environment.
 - **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 后台自动维护本地 Flashgrep 搜索索引并在文件搜索入口查看状态
   - Maintain local Flashgrep search indexes automatically and inspect status from search surfaces
-  - 说明：开启“启用加速工作区搜索”后索引会在后台自动构建与增量更新（设置页本身只提供启用开关，不设手动重建按钮；如需查看仓库索引状态或触发重建，可通过文件搜索服务完成）。
-  - Why & how: Once Enable accelerated workspace search is turned on, indexes build and update automatically in the background (the Settings page intentionally has only the toggle, while index status and rebuild hooks belong to the workspace search service).
+  - 说明：在文件搜索框下查看索引状态和构建进度。在“设置 → 工作区与 Git”查看本地索引占用、调整磁盘预算，或为当前工作区构建、重建和清除索引。
+  - Why & how: Check index status and progress below file search. In Settings → Workspace & Git, review local disk usage, adjust the shared budget, and build, rebuild or clear the current workspace index.
 
 ## 怎么用 / How to use it
 

@@ -800,6 +800,7 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("save_web_search_credential",                                 Agnostic,    Proxied,          HANDLED),
     op("scan_workspace_info",                                        Unsupported, Proxied,          CLI_NOT_IMPLEMENTED),
     op("search_build_index",                                         Routed,      Proxied,          HANDLED),
+    op("search_clear_index",                                         Unsupported, Proxied,          HANDLED),
     op("search_file_contents",                                       Routed,      Proxied,          HANDLED),
     op("search_filenames",                                           Routed,      Proxied,          HANDLED),
     op("search_files",                                               Routed,      Proxied,          HANDLED),

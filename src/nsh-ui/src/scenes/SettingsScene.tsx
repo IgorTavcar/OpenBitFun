@@ -1,3 +1,4 @@
+import { WorkspaceIndexStatus } from "../ui/WorkspaceIndexStatus";
 import {
   batch,
   cleanup,
@@ -9249,7 +9250,12 @@ function SettingsPageBody(props: { pageId: SettingsPageId }) {
     return (
       <View style={{ gap: layout.sectionGap }}>
         <FieldSection sectionId="workspace" />
-        <FieldSection sectionId="workspace-search" />
+        <FieldSection sectionId="workspace-search">
+          <If when={settingsValuesCurrent() && settingsValues()["app.ai_experience.enable_workspace_search"] === true}>
+            <WorkspaceIndexStatus manage workspace={activeWorkspace()} deviceId={deviceContext()}
+              budget={settingsValues()["app.ai_experience.workspace_search_budget_gib"]} />
+          </If>
+        </FieldSection>
         <FieldSection sectionId="git" />
       </View>
     );

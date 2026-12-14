@@ -4,7 +4,7 @@
   "title": "OpenBitFun Playbook",
   "origin": "https://playbook.openbitfun.com",
   "source": "src/shared/interactive-capabilities/catalog.json",
-  "digest": "186b3330098003f4a193316b978f01d28a998d9c5897bb346fa07e67f635f2a2",
+  "digest": "d2a6f40340ce0531ca7f61a246c3983a007fb5c4156f46d1a1e92c7656e8b421",
   "ownerDigest": "74ad242ae5057a2e21db19f2f93257f66274812b9d6e10a4375c3e144c1e449f",
   "searchAcceptance": [
     {
@@ -40082,8 +40082,8 @@
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "“为本地工作区开启或关闭加速工作区搜索”会结合当前工作区是否为本机项目动态展示；智能体会为你打开“工作区与 Git → 加速工作区搜索”区域。",
-            "reasonEn": "“Enable or disable accelerated workspace search for local projects” renders dynamically when a local workspace is active; the Agent opens Workspace & Git → Accelerated Workspace Search for you."
+            "reasonZh": "“为本地工作区开启或关闭加速工作区搜索”需要在“工作区与 Git → 工作区搜索”中操作，可用操作取决于当前工作区和索引状态。",
+            "reasonEn": "“Enable or disable accelerated workspace search for local projects” opens Workspace & Git → Workspace search. Available actions depend on the workspace and index state."
           }
         },
         {

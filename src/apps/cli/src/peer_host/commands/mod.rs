@@ -334,6 +334,7 @@ pub(crate) fn dispatch<'a>(
         "cancel_search" => Box::pin(std::future::ready(search::cancel_search(state, args))),
         "search_get_repo_status" => Box::pin(search::search_get_repo_status(state, args)),
         "search_build_index" => Box::pin(search::search_build_index(state, args)),
+        "search_clear_index" => Box::pin(search::search_clear_index(state, args)),
         "search_rebuild_index" => Box::pin(search::search_rebuild_index(state, args)),
 
         // Tools catalog and direct tool execution
@@ -911,6 +912,7 @@ pub(crate) const HANDLED_COMMANDS: &[&str] = &[
     "cancel_search",
     "search_get_repo_status",
     "search_build_index",
+    "search_clear_index",
     "search_rebuild_index",
     "search_referenceable_sessions",
     // Local Git mutations, graph, and managed worktrees

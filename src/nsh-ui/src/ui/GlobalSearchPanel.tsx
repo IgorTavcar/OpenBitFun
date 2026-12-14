@@ -8,7 +8,8 @@ import {
   type SearchItem, type SearchScope,
 } from "../globalSearchStore";
 import { localizeHostError, tr, type MessageKey } from "../i18n";
-import { activeWorkspaceId, deviceContext } from "../state";
+import { WorkspaceIndexStatus } from "./WorkspaceIndexStatus";
+import { activeWorkspace, activeWorkspaceId, deviceContext } from "../state";
 import { compactLayout, componentAppearance, controlHeight, designControlColors, layout, palette, space, textStyle } from "../theme";
 import { UiTheme } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { ScrollArea } from "../../../../design-system/packages/nsh-ui/src/content";
@@ -384,6 +385,9 @@ function GlobalSearchDialogContent(props: {
                     <Text style={{ ...textStyle("caption", { color: palette().textMuted }), fontWeight: "600", flex: 1 }}>
                       {title()}
                     </Text>
+                    <If when={group().kind === "file"}>
+                      <WorkspaceIndexStatus workspace={activeWorkspace()} deviceId={deviceContext()} />
+                    </If>
                     <If when={detail()}>
                       <Text style={{ ...textStyle("caption", { color: palette().textMuted, tabular: true }), paddingRight: ROW_PAD }}>
                         {summary(group().total)}

@@ -55,6 +55,10 @@ impl From<WorkspaceSearchRepoConfig> for RepoConfig {
 pub trait WorkspaceSearchRuntimeHooks: Send + Sync {
     async fn repo_config(&self) -> WorkspaceSearchRepoConfig;
 
+    async fn index_budget_bytes(&self) -> u64 {
+        index_budget::DEFAULT_INDEX_DISK_BUDGET_BYTES
+    }
+
     async fn ensure_workspace_ready(&self, _repo_root: &Path) -> WorkspaceSearchResult<()> {
         Ok(())
     }
@@ -160,19 +164,18 @@ impl WorkspaceSearchService {
         &self,
         repo_root: impl AsRef<Path>,
     ) -> WorkspaceSearchResult<WorkspaceIndexStatus> {
-        let session = self.get_or_open_session(repo_root.as_ref()).await?;
-        let mut status = self.index_status_for_session(session).await?;
-        status.auto_index = Some(self.auto_index_status(repo_root.as_ref()).await);
-        Ok(status)
+        self.get_index_status(repo_root).await
     }
 
     pub async fn get_index_status(
         &self,
         repo_root: impl AsRef<Path>,
     ) -> WorkspaceSearchResult<WorkspaceIndexStatus> {
-        let session = self.get_or_open_session(repo_root.as_ref()).await?;
+        let root = normalize_repo_root(repo_root.as_ref())?;
+        let session = self.get_or_open_session(&root).await?;
         let mut status = self.index_status_for_session(session).await?;
-        status.auto_index = Some(self.auto_index_status(repo_root.as_ref()).await);
+        status.auto_index = Some(self.auto_index_status(&root).await);
+        status.auto_index_queued = self.auto_index_queue.contains(&root).await;
         Ok(status)
     }
 
@@ -185,13 +188,10 @@ impl WorkspaceSearchService {
             indexable_files: None,
             reason: None,
         };
-        let Ok(repo_root) = normalize_repo_root(repo_root) else {
-            return pending;
-        };
         self.auto_index_decisions
             .read()
             .await
-            .get(&repo_root)
+            .get(repo_root)
             .cloned()
             .unwrap_or(pending)
     }
@@ -501,6 +501,7 @@ impl WorkspaceSearchService {
         let Ok(repo_root) = normalize_repo_root(repo_root.as_ref()) else {
             return;
         };
+        let _lifecycle = self.lifecycle.read().await;
         if self.auto_index_queue.enqueue(repo_root, priority).await {
             let service = Arc::clone(self);
             tokio::spawn(async move {
@@ -531,8 +532,7 @@ impl WorkspaceSearchService {
     /// Re-run budget maintenance against the roots cached by the last
     /// `enforce_index_disk_budget` call.
     ///
-    /// Automatic index builds are the only thing that grows on-disk index size,
-    /// so they are the trigger; a workspace switch on its own changes nothing
+    /// Run after the automatic queue drains. A workspace switch on its own changes nothing
     /// and would only pay for a recursive size walk of every known index.
     async fn enforce_cached_index_disk_budget(&self) {
         let workspace_roots = self.index_budget_roots.read().await.clone();
@@ -550,13 +550,30 @@ impl WorkspaceSearchService {
         workspace_roots: Vec<PathBuf>,
         protected_roots: HashSet<PathBuf>,
     ) {
+        // Size walks can touch many indexes. Only exclude new sessions during eviction.
+        let budget = self.hooks.index_budget_bytes().await;
+        let indexes = match tokio::task::spawn_blocking(move || {
+            index_budget::measure_indexes(workspace_roots)
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|result| result)
+        {
+            Ok(indexes) => indexes,
+            Err(error) => {
+                log::warn!(target: FLASHGREP_LOG_TARGET, "Failed to measure workspace indexes: {error}");
+                return;
+            }
+        };
+        let _lifecycle = self.lifecycle.write().await;
         let mut protected = protected_roots;
         protected.extend(self.sessions.read().await.keys().cloned());
         protected.extend(self.auto_index_queue.protected_roots().await);
 
-        let result =
-            tokio::task::spawn_blocking(move || index_budget::enforce(workspace_roots, protected))
-                .await;
+        let result = tokio::task::spawn_blocking(move || {
+            index_budget::enforce_with_budget(indexes, protected, budget)
+        })
+        .await;
         match result {
             Ok(Ok(report)) => {
                 if report.removed.is_empty() && !report.over_budget {
@@ -584,58 +601,63 @@ impl WorkspaceSearchService {
         }
     }
 
-    pub async fn remove_workspace_index(&self, repo_root: impl AsRef<Path>) {
-        let Ok(repo_root) = normalize_repo_root(repo_root.as_ref()) else {
-            return;
-        };
-        if self
-            .auto_index_queue
-            .protected_roots()
-            .await
-            .into_iter()
-            .any(|path| path == repo_root)
-        {
-            log::warn!(
-                target: FLASHGREP_LOG_TARGET,
-                "Keeping workspace search index because automatic indexing is still active: path={}",
-                repo_root.display()
-            );
-            return;
-        }
+    pub async fn index_usage(
+        &self,
+        repo_root: &Path,
+        roots: Vec<PathBuf>,
+    ) -> WorkspaceSearchResult<super::WorkspaceIndexStorage> {
+        let root = normalize_repo_root(repo_root)?;
+        let (workspace_bytes, total_bytes) =
+            tokio::task::spawn_blocking(move || index_budget::usage(roots, &root))
+                .await
+                .map_err(|error| error.to_string())??;
+        Ok(super::WorkspaceIndexStorage {
+            workspace_bytes,
+            total_bytes,
+            budget_bytes: self.hooks.index_budget_bytes().await,
+        })
+    }
 
-        let session = self.sessions.write().await.remove(&repo_root);
-        self.open_guards.lock().await.remove(&repo_root);
-        if let Some(entry) = session {
-            if let Err(error) = entry.session.close().await {
-                log::warn!(
-                    target: FLASHGREP_LOG_TARGET,
-                    "Failed to close workspace search session before index removal: path={}, error={}",
-                    repo_root.display(),
-                    error
+    pub async fn remove_workspace_index(
+        &self,
+        repo_root: impl AsRef<Path>,
+    ) -> WorkspaceSearchResult<()> {
+        let repo_root = normalize_repo_root(repo_root.as_ref())?;
+        // Exclude new session acquisitions until the closed index has been removed.
+        let _lifecycle = self.lifecycle.write().await;
+        if self.auto_index_queue.contains(&repo_root).await {
+            return Err("Automatic indexing is queued or running".into());
+        }
+        let mut sessions = self.sessions.write().await;
+        if let Some(entry) = sessions.get(&repo_root) {
+            if Arc::strong_count(&entry.session) > 1
+                || entry
+                    .session
+                    .status()
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .active_task_id
+                    .is_some()
+            {
+                return Err(
+                    "Workspace search is busy. Try again after the current task finishes.".into(),
                 );
             }
+            entry
+                .session
+                .close()
+                .await
+                .map_err(|error| error.to_string())?;
+            sessions.remove(&repo_root);
         }
-
+        drop(sessions);
+        self.open_guards.lock().await.remove(&repo_root);
         let removal_root = repo_root.clone();
-        match tokio::task::spawn_blocking(move || index_budget::remove_for_repo(removal_root)).await
-        {
-            Ok(Ok(true)) => log::info!(
-                target: FLASHGREP_LOG_TARGET,
-                "Removed workspace search index: path={}",
-                repo_root.display()
-            ),
-            Ok(Ok(false)) => {}
-            Ok(Err(error)) => log::warn!(
-                target: FLASHGREP_LOG_TARGET,
-                "Failed to remove workspace search index: {}",
-                error
-            ),
-            Err(error) => log::warn!(
-                target: FLASHGREP_LOG_TARGET,
-                "Workspace search index removal worker failed: {}",
-                error
-            ),
-        }
+        tokio::task::spawn_blocking(move || index_budget::remove_for_repo(removal_root))
+            .await
+            .map_err(|error| error.to_string())??;
+        self.auto_index_decisions.write().await.remove(&repo_root);
+        Ok(())
     }
 
     pub async fn shutdown(&self) {
@@ -792,12 +814,21 @@ impl WorkspaceSearchService {
         while let Some(repo_root) = self.auto_index_queue.next().await {
             match self.auto_index_repo(&repo_root).await {
                 Ok(built) => built_any |= built,
-                Err(error) => log::warn!(
-                    target: FLASHGREP_LOG_TARGET,
-                    "Automatic workspace search indexing failed: path={}, error={}",
-                    repo_root.display(),
-                    error
-                ),
+                Err(error) => {
+                    log::warn!(target: FLASHGREP_LOG_TARGET,
+                        "Automatic workspace search indexing failed: path={}, error={}",
+                        repo_root.display(), error);
+                    self.record_auto_index_decision(
+                        &repo_root,
+                        WorkspaceSearchAutoIndexStatus {
+                            decision: WorkspaceSearchAutoIndexDecision::Failed,
+                            threshold: auto_index::DEFAULT_AUTO_INDEX_MIN_FILES,
+                            indexable_files: None,
+                            reason: Some(error),
+                        },
+                    )
+                    .await;
+                }
             }
             // Snapshot the session generation before removing the queue entry. A focused request
             // that races with completion either promotes the in-flight entry or increments the
@@ -953,10 +984,13 @@ impl WorkspaceSearchService {
             repo_status: repo_status.into(),
             active_task: active_task.map(Into::into),
             auto_index: None,
+            auto_index_queued: false,
+            storage: None,
         })
     }
 
     async fn release_repo_if_idle(self: &Arc<Self>, repo_root: PathBuf, expected_epoch: u64) {
+        let _lifecycle = self.lifecycle.read().await;
         let active_session = self
             .sessions
             .read()

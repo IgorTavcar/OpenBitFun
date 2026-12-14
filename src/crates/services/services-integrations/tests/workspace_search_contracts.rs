@@ -188,6 +188,29 @@ async fn embedded_search_builds_indexes_and_hydrates_line_previews() {
     assert_eq!(matched.preview_before.as_deref(), Some("let answer = "));
     assert_eq!(matched.preview_after.as_deref(), Some("(41 + 1);"));
 
+    let usage = service
+        .index_usage(&repo_root, vec![repo_root.clone(), repo_root.clone()])
+        .await
+        .expect("measure the built index");
+    assert!(usage.workspace_bytes > 0);
+    assert_eq!(usage.total_bytes, usage.workspace_bytes);
+    assert_eq!(usage.budget_bytes, 2 << 30);
+    service
+        .remove_workspace_index(&repo_root)
+        .await
+        .expect("clear the idle index");
+    assert!(repo_root.join("needle.rs").is_file());
+    assert_eq!(
+        service
+            .index_usage(&repo_root, vec![])
+            .await
+            .unwrap()
+            .total_bytes,
+        0
+    );
+    let cleared = service.get_index_status(&repo_root).await.unwrap();
+    assert!(cleared.repo_status.snapshot_key.is_none());
+    assert!(!cleared.auto_index_queued);
     service.shutdown().await;
     assert!(service.get_index_status(&repo_root).await.is_err());
 }

@@ -1,5 +1,6 @@
 use crate::service::bootstrap::ensure_project_gitignore;
 use crate::service::config::{get_global_config_service, types::WorkspaceConfig};
+use crate::service::workspace::{WorkspaceKind, WorkspaceService};
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use async_trait::async_trait;
 use openbitfun_services_integrations::workspace_search as owner;
@@ -104,8 +105,28 @@ impl WorkspaceSearchService {
             .await;
     }
 
-    pub async fn remove_workspace_index(&self, repo_root: impl AsRef<Path>) {
-        self.inner.remove_workspace_index(repo_root).await;
+    pub async fn local_index_status(
+        &self,
+        root: &Path,
+        workspaces: &WorkspaceService,
+        include_storage: bool,
+    ) -> Result<owner::WorkspaceIndexStatus, String> {
+        let mut status = self.inner.get_index_status(root).await?;
+        if include_storage {
+            let roots = workspaces
+                .list_workspace_infos()
+                .await
+                .into_iter()
+                .filter(|workspace| workspace.workspace_kind != WorkspaceKind::Remote)
+                .map(|workspace| workspace.root_path)
+                .collect();
+            status.storage = Some(self.inner.index_usage(root, roots).await?);
+        }
+        Ok(status)
+    }
+
+    pub async fn remove_workspace_index(&self, repo_root: impl AsRef<Path>) -> Result<(), String> {
+        self.inner.remove_workspace_index(repo_root).await
     }
 
     pub async fn shutdown(&self) {
@@ -156,6 +177,22 @@ impl owner::WorkspaceSearchRuntimeHooks for CoreWorkspaceSearchRuntimeHooks {
         };
 
         owner::WorkspaceSearchRepoConfig { max_file_size }
+    }
+
+    async fn index_budget_bytes(&self) -> u64 {
+        let gib = match get_global_config_service().await {
+            Ok(config) => config
+                .get_config::<u32>(Some("app.ai_experience.workspace_search_budget_gib"))
+                .await
+                .ok()
+                .filter(|value| *value > 0),
+            Err(_) => None,
+        };
+        u64::from(gib.unwrap_or_else(|| {
+            crate::service::config::types::AIExperienceConfig::default()
+                .workspace_search_budget_gib
+                .get()
+        })) << 30
     }
 
     async fn ensure_workspace_ready(&self, repo_root: &Path) -> owner::WorkspaceSearchResult<()> {
