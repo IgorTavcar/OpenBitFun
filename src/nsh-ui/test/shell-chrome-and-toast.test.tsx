@@ -434,7 +434,7 @@ test("desktop workbench tabs keep leading icons aligned as close buttons and div
   const homeTitle = app.layout(homeLabel)!;
   const leadingOffsets = () => [first, second, home, board].map(tab =>
     app.layout(`${tab}-leading`)!.x - app.layout(tab)!.x);
-  expect(leadingOffsets()).toEqual([12, 12, 12, 12]);
+  expect(leadingOffsets()).toEqual([8, 8, 8, 8]);
   expect(app.layout("id:workbench-new-tab")!.height).toBe(homeTab.height);
   expect(homeIcon.x + homeIcon.width).toBeLessThan(homeTitle.x);
   expect(homeTitle.x - (homeIcon.x + homeIcon.width)).toBeLessThanOrEqual(10);
@@ -442,6 +442,9 @@ test("desktop workbench tabs keep leading icons aligned as close buttons and div
   const close = app.layout(`${home}-close`)!;
   expect(close.x).toBeGreaterThan(homeTitle.x + homeTitle.width);
   expect(close.x + close.width).toBeLessThan(homeTab.x + homeTab.width);
+  const leadingInset = homeIcon.x - homeTab.x;
+  const closeGlyphInset = (homeTab.x + homeTab.width) - (close.x + close.width) + (close.width - homeIcon.width) / 2;
+  expect(Math.abs(leadingInset - closeGlyphInset)).toBeLessThanOrEqual(1);
   expect(app.viewStyle(`${home}-close`)?.effectiveOpacity).toBe(1);
   expect(app.layout(`${home}-leading`)).toEqual(homeIcon);
   expect(app.layout(homeLabel)).toEqual(homeTitle);
@@ -458,7 +461,7 @@ test("desktop workbench tabs keep leading icons aligned as close buttons and div
   await app.waitFor("Port the terminal.");
   await app.hover("nav-task-board");
   expect(dividerOpacities()).toEqual([0, 0, 1]);
-  expect(leadingOffsets()).toEqual([12, 12, 12, 12]);
+  expect(leadingOffsets()).toEqual([8, 8, 8, 8]);
   expect(tabFrames().map(frame => frame?.width)).toEqual(frames.map(frame => frame?.width));
 });
 
