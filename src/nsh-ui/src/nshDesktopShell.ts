@@ -12,7 +12,7 @@ import { COMPACT_CHAT_WINDOW_ID, startCompactChatWindow } from "./compactChatWin
 import { compactChatMode, compactChatOpen } from "./miniAppChatBridge";
 import { tr } from "./i18n";
 import { effectiveKeystroke, isCaretShortcut, keystrokeReservedHere, SHORTCUT_DEFINITIONS } from "./shortcutsStore";
-import { macWindowControlsInset, macWindowTitleBarHeight } from "./theme";
+import { layout, macWindowControlsInset, macWindowTitleBarHeight } from "./theme";
 import type { FileDialogOptions, ShellActions, WindowChromeSink, WindowShell } from "./windowShell";
 
 export interface NshDesktopShellDeps {
@@ -59,6 +59,7 @@ export function mainWindow(): WindowRef | null {
 }
 
 export function mainWindowChrome(os: typeof platform.os): Partial<WindowAttributes> {
+  if (os === "windows") return { frame: "default", titleBar: { style: "hidden", height: layout.windowsTitleBarHeight } };
   if (os === "macos") {
     return {
       titleBar: {

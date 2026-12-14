@@ -1321,6 +1321,7 @@ export const SPACE_SCALE: ReadonlyArray<number> = [space.hair, ...Object.values(
 
 export const layout = {
   ...workbenchLayout,
+  windowsTitleBarHeight: 36,
   /** Desktop left-sidebar button height (shared navigation panel item height, 30 px). */
   navItemHeight: designTokens.metrics.navigationPanel.itemHeight,
   /** Vertical gap between adjacent left-sidebar buttons (1 px). */
