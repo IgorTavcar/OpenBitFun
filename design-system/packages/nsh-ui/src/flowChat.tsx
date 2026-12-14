@@ -32,6 +32,13 @@ export function ChatComposerContext(props: { leading?: JSX.Element; device?: str
 }
 
 
+function QueueLeadingSlot(props: { children?: JSX.Element }) {
+  const slot = () => sizeToken("control.icon.sizeMd");
+  return <View style={{ width: slot(), height: slot(), alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+    {props.children}
+  </View>;
+}
+
 export function ChatComposerQueue(props: { title: string; count?: number | string; children?: JSX.Element; actions?: JSX.Element;
   label?: string; toggleLabel?: string; leading?: JSX.Element; controlHeight?: number; integrated?: boolean;
   open?: boolean; defaultOpen?: boolean; onOpenChange?: (open: boolean) => void; style?: SurfaceStyle }) {
@@ -52,8 +59,8 @@ export function ChatComposerQueue(props: { title: string; count?: number | strin
           onPress={toggle} focusVisibleStyle={focusPaint(-1)} hoverStyle={{ backgroundColor: token("color.action.quiet.hover") }}
           style={{ flex: 1, flexDirection: "row", minWidth: 0,
             minHeight: props.controlHeight ?? sizeToken("control.chatComposer.controlHeight"),
-            paddingHorizontal: space(2), gap: space(1) + 2, alignItems: "center", borderRadius: sizeToken("radius.md") }}>
-          {props.leading}
+            paddingHorizontal: space(2), gap: space(2), alignItems: "center", borderRadius: sizeToken("radius.md") }}>
+          <If when={props.leading != null}><QueueLeadingSlot>{props.leading}</QueueLeadingSlot></If>
           <TextLabel size={12} weight="500" tone="secondary"
             style={{ flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>{props.title}</TextLabel>
           <If when={props.count != null}>
@@ -84,7 +91,7 @@ export function ChatComposerQueueItem(props: { label?: string; message?: JSX.Ele
       borderTopWidth: sizeToken("border.width.default"), borderColor: token("color.border.subtle") }}
     hoverStyle={{ backgroundColor: token(props.integrated ? "color.action.quiet.hover" : "color.surface.subtle") }}
     focusWithinStyle={{ backgroundColor: token(props.integrated ? "color.action.quiet.hover" : "color.surface.subtle") }}>
-    {props.leading}
+    <If when={props.leading != null}><QueueLeadingSlot>{props.leading}</QueueLeadingSlot></If>
     <View style={{ flex: 1, minWidth: 0 }}>{props.message ?? <FlowBody lines={1}>{props.label}</FlowBody>}{props.children}</View>
     {props.status}{props.actions}
   </View>;
