@@ -1164,25 +1164,36 @@ pub async fn test_ai_config_connection(
     state: State<'_, AppState>,
     request: TestAIConfigConnectionRequest,
 ) -> Result<openbitfun_core::util::types::ConnectionTestResult, String> {
-    let model_name = request.config.name.clone();
-    if let Some(result) = openbitfun_core::agentic::execution::round_model_routing::configuration::test_configured_router_connection(&request.config)
+    let model_id = request.config.id.clone();
+    state
+        .config_service
+        .run_model_connection_test(&model_id, probe_model_connection(&state, request.config))
+        .await
+}
+
+async fn probe_model_connection(
+    state: &State<'_, AppState>,
+    config: openbitfun_core::service::config::types::AIModelConfig,
+) -> Result<openbitfun_core::util::types::ConnectionTestResult, String> {
+    let model_name = config.model_name.clone();
+    if let Some(result) = openbitfun_core::agentic::execution::round_model_routing::configuration::test_configured_router_connection(&config)
         .await.map_err(|error| error.to_string())?
     {
         info!("Router model connection test completed: model={}, success={}, response_time={}ms",
             model_name, result.success, result.response_time_ms);
         return Ok(result);
     }
-    let supports_image_input = request.config.capabilities.iter().any(|cap| {
+    let supports_image_input = config.capabilities.iter().any(|cap| {
         matches!(
             cap,
             openbitfun_core::service::config::types::ModelCapability::ImageUnderstanding
         )
     }) || matches!(
-        request.config.category,
+        config.category,
         openbitfun_core::service::config::types::ModelCategory::Multimodal
     );
 
-    let ai_client = create_transient_ai_client_for_config(&state, request.config)
+    let ai_client = create_transient_ai_client_for_config(state, config)
         .await
         .map_err(|e| {
             error!("Failed to create AI client during test: {}", e);

@@ -767,6 +767,42 @@ impl ConfigService {
         Ok(models)
     }
 
+    /// Stop a saved model's probe (including retries) when its owner disables or
+    /// removes it. A new editor draft has no saved row and runs independently.
+    #[cfg(any(test, feature = "agent-runtime"))]
+    pub async fn run_model_connection_test<T>(
+        &self,
+        model_id: &str,
+        probe: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        let mut changes = self.subscribe_local_changes();
+        let enabled = || async {
+            self.manager
+                .read()
+                .await
+                .get_config()
+                .ai
+                .models
+                .iter()
+                .find(|model| model.id == model_id)
+                .map(|model| model.enabled)
+        };
+        let Some(mut active) = enabled().await else {
+            return probe.await;
+        };
+        tokio::pin!(probe);
+        while active {
+            tokio::select! {
+                biased;
+                _ = changes.changed() => active = enabled().await == Some(true),
+                result = &mut probe => return result,
+            }
+        }
+        Err(format!(
+            "Model '{model_id}' is disabled or no longer configured"
+        ))
+    }
+
     /// Adds an AI model configuration.
     pub async fn add_ai_model(&self, model: AIModelConfig) -> OpenBitFunResult<()> {
         self.update_config("ai.models", |models: &mut Vec<AIModelConfig>| {
@@ -1087,6 +1123,44 @@ mod tests {
         .expect("config service");
 
         (service, dir)
+    }
+
+    #[tokio::test]
+    async fn model_connection_test_stops_only_for_the_disabled_model() {
+        let (service, _dir) = test_service("model-connection-test").await;
+        let mut target = runtime_model("a", "fixture-key");
+        let sibling = runtime_model("b", "fixture-key");
+        service.add_ai_model(target.clone()).await.unwrap();
+        service.add_ai_model(sibling).await.unwrap();
+
+        let pending = service.run_model_connection_test::<()>("a", std::future::pending());
+        let (finish, done) = tokio::sync::oneshot::channel();
+        let other =
+            service.run_model_connection_test("b", async { done.await.map_err(|e| e.to_string()) });
+        tokio::pin!(pending, other);
+        // Poll both probes before committing the change, without timing assumptions.
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("target probe ended early"),
+            _ = &mut other => panic!("sibling probe ended early"),
+            _ = std::future::ready(()) => {}
+        }
+        target.enabled = false;
+        service.update_ai_model("a", target).await.unwrap();
+        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+            .await
+            .expect("the pending probe should be dropped on disable");
+        assert!(cancelled.unwrap_err().contains("disabled"));
+        finish.send(()).unwrap();
+        other.await.unwrap();
+        assert!(service
+            .run_model_connection_test::<()>("a", async { panic!("disabled probe started") })
+            .await
+            .is_err());
+        service
+            .run_model_connection_test("draft", async { Ok(()) })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

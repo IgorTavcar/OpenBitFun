@@ -2070,10 +2070,9 @@ test("a configured model takes its enabled flag and its limits from this page", 
   await app.press("provider-group-toggle-openai-api.openai.com");
   await app.waitFor("model-enabled-model-1");
 
-  // Disabling is a write of the whole list with that one entry changed, so the
-  // fields this page does not draw stay on the stored entry.
+  // The notice uses the same model label as the row. The host keeps unedited fields.
   await app.press("model-enabled-model-1");
-  await app.waitFor("Configured model is disabled");
+  await app.waitFor("Disabled gpt-4.1-mini");
   const disabled = backend.settingsWrites.filter(entry => entry.path === "ai.models").pop()?.value as Array<
     Record<string, unknown>
   >;

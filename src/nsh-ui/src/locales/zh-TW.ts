@@ -1950,6 +1950,8 @@ export const zhTWMessages: Record<MessageKey, string> = {
   "settings.models.usedByDefaults": "正被設為 {{count}} 項預設模型，刪除後會清除。",
   "settings.models.providerDeletePartial": "已刪除 {{removed}}/{{total}} 個模型後中止：{{error}}",
   "settings.models.providerDeleted": "已刪除 {{name}}",
+  "settings.models.enabled": "已啟用模型 {{name}}",
+  "settings.models.disabled": "已停用模型 {{name}}",
   "settings.models.deleteProviderConfirm": "確認刪除（{{count}} 個模型）",
   "settings.models.deleteProvider": "刪除供應商",
   "settings.models.manualModelIds": "手動輸入模型 ID",
