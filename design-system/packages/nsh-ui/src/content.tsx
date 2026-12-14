@@ -1,4 +1,4 @@
-import { Canvas, cleanup, createAnimatedValue, effect, Image, reduceMotion, Scroll, signal, View,
+import { cleanup, createAnimatedValue, effect, Image, lifecycle, reduceMotion, Scroll, signal, View,
   type ImageProps, type JSX, type ScrollProps, type ScrollRef, type StyleProp, type TextStyle, type ViewProps, type ViewStyle } from "nsh";
 import { sizeToken, space, TextLabel, token, useAppearance } from "./appearance";
 import { cardFrameStyle } from "./surfaces";
@@ -83,19 +83,11 @@ export function CardMedia(props: {
     alignItems: "center", justifyContent: "center", backgroundColor: token("color.surface.scene"),
   }, props.style]}>
     <If when={props.highlight === "accent"}>
-      <Canvas accessibilityElementsHidden style={{ position: "absolute", left: 0, top: 0, width: "100%", height: "100%", pointerEvents: "none" }}
-        draw={(ctx, { width, height }) => {
-          if (!width || !height) return;
-          const x = width * 0.68;
-          const y = height * 0.22;
-          const reach = Math.hypot(x, height - y);
-          const gradient = ctx.createRadialGradient(x, y, 0, x, y, reach);
-          gradient.addColorStop(0, glowColor());
-          gradient.addColorStop(0.55, "transparent");
-          ctx.globalAlpha = 0.1;
-          ctx.fillStyle = gradient;
-          ctx.fillRect(0, 0, width, height);
-        }} />
+      <View accessibilityElementsHidden style={{
+        position: "absolute", left: 0, top: 0, width: "100%", height: "100%", pointerEvents: "none",
+        opacity: 0.1,
+        backgroundImage: `radial-gradient(circle farthest-corner at 68% 22%, ${glowColor()} 0%, transparent 55%)`,
+      }} />
     </If>
     <If when={props.src} else={props.children}>
       <Image src={props.src!} accessibilityLabel={props.label} accessibilityElementsHidden={!props.label}
@@ -214,24 +206,28 @@ export function ScrollArea(props: Pick<ScrollProps, "onScroll" | "smoothWheel" |
       showAfter.set(nextAfter);
     }
   };
-  const fade = (start: boolean) => <Canvas accessibilityElementsHidden
-    style={[{ position: "absolute", pointerEvents: "none" }, horizontal()
-      ? { top: 0, bottom: 0, width: 24, left: start ? 0 : undefined, right: start ? undefined : 0 }
-      : { left: 0, right: 0, height: 20, top: start ? 0 : undefined, bottom: start ? undefined : 0 }]}
-    draw={(ctx, { width, height }) => {
-      const solid = props.edgeColor ?? token("color.surface.raised");
-      const gradient = ctx.createLinearGradient(0, 0, horizontal() ? width : 0, horizontal() ? 0 : height);
-      gradient.addColorStop(start ? 0 : 1, solid);
-      gradient.addColorStop(start ? 1 : 0, withZeroAlpha(solid));
-      ctx.fillStyle = gradient;
-      ctx.fillRect(0, 0, width, height);
-    }} />;
+  const fade = (start: boolean) => {
+    const solid = () => props.edgeColor ?? token("color.surface.raised");
+    const direction = () => horizontal()
+      ? (start ? "to right" : "to left")
+      : (start ? "to bottom" : "to top");
+    return <View accessibilityElementsHidden
+      style={[{
+        position: "absolute", pointerEvents: "none",
+        backgroundImage: `linear-gradient(${direction()}, ${solid()} 0%, ${withZeroAlpha(solid())} 100%)`,
+      }, horizontal()
+        ? { top: 0, bottom: 0, width: 24, left: start ? 0 : undefined, right: start ? undefined : 0 }
+        : { left: 0, right: 0, height: 20, top: start ? 0 : undefined, bottom: start ? undefined : 0 }]} />;
+  };
+  const hoverScrollbar = () => props.scrollbarVisibility === "hover";
   return <View onLayout={props.onLayout} style={[{ minWidth: 0, minHeight: 0, position: "relative" }, props.style]}>
     <Scroll testID={props.testID} ref={node => { if (typeof props.scrollRef === "function") props.scrollRef(node); }}
       role={props.role} accessibilityLabel={props.label} horizontal={horizontal()}
       smoothWheel={props.smoothWheel ?? true} pagingEnabled={props.pagingEnabled}
-      scrollbar={props.scrollbarVisibility !== "hidden" && (props.scrollbarVisibility !== "hover" || hovered())}
-      onMouseEnter={() => hovered.set(true)} onMouseLeave={() => hovered.set(false)}
+      scrollEventThrottle={props.onScroll ? 8 : props.edgeFade ? 32 : undefined}
+      scrollbar={props.scrollbarVisibility !== "hidden" && (!hoverScrollbar() || hovered())}
+      onMouseEnter={hoverScrollbar() ? (() => hovered.set(true)) : undefined}
+      onMouseLeave={hoverScrollbar() ? (() => hovered.set(false)) : undefined}
       onLayout={props.edgeFade ? (event => {
         const size = event.bounds.size;
         viewportLen = horizontal() ? size.width : size.height;
@@ -350,7 +346,7 @@ export function OverflowText(props: { children: string; title?: string; lines?: 
 export function ShimmerText(props: { text: string; active?: boolean; size?: number; style?: SurfaceStyle }) {
   const phase = createAnimatedValue(0);
   const width = signal(0);
-  const active = () => props.active !== false && !reduceMotion();
+  const active = () => props.active !== false && lifecycle() !== "background" && !reduceMotion();
   effect(() => {
     if (!active()) return;
     phase.set(0);

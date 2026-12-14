@@ -429,7 +429,7 @@ function AnchoredMenuList(props: Pick<DropdownMenuProps, "compactItemHeight" | "
                           })}
                         testID={item().testID}
                         focusable={false}
-                        hoverable={!props.sheet}
+                        hoverable={false}
                         disabled={item().disabled}
                         tooltip={item().tooltip && !props.compactItemHeight ? props.renderTooltip?.(item().tooltip!) ?? item().tooltip : undefined}
                         label={item().accessibilityLabel ?? item().label}

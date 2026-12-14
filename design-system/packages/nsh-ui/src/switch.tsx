@@ -1,5 +1,6 @@
 import { signal, Text, View, type TextStyle, type ViewProps, type ViewStyle } from "nsh";
 import { focusPaint, sizeToken, space, token, useAppearance } from "./appearance";
+import { MOTION_DURATION, motionReduced, paintTransition } from "./motion";
 
 export interface SwitchProps {
   value?: boolean;
@@ -54,11 +55,15 @@ export function Switch(props: SwitchProps) {
         borderRadius: radius(), padding: measure("thumbInset"),
         backgroundColor: props.trackColor ?? token(checked() ? "color.control.switch.trackChecked" : "color.control.switch.track"),
         flexDirection: "row", alignItems: "center",
+        ...paintTransition(MOTION_DURATION.fast),
       }, props.trackStyle]}>
         <View style={[{
           width: measure("thumbSize"), height: measure("thumbSize"), borderRadius: radius(),
           backgroundColor: props.thumbColor ?? token("color.control.switch.thumb"),
           transform: [{ translateX: checked() ? measure("thumbTravel") : 0 }],
+          transitionProperty: motionReduced() ? "none" : "transform",
+          transitionDuration: motionReduced() ? 0 : MOTION_DURATION.base,
+          transitionTimingFunction: "spring(520, 38)",
         }, props.thumbStyle]} />
       </View>
       <If when={props.label ?? ""}>

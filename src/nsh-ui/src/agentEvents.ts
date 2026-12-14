@@ -221,10 +221,10 @@ interface LivePaneSlot {
   getRunningTurnId(key: string): string | null;
 }
 
-const FRAME_BUDGET_MS = 16.67;
+const FRAME_BUDGET_MS = 8.33;
 const MAX_FRAME_DT_MS = 28;
 const DRAIN_SAFETY_FALLBACK_MS = 48;
-const IMMEDIATE_STEP_MIN_GAP_MS = 14;
+const IMMEDIATE_STEP_MIN_GAP_MS = 7;
 const SMOOTH_FINISH_MAX_BACKLOG = 360;
 
 /**
@@ -523,13 +523,33 @@ function syncSlotContentFlags(slot: LivePaneSlot): void {
   if (slot.hasThinking() !== anyThinking) slot.hasThinking.set(anyThinking);
 }
 
-function clearDrainSchedule(): void {
+function clearDrainRaf(): void {
   if (drainRafId !== null && typeof cancelAnimationFrame === "function") {
     cancelAnimationFrame(drainRafId);
   }
   drainRafId = null;
+}
+
+function clearDrainSchedule(): void {
+  clearDrainRaf();
   if (drainFallbackTimerId !== null) clearTimeout(drainFallbackTimerId);
   drainFallbackTimerId = null;
+}
+
+function armDrainWatchdog(): void {
+  if (drainFallbackTimerId !== null) return;
+  // Single reusable watchdog when the window throttles rAF while occluded or unfocused;
+  // avoids allocating and clearing a setTimeout on every 120Hz frame while rAF ticks normally.
+  drainFallbackTimerId = setTimeout(() => {
+    drainFallbackTimerId = null;
+    if (pendingChannels.size === 0) return;
+    const nowMs = nowTimestampMs();
+    if (lastDrainFrameMs === null || nowMs - lastDrainFrameMs >= DRAIN_SAFETY_FALLBACK_MS - 4) {
+      drainFrame(nowMs, false);
+      return;
+    }
+    armDrainWatchdog();
+  }, DRAIN_SAFETY_FALLBACK_MS);
 }
 
 function stopDrainIfIdle(): void {
@@ -541,7 +561,7 @@ function stopDrainIfIdle(): void {
 }
 
 function drainFrame(frameTimestamp: number, forceAll = false): void {
-  clearDrainSchedule();
+  clearDrainRaf();
 
   const nowMs = Number.isFinite(frameTimestamp) && frameTimestamp > 0 ? frameTimestamp : nowTimestampMs();
   const smooth = !forceAll && shouldSmoothStream();
@@ -566,24 +586,26 @@ function drainFrame(frameTimestamp: number, forceAll = false): void {
   if (pendingChannels.size > 0) {
     scheduleDrainFrame();
   } else {
+    clearDrainSchedule();
     lastDrainFrameMs = null;
   }
 }
 
 function scheduleDrainFrame(): void {
-  if (drainRafId !== null || drainFallbackTimerId !== null) return;
+  if (drainRafId !== null) return;
   if (!isStreamDraining()) isStreamDraining.set(true);
   if (typeof requestAnimationFrame === "function") {
     drainRafId = requestAnimationFrame(ts => {
       drainRafId = null;
       drainFrame(ts, false);
     });
+    armDrainWatchdog();
+  } else if (drainFallbackTimerId === null) {
+    drainFallbackTimerId = setTimeout(() => {
+      drainFallbackTimerId = null;
+      drainFrame(nowTimestampMs(), false);
+    }, FRAME_BUDGET_MS);
   }
-  // Safety fallback if the window throttles rAF while occluded or unfocused.
-  drainFallbackTimerId = setTimeout(() => {
-    drainFallbackTimerId = null;
-    drainFrame(nowTimestampMs(), false);
-  }, DRAIN_SAFETY_FALLBACK_MS);
 }
 
 function flushSlotStreams(slot: LivePaneSlot): void {

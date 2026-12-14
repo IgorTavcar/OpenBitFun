@@ -310,6 +310,7 @@ import {
   IconButton,
   KbdHint,
   SplitHandle,
+  splitDragging,
   StatusDot,
   TooltipBubble,
   dismissAllTooltips,
@@ -3620,16 +3621,29 @@ function WhiteboardLayer() {
     auxPaneSide();
     showSceneTopBar();
     let current = true;
-    void Promise.all([slot.measure(), layer.measure()]).then(([box, origin]) => {
-      if (!current || !box || !origin) return;
-      frame.set({
-        left: box.pagePosition.x - origin.pagePosition.x,
-        top: box.pagePosition.y - origin.pagePosition.y,
-        width: box.bounds.size.width,
-        height: box.bounds.size.height,
+    let rafId: number | null = null;
+    const measureNow = () => {
+      rafId = null;
+      if (!current) return;
+      void Promise.all([slot.measure(), layer.measure()]).then(([box, origin]) => {
+        if (!current || !box || !origin) return;
+        frame.set({
+          left: box.pagePosition.x - origin.pagePosition.x,
+          top: box.pagePosition.y - origin.pagePosition.y,
+          width: box.bounds.size.width,
+          height: box.bounds.size.height,
+        });
       });
-    });
-    return () => { current = false; };
+    };
+    if (typeof requestAnimationFrame === "function" && untracked(splitDragging)) {
+      rafId = requestAnimationFrame(measureNow);
+    } else {
+      measureNow();
+    }
+    return () => {
+      current = false;
+      if (rafId !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+    };
   });
   return (
     <View
@@ -3794,7 +3808,10 @@ function StudioApp() {
   // The layout is the user's: written back once a change (a drag runs one per frame)
   // holds still, and at once when the app leaves the foreground, the window is asked
   // to close, or the shell goes away, so the last change is never lost.
-  effect(() => persistShellLayout());
+  effect(() => {
+    if (splitDragging()) return;
+    persistShellLayout();
+  });
   effect(() => {
     if (lifecycle() !== "active") untracked(() => void flushShellLayout());
   });

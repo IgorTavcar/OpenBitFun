@@ -129,10 +129,12 @@ export function dismissToast(id: string): void {
   toasts.update(current =>
     current.map(item => (item.id === id ? { ...item, exiting: true } : item)),
   );
+  // Safety net in case the host unmounts or skips animation completion callbacks;
+  // normal dismissal removes the toast directly when ToastCard's exit motion settles.
   const exitHandle = setTimeout(() => {
     toastExitTimers.delete(id);
     removeToastNow(id);
-  }, TOAST_EXIT_MS);
+  }, TOAST_EXIT_MS + 140);
   toastExitTimers.set(id, exitHandle);
   existing.options.onDismiss?.();
 }
@@ -241,6 +243,7 @@ function ToastCard(props: ToastHostProps & { entry: InternalToastEntry }) {
   effect(() => {
     if (props.entry.exiting && !exitPlayed) {
       exitPlayed = true;
+      const entryId = props.entry.id;
       void motion.play(
         motionReduced()
           ? {
@@ -258,7 +261,9 @@ function ToastCard(props: ToastHostProps & { entry: InternalToastEntry }) {
               duration: TOAST_EXIT_MS,
               easing: MOTION_EASE_STANDARD_BEZIER,
             },
-      );
+      ).finally(() => {
+        removeToastNow(entryId);
+      });
     }
   });
 

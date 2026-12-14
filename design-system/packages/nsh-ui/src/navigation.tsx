@@ -551,9 +551,24 @@ export function SplitHandle(props: SplitHandleProps) {
   const dragging = signal(false);
   let dragCounted = false;
   let lastOffset = 0;
+  let pendingDelta = 0;
+  let dragRafId: number | null = null;
+
+  const flushPendingDelta = () => {
+    if (dragRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(dragRafId);
+    }
+    dragRafId = null;
+    if (pendingDelta !== 0) {
+      const delta = pendingDelta;
+      pendingDelta = 0;
+      props.onDelta(delta);
+    }
+  };
 
   const setDragging = (next: boolean) => {
     if (next === dragCounted) return;
+    if (!next) flushPendingDelta();
     dragCounted = next;
     dragging.set(next);
     activeSplitDragCount.update(n => Math.max(0, n + (next ? 1 : -1)));
@@ -567,13 +582,29 @@ export function SplitHandle(props: SplitHandleProps) {
     onPanResponderTerminationRequest: () => false,
     onPanResponderGrant: () => {
       lastOffset = 0;
+      pendingDelta = 0;
       setDragging(true);
     },
     onPanResponderMove: (_e, state) => {
       const current = isHorizontal() ? state.dy : state.dx;
       const delta = current - lastOffset;
       lastOffset = current;
-      if (delta !== 0) props.onDelta(delta);
+      if (delta === 0) return;
+      if (typeof requestAnimationFrame !== "function") {
+        props.onDelta(delta);
+        return;
+      }
+      pendingDelta += delta;
+      if (dragRafId === null) {
+        dragRafId = requestAnimationFrame(() => {
+          dragRafId = null;
+          if (pendingDelta !== 0) {
+            const batchDelta = pendingDelta;
+            pendingDelta = 0;
+            props.onDelta(batchDelta);
+          }
+        });
+      }
     },
     onPanResponderRelease: () => {
       setDragging(false);

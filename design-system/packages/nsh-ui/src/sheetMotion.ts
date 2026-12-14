@@ -2,8 +2,7 @@ import {
   Animated, PanResponder, cleanup, createAnimatedValue, effect, signal, untracked,
   type AnimatedNode, type CompositeAnimation, type ViewStyle,
 } from "nsh";
-import { MOTION_DURATION, MOTION_EASE_DRAWER_BEZIER, MOTION_EASE_STANDARD_BEZIER,
-  REDUCED_MOTION_FADE_MS, motionReduced } from "./motion";
+import { MOTION_EASE_STANDARD_BEZIER, REDUCED_MOTION_FADE_MS, motionReduced } from "./motion";
 
 export type SheetEdge = "bottom" | "left" | "right" | "center";
 
@@ -22,19 +21,29 @@ export interface SheetMotionOptions {
 }
 
 /**
+ * Apple UIScrollView asymptotic hyperbolic rubber-band resistance for over-drag:
+ * soft initial give, continuous deceleration, never hits a hard linear clamp.
+ */
+function rubberBandProgress(overPx: number, span: number): number {
+  if (overPx <= 0 || span <= 0) return 0;
+  return (1 - 1 / ((overPx * 0.55) / span + 1)) * 0.14;
+}
+
+/**
  * Interruptible presence + 1:1 velocity-aware drag-to-dismiss engine shared by
  * phone bottom sheets (`ModalDialog`), side drawers (`CompactDrawer`,
  * `OverlaySidebarDrawer`, `AuxPaneSheet`), and desktop centered dialogs.
  *
  * One `AnimatedValue` (`progress: 0..1`) drives surface travel AND backdrop dim
- * in lockstep so reversing mid-close or mid-drag never drifts or jumps.
+ * in lockstep using NSH's analytical UI-thread spring physics so reversing
+ * mid-close or flinging to dismiss preserves exact velocity without jumps.
  */
 export function createSheetMotion(options: SheetMotionOptions) {
   const present = signal(untracked(options.open));
   const progress = createAnimatedValue(0);
   let activeAnim: CompositeAnimation | null = null;
   let dragging = false;
-  const duration = (mobile: number, desktop: number) => options.compact?.() ? mobile : desktop;
+  let pendingDismissVelocity = 0;
 
   const stopAnim = () => {
     const previous = activeAnim;
@@ -49,13 +58,41 @@ export function createSheetMotion(options: SheetMotionOptions) {
     progress.flattenOffset();
   };
 
-  const runTo = (target: 0 | 1, ms: number, onDone?: (finished: boolean) => void) => {
+  const runSpringOrReduced = (
+    target: 0 | 1,
+    edge: SheetEdge,
+    velocity = 0,
+    onDone?: (finished: boolean) => void,
+  ) => {
     stopAnim();
-    const animation = Animated.timing(progress, {
-      toValue: target,
-      duration: ms,
-      easing: motionReduced() ? MOTION_EASE_STANDARD_BEZIER : MOTION_EASE_DRAWER_BEZIER,
-    });
+    const compact = Boolean(options.compact?.());
+    const animation = motionReduced()
+      ? Animated.timing(progress, {
+          toValue: target,
+          duration: REDUCED_MOTION_FADE_MS,
+          easing: MOTION_EASE_STANDARD_BEZIER,
+        })
+      : Animated.spring(progress, {
+          toValue: target,
+          stiffness:
+            target === 1
+              ? edge === "center"
+                ? (compact ? 340 : 400)
+                : (compact ? 300 : 340)
+              : edge === "center"
+                ? 440
+                : 380,
+          damping:
+            target === 1
+              ? edge === "center"
+                ? (compact ? 36 : 38)
+                : (compact ? 34 : 36)
+              : edge === "center"
+                ? 42
+                : 39,
+          mass: 1,
+          ...(velocity !== 0 ? { velocity } : undefined),
+        });
     activeAnim = animation;
     void animation.start(({ finished }) => {
       if (animation !== activeAnim) return;
@@ -67,6 +104,7 @@ export function createSheetMotion(options: SheetMotionOptions) {
   effect(() => {
     const isOpen = options.open();
     if (isOpen) {
+      pendingDismissVelocity = 0;
       if (!untracked(present)) {
         stopAnim();
         progress.set(0);
@@ -78,18 +116,14 @@ export function createSheetMotion(options: SheetMotionOptions) {
         progress.set(1);
         return;
       }
-      const edge = untracked(options.edge);
-      const enterMs = motionReduced()
-        ? REDUCED_MOTION_FADE_MS
-        : edge === "center"
-          ? duration(MOTION_DURATION.sheetInMobile, MOTION_DURATION.sheetInDesktop)
-          : duration(MOTION_DURATION.sheetInMobile, MOTION_DURATION.drawerIn);
-      runTo(1, enterMs);
+      runSpringOrReduced(1, untracked(options.edge));
       return;
     }
 
     if (!untracked(present)) return;
     endDrag();
+    const dismissVelocity = pendingDismissVelocity;
+    pendingDismissVelocity = 0;
     if (options.instant?.() && !options.animateHeadlessExit) {
       stopAnim();
       progress.set(0);
@@ -97,13 +131,7 @@ export function createSheetMotion(options: SheetMotionOptions) {
       return;
     }
 
-    const edge = untracked(options.edge);
-    const exitMs = motionReduced()
-      ? REDUCED_MOTION_FADE_MS
-      : edge === "center"
-        ? MOTION_DURATION.sheetOutDesktop
-        : duration(MOTION_DURATION.sheetOutMobile, MOTION_DURATION.drawerOut);
-    runTo(0, exitMs, finished => {
+    runSpringOrReduced(0, untracked(options.edge), dismissVelocity, finished => {
       if (finished && !options.open()) present.set(false);
     });
   });
@@ -143,7 +171,7 @@ export function createSheetMotion(options: SheetMotionOptions) {
       const rawDelta = edge === "bottom" ? state.dy : edge === "left" ? -state.dx : state.dx;
       progress.set(rawDelta >= 0
         ? -Math.min(1, rawDelta / span)
-        : Math.min(0.08, (-rawDelta * 0.18) / span));
+        : rubberBandProgress(-rawDelta, span));
     },
     onPanResponderRelease: (_event, state) => {
       if (!dragging) return;
@@ -153,10 +181,14 @@ export function createSheetMotion(options: SheetMotionOptions) {
       const rawDelta = edge === "bottom" ? state.dy : edge === "left" ? -state.dx : state.dx;
       const velocity = edge === "bottom" ? state.vy : edge === "left" ? -state.vx : state.vx;
       const allowed = options.canDismiss ? options.canDismiss() : true;
-      if (allowed && (rawDelta > span * 0.32 || velocity > 520)) {
+      // Kinematic deceleration projection so decisive flicks commit naturally with handoff velocity.
+      const projectedDelta = rawDelta + velocity * 0.18;
+      if (allowed && (rawDelta > span * 0.32 || velocity > 480 || (rawDelta > 24 && projectedDelta > span * 0.45))) {
+        pendingDismissVelocity = Math.max(-8, Math.min(0, -velocity / span));
         options.onDismiss?.();
         // A guarded form can decline dismissal.
         if (!options.open()) return;
+        pendingDismissVelocity = 0;
       }
       restoreOpen(Math.max(-4, Math.min(4, -velocity / span)));
     },
@@ -178,13 +210,13 @@ export function createSheetMotion(options: SheetMotionOptions) {
     const edge = options.edge();
     const span = Math.max(180, options.extent());
     if (edge === "bottom") {
-      return [{ translateY: progress.interpolate({ inputRange: [0, 1, 1.08], extrapolate: "clamp", outputRange: [span, 0, -span * 0.08] }) }];
+      return [{ translateY: progress.interpolate({ inputRange: [0, 1, 1.14], extrapolate: "clamp", outputRange: [span, 0, -span * 0.14] }) }];
     }
     if (edge === "left") {
-      return [{ translateX: progress.interpolate({ inputRange: [0, 1, 1.08], extrapolate: "clamp", outputRange: [-span, 0, span * 0.08] }) }];
+      return [{ translateX: progress.interpolate({ inputRange: [0, 1, 1.14], extrapolate: "clamp", outputRange: [-span, 0, span * 0.14] }) }];
     }
     if (edge === "right") {
-      return [{ translateX: progress.interpolate({ inputRange: [0, 1, 1.08], extrapolate: "clamp", outputRange: [span, 0, -span * 0.08] }) }];
+      return [{ translateX: progress.interpolate({ inputRange: [0, 1, 1.14], extrapolate: "clamp", outputRange: [span, 0, -span * 0.14] }) }];
     }
     return [
       { translateY: progress.interpolate({ inputRange: [0, 1], outputRange: [8, 0] }) },

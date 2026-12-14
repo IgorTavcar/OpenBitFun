@@ -58,7 +58,6 @@ export function ToastSurface(props: {
       borderRadius: sizeToken("radius.lg"), borderCurve: "continuous", borderWidth: sizeToken("border.width.default"),
       borderColor: token(tone() === "neutral" ? "color.border.default" : `color.status.${tone()}.border`),
       backgroundColor: props.surfaceColor ?? token("color.surface.raised"),
-      backdropFilter: "blur(16px) saturate(1.2)",
       boxShadow: token("shadow.overlay"), pointerEvents: "box-none" }, props.style]}>
     <View style={{ marginRight: space(2), flexShrink: 0, pointerEvents: "none" }}>
       <Icon name={props.icon ?? toastIcons[tone()]} size={15}

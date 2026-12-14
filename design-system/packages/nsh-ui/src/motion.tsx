@@ -134,11 +134,24 @@ export function createPopupFade(
     const reduced = motionReduced();
     const enterMs = typeof enterDuration === "function" ? enterDuration() : enterDuration;
     const exitMs = typeof exitDuration === "function" ? exitDuration() : exitDuration;
-    const fade = Animated.timing(fadeValue(), {
-      toValue: opening ? 1 : 0,
-      duration: reduced ? REDUCED_MOTION_FADE_MS : opening ? enterMs : exitMs,
-      easing: reduced ? MOTION_EASE_STANDARD_BEZIER : easing,
-    });
+    const fade = reduced
+      ? Animated.timing(fadeValue(), {
+          toValue: opening ? 1 : 0,
+          duration: REDUCED_MOTION_FADE_MS,
+          easing: MOTION_EASE_STANDARD_BEZIER,
+        })
+      : enterMs === 0 || exitMs === 0
+        ? Animated.timing(fadeValue(), {
+            toValue: opening ? 1 : 0,
+            duration: opening ? enterMs : exitMs,
+            easing,
+          })
+        : Animated.spring(fadeValue(), {
+            toValue: opening ? 1 : 0,
+            stiffness: opening ? 440 : 520,
+            damping: opening ? 40 : 44,
+            mass: 1,
+          });
     void fade.start(({ finished }) => {
       if (finished && !opening && !isOpen()) present.set(false);
     });
@@ -236,17 +249,19 @@ export function SlidingRowHighlight(props: {
     }
 
     activeMove?.stop();
-    activeMove = Animated.timing(pillY, {
+    activeMove = Animated.spring(pillY, {
       toValue: rect.y,
-      duration: 90,
-      easing: MOTION_EASE_STANDARD_BEZIER,
+      stiffness: 560,
+      damping: 45,
+      mass: 1,
     });
     void activeMove.start();
 
     if (untracked(pillHeight) !== rect.height) {
       pillRef()?.animateLayout({
-        type: "easeInEaseOut",
-        duration: 90,
+        type: "spring",
+        stiffness: 560,
+        damping: 45,
       });
       pillHeight.set(rect.height);
     }

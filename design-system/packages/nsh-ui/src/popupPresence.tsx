@@ -58,10 +58,9 @@ export function PopupOverlay(props: OverlayProps & { opaqueSurface?: boolean }) 
   const overlayOpacity = () => {
     const raw = popup.fade.opacity;
     if (surface.opaqueSurface === false || motionReduced()) return raw;
-    // Expand with an opaque surface and dissolve for the full closing motion.
-    return popup.open()
-      ? raw.interpolate({ inputRange: [0, 0.28, 1], outputRange: [0, 1, 1] })
-      : raw;
+    // Continuous monotonic opacity curve shared by open and close so mid-flight
+    // interruption never jumps across a branch discontinuity.
+    return raw.interpolate({ inputRange: [0, 0.35, 1], outputRange: [0, 0.94, 1], extrapolate: "clamp" });
   };
   return (
     <Overlay {...rest} anchor={anchor()}

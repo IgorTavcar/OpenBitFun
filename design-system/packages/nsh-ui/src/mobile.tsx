@@ -8,6 +8,7 @@ import { Avatar, Card } from "./content";
 import { Alert, type AlertTone } from "./feedback";
 import { Checkbox, Input, NumberInput, Radio, SegmentedControl, Textarea } from "./forms";
 import { StatusPill } from "./selection";
+import { MOTION_DURATION, MOTION_EASE_STANDARD, motionReduced } from "./motion";
 import { Spinner } from "./spinner";
 import { Switch } from "./switch";
 
@@ -190,10 +191,21 @@ export function MobileListRow(props: { label: string; supportingText?: string; l
 
 export function MobileDisclosure(props: { title: string; open: boolean; disabled?: boolean; leading?: JSX.Element;
   metadata?: JSX.Element; children: JSX.Element; onToggle: () => void; style?: MobileStyle }) {
-  return <Collapsible open={props.open} style={props.style} content={props.children}>
+  return <Collapsible
+    open={props.open}
+    reveal={!motionReduced()}
+    revealSpring={{ stiffness: 360, damping: 34, mass: 1 }}
+    style={props.style}
+    content={props.children}
+  >
     <MobileListRow label={props.title} leading={props.leading} disabled={props.disabled} expanded={props.open} onPress={props.onToggle}
       trailing={<View style={{ flexDirection: "row", alignItems: "center", gap: space(2) }}>
-        {props.metadata}<View style={{ transform: [{ rotate: props.open ? "180deg" : "0deg" }] }}><Glyph paths="chevron-down" size={16} tone="muted" /></View>
+        {props.metadata}<View style={{
+          transform: [{ rotate: props.open ? "180deg" : "0deg" }],
+          transitionProperty: motionReduced() ? "none" : "transform",
+          transitionDuration: motionReduced() ? 0 : MOTION_DURATION.fast,
+          transitionTimingFunction: MOTION_EASE_STANDARD,
+        }}><Glyph paths="chevron-down" size={16} tone="muted" /></View>
       </View>} />
   </Collapsible>;
 }

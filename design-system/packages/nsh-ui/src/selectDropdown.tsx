@@ -280,6 +280,7 @@ function SelectPopoverSurface<T extends string>(props: Pick<SelectDropdownProps<
                     if (!opt().disabled) highlight(opt().value);
                   }}
                   focusable={false}
+                  hoverable={false}
                   disabled={opt().disabled}
                   label={opt().accessibilityLabel ?? opt().label}
                   selected={opt().value === props.value}

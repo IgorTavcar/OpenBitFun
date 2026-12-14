@@ -626,8 +626,11 @@ function ImageLightboxView(props: {
     },
     onPanResponderRelease: (_event, state) => {
       dragging = false;
-      const dismiss = Math.abs(state.dy) > 110 || Math.abs(state.vy) > 550;
+      const projected = Math.abs(state.dy + state.vy * 0.16);
+      const dismiss = Math.abs(state.dy) > 110 || Math.abs(state.vy) > 520 || (Math.abs(state.dy) > 36 && projected > 160);
       if (dismiss) {
+        lightboxDismissVelocity = state.vy;
+        lightboxDismissDirection = state.dy !== 0 ? Math.sign(state.dy) : Math.sign(state.vy || 1);
         closeImageLightbox();
         return;
       }
@@ -709,6 +712,9 @@ function ImageLightboxView(props: {
   );
 }
 
+let lightboxDismissVelocity = 0;
+let lightboxDismissDirection = 0;
+
 export function ImageLightboxHost() {
   const present = signal(false);
   const heldImage = signal<LightboxImage | null>(null);
@@ -723,23 +729,33 @@ export function ImageLightboxHost() {
   effect(() => {
     const img = lightboxImage();
     if (img) {
+      lightboxDismissVelocity = 0;
+      lightboxDismissDirection = 0;
       heldImage.set(img);
       present.set(true);
       dragY.set(0);
       activeAnim?.stop();
-      const enterMs = motionReduced()
-        ? REDUCED_MOTION_FADE_MS
-        : motionDuration(MOTION_DURATION.lightboxMobile, { desktopMs: MOTION_DURATION.lightboxDesktop });
-      activeAnim = Animated.timing(progress, {
-        toValue: 1,
-        duration: enterMs,
-        easing: motionReduced() ? MOTION_EASE_STANDARD_BEZIER : MOTION_EASE_DRAWER_BEZIER,
-      });
+      activeAnim = motionReduced()
+        ? Animated.timing(progress, {
+            toValue: 1,
+            duration: REDUCED_MOTION_FADE_MS,
+            easing: MOTION_EASE_STANDARD_BEZIER,
+          })
+        : Animated.spring(progress, {
+            toValue: 1,
+            stiffness: 340,
+            damping: 35,
+            mass: 1,
+          });
       void activeAnim.start();
       return;
     }
 
     if (!untracked(present)) return;
+    const dismissVelocity = lightboxDismissVelocity;
+    const dismissDirection = lightboxDismissDirection;
+    lightboxDismissVelocity = 0;
+    lightboxDismissDirection = 0;
     if (isHeadlessMotionSync()) {
       activeAnim?.stop();
       progress.set(0);
@@ -750,23 +766,51 @@ export function ImageLightboxHost() {
     }
 
     activeAnim?.stop();
-    const exitMs = motionReduced() ? REDUCED_MOTION_FADE_MS : MOTION_DURATION.lightboxOut;
-    activeAnim = Animated.parallel([
-      Animated.timing(progress, {
+    if (motionReduced()) {
+      activeAnim = Animated.timing(progress, {
         toValue: 0,
-        duration: exitMs,
-        easing: motionReduced() ? MOTION_EASE_STANDARD_BEZIER : MOTION_EASE_DRAWER_BEZIER,
-      }),
-      Animated.timing(dragY, {
-        toValue: 0,
-        duration: exitMs,
-        easing: MOTION_EASE_DRAWER_BEZIER,
-      }),
-    ]);
+        duration: REDUCED_MOTION_FADE_MS,
+        easing: MOTION_EASE_STANDARD_BEZIER,
+      });
+    } else if (dismissDirection !== 0) {
+      // Carry the swipe-to-dismiss momentum smoothly along the finger's travel
+      // direction instead of snapping dragY back toward the center.
+      activeAnim = Animated.parallel([
+        Animated.spring(progress, {
+          toValue: 0,
+          stiffness: 380,
+          damping: 38,
+          mass: 1,
+        }),
+        Animated.spring(dragY, {
+          toValue: dismissDirection * 320,
+          stiffness: 360,
+          damping: 36,
+          mass: 1,
+          velocity: dismissVelocity,
+        }),
+      ]);
+    } else {
+      activeAnim = Animated.parallel([
+        Animated.spring(progress, {
+          toValue: 0,
+          stiffness: 400,
+          damping: 38,
+          mass: 1,
+        }),
+        Animated.spring(dragY, {
+          toValue: 0,
+          stiffness: 400,
+          damping: 38,
+          mass: 1,
+        }),
+      ]);
+    }
     void activeAnim.start(({ finished }) => {
       if (finished && !lightboxImage()) {
         present.set(false);
         heldImage.set(null);
+        dragY.set(0);
       }
     });
   });

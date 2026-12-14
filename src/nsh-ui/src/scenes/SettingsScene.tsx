@@ -9279,7 +9279,7 @@ function SettingsPageViewport(props: { pageId: SettingsPageId; deviceId: string;
     viewport.scrollTo({ y, animated: false });
   };
   return (
-    <Scroll smoothWheel ref={node => { viewport = node; }} testID="settings-page-scroll"
+    <Scroll smoothWheel scrollEventThrottle={64} ref={node => { viewport = node; }} testID="settings-page-scroll"
       style={{ flex: 1, minHeight: 0 }} contentStyle={{ alignItems: "center" }}
       onLayout={event => {
         viewportHeight = event.bounds.size.height;

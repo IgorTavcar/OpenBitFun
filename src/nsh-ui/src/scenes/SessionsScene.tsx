@@ -556,7 +556,9 @@ import {
   MOTION_DURATION,
   MOTION_EASE_DRAWER_BEZIER,
   MOTION_EASE_STANDARD_BEZIER,
+  MOTION_SPRING_SNAPPY,
   MorphSlot,
+  REDUCED_MOTION_FADE_MS,
   SlidingRowHighlight,
   SmoothDisclosure,
   enterMotion,
@@ -1446,8 +1448,8 @@ function revealSearchMatch(): void {
   if (!match) return;
   const row = primaryTranscriptBlocks().rows[match.rowIndex];
   // A hit past a clamped message or a cut long reply is shown, not left folded away.
-  if (row?.kind === "user" && !expandedUserMessages().includes(row.partKey)) {
-    expandedUserMessages.update(keys => [...keys, row.partKey]);
+  if (row?.kind === "user" && !untracked(userMessageExpandedSignal(row.partKey))) {
+    userMessageExpandedSignal(row.partKey).set(true);
   } else if (row?.kind === "text" && row.itemKey) {
     fullReplySignal(row.itemKey).set(true);
   }
@@ -2501,7 +2503,27 @@ function CopyChip(props: { partKey: string; text: string }) {
 
 /** User messages longer than this many lines start clamped behind "Show more". */
 const USER_MESSAGE_CLAMP_LINES = 12;
-const expandedUserMessages = signal<string[]>([]);
+const expandedUserMessageSignals = new Map<string, Signal<boolean>>();
+
+function userMessageExpandedSignal(partKey: string): Signal<boolean> {
+  let sig = expandedUserMessageSignals.get(partKey);
+  if (!sig) {
+    if (expandedUserMessageSignals.size >= 256) {
+      const oldest = expandedUserMessageSignals.keys().next().value;
+      if (oldest !== undefined) expandedUserMessageSignals.delete(oldest);
+    }
+    sig = signal(false);
+    expandedUserMessageSignals.set(partKey, sig);
+  }
+  return sig;
+}
+
+function resetExpandedUserMessages(): void {
+  for (const sig of expandedUserMessageSignals.values()) {
+    if (untracked(sig)) sig.set(false);
+  }
+  expandedUserMessageSignals.clear();
+}
 
 /** Converts persisted or live `UserImage` items back to `ImageAttachment[]` for retry / edit-and-rerun. */
 function userImagesToAttachments(images: ReadonlyArray<UserImage>): ImageAttachment[] {
@@ -2667,7 +2689,7 @@ function UserBubble(props: {
   const long = computed(
     () => displayText().split("\n").length > USER_MESSAGE_CLAMP_LINES || displayText().length > 900,
   );
-  const expanded = computed(() => expandedUserMessages().includes(props.partKey));
+  const expanded = userMessageExpandedSignal(props.partKey);
   // Keep the hover targets next to a short prompt without reserving a
   // blank line beneath it. Let flex wrap them below a wide message. Touch,
   // attachments and the in-place editor keep their dedicated action row.
@@ -2799,12 +2821,7 @@ function UserBubble(props: {
             role="button"
             accessibilityLabel={`user-message-toggle-${props.partKey}`}
             onPress={() => {
-              const current = expandedUserMessages();
-              expandedUserMessages.set(
-                current.includes(props.partKey)
-                  ? current.filter(key => key !== props.partKey)
-                  : [...current, props.partKey],
-              );
+              expanded.set(!untracked(expanded));
             }}
             style={{
               alignSelf: "flex-start",
@@ -3169,7 +3186,27 @@ function MessageHistoryDialog() {
  * so reasoning never expands then snaps shut and jumps the transcript height.
  * A reader can expand or collapse any block by hand at any time.
  */
-const thinkingOverrides = signal<Record<string, boolean>>({});
+const thinkingExpandedSignals = new Map<string, Signal<boolean>>();
+
+function thinkingExpandedSignal(partKey: string): Signal<boolean> {
+  let sig = thinkingExpandedSignals.get(partKey);
+  if (!sig) {
+    if (thinkingExpandedSignals.size >= 256) {
+      const oldest = thinkingExpandedSignals.keys().next().value;
+      if (oldest !== undefined) thinkingExpandedSignals.delete(oldest);
+    }
+    sig = signal(false);
+    thinkingExpandedSignals.set(partKey, sig);
+  }
+  return sig;
+}
+
+function resetThinkingOverrides(): void {
+  for (const sig of thinkingExpandedSignals.values()) {
+    if (untracked(sig)) sig.set(false);
+  }
+  thinkingExpandedSignals.clear();
+}
 
 function ThinkingBlock(props: {
   pane?: 0 | 1;
@@ -3182,7 +3219,8 @@ function ThinkingBlock(props: {
 }) {
   const selection = useTranscriptSelectionSource(() => props.partKey);
   let tailRef: ScrollRef | undefined;
-  const expanded = computed(() => thinkingOverrides()[props.partKey] === true);
+  let followTail = true;
+  const expanded = thinkingExpandedSignal(props.partKey);
   const resolvedText = () => (typeof props.text === "function" ? props.text() : props.text);
   const labelText = () =>
     props.live
@@ -3192,10 +3230,11 @@ function ThinkingBlock(props: {
         : tr("chat.thinking");
   const chevronEnter = props.live && !isHeadlessMotionSync() ? inlineStateEnterMotion(40) : null;
   effect(() => {
-    // Tail-follow while the reasoning streams into a block the reader opened.
+    // Tail-follow while the reasoning streams into a block the reader opened,
+    // without yanking back down if the reader intentionally scrolled up.
     if (props.live && expanded()) {
       resolvedText();
-      tailRef?.scrollToEnd({ animated: false });
+      if (followTail) tailRef?.scrollToEnd({ animated: false });
     }
   });
   return (
@@ -3203,8 +3242,17 @@ function ThinkingBlock(props: {
       open={expanded}
       contentGap={space.xs}
       content={() => (
-        <Scroll smoothWheel ref={tailRef}
-          style={{ marginLeft: TRANSCRIPT_ROW_RAIL_OFFSET + space.md, maxHeight: 300, minHeight: 0 }} scrollbar={true}>
+        <Scroll
+          smoothWheel
+          scrollEventThrottle={32}
+          ref={el => { tailRef = el ?? undefined; }}
+          onScroll={event => {
+            const distanceFromEnd = Math.max(0, event.contentSize.height - event.size.height - event.offset.y);
+            followTail = distanceFromEnd <= 24;
+          }}
+          style={{ marginLeft: TRANSCRIPT_ROW_RAIL_OFFSET + space.md, maxHeight: 300, minHeight: 0 }}
+          scrollbar={true}
+        >
           <TextView
             markdown={resolvedText()}
             ref={selection.textViewRef}
@@ -3223,15 +3271,9 @@ function ThinkingBlock(props: {
       <FlowDisclosureRow
         label={`thinking-${props.partKey}`} expanded={expanded()}
         onPress={() => {
-          thinkingOverrides.update(current => {
-            const nextVal = !expanded();
-            const keys = Object.keys(current);
-            if (keys.length >= 256 && !(props.partKey in current)) {
-              const trimmed = Object.fromEntries(keys.slice(keys.length - 255).map(k => [k, current[k]!]));
-              return { ...trimmed, [props.partKey]: nextVal };
-            }
-            return { ...current, [props.partKey]: nextVal };
-          });
+          const next = !untracked(expanded);
+          if (next) followTail = true;
+          expanded.set(next);
         }}
         style={{
           alignSelf: "flex-start",
@@ -4367,18 +4409,63 @@ function DesktopWelcome() {
   </View>;
 }
 
-/** Subtle elevated floating circular scroll-to-bottom control. */
-function LatestPill(props?: { onPress?: () => void; accessibilityLabel?: string }) {
-  const motion = enterMotion("fadeInUp", MOTION_DURATION.fast);
+/** Subtle elevated floating circular scroll-to-bottom control with symmetrical spring presence. */
+function LatestPill(props: { visible: () => boolean; onPress?: () => void; accessibilityLabel?: string }) {
+  const initialVisible = untracked(props.visible);
+  const mounted = signal(initialVisible);
+  const progress = createAnimatedValue(initialVisible ? 1 : 0);
+  let activeAnim: CompositeAnimation | null = null;
+  let seq = 0;
+
+  effect(() => {
+    const show = props.visible();
+    seq += 1;
+    const ticket = seq;
+    activeAnim?.stop();
+    activeAnim = null;
+
+    if (isHeadlessMotionSync()) {
+      mounted.set(show);
+      progress.set(show ? 1 : 0);
+      return;
+    }
+
+    if (show) {
+      mounted.set(true);
+      activeAnim = motionReduced()
+        ? Animated.timing(progress, { toValue: 1, duration: REDUCED_MOTION_FADE_MS, easing: MOTION_EASE_STANDARD_BEZIER })
+        : Animated.spring(progress, { toValue: 1, ...MOTION_SPRING_SNAPPY });
+      void activeAnim.start(() => {
+        if (seq === ticket) activeAnim = null;
+      });
+    } else if (untracked(mounted)) {
+      activeAnim = motionReduced()
+        ? Animated.timing(progress, { toValue: 0, duration: REDUCED_MOTION_FADE_MS, easing: MOTION_EASE_STANDARD_BEZIER })
+        : Animated.spring(progress, { toValue: 0, ...MOTION_SPRING_SNAPPY });
+      void activeAnim.start(({ finished }) => {
+        if (seq !== ticket) return;
+        activeAnim = null;
+        if (finished && !untracked(props.visible)) mounted.set(false);
+      });
+    }
+  });
+  cleanup(() => {
+    seq += 1;
+    activeAnim?.stop();
+    activeAnim = null;
+  });
+
+  const translateY = progress.interpolate({ inputRange: [0, 1], outputRange: [8, 0] });
+  const scale = progress.interpolate({ inputRange: [0, 1], outputRange: [0.9, 1] });
   const size = () => (compactLayout() ? 36 : controlHeight.md);
   return (
-    <NativeButton
-      accessibilityLabel={props?.accessibilityLabel ?? "Latest"}
-      tooltip={resolveTooltip(tr("sessions.latest"))}
-      hitSlop={compactLayout() ? touchSlop(36) : undefined}
-      onPress={props?.onPress ?? jumpToTranscriptEndSmooth}
-      style={[
-        {
+    <If when={mounted()}>
+      <NativeButton
+        accessibilityLabel={props.accessibilityLabel ?? "Latest"}
+        tooltip={resolveTooltip(tr("sessions.latest"))}
+        hitSlop={compactLayout() ? touchSlop(36) : undefined}
+        onPress={props.onPress ?? jumpToTranscriptEndSmooth}
+        style={{
           position: "absolute",
           bottom: space.sm,
           ...(compactLayout() ? { right: space.md } : { alignSelf: "center" }),
@@ -4387,24 +4474,28 @@ function LatestPill(props?: { onPress?: () => void; accessibilityLabel?: string 
           alignItems: "center",
           justifyContent: "center",
           borderRadius: radii.pill,
+          borderCurve: "continuous",
           borderWidth: 1,
           borderColor: palette().borderStrong,
-          backgroundColor: palette().glassOverlayBg,
-          backdropFilter: "blur(12px)",
+          // Opaque elevated surface keeps macOS shadows on the unmasked 120Hz
+          // shadowPath fast path and avoids live backdrop blur over the scrolling list.
+          backgroundColor: palette().surfaceElevated,
           boxShadow: palette().shadowOverlay,
+          opacity: progress,
+          transform: motionReduced() ? undefined : [{ translateY }, { scale }],
+          pointerEvents: props.visible() ? "auto" : "none",
           transformOrigin: "bottom center",
           cursor: "pointer",
           userSelect: "none",
           ...pressTransition(MOTION_DURATION.fast),
-        },
-        motion.style,
-      ]}
-      hoverStyle={{ backgroundColor: palette().panelHover }}
-      activeStyle={tactileActiveStyle(0.95)}
-      focusVisibleStyle={focusRingStyle()}
-    >
-      <Icon name="arrow-down" size={14} color={palette().text} />
-    </NativeButton>
+        }}
+        hoverStyle={{ backgroundColor: palette().panelHover }}
+        activeStyle={tactileActiveStyle(0.95)}
+        focusVisibleStyle={focusRingStyle()}
+      >
+        <Icon name="arrow-down" size={14} color={palette().text} />
+      </NativeButton>
+    </If>
   );
 }
 
@@ -5179,11 +5270,16 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
       stageOpacity.set(1);
       return;
     }
-    stageOpacity.set(0);
     if (loading) {
+      stageOpacity.set(0);
       scheduleGrace(targetKey);
+    } else if (motionReduced()) {
+      stageOpacity.set(1);
     } else {
-      startFadeIn();
+      // Immediately readable & interactive at t = 0 with a crisp micro-settle,
+      // eliminating the 285-360ms fade-to-blank dead latency on cached session switches.
+      stageOpacity.set(0.9);
+      fadeTo(1, 85, MOTION_EASE_DRAWER_BEZIER);
     }
   };
 
@@ -5191,64 +5287,16 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
     scheduleGrace(initialKey);
   }
 
-  // Track session switches: dissolve outgoing session out cleanly before mounting incoming.
+  // Track session switches: commit immediately with zero dead lockout so cached
+  // sessions respond on the very next display frame.
   effect(() => {
     const nextKey = props.sessionKey();
     const shownKey = untracked(displayedKey);
-    const currentStage = untracked(stage);
-
-    if (nextKey === shownKey) {
-      // User toggled A -> B -> A mid fade-out: recover smoothly back to full opacity.
-      if (currentStage === "fading-out" && !untracked(props.isLoadingEmpty)) {
-        stopFade();
-        batch(() => {
-          frozenSnapshot.set(null);
-          stage.set("settled");
-        });
-        if (mountedListEl) {
-          props.scrollController.attach(mountedListEl);
-          props.onListRef(mountedListEl);
-        }
-        fadeTo(1, fadeInMs(), MOTION_EASE_DRAWER_BEZIER);
-      }
-      return;
-    }
+    if (nextKey === shownKey) return;
 
     switchStartedAt = Date.now();
     cancelGrace();
-
-    if (isHeadlessMotionSync()) {
-      commitTarget(nextKey);
-      return;
-    }
-
-    // Canvas is already invisible (waiting for load or queued for first-frame fade-in): swap straight in.
-    if (currentStage === "waiting-load" || fadeInRaf !== null) {
-      commitTarget(nextKey);
-      return;
-    }
-
-    // Already dissolving an older view to 0: let the active fade finish and land directly on `nextKey`.
-    if (currentStage === "fading-out") {
-      return;
-    }
-
-    const outgoing = lastLive && lastLive.key === shownKey ? lastLive : null;
-    if (!outgoing) {
-      commitTarget(nextKey);
-      return;
-    }
-
-    // Detach scroll controller immediately so the incoming session's data updates
-    // cannot jump the fading-out list's scroll position.
-    props.scrollController.attach(undefined);
-    batch(() => {
-      frozenSnapshot.set(outgoing);
-      stage.set("fading-out");
-    });
-    fadeTo(0, fadeOutMs(), MOTION_EASE_STANDARD_BEZIER, () => {
-      commitTarget(untracked(props.sessionKey));
-    });
+    commitTarget(nextKey);
   });
 
   // Track loading completion for the currently displayed session.
@@ -5274,41 +5322,19 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
       } else if (currentStage === "loading-shown") {
         const staysWelcome = Boolean(untracked(() => props.empty?.())) && Boolean(props.emptyView);
         if (staysWelcome) {
-          // Blank session confirmed: keep the welcome view anchored at identical bounds
-          // and let its caption switch calmly from "Loading..." to the welcome title.
           stage.set("settled");
-        } else if (fadeInRaf !== null) {
-          // Loading view has not even begun fading in yet (opacity is still 0).
-          stopFade();
-          stage.set("settled");
-          stageOpacity.set(0);
-          startFadeIn();
         } else {
-          // Messages arrived after a slow remote load: dissolve loading state out, then fade list in.
+          stopFade();
           batch(() => {
-            frozenSnapshot.set({
-              key: shownKey,
-              rows: [],
-              railRows: [],
-              hasEarlier: false,
-              visibleTurnCount: 0,
-              showEmpty: true,
-              showLoading: true,
-            });
-            stage.set("fading-out");
+            frozenSnapshot.set(null);
+            stage.set("settled");
           });
-          fadeTo(0, loadingFadeOutMs(), MOTION_EASE_STANDARD_BEZIER, () => {
-            if (untracked(props.sessionKey) !== shownKey) {
-              commitTarget(untracked(props.sessionKey));
-              return;
-            }
-            batch(() => {
-              frozenSnapshot.set(null);
-              stage.set("settled");
-            });
-            stageOpacity.set(0);
-            startFadeIn();
-          });
+          if (motionReduced()) {
+            stageOpacity.set(1);
+          } else {
+            stageOpacity.set(0.85);
+            fadeTo(1, 120, MOTION_EASE_DRAWER_BEZIER);
+          }
         }
       }
       return;
@@ -5430,7 +5456,7 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
               smoothWheel
               keyboardDismissMode={compactLayout() ? "on-drag" : undefined}
               wheelLineHeight={CONVERSATION_WHEEL_LINE_HEIGHT}
-              scrollEventThrottle={16}
+              scrollEventThrottle={8}
               viewabilityConfig={{ minimumViewTime: 80 }}
               style={{ flex: 1, minHeight: 0 }}
               each={activeSnapshot().rows}
@@ -5555,12 +5581,11 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
             />
           </If>
 
-          <If when={stage() === "settled" && !props.scrollController.following()}>
-            <LatestPill
-              accessibilityLabel={props.latestAccessibilityLabel}
-              onPress={props.onJumpLatest}
-            />
-          </If>
+          <LatestPill
+            visible={() => stage() === "settled" && !props.scrollController.following()}
+            accessibilityLabel={props.latestAccessibilityLabel}
+            onPress={props.onJumpLatest}
+          />
         </If>
       </View>
       <If when={!props.isBtw}>
@@ -5571,31 +5596,39 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
 }
 
 function remapPaneUiStateForTransfer(kind: "swap" | "promote"): void {
-  if (kind === "swap") {
-    expandedUserMessages.update(keys =>
-      keys.map(key => (key.startsWith("btw-") ? key : key.startsWith("sec-") ? key.slice(4) : `sec-${key}`)),
-    );
-    thinkingOverrides.update(current => {
-      const next: Record<string, boolean> = {};
-      for (const [key, value] of Object.entries(current)) {
-        if (key.startsWith("sec-live-thinking")) next[key.slice(4)] = value;
-        else if (key.startsWith("live-thinking")) next[`sec-${key}`] = value;
-        else next[key] = value;
+  const userEntries = [...expandedUserMessageSignals.entries()]
+    .filter(([, sig]) => untracked(sig))
+    .map(([key]) => key);
+  const thinkingEntries = [...thinkingExpandedSignals.entries()]
+    .map(([key, sig]) => [key, untracked(sig)] as const)
+    .filter(([, value]) => value);
+
+  batch(() => {
+    resetExpandedUserMessages();
+    resetThinkingOverrides();
+    if (kind === "swap") {
+      for (const key of userEntries) {
+        const nextKey = key.startsWith("btw-") ? key : key.startsWith("sec-") ? key.slice(4) : `sec-${key}`;
+        userMessageExpandedSignal(nextKey).set(true);
       }
-      return next;
-    });
-    return;
-  }
-  expandedUserMessages.update(keys =>
-    keys.flatMap(key => (key.startsWith("btw-") ? [key] : key.startsWith("sec-") ? [key.slice(4)] : [])),
-  );
-  thinkingOverrides.update(current => {
-    const next: Record<string, boolean> = {};
-    for (const [key, value] of Object.entries(current)) {
-      if (key.startsWith("sec-live-thinking")) next[key.slice(4)] = value;
-      else if (!key.startsWith("live-thinking")) next[key] = value;
+      for (const [key, value] of thinkingEntries) {
+        const nextKey = key.startsWith("sec-live-thinking")
+          ? key.slice(4)
+          : key.startsWith("live-thinking")
+            ? `sec-${key}`
+            : key;
+        thinkingExpandedSignal(nextKey).set(value);
+      }
+      return;
     }
-    return next;
+    for (const key of userEntries) {
+      if (key.startsWith("btw-")) userMessageExpandedSignal(key).set(true);
+      else if (key.startsWith("sec-")) userMessageExpandedSignal(key.slice(4)).set(true);
+    }
+    for (const [key, value] of thinkingEntries) {
+      if (key.startsWith("sec-live-thinking")) thinkingExpandedSignal(key.slice(4)).set(value);
+      else if (!key.startsWith("live-thinking")) thinkingExpandedSignal(key).set(value);
+    }
   });
 }
 
@@ -5767,8 +5800,8 @@ function Transcript() {
           resetExpandedCards();
           resetFullReplySignals();
           liveStreamedTurnIds.clear();
-          thinkingOverrides.set({});
-          expandedUserMessages.set([]);
+          resetThinkingOverrides();
+          resetExpandedUserMessages();
         });
       }
     }

@@ -44,6 +44,23 @@ export function SelectionCapsule(props: SelectionCapsuleProps) {
   };
   cleanup(stopFlight);
 
+  const springTo = (x: number, w: number, alpha: number, done?: () => void) => {
+    const springConfig = props.compact
+      ? { stiffness: 380, damping: 38, mass: 1 }
+      : { stiffness: 460, damping: 42, mass: 1 };
+    const animation = Animated.parallel([
+      Animated.spring(center, { ...springConfig, toValue: x }),
+      Animated.spring(width, { ...springConfig, toValue: w }),
+      Animated.spring(opacity, { ...springConfig, toValue: alpha }),
+    ]);
+    activeAnim = animation;
+    void animation.start(({ finished }) => {
+      if (activeAnim !== animation) return;
+      activeAnim = null;
+      if (finished) done?.();
+    });
+  };
+
   const moveTo = (x: number, w: number, alpha: number, duration: number, done?: () => void) => {
     const config = { duration, easing: MOTION_EASE_SELECTION_BEZIER };
     const animation = Animated.parallel([
@@ -93,7 +110,7 @@ export function SelectionCapsule(props: SelectionCapsuleProps) {
 
     if (Math.abs(from.y - target.y) <= 4) {
       displayedBox.set(target);
-      moveTo(x, target.width, 1, props.compact ? MOTION_DURATION.capsuleMobile : MOTION_DURATION.capsuleDesktop);
+      springTo(x, target.width, 1);
       return;
     }
 
@@ -102,7 +119,7 @@ export function SelectionCapsule(props: SelectionCapsuleProps) {
       center.set(x - shift);
       width.set(target.width);
       displayedBox.set(target);
-      moveTo(x, target.width, 1, MOTION_DURATION.fast);
+      springTo(x, target.width, 1);
     });
   });
 
