@@ -1427,6 +1427,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_whiteboard_tools_are_deferred_except_in_minimal_where_they_are_absent() {
+        use crate::agentic::agents::{builtin_agent_specs, AgentCategory, RuntimeContextNeeds};
+        use openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS;
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = tokio::sync::RwLock::new(create_tool_registry());
+        for spec in builtin_agent_specs()
+            .into_iter()
+            .filter(|s| s.category == AgentCategory::Mode)
+        {
+            let mode = (spec.factory)();
+            let mut context = tool_context(Some(mode.id()));
+            context.workspace = Some(crate::agentic::WorkspaceBinding::new(
+                Some("ws".into()),
+                dir.path().into(),
+            ));
+            context.session_id = Some("session".into());
+            context.custom_data.insert(
+                "whiteboardContext".into(),
+                json!({
+                    "sessionId": "session", "workspaceId": "ws", "scope": "session"
+                })
+                .to_string()
+                .into(),
+            );
+            let manifest = super::resolved_manifest_from_registry(
+                &registry,
+                &mode.default_tools(),
+                mode.tool_exposure_overrides(),
+                &context,
+            )
+            .await;
+            let expected = mode.id() != "Minimal";
+            for &name in WHITEBOARD_SCENE_TOOLS {
+                assert!(!manifest.exposes_direct_tool(name), "{}: {name}", mode.id());
+                assert_eq!(
+                    manifest.deferred_tool_names.iter().any(|t| t == name),
+                    expected,
+                    "{}: {name}",
+                    mode.id()
+                );
+            }
+            assert_eq!(
+                RuntimeContextNeeds::from_tool_names(manifest.all_visible_tool_names()).whiteboard,
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn whiteboard_catalog_summaries_keep_full_descriptions_in_get_tool_spec() {
+        let registry = create_tool_registry();
+        let context = tool_context(Some("Standard"));
+        for name in openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS
+            .iter()
+            .copied()
+            .chain(["ProposeWhiteboardChanges"])
+        {
+            let tool = registry.get_tool(name).unwrap();
+            let summary = tool.short_description();
+            let detail =
+                openbitfun_agent_tools::contextual_tool_spec(tool.as_ref(), &context).await;
+            let action = summary.strip_prefix("Whiteboard: ").expect(name);
+            assert!(
+                !action.trim().is_empty() && !action.contains("Whiteboard:"),
+                "{name}"
+            );
+            assert!(summary.len() < detail.description.len(), "{name}");
+            if name == "edit_scene_content" {
+                assert!(!summary.contains("tempId"));
+                assert!(detail.description.contains("tempId"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_whiteboard_can_load_its_deferred_proposal_from_the_snapshot() {
+        use crate::agentic::agents::{Agent, PersonalWhiteboardAgent};
+        let agent = PersonalWhiteboardAgent;
+        let mut context = tool_context(Some(agent.id()));
+        context.runtime_tool_restrictions =
+            openbitfun_agent_tools::miniapp_agent_run_tool_restrictions(
+                Some(
+                    &json!({"surface":"miniapp_agent","contextScope":"0123456789abcdef0123456789abcdef"}),
+                ),
+                Some("miniapp-agent:builtin-mind-map:run-1"),
+            );
+        let manifest = resolve_product_resolved_tool_manifest(
+            &agent.default_tools(),
+            agent.tool_exposure_overrides(),
+            &context,
+        )
+        .await;
+        assert_eq!(manifest.deferred_tool_names, ["ProposeWhiteboardChanges"]);
+        for name in [GET_TOOL_SPEC_TOOL_NAME, CALL_DEFERRED_TOOL_NAME] {
+            assert!(manifest.exposes_direct_tool(name));
+            assert!(context.runtime_tool_restrictions.is_tool_allowed(name));
+        }
+        let results = resolve_product_get_tool_spec_results(
+            &json!({"tool_name": "ProposeWhiteboardChanges"}),
+            &context,
+            GET_TOOL_SPEC_TOOL_NAME,
+        )
+        .await
+        .unwrap();
+        let ToolResult::Result { data, .. } = &results[0] else {
+            panic!("expected a proposal schema");
+        };
+        assert_eq!(data["input_schema"]["required"], json!(["summary"]));
+    }
+
+    #[tokio::test]
     async fn disabled_deferred_tool_loading_exposes_builtin_and_mcp_tools_directly() {
         let registry = create_tool_registry();
         let tool_snapshot = vec![

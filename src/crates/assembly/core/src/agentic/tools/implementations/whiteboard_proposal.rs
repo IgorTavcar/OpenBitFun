@@ -1,5 +1,7 @@
 //! Propose a change to the immutable objects supplied by this whiteboard turn.
-use crate::agentic::tools::framework::{Tool, ToolRenderOptions, ToolResult, ToolUseContext};
+use crate::agentic::tools::framework::{
+    Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext,
+};
 #[cfg(feature = "tools-miniapp")]
 use crate::miniapp::agent_context::owned_agent_context_file;
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
@@ -161,6 +163,9 @@ impl Tool for WhiteboardProposalTool {
     fn name(&self) -> &str {
         "ProposeWhiteboardChanges"
     }
+    fn default_exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
+    }
     async fn description(&self) -> OpenBitFunResult<String> {
         Ok("Stage a complete proposal for the current whiteboard. boardEdits update captured sticky notes. drawingEdits rename text or bound labels, change module shape/colors, or reconnect an existing arrow by id and from/to. boardCreates adds notes with unique refs, arrows between refs or existing modules, or an editable Mermaid flowchart. The latest successful proposal is shown for review; only the user can apply it.".into())
     }
@@ -172,7 +177,7 @@ impl Tool for WhiteboardProposalTool {
         })
     }
     fn short_description(&self) -> String {
-        "Prepare edits for review on this whiteboard.".into()
+        "Whiteboard: Prepare edits for review.".into()
     }
     fn input_schema(&self) -> Value {
         proposal_schema()

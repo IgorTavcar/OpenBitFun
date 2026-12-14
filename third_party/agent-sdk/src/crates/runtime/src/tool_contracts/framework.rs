@@ -2655,6 +2655,13 @@ pub fn miniapp_agent_run_tool_restrictions(
             restrictions.miniapp_context_scope = read_root
                 .rsplit_once('/')
                 .map(|(_, scope)| scope.to_string());
+            if whiteboard {
+                // The proposal is deferred. Admission still checks the effective tool name.
+                restrictions.allowed_tool_names.extend([
+                    GET_TOOL_SPEC_TOOL_NAME.to_owned(),
+                    CALL_DEFERRED_TOOL_NAME.to_owned(),
+                ]);
+            }
             restrictions.allowed_tool_names.insert("Read".to_string());
             restrictions.allowed_tool_names.insert("Grep".to_string());
             restrictions.path_policy.read_roots = vec![read_root];
@@ -3130,8 +3137,15 @@ mod tests {
         let meta =
             json!({"surface":"miniapp_agent","contextScope":"0123456789abcdef0123456789abcdef"});
         let scoped = miniapp_agent_run_tool_restrictions(Some(&meta), owner);
-        assert_eq!(scoped.allowed_tool_names.len(), 3);
-        for tool in ["Read", "Grep", "ProposeWhiteboardChanges"] {
+        let allowed = [
+            "Read",
+            "Grep",
+            "ProposeWhiteboardChanges",
+            GET_TOOL_SPEC_TOOL_NAME,
+            CALL_DEFERRED_TOOL_NAME,
+        ];
+        assert_eq!(scoped.allowed_tool_names.len(), allowed.len());
+        for tool in allowed {
             assert!(scoped.is_tool_allowed(tool));
         }
         assert_eq!(
@@ -3139,6 +3153,8 @@ mod tests {
             [".miniapp-context/0123456789abcdef0123456789abcdef"]
         );
         let missing = miniapp_agent_run_tool_restrictions(None, owner);
+        assert!(!missing.is_tool_allowed(GET_TOOL_SPEC_TOOL_NAME));
+        assert!(!missing.is_tool_allowed(CALL_DEFERRED_TOOL_NAME));
         assert!(!missing.is_tool_allowed("Read"));
         assert!(!missing.is_tool_allowed("ExecCommand"));
         assert!(!scoped.is_tool_allowed("MiniAppBrowser"));

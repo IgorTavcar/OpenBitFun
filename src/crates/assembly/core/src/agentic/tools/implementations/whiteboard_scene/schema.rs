@@ -1,5 +1,37 @@
 use serde_json::{json, Value};
 
+pub(super) fn short_description(name: &str) -> &'static str {
+    match name {
+        "list_scenes" => "Whiteboard: List attached scenes.",
+        "get_scene" => "Whiteboard: Read scene metadata.",
+        "search_scene_content" => "Whiteboard: Find elements by text, type or frame.",
+        "get_scene_content" => "Whiteboard: Inspect elements and scene state.",
+        "edit_scene_content" => "Whiteboard: Add, edit, delete or reorder elements.",
+        "read_freeform_format" => "Whiteboard: Read drawing conventions.",
+        "read_diagram_format" => "Whiteboard: Read diagram conventions.",
+        "read_presentation_format" => "Whiteboard: Read slide layout conventions.",
+        "create_mermaid_diagram" => "Whiteboard: Draw or revise a Mermaid diagram.",
+        "create_diagram" => "Whiteboard: Draw a diagram from nodes and edges.",
+        "get_diagram" => "Whiteboard: List diagrams or inspect their source.",
+        "create_sticky_notes" => "Whiteboard: Create clusters of sticky notes.",
+        "transform_elements" => "Whiteboard: Move, resize, rotate, flip or copy elements.",
+        "create_chart" => "Whiteboard: Plot data as an editable chart.",
+        "create_table" => "Whiteboard: Create or replace a table.",
+        "add_image" => "Whiteboard: Embed an image.",
+        "check_scene_layout" => "Whiteboard: Detect overflow and text overlap.",
+        "take_screenshot" => "Whiteboard: Preview the scene or draft.",
+        "list_slides" => "Whiteboard: List slides in order.",
+        "create_slide" => "Whiteboard: Create a slide frame.",
+        "compose_slide" => "Whiteboard: Lay out content on one slide.",
+        "compose_slides" => "Whiteboard: Build a slide deck.",
+        "update_slide" => "Whiteboard: Edit slide details or order.",
+        "duplicate_slide" => "Whiteboard: Copy a slide and its contents.",
+        "delete_slide" => "Whiteboard: Delete slide with contents.",
+        "set_slide_animations" => "Whiteboard: Sequence slide reveals.",
+        _ => description(name),
+    }
+}
+
 pub(super) fn description(name: &str) -> &'static str {
     match name {
         "list_scenes"=>"List the local scene attached to this conversation turn.",

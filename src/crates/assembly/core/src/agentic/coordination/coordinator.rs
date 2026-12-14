@@ -57,13 +57,13 @@ use crate::agentic::session::{
 };
 use crate::agentic::side_question::build_btw_user_input;
 use crate::agentic::skill_agent_snapshot::{
-    diff_skill_agent_snapshot, resolve_skill_agent_snapshot, TurnSkillAgentSnapshot,
+    diff_skill_agent_snapshot, resolve_skill_agent_snapshot_for_turn, TurnSkillAgentSnapshot,
 };
 use crate::agentic::tools::pipeline::{
     PrimaryModelFacts, SubagentParentInfo, ToolExecutionContext, ToolExecutionOptions, ToolPipeline,
 };
 use crate::agentic::tools::tool_context_runtime::{
-    normalize_permission_approval_strategy, set_tool_presentation_context,
+    normalize_permission_approval_strategy, set_tool_presentation_context, ToolUseContext,
 };
 use crate::agentic::tools::{miniapp_agent_run_tool_restrictions, ToolRuntimeRestrictions};
 use crate::agentic::workspace::WorkspaceServices;
@@ -706,6 +706,32 @@ pub(crate) fn copy_turn_control_context(
             strategy.to_string(),
         );
     }
+}
+
+fn build_turn_tool_context(
+    session_id: &str,
+    agent_type: &str,
+    workspace: Option<&WorkspaceBinding>,
+    workspace_services: Option<&WorkspaceServices>,
+    metadata: Option<&serde_json::Value>,
+    restrictions: &ToolRuntimeRestrictions,
+) -> ToolUseContext {
+    let mut vars = HashMap::new();
+    copy_turn_control_context(&mut vars, metadata);
+    if metadata_bool(metadata, "acp_transport") == Some(true) {
+        vars.insert("acp_transport".into(), "true".into());
+    }
+    crate::agentic::tools::tool_context_runtime::build_tool_description_context(
+        agent_type,
+        workspace,
+        workspace_services,
+        Some(session_id),
+        None,
+        None,
+        None,
+        &vars,
+        restrictions,
+    )
 }
 
 fn runtime_tool_restrictions_for_session_lifetime(
@@ -4602,12 +4628,10 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
         agent_type: &str,
         previous_agent_type: Option<&str>,
         user_input: String,
-        workspace: Option<&WorkspaceBinding>,
-        workspace_services: Option<&WorkspaceServices>,
         enable_tools: bool,
-        skill_agent_context_vars: &HashMap<String, String>,
-        runtime_tool_restrictions: &ToolRuntimeRestrictions,
+        turn_tool_context: &ToolUseContext,
     ) -> OpenBitFunResult<WrappedUserInputPayload> {
+        let workspace = turn_tool_context.workspace.as_ref();
         let agent_registry = get_agent_registry();
         agent_registry
             .load_custom_agents(
@@ -4627,15 +4651,11 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
         let current_agent_reminder = current_agent
             .get_system_reminder(previous_agent_type, workspace)
             .await?;
-        let surface_resolution = resolve_skill_agent_snapshot(
-            agent_type,
-            workspace,
-            workspace_services,
-            enable_tools,
-            skill_agent_context_vars,
-            runtime_tool_restrictions,
-        )
-        .await;
+        // Snapshot the same session-scoped tools as the turn. A context-free
+        // listing silently drops tools that require the current board.
+        let surface_resolution =
+            resolve_skill_agent_snapshot_for_turn(agent_type, enable_tools, turn_tool_context)
+                .await;
 
         let mut prepended_messages = Vec::new();
 
@@ -7563,15 +7583,6 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
         );
 
         let turn_index = self.session_manager.get_turn_count(&session_id);
-        let mut skill_agent_context_vars = HashMap::new();
-        if user_message_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("acp_transport"))
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false)
-        {
-            skill_agent_context_vars.insert("acp_transport".to_string(), "true".to_string());
-        }
         // Marketplace MiniApps are third-party code, so their hidden agent turns
         // run on a read-only research allowlist rather than the wider built-in
         // MiniApp tool set.
@@ -7584,18 +7595,14 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
             self.session_manager.is_transient_session(&session_id),
         );
 
-        let turn_tool_context =
-            crate::agentic::tools::tool_context_runtime::build_tool_description_context(
-                &runtime_agent_type,
-                session_workspace.as_ref(),
-                workspace_services.as_ref(),
-                Some(&session_id),
-                None,
-                None,
-                None,
-                &skill_agent_context_vars,
-                &runtime_tool_restrictions,
-            );
+        let turn_tool_context = build_turn_tool_context(
+            &session_id,
+            &runtime_agent_type,
+            session_workspace.as_ref(),
+            workspace_services.as_ref(),
+            user_message_metadata.as_ref(),
+            &runtime_tool_restrictions,
+        );
 
         // Materialize references only when a queued turn is actually being
         // dispatched. The agent receives local artifact URIs, never a path to
@@ -7634,11 +7641,8 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
                     .map(str::trim)
                     .filter(|value| !value.is_empty()),
                 user_input,
-                session_workspace.as_ref(),
-                workspace_services.as_ref(),
                 session.config.enable_tools,
-                &skill_agent_context_vars,
-                &runtime_tool_restrictions,
+                &turn_tool_context,
             )
             .await?;
         let effective_user_input = wrapped_user_input_payload.content.clone();

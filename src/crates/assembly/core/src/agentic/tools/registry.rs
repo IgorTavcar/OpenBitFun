@@ -868,11 +868,19 @@ mod tests {
                 "FinalizeMiniApp",
                 "PublishMiniApp",
                 "MiniAppBrowser",
+                "ProposeWhiteboardChanges",
                 "FrontendWorkbench",
                 "PageManage",
                 "ControlHub",
                 "ComputerUse",
-            ],
+            ]
+            .into_iter()
+            .chain(
+                openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS
+                    .iter()
+                    .copied()
+            )
+            .collect::<Vec<_>>(),
             "deferred tool manifest must stay stable before moving registry or manifest ownership"
         );
     }

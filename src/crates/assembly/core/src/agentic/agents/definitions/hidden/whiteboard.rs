@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 const TOOLS: [&str; 3] = ["Read", "Grep", "ProposeWhiteboardChanges"];
 static EXPOSURE: LazyLock<AgentToolPolicyOverrides> = LazyLock::new(|| {
-    TOOLS
+    ["Read", "Grep"]
         .iter()
         .map(|name| (name.to_string(), ToolExposure::Direct))
         .collect()
