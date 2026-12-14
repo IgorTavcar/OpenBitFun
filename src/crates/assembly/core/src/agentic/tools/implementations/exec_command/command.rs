@@ -1,3 +1,7 @@
+use super::active_sessions::{
+    kill_local_exec_session, register_active_local_exec_session,
+    unregister_active_local_exec_session, InFlightLocalExecGuard, InFlightLocalExecHandle,
+};
 use super::background_command_output::{
     background_command_output_capture, BackgroundCommandOutputStatus,
     StartBackgroundCommandOutputCapture,
@@ -8,6 +12,7 @@ use super::local_shell::{
     resolve_local_exec_shell, resolve_local_exec_shell_for_preflight, ResolvedLocalExecShell,
 };
 use super::progress::ExecOutputProgressBridge;
+use super::self_kill_guard::{check_self_kill_command, HostProcessIdentity};
 use super::shell_kind::{exec_command_shell_kind, terminal_shell_type};
 use crate::agentic::tools::framework::{
     PermissionIntent, Tool, ToolResult, ToolUseContext, ValidationResult,
@@ -21,7 +26,7 @@ use async_trait::async_trait;
 use openbitfun_runtime_ports::{
     RemoteExecCommandRequest, RemoteExecOneShotCommandRequest, RemoteExecPort,
     RemoteExecProcessLifecycleEvent, RemoteExecProcessLifecycleStatus, TerminalExecCommandRequest,
-    TerminalExecProcessLifecycleEvent, TerminalExecProcessLifecycleStatus,
+    TerminalExecProcessLifecycleEvent, TerminalExecProcessLifecycleStatus, TerminalPort,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -70,6 +75,8 @@ pub struct ExecCommandTool {
     #[cfg(test)]
     pub(crate) guard_fixture_state:
         Option<crate::agentic::execution::edit_constraint_guard::EditConstraintState>,
+    #[cfg(test)]
+    pub(crate) self_kill_host_fixture: Option<HostProcessIdentity>,
 }
 
 impl Default for ExecCommandTool {
@@ -84,7 +91,36 @@ impl ExecCommandTool {
             prepared_shells: Mutex::new(HashMap::new()),
             #[cfg(test)]
             guard_fixture_state: None,
+            #[cfg(test)]
+            self_kill_host_fixture: None,
         }
+    }
+
+    fn host_process_identity(&self) -> HostProcessIdentity {
+        #[cfg(test)]
+        if let Some(fixture) = &self.self_kill_host_fixture {
+            return fixture.clone();
+        }
+        HostProcessIdentity::current()
+    }
+
+    fn check_local_self_kill(&self, input: &Value) -> Option<ValidationResult> {
+        let parsed = exec_command_run_input_from_input(input)?;
+        let host = self.host_process_identity();
+        let violation = check_self_kill_command(parsed.cmd, &host)?;
+        let meta = json!({
+            "blocks_input_rewrite": true,
+            "executed": false,
+            "failure_kind": "self_kill_guard",
+            "command": violation.command,
+            "match_target": violation.match_target,
+        });
+        Some(ValidationResult {
+            result: false,
+            message: Some(violation.format_rejection_message(&host)),
+            error_code: Some(403),
+            meta: Some(meta),
+        })
     }
 
     fn context_rejection(decision: &str, reason: &str) -> ValidationResult {
@@ -460,9 +496,10 @@ impl ExecCommandTool {
 
     fn start_local_lifecycle_bridge(
         context: &ToolUseContext,
-        _tool_name: &str,
+        terminal_port: Arc<dyn TerminalPort>,
+        in_flight: InFlightLocalExecHandle,
     ) -> Option<mpsc::UnboundedSender<TerminalExecProcessLifecycleEvent>> {
-        let capture_id = context.tool_call_id.clone()?;
+        let capture_id = context.tool_call_id.clone();
         let agent_session_id = context.session_id.clone();
         let (tx, mut rx) = mpsc::unbounded_channel::<TerminalExecProcessLifecycleEvent>();
         tokio::spawn(async move {
@@ -470,34 +507,58 @@ impl ExecCommandTool {
             let output_capture = background_command_output_capture();
             while let Some(event) = rx.recv().await {
                 let status = Self::local_lifecycle_status(event.status);
-                let capture_status = exec_command_lifecycle_background_output_status(status);
-                if let Some(metadata) = output_capture
-                    .update_lifecycle(
-                        &capture_id,
-                        event.session_id,
-                        capture_status,
-                        event.exit_code,
-                    )
-                    .await
-                {
-                    let timestamp = Self::now_unix_seconds();
-                    let _ = event_system
-                        .emit(BackgroundCommandLifecycle(BackgroundCommandLifecycleInfo {
-                            agent_session_id: metadata
-                                .agent_session_id
-                                .or(agent_session_id.clone()),
-                            exec_session_id: event.session_id,
-                            command: metadata.command,
-                            workdir: metadata.workdir,
-                            remote: false,
-                            tty: metadata.tty,
-                            status: exec_command_lifecycle_status_name(status).to_string(),
-                            exit_code: event.exit_code,
-                            started_at: metadata.started_at,
-                            ended_at: metadata.ended_at,
-                            timestamp,
-                        }))
-                        .await;
+                match event.status {
+                    TerminalExecProcessLifecycleStatus::Running => {
+                        if in_flight.record_running(event.session_id) {
+                            unregister_active_local_exec_session(&terminal_port, event.session_id);
+                            kill_local_exec_session(Arc::clone(&terminal_port), event.session_id)
+                                .await;
+                        } else {
+                            register_active_local_exec_session(
+                                &terminal_port,
+                                event.session_id,
+                                agent_session_id.clone(),
+                            );
+                        }
+                    }
+                    TerminalExecProcessLifecycleStatus::Exited
+                    | TerminalExecProcessLifecycleStatus::Interrupted
+                    | TerminalExecProcessLifecycleStatus::Killed
+                    | TerminalExecProcessLifecycleStatus::Pruned => {
+                        unregister_active_local_exec_session(&terminal_port, event.session_id);
+                    }
+                }
+
+                if let Some(capture_id) = capture_id.as_deref() {
+                    let capture_status = exec_command_lifecycle_background_output_status(status);
+                    if let Some(metadata) = output_capture
+                        .update_lifecycle(
+                            capture_id,
+                            event.session_id,
+                            capture_status,
+                            event.exit_code,
+                        )
+                        .await
+                    {
+                        let timestamp = Self::now_unix_seconds();
+                        let _ = event_system
+                            .emit(BackgroundCommandLifecycle(BackgroundCommandLifecycleInfo {
+                                agent_session_id: metadata
+                                    .agent_session_id
+                                    .or(agent_session_id.clone()),
+                                exec_session_id: event.session_id,
+                                command: metadata.command,
+                                workdir: metadata.workdir,
+                                remote: false,
+                                tty: metadata.tty,
+                                status: exec_command_lifecycle_status_name(status).to_string(),
+                                exit_code: event.exit_code,
+                                started_at: metadata.started_at,
+                                ended_at: metadata.ended_at,
+                                timestamp,
+                            }))
+                            .await;
+                    }
                 }
             }
         });
@@ -973,6 +1034,11 @@ impl Tool for ExecCommandTool {
                 meta: None,
             };
         }
+        if !context.is_some_and(ToolUseContext::is_remote) {
+            if let Some(rejection) = self.check_local_self_kill(input) {
+                return rejection;
+            }
+        }
         if let Some(context) = context {
             let active =
                 crate::agentic::execution::edit_constraint_guard::has_active_shell_constraints(
@@ -1027,6 +1093,11 @@ impl Tool for ExecCommandTool {
 
         let parsed_input = exec_command_run_input_from_input(input)
             .ok_or_else(|| OpenBitFunError::tool("cmd is required for ExecCommand".to_string()))?;
+        if let Some(rejection) = self.check_local_self_kill(input) {
+            return Err(OpenBitFunError::Validation(
+                rejection.message.unwrap_or_default(),
+            ));
+        }
         let cmd = parsed_input.cmd;
         let workdir = Self::resolve_workdir(input, context)?;
         let tty = parsed_input.tty;
@@ -1059,6 +1130,8 @@ impl Tool for ExecCommandTool {
             None
         };
 
+        let (mut in_flight_guard, in_flight_handle) =
+            InFlightLocalExecGuard::new(Arc::clone(terminal_port));
         let request = TerminalExecCommandRequest {
             argv: Self::argv_for_shell(&shell.path, &shell.shell_type, cmd),
             cwd: workdir.clone(),
@@ -1067,7 +1140,11 @@ impl Tool for ExecCommandTool {
             yield_time_ms: Some(yield_time_ms),
             max_output_chars: None,
             wait_interrupt: context.round_injection_preemption_token().cloned(),
-            lifecycle_sink: Self::start_local_lifecycle_bridge(context, self.name()),
+            lifecycle_sink: Self::start_local_lifecycle_bridge(
+                context,
+                Arc::clone(terminal_port),
+                in_flight_handle.clone(),
+            ),
             output_sink: output_capture_tx,
         };
         let progress_bridge = ExecOutputProgressBridge::start(context, self.name());
@@ -1078,12 +1155,16 @@ impl Tool for ExecCommandTool {
         } else {
             terminal_port.exec_command(request).await
         };
+        in_flight_guard.disarm();
         if let Some(bridge) = progress_bridge {
             bridge.finish().await;
         }
         let response = match response_result {
             Ok(response) => response,
             Err(error) => {
+                if let Some(session_id) = in_flight_handle.session_id() {
+                    unregister_active_local_exec_session(terminal_port, session_id);
+                }
                 if let Some(capture_id) = context.tool_call_id.as_ref() {
                     background_command_output_capture()
                         .finish(capture_id, BackgroundCommandOutputStatus::Failed, None)
@@ -1095,6 +1176,15 @@ impl Tool for ExecCommandTool {
                 )));
             }
         };
+        if let Some(session_id) = response.session_id {
+            register_active_local_exec_session(
+                terminal_port,
+                session_id,
+                context.session_id.clone(),
+            );
+        } else if let Some(session_id) = in_flight_handle.session_id() {
+            unregister_active_local_exec_session(terminal_port, session_id);
+        }
         let completion = response.completion.map(exec_command_local_completion);
         if let Some(capture_id) = context.tool_call_id.as_ref() {
             if let Some(session_id) = response.session_id {

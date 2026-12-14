@@ -12,7 +12,7 @@ import { homeUsageActivity, loadAccountActivity, overviewLoading, overviewResour
 import { tr } from "../i18n";
 import { skillsTab } from "../skillsCatalogStore";
 import { deviceContext, navigateScene } from "../state";
-import { componentAppearance, layout, palette, space, textSize, textStyle, uiFontScale } from "../theme";
+import { componentAppearance, layout, palette, space, textStyle, uiFontScale } from "../theme";
 import { paintTransition } from "../ui/motion";
 import { FloatingNotice } from "../ui/overlays";
 import { Button } from "../ui/primitives";
@@ -20,7 +20,7 @@ import { CaptionDragStrip } from "../ui/titleBar";
 import { UsageCalendar } from "../ui/UsageCalendar";
 
 function OverviewSection(props: { title: string; actions?: JSX.Element; children: JSX.Element }) {
-  return <View style={{ gap: space.xl, minWidth: 0 }}>
+  return <View style={{ gap: space.md, minWidth: 0 }}>
     <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: space.sm }}>
       <Text role="header" style={textStyle("sectionTitle")}>{props.title}</Text>
       {props.actions}
@@ -53,12 +53,15 @@ function OverviewResource(props: {
     focusVisibleStyle={{ backgroundColor: token("color.selection.surface") }}
     hoverStyle={{ backgroundColor: token("color.action.neutral.surface") }}
     activeStyle={{ backgroundColor: token("color.action.neutral.surfacePressed") }}
-    style={{ position: "relative", flexBasis: 148, flexGrow: 1, flexShrink: 1, minWidth: 0, minHeight: 112, padding: space.lg,
+    style={{ position: "relative", flexBasis: 148, flexGrow: 1, flexShrink: 1, minWidth: 0, minHeight: 88, padding: space.lg,
+      justifyContent: "center",
       alignItems: "stretch", cursor: "pointer", userSelect: "none", ...paintTransition() }}>
-    <View style={{ minWidth: 0, gap: space.sm, pointerEvents: "none" }}>
-      <Text style={{ ...textStyle("label"), fontWeight: "600" }}>{props.label}</Text>
-      <If when={count()}>{value => <Text style={textStyle("pageTitle", { tabular: true })}>{value()}</Text>}</If>
-      <Text style={textStyle("caption")}>{props.description}</Text>
+    <View style={{ minWidth: 0, gap: space.xs, pointerEvents: "none" }}>
+      <View style={{ flexDirection: "row", gap: space.sm, alignItems: "center" }}>
+        <Text style={{ ...textStyle("body"), fontWeight: "500", flexShrink: 1 }}>{props.label}</Text>
+        <If when={count()}>{value => <Text style={textStyle("caption", { tabular: true })}>{value()}</Text>}</If>
+      </View>
+      <Text style={textStyle("caption", { color: palette().textSecondary })}>{props.description}</Text>
     </View>
     <If when={props.divider}>
       <View accessibilityElementsHidden style={{ position: "absolute", top: 0, left: 0,
@@ -95,7 +98,7 @@ function OverviewUsage() {
     onLayout={event => width.set(event.bounds.size.width)}
     style={{ flexDirection: list() ? "column" : "row", flexWrap: list() ? "nowrap" : "wrap",
       rowGap: list() ? space.sm : space.lg, minHeight: 88, paddingHorizontal: list() ? space.md : 0,
-      borderRadius: layout.canvasRadius, borderWidth: 1, borderColor: palette().borderSubtle, paddingVertical: space.lg }}>
+      borderRadius: layout.canvasRadius, backgroundColor: palette().surfaceSubtle, paddingVertical: space.lg }}>
     <Each of={items()} key={item => item.label}>{(item, index) =>
       <View style={{ minWidth: 0, alignItems: "center", gap: space.sm, ...(list() ? {
         flexDirection: "row-reverse", justifyContent: "space-between",
@@ -125,10 +128,10 @@ export function OverviewScene() {
       <CaptionDragStrip />
       <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }}>
         <View testID="overview-content" style={{ width: "100%", maxWidth: (layout.conversationWidth + space.x3l * 2) * 3 / 4,
-          alignSelf: "center", paddingHorizontal: space.x3l, paddingBottom: space.x3l, gap: space.x5l }}>
-          <View style={{ minHeight: 212, alignItems: "center", justifyContent: "center", gap: space.lg, paddingTop: space.md }}>
-            <CharacterArt id="robot-04" size={136} />
-            <Text role="header" style={{ ...textStyle("pageTitle"), fontSize: textSize(20), textAlign: "center" }}>{tr("overview.greeting")}</Text>
+          alignSelf: "center", paddingHorizontal: space.x3l, paddingVertical: space.xxl, gap: space.xxl }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>
+            <CharacterArt id="robot-04" size={space.x6l} />
+            <Text role="header" style={{ ...textStyle("pageTitle"), flex: 1 }}>{tr("overview.greeting")}</Text>
           </View>
           <OverviewUsage />
           <OverviewSection title={tr("nav.agents")} actions={<View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>

@@ -32,6 +32,7 @@ import {
 import { componentAppearance, palette, resolvedScheme, space } from "../theme";
 import { readRendererAsset, resolveBrowserAsset } from "./documentRendererAssets";
 import { Icon } from "./icons";
+import { toolBarStyle } from "./workbenchLayout";
 import { pushToast } from "./overlays";
 import { BoardProposalPreview, readBoardPreview, type BoardPreview } from "./BoardProposalPreview";
 
@@ -408,9 +409,9 @@ function BoardPane(props: { owner: BoardOwner }) {
     <View testID="session-whiteboard-pane" style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
       <View role="toolbar" accessibilityLabel={tr("tools.whiteboard")}
         testID={"whiteboard-actions-" + props.owner.sessionId}
-        style={{ paddingHorizontal: space.sm, paddingVertical: space.hair }}
+        style={toolBarStyle()}
       >
-        <ToolbarGroup style={{ flexWrap: "wrap" }}>
+        <ToolbarGroup style={{ flex: 1, flexWrap: "wrap" }}>
           <If when={preview()} else={<>
             <Button
               size="sm"

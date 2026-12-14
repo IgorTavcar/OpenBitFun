@@ -497,7 +497,6 @@ export async function loadExternalImport(forceRefresh: boolean): Promise<void> {
     externalSourceControl.set(null);
     externalLoadState.set("ready");
     mcpPlanState.set("idle");
-    void loadRemovedSessions();
     return;
   }
   externalBlock.set("");
@@ -523,7 +522,7 @@ export async function loadExternalImport(forceRefresh: boolean): Promise<void> {
     externalLoadState.set("error");
   } finally {
     // Session import has its own capabilities, independent of the asset catalog.
-    if (ticket === loadTicket) void loadRemovedSessions();
+    if (ticket === loadTicket && externalSnapshot() && !externalBlock()) void loadRemovedSessions();
   }
   await sourceControlRefresh;
 }
@@ -923,7 +922,8 @@ export async function loadExternalSessionDiscovery(): Promise<void> {
   sessionDiscoveryLoad.set("loading");
   sessionDiscoveryError.set("");
   try {
-    const value = await getConfig(SESSION_DISCOVERY_PATH, true);
+    const target = fleetDeviceContext();
+    const value = await getConfig(SESSION_DISCOVERY_PATH, true, target ? { target } : undefined);
     if (ticket !== sessionDiscoveryTicket || scope !== scopeKey()) return;
     if (!value || typeof value !== "object" || Array.isArray(value)) {
       sessionDiscoveryConfig.set(null);
@@ -970,6 +970,7 @@ export async function setSessionDiscovery(ecosystemId: string, enabled: boolean)
  * the host imports sessions from.
  */
 export async function loadRemovedSessions(): Promise<void> {
+  if (isRemoteWorkspace(activeWorkspace()) || removedRestoreBusy()) return;
   const ticket = ++removedTicket;
   const scope = scopeKey();
   const current = () => ticket === removedTicket && scope === scopeKey();
@@ -979,45 +980,42 @@ export async function loadRemovedSessions(): Promise<void> {
   removedSessionsState.set("loading");
   const rows: RemovedExternalSessionRow[] = [];
   const supported = new Set<string>();
-  let missing = 0;
-  for (const ecosystemId of Object.keys(EXTERNAL_SESSION_NAMES)) {
-    try {
-      const list = await invokeCommand<unknown>("list_removed_external_sessions", { ecosystemId }, route);
-      if (!current()) return;
-      supported.add(ecosystemId);
-      for (const item of asArray(list)) {
-        const record = asRecord(item);
-        rows.push({
-          ecosystemId: str(record.ecosystemId) || ecosystemId,
-          sessionId: str(record.sessionId),
-          sessionName: str(record.sessionName) || str(record.sessionId),
-          workspaceId: str(record.workspaceId),
-          workspaceName: str(record.workspaceName),
-        });
+  // Each source is an independent read. A peer should not have to complete
+  // one round trip per app in series before the switches become available.
+  const sources = Object.keys(EXTERNAL_SESSION_NAMES);
+  const results = await Promise.allSettled(sources.map(ecosystemId =>
+    invokeCommand<unknown>("list_removed_external_sessions", { ecosystemId }, route)));
+  if (!current()) return;
+
+  let failed = false;
+  for (const [index, result] of results.entries()) {
+    const ecosystemId = sources[index];
+    if (result.status === "rejected") {
+      if (isCommandMissing("list_removed_external_sessions", result.reason)) {
+        supportedSessionSources.set(new Set());
+        removedSessions.set([]);
+        removedSessionsState.set("unsupportedHost");
+        return;
       }
-    } catch (error) {
-      if (!current()) return;
-      if (isCommandMissing("list_removed_external_sessions", error)) {
-        missing += 1;
-        break;
-      }
-      // An ecosystem this host build has no importer for is refused as
-      // `unsupported`; the others still list.
-      if (parseOperationError(error)?.code === "unsupported") continue;
-      removedSessions.set([]);
-      removedSessionsState.set("error");
-      return;
+      // A failed read is retryable. An unsupported importer isn't.
+      if (parseOperationError(result.reason)?.code !== "unsupported") failed = true;
+      continue;
+    }
+    supported.add(ecosystemId);
+    for (const item of asArray(result.value)) {
+      const record = asRecord(item);
+      rows.push({
+        ecosystemId: str(record.ecosystemId) || ecosystemId,
+        sessionId: str(record.sessionId),
+        sessionName: str(record.sessionName) || str(record.sessionId),
+        workspaceId: str(record.workspaceId),
+        workspaceName: str(record.workspaceName),
+      });
     }
   }
-  if (!current()) return;
   supportedSessionSources.set(supported);
-  if (missing > 0) {
-    removedSessions.set([]);
-    removedSessionsState.set("unsupportedHost");
-    return;
-  }
   removedSessions.set(rows);
-  removedSessionsState.set("ready");
+  removedSessionsState.set(failed ? "error" : "ready");
 }
 
 export function removedSessionKey(row: RemovedExternalSessionRow): string {
@@ -1026,7 +1024,7 @@ export function removedSessionKey(row: RemovedExternalSessionRow): string {
 
 /** Puts one removed source session back into its workspace's session list. */
 export async function restoreRemovedSession(row: RemovedExternalSessionRow): Promise<void> {
-  if (removedRestoreBusy()) return;
+  if (removedRestoreBusy() || isRemoteWorkspace(activeWorkspace())) return;
   const key = removedSessionKey(row);
   const deviceId = fleetDeviceContext();
   const scope = scopeKey();

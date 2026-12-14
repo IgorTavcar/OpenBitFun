@@ -3,17 +3,17 @@
 id: setting.data.usage
 kind: setting
 category: data
-title_zh: "调用统计"
-title_en: "Call Statistics"
+title_zh: "活动与用量"
+title_en: "Activity & usage"
 ---
 
-# 调用统计 / Call Statistics
+# 活动与用量 / Activity & usage
 
 > 设置 / Setting
 
-通过活跃度热力图、时间范围汇总卡片、输入/输出 Token 趋势图与按模型/按服务商/按端点分布明细，清晰掌握本机 AI 调用情况与缓存命中效率。
+选择设备和时间范围，查看 Token 总量、请求数、用量趋势和模型分布。选择「近 6 个月」可查看活动日历和活跃天数。
 
-Review your local AI usage through an activity heatmap, summary cards, Input + Output token trend bars, cache hit-rate metrics, and breakdowns by model, provider, and endpoint.
+Choose a device and time range to see token counts, requests, trends and usage by model. Select Last 6 months to see the daily calendar and active days.
 
 ## 适用场景 / When to use it
 
@@ -21,35 +21,35 @@ Review your local AI usage through an activity heatmap, summary cards, Input + O
   - Check how much traffic went to your primary reasoning model versus your fast lightweight model this month using the By Model distribution tab.
 - 排查长会话上下文缓存有没有真正省到开销，展开详情核对缓存命中率（Cache Hit Rate）与缓存读取 Token 占比。
   - Verify whether prompt caching is working effectively on long coding sessions by checking Cache Hit Rate and Cached Tokens in the details section.
-- 配置了多个中转或直连 API 端点后想确认流量落到了哪个地址，在详情分布里查看按请求端点（Endpoint）统计与关键词过滤。
-  - Audit multi-provider or custom relay setups by filtering the Provider tab and inspecting per-endpoint (`byEndpoint`) request counts.
+- 有多个请求端点时，展开「用量明细」查看各端点的调用量。
+  - Expand Usage details to check which endpoints handled your requests.
 
 ## 完整功能清单 / Everything included
 
-- **智能体可直接控制 / Direct Agent control** · 通过顶部使用活跃度热力图回顾每日 AI 协作密度
-  - Review daily AI collaboration intensity on the top Activity Heatmap
-  - 说明：在调用统计页顶部按日历网格展示长期调用活跃度，哪几天高强度编码冲刺、哪几天空闲一目了然。
-  - Why & how: Displays a calendar-style heatmap at the top of Call Statistics so you can spot high-intensity coding streaks and usage patterns over time.
-- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 按最近 24 小时、今天、本周、本月（默认）或全部时间切换统计窗口
-  - Switch the time window among Last 24 Hours, Today, This Week, This Month (default), or All Time
-  - 说明：打开页面默认展示“本月”数据，切换时间窗口后下方的汇总指标、分布排行与趋势柱状图会同步刷新。
-  - Why & how: Defaults to This Month on open; switching the range updates summary cards, model/provider rankings, and trend bars together.
-- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 随时间范围自动适配小时级或天级趋势柱状图粒度
-  - Automatically match hourly or daily trend granularity to the selected time range
-  - 说明：查看“最近 24 小时”与“今天”时趋势图自动按小时聚合；切换到“本周、本月、全部时间”时自动改为按天聚合，省去手动来回切换。
-  - Why & how: Last 24 Hours and Today automatically plot hourly buckets, while This Week, This Month, and All Time automatically aggregate by day.
-- **智能体可直接控制 / Direct Agent control** · 查看总 Token、输入/输出 Token、请求次数以及缓存 Token 与缓存命中率
-  - Inspect total tokens, input/output tokens, request count, cached tokens, and cache-hit rate
-  - 说明：顶部主卡片直观汇总总消耗、输入输出结构与请求数，并在详情区列出缓存命中率与缓存读取 Token，帮你判断长上下文复用效果。
-  - Why & how: Top cards summarize total tokens, input/output split, and total requests, while the details section surfaces Cached Tokens and Cache Hit Rate.
-- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 切换“按模型”与“按服务商”分布排行，并在详情查看按请求端点明细
-  - Compare usage across Model and Provider tabs and inspect per-endpoint details
-  - 说明：清晰对比各模型或各供应商分组的请求占比与 Token 用量，详情区同时提供按请求端点（Endpoint）维度的拆分；即使某个旧模型配置已被删除，历史记录仍会保留可读的模型与服务商名称。
-  - Why & how: Compare share of requests and tokens across Model and Provider tabs plus per-endpoint (`byEndpoint`) detail rows — historical attribution labels remain intact even if an old model config was later deleted.
-- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 输入关键词筛选模型、服务商或请求端点的调用明细
-  - Filter model, provider, or endpoint usage rows by search keyword
-  - 说明：当接入了很多模型或网关时，直接在搜索框输入模型名、供应商名或接口片段即可快速定位目标行的调用数字。
-  - Why & how: Type any part of a model ID, provider name, or endpoint URL into the search box to narrow long distribution tables immediately.
+- **智能体可直接控制 / Direct Agent control** · 查看近 6 个月的活动日历
+  - View the activity calendar for the last 6 months
+  - 说明：选择「近 6 个月」，查看活跃天数和每日 Token 用量。对照右下角的色阶可比较不同日期的用量。
+  - Why & how: Choose Last 6 months in Usage to see active days and daily token counts. Stronger colors indicate higher usage.
+- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 切换用量统计的时间范围
+  - Change the usage time range
+  - 说明：可选今天、近 24 小时、本周、本月、近 6 个月或全部时间。数字、图表和分布随选择一起更新。
+  - Why & how: Select Today, Last 24 hours, This week, This month, Last 6 months or All time. The totals, chart and breakdown update together.
+- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 按时间范围查看用量趋势
+  - View usage trends by time range
+  - 说明：今天和近 24 小时按小时显示，本周、本月和全部按天显示。选择近 6 个月可查看活动日历。
+  - Why & how: Today and Last 24 hours show hourly bars. This week, This month and All time show daily bars. Last 6 months shows the calendar.
+- **智能体可直接控制 / Direct Agent control** · 查看 Token 用量、请求数和缓存命中率
+  - Check token counts, requests and cache hits
+  - 说明：在图表上方查看总用量、输入和输出 Token 数以及请求数。展开「用量明细」可查看缓存命中率和缓存读写量。
+  - Why & how: The totals above the chart show input, output and total tokens alongside request counts. Expand Usage details for cache hits, reads and writes.
+- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 按模型或分组比较用量
+  - Compare usage by model or group
+  - 说明：在「用量分布」切换「按模型」和「按分组」，比较请求数和 Token 用量。展开「用量明细」查看各请求端点的用量。
+  - Why & how: Switch between Model and Group to compare requests and tokens. Expand Usage details to inspect individual endpoints.
+- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 搜索模型或分组
+  - Search models or groups
+  - 说明：列表较长时，输入关键词筛选模型或分组，清空搜索框即可恢复列表。
+  - Why & how: Use the search field in a long list to narrow the results. Clear it to show the full list again.
 - **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 通过堆叠柱状图查看输入与输出 Token 随时间的变化趋势
   - Track Input and Output token volume over time in the stacked bar chart
   - 说明：趋势图按时间桶堆叠绘制输入（Input）与输出（Output）Token 用量，鼠标悬停在任意柱体上可查看该时间段的精确数字。
@@ -57,14 +57,16 @@ Review your local AI usage through an activity heatmap, summary cards, Input + O
 
 ## 怎么用 / How to use it
 
-1. 打开设置（⌘, / Ctrl+,），进入“数据与维护 → 调用统计”
-   Open Settings (⌘, / Ctrl+,) and go to Data & Maintenance → Call Statistics
-2. 先看顶部活跃度热力图与默认“本月”汇总卡片，或切换为“今天 / 最近 24 小时 / 本周 / 全部时间”
-   Scan the top Activity Heatmap and This Month summary cards, or switch to Last 24 Hours, Today, This Week, or All Time
-3. 在下方切换“按模型 / 按服务商”标签、输入关键词过滤，或悬停趋势柱状图查看输入与输出明细
-   Toggle between Model and Provider tabs, filter by keyword, or hover trend bars to inspect Input and Output counts
+1. 在设置的「设备」下选择要查看的设备，打开「活动与用量」。
+   Select a device in Settings and open Activity & usage.
+2. 在「用量统计」右侧选择时间范围。选择「近 6 个月」可按日期查看每天的用量。
+   Choose a time range next to Usage. Select Last 6 months to inspect individual days on the calendar.
+3. 在下方查看模型分布，或展开「用量明细」查看缓存和端点。
+   Compare models or expand Usage details for cache and endpoint information.
+4. 如需分析工作习惯，切换到「会话洞察」。
+   Open Insights to analyze your conversations.
 
-入口 / Entry: 设置 (⌘, / Ctrl+,) → 数据与维护 → 调用统计 / Settings (⌘, / Ctrl+,) → Data & Maintenance → Call Statistics (`⌘, / Ctrl+,`)
+入口 / Entry: 设置 → 设备 → 活动与用量 / Settings → Device → Activity & usage (`⌘, / Ctrl+,`)
 
 ## 智能体可替你做什么 / What an agent can do for you
 
@@ -82,18 +84,18 @@ Review your local AI usage through an activity heatmap, summary cards, Input + O
 ## 可以直接对智能体说 / Try saying
 
 - “打开调用统计看看这周的 Token 用量”
-  - “Open Call Statistics so I can check this week’s token usage”
+  - “Open Activity & usage so I can check this week’s tokens”
 - “带我查看各模型的调用统计”
   - “Take me to model call statistics”
 
 ## 实用贴士 / Good to know
 
-- 调用统计只诚实记录客观的请求数与 Token 数量（含缓存 Token），**不做虚估的美元/人民币账单换算**——因为不同渠道套餐、订阅额度、阶梯折扣差异巨大，实际扣费请以供应商后台账单为准。
-  - Call Statistics reports exact request and token counts (including cached tokens) rather than guessing dollar costs — subscription tiers, credits, and custom gateway pricing vary widely, so check your provider dashboard for billing.
+- 用量统计显示设备记录的请求数和 Token 数量。实际费用请查看服务商账单。
+  - Usage reports request and token counts. Check your provider’s bill for charges.
 - 如果你只是在单次对话里想看“当前这个会话窗口已经占了多少上下文 Token”，直接看聊天输入框附近的实时上下文指示器或输入 `/usage` 更直观。
   - Want to check context usage for the single conversation you are currently in? Check the live context indicator near the chat composer or run `/usage` right in chat.
-- 刚跑完大任务想马上看最新数字，点页面右上角刷新按钮即可重新拉取最新统计。
-  - Click the Refresh button in the top-right corner of Call Statistics anytime to pull in turns that just finished.
+- 任务完成后，点击「活动与用量」右上角的刷新按钮可查看最新用量。
+  - Select Refresh in Activity & usage to include the latest requests.
 
 关联条目 / Related: `setting.ai.models`, `feature.insights`, `setting.data.diagnostics`
 

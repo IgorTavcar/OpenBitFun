@@ -40,7 +40,8 @@ use openbitfun_agent_runtime::checkpoint::{
     build_light_checkpoint as build_runtime_light_checkpoint, LightCheckpointWorkspaceFacts,
 };
 use openbitfun_agent_runtime::permission::{
-    AUTO_APPROVE_ASK_CONTEXT_KEY, PERMISSION_MODE_CONTEXT_KEY,
+    AUTO_APPROVE_ASK_CONTEXT_KEY, PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY,
+    PERMISSION_MODE_CONTEXT_KEY,
 };
 use openbitfun_agent_runtime::remote_file_delivery::{
     TOOL_CONTEXT_PEER_DEVICE_CONTROL_KEY, TOOL_CONTEXT_REMOTE_FILE_DELIVERY_KEY,
@@ -68,6 +69,17 @@ use tool_runtime::context::{
     build_tool_runtime_custom_data, delegation_policy_from_custom_data, project_tool_context_facts,
     PrimaryModelFacts, ToolRuntimeContextFactsInput, ToolRuntimeCustomDataInput,
 };
+
+/// Normalize a turn- or tool-carried permission approval strategy override into
+/// its canonical context value, rejecting empty or unrecognized values.
+pub(crate) fn normalize_permission_approval_strategy(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "interactive" => Some("interactive"),
+        "immediate_allow" => Some("immediate_allow"),
+        "model" => Some("model"),
+        _ => None,
+    }
+}
 
 pub(crate) fn set_tool_presentation_context(
     vars: &mut HashMap<String, String>,
@@ -504,6 +516,19 @@ fn build_tool_context_custom_data(context: &ToolExecutionContext) -> HashMap<Str
         extension_custom_data.insert(
             PERMISSION_MODE_CONTEXT_KEY.to_string(),
             Value::String(mode.as_str().to_string()),
+        );
+    }
+    // Preserve an invocation-scoped approval strategy override (e.g.
+    // `immediate_allow` from `exec --auto`) so delegated subagents inherit the
+    // same ask-handling strategy instead of falling back to model approval.
+    if let Some(strategy) = context
+        .context_vars
+        .get(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY)
+        .and_then(|value| normalize_permission_approval_strategy(value))
+    {
+        extension_custom_data.insert(
+            PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+            Value::String(strategy.to_string()),
         );
     }
     if let Some(mode) = context.context_vars.get(PTC_TOOL_PRESENTATION_CONTEXT_KEY) {
@@ -1829,6 +1854,7 @@ mod task_context_tests {
     };
     use crate::agentic::tools::ToolRuntimeRestrictions;
     use openbitfun_agent_runtime::permission::AUTO_APPROVE_ASK_CONTEXT_KEY;
+    use openbitfun_agent_runtime::permission::PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY;
     use openbitfun_agent_runtime::permission::PERMISSION_MODE_CONTEXT_KEY;
     use openbitfun_agent_runtime::user_questions::{
         USER_INPUT_AVAILABLE_CONTEXT_KEY, USER_INPUT_MODEL_ROUND_CONTEXT_KEY,
@@ -1895,6 +1921,10 @@ mod task_context_tests {
         context_vars.insert(
             PERMISSION_MODE_CONTEXT_KEY.to_string(),
             "auto_approve".to_string(),
+        );
+        context_vars.insert(
+            PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+            "immediate_allow".to_string(),
         );
         context_vars.insert(
             PTC_TOOL_PRESENTATION_CONTEXT_KEY.to_string(),
@@ -2079,6 +2109,10 @@ mod task_context_tests {
             json!("auto_approve")
         );
         assert_eq!(
+            context.custom_data[PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY],
+            json!("immediate_allow")
+        );
+        assert_eq!(
             context.custom_data[PTC_TOOL_PRESENTATION_CONTEXT_KEY],
             json!("ptc")
         );
@@ -2114,5 +2148,42 @@ mod task_context_tests {
         assert!(value.get("customData").is_none());
         assert!(value.get("cancellationToken").is_none());
         assert!(value.get("modelClient").is_none());
+    }
+
+    #[test]
+    fn tool_context_projects_only_valid_permission_approval_strategies() {
+        for (raw, expected) in [
+            ("immediate_allow", Some("immediate_allow")),
+            (" IMMEDIATE_ALLOW ", Some("immediate_allow")),
+            ("model", Some("model")),
+            ("Model", Some("model")),
+            ("interactive", Some("interactive")),
+            ("", None),
+            ("   ", None),
+            ("bypass", None),
+        ] {
+            let mut task = task_with_context_vars();
+            task.context.context_vars.insert(
+                PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+                raw.to_string(),
+            );
+            let context = build_tool_use_context_for_task(&task, None, CancellationToken::new());
+            assert_eq!(
+                context
+                    .custom_data
+                    .get(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY),
+                expected.map(|value| json!(value)).as_ref(),
+                "raw={raw:?}"
+            );
+        }
+
+        let mut task = task_with_context_vars();
+        task.context
+            .context_vars
+            .remove(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY);
+        let context = build_tool_use_context_for_task(&task, None, CancellationToken::new());
+        assert!(!context
+            .custom_data
+            .contains_key(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY));
     }
 }

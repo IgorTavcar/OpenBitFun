@@ -383,6 +383,60 @@ pub async fn read_text_file(
     }
 }
 
+/// Reads a bounded base64-encoded byte range from a local, runtime-URI, or
+/// remote SSH file target without loading the entire file into memory.
+pub async fn read_file_chunk_target(
+    app_state: &AppState,
+    raw_path: &str,
+    offset: u64,
+    limit: u64,
+    expected_revision: Option<&str>,
+    preferred_remote_connection_id: Option<&str>,
+    workspace_id: Option<&str>,
+) -> Result<openbitfun_core::service::filesystem::path_operations::ReadFileChunkResult, String> {
+    let target = resolve_desktop_path_target(
+        app_state,
+        raw_path,
+        preferred_remote_connection_id,
+        workspace_id,
+    )
+    .await?;
+    match &target {
+        DesktopPathTarget::Local {
+            requested_path,
+            resolved_path,
+            ..
+        } => {
+            openbitfun_core::service::filesystem::path_operations::read_local_chunk(
+                requested_path,
+                resolved_path,
+                offset,
+                limit,
+                expected_revision,
+            )
+            .await
+        }
+        DesktopPathTarget::Remote {
+            requested_path,
+            entry,
+        } => {
+            let remote_fs = app_state
+                .get_remote_file_service_async()
+                .await
+                .map_err(|e| format!("Remote file service not available: {}", e))?;
+            openbitfun_core::service::filesystem::path_operations::read_remote_chunk(
+                &remote_fs,
+                &entry.connection_id,
+                requested_path,
+                offset,
+                limit,
+                expected_revision,
+            )
+            .await
+        }
+    }
+}
+
 /// A workspace file's bytes, from this machine or the workspace's SSH host.
 pub async fn read_file_bytes(
     app_state: &AppState,

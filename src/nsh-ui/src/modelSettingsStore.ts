@@ -7,7 +7,7 @@
 import { signal } from "nsh";
 import newModelDefaults from "../../shared/ai-provider-catalog/new-model-defaults.json";
 import { getConfig, getModelApiSettings, getModelCatalog, setConfig } from "./api";
-import { invokeCommand, type InvokeCommandOptions } from "./bridge";
+import { backendConnection, invokeCommand, type InvokeCommandOptions } from "./bridge";
 import { localizeHostError, tr } from "./i18n";
 import { errorText, invokeSettingsMutation, isMissingCommand } from "./settingsMutations";
 import { deviceContext, runStep } from "./state";
@@ -69,7 +69,19 @@ export const modelEditorError = signal("");
 
 export const storedModels = signal<StoredModel[]>([]);
 export const modelSettingsLoaded = signal(false);
+export const modelSettingsReadError = signal("");
 export const modelSettingsNotice = signal("");
+
+export interface ConnectionTestOutcome {
+  status: "idle" | "testing" | "success" | "error";
+  success?: boolean;
+  message?: string;
+  responseTimeMs?: number;
+  errorDetails?: string;
+}
+
+/** Saved-row tests belong to the same device and lifetime as the stored list. */
+export const modelTestOutcomes = signal<ReadonlyMap<string, ConnectionTestOutcome>>(new Map());
 
 /**
  * Request formats the host's providers speak, as the React model editor lists
@@ -137,6 +149,15 @@ export async function refreshModelLabels(): Promise<void> {
 function setStoredModels(list: StoredModel[], providers?: StoredProviderGroup[]): void {
   if (providers) storedProviderGroups.set(providers);
   modelListTicket += 1;
+  const tests = modelTestOutcomes();
+  if (tests.size) {
+    const next = new Map<string, ConnectionTestOutcome>();
+    for (const model of list) {
+      const outcome = tests.get(model.id);
+      if (outcome && model.enabled !== false && !model.unavailableReason) next.set(model.id, outcome);
+    }
+    if (next.size !== tests.size) modelTestOutcomes.set(next);
+  }
   storedModels.set(list);
   void refreshModelLabels();
 }
@@ -406,13 +427,16 @@ export function syncCatalogProviderForBaseUrl(baseUrl: string): void {
 
 export async function loadModels(): Promise<void> {
   const device = deviceContext();
+  const connection = backendConnection();
   const ticket = ++modelListTicket;
-  const current = () => ticket === modelListTicket && device === deviceContext();
+  modelSettingsReadError.set("");
+  const current = () => ticket === modelListTicket && device === deviceContext() && connection === backendConnection();
   if (modelListDevice !== device) {
     modelListDevice = device;
     modelLabelsTicket += 1;
     modelSettingsLoaded.set(false);
     modelSettingsNotice.set("");
+    modelTestOutcomes.set(new Map());
     storedModels.set([]);
     storedProviderGroups.set(null);
     providerCustomBodySupported.set(false);
@@ -440,9 +464,8 @@ export async function loadModels(): Promise<void> {
       modelSettingsLoaded.set(true);
     } catch (error) {
       if (!current()) return;
-      storedModels.set([]);
-      modelSettingsLoaded.set(true);
-      modelSettingsNotice.set(error instanceof Error ? error.message : String(error));
+      modelSettingsLoaded.set(false);
+      modelSettingsReadError.set(errorText(error));
     }
   });
 }
@@ -527,6 +550,7 @@ export type DefaultModelSlot = (typeof DEFAULT_MODEL_SLOTS)[number];
 
 export const defaultModels = signal<Record<string, string | null>>({});
 export const defaultModelsLoaded = signal(false);
+export const defaultModelsReadError = signal("");
 export const defaultModelsNotice = signal("");
 /** The slot being written, so its row shows that it is saving. */
 export const defaultModelSaving = signal<string | null>(null);
@@ -541,18 +565,35 @@ function readDefaultModels(value: unknown): Record<string, string | null> {
 }
 
 let defaultModelsTicket = 0;
+let defaultModelsDevice: string | undefined;
+let defaultWrite = 0;
 
 export async function loadDefaultModels(): Promise<void> {
   const device = deviceContext();
+  const connection = backendConnection();
   const ticket = ++defaultModelsTicket;
-  const current = () => device === deviceContext() && ticket === defaultModelsTicket;
+  if (device !== defaultModelsDevice) {
+    defaultModelsDevice = device;
+    defaultWrite++;
+    defaultModelSaving.set(null);
+    defaultModelsLoaded.set(false);
+    defaultModelsNotice.set("");
+    defaultModels.set({});
+  }
+  defaultModelsReadError.set("");
+  const current = () => device === deviceContext() && connection === backendConnection() && ticket === defaultModelsTicket;
   try {
     const stored = readDefaultModels(await getModelApiSettings("ai.default_models", { target: device || undefined }));
     if (!current()) return;
     defaultModels.set(stored);
-  } catch {
-    // An older host may not store the section yet; every slot reads as unset.
+  } catch (error) {
     if (!current()) return;
+    // An older host may have no stored defaults. A transport failure isn't an empty configuration.
+    if (!/config path ['"]?ai\.default_models['"]? not found/i.test(errorText(error))) {
+      defaultModelsReadError.set(errorText(error));
+      defaultModelsLoaded.set(false);
+      return;
+    }
     defaultModels.set({});
   }
   defaultModelsLoaded.set(true);
@@ -571,16 +612,23 @@ export function onDefaultModelsChanged(handler: () => void): () => void {
  * and a slot another surface just changed are never put back.
  */
 export async function chooseDefaultModel(slot: DefaultModelSlot, modelId: string | null): Promise<void> {
+  if (defaultModelSaving() || !defaultModelsLoaded()) return;
+  const device = deviceContext();
+  const connection = backendConnection();
+  const write = ++defaultWrite;
+  const current = () => write === defaultWrite && device === deviceContext() && connection === backendConnection();
   defaultModelSaving.set(slot);
   try {
-    await setConfig(`ai.default_models.${slot}`, modelId);
+    await setConfig(`ai.default_models.${slot}`, modelId, { target: device || undefined });
+    if (!current()) return;
+    defaultModelsTicket++;
     defaultModels.update(current => ({ ...current, [slot]: modelId }));
     defaultModelsNotice.set("");
     for (const handler of defaultModelsChangedHandlers) handler();
   } catch (error) {
-    defaultModelsNotice.set(error instanceof Error ? error.message : String(error));
+    if (current()) defaultModelsNotice.set(errorText(error));
   } finally {
-    defaultModelSaving.set(null);
+    if (write === defaultWrite) defaultModelSaving.set(null);
   }
 }
 
@@ -864,8 +912,9 @@ async function patchModel(id: string, patch: Omit<ModelUpsert, "id">, done: stri
 }
 
 export async function setModelEnabled(id: string, enabled: boolean): Promise<void> {
-  const name = storedModels().find(entry => entry.id === id)?.name ?? id;
-  await patchModel(id, { enabled }, `${name} is ${enabled ? "enabled" : "disabled"}`);
+  const model = storedModels().find(entry => entry.id === id);
+  const name = model ? modelOptionLabel(model) : id;
+  await patchModel(id, { enabled }, tr(enabled ? "settings.models.enabled" : "settings.models.disabled", { name }));
 }
 
 function positiveInteger(text: string): number | undefined | null {

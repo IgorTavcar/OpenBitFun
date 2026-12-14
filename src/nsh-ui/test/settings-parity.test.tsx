@@ -211,16 +211,44 @@ test("memory toggle sends one combined intent to the selected fleet device", asy
     }]);
 });
 
+test("desktop control identifies the Windows peer and explains a locked desktop on a Mac client", async () => {
+  const backend = createBackend();
+  const base = backend.handlers["openbitfun.invoke"];
+  backend.handlers["openbitfun.invoke"] = data => {
+    if ((data as { action: string }).action === "computer_use_get_status") {
+      return { ok: true, value: { computerUseEnabled: true, permissions: { platform: "windows", permissions: [
+        { kind: "accessibility", state: "not_required", requestable: false, detail: "Windows has no consent prompt. UIPI" },
+        { kind: "screen_recording", state: "unavailable", requestable: false, detail: "Windows interactive desktop is locked or unavailable." },
+      ] } } };
+    }
+    return base(data);
+  };
+  const nav = fleetNavigator();
+  nav.devices[1] = fleetDeviceRow("dev-b", "Office", []);
+  const host = fleetObpHost(backend, { fleet: { protocol: 1, cursorState: {}, deviceId: "dev-a" }, navigator: nav });
+  const app = await open(HARNESS, { ...DESKTOP, host: { handlers: host.handlers } });
+  await app.press("nav-settings-page-desktop-control");
+  await app.press("settings-scope-chip");
+  await app.press("settings-scope-device-dev-b");
+  await app.waitFor("Device · Office · Windows");
+  await app.waitFor("No separate grant needed");
+  await app.waitFor("Windows has no accessible desktop. Unlock the device or reconnect to Remote Desktop, then refresh.");
+  expect(app.shows("computer-use-request-accessibility")).toBe(false);
+  expect(app.texts().join(" ")).not.toContain("UIPI");
+  expect(host.fleetCalls.some(call => call.command === "computer_use_get_status" && call.target === "dev-b")).toBe(true);
+});
+
 test("desktop control lists the device's own permissions and asks for one there; a CLI device says it can't", async () => {
   const { app, sent } = await openFleetSettings();
   await app.waitFor("nav-settings-page-desktop-control");
   await app.press("nav-settings-page-desktop-control");
-  await app.waitFor("Desktop control permissions");
+  await app.waitFor("text:Desktop control");
   await app.waitFor("computer-use-accessibility");
   const pending = "Permission required";
-  await app.waitFor(`id:computer-use-request-accessibility >> text:${pending}`);
+  await app.waitFor(`id:computer-use-accessibility >> text:${pending}`);
+  await app.waitFor("id:computer-use-request-accessibility >> text:Request access");
   expect(app.texts().filter(text => text === pending)).toHaveLength(2);
-  expect(app.shows("id:computer-use-request-input_posting >> text:Session permission required")).toBe(true);
+  expect(app.shows("id:computer-use-input_posting >> text:Session permission required")).toBe(true);
   expect(app.shows("id:computer-use-request-input_monitoring")).toBe(false);
   expect(app.shows("id:computer-use-input_monitoring >> text:Permission required")).toBe(true);
   expect(app.shows("id:computer-use-open-input_monitoring")).toBe(true);
@@ -245,6 +273,7 @@ test("desktop control lists the device's own permissions and asks for one there;
   await app.press("settings-scope-device-dev-b");
   await app.waitFor("Not available on linux-box");
   expect(app.shows("computer-use-accessibility")).toBe(false);
+  expect(app.enabled("computer-use")).toBe(false);
 });
 
 test("Parallel and Octen keys follow the selected fleet device and provider", async () => {

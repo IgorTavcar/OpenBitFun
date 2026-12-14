@@ -3,8 +3,8 @@
 // a back control) and the quiet toolbar pieces. Every palette / text-size read
 // stays inside JSX bindings because NSH component bodies run once.
 
-import { horizontalSizeClass, signal, Text, untracked, View, type Bounds } from "nsh";
-import { compactLayout, palette, radii, space, textLineHeight, textSize } from "../theme";
+import { horizontalSizeClass, signal, Text, untracked, View, type Bounds, type ViewStyle } from "nsh";
+import { compactLayout, layout, palette, radii, space, textStyle } from "../theme";
 import { Icon } from "./icons";
 import { MOTION_DURATION, pressTransition, tactileActiveStyle } from "./motion";
 import { focusRingStyle } from "./primitives";
@@ -12,7 +12,41 @@ import { focusRingStyle } from "./primitives";
 /** Below this laid-out scene width a workbench scene stacks its panes. */
 export const WORKBENCH_STACK_WIDTH = 600;
 /** Minimum touch target height for rows and controls in the stacked layout. */
-export const WORKBENCH_TOUCH_MIN = 44;
+export const WORKBENCH_TOUCH_MIN = layout.touchTarget;
+
+/** A single baseline for tools under the workbench tabs, in a dock or full screen.
+ * Secondary controls live on the canvas. Only resize boundaries draw seams. */
+export function toolBarStyle(): ViewStyle {
+  return {
+    flexDirection: "row", alignItems: "center", flexShrink: 0, minWidth: 0,
+    minHeight: compactLayout() ? layout.touchTarget : layout.topBarHeight,
+    paddingHorizontal: space.sm, paddingVertical: compactLayout() ? 0 : space.xs, gap: space.xs,
+    backgroundColor: palette().canvas, borderBottomWidth: 0,
+  };
+}
+
+export function documentTabStyle(active: boolean): ViewStyle {
+  return {
+    flexDirection: "row", alignItems: "center", flexShrink: 0,
+    minHeight: compactLayout() ? layout.touchTarget : layout.navItemHeight,
+    paddingLeft: compactLayout() ? 0 : space.sm, paddingRight: compactLayout() ? 0 : space.xs,
+    gap: compactLayout() ? 0 : space.xs,
+    borderRadius: radii.md, borderCurve: "continuous",
+    backgroundColor: active && !compactLayout() ? palette().panelHover : "transparent",
+    userSelect: "none",
+  };
+}
+
+/** File and shell tabs give the title and the close affordance separate targets. */
+export function DocumentTabSurface(props: { active: boolean; testID: string }) {
+  return <If when={compactLayout() && props.active}>
+    <View testID={props.testID} accessibilityElementsHidden style={{
+      position: "absolute", left: 0, right: space.xs, pointerEvents: "none",
+      top: (layout.touchTarget - layout.phoneTabHeight) / 2, height: layout.phoneTabHeight,
+      borderRadius: radii.md, borderCurve: "continuous", backgroundColor: palette().panelHover,
+    }} />
+  </If>;
+}
 
 export interface SceneWidth {
   /** `onLayout` handler for the scene root. */
@@ -53,7 +87,7 @@ export function createSceneWidth(): SceneWidth {
 
 /**
  * The back control of a pushed detail view: a chevron and the list's title.
- * Uses 44 pt height on touch/compact viewports and crisp 34–36 pt desktop height.
+ * Aligns with the document tabs and keeps the touch target on compact viewports.
  * When `flush` is set, sits seamlessly inside a tab strip with a hairline divider.
  */
 export function StackBackButton(props: {
@@ -68,7 +102,7 @@ export function StackBackButton(props: {
       accessibilityLabel={props.accessibilityLabel}
       onPress={() => props.onPress()}
       style={{
-        height: compactLayout() ? WORKBENCH_TOUCH_MIN : props.flush ? 36 : 34,
+        minHeight: compactLayout() ? WORKBENCH_TOUCH_MIN : layout.navItemHeight,
         flexDirection: "row",
         alignItems: "center",
         gap: space.xs,
@@ -90,9 +124,7 @@ export function StackBackButton(props: {
       <Icon name="chevron-left" size={compactLayout() ? 16 : 14} color={palette().textSecondary} />
       <Text
         style={{
-          color: palette().textSecondary,
-          fontSize: textSize(compactLayout() ? 14 : 12.5),
-          lineHeight: textLineHeight(compactLayout() ? 14 : 12.5, 1.3),
+          ...textStyle(compactLayout() ? "body" : "label", { color: palette().textSecondary }),
           fontWeight: "500",
           maxWidth: 136,
           numberOfLines: 1,

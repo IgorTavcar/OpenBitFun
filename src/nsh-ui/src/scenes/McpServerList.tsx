@@ -242,11 +242,10 @@ export function McpServerList() {
       <Text style={textStyle("caption")}>{localizeHostError(error(), "mcp")}</Text>
     </View>}</If>
     <If when={mcpServerRows().length > 0}>
-      <View style={{ borderWidth: 1, borderColor: palette().borderSubtle, borderRadius: radii.md, borderCurve: "continuous" }}>
+      <View>
         <If when={!compact()}>
           <View style={{
-            ...rowStyle, minHeight: controlHeight.md, backgroundColor: palette().canvasSubtle,
-            borderTopLeftRadius: radii.md, borderTopRightRadius: radii.md,
+            ...rowStyle, minHeight: controlHeight.md,
           }}>
             <View style={{ ...columnsStyle, gridTemplateColumns: desktopColumns }}>
               <Text style={textStyle("caption")}>{tr("common.name")}</Text>

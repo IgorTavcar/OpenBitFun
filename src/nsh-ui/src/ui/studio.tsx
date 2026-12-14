@@ -1,6 +1,6 @@
 // Shared building blocks for the studio scenes (Home, Assistants, Agents,
 // Skills, Routines, Spaces, Devices) in the calm, Apple-like visual language:
-// a 720 px column, a 26/600 large title with at most one primary action,
+// a 720 px column, a page title with at most one primary action,
 // 13/600 sentence-case section headers, inset grouped lists for list-like
 // content, flat gallery cards only where items are visual, and a boxless
 // empty state. Every palette / text-size read stays inside JSX bindings or
@@ -49,8 +49,8 @@ import { EmptyStateCard, IconButton, SettingsTextSelectionContext, SkeletonBlock
 import { encodeQr, type QrMatrix } from "./qr";
 
 /** The studio content column (design spec: 720). */
-export const STUDIO_CONTENT_MAX = 720;
-export const STUDIO_GUTTER = space.xxl;
+export const STUDIO_CONTENT_MAX = layout.pageWidth;
+export const STUDIO_GUTTER = layout.pageGutter;
 /** Vertical rhythm between sections on a studio page. */
 export const STUDIO_SECTION_GAP = space.xxl;
 /** Below this laid-out scene width a studio page switches to its compact (phone) layout. */
@@ -90,7 +90,7 @@ export function studioGridColumns(minColumn = 300): string {
 }
 
 /** Minimum touch target height for interactive rows in the compact layout. */
-export const STUDIO_TOUCH_MIN = 44;
+export const STUDIO_TOUCH_MIN = layout.touchTarget;
 
 export interface StudioHeaderProps {
   title: string;
@@ -101,7 +101,7 @@ export interface StudioHeaderProps {
   style?: StyleProp<ViewStyle>;
 }
 
-/** Large title 26/600, optional one-line 14 px subtitle, trailing actions. */
+/** Page title, optional one-line 14 px subtitle, trailing actions. */
 export function StudioHeader(props: StudioHeaderProps) {
   return (
     <View
@@ -182,8 +182,8 @@ export function StudioBody(props: { children?: JSX.Element; style?: StyleProp<Vi
           alignSelf: "center",
           paddingHorizontal: studioGutter(),
           paddingTop: 0,
-          paddingBottom: 48,
-          gap: studioCompact() ? 28 : STUDIO_SECTION_GAP,
+          paddingBottom: space.x5l,
+          gap: STUDIO_SECTION_GAP,
         },
         props.style,
       ]}
@@ -213,10 +213,9 @@ export function StudioSection(props: StudioSectionProps) {
           style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: 8,
-            minHeight: 24,
-            marginBottom: 8,
-            paddingHorizontal: 4,
+            gap: space.sm,
+            minHeight: controlHeight.xs,
+            marginBottom: layout.sectionHeaderGap,
           }}
         >
           <Text
@@ -246,8 +245,7 @@ export function StudioSection(props: StudioSectionProps) {
         {note => (
           <Text
             style={{
-              marginTop: 8,
-              paddingHorizontal: 4,
+              marginTop: space.sm,
               color: palette().textMuted,
               fontSize: textSize(12),
               lineHeight: textLineHeight(12, 1.45),
@@ -261,7 +259,7 @@ export function StudioSection(props: StudioSectionProps) {
   );
 }
 
-/** Inset grouped list container: radius 12, panelRaised, one hairline. */
+/** Groups sit on the page. Reserve elevation for floating controls and overlays. */
 export function InsetGroup(props: {
   children?: JSX.Element;
   accessibilityLabel?: string;
@@ -269,10 +267,10 @@ export function InsetGroup(props: {
 }) {
   return (
     <DesignSystemProvider appearance={componentAppearance()}>
-    <Card label={props.accessibilityLabel} padding={0} gap={0} radius={radii.lg} clip
-      style={[{ backgroundColor: palette().panelRaised, boxShadow: `${palette().shadowCard}, ${palette().innerHighlight}` }, props.style]}>
-      {props.children}
-    </Card>
+      <Card label={props.accessibilityLabel} padding={0} gap={0} radius={radii.lg} border="none" clip
+        style={[{ backgroundColor: palette().surfaceSubtle }, props.style]}>
+        {props.children}
+      </Card>
     </DesignSystemProvider>
   );
 }
@@ -496,6 +494,7 @@ export function MoreMenu(props: MoreMenuProps) {
       <IconButton
         icon={props.icon ?? "more"}
         size={props.size ?? "sm"}
+        boxSize={compactLayout() ? layout.touchTarget : undefined}
         active={open()}
         disabled={props.disabled}
         tooltip={props.tooltip}
@@ -595,6 +594,7 @@ export function StudioEmpty(props: StudioEmptyProps) {
       accessibilityLabel={props.accessibilityLabel}
       icon={props.icon}
       title={props.message}
+      style={{ width: "100%", alignSelf: "center" }}
       subtitle={props.detail}
       action={props.action}
     />
@@ -680,7 +680,7 @@ export function QrCodeView(props: QrCodeViewProps) {
 // --- Assistant avatar (the desktop's AssistantAvatar) ---
 
 const DEFAULT_CHARACTER: CharacterId = "robot-04";
-const DEFAULT_ASSISTANT_AVATAR = "joystick-ink-mint";
+export const DEFAULT_ASSISTANT_AVATAR = "joystick-ink-mint";
 export const ASSISTANT_AVATAR_PRESETS = characterIds.map(id =>
   id === DEFAULT_CHARACTER ? DEFAULT_ASSISTANT_AVATAR : id,
 );

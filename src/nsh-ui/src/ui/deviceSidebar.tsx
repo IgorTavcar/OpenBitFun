@@ -66,7 +66,7 @@ import { createContextMenuTrigger } from "./touchInteraction";
 import { Badge, Button, IconButton, TooltipBubble } from "./primitives";
 import { externalSessionSourceLabel } from "../externalSession";
 import { sessionMenuItems } from "./sessionActions";
-import { AssistantAvatar, assistantAvatarPreset } from "./studio";
+import { AssistantAvatar, assistantAvatarPreset, DEFAULT_ASSISTANT_AVATAR } from "./studio";
 import { defaultWorkspaceIcon, workspaceGlyphIcon, workspaceMenuItems } from "./workspaceActions";
 
 type TreeWorkspace = DeviceTreeNode["workspaces"][number];
@@ -161,12 +161,14 @@ const workspaceGlyphSizes: Partial<Record<IconName, number>> = {
 
 function WorkspaceRowIcon(props: { name: IconName; workspaceId: string; assistant?: boolean; avatar?: string | null }) {
   const preset = () => assistantAvatarPreset(props.avatar);
+  // Assistant identities take precedence over any old workspace glyph.
+  const name = () => props.assistant ? "agent" : props.name;
   return (
-    <If when={props.assistant} else={
+    <If when={props.assistant && preset() !== DEFAULT_ASSISTANT_AVATAR} else={
       <Icon
-        testID={`sidebar-workspace-icon-${props.workspaceId}-${props.name}`}
-        name={props.name}
-        size={workspaceGlyphSizes[props.name] ?? space.lg}
+        testID={`sidebar-workspace-icon-${props.workspaceId}-${name()}`}
+        name={name()}
+        size={workspaceGlyphSizes[name()] ?? space.lg}
         color={palette().chromeTextMuted}
       />
     }>
@@ -207,6 +209,7 @@ function TreeRow(props: {
         label={props.accessibilityLabel}
         testID={props.testID}
         height={compactLayout() ? layout.touchTarget : undefined}
+        surfaceHeight={compactLayout() ? layout.phoneFieldHeight : undefined}
         indent={props.indent}
         selected={props.active}
         expanded={props.expanded}

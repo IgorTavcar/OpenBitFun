@@ -1,3 +1,4 @@
+import { TabGroup } from "../ui/TabGroup";
 import { cleanup, computed, createMotion, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import type { SessionSummary } from "../api";
 import {
@@ -406,15 +407,15 @@ function RoutineRow(props: {
       hoverStyle={compactLayout() ? undefined : { backgroundColor: palette().panelHover }}
     >
       <If when={!props.first}>
-        <LibraryInsetDivider inset={40} />
+        <LibraryInsetDivider inset={compactLayout() ? 32 : 40} />
       </If>
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: space.md,
+          gap: compactLayout() ? space.xs : space.md,
           minHeight: compactLayout() ? layout.touchTarget : STUDIO_TOUCH_MIN,
-          paddingLeft: space.lg,
+          paddingLeft: compactLayout() ? space.md : space.lg,
           paddingRight: configRowInset(compactLayout()),
           paddingVertical: space.sm,
           minWidth: 0,
@@ -473,7 +474,7 @@ function RoutineRow(props: {
                   color: palette().textSecondary,
                   fontSize: textSize(13),
                   lineHeight: textLineHeight(13, 1.45),
-                  numberOfLines: 2,
+                  numberOfLines: compactLayout() ? 1 : 2,
                   textOverflow: "ellipsis",
                 }}
               >
@@ -1604,13 +1605,14 @@ export function RoutinesScene(props: { embedded?: boolean; taskBoard?: boolean }
   );
   const filterTabs = () => (
     <If when={routines().length > 0}>
-      <SegmentedTabs size="sm" options={filterTabOptions()} value={routineFilter()} onChange={next => routineFilter.set(next)} />
+      <TabGroup wrap size="sm" items={filterTabOptions()} value={routineFilter()} onChange={next => routineFilter.set(next)} />
     </If>
   );
   const showSearch = () => routines().length > 4 || routineQuery().trim().length > 0;
   const searchField = () => (
     <If when={showSearch()}>
       <SearchField
+        surface="filter"
         size="sm"
         pill={false}
         value={routineQuery()}

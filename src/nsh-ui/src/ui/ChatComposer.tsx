@@ -1,7 +1,7 @@
 import { type JSX, type ViewRef } from "nsh";
 import { ChatComposer as SharedChatComposer } from "../../../../design-system/packages/nsh-ui/src/flowChat";
 import { designTokens } from "../generated/designTokens";
-import { elevationShadow, palette, radii, space } from "../theme";
+import { compactLayout, elevationShadow, layout, palette, radii, space } from "../theme";
 import { MOTION_DURATION, paintTransition } from "./motion";
 import { phoneGlassStyle } from "./phone/PhoneMaterial";
 import { nativeIOSPhone } from "./phone/phoneTokens";
@@ -35,27 +35,36 @@ export function ChatComposer(props: {
       contextBar={props.contextBar}
       paint={{
         surface: palette().panelRaised,
-        border: "transparent",
-        hoverBorder: "transparent",
-        focusBorder: "transparent",
+        border: palette().borderSubtle,
+        hoverBorder: palette().border,
+        focusBorder: palette().fieldFocusBorder,
         dragFill: palette().accentSoft,
         dragBorder: palette().accent,
         shadow: palette().shadowComposer,
-        hoverShadow: palette().shadowComposerFocus,
-        focusShadow: palette().shadowComposerFocus,
-        borderless: true,
+        focusShadow: glass ? palette().shadowComposerFocus : palette().shadowComposer,
+        borderless: glass,
       }}
-      bodyStyle={!props.compact ? {
-        minHeight: 112,
-        paddingTop: space.lg,
-        paddingBottom: space.md,
-        paddingHorizontal: space.lg,
-        rowGap: space.md,
+      bodyStyle={props.compact ? undefined : compactLayout() ? {
+        // Keep a full line for drafts above the thumb controls on small screens.
+        minHeight: layout.touchTarget * 2,
+        paddingTop: space.sm,
+        paddingBottom: space.xs,
+        paddingHorizontal: space.md,
+        gridTemplateRows: "auto auto",
+        rowGap: 0,
+        columnGap: space.xs,
+      } : {
+        // Let the draft set the first row's height, including wrapped text and attachments.
+        paddingTop: space.md,
+        paddingBottom: space.sm,
+        paddingHorizontal: space.md,
+        gridTemplateRows: "auto auto",
+        rowGap: space.sm,
         columnGap: space.sm,
-      } : undefined}
-      editorStyle={!props.compact ? { minHeight: 42 } : undefined}
+      }}
+      editorStyle={props.compact ? undefined : { minHeight: chatComposerMetrics.compactTrackHeight }}
       style={[paintTransition(MOTION_DURATION.fast),
-        { borderRadius: radii.xl + space.sm },
+        { borderRadius: radii.xl },
         props.contextBar != null ? { minHeight: chatComposerMetrics.expandedHeight - space.md } : undefined,
         glass ? {
           ...phoneGlassStyle,

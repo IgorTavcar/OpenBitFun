@@ -44,7 +44,7 @@ Choose whether chat web links open in the built-in browser or your system defaul
 4. 按日常使用频率决定是否开启“启动时自动连接”
    Optionally toggle Connect on startup if you use external browser automation every day
 
-入口 / Entry: 设置 (⌘, / Ctrl+,) → 工具与集成 → 浏览器与桌面控制 / Settings (⌘, / Ctrl+,) → Tools & Integrations → Browser & Desktop Control (`⌘, / Ctrl+,`)
+入口 / Entry: 设置 → 设备 → 浏览器与桌面控制 / Settings → Device → Browser and desktop control (`⌘, / Ctrl+,`)
 
 ## 智能体可替你做什么 / What an agent can do for you
 

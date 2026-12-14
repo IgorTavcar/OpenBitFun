@@ -709,7 +709,7 @@
           },
           "evidence": [
             "source:src/nsh-ui/src/homeStore.ts#loadAccountActivity",
-            "source:src/nsh-ui/src/locales/zh-CN.ts#\"settings.activity.summary\""
+            "source:src/nsh-ui/src/scenes/OverviewScene.tsx#overview-activity-heatmap"
           ]
         },
         {
@@ -936,6 +936,7 @@
             "command:copy_session",
             "command:fork_session",
             "command:export_session_transcript",
+            "command:render_session_markdown",
             "command:archive_all_sessions",
             "command:get_session_lineage",
             "command:mark_session_seen"
@@ -4573,8 +4574,8 @@
       ],
       "directoryGroupId": "skills-automation",
       "order": 52,
-      "entryPathZh": "设置 (⌘, / Ctrl+,) → 工具与集成 → 浏览器与桌面控制",
-      "entryPathEn": "Settings (⌘, / Ctrl+,) → Tools & Integrations → Browser & Desktop Control",
+      "entryPathZh": "设置 → 设备 → 浏览器与桌面控制",
+      "entryPathEn": "Settings → Device → Browser and desktop control",
       "shortcut": "⌘, / Ctrl+,",
       "scenariosZh": [
         "要在已经登录了企业 SSO、云厂商后台或内部系统的外部 Chrome 里查工单、抓报错或填复杂表单，不用重新导 Cookie",
@@ -5742,16 +5743,14 @@
         }
       ],
       "stepsZh": [
-        "按 ⌘K / Ctrl+K 打开全局搜索，输入「洞察」或「Insights」进入工作洞察页（常看可在外观设置里将其固定到左侧边栏）",
-        "页面会自动检查当前积累的可分析会话范围；选择你想回顾的日期区间与用于撰写报告的模型",
-        "点击生成报告（生成途中若想调整范围可随时取消），稍等片刻即可阅读完整分析与改进建议",
-        "在报告切换器中随时翻阅最新一期或以往保存的历史报告"
+        "打开设置，进入「设备 → 活动与用量 → 会话洞察」。",
+        "选择会话范围和分析模型。如当前设备不支持分析，按提示切回接入设备。",
+        "点击「生成报告」，也可以打开已有的报告。"
       ],
       "stepsEn": [
-        "Press ⌘K / Ctrl+K and search \"Insights\" to open the Insights scene (or pin it permanently in Appearance → Left sidebar)",
-        "Pick the date range and model you want to use once OpenBitFun confirms analyzable session activity is available",
-        "Click Generate (you can cancel anytime if you pick a different range) and read your structured overview, wins, friction points, and tips",
-        "Switch between your latest report and earlier saved reports anytime from the report selector"
+        "Open Settings → Device → Activity & usage → Insights.",
+        "Select a period and a model. If prompted, switch back to the connected entry device.",
+        "Generate a report or open a previous report."
       ],
       "agentExamplesZh": [
         "打开 Insights，我想生成一份这周的工作洞察报告",
@@ -5797,8 +5796,8 @@
       ],
       "directoryGroupId": "skills-automation",
       "order": 53,
-      "entryPathZh": "按 ⌘K / Ctrl+K 打开全局搜索 → 输入「洞察」或「Insights」（也可在「设置 → 应用与界面 → 外观 → 左侧导航栏」固定到侧边栏）",
-      "entryPathEn": "Press ⌘K / Ctrl+K → Search \"Insights\" (or pin Insights to the left sidebar in Settings → Application & Interface → Appearance → Left sidebar)",
+      "entryPathZh": "设置 → 设备 → 活动与用量 → 会话洞察",
+      "entryPathEn": "Settings → Device → Activity & usage → Insights",
       "shortcut": "⌘K / Ctrl+K",
       "scenariosZh": [
         "周五写周报或冲刺复盘前打开 Insights，几分钟理清这周跨多个仓库到底推进了哪些核心事项",
@@ -5832,10 +5831,10 @@
       "categoryId": "automation",
       "directoryGroupId": "settings-tools",
       "order": 24,
-      "titleZh": "外部导入",
-      "titleEn": "External import",
-      "entryPathZh": "设置 (⌘, / Ctrl+,) → 工具与集成 → 外部导入",
-      "entryPathEn": "Settings (⌘, / Ctrl+,) → Tools & Integrations → External import",
+      "titleZh": "从其他工具导入",
+      "titleEn": "Import from other tools",
+      "entryPathZh": "设置 → 设备 → 从其他工具导入",
+      "entryPathEn": "Settings → Device → Import from other tools",
       "shortcut": "⌘, / Ctrl+,",
       "summaryZh": "集中扫描本机或当前工作区中 Claude Code、Codex、OpenCode、ZCode 等外部 AI 工具的配置与历史记录，安全续聊 Codex / ZCode 会话（自动切出独立分支），并按冲突审阅导入受支持的 Skills、MCP 与 Hooks。",
       "summaryEn": "Discover existing configurations and histories from Claude Code, Codex, OpenCode, ZCode, and other AI tools—continue Codex or ZCode sessions safely on independent branches, and import supported Skills, MCP servers, and Hooks after conflict review.",
@@ -5867,17 +5866,17 @@
         "continue session"
       ],
       "highlightsZh": [
-        "在“外部导入”中按“已识别”与“更多应用”清晰查看各工具的扫描状态与可用资产",
+        "每个来源应用都有单独的历史会话开关。",
         "无缝续聊 Codex 与 ZCode 历史会话：打开自动刷新原记录，发首条消息时派生独立分支，原应用数据零改动",
         "支持审阅冲突并导入受支持的 Skills、MCP 服务器与 Hooks 副本",
-        "内置自动发现总开关：关闭后立即隐藏跟随中的外部会话视图，但保留你已分叉续聊的本地副本",
+        "在「工具与配置」中切换来源只改变正在查看的资源。",
         "导入完成后引导你前往 Skills、MCP 或自动化页确认启用与连接，“已导入”不会静默越权激活"
       ],
       "highlightsEn": [
-        "Browse detected external AI apps and inspect what assets were found per category in External import",
+        "Choose which apps show past sessions with a separate switch for each app.",
         "Continue Codex and ZCode sessions seamlessly: opening refreshes source history, and your first reply forks an independent OpenBitFun branch without touching the original app",
         "Preview conflicts and import local copies of supported Skills, MCP servers, and Hooks",
-        "Toggle Automatic discovery anytime: turning it off hides live source-following session views while keeping branches you already forked",
+        "Selecting a source under Tools & settings only changes which resources you are viewing.",
         "Imported copies stay safe until you confirm activation or credentials on the Skills, MCP, or Automation pages"
       ],
       "scenariosZh": [
@@ -5895,8 +5894,8 @@
           "id": "source-discovery",
           "titleZh": "自动扫描并发现 Claude Code、Codex、OpenCode、ZCode 等外部来源与可用内容",
           "titleEn": "Discover Claude Code, Codex, OpenCode, ZCode, and other external AI sources and assets",
-          "descriptionZh": "汇总展示本机及当前工作区已识别到的外部 AI 工具，并可通过标题旁的“自动发现”开关随时暂停或恢复扫描。",
-          "descriptionEn": "Lists detected external AI tools across user and workspace paths, with an Automatic discovery toggle right beside the External apps heading.",
+          "descriptionZh": "在「工具与配置」中选择要查看的应用。自动发现开关控制当前工作区内所有受支持应用的资源扫描。",
+          "descriptionEn": "Select an app in Tools & settings. Automatic discovery applies to resources from all supported apps in the workspace.",
           "control": {
             "kind": "direct",
             "operations": [
@@ -6099,18 +6098,14 @@
         }
       ],
       "stepsZh": [
-        "按 ⌘,（Windows / Linux 按 Ctrl+,）打开设置，进入“工具与集成 → 外部导入”",
-        "确认“外部应用”标题旁的“自动发现”开关已开启，从“已识别”列表中点选 Claude Code、Codex、OpenCode 或 ZCode",
-        "想要导入配置：点开对应的 Skill、MCP 或 Hook 分类弹窗，搜索勾选目标条目、处理同名冲突并确认保存副本",
-        "前往对应的“Skills”、“MCP”或“自动化”设置页确认副本已启用、凭据或服务连接已就绪",
-        "想要续聊外部会话：直接在对应工作区打开已发现的 Codex / ZCode 会话查看最新历史，发送第一条消息即自动切出独立分支续聊"
+        "在设置中选择设备，打开「从其他工具导入」。",
+        "要继续之前的对话，在「历史会话」中打开对应应用的开关，再到同一项目的会话列表中打开对话。",
+        "要导入工具或配置，切到「工具与配置」，选择来源应用，再打开需要的类别确认内容。"
       ],
       "stepsEn": [
-        "Press ⌘, (Ctrl+, on Windows/Linux) to open Settings, then go to Tools & Integrations → External import",
-        "Ensure Automatic discovery is enabled beside External apps, then pick a detected source such as Claude Code, Codex, OpenCode, or ZCode",
-        "To migrate assets: open the Skill, MCP, or Hook category dialog, select items, resolve any naming conflicts, and confirm saving copies",
-        "Visit the matching Skills, MCP, or Automation settings page to enable imported copies and verify connections or credentials",
-        "To continue past chats: open a discovered Codex or ZCode session in your workspace—sending your first message automatically forks a clean branch"
+        "Choose a device in Settings and open Import from other tools.",
+        "For past sessions, turn on an app under Past sessions and open a conversation from the same project’s session list.",
+        "For resources, open Tools & settings, select the source app and review the desired category before importing."
       ],
       "tipsZh": [
         "重要提示：在“外部导入”页看到状态变为“已导入”，仅代表配置文件副本已安全写入本地，不等于已经生效运行！请务必去对应的 Skills、MCP 或自动化（Hooks）管理页确认开启与连接。",
@@ -7370,6 +7365,7 @@
             "command:get_directory_children_paginated",
             "command:search_files",
             "command:read_file_content",
+            "command:read_file_chunk",
             "command:write_file_content",
             "command:workspace_file_upload"
           ]
@@ -7540,8 +7536,8 @@
           "id": "transfer-file",
           "titleZh": "跨设备双向传输文件（拉取/推送）",
           "titleEn": "Pull or push files between this host and a remote peer",
-          "descriptionZh": "在本机（localPath）与远端在线设备（remotePath）之间双向传输文本或二进制文件（最高 128 MiB，带 SHA-256 校验）：direction=\"pull\" 拉回本地（如截图、日志、产物），direction=\"push\" 分块上传到远端。超大文件用 feature.detached-dispatch。",
-          "descriptionEn": "Transfer text or binary files (up to 128 MiB, SHA-256 verified) between localPath on this host and remotePath on a remote online peer: direction=\"pull\" downloads locally (e.g. screenshots, logs, artifacts) and direction=\"push\" uploads in chunks. Use feature.detached-dispatch for >128 MiB artifacts."
+          "descriptionZh": "在本机（localPath）与远端在线设备（remotePath）之间双向流式分块传输文本或二进制文件（默认 512 MiB、最高 2 GiB，带 SHA-256 校验与断块自动重试）：direction=\"pull\" 分块拉回本地（如截图、日志、应用包/构建产物），direction=\"push\" 分块上传到远端。",
+          "descriptionEn": "Stream text or binary files in bounded chunks (default 512 MiB, up to 2 GiB, SHA-256 verified with per-chunk retry) between localPath on this host and remotePath on a remote online peer: direction=\"pull\" downloads locally (e.g. screenshots, logs, archives, build artifacts) and direction=\"push\" uploads in chunks."
         },
         {
           "id": "inspect-sessions",
@@ -7605,12 +7601,12 @@
       "tipsZh": [
         "清晰分工不绕圈：本机操作只用内置 ExecCommand/Read/Write；远端 OpenBitFun 设置/权限/诊断直接给 OpenBitFunControl 传顶层 target（不要对 feature.fleet 传顶层 target）；远端命令/文件/Git/PTY 用 feature.fleet 直接原语；远端会话 remote-session 仅作最后兜底。",
         "不要传未展开路径：远端路径请使用相对工作区路径或绝对路径，切勿传 ~/... 或 %TEMP% 等未展开的 shell 占位符；先看 navigator 返回的 platform 再决定跨平台命令语法。",
-        "跨设备模型共享与安全降级：remote-session 默认经 Fleet 模型中继继承主控模型（凭证不离开主控机），离线设备直接报错不静默回退本机；超过 128 MiB 产物或断网续跑任务请用 feature.detached-dispatch。"
+        "跨设备模型共享与安全降级：remote-session 默认经 Fleet 模型中继继承主控模型（凭证不离开主控机），离线设备直接报错不静默回退本机；transfer-file 支持最高 2 GiB 流式分块传文件，断网续跑的隔离 Git 任务请用 feature.detached-dispatch。"
       ],
       "tipsEn": [
         "One clear tool per job: use built-in ExecCommand/Read/Write on THIS device; pass top-level target on OpenBitFunControl for remote peer settings/capabilities (such as feature.computer-use); use feature.fleet direct ops for remote peer commands/files/Git/PTY; reserve remote-session as last resort.",
         "Use real remote paths: pass workspace-relative or absolute paths (never unexpanded shell tokens like ~/... or %TEMP%), and check each peer's platform from navigator before choosing OS-specific commands.",
-        "Model sharing & loud errors: remote-session auto-inherits this controller's working model via Fleet relay (credentials stay local), offline targets fail loudly with no local fallback, and >128 MiB artifacts or offline-capable jobs belong on feature.detached-dispatch."
+        "Model sharing & loud errors: remote-session auto-inherits this controller's working model via Fleet relay (credentials stay local), offline targets fail loudly with no local fallback, transfer-file streams chunks up to 2 GiB directly, and offline-capable isolated Git jobs belong on feature.detached-dispatch."
       ],
       "relatedIds": [
         "feature.detached-dispatch",
@@ -12230,8 +12226,8 @@
       "order": 25,
       "titleZh": "浏览器控制与网页链接",
       "titleEn": "Browser control & web links",
-      "entryPathZh": "设置 (⌘, / Ctrl+,) → 工具与集成 → 浏览器与桌面控制",
-      "entryPathEn": "Settings (⌘, / Ctrl+,) → Tools & Integrations → Browser & Desktop Control",
+      "entryPathZh": "设置 → 设备 → 浏览器与桌面控制",
+      "entryPathEn": "Settings → Device → Browser and desktop control",
       "shortcut": "⌘, / Ctrl+,",
       "summaryZh": "设置对话中的网页链接默认用内置浏览器还是系统默认浏览器打开，并连接本机 Chrome / Edge 的 CDP 远程调试端口，让智能体直接复用你已登录的浏览器环境协作。",
       "summaryEn": "Choose whether chat web links open in the built-in browser or your system default browser, and connect Chrome or Edge over CDP remote debugging so agents can work with your signed-in tabs.",
@@ -12878,8 +12874,8 @@
       "order": 20,
       "titleZh": "MCP 服务器",
       "titleEn": "MCP servers",
-      "entryPathZh": "设置 (⌘, / Ctrl+,) → 工具与集成 → MCP",
-      "entryPathEn": "Settings (⌘, / Ctrl+,) → Tools & Integrations → MCP",
+      "entryPathZh": "设置 → 设备 → MCP 服务器",
+      "entryPathEn": "Settings → Device → MCP servers",
       "shortcut": "⌘, / Ctrl+,",
       "summaryZh": "通过表单或 JSON 添加和管理 Model Context Protocol（MCP）服务器，支持本机 stdio 进程、Docker 容器与远程 Streamable HTTP（Bearer / OAuth），并查看健康状态、工具清单、Prompt、Resource 与交互式 MCP App。",
       "summaryEn": "Add and manage Model Context Protocol (MCP) servers via form or JSON across local stdio processes, Docker containers, and remote Streamable HTTP (Bearer or OAuth), while inspecting health, tools, prompts, resources, and interactive MCP Apps.",
@@ -13227,11 +13223,11 @@
       "order": 23,
       "titleZh": "ACP 外部智能体",
       "titleEn": "ACP external agents",
-      "entryPathZh": "设置 (⌘, / Ctrl+,) → 工具与集成 → ACP",
-      "entryPathEn": "Settings (⌘, / Ctrl+,) → Tools & Integrations → ACP",
+      "entryPathZh": "设置 → 设备 → ACP 外部智能体",
+      "entryPathEn": "Settings → Device → ACP external agents",
       "shortcut": "⌘, / Ctrl+,",
-      "summaryZh": "通过 Agent Client Protocol（ACP）把外部命令行智能体接入同一工作台，利用“本机”、“SSH”与“高级 JSON”三页签管理预设安装、“预下载 ACP”、远端探测与会话权限策略。",
-      "summaryEn": "Connect external CLI coding agents into OpenBitFun over Agent Client Protocol (ACP) across Local, SSH, and Advanced JSON tabs—covering presets, Predownload ACP, remote detection, and per-agent tool confirmation.",
+      "summaryZh": "通过 ACP 连接外部智能体，管理适配器与权限请求，在会话中选择要使用的智能体。",
+      "summaryEn": "Connect external agents over ACP, manage their adapters and permissions, and select them in a conversation.",
       "keywordsZh": [
         "ACP",
         "外部智能体",
@@ -13257,13 +13253,13 @@
         "Predownload ACP"
       ],
       "highlightsZh": [
-        "清晰划分“本机”、“SSH”与“高级 JSON”三个页签，兼顾图形向导与底层配置掌控",
+        "选择预设后点击「添加」，或通过 JSON 配置自定义智能体。",
         "包含 OpenCode、DeepSeek Harness 和 Antigravity CLI 预设，以及通过 npx 适配器接入的 Pi、Claude Code 和 Codex",
         "一键探测命令路径、版本、缓存与登录就绪度，支持点击“预下载 ACP”提前缓存适配器，并按智能体设定工具调用“询问”或“自动通过”",
         "在 SSH 远程工作区自动扫描远端主机已安装的 ACP 智能体，不支持项明确说明原因"
       ],
       "highlightsEn": [
-        "Organized into Local, SSH, and Advanced JSON tabs for guided setup, remote workspace awareness, and raw config editing",
+        "Add a preset or configure a custom agent with JSON.",
         "Includes OpenCode, DeepSeek Harness, and Antigravity CLI presets plus `npx` adapters for Pi, Claude Code, and Codex",
         "One-click readiness probing plus Predownload ACP to warm adapter caches and per-agent Ask vs Auto-approve tool posture",
         "Scans SSH remote workspace hosts for installed ACP agents and explains explicitly whenever an entry is unavailable remotely"
@@ -13450,16 +13446,16 @@
         }
       ],
       "stepsZh": [
-        "按 ⌘,（Windows / Linux 按 Ctrl+,）打开设置，进入“工具与集成 → ACP”",
-        "从预设中添加 OpenCode、DeepSeek Harness、Antigravity CLI、Pi、Claude Code 或 Codex，按提示安装 CLI 或下载适配器",
-        "点击探测确认可执行文件与登录状态就绪，并按习惯将该智能体的工具确认设为“询问”或“自动通过”",
-        "连接 SSH 远程项目时可切到“SSH”页签刷新远端可用智能体；自定义命令参数则切到“高级 JSON”页签保存"
+        "打开「设置 → 设备 → ACP 外部智能体」。",
+        "在「从预设添加」中选择智能体并点击「添加」。",
+        "按提示安装所需的 CLI 或适配器，检查权限请求方式。",
+        "在会话的智能体菜单中选择已添加的智能体。"
       ],
       "stepsEn": [
-        "Press ⌘, (Ctrl+, on Windows/Linux) to open Settings, then go to Tools & Integrations → ACP",
-        "Add an OpenCode, DeepSeek Harness, Antigravity CLI, Pi, Claude Code, or Codex preset and install its CLI or download its adapter as prompted",
-        "Run Probe to confirm the binary and account login are ready, then pick Ask or Auto-approve for that agent’s tool calls",
-        "Switch to the SSH tab to detect agents installed on active SSH workspaces, or use Advanced JSON for custom ACP commands"
+        "Open Settings → Device → ACP external agents.",
+        "Choose an agent from the preset list and click Add.",
+        "Install the required CLI or adapter if prompted and review its permission settings.",
+        "Select the agent from the conversation’s agent menu."
       ],
       "tipsZh": [
         "`Claude Code` 与 `Codex` 并非其 CLI 本身直接监听 ACP，而是通过官方 `npx` ACP 客户端适配器桥接，因此机器上需要可用的 Node.js / `npx` 环境，首次使用前点一下“预下载 ACP”体验最流畅。",
@@ -13527,13 +13523,13 @@
       "categoryId": "data",
       "directoryGroupId": "settings-data",
       "order": 50,
-      "entryPathZh": "设置 (⌘, / Ctrl+,) → 数据与维护 → 调用统计",
-      "entryPathEn": "Settings (⌘, / Ctrl+,) → Data & Maintenance → Call Statistics",
+      "entryPathZh": "设置 → 设备 → 活动与用量",
+      "entryPathEn": "Settings → Device → Activity & usage",
       "shortcut": "⌘, / Ctrl+,",
-      "titleZh": "调用统计",
-      "titleEn": "Call Statistics",
-      "summaryZh": "通过活跃度热力图、时间范围汇总卡片、输入/输出 Token 趋势图与按模型/按服务商/按端点分布明细，清晰掌握本机 AI 调用情况与缓存命中效率。",
-      "summaryEn": "Review your local AI usage through an activity heatmap, summary cards, Input + Output token trend bars, cache hit-rate metrics, and breakdowns by model, provider, and endpoint.",
+      "titleZh": "活动与用量",
+      "titleEn": "Activity & usage",
+      "summaryZh": "选择设备和时间范围，查看 Token 总量、请求数、用量趋势和模型分布。选择「近 6 个月」可查看活动日历和活跃天数。",
+      "summaryEn": "Choose a device and time range to see token counts, requests, trends and usage by model. Select Last 6 months to see the daily calendar and active days.",
       "keywordsZh": [
         "调用统计",
         "Token 用量",
@@ -13555,34 +13551,34 @@
         "usage history"
       ],
       "highlightsZh": [
-        "顶部使用活跃度热力图：一眼回顾近期每天的 AI 协作活跃密度",
-        "支持最近 24 小时、今天、本周、本月（默认）与全部时间五档切换，自动适配小时/天趋势粒度",
-        "核心指标卡与详情区完整呈现总 Token、输入/输出拆分、请求次数、缓存 Token 与缓存命中率",
-        "按“模型”与“服务商”双标签对比分布并支持关键词搜索，详情同步列出各请求端点（Endpoint）明细"
+        "用量统计和活动日历共用时间范围，默认显示本月。",
+        "今天和近 24 小时按小时显示，本周、本月和全部时间按天显示，近 6 个月使用日历。",
+        "展开用量明细，查看缓存命中率、缓存读写量和请求端点。",
+        "在模型或分组之间切换，比较请求数和 Token 用量。"
       ],
       "highlightsEn": [
-        "Top Activity Heatmap visualizing daily AI collaboration intensity at a glance",
-        "Five time windows (Last 24 Hours, Today, This Week, This Month [default], All Time) with automatic hourly/daily chart bucketing",
-        "Headline and detail metrics for Total Tokens, Input/Output split, Requests, Cached Tokens, and Cache Hit Rate",
-        "Searchable Model and Provider distribution tabs plus per-endpoint (`byEndpoint`) breakdown rows"
+        "The chart and totals follow the same range, starting with This month.",
+        "Today and Last 24 hours show hourly bars. This week, This month and All time show daily bars. Last 6 months shows the calendar.",
+        "Expand Usage details to inspect cache hits, cache reads and writes, and request endpoints.",
+        "Compare request and token counts by model or group."
       ],
       "scenariosZh": [
         "月底复盘主力模型与快速模型各自消耗了多少输入/输出 Token，切到“本月”在“按模型”分布里一眼看出谁是消耗大户。",
         "排查长会话上下文缓存有没有真正省到开销，展开详情核对缓存命中率（Cache Hit Rate）与缓存读取 Token 占比。",
-        "配置了多个中转或直连 API 端点后想确认流量落到了哪个地址，在详情分布里查看按请求端点（Endpoint）统计与关键词过滤。"
+        "有多个请求端点时，展开「用量明细」查看各端点的调用量。"
       ],
       "scenariosEn": [
         "Check how much traffic went to your primary reasoning model versus your fast lightweight model this month using the By Model distribution tab.",
         "Verify whether prompt caching is working effectively on long coding sessions by checking Cache Hit Rate and Cached Tokens in the details section.",
-        "Audit multi-provider or custom relay setups by filtering the Provider tab and inspecting per-endpoint (`byEndpoint`) request counts."
+        "Expand Usage details to check which endpoints handled your requests."
       ],
       "items": [
         {
           "id": "activity-heatmap",
-          "titleZh": "通过顶部使用活跃度热力图回顾每日 AI 协作密度",
-          "titleEn": "Review daily AI collaboration intensity on the top Activity Heatmap",
-          "descriptionZh": "在调用统计页顶部按日历网格展示长期调用活跃度，哪几天高强度编码冲刺、哪几天空闲一目了然。",
-          "descriptionEn": "Displays a calendar-style heatmap at the top of Call Statistics so you can spot high-intensity coding streaks and usage patterns over time.",
+          "titleZh": "查看近 6 个月的活动日历",
+          "titleEn": "View the activity calendar for the last 6 months",
+          "descriptionZh": "选择「近 6 个月」，查看活跃天数和每日 Token 用量。对照右下角的色阶可比较不同日期的用量。",
+          "descriptionEn": "Choose Last 6 months in Usage to see active days and daily token counts. Stronger colors indicate higher usage.",
           "control": {
             "kind": "direct",
             "operations": [
@@ -13592,20 +13588,20 @@
           },
           "evidence": [
             "source:src/nsh-ui/src/scenes/SettingsScene.tsx#usage-activity-heatmap",
-            "source:src/nsh-ui/src/locales/zh-CN.ts#\"settings.usage.activityHeading\""
+            "source:src/nsh-ui/src/locales/zh-CN.ts#\"settings.usage.lastSixMonths\""
           ]
         },
         {
           "id": "time-range",
-          "titleZh": "按最近 24 小时、今天、本周、本月（默认）或全部时间切换统计窗口",
-          "titleEn": "Switch the time window among Last 24 Hours, Today, This Week, This Month (default), or All Time",
-          "descriptionZh": "打开页面默认展示“本月”数据，切换时间窗口后下方的汇总指标、分布排行与趋势柱状图会同步刷新。",
-          "descriptionEn": "Defaults to This Month on open; switching the range updates summary cards, model/provider rankings, and trend bars together.",
+          "titleZh": "切换用量统计的时间范围",
+          "titleEn": "Change the usage time range",
+          "descriptionZh": "可选今天、近 24 小时、本周、本月、近 6 个月或全部时间。数字、图表和分布随选择一起更新。",
+          "descriptionEn": "Select Today, Last 24 hours, This week, This month, Last 6 months or All time. The totals, chart and breakdown update together.",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "“按最近 24 小时、今天、本周、本月（默认）或全部时间切换统计窗口”用于在面板中交互切换不同时间维度的图表；智能体会为你打开调用统计页。",
-            "reasonEn": "“Switch the time window among Last 24 Hours, Today, This Week, This Month (default), or All Time” lets you interactively slice charts and rankings across time windows; the Agent opens Call Statistics for you."
+            "reasonZh": "智能体会打开「活动与用量」，由你在下拉菜单中切换用量统计的时间范围。",
+            "reasonEn": "Use “Change the usage time range” after the agent opens Activity & usage to select the dates you want to inspect."
           },
           "evidence": [
             "source:src/nsh-ui/src/locales/zh-CN.ts#\"settings.usage.range24h\"",
@@ -13614,15 +13610,15 @@
         },
         {
           "id": "granularity",
-          "titleZh": "随时间范围自动适配小时级或天级趋势柱状图粒度",
-          "titleEn": "Automatically match hourly or daily trend granularity to the selected time range",
-          "descriptionZh": "查看“最近 24 小时”与“今天”时趋势图自动按小时聚合；切换到“本周、本月、全部时间”时自动改为按天聚合，省去手动来回切换。",
-          "descriptionEn": "Last 24 Hours and Today automatically plot hourly buckets, while This Week, This Month, and All Time automatically aggregate by day.",
+          "titleZh": "按时间范围查看用量趋势",
+          "titleEn": "View usage trends by time range",
+          "descriptionZh": "今天和近 24 小时按小时显示，本周、本月和全部按天显示。选择近 6 个月可查看活动日历。",
+          "descriptionEn": "Today and Last 24 hours show hourly bars. This week, This month and All time show daily bars. Last 6 months shows the calendar.",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "“随时间范围自动适配小时级或天级趋势柱状图粒度”随你在调用统计页所选的时间跨度联动更新；智能体会打开调用统计页供你浏览。",
-            "reasonEn": "“Automatically match hourly or daily trend granularity to the selected time range” updates automatically alongside your chosen time range in the Call Statistics view; the Agent opens the page for you."
+            "reasonZh": "智能体会打开「活动与用量」，由你按时间范围查看用量趋势，图表会随选择更新。",
+            "reasonEn": "“View usage trends by time range” shows a chart that changes with the dates you select after the agent opens Activity & usage."
           },
           "evidence": [
             "source:src/nsh-ui/src/locales/zh-CN.ts#\"settings.usage.byHour\"",
@@ -13631,10 +13627,10 @@
         },
         {
           "id": "summary",
-          "titleZh": "查看总 Token、输入/输出 Token、请求次数以及缓存 Token 与缓存命中率",
-          "titleEn": "Inspect total tokens, input/output tokens, request count, cached tokens, and cache-hit rate",
-          "descriptionZh": "顶部主卡片直观汇总总消耗、输入输出结构与请求数，并在详情区列出缓存命中率与缓存读取 Token，帮你判断长上下文复用效果。",
-          "descriptionEn": "Top cards summarize total tokens, input/output split, and total requests, while the details section surfaces Cached Tokens and Cache Hit Rate.",
+          "titleZh": "查看 Token 用量、请求数和缓存命中率",
+          "titleEn": "Check token counts, requests and cache hits",
+          "descriptionZh": "在图表上方查看总用量、输入和输出 Token 数以及请求数。展开「用量明细」可查看缓存命中率和缓存读写量。",
+          "descriptionEn": "The totals above the chart show input, output and total tokens alongside request counts. Expand Usage details for cache hits, reads and writes.",
           "control": {
             "kind": "direct",
             "operations": [
@@ -13649,32 +13645,33 @@
         },
         {
           "id": "distribution",
-          "titleZh": "切换“按模型”与“按服务商”分布排行，并在详情查看按请求端点明细",
-          "titleEn": "Compare usage across Model and Provider tabs and inspect per-endpoint details",
-          "descriptionZh": "清晰对比各模型或各供应商分组的请求占比与 Token 用量，详情区同时提供按请求端点（Endpoint）维度的拆分；即使某个旧模型配置已被删除，历史记录仍会保留可读的模型与服务商名称。",
-          "descriptionEn": "Compare share of requests and tokens across Model and Provider tabs plus per-endpoint (`byEndpoint`) detail rows — historical attribution labels remain intact even if an old model config was later deleted.",
+          "titleZh": "按模型或分组比较用量",
+          "titleEn": "Compare usage by model or group",
+          "descriptionZh": "在「用量分布」切换「按模型」和「按分组」，比较请求数和 Token 用量。展开「用量明细」查看各请求端点的用量。",
+          "descriptionEn": "Switch between Model and Group to compare requests and tokens. Expand Usage details to inspect individual endpoints.",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "“切换“按模型”与“按服务商”分布排行，并在详情查看按请求端点明细”支持在多个统计维度间切换并查看占比条，智能体会为你打开调用统计页。",
-            "reasonEn": "“Compare usage across Model and Provider tabs and inspect per-endpoint details” supports interactive tab switching and proportion inspection; the Agent opens Call Statistics for you."
+            "reasonZh": "智能体会打开「活动与用量」，由你在「用量分布」中按模型或分组比较用量。",
+            "reasonEn": "With “Compare usage by model or group”, you choose a grouping after the agent opens Activity & usage."
           },
           "evidence": [
             "source:src/nsh-ui/src/locales/zh-CN.ts#\"settings.usage.byModel\"",
+            "source:src/nsh-ui/src/locales/zh-CN.ts#\"settings.usage.byGroup\"",
             "source:src/nsh-ui/src/locales/zh-CN.ts#\"settings.usage.byEndpoint\""
           ]
         },
         {
           "id": "filter",
-          "titleZh": "输入关键词筛选模型、服务商或请求端点的调用明细",
-          "titleEn": "Filter model, provider, or endpoint usage rows by search keyword",
-          "descriptionZh": "当接入了很多模型或网关时，直接在搜索框输入模型名、供应商名或接口片段即可快速定位目标行的调用数字。",
-          "descriptionEn": "Type any part of a model ID, provider name, or endpoint URL into the search box to narrow long distribution tables immediately.",
+          "titleZh": "搜索模型或分组",
+          "titleEn": "Search models or groups",
+          "descriptionZh": "列表较长时，输入关键词筛选模型或分组，清空搜索框即可恢复列表。",
+          "descriptionEn": "Use the search field in a long list to narrow the results. Clear it to show the full list again.",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "“输入关键词筛选模型、服务商或请求端点的调用明细”适合在可视化列表中边搜边对比数据，智能体会为你打开调用统计页。",
-            "reasonEn": "“Filter model, provider, or endpoint usage rows by search keyword” is designed for interactive filtering inside the usage table; the Agent opens Call Statistics for you."
+            "reasonZh": "智能体会打开「活动与用量」，由你在「用量分布」的长列表中搜索模型或分组。",
+            "reasonEn": "The agent opens Activity & usage. Type a keyword in “Search models or groups” to find the rows to compare."
           },
           "evidence": [
             "source:src/nsh-ui/src/locales/zh-CN.ts#\"settings.usage.filterRows\""
@@ -13689,8 +13686,8 @@
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "“通过堆叠柱状图查看输入与输出 Token 随时间的变化趋势”需要结合柱状图悬停提示查看各时段波动，智能体会打开调用统计页由你浏览。",
-            "reasonEn": "“Track Input and Output token volume over time in the stacked bar chart” is best explored visually with bar hover tooltips; the Agent opens Call Statistics for you."
+            "reasonZh": "“通过堆叠柱状图查看输入与输出 Token 随时间的变化趋势”需要结合柱状图悬停提示查看各时段波动，智能体会打开「活动与用量」由你浏览。",
+            "reasonEn": "“Track Input and Output token volume over time in the stacked bar chart” is best explored visually with bar hover tooltips; the Agent opens Activity & usage for you."
           },
           "evidence": [
             "command:get_token_usage_statistics"
@@ -13698,32 +13695,34 @@
         }
       ],
       "stepsZh": [
-        "打开设置（⌘, / Ctrl+,），进入“数据与维护 → 调用统计”",
-        "先看顶部活跃度热力图与默认“本月”汇总卡片，或切换为“今天 / 最近 24 小时 / 本周 / 全部时间”",
-        "在下方切换“按模型 / 按服务商”标签、输入关键词过滤，或悬停趋势柱状图查看输入与输出明细"
+        "在设置的「设备」下选择要查看的设备，打开「活动与用量」。",
+        "在「用量统计」右侧选择时间范围。选择「近 6 个月」可按日期查看每天的用量。",
+        "在下方查看模型分布，或展开「用量明细」查看缓存和端点。",
+        "如需分析工作习惯，切换到「会话洞察」。"
       ],
       "stepsEn": [
-        "Open Settings (⌘, / Ctrl+,) and go to Data & Maintenance → Call Statistics",
-        "Scan the top Activity Heatmap and This Month summary cards, or switch to Last 24 Hours, Today, This Week, or All Time",
-        "Toggle between Model and Provider tabs, filter by keyword, or hover trend bars to inspect Input and Output counts"
+        "Select a device in Settings and open Activity & usage.",
+        "Choose a time range next to Usage. Select Last 6 months to inspect individual days on the calendar.",
+        "Compare models or expand Usage details for cache and endpoint information.",
+        "Open Insights to analyze your conversations."
       ],
       "agentExamplesZh": [
         "打开调用统计看看这周的 Token 用量",
         "带我查看各模型的调用统计"
       ],
       "agentExamplesEn": [
-        "Open Call Statistics so I can check this week’s token usage",
+        "Open Activity & usage so I can check this week’s tokens",
         "Take me to model call statistics"
       ],
       "tipsZh": [
-        "调用统计只诚实记录客观的请求数与 Token 数量（含缓存 Token），**不做虚估的美元/人民币账单换算**——因为不同渠道套餐、订阅额度、阶梯折扣差异巨大，实际扣费请以供应商后台账单为准。",
+        "用量统计显示设备记录的请求数和 Token 数量。实际费用请查看服务商账单。",
         "如果你只是在单次对话里想看“当前这个会话窗口已经占了多少上下文 Token”，直接看聊天输入框附近的实时上下文指示器或输入 `/usage` 更直观。",
-        "刚跑完大任务想马上看最新数字，点页面右上角刷新按钮即可重新拉取最新统计。"
+        "任务完成后，点击「活动与用量」右上角的刷新按钮可查看最新用量。"
       ],
       "tipsEn": [
-        "Call Statistics reports exact request and token counts (including cached tokens) rather than guessing dollar costs — subscription tiers, credits, and custom gateway pricing vary widely, so check your provider dashboard for billing.",
+        "Usage reports request and token counts. Check your provider’s bill for charges.",
         "Want to check context usage for the single conversation you are currently in? Check the live context indicator near the chat composer or run `/usage` right in chat.",
-        "Click the Refresh button in the top-right corner of Call Statistics anytime to pull in turns that just finished."
+        "Select Refresh in Activity & usage to include the latest requests."
       ],
       "relatedIds": [
         "setting.ai.models",

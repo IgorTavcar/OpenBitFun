@@ -552,9 +552,16 @@ function modelOptionsFromCatalog(catalog: ModelCatalog | null | undefined) {
   return { rawEntries, options: rawEntries.map(entry => optionOf(entry, legacyModelNameKeying)) };
 }
 
-export async function readChatModelsForDevice(deviceId: string): Promise<ModelOption[]> {
+/** A single runtime's chat catalog and its configured default, without changing the active conversation. */
+export async function readChatCatalogForDevice(deviceId: string) {
   const catalog = await getModelCatalog({ target: deviceId || undefined });
-  return modelOptionsFromCatalog(catalog).options.filter(option => option.chat);
+  const options = modelOptionsFromCatalog(catalog).options.filter(option => option.chat);
+  const primary = catalog?.default_models?.primary;
+  return { options, primary: options.find(model => model.id === primary || model.configId === primary)?.id };
+}
+
+export async function readChatModelsForDevice(deviceId: string): Promise<ModelOption[]> {
+  return (await readChatCatalogForDevice(deviceId)).options;
 }
 
 function optionOf(entry: ModelCatalogEntry, legacyModelNameKeying: boolean): ModelOption {

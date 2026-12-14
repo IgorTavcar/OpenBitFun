@@ -6,12 +6,12 @@
 // It draws the port's answers only: which devices exist, whether each can be
 // connected and why not are the server's.
 
-import { Scroll, cleanup, effect, safeArea, signal, Text, untracked, View, type JSX } from "nsh";
+import { Scroll, cleanup, effect, keyboardFrame, safeArea, signal, Text, untracked, View, type JSX } from "nsh";
 import { connectionState } from "../bridge";
 import { fleetDevices } from "../fleetStore";
 import { formatRelativeTime } from "../format";
 import { tr } from "../i18n";
-import { compactLayout, controlHeight, layout, motionTiming, palette, radii, space, textStyle, touchSlop } from "../theme";
+import { compactLayout, controlHeight, layout, motionTiming, palette, radii, space, textStyle, touchSlop, usesPhoneLayout } from "../theme";
 import { Icon } from "../ui/icons";
 import { BrandSpinner, pressTransition, tactileActiveStyle } from "../ui/motion";
 import { DeviceGlyph, EmptyStateCard, focusRingStyle } from "../ui/primitives";
@@ -48,7 +48,7 @@ const email = signal("");
 const code = signal("");
 /** When another code may be requested, from the challenge the server answered. */
 const resendAt = signal<number | null>(null);
-const shellWidth = signal(0);
+const phone = signal(false);
 
 /** The sign-in column starts at this share of the height (visual spec §4.1). */
 const SIGN_IN_TOP_SHARE = 22;
@@ -84,10 +84,6 @@ function failureText(failure: ControllerFailure): string {
       // The server's own sentence (unreachable, unsupported, unavailable).
       return failure.message;
   }
-}
-
-function phone(): boolean {
-  return shellWidth() > 0 && shellWidth() <= layout.phoneMaxWidth;
 }
 
 function SignInStep() {
@@ -336,10 +332,11 @@ function Launcher() {
     <Scroll
       smoothWheel
       onLayout={event => {
-        const width = event.bounds.size.width;
-        if (width > 0 && Math.abs(width - shellWidth()) > 1) {
-          shellWidth.set(width);
-          compactLayout.set(phone());
+        const { width, height } = event.bounds.size;
+        if (width > 0) {
+          const compact = usesPhoneLayout(width, height);
+          phone.set(compact);
+          compactLayout.set(compact);
         }
       }}
       style={{
@@ -348,7 +345,7 @@ function Launcher() {
         backgroundColor: palette().canvas,
         // Safe-area insets belong to the launcher steps; once connected, `StudioApp` owns them once.
         paddingTop: safeArea().top,
-        paddingBottom: safeArea().bottom,
+        paddingBottom: Math.max(safeArea().bottom, phone() ? keyboardFrame().height : 0),
         paddingLeft: safeArea().left,
         paddingRight: safeArea().right,
       }}
@@ -363,7 +360,7 @@ function Launcher() {
         when={phone() && signingIn()}
         else={<View style={{ flexGrow: topShare(), flexShrink: 1, minHeight: space.x3l }} />}
       >
-        <View style={{ height: PHONE_SIGN_IN_TOP, flexShrink: 1 }} />
+        <View style={{ height: keyboardFrame().height > 0 ? space.md : PHONE_SIGN_IN_TOP, flexShrink: 1 }} />
       </If>
       <View style={{ alignItems: "center", width: "100%" }}>
         <If when={controllerPhase() === "starting"}>

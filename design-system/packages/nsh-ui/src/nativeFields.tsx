@@ -9,9 +9,17 @@ import { KeyHint } from "./selection";
 const textSize = (value: number) => useAppearance().scaleText?.(value) ?? value;
 const textLineHeight = (size: number, leading: number) => Math.round(textSize(size) * leading);
 
+// Keep the native editor around the text line. Mobile browsers otherwise
+// redirect taps on adjacent toolbar buttons to a full-height text input.
+// Tapping the rest of the field still focuses the editor via FieldSurface.
+function editorHeight(fontSize: number): number {
+  return Math.max(sizeToken("control.button.xsHeight"), Math.ceil(fontSize * sizeToken("type.label.md.lineHeight")));
+}
+
 export type InputSize = "sm" | "md" | "lg";
 
 export interface TextFieldProps {
+  surfaceHeight?: number;
   value: string;
   onChange: (value: string) => void;
   onSubmit?: (text: string) => void;
@@ -58,6 +66,8 @@ export interface TextFieldProps {
 export function TextField(props: TextFieldProps) {
   // Inside a dialog: report edits, take the first focus, and let Return run the dialog's action.
   const modalForm = ModalFormContext();
+  let editor: InputRef | null = null;
+  const inset = () => !props.multiline && props.surfaceHeight !== undefined;
   let composing = false;
   const setComposing = (active: boolean) => {
     if (composing === active) return;
@@ -91,6 +101,8 @@ export function TextField(props: TextFieldProps) {
         )}
       </If>
       <FieldSurface appearance={props.variant === "soft" ? "soft" : "field"} disabled={props.disabled} invalid={Boolean(props.error)}
+        surfaceHeight={props.multiline ? undefined : props.surfaceHeight}
+        onPressPadding={inset() ? () => editor?.focus() : undefined}
         style={{
           height: props.multiline ? undefined : fieldHeight(),
           minHeight: props.multiline ? props.minHeight ?? 84 : fieldHeight(),
@@ -111,6 +123,7 @@ export function TextField(props: TextFieldProps) {
         </If>
         <FieldInput
           ref={node => {
+            editor = node;
             if (typeof props.inputRef === "function") props.inputRef(node);
           }}
           testID={props.testID}
@@ -147,10 +160,10 @@ export function TextField(props: TextFieldProps) {
           style={{
             flex: 1,
             minWidth: 0,
-            height: props.multiline ? undefined : "100%",
+            height: props.multiline ? undefined : inset() ? editorHeight(inputFontSize()) : "100%",
             minHeight: props.multiline
               ? Math.max(48, (props.minHeight ?? 84) - 16)
-              : Math.max(24, fieldHeight() - 2),
+              : inset() ? undefined : Math.max(24, fieldHeight() - 2),
             color: token(props.disabled ? "color.content.disabled" : "color.content.primary"),
             placeholderColor: placeholderColor(),
             caretColor: token("color.accent.default"),
@@ -207,6 +220,7 @@ export function TextField(props: TextFieldProps) {
 }
 
 export interface SearchInputProps {
+  surfaceHeight?: number;
   searchLabel: string;
   searchPlaceholder: string;
   testID?: string;
@@ -246,6 +260,7 @@ export interface SearchInputProps {
 
 /** A search field that can paint its own surface or share its container's surface. */
 export function SearchInput(props: SearchInputProps) {
+  let editor: InputRef | null = null;
   let composing = false;
   const setComposing = (active: boolean) => {
     if (composing === active) return;
@@ -258,7 +273,6 @@ export function SearchInput(props: SearchInputProps) {
   const bare = () => embedded() || panel();
   const size = () => props.size ?? "sm";
   const placeholderColor = () => token("color.field.placeholder");
-  const clearSize = sizeToken("control.iconButton.xsSize");
   const clear = () => props.onClear ? props.onClear() : props.onChange("");
   const fieldHeight = () => {
     const base = sizeToken("control.height." + size());
@@ -268,8 +282,11 @@ export function SearchInput(props: SearchInputProps) {
     const base = textSize(sizeToken("type.label.md.fontSize"));
     return props.compact ? Math.max(16, base) : base;
   };
+  const clearSize = () => props.compact ? fieldHeight() : sizeToken("control.iconButton.xsSize");
   const row = (isPanel: boolean) => (
     <FieldSurface appearance={bare() ? "embedded" : "field"} shape={(props.pill ?? true) ? "pill" : "field"}
+      surfaceHeight={props.surfaceHeight}
+      onPressPadding={props.surfaceHeight ? () => editor?.focus() : undefined}
       disabled={props.disabled} invalid={props.invalid}
       testID={isPanel ? undefined : props.testID}
       style={[
@@ -279,7 +296,7 @@ export function SearchInput(props: SearchInputProps) {
           gap: space(1),
           paddingLeft: embedded() ? 0 : space(3),
           paddingRight: embedded() ? 0 : props.value.length > 0 || props.trailingAction
-            ? Math.max(0, (fieldHeight() - clearSize) / 2)
+            ? Math.max(0, (fieldHeight() - clearSize()) / 2)
             : space(3),
           paddingVertical: 0,
         },
@@ -295,6 +312,7 @@ export function SearchInput(props: SearchInputProps) {
       </If>
       <FieldInput
         ref={node => {
+          editor = node;
           if (typeof props.inputRef === "function") props.inputRef(node);
         }}
         value={props.value}
@@ -323,8 +341,8 @@ export function SearchInput(props: SearchInputProps) {
         style={{
           flex: 1,
           minWidth: 0,
-          height: "100%",
-          minHeight: Math.max(24, fieldHeight() - 2),
+          height: props.surfaceHeight ? editorHeight(inputFontSize()) : "100%",
+          minHeight: props.surfaceHeight ? undefined : Math.max(24, fieldHeight() - 2),
           color: token(props.disabled ? "color.content.disabled" : "color.content.primary"),
           placeholderColor: placeholderColor(),
           caretColor: token("color.accent.default"),
@@ -358,7 +376,8 @@ export function SearchInput(props: SearchInputProps) {
       {props.trailingAction}
       <If when={props.value.length > 0}>
         <If when={props.clearVariant === "text"} else={
-          <IconButton name="close" size="xs" boxSize={clearSize} disabled={props.disabled || props.readonly}
+          <IconButton name="close" size="xs" boxSize={clearSize()} iconSize={props.compact ? 14 : undefined}
+            disabled={props.disabled || props.readonly}
             testID={props.clearTestID} label={props.clearLabel} tooltip={props.clearLabel} onPress={clear} />
         }>
           <Button variant="ghost" size="xs" label={props.clearLabel} testID={props.clearTestID}

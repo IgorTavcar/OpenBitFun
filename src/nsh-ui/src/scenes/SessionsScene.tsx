@@ -7,7 +7,7 @@
 
 import { PopupOverlay, PopupPresence, usePopupOpen, usePopupProgress } from "../ui/popupPresence";
 import { Buffer } from "buffer";
-import { Animated, batch, Canvas, cleanup, Clipboard, computed, createAnimatedValue, effect, Image, keymap, List, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import { Animated, batch, Canvas, cleanup, Clipboard, computed, createAnimatedValue, effect, Image, Keyboard, keyboardFrame, keymap, List, safeArea, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import type {
   Align,
   Bounds,
@@ -512,6 +512,7 @@ import { UiTheme } from "../../../../design-system/packages/nsh-ui/src/appearanc
 import { FlowDisclosureRow } from "../../../../design-system/packages/nsh-ui/src/conversation";
 import { ComposerSurface } from "../../../../design-system/packages/nsh-ui/src/composer";
 import { Button as SharedButton } from "../../../../design-system/packages/nsh-ui/src/controls";
+import { ControlBackground } from "../../../../design-system/packages/nsh-ui/src/fieldSurface";
 import { ConversationTitle, ConversationToolbar, flowMessageWidthLimit, MessageActionRow,
   TurnNotice, UserMessageSurface } from "../../../../design-system/packages/nsh-ui/src/conversation";
 import { ConfirmDialog } from "../../../../design-system/packages/nsh-ui/src/feedback";
@@ -521,7 +522,6 @@ import { searchOpen, searchRevealTurn } from "../globalSearchStore";
 import { RemoteWorkspaceStatusBanner } from "../ui/RemoteWorkspaceStatusBanner";
 import { agentModeIcon, Icon, type IconName } from "../ui/icons";
 import { CHAT_COMPOSER_MAX_LINES, ChatComposer, chatComposerMetrics } from "../ui/ChatComposer";
-import { phoneGlassInteractiveStyle } from "../ui/phone/PhoneMaterial";
 import { nativeIOSPhone } from "../ui/phone/phoneTokens";
 import { SessionReferenceChip } from "../ui/SessionReferenceChip";
 import { PromptReferenceText } from "../ui/PromptReferenceText";
@@ -2081,15 +2081,24 @@ function ThreadMenuTrigger() {
   );
 }
 
+// In landscape a full keyboard can leave less than 100 pt above it. Keep
+// the editor mounted and switch its grid to a single row while space is short.
+const typingHeight = computed(() => {
+  if (!compactLayout() || keyboardFrame().height <= 0) return Infinity;
+  const { width, height } = windowSize();
+  return width > height ? height - safeArea().top - keyboardFrame().height : Infinity;
+});
+const shortTypingViewport = computed(() => typingHeight() < layout.phoneTopBarHeight + 4 * layout.touchTarget);
+const typingOnly = computed(() => typingHeight() < 3 * layout.touchTarget);
+
 /**
  * The session header (spec §3, §4.5). Desktop: 44 (64 with the origin line),
  * adaptive single-row (wide) or 2-line stacked (split / narrow) inside the same
  * 44 px rail; pane-local actions (⋯, ×) stay separated from canvas layout toggles.
- * Phone: 56, ‹ back, the title 15/600 over the device badge, right sidebar
+ * Phone: ‹ back, the title 15/600 over the device badge, right sidebar
  * toggle, and ⋯ (split view stays desktop-only).
  */
 function ConversationHeader(props: { paneToRight: () => boolean; auxPaneHosted?: boolean }) {
-  const glass = nativeIOSPhone();
   const toggleSplit = () => {
     if (splitPaneOpen()) closeSplitPane(1);
     else openSplitPane();
@@ -2321,18 +2330,18 @@ function ConversationHeader(props: { paneToRight: () => boolean; auxPaneHosted?:
         <View
           testID="session-header"
           style={{
+            display: shortTypingViewport() ? "none" : "flex",
             height: layout.phoneTopBarHeight,
-            paddingHorizontal: glass ? space.sm : space.xs,
+            paddingHorizontal: space.sm,
             flexDirection: "row",
             alignItems: "center",
-            gap: glass ? space.sm : space.xs,
+            gap: space.xs,
             backgroundColor: palette().canvas,
           }}
         >
           <TouchTargetButton
             icon="chevron-left"
             tone="ghost"
-            glass={glass}
             accessibilityLabel="session-back"
             onPress={() => navigateScene("all-sessions")}
           />
@@ -2355,11 +2364,6 @@ function ConversationHeader(props: { paneToRight: () => boolean; auxPaneHosted?:
             flexDirection: "row",
             alignItems: "center",
             flexShrink: 0,
-            ...(glass ? {
-              ...phoneGlassInteractiveStyle,
-              borderRadius: radii.pill,
-              boxShadow: palette().shadowComposer,
-            } : {}),
           }}>
             <TouchTargetButton
               icon="panel-right"
@@ -2460,7 +2464,8 @@ function ConversationHeader(props: { paneToRight: () => boolean; auxPaneHosted?:
 /** Which block's "Copy" button just confirmed; key is the turn + block text. */
 const copiedBlock = signal("");
 const flowMetadata = designTokens.metrics.flowChat;
-
+// Adjacent actions need separate hit boxes. Enlarging their slop alone makes the targets overlap.
+const messageActionSize = () => compactLayout() ? layout.touchTarget : flowMetadata.metadataActionSize;
 
 function CopyChip(props: { partKey: string; text: string }) {
   const copied = computed(() => copiedBlock() === props.partKey);
@@ -2484,7 +2489,7 @@ function CopyChip(props: { partKey: string; text: string }) {
   return (
     <IconButton
       icon={copied() ? "check" : "copy"}
-      boxSize={flowMetadata.metadataActionSize}
+      boxSize={messageActionSize()}
       iconSize={flowMetadata.metadataIconSize}
       iconColor={copied() ? palette().success : palette().textMuted}
       accessibilityLabel={`copy-user-message-${props.partKey}`}
@@ -2663,6 +2668,11 @@ function UserBubble(props: {
     () => displayText().split("\n").length > USER_MESSAGE_CLAMP_LINES || displayText().length > 900,
   );
   const expanded = computed(() => expandedUserMessages().includes(props.partKey));
+  // Keep the hover targets next to a short prompt without reserving a
+  // blank line beneath it. Let flex wrap them below a wide message. Touch,
+  // attachments and the in-place editor keep their dedicated action row.
+  const inlineActions = () => !compactLayout() && !edit() && !props.images?.length &&
+    !parsed().files.length && !props.referenceDraft?.references.length;
   const revealActions = computed(
     () =>
       compactLayout() ||
@@ -2680,8 +2690,10 @@ function UserBubble(props: {
         alignSelf: "flex-end",
         width: edit() ? "100%" : undefined,
         maxWidth: edit() ? undefined : flowMessageWidthLimit(),
+        flexDirection: inlineActions() ? "row-reverse" : "column",
+        flexWrap: inlineActions() ? "wrap" : "nowrap",
         gap: space.xs,
-        alignItems: "flex-end",
+        alignItems: inlineActions() ? "center" : "flex-end",
       }}
     >
       <If when={(props.images?.length ?? 0) > 0}>
@@ -2768,6 +2780,7 @@ function UserBubble(props: {
       <UserMessageSurface
         testID={`user-message-surface-${props.partKey}`}
         expanded={expanded()}
+        style={inlineActions() ? { alignSelf: "center" } : undefined}
         messageRef={view => selection.ref(view ?? undefined)}
         onSelectionChange={selection.changed}
       >
@@ -2828,7 +2841,7 @@ function UserBubble(props: {
               <>
                 <IconButton
                   icon="edit"
-                  boxSize={flowMetadata.metadataActionSize}
+                  boxSize={messageActionSize()}
                   iconSize={flowMetadata.metadataIconSize}
                   accessibilityLabel={tr("chat.editAndRollback")}
                   testID={`message-actions-${turnId()}`}
@@ -3951,7 +3964,7 @@ function TurnFooter(props: { turn: unknown; visible?: boolean; allowFork?: boole
       <If when={hasAnswer()}>
         <IconButton
           icon={copiedBlock() === `answer-${turnId()}` ? "check" : "copy"}
-          boxSize={flowMetadata.metadataActionSize}
+          boxSize={messageActionSize()}
           iconSize={flowMetadata.metadataIconSize}
           accessibilityLabel={`copy-answer-${turnId()}`}
           tooltip={tr("chat.copyAnswer")}
@@ -3974,7 +3987,7 @@ function TurnFooter(props: { turn: unknown; visible?: boolean; allowFork?: boole
         {id => (
           <IconButton
             icon="git-branch"
-            boxSize={flowMetadata.metadataActionSize}
+            boxSize={messageActionSize()}
             iconSize={flowMetadata.metadataIconSize}
             accessibilityLabel={`fork-turn-${id()}`}
             tooltip={tr("chat.forkFromHere")}
@@ -5063,6 +5076,7 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
   let lastLive: TranscriptSnapshot | null = null;
   let mountedListEl: ListRef | undefined;
   let stageViewEl: ViewRef | undefined;
+  let stageHeight = 0;
   let activeFade: CompositeAnimation | null = null;
   let fadeSeq = 0;
   let fadeInRaf: number | null = null;
@@ -5414,6 +5428,7 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
                 }
               }}
               smoothWheel
+              keyboardDismissMode={compactLayout() ? "on-drag" : undefined}
               wheelLineHeight={CONVERSATION_WHEEL_LINE_HEIGHT}
               scrollEventThrottle={16}
               viewabilityConfig={{ minimumViewTime: 80 }}
@@ -5452,7 +5467,7 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
               contentStyle={{
                 paddingHorizontal: props.paddingHorizontal ? props.paddingHorizontal() : paneColumnPadX(activeSnapshot().railRows.length >= 2),
                 paddingTop: space.xl - TRANSCRIPT_TURN_GAP,
-                paddingBottom: space.x3l + space.md,
+                paddingBottom: shortTypingViewport() ? space.xs : space.x3l + space.md,
                 gap: 0,
               }}
               header={renderHeader}
@@ -5495,13 +5510,23 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
         ref={el => {
           stageViewEl = el;
         }}
+        onLayout={compactLayout() ? event => {
+          // A keyboard can shrink the list without changing its offset or firing
+          // onScroll. The controller only follows the tail for readers at the end.
+          const height = event.bounds.size.height;
+          if (height > 0 && height < stageHeight && !isTransitioning()) {
+            props.scrollController.notifyContentChanged();
+          }
+          stageHeight = height;
+        } : undefined}
+        accessibilityElementsHidden={typingOnly()}
         testID={props.isBtw ? "btw-transcript-stage" : props.pane === 0 ? "primary-transcript-stage" : "secondary-transcript-stage"}
         style={{
           flex: 1,
           minHeight: 0,
           position: "relative",
-          opacity: stageOpacity,
-          pointerEvents: isTransitioning() ? "none" : "auto",
+          opacity: typingOnly() ? 0 : stageOpacity,
+          pointerEvents: isTransitioning() || typingOnly() ? "none" : "auto",
         }}
       >
         <If when={stage() !== "waiting-load"}>
@@ -5538,6 +5563,9 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
           </If>
         </If>
       </View>
+      <If when={!props.isBtw}>
+        <ComputerUseInPane pane={props.pane} />
+      </If>
     </View>
   );
 }
@@ -7954,7 +7982,6 @@ function toggleComposerPlus(): void {
 function TouchTargetButton(props: {
   icon: IconName;
   tone: "ghost" | "active" | "primary" | "subtle";
-  glass?: boolean;
   accessibilityLabel: string;
   testID?: string;
   expanded?: boolean;
@@ -7980,11 +8007,6 @@ function TouchTargetButton(props: {
         justifyContent: "center",
         cursor: props.disabled ? "default" : "pointer",
         userSelect: "none",
-        ...(props.glass ? {
-          ...phoneGlassInteractiveStyle,
-          borderRadius: radii.pill,
-          boxShadow: palette().shadowComposer,
-        } : {}),
         ...pressTransition(MOTION_DURATION.fast),
       }}
       activeStyle={props.disabled ? undefined : tactileActiveStyle(0.97)}
@@ -8480,7 +8502,9 @@ function ComposerDockLayout(props: {
       style={{
         paddingHorizontal: props.padX ? props.padX() : sessionsPadX(),
         paddingTop: space.chip,
-        paddingBottom: props.bottomInset ?? space.lg,
+        paddingBottom: props.bottomInset ?? (compactLayout()
+          ? Math.max(space.sm, keyboardFrame().height > 0 ? 0 : safeArea().bottom)
+          : space.lg),
         gap: space.chip,
       }}
     >
@@ -8676,10 +8700,6 @@ function SessionComposer(props: SessionComposerProps) {
   const leftAgentHovered = signal(false);
   const rightModelHovered = signal(false);
   const rightContextHovered = signal(false);
-  const tabHintHovered = signal(false);
-  effect(() => {
-    if (!props.promptSuggestion?.()) tabHintHovered.set(false);
-  });
   // Single source of truth across Primary, Secondary Split, and BTW panes:
   // touch sizing only follows compact/mobile viewports; inline tool collapsing follows
   // this pane's own measured width so every session pane looks and behaves identically.
@@ -8703,7 +8723,8 @@ function SessionComposer(props: SessionComposerProps) {
   const editorFontSize = () => isTouch() ? Math.max(16, textSize(chatComposerMetrics.textSize)) : textSize(chatComposerMetrics.textSize);
   const editorLineHeight = () => Math.round(editorFontSize() * 1.5);
   const compactSuggestionCap = () => collapseInline() && !props.draft() && Boolean(props.promptSuggestion?.());
-  const editorMaxHeight = () => editorLineHeight() * (compactSuggestionCap() ? 2 : CHAT_COMPOSER_MAX_LINES);
+  const editorMaxHeight = () =>
+    editorLineHeight() * (shortTypingViewport() ? 1 : compactSuggestionCap() ? 2 : CHAT_COMPOSER_MAX_LINES);
   // Text, selections and undo history belong to this pane's draft owner.
   const editorOwner = computed(() =>
     JSON.stringify([
@@ -8860,7 +8881,7 @@ function SessionComposer(props: SessionComposerProps) {
         <ChatComposer
           cardRef={props.cardRef}
           dragging={localDrag()}
-          compact={false}
+          compact={shortTypingViewport()}
           header={props.header}
           attachmentStrip={
             <ComposerAttachmentStrip
@@ -8943,59 +8964,18 @@ function SessionComposer(props: SessionComposerProps) {
                   );
                 }}
               </Each>
-              <If when={props.promptSuggestion?.() ?? ""}>
-                <View
-                  role="button"
-                  focusable={false}
-                  accessibilityLabel="accept-prompt-suggestion"
-                  tooltip={<TooltipBubble shape="pill" text={tr("sessions.promptSuggestionAcceptTooltip")} />}
-                  hitSlop={touchSlop(editorLineHeight())}
-                  onMouseEnter={() => tabHintHovered.set(true)}
-                  onMouseLeave={() => tabHintHovered.set(false)}
-                  onPress={() => {
-                    tabHintHovered.set(false);
-                    acceptPromptSuggestion();
-                  }}
-                  style={{
-                    boxSizing: "border-box",
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    flexShrink: 0,
-                    height: editorLineHeight(),
-                    paddingLeft: space.sm + 1,
-                    paddingRight: space.sm,
-                    gap: 3,
-                    borderRadius: radii.pill,
-                    borderCurve: "continuous",
-                    backgroundColor: tabHintHovered() ? palette().panelHover : palette().surfaceTertiary,
-                    cursor: "pointer",
-                    userSelect: "none",
-                    ...pressTransition(MOTION_DURATION.fast),
-                  }}
-                  activeStyle={tactileActiveStyle(0.95)}
-                  focusVisibleStyle={focusRingStyle()}
-                >
-                  <Text
-                    style={{
-                      color: tabHintHovered() ? palette().text : palette().textSecondary,
-                      fontSize: textSize(11),
-                      lineHeight: textLineHeight(11, 1.15),
-                      fontWeight: "400",
-                      fontFamily: fontMono(),
-                      letterSpacing: 0.2,
-                      numberOfLines: 1,
-                    }}
-                  >
-                    {"Tab"}
-                  </Text>
-                  <View style={{ opacity: tabHintHovered() ? 0.9 : 0.65, flexShrink: 0 }}>
-                    <Icon
-                      name="arrow-right"
-                      size={10}
-                      color={tabHintHovered() ? palette().textSecondary : palette().textMuted}
-                    />
-                  </View>
+              <If when={suggestionActive()}>
+                <View style={{ height: editorLineHeight(), justifyContent: "center", flexShrink: 0 }}>
+                  <IconButton
+                    icon="arrow-right"
+                    shape="circle"
+                    boxSize={COMPOSER_INNER_CONTROL_SIZE}
+                    iconSize={COMPOSER_CONTROL_ICON_SIZE}
+                    focusable={false}
+                    accessibilityLabel="accept-prompt-suggestion"
+                    tooltip={tr("sessions.promptSuggestionAcceptTooltip")}
+                    onPress={acceptPromptSuggestion}
+                  />
                 </View>
               </If>
             </View>
@@ -9011,7 +8991,7 @@ function SessionComposer(props: SessionComposerProps) {
                     width: showAgentTrigger() ? undefined : COMPOSER_CAPSULE_HEIGHT,
                     paddingHorizontal: showAgentTrigger() ? space.xs : 0,
                     borderRadius: radii.pill,
-                    backgroundColor: palette().surfaceTertiary,
+                    backgroundColor: "transparent",
                     flexDirection: "row",
                     alignItems: "center",
                     justifyContent: showAgentTrigger() ? "flex-start" : "center",
@@ -9077,6 +9057,15 @@ function SessionComposer(props: SessionComposerProps) {
               }
             >
               <View style={{ flexDirection: "row", alignItems: "center", minWidth: 0, gap: space.xs }}>
+                <If when={shortTypingViewport()}>
+                  <TouchTargetButton
+                    icon="chevron-down"
+                    tone="ghost"
+                    testID="composer-dismiss-keyboard"
+                    accessibilityLabel={tr("common.done")}
+                    onPress={() => Keyboard.dismiss()}
+                  />
+                </If>
                 <View
                   ref={el => {
                     localPlusAnchor.set(el);
@@ -9128,7 +9117,7 @@ function SessionComposer(props: SessionComposerProps) {
                           height: COMPOSER_CAPSULE_HEIGHT,
                           paddingHorizontal: space.xs,
                           borderRadius: radii.pill,
-                          backgroundColor: palette().surfaceTertiary,
+                          backgroundColor: "transparent",
                           flexDirection: "row",
                           alignItems: "center",
                           flexShrink: 1,
@@ -9166,7 +9155,7 @@ function SessionComposer(props: SessionComposerProps) {
                         width: showPermissionTrigger() ? undefined : COMPOSER_CAPSULE_HEIGHT,
                         paddingHorizontal: showPermissionTrigger() ? space.xs : 0,
                         borderRadius: radii.pill,
-                        backgroundColor: palette().surfaceTertiary,
+                        backgroundColor: "transparent",
                         flexDirection: "row",
                         alignItems: "center",
                         justifyContent: showPermissionTrigger() ? "flex-start" : "center",
@@ -10255,9 +10244,8 @@ function ModelReasoningCapsule(props: {
             if (currentId) void ensureReasoningChoicesForModel(currentId, targetDevice);
           }
         }}
-        hitSlop={compactLayout() ? touchSlop(40) : undefined}
         style={{
-          height: compactLayout() ? 40 : props.embedded ? COMPOSER_INNER_CONTROL_SIZE : COMPOSER_CONTROL_HEIGHT,
+          height: compactLayout() ? layout.touchTarget : props.embedded ? COMPOSER_INNER_CONTROL_SIZE : COMPOSER_CONTROL_HEIGHT,
           minWidth: 0,
           flexShrink: 1,
           maxWidth: props.compact() ? 184 : 340,
@@ -10267,26 +10255,27 @@ function ModelReasoningCapsule(props: {
           alignItems: "center",
           gap: space.chip,
           backgroundColor: (() => {
-            if (!modelPickerOpen()) return compactLayout() ? palette().surfaceSubtle : "transparent";
+            if (compactLayout() || !modelPickerOpen()) return "transparent";
             const t = modelPickerTarget();
             const openHere = !t
               ? props.primary
               : props.btwMode
                 ? t.kind === "btw"
                 : t.kind === "session" && t.sessionId === (props.sessionId ? props.sessionId() : activeSessionId());
-            if (!openHere) return compactLayout() ? palette().surfaceSubtle : "transparent";
-            return props.embedded && !compactLayout() ? palette().panelRaised : palette().surfaceSubtle;
+            if (!openHere) return "transparent";
+            return props.embedded ? palette().panelRaised : palette().surfaceSubtle;
           })(),
           cursor: "pointer",
           userSelect: "none",
           ...pressTransition(MOTION_DURATION.fast),
         }}
-        hoverStyle={{
-          backgroundColor: props.embedded && !compactLayout() ? palette().panelRaised : palette().surfaceSubtle,
-        }}
+        hoverStyle={compactLayout() ? undefined : { backgroundColor: props.embedded ? palette().panelRaised : palette().surfaceSubtle }}
         activeStyle={tactileActiveStyle(0.96)}
         focusVisibleStyle={focusRingStyle(-1)}
       >
+        <If when={compactLayout()}>
+          <ControlBackground maxHeight={layout.phoneActionHeight} style={{ backgroundColor: palette().surfaceSubtle, borderRadius: radii.pill }} />
+        </If>
         <Text
           style={{
             flexShrink: 1,
@@ -10656,14 +10645,17 @@ function MentionPopoverSurface(props: { placement: Placement }) {
                     alignItems: "center",
                     justifyContent: "center",
                     flexShrink: 0,
-                    backgroundColor: active() ? palette().surfaceTertiary : "transparent",
+                    backgroundColor: active() && !compactLayout() ? palette().surfaceTertiary : "transparent",
                     cursor: "pointer",
                     userSelect: "none",
                     ...paintTransition(MOTION_DURATION.fast),
                   }}
-                  hoverStyle={{ backgroundColor: active() ? palette().surfaceTertiary : palette().surfaceSubtle }}
+                  hoverStyle={compactLayout() ? undefined : { backgroundColor: active() ? palette().surfaceTertiary : palette().surfaceSubtle }}
                   activeStyle={tactileActiveStyle(0.96)}
                 >
+                  <If when={compactLayout() && active()}>
+                    <ControlBackground maxHeight={layout.phoneTabHeight} style={{ backgroundColor: palette().surfaceTertiary, borderRadius: radii.md }} />
+                  </If>
                   <Text
                     style={{
                       color: active() ? palette().text : palette().textMuted,
@@ -11056,7 +11048,7 @@ function AgentRow(props: {
         if (rowDisabled()) return;
         if (needsSetup()) {
           closePickers();
-          openDeviceSettings("mcp", props.settingsDeviceId(), "acp");
+          openDeviceSettings("external-agents", props.settingsDeviceId());
           return;
         }
         if (props.onHandoff) props.onHandoff(props.choice);
@@ -11234,7 +11226,7 @@ function AgentSubmenuContent(props: {
           accessibilityLabel="agent-picker-manage-acp"
           onPress={() => {
             closePickers();
-            openDeviceSettings("mcp", props.settingsDeviceId(), "acp");
+            openDeviceSettings("external-agents", props.settingsDeviceId());
           }}
           style={popoverPillRowStyle()}
           hoverStyle={popoverRowHoverStyle()}
@@ -13786,7 +13778,7 @@ function QueuedPanel() {
             title={tr("sessions.queuedSummary", { count: formatCount(queuedForActive().length) })}
             count={formatCount(queuedForActive().length)}
             controlHeight={compactLayout() ? layout.touchTarget : 28}
-            leading={<Icon name="clock" size={12} color={palette().textMuted} />}
+            leading={<Icon name="clock" size={14} color={palette().textMuted} testID="queued-panel-leading-icon" />}
             actions={
               <If when={queuedForActive().length > 1}>
                 <View
@@ -13830,9 +13822,10 @@ function QueuedPanel() {
                       integrated
                       leading={
                         <View
+                          testID={`queued-item-index-${index() + 1}`}
                           style={{
-                            width: 18,
-                            height: 18,
+                            width: 16,
+                            height: 16,
                             borderRadius: radii.xs,
                             backgroundColor: palette().surfaceSubtle,
                             alignItems: "center",
@@ -14936,8 +14929,13 @@ function ComputerUseInPane(props: { pane: 0 | 1 }) {
   });
   const input = computed(() => toolInputRecord(current()?.input));
   const application = computed(() => computerWindowLabel(input(), current()?.result));
+  const padX = secondary ? secondaryColumnPadX : primaryColumnPadX;
+  // Split panes already reserve the inspector. A single transcript extends
+  // underneath it, so keep floating controls in the remaining visible area.
+  const inset = (side: "left" | "right") =>
+    padX() + (!anyRightSplitOpen() && auxPaneSide() === side ? sessionOverlayWidth() : 0);
   return <If when={!!current()}>
-    <ComputerUsePreview session={() => session() ?? ""} device={device} padding={secondary ? secondaryColumnPadX : primaryColumnPadX}
+    <ComputerUsePreview session={() => session() ?? ""} device={device} insets={() => ({ left: inset("left"), right: inset("right") })}
       application={application} action={() => String(input().action ?? "")} />
   </If>;
 }
@@ -14986,7 +14984,6 @@ function SecondarySessionPane(props?: { auxPaneHosted?: boolean }) {
             <QuestionPrompts items={secondaryQuestions} device={secondaryDeviceLabel} padX={secondaryColumnPadX} />
             <ReviewQueue target={() => reviewParentTarget(1)} padding={secondaryColumnPadX} width={contentWidth} />
             <ReviewProgressInPane pane={1} />
-            <ComputerUseInPane pane={1} />
             <SessionReviewRecords target={() => reviewParentTarget(1)} padding={secondaryColumnPadX} width={contentWidth} />
           </>
         </If>
@@ -15821,7 +15818,6 @@ function SessionWorkspace(props: SessionsSceneProps) {
             <SessionReviewNotes />
             <ReviewQueue target={() => reviewParentTarget(0)} padding={primaryColumnPadX} width={contentWidth} />
             <ReviewProgressInPane pane={0} />
-            <ComputerUseInPane pane={0} />
             <SessionReviewRecords target={() => reviewParentTarget(0)} padding={primaryColumnPadX} width={contentWidth} />
             <ReviewLauncherDialog />
           </>

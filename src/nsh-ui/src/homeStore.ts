@@ -8,7 +8,7 @@
 
 import { Clipboard, computed, openUrl, signal } from "nsh";
 import { readAccountIdentity, type AccountIdentity } from "./accountIdentity";
-import { invokeCommand, invokeRawCommand, listenEvent } from "./bridge";
+import { entryDeviceId, invokeCommand, invokeRawCommand, listenEvent } from "./bridge";
 import { isValidGitHubAuthUrl } from "./controller/controllerPort";
 import { formatCount, formatTimestamp, formatTokens } from "./format";
 import { currentLocale, localizeHostError, tr } from "./i18n";
@@ -119,8 +119,8 @@ export interface InsightsReportView {
 /** The ranges and models the desktop's insights generator offers. */
 export const INSIGHTS_DAY_OPTIONS = [7, 14, 30, 90] as const;
 export const insightsDays = signal<number>(30);
-/** `primary` or `fast`, the model slot the generator runs on. */
-export const insightsModel = signal<"primary" | "fast">("primary");
+/** Explicit model choice for this report. An empty value leaves resolution to the host. */
+export const insightsModel = signal("");
 
 export const accountStatus = signal<{ loggedIn: boolean; userId: string | null } | null>(null);
 /** Who is signed in on this host, as the backend projects it (`account_identity`). */
@@ -147,6 +147,7 @@ export const overviewLoading = signal(false);
 export const insightsMetas = signal<InsightsReportMetaView[]>([]);
 export const insightsLoading = signal(false);
 export const insightsGenerating = signal(false);
+export const insightsCancelling = signal(false);
 export const insightsProgress = signal("");
 export const insightsNotice = signal("");
 export const insightsError = signal("");
@@ -276,10 +277,10 @@ function ensureHomeEventSubscriptions(): void {
     const current = readNumber(record, ["current"]);
     const total = readNumber(record, ["total"]);
     const progressCount =
-      current !== null && total !== null && total > 0 ? ` (${current}/${total})` : "";
-    const line = [stage, message].filter(Boolean).join(": ");
+      current !== null && total !== null && total > 0 ? ` (${formatCount(current)}/${formatCount(total)})` : "";
+    const line = message ? localizeHostError(message) : stage ? tr("settings.insights.generating") : "";
     if (line || progressCount) {
-      insightsProgress.set(`${line || "Generating insights"}${progressCount}`);
+      insightsProgress.set(`${line || tr("settings.insights.generating")}${progressCount}`);
     }
   });
   listenEvent<Record<string, unknown>>("account-identity-changed", () => {
@@ -719,7 +720,7 @@ function parseInsightsMeta(raw: unknown, index: number): InsightsReportMetaView 
   const dateRange = asRecord(rec.date_range ?? rec.dateRange);
   const start = readString(dateRange, ["start"]);
   const end = readString(dateRange, ["end"]);
-  const dateRangeLabel = start && end ? `${start} to ${end}` : start || end;
+  const dateRangeLabel = start && end ? `${start} – ${end}` : start || end;
   const totalSessions = readNumber(rec, ["total_sessions", "totalSessions"]) ?? 0;
   const analyzedSessions = readNumber(rec, ["analyzed_sessions", "analyzedSessions"]) ?? 0;
   const totalMessages = readNumber(rec, ["total_messages", "totalMessages"]) ?? 0;
@@ -730,7 +731,7 @@ function parseInsightsMeta(raw: unknown, index: number): InsightsReportMetaView 
     : [];
   const explicitTitle = readString(rec, ["title"]);
   const title =
-    explicitTitle || (daysCovered > 0 ? `${daysCovered}-Day Insights` : "AI Insights Report");
+    explicitTitle || (daysCovered > 0 ? tr("settings.insights.reportTitle", { days: formatCount(daysCovered) }) : tr("settings.insights.title"));
 
   return {
     path,
@@ -945,7 +946,8 @@ export async function loadLatestInsights(): Promise<void> {
 }
 
 export async function openInsightsReport(path: string, openModal = true): Promise<void> {
-  if (!path) return;
+  if (!path || insightsGenerating()) return;
+  const ticket = ++insightsTicket;
   selectedInsightsPath.set(path);
   insightsLoading.set(true);
   insightsError.set("");
@@ -954,14 +956,15 @@ export async function openInsightsReport(path: string, openModal = true): Promis
     const report = asRecord(
       await invokeCommand<Record<string, unknown>>("load_insights_report", { path }),
     );
+    if (ticket !== insightsTicket) return;
     activeInsightsReport.set(formatInsightsReport(report, path));
     if (openModal) {
       insightsModalOpen.set(true);
     }
   } catch (error) {
-    insightsError.set(errorMessage(error));
+    if (ticket === insightsTicket) insightsError.set(errorMessage(error));
   } finally {
-    insightsLoading.set(false);
+    if (ticket === insightsTicket) insightsLoading.set(false);
   }
 }
 
@@ -999,11 +1002,17 @@ export async function generateInsightsReport(
     insightsModalOpen.set(true);
     void loadLatestInsights();
   } catch (error) {
-    if (!insightsGenerating() || activeInsightsGenerationId !== generationId) return;
-    insightsError.set(errorMessage(error));
+    if (activeInsightsGenerationId !== generationId) return;
+    // The generation can report cancellation before the cancel call returns.
+    if (insightsCancelling() && /insights generation cancelled/i.test(errorMessage(error))) {
+      insightsNotice.set(tr("home.store.insightsCancelled"));
+    } else {
+      insightsError.set(errorMessage(error));
+    }
   } finally {
     if (activeInsightsGenerationId === generationId) {
       activeInsightsGenerationId = null;
+      insightsCancelling.set(false);
       insightsGenerating.set(false);
       insightsProgress.set("");
     }
@@ -1017,27 +1026,29 @@ export async function generateInsightsReport(
 export async function revealInsightsHtml(path: string): Promise<void> {
   if (!path) return;
   try {
-    await invokeCommand<unknown>("reveal_in_explorer", { path });
+    await invokeCommand<unknown>("reveal_in_explorer", { path }, { target: entryDeviceId() ?? undefined, requireFleet: true });
   } catch (error) {
     insightsError.set(errorMessage(error));
   }
 }
 
 export async function cancelInsights(): Promise<void> {
-  if (!insightsGenerating()) return;
   const generationId = activeInsightsGenerationId;
-  activeInsightsGenerationId = null;
+  if (!generationId || insightsCancelling()) return;
+  insightsCancelling.set(true);
+  insightsError.set("");
   try {
-    await invokeCommand<unknown>(
-      "cancel_insights_generation",
-      generationId ? { generationId } : {},
-    );
-  } catch (error) {
-    insightsError.set(errorMessage(error));
-  } finally {
+    await invokeCommand<unknown>("cancel_insights_generation", { generationId });
+    if (activeInsightsGenerationId !== generationId) return;
+    activeInsightsGenerationId = null;
     insightsGenerating.set(false);
+    insightsCancelling.set(false);
     insightsProgress.set("");
     insightsNotice.set(tr("home.store.insightsCancelled"));
+  } catch (error) {
+    if (activeInsightsGenerationId !== generationId) return;
+    insightsCancelling.set(false);
+    insightsError.set(errorMessage(error));
   }
 }
 

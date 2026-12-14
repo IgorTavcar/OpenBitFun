@@ -5,7 +5,6 @@ use crate::agentic::tools::framework::{Tool, ToolExposure, ToolResult};
 use crate::agentic::tools::implementations::agent_collaboration::with_collaboration_model_policy;
 use crate::agentic::tools::registry::{get_global_tool_registry, ToolRef, ToolRegistry};
 use crate::agentic::tools::tool_context_runtime::ToolUseContext;
-use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use crate::util::types::ToolDefinition;
 #[cfg(feature = "ptc-runtime")]
 use openbitfun_agent_tools::{
@@ -17,8 +16,8 @@ use openbitfun_agent_tools::{
 use openbitfun_agent_tools::{
     resolve_contextual_tool_manifest, resolve_contextual_visible_tools, ContextualToolManifest,
     ContextualVisibleTools, DynamicToolInfo, GetToolSpecCatalogProvider,
-    GetToolSpecDeferredToolSummary, GetToolSpecExecutionError, GetToolSpecRuntime,
-    ToolCatalogRuntime, ToolCatalogSnapshotProvider, ToolManifestDefinition,
+    GetToolSpecCatalogSnapshot, GetToolSpecDeferredToolSummary, GetToolSpecExecutionError,
+    GetToolSpecRuntime, ToolCatalogRuntime, ToolCatalogSnapshotProvider, ToolManifestDefinition,
     CALL_DEFERRED_TOOL_NAME, GET_TOOL_SPEC_TOOL_NAME,
 };
 #[cfg(feature = "ptc-runtime")]
@@ -229,9 +228,9 @@ impl GetToolSpecCatalogProvider<dyn Tool, ToolUseContext> for ProductToolCatalog
     ) -> Result<Vec<ToolRef>, String> {
         match context {
             Some(context) => self
-                .contextual_deferred_tools(context)
+                .get_tool_spec_snapshot(context, &[])
                 .await
-                .map_err(|error| error.to_string()),
+                .map(|snapshot| snapshot.deferred_tools),
             None => Ok(self.default_deferred_tools().await),
         }
     }
@@ -242,11 +241,36 @@ impl GetToolSpecCatalogProvider<dyn Tool, ToolUseContext> for ProductToolCatalog
     ) -> Result<Vec<ToolRef>, String> {
         match context {
             Some(context) => self
-                .contextual_available_tools(context)
+                .get_tool_spec_snapshot(context, &[])
                 .await
-                .map_err(|error| error.to_string()),
+                .map(|mut snapshot| {
+                    snapshot.direct_tools.extend(snapshot.deferred_tools);
+                    snapshot.direct_tools
+                }),
             None => Ok(self.default_deferred_tools().await),
         }
+    }
+
+    async fn get_tool_spec_snapshot(
+        &self,
+        context: &ToolUseContext,
+        _names: &[&str],
+    ) -> Result<GetToolSpecCatalogSnapshot<dyn Tool>, String> {
+        let agent_type = context
+            .agent_type
+            .as_deref()
+            .ok_or_else(|| "GetToolSpec requires agent type context".to_string())?;
+        let policy = get_agent_registry()
+            .get_agent_tool_policy(agent_type, context.workspace_id())
+            .await;
+        let (catalog_generation, visible) =
+            product_visible_snapshot(&policy.allowed_tools, &policy.exposure_overrides, context)
+                .await;
+        Ok(GetToolSpecCatalogSnapshot {
+            catalog_generation,
+            direct_tools: visible.direct_tools,
+            deferred_tools: visible.deferred_tools,
+        })
     }
 
     async fn catalog_generation(&self) -> u64 {
@@ -316,52 +340,6 @@ impl ProductToolCatalogProvider {
             .filter(|tool| tool.default_exposure() == ToolExposure::Deferred)
             .collect()
     }
-
-    async fn contextual_deferred_tools(
-        &self,
-        context: &ToolUseContext,
-    ) -> OpenBitFunResult<Vec<ToolRef>> {
-        let agent_type = context.agent_type.as_deref().ok_or_else(|| {
-            OpenBitFunError::Validation("GetToolSpec requires agent type context".to_string())
-        })?;
-        let workspace_id = context.workspace_id();
-        let agent_registry = get_agent_registry();
-        let policy = agent_registry
-            .get_agent_tool_policy(agent_type, workspace_id)
-            .await;
-        let (allowed_tools, exposure_overrides) = Self::resolve_manifest_inputs(
-            &policy.allowed_tools,
-            &policy.exposure_overrides,
-            context,
-        );
-        let visible_tools =
-            resolve_product_visible_tools(&allowed_tools, &exposure_overrides, context).await;
-        Ok(visible_tools.deferred_tools)
-    }
-
-    async fn contextual_available_tools(
-        &self,
-        context: &ToolUseContext,
-    ) -> OpenBitFunResult<Vec<ToolRef>> {
-        let agent_type = context.agent_type.as_deref().ok_or_else(|| {
-            OpenBitFunError::Validation("GetToolSpec requires agent type context".to_string())
-        })?;
-        let workspace_id = context.workspace_id();
-        let agent_registry = get_agent_registry();
-        let policy = agent_registry
-            .get_agent_tool_policy(agent_type, workspace_id)
-            .await;
-        let (allowed_tools, exposure_overrides) = Self::resolve_manifest_inputs(
-            &policy.allowed_tools,
-            &policy.exposure_overrides,
-            context,
-        );
-        let visible_tools =
-            resolve_product_visible_tools(&allowed_tools, &exposure_overrides, context).await;
-        let mut tools = visible_tools.direct_tools;
-        tools.extend(visible_tools.deferred_tools);
-        Ok(tools)
-    }
 }
 
 pub(crate) fn product_get_tool_spec_runtime(
@@ -381,22 +359,34 @@ pub(crate) async fn resolve_product_visible_tools(
     exposure_overrides: &AgentToolPolicyOverrides,
     context: &ToolUseContext,
 ) -> ContextualVisibleTools<dyn Tool> {
+    product_visible_snapshot(allowed_tools, exposure_overrides, context)
+        .await
+        .1
+}
+
+async fn product_visible_snapshot(
+    allowed_tools: &[String],
+    exposure_overrides: &AgentToolPolicyOverrides,
+    context: &ToolUseContext,
+) -> (u64, ContextualVisibleTools<dyn Tool>) {
     let (mut allowed_tools, exposure_overrides) =
         ProductToolCatalogProvider::resolve_manifest_inputs(
             allowed_tools,
             exposure_overrides,
             context,
         );
-    let tool_snapshot = contextual_tool_snapshot(&get_global_tool_registry(), context).await;
+    let (generation, tool_snapshot) =
+        contextual_tool_snapshot(&get_global_tool_registry(), context).await;
     append_selected_plugin_tool_names(&mut allowed_tools, &tool_snapshot, context).await;
-    resolve_contextual_visible_tools(
+    let visible = resolve_contextual_visible_tools(
         &tool_snapshot,
         &allowed_tools,
         &exposure_overrides,
         context,
         GET_TOOL_SPEC_TOOL_NAME,
     )
-    .await
+    .await;
+    (generation, visible)
 }
 
 pub(crate) async fn resolve_product_tool_manifest(
@@ -412,7 +402,7 @@ pub(crate) async fn resolve_product_tool_manifest(
                 exposure_overrides,
                 context,
             );
-        let tool_snapshot = contextual_tool_snapshot(registry, context).await;
+        let (_, tool_snapshot) = contextual_tool_snapshot(registry, context).await;
         append_selected_plugin_tool_names(&mut allowed_tools, &tool_snapshot, context).await;
         #[cfg_attr(not(feature = "ptc-runtime"), allow(unused_mut))]
         let mut manifest = resolve_contextual_tool_manifest(
@@ -588,28 +578,28 @@ async fn append_selected_plugin_tool_names(
 async fn contextual_tool_snapshot(
     registry: &tokio::sync::RwLock<ToolRegistry>,
     context: &ToolUseContext,
-) -> Vec<ToolRef> {
+) -> (u64, Vec<ToolRef>) {
     #[cfg(feature = "external-sources")]
-    {
-        if !context.is_remote() {
-            crate::external_sources::ensure_external_source_workspace_runtime(
-                context.workspace_id(),
-            )
+    if !context.is_remote() {
+        crate::external_sources::ensure_external_source_workspace_runtime(context.workspace_id())
             .await;
-        }
-        let tools = registry.read().await.get_all_tools();
-        return tools
-            .into_iter()
-            .filter_map(|tool| {
-                crate::external_tools::resolve_external_tool_for_context(tool, context)
-            })
-            .collect();
     }
     #[cfg(not(feature = "external-sources"))]
-    {
-        let _ = context;
-        registry.read().await.get_all_tools()
-    }
+    let _ = context;
+    // Bind the generation to the same registry read as the tool handles.
+    let (generation, tools) = {
+        let registry = registry.read().await;
+        (
+            registry.current_snapshot_generation(),
+            registry.get_all_tools(),
+        )
+    };
+    #[cfg(feature = "external-sources")]
+    let tools = tools
+        .into_iter()
+        .filter_map(|tool| crate::external_tools::resolve_external_tool_for_context(tool, context))
+        .collect();
+    (generation, tools)
 }
 
 pub(crate) async fn resolve_product_resolved_visible_tools(
@@ -1427,6 +1417,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_whiteboard_tools_are_deferred_except_in_minimal_where_they_are_absent() {
+        use crate::agentic::agents::{builtin_agent_specs, AgentCategory, RuntimeContextNeeds};
+        use openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS;
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = tokio::sync::RwLock::new(create_tool_registry());
+        for spec in builtin_agent_specs()
+            .into_iter()
+            .filter(|s| s.category == AgentCategory::Mode)
+        {
+            let mode = (spec.factory)();
+            let mut context = tool_context(Some(mode.id()));
+            context.workspace = Some(crate::agentic::WorkspaceBinding::new(
+                Some("ws".into()),
+                dir.path().into(),
+            ));
+            context.session_id = Some("session".into());
+            context.custom_data.insert(
+                "whiteboardContext".into(),
+                json!({
+                    "sessionId": "session", "workspaceId": "ws", "scope": "session"
+                })
+                .to_string()
+                .into(),
+            );
+            let manifest = super::resolved_manifest_from_registry(
+                &registry,
+                &mode.default_tools(),
+                mode.tool_exposure_overrides(),
+                &context,
+            )
+            .await;
+            let expected = mode.id() != "Minimal";
+            for &name in WHITEBOARD_SCENE_TOOLS {
+                assert!(!manifest.exposes_direct_tool(name), "{}: {name}", mode.id());
+                assert_eq!(
+                    manifest.deferred_tool_names.iter().any(|t| t == name),
+                    expected,
+                    "{}: {name}",
+                    mode.id()
+                );
+            }
+            assert_eq!(
+                RuntimeContextNeeds::from_tool_names(manifest.all_visible_tool_names()).whiteboard,
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn whiteboard_catalog_summaries_keep_full_descriptions_in_get_tool_spec() {
+        let registry = create_tool_registry();
+        let context = tool_context(Some("Standard"));
+        for name in openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS
+            .iter()
+            .copied()
+            .chain(["ProposeWhiteboardChanges"])
+        {
+            let tool = registry.get_tool(name).unwrap();
+            let summary = tool.short_description();
+            let detail =
+                openbitfun_agent_tools::contextual_tool_spec(tool.as_ref(), &context).await;
+            let action = summary.strip_prefix("Whiteboard: ").expect(name);
+            assert!(
+                !action.trim().is_empty() && !action.contains("Whiteboard:"),
+                "{name}"
+            );
+            assert!(summary.len() < detail.description.len(), "{name}");
+            if name == "edit_scene_content" {
+                assert!(!summary.contains("tempId"));
+                assert!(detail.description.contains("tempId"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_whiteboard_can_load_its_deferred_proposal_from_the_snapshot() {
+        use crate::agentic::agents::{Agent, PersonalWhiteboardAgent};
+        let agent = PersonalWhiteboardAgent;
+        let mut context = tool_context(Some(agent.id()));
+        context.runtime_tool_restrictions =
+            openbitfun_agent_tools::miniapp_agent_run_tool_restrictions(
+                Some(
+                    &json!({"surface":"miniapp_agent","contextScope":"0123456789abcdef0123456789abcdef"}),
+                ),
+                Some("miniapp-agent:builtin-mind-map:run-1"),
+            );
+        let manifest = resolve_product_resolved_tool_manifest(
+            &agent.default_tools(),
+            agent.tool_exposure_overrides(),
+            &context,
+        )
+        .await;
+        assert_eq!(manifest.deferred_tool_names, ["ProposeWhiteboardChanges"]);
+        for name in [GET_TOOL_SPEC_TOOL_NAME, CALL_DEFERRED_TOOL_NAME] {
+            assert!(manifest.exposes_direct_tool(name));
+            assert!(context.runtime_tool_restrictions.is_tool_allowed(name));
+        }
+        let results = resolve_product_get_tool_spec_results(
+            &json!({"tool_name": "ProposeWhiteboardChanges"}),
+            &context,
+            GET_TOOL_SPEC_TOOL_NAME,
+        )
+        .await
+        .unwrap();
+        let ToolResult::Result { data, .. } = &results[0] else {
+            panic!("expected a proposal schema");
+        };
+        assert_eq!(data["input_schema"]["required"], json!(["summary"]));
+    }
+
+    #[tokio::test]
     async fn disabled_deferred_tool_loading_exposes_builtin_and_mcp_tools_directly() {
         let registry = create_tool_registry();
         let tool_snapshot = vec![
@@ -1553,6 +1655,130 @@ mod tests {
         assert_eq!(data["tool_name"], "SessionHistory");
         assert_eq!(data["input_schema"]["type"], "object");
         assert!(data["catalog_generation"].as_u64().is_some());
+    }
+
+    #[tokio::test]
+    async fn get_tool_spec_batch_resolves_mcp_and_builtin_from_one_snapshot() {
+        use openbitfun_agent_tools::{GetToolSpecCatalogSnapshot, GetToolSpecRuntime};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BatchProvider(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl GetToolSpecCatalogProvider<dyn Tool, ToolUseContext> for BatchProvider {
+            async fn deferred_tools_for_get_tool_spec(
+                &self,
+                _: Option<&ToolUseContext>,
+            ) -> Result<Vec<ToolRef>, String> {
+                panic!("unexpected per-tool catalog lookup")
+            }
+
+            async fn get_tool_spec_snapshot(
+                &self,
+                _: &ToolUseContext,
+                names: &[&str],
+            ) -> Result<GetToolSpecCatalogSnapshot<dyn Tool>, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(
+                    names,
+                    &["mcp__github__search_repos", "Missing", "SessionHistory"]
+                );
+                Ok(GetToolSpecCatalogSnapshot {
+                    catalog_generation: 42,
+                    deferred_tools: vec![
+                        Arc::new(DeferredMcpCatalogTool),
+                        create_tool_registry().get_tool("SessionHistory").unwrap(),
+                    ],
+                    direct_tools: vec![],
+                })
+            }
+        }
+
+        let provider = BatchProvider(AtomicUsize::new(0));
+        let runtime = GetToolSpecRuntime::new(&provider, GET_TOOL_SPEC_TOOL_NAME);
+        let input = json!({"tool_names": ["mcp__github__search_repos", "Missing", "SessionHistory", "Missing"]});
+        let results = runtime
+            .call_results(&input, &[], &tool_context(Some("Claw")))
+            .await
+            .unwrap();
+        assert_eq!(provider.0.load(Ordering::Relaxed), 1);
+        let [ToolResult::Result {
+            data,
+            result_for_assistant: Some(text),
+            ..
+        }] = results.as_slice()
+        else {
+            panic!("expected one result")
+        };
+        let items = data["results"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["input_schema"]["required"], json!(["query"]));
+        assert_eq!(items[1]["status"], "unavailable");
+        assert_eq!(items[2]["tool_name"], "SessionHistory");
+        for i in [0, 2] {
+            assert_eq!(items[i]["status"], "loaded");
+            assert_eq!(items[i]["catalog_generation"], 42);
+            assert!(items[i]["spec_fingerprint"].is_string());
+        }
+        assert_eq!(text.matches("<tool_spec name=").count(), 2);
+        assert!(text.contains("Search GitHub repositories"));
+    }
+
+    #[tokio::test]
+    async fn get_tool_spec_batch_uses_remote_context_and_keeps_the_manifest_stable() {
+        let mut context = tool_context(Some("Claw"));
+        let root = "/srv/project";
+        let identity = crate::service::remote_ssh::workspace_state::workspace_session_identity(
+            root,
+            Some("remote-connection"),
+            Some("remote.example"),
+        )
+        .unwrap();
+        context.workspace = Some(crate::agentic::WorkspaceBinding::new_remote(
+            Some("remote-workspace".into()),
+            root.into(),
+            "remote-connection".into(),
+            "Remote".into(),
+            identity,
+        ));
+        context
+            .runtime_tool_restrictions
+            .denied_tool_names
+            .insert("WebFetch".into());
+        let allowed = vec!["Read".into(), "SessionHistory".into(), "WebFetch".into()];
+        let policy = AgentToolPolicyOverrides::default();
+        let before = resolve_product_resolved_tool_manifest(&allowed, &policy, &context).await;
+        let input = json!({"tool_names": ["SessionHistory", "Read", "WebFetch", "SessionHistory"]});
+        let results =
+            resolve_product_get_tool_spec_results(&input, &context, GET_TOOL_SPEC_TOOL_NAME)
+                .await
+                .unwrap();
+        let [ToolResult::Result { data, .. }] = results.as_slice() else {
+            panic!("expected a single batch result")
+        };
+        let items = &data["results"];
+        assert_eq!(items.as_array().unwrap().len(), 3);
+        assert_eq!(items[0]["status"], "loaded");
+        assert_eq!(items[1]["status"], "already_available");
+        assert_eq!(items[2]["status"], "unavailable");
+        assert!(items[2].get("input_schema").is_none());
+
+        context
+            .loaded_deferred_tool_specs
+            .push(serde_json::from_value(items[0].clone()).unwrap());
+        let after = resolve_product_resolved_tool_manifest(&allowed, &policy, &context).await;
+        assert_eq!(
+            serde_json::to_value(&before.tool_definitions).unwrap(),
+            serde_json::to_value(&after.tool_definitions).unwrap()
+        );
+        let results =
+            resolve_product_get_tool_spec_results(&input, &context, GET_TOOL_SPEC_TOOL_NAME)
+                .await
+                .unwrap();
+        let [ToolResult::Result { data, .. }] = results.as_slice() else {
+            panic!("expected a single batch result")
+        };
+        assert_eq!(data["results"][0]["status"], "already_loaded");
     }
 
     #[tokio::test]

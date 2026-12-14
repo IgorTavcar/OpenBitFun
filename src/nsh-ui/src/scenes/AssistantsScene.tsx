@@ -666,6 +666,7 @@ function AssistantLibraryList() {
       <If when={showSearch()}>
         <LibraryFilterBar>
           <SearchField
+            surface="filter"
             size="sm"
             pill={false}
             value={assistantSearch()}

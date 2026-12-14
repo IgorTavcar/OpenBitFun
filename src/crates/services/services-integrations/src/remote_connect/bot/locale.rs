@@ -52,7 +52,7 @@ pub struct BotStrings {
     // ── Main menu (one-line title) ───────────────────────────────
     pub main_title_assistant: &'static str,
     pub main_title_expert: &'static str,
-    pub settings_title: &'static str,
+    pub switch_mode_title: &'static str,
     pub welcome_title: &'static str,
     pub need_session_title: &'static str,
 
@@ -62,7 +62,6 @@ pub struct BotStrings {
     pub item_resume_session: &'static str,
     pub item_switch_assistant: &'static str,
     pub item_switch_workspace: &'static str,
-    pub item_settings: &'static str,
     pub item_devices: &'static str,
     pub item_back: &'static str,
     pub item_help: &'static str,
@@ -258,7 +257,7 @@ const STRINGS_ZH: BotStrings = BotStrings {
 
     main_title_assistant: "OpenBitFun · 助理模式",
     main_title_expert: "OpenBitFun · 专业模式",
-    settings_title: "设置",
+    switch_mode_title: "切换模式",
     welcome_title: "OpenBitFun",
     need_session_title: "请先选择或新建会话",
 
@@ -267,7 +266,6 @@ const STRINGS_ZH: BotStrings = BotStrings {
     item_resume_session: "恢复会话",
     item_switch_assistant: "切换助理",
     item_switch_workspace: "切换工作区",
-    item_settings: "设置",
     item_devices: "设备",
     item_back: "返回",
     item_help: "帮助",
@@ -453,7 +451,7 @@ const STRINGS_ZH_TW: BotStrings = BotStrings {
 
     main_title_assistant: "OpenBitFun · 助理模式",
     main_title_expert: "OpenBitFun · 專業模式",
-    settings_title: "設置",
+    switch_mode_title: "切換模式",
     welcome_title: "OpenBitFun",
     need_session_title: "請先選擇或新建會話",
 
@@ -462,7 +460,6 @@ const STRINGS_ZH_TW: BotStrings = BotStrings {
     item_resume_session: "恢復會話",
     item_switch_assistant: "切換助理",
     item_switch_workspace: "切換工作區",
-    item_settings: "設置",
     item_devices: "裝置",
     item_back: "返回",
     item_help: "幫助",
@@ -648,7 +645,7 @@ Open Remote Connect in OpenBitFun Desktop and send the 6-digit pairing code here
 
     main_title_assistant: "OpenBitFun · Assistant",
     main_title_expert: "OpenBitFun · Expert",
-    settings_title: "Settings",
+    switch_mode_title: "Switch Mode",
     welcome_title: "OpenBitFun",
     need_session_title: "Pick or create a session first",
 
@@ -657,7 +654,6 @@ Open Remote Connect in OpenBitFun Desktop and send the 6-digit pairing code here
     item_resume_session: "Resume Session",
     item_switch_assistant: "Switch Assistant",
     item_switch_workspace: "Switch Workspace",
-    item_settings: "Settings",
     item_devices: "Devices",
     item_back: "Back",
     item_help: "Help",

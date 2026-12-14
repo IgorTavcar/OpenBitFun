@@ -7,7 +7,9 @@ use crate::agentic::core::{
 use crate::agentic::session::TEST_MODEL_RESOLUTION_AI_CONFIG;
 use crate::agentic::tools::pipeline::SubagentParentInfo;
 use crate::service::config::types::{AIConfig, AIModelConfig};
-use openbitfun_agent_runtime::permission::AUTO_APPROVE_ASK_CONTEXT_KEY;
+use openbitfun_agent_runtime::permission::{
+    AUTO_APPROVE_ASK_CONTEXT_KEY, PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY,
+};
 use openbitfun_runtime_ports::{
     DelegationPolicy, PermissionEffect, PermissionRule, PermissionRuntimeCeiling,
     SubagentContextMode,
@@ -26,8 +28,11 @@ async fn current_context_estimate_supports_fresh_reused_and_forked_subagents() {
         "Child workspace instruction",
     )
     .unwrap();
+    // This fixture inspects native JSON definitions. PTC presents an SDK guide instead.
+    let mut ai = context_estimate_ai_config();
+    ai.tool_presentation_mode = crate::agentic::core::ToolPresentationMode::Native;
     TEST_MODEL_RESOLUTION_AI_CONFIG
-        .scope(context_estimate_ai_config(), async {
+        .scope(ai, async {
             let (coordinator, manager) = test_persistent_coordinator();
             let persistence = manager.persistence_manager();
             let parent = manager
@@ -563,10 +568,16 @@ async fn assert_reused_subagent_model_selection(legacy_routing: Option<&str>) {
             dialog_turn_id: "parent-turn".to_string(),
             tool_call_id: "task-tool".to_string(),
         },
-        context: HashMap::from([(
-            AUTO_APPROVE_ASK_CONTEXT_KEY.to_string(),
-            "false".to_string(),
-        )]),
+        context: HashMap::from([
+            (
+                AUTO_APPROVE_ASK_CONTEXT_KEY.to_string(),
+                "false".to_string(),
+            ),
+            (
+                PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+                "immediate_allow".to_string(),
+            ),
+        ]),
         permission_runtime_ceiling: PermissionRuntimeCeiling::try_new(vec![
             PermissionRule::new("bash", "rm *", PermissionEffect::Deny),
             PermissionRule::new("external_directory", "*", PermissionEffect::Ask),
@@ -630,6 +641,14 @@ async fn assert_reused_subagent_model_selection(legacy_routing: Option<&str>) {
             .map(String::as_str),
         Some("false"),
         "reused subagent runs must use the current invocation override"
+    );
+    assert_eq!(
+        prepared
+            .context
+            .get(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY)
+            .map(String::as_str),
+        Some("immediate_allow"),
+        "reused subagent runs must preserve the current approval strategy override"
     );
     assert_eq!(
         prepared
@@ -746,7 +765,10 @@ async fn fork_subagent_request_allows_requested_model_override() {
             dialog_turn_id: "parent-turn".to_string(),
             tool_call_id: "task-tool".to_string(),
         },
-        context: HashMap::new(),
+        context: HashMap::from([(
+            PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+            "immediate_allow".to_string(),
+        )]),
         permission_runtime_ceiling: PermissionRuntimeCeiling::default(),
         delegation_policy: DelegationPolicy::top_level().spawn_child(),
         external_generation_lease: None,
@@ -759,6 +781,14 @@ async fn fork_subagent_request_allows_requested_model_override() {
 
     assert_eq!(prepared.session_config.model_id.as_deref(), Some("fast"));
     assert!(!prepared.context.contains_key(AUTO_APPROVE_ASK_CONTEXT_KEY));
+    assert_eq!(
+        prepared
+            .context
+            .get(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY)
+            .map(String::as_str),
+        Some("immediate_allow"),
+        "forked subagent runs must preserve the parent approval strategy override"
+    );
     assert_eq!(
         prepared.prompt_cache_source_session_id.as_deref(),
         Some(parent_session.session_id.as_str())

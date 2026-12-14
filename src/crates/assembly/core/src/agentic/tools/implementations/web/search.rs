@@ -10,6 +10,14 @@ use serde_json::{json, Value};
 const DEFAULT_RESULTS: u64 = 10;
 const MAX_RESULTS: u64 = 20;
 
+pub(super) fn result_count(input: &Value) -> u64 {
+    input
+        .get("num_results")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_RESULTS)
+        .clamp(1, MAX_RESULTS)
+}
+
 pub struct WebSearchTool;
 
 impl Default for WebSearchTool {
@@ -203,11 +211,7 @@ impl Tool for WebSearchTool {
             .map(str::trim)
             .filter(|query| !query.is_empty())
             .ok_or_else(|| OpenBitFunError::tool("query is required".to_string()))?;
-        let num_results = input
-            .get("num_results")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_RESULTS)
-            .clamp(1, MAX_RESULTS);
+        let num_results = result_count(input);
         let provider = context
             .runtime_handles
             .web_search_provider()

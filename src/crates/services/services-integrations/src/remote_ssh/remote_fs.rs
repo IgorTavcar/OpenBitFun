@@ -208,6 +208,28 @@ impl RemoteFileService {
         manager.sftp_read(connection_id, path).await
     }
 
+    /// Reads at most `limit` bytes starting at `offset` from a remote file without
+    /// buffering the entire file into memory.
+    pub async fn read_file_range(
+        &self,
+        connection_id: &str,
+        path: &str,
+        offset: u64,
+        limit: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut reader = self.open_read(connection_id, path).await?;
+        if offset > 0 {
+            reader.seek(std::io::SeekFrom::Start(offset)).await?;
+        }
+        let mut bytes = Vec::with_capacity(limit.min(4 * 1024 * 1024) as usize);
+        reader.take(limit).read_to_end(&mut bytes).await?;
+        Ok(bytes)
+    }
+
     /// Read a file from the remote server via SFTP with chunked progress
     /// reporting. `on_progress` is called with `(bytes_read, total_size)`
     /// after each chunk.

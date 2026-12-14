@@ -44,10 +44,12 @@ function scoped(frame: PreviewFrame, status: ControlStatus): boolean {
 export function observeComputerUse(session: () => string, device: () => string) {
   const status = signal<ControlStatus | null>(null);
   const frame = signal<PreviewFrame | null>(null);
+  const held = signal(false);
   const expanded = signal(true);
   const stopping = signal(false);
   const notice = signal("");
   const refresh = signal(0);
+  const visible = computed(() => lifecycle() !== "background");
   const canMonitor = computed(() => !fleetActive() ||
     (transport() === "native" && entryDeviceId() === device()) ||
     Boolean(device() && fleetDeviceById(device())?.hostCapabilities?.includes("computer_use_sharing_v1")));
@@ -66,7 +68,7 @@ export function observeComputerUse(session: () => string, device: () => string) 
     const connection = backendConnection();
     // Foreground input activates the target window and can leave the visible
     // controller inactive. Keep its Stop button available in that state.
-    const ready = canMonitor() && (!fleetActive() || !!target) && connectionState() === "connected" && lifecycle() !== "background";
+    const ready = canMonitor() && (!fleetActive() || !!target) && connectionState() === "connected" && visible();
     refresh();
     invalidate();
     batch(() => {
@@ -101,12 +103,15 @@ export function observeComputerUse(session: () => string, device: () => string) 
           readOnExpand = true;
         } else {
           const last = frame();
-          if (last && (!scoped(last, next) || next.preview_revision === 0)) frame.set(null);
+          // Input invalidates the host's current observation before the next
+          // capture. Keep the last screenshot only within this exact binding.
+          if (last && !scoped(last, next)) frame.set(null);
+          if (next.preview_revision === 0) held.set(true);
           status.set(next);
           // New hosts publish a revision. Older hosts get one read per action
           // transition, including completion of a slow capture.
           const changed = next.preview_revision !== undefined
-            ? next.preview_revision !== frame()?.preview_revision
+            ? held() || next.preview_revision !== frame()?.preview_revision
             : next.sequence !== previous?.sequence || next.action !== previous?.action ||
               next.generation !== previous?.generation || next.target !== previous?.target ||
               next.target_revision !== previous?.target_revision;
@@ -119,9 +124,14 @@ export function observeComputerUse(session: () => string, device: () => string) 
                 (next.preview_revision === undefined || (image.preview_revision ?? 0) >= next.preview_revision) &&
                 image.mime_type === "image/jpeg" &&
                 image.width > 0 && image.height > 0 && image.image_base64) {
-              frame.set(image);
-            } else {
+              batch(() => {
+                frame.set(image);
+                held.set(false);
+              });
+            } else if (image && !scoped(image, next)) {
               frame.set(null);
+            } else {
+              held.set(true);
             }
           }
         }
@@ -159,7 +169,7 @@ export function observeComputerUse(session: () => string, device: () => string) 
     }
   }
 
-  return { status, frame, stopping, notice, expanded, stop,
+  return { status, frame, held, stopping, notice, expanded, stop,
     retry: () => refresh.update(n => n + 1),
     toggle: () => {
       expanded.set(!expanded());

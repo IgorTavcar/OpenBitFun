@@ -145,17 +145,20 @@ export function ImageGenerationSettings(props: { device: string }) {
     });
   }
 
+  const hasServices = () => Boolean(media()?.image_services.length);
+  const canChoose = () => Boolean(media()?.default_image_service || media()?.image_services.some(service => service.enabled));
   void load();
 
   return (
     <ConfigSection
       title={tr("settings.imageGeneration.title")}
-      extra={<Button label={tr("settings.imageGeneration.add")} leadingIcon="plus" variant="secondary" size="sm"
+      fieldSurface="ambient"
+      extra={<Button label={tr("settings.imageGeneration.add")} leadingIcon="plus" variant="primary" size="sm"
         testID="image-service-add" disabled={loading() || !media() || saving()} onPress={() => openEditor()} />}
       flush
     >
       <If when={Boolean(notice())}>
-        <ConfigRow label={notice()} divider={false}>
+        <ConfigRow label={localizeHostError(notice())} labelTone="danger" divider={false}>
           <Button label={tr("common.retry")} size="sm" onPress={() => void load()} disabled={loading() || saving()} />
         </ConfigRow>
       </If>
@@ -163,30 +166,34 @@ export function ImageGenerationSettings(props: { device: string }) {
         <ConfigRow label={tr("common.loading")} divider={false} />
       </If>
       <If when={Boolean(media()) && !loading()}>
-        <ConfigRow label={tr("settings.imageGeneration.default")} controlAlign="stretch">
-          <SelectDropdown
-            testID="image-service-default"
-            accessibilityLabel={tr("settings.imageGeneration.default")}
-            fullWidth
-            size="sm"
-            value={media()?.default_image_service ?? ""}
-            disabled={saving()}
-            options={[
-              { value: "", label: tr("settings.imageGeneration.noDefault") },
-              ...(media()?.image_services ?? []).map(service => ({
-                value: service.id, label: serviceLabel(service), disabled: !service.enabled,
-                accessibilityLabel: `image-service-default-${service.id}`,
-              })),
-            ]}
-            onChange={chooseDefault}
-          />
-        </ConfigRow>
-        <If when={media()?.image_services.length === 0}>
+        <If when={hasServices()}>
+          <ConfigRow label={tr("settings.imageGeneration.default")} controlAlign="stretch"
+            description={canChoose() ? undefined : tr("settings.imageGeneration.noneEnabled")}>
+            <SelectDropdown
+              testID="image-service-default"
+              accessibilityLabel={tr("settings.imageGeneration.default")}
+              fullWidth
+              size="sm"
+              value={media()?.default_image_service ?? ""}
+              disabled={saving() || !canChoose()}
+              options={[
+                { value: "", label: tr("settings.imageGeneration.noDefault") },
+                ...(media()?.image_services ?? []).map(service => ({
+                  value: service.id, label: serviceLabel(service), disabled: !service.enabled,
+                  accessibilityLabel: `image-service-default-${service.id}`,
+                })),
+              ]}
+              onChange={chooseDefault}
+            />
+          </ConfigRow>
+        </If>
+        <If when={!hasServices()}>
           <ConfigRow label={tr("settings.imageGeneration.empty")} divider={false} />
         </If>
         <Each of={media()?.image_services ?? []} key={service => service.id}>
-          {service => (
+          {(service, index) => (
             <ConfigRow
+              divider={index() + 1 < (media()?.image_services.length ?? 0)}
               label={serviceLabel(service())}
               description={service().enabled
                 ? service().model_name || PROTOCOLS.find(protocol => protocol.value === service().dialect)?.label

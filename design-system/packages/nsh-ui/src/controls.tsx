@@ -10,7 +10,7 @@ import { Spinner } from "./spinner";
 
 import { Icon, type LibraryIconName } from "./icon";
 import { controlPaintTransition, iconButtonPaint, textButtonPaint } from "./controlPaint";
-import { FieldInput, FieldSurface } from "./fieldSurface";
+import { ControlBackground, FieldInput, FieldSurface } from "./fieldSurface";
 import { overlayFrameStyle } from "./surfaces";
 import { useFieldLabel, useFieldSurface } from "./formLayout";
 import { ModalFormContext } from "./modalForm";
@@ -58,6 +58,7 @@ export function Button(props: PressProps & {
   busy?: boolean;
   size?: ButtonSize;
   touch?: boolean;
+  surfaceHeight?: number;
   pill?: boolean;
   fullWidth?: boolean;
   leading?: JSX.Element;
@@ -88,6 +89,7 @@ export function Button(props: PressProps & {
     : sizeToken(size() === "xs" ? "type.meta.fontSize" : `type.label.${size()}.fontSize`);
   const fontSize = () => useAppearance().scaleText?.(baseSize()) ?? baseSize();
   const height = () => buttonHeight(size());
+  const face = () => props.surfaceHeight ?? (props.touch ? height() : undefined);
   const corner = () => {
     if (isText()) return 0;
     return sizeToken((props.pill ?? (!quiet() && !fieldSave())) ? "radius.pill" : "radius.md");
@@ -110,11 +112,17 @@ export function Button(props: PressProps & {
       borderCurve: "continuous", backdropFilter: paint().blur, backgroundColor: basePaint().background,
       cursor: disabled() ? fieldSave() ? "default" : "not-allowed" : "pointer", userSelect: "none",
       ...pressTransition(),
-    }, props.style]}
-    hoverStyle={[{ backgroundColor: paint().hover.background, borderColor: paint().hover.border }, props.hoverStyle]}
+    }, face() ? { borderWidth: 0, backgroundColor: "transparent", backdropFilter: undefined } : undefined, props.style]}
+    hoverStyle={face() ? undefined : [{ backgroundColor: paint().hover.background, borderColor: paint().hover.border }, props.hoverStyle]}
     activeStyle={[tactileActiveStyle(0.98, {
       backgroundColor: paint().pressed.background, borderColor: paint().pressed.border,
-    }), props.activeStyle]}>
+    }), face() ? { backgroundColor: "transparent" } : undefined, props.activeStyle]}>
+    <If when={face()}>{maxHeight =>
+      <ControlBackground maxHeight={maxHeight()} style={{
+        borderWidth: 1, borderColor: basePaint().border, borderRadius: corner(),
+        backdropFilter: paint().blur, backgroundColor: basePaint().background,
+      }} />
+    }</If>
     <View style={[{ flexDirection: "row", alignItems: "center", justifyContent: "center", minWidth: 0, flexShrink: 1,
       gap: size() === "xs" || size() === "sm" ? space(1) : space(1) * 1.5, pointerEvents: "none" }, props.contentStyle]}>
       <If when={props.loading} else={
@@ -142,6 +150,8 @@ export function IconButton(props: PressProps & {
   icon?: JSX.Element;
   size?: number | IconButtonSize;
   boxSize?: number;
+  /** Optional inner square for the selected or filled state of a touch target. */
+  surfaceSize?: number;
   iconSize?: number;
   iconColor?: string;
   shape?: "square" | "circle";
@@ -166,6 +176,7 @@ export function IconButton(props: PressProps & {
   const disabled = () => Boolean(props.disabled || props.loading);
   const hovered = signal(false);
   const paint = computed(() => iconButtonPaint(props.variant, props.tone === "danger", disabled(), Boolean(props.selected)));
+  const radius = () => sizeToken(props.shape === "circle" ? "radius.pill" : level() === "xs" ? "radius.sm" : "radius.md");
   const color = () => (!disabled() ? props.iconColor : undefined) ??
     (hovered() ? paint().hoverContent : undefined) ?? paint().content;
   return <NativeButton ref={node => props.buttonRef?.(node)} testID={props.testID} accessibilityLabel={props.accessibilityLabel ?? props.label}
@@ -175,16 +186,23 @@ export function IconButton(props: PressProps & {
     onMouseEnter={() => hovered.set(true)} onMouseLeave={() => hovered.set(false)}
     focusVisibleStyle={focusPaint()} disabledStyle={props.disabledStyle}
     style={[{ boxSizing: "border-box", width: size(), height: size(), flexShrink: 0, alignItems: "center", justifyContent: "center",
-      borderRadius: sizeToken(props.shape === "circle" ? "radius.pill" : level() === "xs" ? "radius.sm" : "radius.md"),
+      borderRadius: radius(),
       borderWidth: 1, borderCurve: "continuous", borderColor: paint().resting.border,
       backgroundColor: paint().resting.background, backdropFilter: paint().blur,
       cursor: disabled() ? "not-allowed" : "pointer", userSelect: "none",
       ...pressTransition(),
-    }, props.style]}
-    hoverStyle={[{ backgroundColor: paint().hover.background, borderColor: paint().hover.border }, props.hoverStyle]}
+    }, props.surfaceSize ? { backgroundColor: "transparent", borderWidth: 0, backdropFilter: undefined } : undefined, props.style]}
+    hoverStyle={props.surfaceSize ? undefined : [{ backgroundColor: paint().hover.background, borderColor: paint().hover.border }, props.hoverStyle]}
     activeStyle={[tactileActiveStyle(0.96, {
       backgroundColor: paint().pressed.background, borderColor: paint().pressed.border,
-    }), props.activeStyle]}>
+    }), props.surfaceSize ? { backgroundColor: "transparent" } : undefined, props.activeStyle]}>
+    <If when={props.surfaceSize}>{side =>
+      <View accessibilityElementsHidden style={{
+        position: "absolute", width: side(), height: side(), pointerEvents: "none",
+        borderWidth: 1, borderRadius: radius(), borderCurve: "continuous", borderColor: paint().resting.border,
+        backgroundColor: paint().resting.background, backdropFilter: paint().blur,
+      }} />
+    }</If>
     <If when={props.loading} else={props.icon ?? <Icon name={props.name} paths={props.paths} size={sizeOfIcon()} tint={color()} />}>
       <Spinner size={sizeOfIcon()} color={color()} />
     </If>
@@ -306,11 +324,13 @@ export function SelectTrigger(props: Pick<ViewProps, "testID" | "role" | "disabl
   "hitSlop" | "accessibilityLabel" | "accessibilityDescription" | "accessibilityControls" | "accessibilityActiveDescendant" |
   "accessibilityState" | "onPress" | "style" | "hoverStyle" | "disabledStyle" | "activeStyle" | "focusVisibleStyle"> & {
   triggerRef?: (node: ViewRef | null) => void; open?: boolean; ghost?: boolean; height?: number; children?: JSX.Element;
-  raised?: boolean; touch?: boolean; label?: string; leadingIcon?: LibraryIconName;
+  raised?: boolean; touch?: boolean; surfaceHeight?: number; label?: string; leadingIcon?: LibraryIconName;
 }) {
   const ambient = () => useFieldSurface() === "ambient";
   const active = () => props.onPress != null && !props.disabled;
   const height = () => props.height ?? (props.raised ? props.touch ? 44 : buttonHeight("sm") : sizeToken("control.height.md"));
+  const face = () => props.surfaceHeight ?? (props.raised && props.touch ? buttonHeight("sm") : undefined);
+  const radius = () => sizeToken(props.raised ? "radius.md" : "control.select.radius");
   const border = () => props.raised ? token("color.border.subtle")
     : props.ghost && !props.open ? "transparent" : token(props.open ? "color.field.borderActive" : "color.field.border");
   const background = () => props.raised ? token("color.surface.raised")
@@ -332,15 +352,19 @@ export function SelectTrigger(props: Pick<ViewProps, "testID" | "role" | "disabl
     style={[{ boxSizing: "border-box", flexDirection: "row", alignItems: "center", minWidth: 0, maxWidth: "100%",
       height: height(), minHeight: props.raised ? height() : undefined,
       gap: props.raised ? space(1) * 1.5 : sizeToken("control.select.contentGap"),
-      paddingHorizontal: props.raised ? space(3) : props.ghost ? space(2) : sizeToken("control.select.paddingInline"),
-      borderRadius: sizeToken(props.raised ? "radius.md" : "control.select.radius"), borderCurve: "continuous",
+      paddingHorizontal: props.raised ? space(props.touch ? 2 : 3) : props.ghost ? space(2) : sizeToken("control.select.paddingInline"),
+      borderRadius: radius(), borderCurve: "continuous",
       borderWidth: sizeToken("border.width.default"), borderColor: border(), backgroundColor: background(),
       cursor: props.disabled ? "not-allowed" : props.raised && !active() ? "default" : "pointer", userSelect: "none",
       ...(props.raised ? pressTransition(MOTION_DURATION.fast) : controlPaintTransition()),
-    }, props.style]}
-    hoverStyle={props.hoverStyle ?? hover()}
+    }, props.style, face() ? { borderWidth: 0, backgroundColor: "transparent" } : undefined]}
+    hoverStyle={face() ? undefined : props.hoverStyle ?? hover()}
     focusVisibleStyle={props.focusVisibleStyle ?? (props.raised && !active() ? undefined : focusPaint())}
     disabledStyle={props.disabledStyle} activeStyle={props.activeStyle ?? (props.raised && active() ? tactileActiveStyle(0.97) : undefined)}>
+    <If when={face()}>{maxHeight =>
+      <ControlBackground maxHeight={maxHeight()} testID={props.accessibilityLabel ? props.accessibilityLabel + "-surface" : undefined}
+        style={{ borderWidth: sizeToken("border.width.default"), borderColor: border(), borderRadius: radius(), backgroundColor: background() }} />
+    }</If>
     <If when={props.leadingIcon}>{icon => <Icon name={icon()} size={14} tone="secondary" />}</If>
     <If when={props.label != null}>
       <TextLabel style={{ ...textRecipe("type.label.md"), flexShrink: 1, minWidth: 0, userSelect: "none",
@@ -441,6 +465,7 @@ export function TabGroup<T extends string>(props: {
   const compact = () => props.variant === "compact";
   const surface = () => props.variant === "surface";
   const quiet = () => props.variant === "quiet";
+  const touch = () => quiet() && Boolean(props.minimumItemHeight);
   const underline = () => props.variant === "underline";
   const small = () => props.size === "sm";
   const bare = () => pill() || surface() || quiet() || underline();
@@ -448,7 +473,7 @@ export function TabGroup<T extends string>(props: {
   const metric = (key: string) => sizeToken(`control.tabGroup.${key}`);
   const itemMetric = (key: string) => metric(`${key}${small() ? "Sm" : ""}`);
   const labelSize = () => {
-    const base = underline() ? sizeToken("type.label.sm.fontSize") : plain() ? sizeToken("type.label.md.fontSize")
+    const base = underline() || (touch() && small()) ? sizeToken("type.label.sm.fontSize") : plain() ? sizeToken("type.label.md.fontSize")
       : compact() ? 11 : pill() || small() ? 12 : 13;
     return useAppearance().scaleText?.(base) ?? base;
   };
@@ -479,12 +504,12 @@ export function TabGroup<T extends string>(props: {
                 width: event.bounds.size.width, height: event.bounds.size.height,
               }) : undefined}
               focusVisibleStyle={focusPaint()} style={{
-                flexDirection: "row", alignItems: "center", justifyContent: "center", minWidth: 0,
+                flexDirection: "row", alignItems: "center", justifyContent: "center", minWidth: touch() ? props.minimumItemHeight : 0,
                 gap: plain() ? itemMetric("itemGap") : compact() ? 4 : 5,
                 minHeight: Math.max(props.minimumItemHeight ?? 0, underline() ? 0 : plain() ? itemMetric("itemHeight")
                   : pill() ? 33 : compact() ? props.iconOnly ? 28 : 26 : 35),
                 width: props.iconOnly ? 28 : undefined,
-                paddingHorizontal: underline() ? 0 : props.iconOnly ? 4 : quiet() ? space(2) : surface() ? itemMetric("itemPaddingInline")
+                paddingHorizontal: underline() ? 0 : props.iconOnly ? 4 : touch() ? space(1) : quiet() ? space(2) : surface() ? itemMetric("itemPaddingInline")
                   : pill() ? 12 : compact() ? 9 : 14,
                 borderRadius: underline() ? 0 : plain() ? quiet() ? sizeToken("radius.base") : metric("itemRadius") : bare() || compact() ? 100 : 8,
                 borderCurve: "continuous", borderWidth: pill() || plain() ? sizeToken("border.width.default") : 0,
@@ -495,9 +520,9 @@ export function TabGroup<T extends string>(props: {
                 borderBottomWidth: underline() ? 2 : undefined,
                 borderBottomColor: underline() && active() ? token("color.accent.default") : undefined,
                 ...controlPaintTransition(),
-              }} hoverStyle={item().disabled ? undefined : { backgroundColor: plain() && !active()
+              }} hoverStyle={item().disabled || touch() ? undefined : { backgroundColor: plain() && !active()
                 ? paint().hover.background : token("color.action.neutral.surfaceHover"), borderColor: plain() ? paint().hover.border : undefined }}
-              activeStyle={plain() ? { backgroundColor: paint().pressed.background, borderColor: paint().pressed.border } : undefined}>
+              activeStyle={touch() ? tactileActiveStyle(0.97) : plain() ? { backgroundColor: paint().pressed.background, borderColor: paint().pressed.border } : undefined}>
               <If when={item().icon} else={<If when={item().glyph}>{glyph => <TextLabel size={12} style={{ color: labelInk() }}>{glyph()}</TextLabel>}</If>}>
                 {item().icon}
               </If>

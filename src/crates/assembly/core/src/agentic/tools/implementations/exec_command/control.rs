@@ -1,3 +1,4 @@
+use super::active_sessions::unregister_active_local_exec_session;
 use super::completion::{exec_command_local_completion, exec_command_remote_completion};
 use crate::agentic::tools::framework::{
     PermissionIntent, Tool, ToolResult, ToolUseContext, ValidationResult,
@@ -108,6 +109,7 @@ pub async fn control_exec_command_session(
         .await
         .map_err(|error| match error {
             error if error.kind == PortErrorKind::NotFound => {
+                unregister_active_local_exec_session(terminal_port, request.session_id);
                 ExecCommandControlError::SessionNotFound(request.session_id)
             }
             error => ExecCommandControlError::Tool(OpenBitFunError::tool(format!(
@@ -115,6 +117,10 @@ pub async fn control_exec_command_session(
                 error.message
             ))),
         })?;
+
+    if response.session_id.is_none() {
+        unregister_active_local_exec_session(terminal_port, request.session_id);
+    }
 
     Ok(ExecCommandControlResponse {
         chunk_id: response.chunk_id,

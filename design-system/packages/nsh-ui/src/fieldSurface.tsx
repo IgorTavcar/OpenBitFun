@@ -1,7 +1,20 @@
-import { View, type JSX, type StyleProp, type ViewStyle } from "nsh";
+import { signal, View, type JSX, type StyleProp, type ViewStyle } from "nsh";
 import { Input, type InputProps } from "nsh/base";
 import { space, textRecipe, sizeToken, token } from "./appearance";
 import { useFieldSurface } from "./formLayout";
+
+/** Paint inside a centred row without clipping its input, focus or press target. */
+export function ControlBackground(props: {
+  maxHeight: number;
+  style: ViewStyle;
+  testID?: string;
+}) {
+  return <View accessibilityElementsHidden testID={props.testID} style={{
+    position: "absolute", left: 0, right: 0, alignSelf: "center",
+    height: "100%", maxHeight: props.maxHeight, boxSizing: "border-box", pointerEvents: "none",
+    borderCurve: "continuous", ...props.style,
+  }} />;
+}
 
 /** Editor or input hosted inside a composed control surface. */
 export function FieldInput(props: InputProps) {
@@ -17,6 +30,8 @@ export function FieldSurface(props: {
   disabled?: boolean;
   invalid?: boolean;
   focusShadow?: string;
+  surfaceHeight?: number;
+  onPressPadding?: () => void;
   children?: JSX.Element;
   style?: StyleProp<ViewStyle>;
   testID?: string;
@@ -26,22 +41,36 @@ export function FieldSurface(props: {
   const panel = () => kind() === "panel";
   const ambient = () => kind() === "field" && useFieldSurface() === "ambient";
   const interactive = () => !props.disabled && !embedded();
+  const inset = () => props.surfaceHeight !== undefined && !embedded() && !panel();
+  const focused = signal(false);
+  const radius = () => embedded() ? 0 : sizeToken(panel() ? "radius.lg" : props.shape === "pill" ? "radius.pill" : "radius.base");
   const border = (state: "border" | "borderHover" | "borderActive") =>
     token(props.invalid ? "color.status.danger.border" : `color.field.${state}`);
   const background = () => embedded() || ambient() ? "transparent" : token(panel() ? "color.surface.raised"
     : kind() === "soft" ? "color.surface.subtle" : "color.field.background");
-  return <View testID={props.testID} style={[{
+  return <View testID={props.testID} role={props.onPressPadding ? "group" : undefined}
+    onPress={interactive() ? props.onPressPadding : undefined}
+    focusable={props.onPressPadding ? false : undefined} style={[{
     boxSizing: "border-box", minWidth: 0, flexDirection: panel() ? "column" : "row",
     alignItems: panel() ? "stretch" : "center", gap: panel() ? 0 : space(2),
     paddingHorizontal: embedded() || panel() ? 0 : space(2),
-    borderWidth: embedded() ? 0 : sizeToken("border.width.default"), borderColor: border("border"),
-    borderRadius: embedded() ? 0 : sizeToken(panel() ? "radius.lg" : props.shape === "pill" ? "radius.pill" : "radius.base"),
-    borderCurve: "continuous", backgroundColor: background(), boxShadow: panel() ? token("shadow.menu") : undefined,
+    borderWidth: embedded() || inset() ? 0 : sizeToken("border.width.default"), borderColor: border("border"),
+    borderRadius: radius(),
+    borderCurve: "continuous", backgroundColor: inset() ? "transparent" : background(), boxShadow: panel() ? token("shadow.menu") : undefined,
   }, props.style]}
-    hoverStyle={interactive() ? {
+    onFocusIn={inset() ? () => focused.set(true) : undefined}
+    onFocusOut={inset() ? () => focused.set(false) : undefined}
+    hoverStyle={interactive() && !inset() ? {
       borderColor: border("borderHover"), backgroundColor: kind() === "field" && !ambient() ? token("color.field.backgroundHover") : background(),
     } : undefined}
-    focusWithinStyle={interactive() ? { borderColor: border("borderActive"), boxShadow: props.focusShadow } : undefined}>
+    focusWithinStyle={interactive() && !inset() ? { borderColor: border("borderActive"), boxShadow: props.focusShadow } : undefined}>
+    <If when={inset() ? props.surfaceHeight : undefined}>{height =>
+      <ControlBackground maxHeight={height()} style={{
+        borderWidth: sizeToken("border.width.default"), borderRadius: radius(), backgroundColor: background(),
+        borderColor: border(focused() && interactive() ? "borderActive" : "border"),
+        boxShadow: focused() && interactive() ? props.focusShadow : undefined,
+      }} />
+    }</If>
     {props.children}
   </View>;
 }

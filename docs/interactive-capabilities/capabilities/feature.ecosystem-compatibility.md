@@ -3,11 +3,11 @@
 id: feature.ecosystem-compatibility
 kind: setting
 category: automation
-title_zh: "外部导入"
-title_en: "External import"
+title_zh: "从其他工具导入"
+title_en: "Import from other tools"
 ---
 
-# 外部导入 / External import
+# 从其他工具导入 / Import from other tools
 
 > 设置 / Setting
 
@@ -28,8 +28,8 @@ Discover existing configurations and histories from Claude Code, Codex, OpenCode
 
 - **智能体可直接控制 / Direct Agent control** · 自动扫描并发现 Claude Code、Codex、OpenCode、ZCode 等外部来源与可用内容
   - Discover Claude Code, Codex, OpenCode, ZCode, and other external AI sources and assets
-  - 说明：汇总展示本机及当前工作区已识别到的外部 AI 工具，并可通过标题旁的“自动发现”开关随时暂停或恢复扫描。
-  - Why & how: Lists detected external AI tools across user and workspace paths, with an Automatic discovery toggle right beside the External apps heading.
+  - 说明：在「工具与配置」中选择要查看的应用。自动发现开关控制当前工作区内所有受支持应用的资源扫描。
+  - Why & how: Select an app in Tools & settings. Automatic discovery applies to resources from all supported apps in the workspace.
 - **智能体可直接控制 / Direct Agent control** · 发现、移除与恢复 Codex 来源会话，并在 OpenBitFun 独立分支中安全续聊
   - Discover, remove, and restore Codex source sessions, then continue in independent OpenBitFun branches
   - 说明：按工作区自动匹配 Codex 历史会话；点开时同步最新上下文，首次发送消息自动创建互不干扰的 OpenBitFun 分支，归档或删除分支均不影响原 Codex 记录。
@@ -73,18 +73,14 @@ Discover existing configurations and histories from Claude Code, Codex, OpenCode
 
 ## 怎么用 / How to use it
 
-1. 按 ⌘,（Windows / Linux 按 Ctrl+,）打开设置，进入“工具与集成 → 外部导入”
-   Press ⌘, (Ctrl+, on Windows/Linux) to open Settings, then go to Tools & Integrations → External import
-2. 确认“外部应用”标题旁的“自动发现”开关已开启，从“已识别”列表中点选 Claude Code、Codex、OpenCode 或 ZCode
-   Ensure Automatic discovery is enabled beside External apps, then pick a detected source such as Claude Code, Codex, OpenCode, or ZCode
-3. 想要导入配置：点开对应的 Skill、MCP 或 Hook 分类弹窗，搜索勾选目标条目、处理同名冲突并确认保存副本
-   To migrate assets: open the Skill, MCP, or Hook category dialog, select items, resolve any naming conflicts, and confirm saving copies
-4. 前往对应的“Skills”、“MCP”或“自动化”设置页确认副本已启用、凭据或服务连接已就绪
-   Visit the matching Skills, MCP, or Automation settings page to enable imported copies and verify connections or credentials
-5. 想要续聊外部会话：直接在对应工作区打开已发现的 Codex / ZCode 会话查看最新历史，发送第一条消息即自动切出独立分支续聊
-   To continue past chats: open a discovered Codex or ZCode session in your workspace—sending your first message automatically forks a clean branch
+1. 在设置中选择设备，打开「从其他工具导入」。
+   Choose a device in Settings and open Import from other tools.
+2. 要继续之前的对话，在「历史会话」中打开对应应用的开关，再到同一项目的会话列表中打开对话。
+   For past sessions, turn on an app under Past sessions and open a conversation from the same project’s session list.
+3. 要导入工具或配置，切到「工具与配置」，选择来源应用，再打开需要的类别确认内容。
+   For resources, open Tools & settings, select the source app and review the desired category before importing.
 
-入口 / Entry: 设置 (⌘, / Ctrl+,) → 工具与集成 → 外部导入 / Settings (⌘, / Ctrl+,) → Tools & Integrations → External import (`⌘, / Ctrl+,`)
+入口 / Entry: 设置 → 设备 → 从其他工具导入 / Settings → Device → Import from other tools (`⌘, / Ctrl+,`)
 
 ## 智能体可替你做什么 / What an agent can do for you
 

@@ -1,3 +1,5 @@
+import { TabGroup } from "../ui/TabGroup";
+import { ResourceList, ResourceRow, ResourceSkeleton } from "../ui/ResourceList";
 import { computed, effect, lifecycle, Scroll, signal, Text, untracked, View } from "nsh";
 import {
   agentKindFilter,
@@ -93,8 +95,6 @@ import { Icon, type IconName } from "../ui/icons";
 import type { MessageKey } from "../locales/en-US";
 import { Spinner } from "../ui/motion";
 import {
-  GalleryGrid,
-  GallerySkeleton,
   InsetGroup,
   MoreMenu,
   StudioBody,
@@ -257,26 +257,27 @@ function botMenuItems(item: AgentCatalogItem): DropdownMenuItem[] {
   return items;
 }
 
-/** Unified LibraryCard for both primary agents and subagents. */
-function BotCard(props: { item: AgentCatalogItem }) {
+function AgentRow(props: { item: AgentCatalogItem }) {
   const description = () => plainDescriptionText(props.item.description) || tr("common.noDescription");
   return (
-    <LibraryCard
-      label={props.item.name}
+    <ResourceRow
+      title={props.item.name}
+      leading={<Icon name={props.item.kind === "subagent" ? "sparkles" : "agent"} size={space.lg} color={palette().textSecondary} />}
+      metadata={<Text style={{ ...textStyle("caption"), numberOfLines: 1, flexShrink: 1,
+        textOverflow: "ellipsis" }}>{cardMetaLine(props.item)}</Text>}
       description={description()}
+      detail={botSummaryLine(props.item)}
       testID={`agent-configure-${props.item.id}`}
       onOpen={() => void openAgentInspector(props.item)}
       actions={
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm, minWidth: 0 }}>
-          <If when={props.item.kind === "mode"} else={<View style={{ flex: 1 }} />}>
-            <Button
-              label={tr("agents.startThread")}
-              variant="secondary"
-              size="xs"
-              pill={false}
-              leadingIcon="message-circle"
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+          <If when={props.item.kind === "mode"}>
+            <IconButton
+              icon="message-circle"
+              tooltip={tr("agents.startThread")}
               accessibilityLabel={`agent-start-thread-${props.item.id}`}
-              style={libraryTouchStyle()}
+              size={compactLayout() ? "lg" : "sm"}
+              boxSize={compactLayout() ? layout.touchTarget : undefined}
               onPress={() => startThreadWithMode(props.item.id)}
             />
           </If>
@@ -288,42 +289,7 @@ function BotCard(props: { item: AgentCatalogItem }) {
           />
         </View>
       }
-    >
-      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm, minWidth: 0 }}>
-        <View style={{ height: textLineHeight(14, 1.35), justifyContent: "center", flexShrink: 0 }}>
-          <Icon name={props.item.kind === "subagent" ? "sparkles" : "agent"} size={16} color={palette().textSecondary} />
-        </View>
-        <View style={{ flex: 1, minWidth: 0, gap: space.hair }}>
-          <Text
-            style={{
-              color: palette().text,
-              fontSize: textSize(14),
-              fontWeight: "600",
-              lineHeight: textLineHeight(14, 1.35),
-              numberOfLines: 1,
-              textOverflow: "ellipsis",
-            }}
-          >
-            {props.item.name}
-          </Text>
-          <Text style={{ ...textStyle("caption"), numberOfLines: 1, textOverflow: "ellipsis" }}>
-            {cardMetaLine(props.item)}
-          </Text>
-        </View>
-      </View>
-      <Text
-        style={{
-          ...textStyle("smallBody", { color: palette().textSecondary }),
-          numberOfLines: 2,
-          textOverflow: "ellipsis",
-        }}
-      >
-        {description()}
-      </Text>
-      <Text style={{ ...textStyle("caption", { tabular: true }), numberOfLines: 1, textOverflow: "ellipsis" }}>
-        {botSummaryLine(props.item)}
-      </Text>
-    </LibraryCard>
+    />
   );
 }
 
@@ -1115,11 +1081,12 @@ export function AgentsScene(props: { embedded?: boolean }) {
   const harnessGalleryOpen = signal(false);
 
   const kindTabs = () => (
-    <SegmentedTabs
+    <TabGroup
+      wrap
       size="sm"
-      options={[
+      items={[
         { value: "all", label: tr("common.all"), accessibilityLabel: "agents-tab-all" },
-        { value: "mode", label: tr("agents.tabPrimary"), accessibilityLabel: "agents-tab-mode" },
+        { value: "mode", label: tr(compactLayout() ? "agents.tabPrimaryShort" : "agents.tabPrimary"), accessibilityLabel: "agents-tab-mode" },
         { value: "subagent", label: tr("agents.subagents"), accessibilityLabel: "agents-tab-subagent" },
       ]}
       value={agentKindFilter()}
@@ -1130,26 +1097,28 @@ export function AgentsScene(props: { embedded?: boolean }) {
   const filterControls = () => (
     <>
       <SearchField
+        surface="filter"
         size="sm"
         pill={false}
         value={agentSearchQuery()}
-        placeholder={tr("agents.searchPlaceholder")}
+        placeholder={tr(compactLayout() ? "common.search" : "agents.searchPlaceholder")}
         countLabel={
           hasActiveFilter()
             ? `${formatCount(filteredAgents().length)}/${formatCount(allCatalogAgents().length)}`
             : undefined
         }
         accessibilityLabel="agents-search-input"
-        style={{ flex: 1, minWidth: 160, ...(libraryTouchStyle() ?? {}) }}
+        style={{ flex: 1, minWidth: compactLayout() ? 120 : 160, ...(libraryTouchStyle() ?? {}) }}
         onChange={val => agentSearchQuery.set(val)}
       />
       <SelectDropdown
+        surface="filter"
         size="sm"
         minWidth={studioCompact() ? 120 : 132}
         options={sourceOptions()}
         value={agentSourceFilter()}
         accessibilityLabel="agents-source-select"
-        style={studioCompact() ? { width: "100%" } : undefined}
+        style={compactLayout() ? { maxWidth: "44%" } : studioCompact() ? { width: "100%" } : undefined}
         onChange={next => agentSourceFilter.set(next)}
       />
       <If when={agentSourceFilter() !== "all"}>
@@ -1223,7 +1192,7 @@ export function AgentsScene(props: { embedded?: boolean }) {
               }
             />
             <If when={allCatalogAgents().length > 0 || hasActiveFilter()}>
-              <LibraryFilterBar accessibilityLabel="agents-filter-bar">
+              <LibraryFilterBar inlineFilters accessibilityLabel="agents-filter-bar">
                 {filterControls()}
               </LibraryFilterBar>
             </If>
@@ -1251,7 +1220,7 @@ export function AgentsScene(props: { embedded?: boolean }) {
           </If>
 
           <If when={agentsLoading() && allCatalogAgents().length === 0}>
-            <GallerySkeleton count={4} height={148} />
+            <ResourceSkeleton />
           </If>
 
           <If when={!agentsLoading() && filteredAgents().length === 0}>
@@ -1287,11 +1256,9 @@ export function AgentsScene(props: { embedded?: boolean }) {
               title={tr("agents.sectionPrimary")}
               trailing={<LibrarySectionCount count={formatCount(filteredModeAgents().length)} />}
             >
-              <GalleryGrid>
-                <Each of={filteredModeAgents()} key={item => item.uid}>
-                  {item => <BotCard item={item()} />}
-                </Each>
-              </GalleryGrid>
+              <ResourceList items={filteredModeAgents()} keyOf={item => item.uid}>
+                {item => <AgentRow item={item()} />}
+              </ResourceList>
             </StudioSection>
           </If>
 
@@ -1300,11 +1267,9 @@ export function AgentsScene(props: { embedded?: boolean }) {
               title={tr("agents.subagents")}
               trailing={<LibrarySectionCount count={formatCount(filteredSubagentAgents().length)} />}
             >
-              <GalleryGrid>
-                <Each of={filteredSubagentAgents()} key={item => item.uid}>
-                  {item => <BotCard item={item()} />}
-                </Each>
-              </GalleryGrid>
+              <ResourceList items={filteredSubagentAgents()} keyOf={item => item.uid}>
+                {item => <AgentRow item={item()} />}
+              </ResourceList>
             </StudioSection>
           </If>
         </StudioBody>

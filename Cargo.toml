@@ -304,6 +304,7 @@ russh-sftp = "2.1"
 russh-keys = "0.45"
 shellexpand = "3"
 rustls = { version = "0.23", default-features = false }
+webpki-roots = "1"
 # Backend protocol LAN listener: self-signed certificate and TLS accept.
 rcgen = { version = "0.14", default-features = false }
 tokio-rustls = { version = "0.26", default-features = false }

@@ -145,6 +145,7 @@ export interface FieldRowProps {
   label: string;
   description?: string;
   labelTone?: "danger";
+  labelLeading?: JSX.Element;
   labelTrailing?: JSX.Element;
   headerExtra?: JSX.Element;
   accessibilityLabel?: string;
@@ -179,8 +180,13 @@ export function FieldRow(props: FieldRowProps) {
     style={{ flexGrow: stacked() && !props.headerExtra ? 0 : 1, flexShrink: 1,
       flexBasis: !stacked() && props.wrap !== false && hasControl ? 150 : undefined,
       minWidth: 0, gap: sizeToken("layout.formSection.titleDescriptionGap") }}>
-    <If when={props.labelTrailing != null} else={label()}>
-      <View style={{ ...fieldInlineRowStyle, gap: space(1), minWidth: 0 }}>{label()}{props.labelTrailing}</View>
+    <If when={"labelLeading" in props || "labelTrailing" in props} else={label()}>
+      <View style={{ ...fieldInlineRowStyle, gap: space(1), minWidth: 0 }}>
+        <If when={"labelLeading" in props}>
+          <View style={{ marginRight: space(2), flexShrink: 0 }}>{props.labelLeading}</View>
+        </If>
+        {label()}{props.labelTrailing}
+      </View>
     </If>
     <If when={props.description}><Text style={{ ...textRecipe("type.support", "type.modifier.leading.support.lineHeight"),
       color: token("color.content.secondary"), fontVariant: props.descriptionTabular ? ["tabular-nums"] : undefined,

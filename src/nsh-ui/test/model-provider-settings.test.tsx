@@ -17,6 +17,68 @@ test("authentication and access errors identify the service that rejected the re
   expect(localizeHostError("Permission denied (publickey)", "ssh")).toBe(tr("error.sshAuth"));
 });
 
+test("disabling one model names it and retires only its pending connection test", async () => {
+  const backend = createBackend({ configs: { app: { language: "zh-CN" } } });
+  const invoke = backend.handlers["openbitfun.invoke"];
+  const model = { id: "a", name: "Lab", provider: "openai", model_name: "model-alpha", base_url: "https://lab.example/v1",
+    api_key: "fixture-key", enabled: true, category: "general_chat", capabilities: ["text_chat"] };
+  let models = [model, { ...model, id: "b", model_name: "model-beta" }];
+  const view = () => ({ models, providers: [{ sourceId: "a", name: "Lab", modelIds: ["a", "b"],
+    enabledCount: models.filter(m => m.enabled).length }] });
+  let finishTest!: () => void;
+  let markTesting!: () => void;
+  const testing = new Promise<void>(resolve => { markTesting = resolve; });
+  let tests = 0;
+  const handlers = { ...backend.handlers, "openbitfun.invoke": (data: unknown) => {
+    const { action, request } = data as { action: string; request: { models: { id: string; enabled: boolean }[] } };
+    if (action === "get_ai_model_settings") return { ok: true, value: view(), transport: "dev" };
+    if (action === "ai_model_upsert") {
+      const [patch] = request.models;
+      models = models.map(m => m.id === patch.id ? { ...m, enabled: patch.enabled } : m);
+      return { ok: true, value: view(), transport: "dev" };
+    }
+    if (action === "test_ai_config_connection") {
+      const reply = { ok: true, value: { success: true, response_time_ms: ++tests }, transport: "dev" };
+      if (tests === 2) return new Promise(resolve => { finishTest = () => resolve(reply); markTesting(); });
+      return reply;
+    }
+    return invoke(data);
+  } };
+  const app = await open("../App.tsx", { width: 1440, height: 1000, platform: "macos",
+    storage: { "openbitfun.nsh.locale.v1": "zh-CN" }, host: { handlers } });
+  await app.press("设置");
+  await app.press("nav-settings-page-models");
+  await app.press("provider-group-toggle-a");
+  await app.press("model-actions-b");
+  await app.press("model-test-b");
+  await app.waitFor("已连接 · 1 毫秒");
+  await app.press("model-actions-a");
+  const pending = app.press("model-test-a");
+  await Promise.race([testing, pending]);
+  await app.waitFor("测试中…");
+  const toggle = app.press("model-enabled-a");
+  try {
+    await app.waitFor("已禁用模型 model-alpha");
+    expect(app.shows("测试中…")).toBe(false);
+  } finally {
+    // A slow or older host can still answer after the disabled row has rendered.
+    finishTest();
+    await Promise.all([pending, toggle]);
+  }
+  expect(app.shows("已连接 · 2 毫秒")).toBe(false);
+  expect(app.shows("已连接 · 1 毫秒")).toBe(true);
+  await app.press("model-actions-a");
+  await app.waitFor("model-test-a");
+  expect(app.enabled("model-test-a")).toBe(false);
+  await app.press("model-actions-a");
+  await app.press("model-enabled-a");
+  await app.waitFor("已启用模型 model-alpha");
+  expect(app.shows("已连接 · 2 毫秒")).toBe(false);
+  await app.press("model-actions-a");
+  await app.press("model-test-a");
+  await app.waitFor("已连接 · 3 毫秒");
+});
+
 test("provider settings, scoped add and model edit expose only the fields each owns", async () => {
   const backend = createBackend();
   const base = backend.handlers["openbitfun.invoke"];

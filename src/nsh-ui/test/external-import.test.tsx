@@ -277,8 +277,8 @@ test("source switches and Safe Mode use the latest host revision, and reveal use
   });
 });
 
-test("shows only the matching switch first in each import column", async () => {
-  const { backend, recorded } = withExternalHost({}, action => {
+test("session sources have independent switches, resource actions follow the selected app", async () => {
+  const { backend, recorded } = withExternalHost({ configs: { "app.external_session_discovery": { codex: true } } }, action => {
     if (action === "get_external_source_discovery_snapshot") return { ...discoverySnapshot(true, 1), catalog: catalogWithCodex() };
     if (action === "get_external_source_control_snapshot") return controlSnapshot(1, false, true);
     if (action === "plan_external_mcp_import_command") return PLAN;
@@ -287,30 +287,35 @@ test("shows only the matching switch first in each import column", async () => {
   }, [...EXTERNAL_ASSET_COMMANDS, "list_subscription_accounts"]);
 
   const app = await openExternalImport(backend.handlers);
-  await app.waitFor("Find Claude Code sessions automatically");
+  await app.waitFor("id:external-session-discovery-claude-code");
   await app.waitFor("id:external-import-tab-resources");
   expect(app.shows("external-discovery-toggle")).toBe(false);
   expect(app.shows("external-source-safe-mode")).toBe(false);
   expect(app.shows("id:external-import-options-mcp")).toBe(false);
   expect(recorded.some(call => EXTERNAL_ASSET_COMMANDS.includes(call.action))).toBe(false);
-  await app.press("id:external-removed-toggle");
-  await app.waitFor("No removed sessions");
+  await app.waitUntil(() => app.enabled("id:external-session-discovery-codex"));
+  expect(app.shows("id:external-removed-toggle")).toBe(false);
   const removedReads = () => recorded.filter(call => call.action === "list_removed_external_sessions").length;
   const assetReads = () => recorded.filter(call => call.action === "get_external_source_discovery_snapshot").length;
   const readsBeforeRefresh = removedReads();
   const assetReadsBeforeRefresh = assetReads();
   await app.press("external-session-import-refresh");
   await app.waitUntil(() => removedReads() === readsBeforeRefresh + 7);
-  await app.waitFor("No removed sessions");
+  expect(app.shows("id:external-removed-toggle")).toBe(false);
   expect(assetReads()).toBe(assetReadsBeforeRefresh);
 
-  await app.press("id:external-app-codex");
-  await app.waitFor("id:external-import-sessions >> label:external-session-discovery-codex");
-  expect(app.texts().indexOf("Find Codex sessions automatically")).toBeLessThan(app.texts().indexOf("Applications"));
+  const claude = app.layout("id:external-app-claude-code")!;
+  const codex = app.layout("id:external-app-codex")!;
+  const toggle = app.layout("id:external-session-discovery-codex")!;
+  expect(codex.y).toBeGreaterThanOrEqual(claude.y + claude.height);
+  expect(toggle.x).toBeGreaterThan(codex.x + codex.width / 2);
+  expect(toggle.x + toggle.width).toBeLessThan(codex.x + codex.width);
+  expect(app.shows("id:external-resource-source")).toBe(false);
+  await selectResourceApp(app, "codex");
   await openExternalOptions(app, "mcp");
   await app.waitFor("id:external-import-resources >> label:external-discovery-toggle");
-  expect(app.texts().indexOf("Automatically discover resources")).toBeLessThan(app.texts().indexOf("Applications"));
-  expect(app.shows("Find Codex sessions automatically")).toBe(false);
+  expect(app.texts().indexOf("Automatically discover resources")).toBeGreaterThan(app.texts().indexOf("Source app"));
+  expect(app.shows("id:external-session-discovery-codex")).toBe(false);
   expect(app.shows("id:external-import-option-hooks")).toBe(false);
 
   await closeResourceCatalog(app);
@@ -320,7 +325,7 @@ test("shows only the matching switch first in each import column", async () => {
   expect(app.shows("external-source-safe-mode")).toBe(false);
   expect(app.shows("id:external-import-options-pets")).toBe(true);
   await app.press("id:external-import-tab-sessions");
-  await app.waitFor("Find Codex sessions automatically");
+  await app.waitFor("id:external-session-discovery-codex");
   expect(app.shows("external-discovery-toggle")).toBe(false);
   expect(app.shows("external-source-safe-mode")).toBe(false);
 });
@@ -504,7 +509,10 @@ async function closeResourceCatalog(app: Awaited<ReturnType<typeof openExternalI
 
 async function selectResourceApp(app: Awaited<ReturnType<typeof openExternalImport>>, ecosystem: string) {
   await closeResourceCatalog(app);
-  await app.press("id:external-app-" + ecosystem);
+  if (!app.shows("id:external-import-resources")) await app.press("id:external-import-tab-resources");
+  await app.waitUntil(() => app.enabled("id:external-resource-source"));
+  await app.press("id:external-resource-source");
+  await app.press("label:external-app-" + ecosystem);
 }
 
 function managedRuntime(revision: number, options: {
@@ -881,7 +889,8 @@ test("external import reads the discovery snapshot for the workspace and writes 
   await app.press("id:external-import-tab-resources");
   await app.waitFor("id:external-import-resource-overview");
   await app.waitFor("Claude Code");
-  expect(app.texts()).toContain("OpenCode");
+  await selectResourceApp(app, "opencode");
+  await app.waitFor("Resources from OpenCode");
 
   // One request struct, the workspace by id, no rescan on open.
   const read = recorded.find(item => item.action === "get_external_source_discovery_snapshot");
@@ -1131,15 +1140,14 @@ test("application session discovery writes only its preference and requires a su
     return invoke(data);
   };
   const app = await openExternalImport(backend.handlers);
-  await app.waitFor("Find Claude Code sessions automatically");
-  await app.waitUntil(() => app.accessibility("external-session-discovery-claude-code")?.disabled === false);
-  await app.press("external-session-discovery-claude-code");
+  await app.waitFor("id:external-session-discovery-claude-code");
+  await app.waitUntil(() => app.accessibility("id:external-session-discovery-claude-code")?.disabled === false);
+  await app.press("id:external-session-discovery-claude-code");
   const leaf = "app.external_session_discovery.claude-code";
   await app.waitUntil(() => recorded.some(call => call.action === "set_config" && call.payload.path === leaf));
   expect(recorded.find(call => call.action === "set_config" && call.payload.path === leaf)?.payload).toEqual({ path: leaf, value: true });
-  await app.press("id:external-app-opencode");
-  await app.waitFor("This device does not report support for finding sessions from this app.");
-  expect(app.accessibility("external-session-discovery-opencode")?.disabled).toBe(true);
+  await app.waitFor("id:external-app-opencode >> text:Not supported");
+  expect(app.accessibility("id:external-session-discovery-opencode")?.disabled).toBe(true);
   expect(recorded.some(call => call.action === "set_config" && call.payload.path === "app.external_session_discovery")).toBe(false);
 });
 
@@ -1167,19 +1175,20 @@ test("shows all seven session importers when only four apps register external as
   };
   const app = await openExternalImport(backend.handlers);
   await openExternalOptions(app, "mcp");
-  for (const id of ["cursor", "pi", "zcode"]) {
-    expect(app.shows("id:external-app-" + id)).toBe(true);
-  }
   await closeResourceCatalog(app);
+  await app.press("id:external-resource-source");
+  for (const id of ["cursor", "pi", "zcode"]) {
+    expect(app.shows("label:external-app-" + id)).toBe(true);
+  }
+  await app.press("label:external-app-zcode");
   await app.press("id:external-import-tab-sessions");
   for (const [id, name] of [["cursor", "Cursor"], ["pi", "Pi"], ["zcode", "Zcode"]]) {
     await app.waitFor(`id:external-app-${id}`);
-    await app.press(`id:external-app-${id}`);
-    await app.waitFor(`Find ${name} sessions automatically`);
-    await app.waitUntil(() => app.accessibility(`external-session-discovery-${id}`)?.disabled === false);
+    await app.waitFor(`id:external-app-${id} >> text:${name}`);
+    await app.waitUntil(() => app.accessibility(`id:external-session-discovery-${id}`)?.disabled === false);
     expect(app.shows("external-discovery-toggle")).toBe(false);
   }
-  await app.press("external-session-discovery-zcode");
+  await app.press("id:external-session-discovery-zcode");
   await app.waitUntil(() => recorded.some(call => call.action === "set_config"
     && call.payload.path === "app.external_session_discovery.zcode"));
   for (const id of ["opencode", "claude-code", "codex", "deepseek-harness"]) {
@@ -1227,13 +1236,15 @@ test("Zcode shows the main resource overview and only its instruction reader ope
   }, EXTERNAL_ASSET_COMMANDS);
   const app = await openExternalImport(backend.handlers);
   await app.press("id:external-import-tab-resources");
-  await app.press("id:external-app-zcode");
+  await selectResourceApp(app, "zcode");
   await app.waitFor("id:external-import-resource-overview >> No content found");
-  const categories = ["instruction", "preferences", "command", "subagent", "skills", "mcp", "hooks", "memory", "plugin"];
-  for (const kind of categories) expect(app.enabled("id:external-import-options-" + kind)).toBe(kind === "instruction");
+  expect(app.enabled("id:external-import-options-instruction")).toBe(true);
+  for (const kind of ["preferences", "command", "subagent", "skills", "mcp", "hooks", "memory", "plugin"]) {
+    expect(app.shows("id:external-import-options-" + kind)).toBe(false);
+  }
   expect(app.shows("id:external-import-options-tool")).toBe(false);
   expect(app.shows("id:external-import-options-pets")).toBe(false);
-  expect(app.texts().indexOf("Instructions and rules")).toBeLessThan(app.texts().indexOf("Settings and preferences"));
+  expect(app.texts()).toContain("Instructions and rules");
   await app.press("id:external-import-options-instruction");
   await app.waitFor("id:external-import-option-instruction");
   await app.waitFor("Zcode · Instructions and rules");
@@ -1250,7 +1261,7 @@ test("external resources do not expose model subscription accounts", async () =>
   }, ["list_subscription_accounts"]);
   const app = await openExternalImport(backend.handlers);
   await app.press("id:external-import-tab-resources");
-  await app.press("id:external-app-codex");
+  await selectResourceApp(app, "codex");
   await app.waitFor("id:external-import-resource-overview");
   expect(app.shows("id:external-import-options-account")).toBe(false);
   expect(recorded.some(call => call.action === "list_subscription_accounts")).toBe(false);
@@ -1283,13 +1294,12 @@ test("resources include the host's independent Cursor skills and Pi hooks", asyn
   expect(app.shows("id:external-import-options-mcp")).toBe(false);
   expect(app.shows("id:external-import-options-hooks")).toBe(false);
   expect(app.shows("id:external-import-open-settings")).toBe(false);
-  expect(app.shows("id:external-app-zcode")).toBe(true);
   await selectResourceApp(app, "pi");
   await openExternalOptions(app, "hooks");
   await app.waitFor("Pi workspace hooks");
   expect(app.shows("external-hook-review-pi-local")).toBe(false);
   expect(app.shows("Cursor review skill")).toBe(false);
-  expect(app.enabled("id:external-import-options-mcp")).toBe(false);
+  expect(app.shows("id:external-import-options-mcp")).toBe(false);
 });
 
 const HOOK_PLAN = {
@@ -1419,8 +1429,7 @@ test("Codex pet import reviews the fingerprint before copying and activates an e
   }, assetCommands);
 
   const app = await open("./fixtures/externalPetsApp.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
-  await app.waitFor("id:external-app-codex");
-  await app.press("id:external-app-codex");
+  await selectResourceApp(app, "codex");
   await openExternalOptions(app, "pets");
   await app.waitFor("id:external-pet-card-bundled >> Review sprite");
   await app.waitFor("id:external-pet-card-bundled >> Ready to import");
@@ -1618,8 +1627,8 @@ test("a catalog-only hook host and a skill host without direct management show d
   await app.waitFor("Claude workspace hooks");
   await app.waitFor("This device does not support managing external hooks.");
   await closeResourceCatalog(app);
-  await app.waitFor("id:external-import-options-instruction");
-  expect(app.enabled("id:external-import-options-instruction")).toBe(false);
+  await app.waitFor("id:external-import-resource-overview");
+  expect(app.shows("id:external-import-options-instruction")).toBe(false);
   expect(app.shows("label:external-skill-enabled-project::review")).toBe(false);
   expect(app.shows("external-hook-review-claude-local")).toBe(false);
   expect(recorded.find(call => call.action === "get_external_hook_catalog")?.payload).toEqual({
@@ -1838,8 +1847,8 @@ test("browser controllers inspect and update the external apps of the workspace'
   await app.press("id:sidebar-session-s-b1");
   await app.press("Settings");
   await app.press("nav-settings-page-external-import");
-  await app.waitUntil(() => app.accessibility("external-session-discovery-claude-code")?.disabled === false);
-  await app.press("external-session-discovery-claude-code");
+  await app.waitUntil(() => app.accessibility("id:external-session-discovery-claude-code")?.disabled === false);
+  await app.press("id:external-session-discovery-claude-code");
 
   const snapshot = host.fleetCalls.find(call => call.command === "get_external_source_discovery_snapshot");
   expect(snapshot?.target).toBe("dev-b");
@@ -1924,12 +1933,15 @@ test("browser controllers inspect and update the external apps of the workspace'
   expect(host.pageHostCalls).toHaveLength(0);
 });
 
-test("removed source sessions list per ecosystem and come back one at a time", async () => {
+test("removed sessions from all apps show their source and can be restored individually", async () => {
   let restoreCalls = 0;
   const { backend, recorded } = withExternalHost({}, (action, payload) => {
     if (action === "get_external_source_discovery_snapshot") return discoverySnapshot(true, 1);
     if (action === "plan_external_mcp_import_command") return { schemaVersion: 1, planFingerprint: "fp", items: [] };
     if (action === "list_removed_external_sessions") {
+      if (payload.ecosystemId === "codex") {
+        return [{ ecosystemId: "codex", sessionId: "s-3", sessionName: "Fix login", workspaceId: "workspace-2", workspaceName: "Release" }];
+      }
       if (payload.ecosystemId === "claude-code") {
         return [
           { ecosystemId: "claude-code", sessionId: "s-1", sessionName: "Fix login", workspaceId: "workspace-1", workspaceName: "OpenBitFun" },
@@ -1958,9 +1970,10 @@ test("removed source sessions list per ecosystem and come back one at a time", a
     { ecosystemId: "opencode" }, { ecosystemId: "pi" }, { ecosystemId: "deepseek-harness" },
   ]);
   expect(app.texts()).toContain("Claude Code · OpenBitFun");
-
+  expect(app.texts()).toContain("Codex · Release");
   await app.press("external-removed-restore-s-1");
-  await app.waitFor("Fix login", { state: "gone" });
+  await app.waitFor("external-removed-restore-s-1", { state: "gone" });
+  expect(app.shows("external-removed-restore-s-3")).toBe(true);
   const restore = recorded.find(item => item.action === "restore_removed_external_session");
   expect(restore?.payload).toEqual({ ecosystemId: "claude-code", targetWorkspaceId: "workspace-1", sessionId: "s-1" });
 
@@ -1990,7 +2003,7 @@ test("a host without external discovery commands reports incompatible loudly", a
 
 test("a failed read shows the host's own detail and retries", async () => {
   let reads = 0;
-  const { backend } = withExternalHost({}, action => {
+  const { backend } = withExternalHost({ configs: { "app.external_session_discovery": { "claude-code": true } } }, action => {
     if (action === "get_external_source_discovery_snapshot") {
       reads += 1;
       if (reads === 1) throw new Error('{"code":"unavailable","detail":"Discovery service is starting","retryable":true}');
@@ -2005,6 +2018,57 @@ test("a failed read shows the host's own detail and retries", async () => {
   await app.waitFor("Could not read external apps. Discovery service is starting");
   await app.press("Retry");
   await app.waitFor("Claude Code");
+  await app.waitUntil(() => app.enabled("id:external-session-discovery-claude-code"));
+  expect(reads).toBe(2);
+});
+
+test("a failed session preference read can be retried without displaying invented switch states", async () => {
+  const { backend } = withExternalHost({ configs: { "app.external_session_discovery": { "claude-code": true } } }, action => {
+    if (action === "get_external_source_discovery_snapshot") return discoverySnapshot(true, 1);
+    if (action === "plan_external_mcp_import_command") return PLAN;
+    if (action === "list_removed_external_sessions") return [];
+    throw new Error("unexpected " + action);
+  });
+  const invoke = backend.handlers["openbitfun.invoke"];
+  let pending = true;
+  backend.handlers["openbitfun.invoke"] = (data: unknown) => {
+    const args = data as { action?: string; request?: { path?: string } };
+    if (pending && args.action === "get_config" && args.request?.path === "app.external_session_discovery") {
+      pending = false;
+      return { ok: false, error: "Session preferences temporarily unavailable", transport: "dev" };
+    }
+    return invoke(data);
+  };
+  const app = await openExternalImport(backend.handlers);
+  await app.waitFor("Session preferences temporarily unavailable");
+  expect(app.shows("id:external-session-discovery-claude-code")).toBe(false);
+  await app.press("Retry");
+  await app.waitUntil(() => app.enabled("id:external-session-discovery-claude-code"));
+  expect(app.shows("Session preferences temporarily unavailable")).toBe(false);
+});
+
+test("a failed importer leaves working switches and recoverable conversations available", async () => {
+  let retry = false;
+  const { backend } = withExternalHost({ configs: { "app.external_session_discovery": {} } }, (action, payload) => {
+    if (action === "get_external_source_discovery_snapshot") return discoverySnapshot(true, 1);
+    if (action === "plan_external_mcp_import_command") return PLAN;
+    if (action === "list_removed_external_sessions") {
+      if (payload.ecosystemId === "opencode" && !retry) throw new Error("Device busy");
+      return payload.ecosystemId === "claude-code" ? [{ sessionId: "past", sessionName: "Earlier draft", workspaceId: "ws" }] : [];
+    }
+    throw new Error("unexpected " + action);
+  });
+  const app = await openExternalImport(backend.handlers);
+  await app.waitFor("Couldn’t load session details for some apps.");
+  expect(app.enabled("id:external-session-discovery-claude-code")).toBe(true);
+  expect(app.enabled("id:external-session-discovery-opencode")).toBe(false);
+  await app.press("id:external-removed-toggle");
+  await app.waitFor("Earlier draft");
+  retry = true;
+  await app.press("Retry");
+  await app.waitUntil(() => app.enabled("id:external-session-discovery-opencode"));
+  await app.waitFor("Earlier draft");
+  expect(app.shows("Couldn’t load session details for some apps.")).toBe(false);
 });
 
 test("a remote workspace never reaches the external-source commands and says why", async () => {
@@ -2018,8 +2082,7 @@ test("a remote workspace never reaches the external-source commands and says why
     "External import reads other apps' folders on the machine running the desktop app. The active workspace is remote, so it is unavailable here; switch to a local workspace to use it.",
   );
   const workspaceScoped = recorded.filter(
-    item => [...EXTERNAL_COMMANDS, ...EXTERNAL_ASSET_COMMANDS, ...RUNTIME_REVIEW_COMMANDS, "list_subscription_accounts"].includes(item.action)
-      && item.action !== "list_removed_external_sessions",
+    item => [...EXTERNAL_COMMANDS, ...EXTERNAL_ASSET_COMMANDS, ...RUNTIME_REVIEW_COMMANDS, "list_subscription_accounts", "list_removed_external_sessions"].includes(item.action),
   );
   expect(workspaceScoped).toEqual([]);
   expect(app.shows("id:external-import-tab-resources")).toBe(false);

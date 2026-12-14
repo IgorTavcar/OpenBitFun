@@ -125,6 +125,16 @@ impl TokenUsageService {
             .map_err(anyhow::Error::msg)
     }
 
+    pub(super) async fn usage_resolver() -> Result<UsageAttributionResolver> {
+        let configs = crate::service::config::get_global_config_service()
+            .await
+            .map_err(anyhow::Error::msg)?
+            .get_config::<Vec<AIModelConfig>>(Some("ai.models"))
+            .await
+            .unwrap_or_default();
+        Ok(UsageAttributionResolver::new(&configs))
+    }
+
     /// Aggregate persisted records into dashboard statistics.
     ///
     /// Attribution resolves the current model configuration for each record's
@@ -143,13 +153,7 @@ impl TokenUsageService {
             .await
             .map_err(anyhow::Error::msg)?;
 
-        let configs = crate::service::config::get_global_config_service()
-            .await
-            .map_err(anyhow::Error::msg)?
-            .get_config::<Vec<AIModelConfig>>(Some("ai.models"))
-            .await
-            .unwrap_or_default();
-        let resolver = UsageAttributionResolver::new(&configs);
+        let resolver = Self::usage_resolver().await?;
         if let Some(filter) = filter {
             let normalized_query = filter.query.trim().to_lowercase();
             if !normalized_query.is_empty() {

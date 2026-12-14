@@ -40,7 +40,7 @@ const TAB_LABEL: Record<LibraryTab, MessageKey> = {
 function LibraryTabs(props: { scrollable?: boolean } = {}) {
   return (
     <UnderlineTabs
-      size="md"
+      size={compactLayout() ? "sm" : "md"}
       scrollable={props.scrollable}
       options={LIBRARY_TABS.map(tab => ({
         value: tab,
@@ -67,8 +67,8 @@ function LibraryHeader() {
     <View
       style={{
         ...libraryColumnStyle(),
-        paddingTop: captionInset() > 0 ? space.sm : studioCompact() ? layout.phonePagePaddingTop : space.xxl,
-        gap: space.md,
+        paddingTop: compactLayout() ? 0 : captionInset() > 0 ? space.sm : studioCompact() ? layout.phonePagePaddingTop : space.xxl,
+        gap: space.lg,
         flexShrink: 0,
       }}
     >
@@ -89,7 +89,7 @@ function LibraryHeader() {
           <ScrollArea
             smoothWheel orientation="horizontal" scrollbarVisibility="hidden" label="library-tabs-scroll"
             style={{ width: "100%", minWidth: 0, flexShrink: 0 }}
-            contentStyle={{ flexDirection: "row" }}
+            contentStyle={{ flexDirection: "row", flexGrow: compactLayout() ? 1 : undefined }}
           >
             <LibraryTabs scrollable />
           </ScrollArea>

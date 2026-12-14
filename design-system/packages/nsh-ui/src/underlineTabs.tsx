@@ -26,6 +26,7 @@ export function UnderlineTabs<T extends string>(props: UnderlineTabsProps<T>) {
   const textSize = (size: number) => useAppearance().scaleText?.(size) ?? size;
   const textLineHeight = (size: number, leading: number) => props.lineHeight?.(size, leading) ?? Math.round(textSize(size) * leading);
   const isSm = () => (props.size ?? "md") === "sm";
+  const phoneStrip = () => props.compact && props.scrollable && isSm();
   const frames = signal<Record<string, CapsuleFrame>>({});
   const measured = () => Boolean(frames()[props.value]);
   return (
@@ -33,6 +34,7 @@ export function UnderlineTabs<T extends string>(props: UnderlineTabsProps<T>) {
       style={[
         {
           width: props.scrollable ? undefined : "100%",
+          flexGrow: phoneStrip() ? 1 : undefined,
           minWidth: 0,
           flexDirection: "row",
           alignItems: "center",
@@ -51,7 +53,9 @@ export function UnderlineTabs<T extends string>(props: UnderlineTabsProps<T>) {
           alignItems: "center",
           flexShrink: props.scrollable ? 0 : 1,
           minWidth: 0,
-          gap: isSm() ? space(4) : space(5),
+          flexGrow: phoneStrip() ? 1 : undefined,
+          justifyContent: phoneStrip() ? "space-between" : undefined,
+          gap: phoneStrip() ? space(2) : isSm() ? space(4) : space(5),
         }}
       >
         <SelectionCapsule
@@ -88,7 +92,9 @@ export function UnderlineTabs<T extends string>(props: UnderlineTabsProps<T>) {
                   flexDirection: "row",
                   alignItems: "center",
                   flexShrink: props.scrollable ? 0 : 1,
-                  minWidth: 0,
+                  minWidth: phoneStrip() ? 44 : 0,
+                  minHeight: phoneStrip() ? 44 : undefined,
+                  justifyContent: phoneStrip() ? "center" : undefined,
                   gap: space(1),
                   paddingTop: space(1),
                   paddingBottom: isSm() ? 9 : 10,

@@ -78,7 +78,7 @@ Add and manage Model Context Protocol (MCP) servers via form or JSON across loca
 4. 保存后确认服务器卡片状态变为“已连接”，展开核对工具数，之后在对话中可用 @ 精确选用该 MCP 服务
    Verify the server badge reaches Connected and check its tool count; you can then @-mention the server right in chat
 
-入口 / Entry: 设置 (⌘, / Ctrl+,) → 工具与集成 → MCP / Settings (⌘, / Ctrl+,) → Tools & Integrations → MCP (`⌘, / Ctrl+,`)
+入口 / Entry: 设置 → 设备 → MCP 服务器 / Settings → Device → MCP servers (`⌘, / Ctrl+,`)
 
 ## 智能体可替你做什么 / What an agent can do for you
 

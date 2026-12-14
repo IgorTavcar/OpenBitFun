@@ -18,7 +18,7 @@ export function mobileSpecimens() {
     MobileActionSheet: () => withSheet("Workspace actions", <ui.MobileActionSheet open={open()} title="Workspace actions" onClose={close} cancelLabel="Cancel"
       actions={[{ id: "rename", label: "Rename", onPress: () => message.set("Rename workspace") },
         { id: "remove", label: "Remove", tone: "danger", onPress: () => message.set("Remove workspace") }]} />),
-    MobileAvatar: () => <ui.MobileAvatar name="Open BitFun" size="lg" />,
+    MobileAvatar: () => <ui.MobileAvatar name="OpenBitFun" size="lg" />,
     MobileBadge: () => <ui.MobileBadge label="Available" tone="success" dot />,
     MobileBanner: () => <ui.MobileBanner title="Workspace is offline" message="Reconnect to send messages." tone="warning" action={button("Retry")} />,
     MobileButton: () => <ui.MobileButton label="Save workspace" appearance="primary" block onPress={() => message.set("Saved")} />,

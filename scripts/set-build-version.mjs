@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, globSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -44,7 +44,28 @@ export function setBuildVersion(root, version) {
     );
   }
 
+  projectWorkspaceDependencies(root, version);
   syncCargoLock(root);
+}
+
+// Published crates need versions alongside their local paths. Cargo validates
+// those requirements even for optional dependencies when updating the lock.
+function projectWorkspaceDependencies(root, version) {
+  const manifests = new Map();
+  for (const relative of globSync('src/crates/*/*/Cargo.toml', { cwd: root })) {
+    const file = path.resolve(root, relative);
+    manifests.set(file, readFileSync(file, 'utf8'));
+  }
+  for (const [file, source] of manifests) {
+    const projected = source.replace(/^openbitfun-[\w-]+\s*=\s*\{[^}]*\}/gm, (dependency) => {
+      const relative = dependency.match(/\bpath\s*=\s*"([^"]+)"/)?.[1];
+      if (!relative) return dependency;
+      const target = manifests.get(path.resolve(path.dirname(file), relative, 'Cargo.toml'));
+      if (!target || !/^version\.workspace\s*=\s*true\b/m.test(target)) return dependency;
+      return dependency.replace(/\bversion\s*=\s*"[^"]+"/, `version = "${version}"`);
+    });
+    if (projected !== source) writeFileSync(file, projected, 'utf8');
+  }
 }
 
 // Workspace members inherit the root version, so the lockfile carries a copy of

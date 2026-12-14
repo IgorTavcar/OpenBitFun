@@ -160,7 +160,7 @@ test("Settings > Models says why a model an image service generates with cannot 
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
   await app.press("Settings");
   await app.press("nav-settings-page-models");
-  await app.waitFor("text:AI models");
+  await app.waitFor("text:Model providers");
 
   const texts = app.texts();
   const notice = texts.find(text => text.includes("An image generation service also generates with"));

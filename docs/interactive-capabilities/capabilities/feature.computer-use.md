@@ -86,7 +86,7 @@ Let agents connect to your everyday Chrome or Edge browser (reusing signed-in we
 4. 在会话中发起任务后，选择要共享的 App 窗口与输入模式；执行期间可在聊天控制卡片查看画面预览，或随时点击「停止」收回控制
    When an agent requests access in chat, pick the target App window and input mode; monitor the live preview card or click Stop anytime
 
-入口 / Entry: 设置 (⌘, / Ctrl+,) → 工具与集成 → 浏览器与桌面控制 / Settings (⌘, / Ctrl+,) → Tools & Integrations → Browser & Desktop Control (`⌘, / Ctrl+,`)
+入口 / Entry: 设置 → 设备 → 浏览器与桌面控制 / Settings → Device → Browser and desktop control (`⌘, / Ctrl+,`)
 
 ## 智能体可替你做什么 / What an agent can do for you
 

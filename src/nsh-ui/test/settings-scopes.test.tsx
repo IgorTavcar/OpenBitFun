@@ -2,7 +2,7 @@
 // Device (with the device scope chip), pages 680 wide with a 22/600 title,
 // "Synced with your account" on Preferences pages only, Account › OpenBitFun
 // over the cloud agent's commands, the OpenBitFun device switches on
-// Permissions, Account › Activity and the phone push layout.
+// Permissions, Device › Activity and the phone push layout.
 
 import { expect, open, test } from "nsh/test";
 import { designTokens } from "../src/generated/designTokens";
@@ -99,7 +99,7 @@ test("the left list keeps three scopes, and only Preferences pages say they sync
   for (const scope of ["Preferences", "Account", "Device"]) {
     expect([scope, app.shows(`text:${scope}`)]).toEqual([scope, true]);
   }
-  for (const page of ["profile", "devices", "activity", "models", "permissions", "archived", "mcp"]) {
+  for (const page of ["profile", "devices", "usage", "models", "permissions", "archived", "mcp"]) {
     expect([page, app.shows(`nav-settings-page-${page}`)]).toEqual([page, true]);
   }
   // Account › Super Agent is gated off with the Super Agent entry (`src/productGates.ts`).
@@ -108,7 +108,12 @@ test("the left list keeps three scopes, and only Preferences pages say they sync
   // app (tauri-gap §1.5, wave22-p3); the old groups are gone.
   expect(app.shows("nav-settings-page-pet")).toBe(true);
   expect(app.shows("nav-settings-page-automation")).toBe(false);
-  expect(app.shows("nav-settings-page-external-agents")).toBe(false);
+  expect(app.shows("nav-settings-page-activity")).toBe(false);
+  await app.waitFor("nav-settings-page-external-agents >> text:ACP external agents");
+  await app.waitFor("nav-settings-page-usage >> text:Activity & usage");
+  const top = (page: string) => app.layout("nav-settings-page-" + page)!.y;
+  expect(top("usage")).toBeGreaterThan(top("models"));
+  expect(top("external-import") - top("external-agents")).toBe(top("external-agents") - top("mcp"));
 
   // A Preferences page shows the synced line.
   await app.waitFor("settings-synced");
@@ -275,7 +280,8 @@ test("image settings keep stored services and send draft tests and writes to the
 
   const app = await open(HARNESS, { ...DESKTOP, host: { handlers: host.handlers } });
   await app.press("nav-settings-page-models");
-  await app.waitFor("No image services configured");
+  await app.waitFor("Add a service to generate images in conversations.");
+  expect(app.shows("image-service-default")).toBe(false);
   await app.press("settings-scope-chip");
   await app.press("settings-scope-device-dev-b");
   await app.waitFor("image-service-edit-legacy-image");
@@ -367,7 +373,8 @@ test("image provider presets are negotiated and use provider-specific configurat
     },
   });
   await app.press("nav-settings-page-models");
-  await app.waitFor("No image services configured");
+  await app.waitFor("Add a service to generate images in conversations.");
+  expect(app.shows("image-service-default")).toBe(false);
   await app.press("image-service-add");
   await app.waitUntil(() => host.fleetCalls.some(call => call.command === "get_image_generation_providers"));
   await app.press("image-service-provider");
@@ -520,7 +527,7 @@ test("MCP reopens authorization for an expired credential on the owning device",
   expect(host.fleetCalls.filter(call => call.command === "start_mcp_remote_oauth")).toHaveLength(1);
 });
 
-test("usage ignores delayed period and activity results from the previous device", async () => {
+test("usage ignores a delayed period from the previous device and only reads the selected range", async () => {
   const host = fleetObpHost(createBackend(), {
     fleet: { protocol: 1, cursorState: {}, deviceId: "dev-a" }, navigator: fleetNavigator(),
   });
@@ -542,19 +549,47 @@ test("usage ignores delayed period and activity results from the previous device
 
   const app = await open(HARNESS, { ...DESKTOP, host: { handlers: host.handlers } });
   await app.press("nav-settings-page-usage");
-  await app.waitUntil(() => delayed.length === 2);
-  expect(app.enabled("id:usage-range-select")).toBe(false);
+  await app.waitUntil(() => delayed.length === 1);
+  expect(app.enabled("id:usage-range-select")).toBe(true);
   await app.press("settings-scope-chip");
   await app.press("settings-scope-device-dev-b");
   await app.waitFor("id:usage-total-tokens >> text:120K");
-  await app.waitFor("Each cell is one day; the busiest day is darkest. 4.0K tokens over the window.");
+  expect(app.shows("usage-activity-heatmap")).toBe(false);
   await app.host.send("openbitfun.obpFrames", delayed);
 
   expect(app.shows("id:usage-total-tokens >> text:120K")).toBe(true);
   expect(app.shows("text:999K")).toBe(false);
-  expect(app.texts().join("\n")).not.toContain("888K tokens over the window");
   expect(host.fleetCalls.filter(call => call.target === "dev-b" && call.command.startsWith("get_token_usage_"))
-    .map(call => call.command).sort()).toEqual(["get_token_usage_activity", "get_token_usage_statistics"]);
+    .map(call => call.command).sort()).toEqual(["get_token_usage_statistics"]);
+});
+
+test("a slow six-month calendar cannot overwrite a newer selection or block the range picker", async () => {
+  const host = fleetObpHost(createBackend(), {
+    fleet: { protocol: 1, cursorState: {}, deviceId: "dev-a" }, navigator: fleetNavigator(),
+  });
+  const send = host.handlers["openbitfun.obpSend"];
+  const delayed: string[] = [];
+  host.handlers["openbitfun.obpSend"] = data => {
+    const frame = JSON.parse((data as { frame: string }).frame);
+    const request = frame.params?.args?.request;
+    if (frame.params?.command !== "fleet_call" || request?.command !== "get_token_usage_activity") return send(data);
+    delayed.push(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: fixtureUsageActivity() }));
+    return [];
+  };
+  const app = await open(HARNESS, { ...DESKTOP, host: { handlers: host.handlers } });
+  await app.press("nav-settings-page-usage");
+  await app.waitFor("id:usage-total-tokens");
+  await app.press("id:usage-range-select");
+  await app.press("label:usage-range-lastSixMonths");
+  await app.waitUntil(() => delayed.length === 1);
+  expect(app.shows("id:usage-total-tokens")).toBe(false);
+  await app.press("id:usage-range-select");
+  await app.press("label:usage-range-today");
+  await app.waitFor("id:usage-total-tokens >> text:120K");
+  await app.host.send("openbitfun.obpFrames", delayed);
+  expect(app.shows("id:usage-range-select >> text:Today")).toBe(true);
+  expect(app.shows("usage-trend")).toBe(true);
+  expect(app.shows("usage-activity-heatmap")).toBe(false);
 });
 
 test("usage reopens after offscreen results from a previous device are discarded", async () => {
@@ -578,7 +613,7 @@ test("usage reopens after offscreen results from a previous device are discarded
   const app = await open(HARNESS, { ...DESKTOP, host: { handlers: host.handlers } });
 
   await app.press("nav-settings-page-usage");
-  await app.waitUntil(() => delayed.length === 2);
+  await app.waitUntil(() => delayed.length === 1);
   await app.press("nav-settings-page-general");
   await app.press("settings-scope-chip");
   await app.press("settings-scope-device-dev-b");
@@ -589,7 +624,7 @@ test("usage reopens after offscreen results from a previous device are discarded
   await app.press("nav-settings-page-usage");
   await app.waitFor("id:usage-total-tokens >> text:120K");
   expect(app.enabled("id:usage-range-select")).toBe(true);
-  await app.waitFor("Each cell is one day; the busiest day is darkest. 4.0K tokens over the window.");
+  expect(app.shows("usage-activity-heatmap")).toBe(false);
 });
 
 test("a device switch holds an MCP JSON draft and saves it on the device where it was edited", async () => {
@@ -710,12 +745,119 @@ test("Permissions names the modes in plain words and writes the OpenBitFun devic
   expect(backend.settingsWrites.some(write => write.path === "superagent.acceptDispatch")).toBe(false);
 });
 
-test("Account › Activity states the host's six months in one sentence above the heatmap", async () => {
+test("Device › Activity keeps the pending job after a refused cancellation and accepts the report", async () => {
+  const backend = createBackend();
+  const base = backend.handlers["openbitfun.invoke"];
+  backend.handlers["openbitfun.invoke"] = data => {
+    const { action } = data as { action?: string };
+    if (action === "get_latest_insights") return { ok: true, value: [] };
+    return base(data);
+  };
+  const host = fleetObpHost(backend, {
+    fleet: { protocol: 1, cursorState: {}, deviceId: "dev-a" }, navigator: fleetNavigator(),
+  });
+  const send = host.handlers["openbitfun.obpSend"];
+  const held: string[] = [];
+  let generationId = "";
+  let cancelId = "";
+  host.handlers["openbitfun.obpSend"] = data => {
+    const frame = JSON.parse((data as { frame: string }).frame);
+    if (frame.params?.command === "generate_insights") {
+      generationId = frame.params.args.request.generationId;
+      held.push(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { path: "/insights/report.json", days_covered: 30, html_report_path: "/insights/report.html" } }));
+      return [];
+    }
+    if (frame.params?.command === "cancel_insights_generation") {
+      cancelId = frame.params.args.request.generationId;
+      return [JSON.stringify({ jsonrpc: "2.0", id: frame.id, error: { code: -32000, message: "Could not cancel this generation" } })];
+    }
+    return send(data);
+  };
+  const app = await open(HARNESS, { ...DESKTOP, host: { handlers: host.handlers } });
+  await app.press("settings-scope-chip");
+  await app.press("settings-scope-device-dev-b");
+  await app.press("nav-settings-page-usage");
+  await app.press("id:usage-range-select");
+  await app.press("label:usage-range-lastSixMonths");
+  await app.waitUntil(() => host.fleetCalls.some(call => call.command === "get_token_usage_activity" && call.target === "dev-b"));
+  await app.press("id:usage-tab-insights");
+  await app.waitFor("insights-switch-device");
+  expect(app.shows("activity-generate-insights")).toBe(false);
+  expect(app.shows("activity-insights-model")).toBe(false);
+  await app.press("insights-switch-device");
+  await app.waitUntil(() => app.enabled("activity-generate-insights"));
+  expect(host.fleetCalls.filter(call => call.command === "get_ai_model_catalog").at(-1)?.target).toBe("dev-a");
+  await app.press("activity-generate-insights");
+  await app.waitUntil(() => held.length === 1);
+  await app.press("activity-cancel-insights");
+  await app.waitFor("activity-insights-error");
+  expect(app.shows("activity-cancel-insights")).toBe(true);
+  expect(cancelId).toBe(generationId);
+  await app.host.send("openbitfun.obpFrames", held);
+  await app.waitFor("insights-reader-modal");
+  await app.press("insights-show-html");
+  await app.waitUntil(() => host.fleetCalls.some(call => call.command === "reveal_in_explorer"));
+  expect(host.fleetCalls.find(call => call.command === "reveal_in_explorer")?.target).toBe("dev-a");
+});
+
+test("settings search opens the requested view on the single activity and usage page", async () => {
   const { app } = await openSettings();
-  await app.press("nav-settings-page-activity");
-  await app.waitFor("settings-activity-heatmap");
-  const summary = app.texts().find(text => text.includes("active days in the last 6 months")) ?? "";
-  expect(summary).toMatch(/tokens across \d+ active days in the last 6 months/);
+  await app.type("settings-search", "Activity calendar");
+  await app.press("settings-search-hit-anchor-usage-activity");
+  await app.waitFor("usage-activity-heatmap");
+  expect(app.shows("id:usage-range-select")).toBe(true);
+  expect(app.shows("id:usage-tab-activity")).toBe(false);
+  await app.type("settings-search", "Insights");
+  await app.press("settings-search-hit-anchor-usage-insights");
+  await app.waitFor("activity-insights");
+  expect(app.shows("usage-activity-heatmap")).toBe(false);
+  await app.press("id:usage-tab-statistics");
+  await app.waitFor("id:usage-range-select");
+  expect(app.shows("activity-insights")).toBe(false);
+});
+
+test("the device calendar uses the selected period and keeps it when switching to Insights", async () => {
+  const { app } = await openSettings();
+  await app.press("nav-settings-page-usage");
+  await app.press("id:usage-range-select");
+  await app.press("label:usage-range-lastSixMonths");
+  await app.waitFor("usage-activity-heatmap");
+  await app.waitFor("settings-activity-summary >> text:4.0K");
+  await app.waitFor("settings-activity-summary >> text:2");
+  await app.waitFor("text:Active days");
+  await app.waitFor("id:usage-range-select >> text:Last 6 months");
+  await app.press("id:usage-tab-insights");
+  await app.waitFor("activity-insights");
+  expect(app.shows("id:usage-range-select")).toBe(false);
+  await app.press("id:usage-tab-statistics");
+  await app.waitFor("usage-activity-heatmap");
+});
+
+test("Devices renders five rows per page and folds offline devices, including a fleet of 100", async () => {
+  const nav = fleetNavigator();
+  for (let index = 1; index <= 97; index++) {
+    nav.devices.push(fleetDeviceRow(`extra-${index}`, `Device ${index}`, [], { state: index <= 4 ? "online" : "offline" }));
+  }
+  const host = fleetObpHost(createBackend(), {
+    fleet: { protocol: 1, cursorState: {}, deviceId: "dev-a" }, navigator: nav,
+  });
+  const app = await open(HARNESS, { ...DESKTOP, host: { handlers: host.handlers } });
+  await app.press("nav-settings-page-devices");
+  await app.waitFor("account-device-extra-3");
+  expect(app.shows("account-device-extra-4")).toBe(false);
+  expect(app.shows("account-device-dev-c")).toBe(false);
+  await app.press("id:account-devices-online-next");
+  await app.waitFor("account-device-extra-4");
+  expect(app.shows("account-device-dev-a")).toBe(false);
+  await app.press("id:account-devices-online-previous");
+  await app.waitFor("account-device-dev-a");
+  await app.press("account-devices-offline");
+  await app.waitFor("account-device-dev-c");
+  expect(app.shows("account-device-extra-9")).toBe(false);
+  await app.press("id:account-devices-offline-next");
+  await app.waitFor("account-device-extra-9");
+  await app.press("account-devices-offline");
+  expect(app.shows("account-device-extra-9")).toBe(false);
 });
 
 test("Account › Devices and chat apps lists the account's devices, this device's switch and one phone row", async () => {
@@ -865,16 +1007,34 @@ for (const size of [DESKTOP, PHONE]) {
   });
 }
 
+test("compact settings keep the back button to the left of the target and refresh next to the period", async () => {
+  const { app } = await openSettings({}, PHONE);
+  await app.press("settings-compact-page-desktop-control");
+  await app.waitFor("control-target");
+  const back = app.layout("settings-compact-pages")!;
+  expect(back.x + back.width).toBeLessThanOrEqual(app.layout("control-target")!.x);
+  await app.press("settings-compact-pages");
+  await app.press("settings-compact-page-usage");
+  await app.waitFor("id:usage-range-select");
+  const period = app.layout("id:usage-range-select")!;
+  const refresh = app.layout("usage-reload")!;
+  expect(refresh.x).toBeGreaterThanOrEqual(period.x + period.width);
+  expect(refresh.x + refresh.width).toBeLessThanOrEqual(PHONE.width);
+  expect(Math.abs(refresh.y - period.y)).toBeLessThan(10);
+  expect(app.layout("settings-compact-pages")!.x).toBe(back.x);
+});
+
 test("the phone lists the scopes first, hides desktop-only Pet, and pushes one page with a pages switcher", async () => {
   const { app } = await openSettings({}, PHONE);
   await app.waitFor("settings-compact-page-general");
   expect(app.shows("settings-scope-list")).toBe(false);
   expect(app.shows("settings-compact-page-openbitfun")).toBe(false);
   expect(app.shows("settings-compact-page-pet")).toBe(false);
-  for (const [lastPage, nextScope] of [["shortcuts", "Account"], ["activity", "Device"]]) {
+  for (const [lastPage, nextScope] of [["shortcuts", "account"], ["devices", "device"]]) {
     const row = app.layout("settings-compact-page-" + lastPage)!;
-    const heading = app.layout("text:" + nextScope)!;
-    expect(heading.y - (row.y + row.height)).toBeGreaterThanOrEqual(32);
+    const group = app.layout("settings-page-group-" + nextScope)!;
+    expect(row.height).toBeGreaterThanOrEqual(44);
+    expect(group.y - (row.y + row.height)).toBe(16);
   }
   await app.press("settings-compact-page-permissions");
   await app.waitFor("settings-compact-pages");
@@ -1202,7 +1362,7 @@ test("a peer device advertising snapshot_storage_v1 inspects and cleans its own 
                 estimatedBytes: cleaned ? 0 : 12_582_912,
                 skippedSessions: 0,
                 candidates: cleaned ? [] : [
-                  { sessionId: "sess-old", name: "Old deploy", activeAt: 1700000000000, revision: "rev-1" },
+                  { sessionId: "sess-old", name: "Old deploy", activeAt: new Date(2023, 10, 14, 12).getTime(), revision: "rev-1" },
                 ],
                 warning: null,
                 unverifiedReferences: false,
@@ -1224,7 +1384,11 @@ test("a peer device advertising snapshot_storage_v1 inspects and cleans its own 
   await app.press("settings-scope-chip");
   await app.press("settings-scope-device-dev-b");
   await app.press("nav-settings-page-storage");
+  await app.waitFor("File snapshots");
   await app.waitFor("snapshot-storage-clean");
+  await app.press("snapshot-candidates-workspace-2");
+  await app.waitFor("Old deploy");
+  await app.waitFor("text:Nov 14, 2023");
   expect(app.enabled("snapshot-storage-clean")).toBe(true);
   expect(host.fleetCalls.some(call => call.command === "inspect_snapshot_storage" && call.target === "dev-b")).toBe(true);
   expect(backend.actions()).not.toContain("inspect_snapshot_storage");

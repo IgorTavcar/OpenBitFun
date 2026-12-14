@@ -355,8 +355,17 @@ enum Commands {
 
     /// Execute single command
     Exec {
-        /// User message. If omitted, stdin is used when piped.
+        /// User message. If omitted, read from --prompt-file or piped stdin.
         message: Option<String>,
+
+        /// Read the UTF-8 prompt text from a file instead of passing it on the command line
+        #[arg(
+            short = 'f',
+            long = "prompt-file",
+            value_name = "PATH",
+            conflicts_with = "message"
+        )]
+        prompt_file: Option<std::path::PathBuf>,
 
         /// Agent type
         #[arg(short, long, default_value = "Standard")]
@@ -1202,8 +1211,18 @@ async fn initialize_core_services_for_deployment(
     Ok(runtime)
 }
 
-/// Shutdown MCP servers and ACP clients gracefully
+/// Shutdown MCP servers, ACP clients, and active local ExecCommand child process groups gracefully
 async fn shutdown_mcp_servers() {
+    let killed_exec_sessions = openbitfun_core::agentic::tools::implementations::exec_command::terminate_active_local_exec_sessions().await;
+    if killed_exec_sessions > 0 {
+        tracing::info!(
+            "Terminated {} active local ExecCommand session(s) during shutdown",
+            killed_exec_sessions
+        );
+    }
+    if let Ok(terminal_api) = openbitfun_core::service::terminal::TerminalApi::from_singleton() {
+        terminal_api.shutdown_all().await;
+    }
     // Process exit: leave the account's Link network as well (no-op when this
     // process never joined it).
     obp_host::shutdown().await;
@@ -1580,6 +1599,7 @@ async fn run_cli() -> Result<()> {
 
         Some(Commands::Exec {
             message,
+            prompt_file,
             agent,
             harness_profile,
             continue_last,
@@ -1611,6 +1631,7 @@ async fn run_cli() -> Result<()> {
                 config,
                 root_handlers::ExecCommandArgs {
                     message,
+                    prompt_file,
                     agent: agent_type_with_harness_profile(
                         agent,
                         resolved_command_harness_profile(&cli.harness_profile, harness_profile)
@@ -2444,6 +2465,95 @@ mod final_change_verification_cli_tests {
         let (verify, disable) =
             parse_flags(&["openbitfun", "exec", "--no-verify-final-changes", "task"]);
         assert!(!final_change_verification_enabled(verify, disable));
+    }
+}
+
+#[cfg(test)]
+mod exec_prompt_file_cli_tests {
+    use super::{exec_requests_json_output, Cli, Commands};
+    use clap::{CommandFactory, Parser, Subcommand};
+    use std::path::PathBuf;
+
+    #[test]
+    fn prompt_file_parses_long_and_short_forms_without_positional_message() {
+        let long = Cli::try_parse_from([
+            "openbitfun",
+            "exec",
+            "--prompt-file",
+            "/tmp/instruction.md",
+            "--auto",
+        ])
+        .expect("parse --prompt-file");
+        assert!(matches!(
+            long.command,
+            Some(Commands::Exec {
+                message: None,
+                prompt_file: Some(ref path),
+                auto: true,
+                ..
+            }) if path == &PathBuf::from("/tmp/instruction.md")
+        ));
+
+        let short =
+            Cli::try_parse_from(["openbitfun", "exec", "-f", "prompt.txt"]).expect("parse -f");
+        assert!(matches!(
+            short.command,
+            Some(Commands::Exec {
+                message: None,
+                prompt_file: Some(ref path),
+                ..
+            }) if path == &PathBuf::from("prompt.txt")
+        ));
+    }
+
+    #[test]
+    fn prompt_file_conflicts_with_positional_message() {
+        for argv in [
+            [
+                "openbitfun",
+                "exec",
+                "inline prompt",
+                "--prompt-file",
+                "p.md",
+            ],
+            [
+                "openbitfun",
+                "exec",
+                "--prompt-file",
+                "p.md",
+                "inline prompt",
+            ],
+            ["openbitfun", "exec", "-f", "p.md", "inline prompt"],
+        ] {
+            let err = Cli::try_parse_from(argv)
+                .err()
+                .expect("positional message and --prompt-file must conflict");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+
+        let json_conflict_args = [
+            "openbitfun",
+            "exec",
+            "inline",
+            "--prompt-file",
+            "p.md",
+            "--output-format",
+            "json",
+        ]
+        .map(std::ffi::OsString::from);
+        assert!(exec_requests_json_output(&json_conflict_args));
+    }
+
+    #[test]
+    fn exec_help_documents_prompt_file_option() {
+        let exec_help = Commands::augment_subcommands(Cli::command())
+            .find_subcommand("exec")
+            .expect("exec subcommand")
+            .clone()
+            .render_long_help()
+            .to_string();
+        assert!(exec_help.contains("--prompt-file"), "{exec_help}");
+        assert!(exec_help.contains("-f"), "{exec_help}");
     }
 }
 

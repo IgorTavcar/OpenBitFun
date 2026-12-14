@@ -662,7 +662,7 @@ test("desktop sidebar buttons use compact nav item height with a 1px gap between
 });
 
 for (const legacy of [false, true]) {
-  test(`assistant workspaces show and change their IP avatar over ${legacy ? "a legacy" : "the current"} fleet digest`, async () => {
+  test(`assistant workspaces use the outline icon by default and honor chosen avatars over ${legacy ? "a legacy" : "the current"} fleet digest`, async () => {
     let avatar = legacy ? "robot-02" : "";
     const workspace = {
       workspaceId: "ws-asst",
@@ -701,11 +701,16 @@ for (const legacy of [false, true]) {
     const host = fleetObpHost(backend, { fleet: ENTRY, navigator: nav });
     const app = await open("./fixtures/obpApp.tsx", { ...DESKTOP, host: { handlers: host.handlers } });
     await showDevices(app);
-    await app.waitFor(`id:sidebar-workspace-avatar-ws-asst-${avatar || "joystick-ink-mint"}`);
+    const outline = "id:sidebar-workspace-icon-ws-asst-agent";
+    const initial = legacy ? "id:sidebar-workspace-avatar-ws-asst-robot-02" : outline;
+    await app.waitFor(initial);
+    expect(app.shows("id:sidebar-workspace-avatar-ws-asst-joystick-ink-mint")).toBe(false);
+    expect(app.layout(initial)?.width).toBe(space.lg);
     const catalogReads = host.fleetCalls.filter(call => call.command === "get_assistant_workspaces");
     expect(catalogReads.map(call => call.target)).toEqual(legacy ? ["dev-peer"] : []);
 
     await app.hover("id:sidebar-workspace-row-ws-asst");
+    expect(app.shows(initial)).toBe(true);
     await app.press("sidebar-workspace-actions-ws-asst");
     await app.press("text:Change icon…");
     await app.waitFor("workspace-icon-avatar-robot-03");
@@ -713,10 +718,18 @@ for (const legacy of [false, true]) {
     await app.press("workspace-icon-avatar-robot-03");
     await app.press("workspace-icon-save");
     await app.waitFor("id:sidebar-workspace-avatar-ws-asst-robot-03");
+    expect(app.shows(outline)).toBe(false);
 
     const setCall = host.fleetCalls.find(call => call.command === "set_assistant_identity");
     expect(setCall?.target).toBe("dev-peer");
     expect(setCall?.args.request).toEqual({ workspaceId: "ws-asst", avatar: "robot-03" });
+    await app.hover("id:sidebar-workspace-row-ws-asst");
+    await app.press("sidebar-workspace-actions-ws-asst");
+    await app.press("text:Change icon…");
+    await app.press("workspace-icon-avatar-joystick-ink-mint");
+    await app.press("workspace-icon-save");
+    await app.waitFor(outline);
+    expect(app.shows("id:sidebar-workspace-avatar-ws-asst-robot-03")).toBe(false);
     expect(host.fleetCalls.some(call => ["get_workspace_icon", "set_workspace_icon"].includes(call.command))).toBe(false);
   });
 }

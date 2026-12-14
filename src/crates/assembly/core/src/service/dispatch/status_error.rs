@@ -8,8 +8,7 @@
 //! Wire compatibility: current target CLIs prefix the failure with
 //! [`DISPATCH_JOB_NOT_FOUND_MARKER`]; older targets only emit the legacy text,
 //! which is still recognized here. The controller always returns an error that
-//! starts with the marker, so the renderer needs a single check (it also keeps
-//! the legacy text check for controllers that predate this module).
+//! starts with the marker, so the renderer needs a single check.
 
 use std::fmt;
 
@@ -38,6 +37,8 @@ impl std::error::Error for DispatchJobNotFoundOnTarget {}
 /// True when a target error message says the job does not exist there.
 pub fn is_target_job_not_found_message(message: &str) -> bool {
     message.contains(DISPATCH_JOB_NOT_FOUND_MARKER)
+        || message.contains("dispatch job not found:")
+        || message.contains("dispatch job is not committed:")
 }
 
 /// Replace a target "no such job" failure with the typed error; any other

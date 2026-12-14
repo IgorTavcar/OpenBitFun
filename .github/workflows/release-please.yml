@@ -1,96 +1,181 @@
-name: Release On Version Bump
+name: Trigger Release
 
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Exact version to release without leading 'v' (stable: 2.0.1, beta: 2.0.1-beta.1)."
+        required: true
+        type: string
+      release_channel:
+        description: "Target release channel. Defaults to beta to prevent accidental stable releases."
+        required: true
+        default: beta
+        type: choice
+        options:
+          - beta
+          - stable
+      checkout_ref:
+        description: "Commit SHA, branch, or tag on protected main history to tag and release. Defaults to the dispatched commit (HEAD)."
+        required: false
+        type: string
+      publish:
+        description: "Create the immutable tag and publish to GitHub Release (leave unchecked for an artifact-only dry run)."
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
   actions: write
 
+concurrency:
+  group: trigger-release-${{ inputs.release_channel }}-${{ inputs.version }}
+  cancel-in-progress: false
+
 jobs:
-  create-release:
-    name: Create Release
+  trigger-release:
+    name: Trigger Release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - name: Detect version bump
-        id: detect
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Validate release preflight
+        id: preflight
         shell: bash
         env:
-          BEFORE_SHA: ${{ github.event.before }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_RELEASE_CHANNEL: ${{ inputs.release_channel }}
+          INPUT_CHECKOUT_REF: ${{ inputs.checkout_ref }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
         run: |
           set -euo pipefail
 
-          CURRENT_VERSION="$(jq -r '.version' package.json)"
-          TAG_NAME="v${CURRENT_VERSION}"
-
-          echo "current_version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
-
-          # First push to branch or unknown previous commit
-          if [[ -z "${BEFORE_SHA}" || "${BEFORE_SHA}" =~ ^0+$ ]]; then
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-            echo "reason=before_sha_unavailable" >> "$GITHUB_OUTPUT"
-            exit 0
+          VERSION="$(printf '%s' "${INPUT_VERSION}" | tr -d '[:space:]')"
+          CHANNEL="${INPUT_RELEASE_CHANNEL:-beta}"
+          CHECKOUT_REF="${INPUT_CHECKOUT_REF:-${GITHUB_SHA}}"
+          if [[ "${INPUT_PUBLISH:-false}" == "true" ]]; then
+            PUBLISH="true"
+          else
+            PUBLISH="false"
           fi
 
-          PREV_VERSION="$(git show "${BEFORE_SHA}:package.json" 2>/dev/null | jq -r '.version' 2>/dev/null || true)"
-
-          if [[ -z "${PREV_VERSION}" ]]; then
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-            echo "reason=previous_version_unavailable" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [[ "${VERSION}" != "${INPUT_VERSION}" || -z "${VERSION}" ]]; then
+            echo "Version must not be empty or contain whitespace: '${INPUT_VERSION}'." >&2
+            exit 1
+          fi
+          if [[ "${VERSION}" == v* ]]; then
+            echo "Pass the bare version without a leading 'v' (for example '2.0.1', not '${VERSION}')." >&2
+            exit 1
           fi
 
-          if [[ "$CURRENT_VERSION" == "$PREV_VERSION" ]]; then
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-            echo "reason=version_unchanged" >> "$GITHUB_OUTPUT"
-            exit 0
+          node --input-type=module -e \
+            "import { validateReleaseVersion } from './scripts/release-channel.mjs'; validateReleaseVersion(process.argv[1], process.argv[2]);" \
+            "${CHANNEL}" "${VERSION}"
+
+          TAG_NAME="v${VERSION}"
+
+          git fetch origin main --tags --force
+          if [[ "${CHECKOUT_REF}" == "main" ]]; then
+            TARGET_SHA="$(git rev-parse "origin/main^{commit}")"
+          else
+            TARGET_SHA="$(git rev-parse "${CHECKOUT_REF}^{commit}")"
           fi
 
-          if git ls-remote --exit-code --tags origin "refs/tags/${TAG_NAME}" >/dev/null 2>&1; then
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-            echo "reason=tag_exists" >> "$GITHUB_OUTPUT"
-            exit 0
+          # The official repository ID survives an owner or name change.
+          if [[ "${GITHUB_REPOSITORY_ID:-}" == "1147866277" ]] && \
+             ! git merge-base --is-ancestor "${TARGET_SHA}" origin/main; then
+            echo "Ref ${CHECKOUT_REF} (${TARGET_SHA}) is not part of the protected main history." >&2
+            exit 1
           fi
 
-          echo "previous_version=$PREV_VERSION" >> "$GITHUB_OUTPUT"
-          echo "should_release=true" >> "$GITHUB_OUTPUT"
-          echo "reason=version_changed" >> "$GITHUB_OUTPUT"
+          EXISTING_TAG_SHA="$(git rev-parse --verify --quiet "refs/tags/${TAG_NAME}^{commit}" || true)"
+          if [[ -n "${EXISTING_TAG_SHA}" ]]; then
+            echo "Tag ${TAG_NAME} already exists at ${EXISTING_TAG_SHA}. To rebuild or recover an existing release, dispatch Desktop Package directly." >&2
+            exit 1
+          fi
 
-      - name: Log decision
-        shell: bash
-        run: |
-          echo "Decision: ${{ steps.detect.outputs.reason }}"
-          echo "Current version: ${{ steps.detect.outputs.current_version }}"
-          echo "Tag: ${{ steps.detect.outputs.tag_name }}"
+          if [[ "${CHANNEL}" == "stable" ]]; then
+            git checkout --detach "${TARGET_SHA}"
+
+            PKG_VERSION="$(jq -r '.version' package.json)"
+            if [[ "${PKG_VERSION}" != "${VERSION}" ]]; then
+              echo "package.json at ${TARGET_SHA} has version '${PKG_VERSION}', expected '${VERSION}'." >&2
+              exit 1
+            fi
+
+            node scripts/verify-release-version-sync.mjs --version "${VERSION}"
+
+            NOTES_FILE="scripts/release-notes/${VERSION}.md"
+            if [[ ! -f "${NOTES_FILE}" ]] || ! grep -q '[^[:space:]]' "${NOTES_FILE}"; then
+              echo "Stable release ${VERSION} requires non-empty release notes at ${NOTES_FILE} on ${TARGET_SHA}." >&2
+              exit 1
+            fi
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "release_channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
 
       - name: Create release tag
-        if: steps.detect.outputs.should_release == 'true'
+        if: steps.preflight.outputs.publish == 'true'
         shell: bash
         env:
-          TAG_NAME: ${{ steps.detect.outputs.tag_name }}
+          TAG_NAME: ${{ steps.preflight.outputs.tag_name }}
+          TARGET_SHA: ${{ steps.preflight.outputs.target_sha }}
         run: |
           set -euo pipefail
 
-          git tag "${TAG_NAME}" "${GITHUB_SHA}"
+          git tag "${TAG_NAME}" "${TARGET_SHA}"
           git push origin "refs/tags/${TAG_NAME}"
 
-      - name: Trigger desktop package
-        if: steps.detect.outputs.should_release == 'true'
+      - name: Dispatch Desktop Package
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ steps.detect.outputs.tag_name }}
+          TAG_NAME: ${{ steps.preflight.outputs.tag_name }}
+          TARGET_SHA: ${{ steps.preflight.outputs.target_sha }}
+          RELEASE_CHANNEL: ${{ steps.preflight.outputs.release_channel }}
+          UPLOAD_TO_RELEASE: ${{ steps.preflight.outputs.publish }}
         run: |
           set -euo pipefail
 
           gh workflow run desktop-package.yml \
             --ref "${GITHUB_REF_NAME}" \
             -f "tag_name=${TAG_NAME}" \
-            -f "release_channel=stable" \
-            -f "upload_to_release=true"
+            -f "checkout_ref=${TARGET_SHA}" \
+            -f "release_channel=${RELEASE_CHANNEL}" \
+            -f "upload_to_release=${UPLOAD_TO_RELEASE}"
+
+      - name: Write release summary
+        if: always() && steps.preflight.outcome == 'success'
+        shell: bash
+        env:
+          VERSION: ${{ steps.preflight.outputs.version }}
+          TAG_NAME: ${{ steps.preflight.outputs.tag_name }}
+          RELEASE_CHANNEL: ${{ steps.preflight.outputs.release_channel }}
+          TARGET_SHA: ${{ steps.preflight.outputs.target_sha }}
+          PUBLISH: ${{ steps.preflight.outputs.publish }}
+        run: |
+          set -euo pipefail
+
+          {
+            echo "### Trigger Release"
+            echo ""
+            echo "- **Version**: \`${VERSION}\`"
+            echo "- **Tag**: \`${TAG_NAME}\`"
+            echo "- **Channel**: \`${RELEASE_CHANNEL}\`"
+            echo "- **Target commit**: \`${TARGET_SHA}\`"
+            echo "- **Mode**: $(if [[ "${PUBLISH}" == "true" ]]; then echo "publish (tag pushed, upload_to_release=true)"; else echo "dry-run (no tag created, upload_to_release=false)"; fi)"
+          } >> "$GITHUB_STEP_SUMMARY"

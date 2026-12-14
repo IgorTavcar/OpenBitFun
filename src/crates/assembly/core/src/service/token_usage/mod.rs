@@ -2,10 +2,12 @@
 //!
 //! Tracks and persists token consumption statistics per model, session, and turn.
 
+mod activity;
 mod service;
 mod statistics;
 mod subscriber;
 
+pub use activity::{UsageActivityReport, UsageActivityReportRequest};
 pub use openbitfun_services_core::token_usage::types;
 pub use openbitfun_services_core::token_usage::{
     aggregate_statistics, ModelTokenStats, SessionTokenStats, TimeRange, TokenUsageActivity,

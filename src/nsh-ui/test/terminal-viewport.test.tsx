@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { layout, space } from "../src/theme";
 import { createTerminalColorOutput, encodeTerminalPaste, TERMINAL_PALETTES } from "../src/ui/terminalColors";
 import { createBackend, openSession, openSessionToolTab, openToolScene } from "./support";
 
@@ -94,7 +95,7 @@ test("a full terminal history remains available after a small PTY delta and a ta
   }
 });
 
-test("the terminal panel keeps redocking controls clear of the Windows caption buttons", async () => {
+test("the terminal panel keeps its controls on the right below the Windows caption", async () => {
   const backend = createBackend();
   const app = await open("./fixtures/windowsCaptionApp.tsx", {
     platform: "windows", width: 1440, height: 900, host: { handlers: backend.handlers },
@@ -106,13 +107,14 @@ test("the terminal panel keeps redocking controls clear of the Windows caption b
     const dock = app.layout("aux-dock-toggle")!;
     const expand = app.layout("aux-expand")!;
     const close = app.layout("aux-close")!;
-    const canvas = app.layout("id:shell-canvas")!;
-    const edge = pane.y < 44 ? Math.min(pane.x + pane.width, canvas.x + canvas.width - 160) : pane.x + pane.width;
-    const [left, middle, right] = [dock, expand, close].sort((a, b) => a.x - b.x);
-    expect(left.x).toBeGreaterThanOrEqual(pane.x);
-    expect(left.x + left.width).toBeLessThanOrEqual(middle.x);
-    expect(middle.x + middle.width).toBeLessThanOrEqual(right.x);
-    expect(right.x + right.width).toBeLessThanOrEqual(edge);
+    expect(pane.y).toBeGreaterThanOrEqual(layout.windowsTitleBarHeight);
+    const availableEdge = pane.x + pane.width;
+    expect(dock.x).toBeGreaterThanOrEqual(pane.x);
+    expect(dock.x + dock.width).toBeLessThanOrEqual(expand.x);
+    expect(expand.x + expand.width).toBeLessThanOrEqual(close.x);
+    const gap = availableEdge - (close.x + close.width);
+    expect(gap).toBeGreaterThanOrEqual(0);
+    expect(gap).toBeLessThanOrEqual(space.md + 1);
   };
   await app.waitFor("aux-split-handle-right");
   verifyControls();
@@ -130,7 +132,8 @@ test("the terminal panel keeps redocking controls clear of the Windows caption b
   verifyControls();
   await app.press("aux-close");
   await app.waitUntil(() => !app.shows("id:aux-pane-header"));
-  expect(app.shows("id:window-caption-divider")).toBe(true);
+  expect(app.shows("id:windows-title-bar")).toBe(true);
+  expect(app.shows("id:window-caption-divider")).toBe(false);
 });
 
 const rgb = (prefix: 38 | 48, [r, g, b]: readonly number[]) => `${prefix};2;${r};${g};${b}`;

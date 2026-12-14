@@ -630,10 +630,37 @@ mod tests {
             "FinalizeMiniApp",
             "PublishMiniApp",
             "MiniAppBrowser",
+            "ProposeWhiteboardChanges",
             "FrontendWorkbench",
             "PageManage",
             "ControlHub",
             "ComputerUse",
+            "list_scenes",
+            "get_scene",
+            "search_scene_content",
+            "get_scene_content",
+            "edit_scene_content",
+            "read_freeform_format",
+            "read_diagram_format",
+            "read_presentation_format",
+            "create_mermaid_diagram",
+            "create_diagram",
+            "get_diagram",
+            "create_sticky_notes",
+            "transform_elements",
+            "create_chart",
+            "create_table",
+            "add_image",
+            "check_scene_layout",
+            "take_screenshot",
+            "list_slides",
+            "create_slide",
+            "compose_slide",
+            "compose_slides",
+            "update_slide",
+            "duplicate_slide",
+            "delete_slide",
+            "set_slide_animations",
         ];
 
         assert_eq!(
@@ -798,9 +825,9 @@ mod tests {
         assert!(registry.is_tool_deferred("Worktree"));
         assert!(registry.is_tool_deferred("ReviewPlatform"));
         assert!(registry.is_tool_deferred("NativeUI"));
-        assert!(!registry.is_tool_deferred("InitMiniApp"));
-        assert!(!registry.is_tool_deferred("FinalizeMiniApp"));
-        assert!(!registry.is_tool_deferred("PublishMiniApp"));
+        assert!(registry.is_tool_deferred("InitMiniApp"));
+        assert!(registry.is_tool_deferred("FinalizeMiniApp"));
+        assert!(registry.is_tool_deferred("PublishMiniApp"));
     }
 
     #[cfg(feature = "product-full")]
@@ -811,7 +838,15 @@ mod tests {
         assert_eq!(
             registry.get_deferred_tool_names(),
             vec![
+                "generate_image",
+                "GenOfficeFile",
                 "ListModels",
+                "AgentControl",
+                "AgentList",
+                "get_goal",
+                "create_goal",
+                "update_goal",
+                "OpenBitFunControl",
                 "GetFileDiff",
                 "ListWorkspaces",
                 "SessionControl",
@@ -819,17 +854,33 @@ mod tests {
                 "SessionHistory",
                 "Cron",
                 "PortForward",
+                "DesktopCard",
                 "NativeUI",
+                "WebSearch",
+                "WebFetch",
                 "ListMCPResources",
                 "ReadMCPResource",
                 "ListMCPPrompts",
                 "GetMCPPrompt",
                 "Worktree",
                 "ReviewPlatform",
+                "InitMiniApp",
+                "FinalizeMiniApp",
+                "PublishMiniApp",
                 "MiniAppBrowser",
+                "ProposeWhiteboardChanges",
+                "FrontendWorkbench",
+                "PageManage",
                 "ControlHub",
-                "Playbook",
-            ],
+                "ComputerUse",
+            ]
+            .into_iter()
+            .chain(
+                openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS
+                    .iter()
+                    .copied()
+            )
+            .collect::<Vec<_>>(),
             "deferred tool manifest must stay stable before moving registry or manifest ownership"
         );
     }
@@ -852,12 +903,11 @@ mod tests {
                 "view_image",
                 "Glob",
                 "Grep",
-                "GetTime",
                 "ListModels",
                 "AgentList",
+                "FindSkill",
                 "Skill",
                 "AskUserQuestion",
-                "TodoWrite",
                 "get_goal",
                 "submit_code_review",
                 "GetToolSpec",
@@ -871,7 +921,18 @@ mod tests {
                 "ReadMCPResource",
                 "ListMCPPrompts",
                 "GetMCPPrompt",
-                "Playbook",
+                "ProposeWhiteboardChanges",
+                "list_scenes",
+                "get_scene",
+                "search_scene_content",
+                "get_scene_content",
+                "read_freeform_format",
+                "read_diagram_format",
+                "read_presentation_format",
+                "get_diagram",
+                "check_scene_layout",
+                "take_screenshot",
+                "list_slides",
             ],
             "readonly tool manifest must stay stable before moving registry ownership"
         );

@@ -36,6 +36,7 @@ import {
   compactLayout,
   componentAppearance,
   componentChromeAppearance,
+  componentFilterAppearance,
   controlHeight,
   designControlColors,
   elevationShadow,
@@ -156,17 +157,27 @@ export interface ButtonProps {
   onPress: () => void;
 }
 
+// A toolbar may have already reserved a complete touch row. Extending that
+// row again would make a neighbour respond to presses inside its bounds.
+function buttonTargetHeight(style: StyleProp<ViewStyle>, fallback: number): number {
+  if (!compactLayout() || !style || Array.isArray(style)) return fallback;
+  const height = "height" in style && typeof style.height === "number" ? style.height : fallback;
+  return "minHeight" in style && typeof style.minHeight === "number" ? Math.max(style.minHeight, height) : height;
+}
+
 export function Button(props: ButtonProps) {
   const size = () => props.size ?? "sm";
   const variant = () => props.variant === "danger" ? "fill" : props.variant ?? "secondary";
   return <UiTheme.Provider value={controlAppearance(props.surface)}>
     <LibraryButton label={props.label} testID={props.testID} variant={variant()}
+      surfaceHeight={compactLayout() && size() !== "lg" ? size() === "md" ? layout.phoneFieldHeight : layout.phoneActionHeight : undefined}
       tone={props.variant === "danger" ? "danger" : props.tone} size={size()}
       pill={props.pill} fullWidth={props.fullWidth} loading={props.loading} disabled={props.disabled} focusable={props.focusable} expanded={props.expanded}
       leadingIcon={props.leadingIcon}
       trailingIcon={props.trailingIcon}
       tooltip={resolveTooltip(props.tooltip, props.label)} accessibilityLabel={props.accessibilityLabel}
-      buttonRef={props.buttonRef} hitSlop={touchSlop(controlHeight[size()], size() === "xs" ? 3 : undefined)}
+      buttonRef={props.buttonRef}
+      hitSlop={touchSlop(buttonTargetHeight(props.style, controlHeight[size()]), size() === "xs" ? 3 : undefined)}
       style={props.style} onPress={() => { dismissAllTooltips(); props.onPress(); }} />
   </UiTheme.Provider>;
 }
@@ -201,9 +212,10 @@ export interface IconButtonProps {
 
 export function IconButton(props: IconButtonProps) {
   const size = () => props.size ?? "sm";
-  const box = () => props.boxSize ?? designTokens.metrics.iconButton.size[size()];
+  const box = () => buttonTargetHeight(props.style, props.boxSize ?? designTokens.metrics.iconButton.size[size()]);
   return <UiTheme.Provider value={controlAppearance(props.surface)}>
     <LibraryIconButton label={props.accessibilityLabel ?? ""} name={props.icon}
+      surfaceSize={compactLayout() && box() > layout.phoneActionHeight ? layout.phoneActionHeight : undefined}
       size={size()} boxSize={props.boxSize} iconSize={props.iconSize} iconColor={props.iconColor} shape={props.shape}
       variant={props.variant} tone={props.tone === "danger" ? "danger" : undefined} selected={props.active}
       loading={props.loading} disabled={props.disabled} focusable={props.focusable} expanded={props.expanded} testID={props.testID}
@@ -238,7 +250,8 @@ export function ConfigSectionHeader(props: { title: string; description?: string
 
 export function ConfigSection(props: ConfigSectionProps) {
   return <UiTheme.Provider value={controlAppearance()}>
-    <FormSection {...props} description={props.subtitle} compact={ConfigFormCompactContext()()} selectable={SettingsTextSelectionContext()} />
+    <FormSection {...props} description={props.subtitle} compact={ConfigFormCompactContext()()} selectable={SettingsTextSelectionContext()}
+      bodyStyle={[props.inline ? undefined : { backgroundColor: palette().surfaceSubtle }, props.bodyStyle]} />
   </UiTheme.Provider>;
 }
 
@@ -456,6 +469,7 @@ export function ActionButton(props: ActionButtonProps) {
 
 export interface SegmentedTabOption<T extends string> {
   value: T;
+  testID?: string;
   label: string;
   badge?: string | number;
   icon?: IconName;
@@ -497,7 +511,8 @@ export type UnderlineTabsProps<T extends string> = Omit<LibraryUnderlineTabsProp
 
 export function UnderlineTabs<T extends string>(props: UnderlineTabsProps<T>) {
   return <UiTheme.Provider value={controlAppearance()}>
-    <LibraryUnderlineTabs<T> {...props} colors={palette()} hitSlop={touchSlop(controlHeight.sm)}
+    <LibraryUnderlineTabs<T> {...props} colors={palette()}
+      hitSlop={compactLayout() && props.scrollable && props.size === "sm" ? undefined : touchSlop(controlHeight.sm)}
       compact={compactLayout()} instantMotion={isHeadlessMotionSync()}
       focusVisibleStyle={focusRingStyle()} lineHeight={textLineHeight} />
   </UiTheme.Provider>;
@@ -678,9 +693,9 @@ export function EmptyStateCard(props: EmptyStateCardProps) {
   return <UiTheme.Provider value={controlAppearance("canvas")}>
     <Empty presentation="scene" accessibilityLabel={props.accessibilityLabel} title={props.title}
       description={props.subtitle} style={props.style}
-      titleStyle={{ fontSize: textSize(16), letterSpacing: textTracking(16), lineHeight: textLineHeight(16, 22 / 16) }}
-      descriptionStyle={{ fontSize: textSize(13), lineHeight: textLineHeight(13, 20 / 13) }}
-      icon={props.icon ? <Icon name={props.icon} size={28} color={palette().textMuted} /> : undefined}
+      titleStyle={{ ...textStyle("body"), fontWeight: "500", color: palette().text }}
+      descriptionStyle={textStyle("caption", { color: palette().textSecondary })}
+      icon={props.icon ? <Icon name={props.icon} size={space.xxl} color={palette().textMuted} /> : undefined}
       actions={<>
         <If when={props.actionLabel && props.onAction ? props.actionLabel : ""}>
           {label => <View style={{ marginTop: space.lg }}><Button label={label()} variant="secondary" size="sm"
@@ -721,13 +736,14 @@ export function InlineDeleteConfirm(props: InlineDeleteConfirmProps) {
 
 export type InputSize = SharedInputSize;
 export type TextFieldProps = Omit<SharedTextFieldProps, "compact" | "inputFont" | "clearLabel"> & {
-  surface?: ControlSurface;
+  surface?: ControlSurface | "filter";
   clearLabel?: string;
 };
 
 export function TextField(props: TextFieldProps) {
-  return <UiTheme.Provider value={controlAppearance(props.surface)}>
+  return <UiTheme.Provider value={props.surface === "filter" ? componentFilterAppearance() : controlAppearance(props.surface)}>
     <SharedTextField {...props} compact={compactLayout()} inputFont={inputFontSans()}
+      surfaceHeight={props.surface === "filter" && compactLayout() ? layout.phoneFieldHeight : undefined}
       clearLabel={props.clearLabel ?? tr("common.clear")} />
   </UiTheme.Provider>;
 }
@@ -736,13 +752,14 @@ export type InputBoxProps = TextFieldProps;
 export { TextField as InputBox };
 
 export type SearchFieldProps = Omit<SharedSearchInputProps, "compact" | "inputFont" | "searchLabel" | "searchPlaceholder" | "clearLabel"> & {
-  surface?: ControlSurface;
+  surface?: ControlSurface | "filter";
   clearLabel?: string;
 };
 
 export function SearchField(props: SearchFieldProps) {
-  return <UiTheme.Provider value={controlAppearance(props.surface)}>
+  return <UiTheme.Provider value={props.surface === "filter" ? componentFilterAppearance() : controlAppearance(props.surface)}>
     <SharedSearchInput {...props} compact={compactLayout()} inputFont={inputFontSans()}
+      surfaceHeight={props.surface === "filter" && compactLayout() ? layout.phoneFieldHeight : undefined}
       searchLabel={tr("common.search")} searchPlaceholder={tr("common.search") + "…"}
       clearLabel={props.clearLabel ?? tr("common.clearSearch")} />
   </UiTheme.Provider>;

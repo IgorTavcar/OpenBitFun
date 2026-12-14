@@ -98,6 +98,7 @@ default = []
 ts = ["dep:ts-rs"]
 models-dev = [
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "reqwest",
     "reqwest/rustls-no-provider",
     "reqwest/system-proxy",
@@ -108,7 +109,7 @@ models-dev = [
     "tokio/time",
     "windows",
 ]
-browser-control = ["anyhow", "openbitfun-services-core/process-runtime", "openbitfun-services-core/tls-provider", "dirs", "reqwest", "reqwest/json", "reqwest/rustls-no-provider", "thiserror", "tokio/rt", "tokio/time"]
+browser-control = ["anyhow", "openbitfun-services-core/process-runtime", "openbitfun-services-core/tls-provider", "openbitfun-services-core/tls-webpki-roots", "dirs", "reqwest", "reqwest/json", "reqwest/rustls-no-provider", "thiserror", "tokio/rt", "tokio/time"]
 deep-research = [
     "anyhow",
     "async-trait",
@@ -143,6 +144,7 @@ mcp = [
     "openbitfun-agent-tools/mcp-bridge",
     "openbitfun-services-core/process-runtime",
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "futures",
     "hex",
     "rand",
@@ -178,6 +180,7 @@ miniapp-runtime = [
     "openbitfun-product-domains/miniapp",
     "openbitfun-services-core/process-runtime",
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "dep:openbitfun-product-domains",
     "dirs",
     "reqwest",
@@ -196,6 +199,7 @@ miniapp-runtime = [
 account-identity = [
     "dep:openbitfun-product-domains",
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "openbitfun-services-core/credential-vault",
     "openbitfun-services-core/product-identity",
     "chrono", "dirs", "thiserror",
@@ -207,6 +211,7 @@ miniapp-market = [
     "account-identity",
     "dep:openbitfun-product-domains",
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "openbitfun-services-core/credential-vault",
     "openbitfun-services-core/product-identity",
     "chrono",
@@ -279,6 +284,7 @@ remote-connect = [
     "openbitfun-services-core/local-storage",
     "openbitfun-services-core/process-runtime",
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "openbitfun-runtime-ports/agent-api",
     "openbitfun-runtime-ports/remote-workspace-ports",
     "openbitfun-runtime-ports/workspace-ports",
@@ -383,6 +389,7 @@ review-platform = [
     "async-trait",
     "openbitfun-services-core/process-runtime",
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "chrono",
     "futures",
     "reqwest",
@@ -457,6 +464,7 @@ web-tools = [
     "async-trait",
     "openbitfun-runtime-ports/web-search-port",
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "chrono",
     "futures-util",
     "reqwest",
@@ -483,7 +491,7 @@ product-full = [
     "web-tools",
     "workspace-search",
 ]
-skillhub = ["openbitfun-services-core/tls-provider", "reqwest", "reqwest/json", "reqwest/query", "reqwest/rustls-no-provider", "reqwest/stream", "zip", "tempfile", "tokio/fs", "tokio/io-util"]
+skillhub = ["openbitfun-services-core/tls-provider", "openbitfun-services-core/tls-webpki-roots", "reqwest", "reqwest/json", "reqwest/query", "reqwest/rustls-no-provider", "reqwest/stream", "zip", "tempfile", "tokio/fs", "tokio/io-util"]
 ssh_config = ["dep:glob"]
 
 [dev-dependencies]

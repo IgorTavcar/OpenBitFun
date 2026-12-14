@@ -35,20 +35,19 @@ import {
 } from "../companionStore";
 import { PetCharacterGrid } from "../ui/companion";
 import { STATIC_MARKDOWN_OPTIONS, createMarkdownCodeActions, createMarkdownStyles } from "../ui/markdown";
+import { readChatCatalogForDevice } from "../modelStore";
+import { modelPickerCatalog } from "../ui/modelPickerCatalog";
 import { backendConnection, entryDeviceId, fleetActive, invokeCommand, windowShellId } from "../bridge";
 import { fleetDeviceById, fleetDevices, refreshFleetNavigator } from "../fleetStore";
 import { confirmBtwClose, setConfirmBtwClose } from "../btwStore";
 import { isCommandUnavailable } from "../hostCommands";
+import { externalBrowserAction, externalBrowserUnsupported } from "../browserControlStore";
 import { isDeviceOnThisMachine, isRemotePeerContext } from "../shared/deviceScope";
 import { isRemoteWorkspace } from "../shared/workspaceUtils";
 import { errorMessageOf } from "../shared/errorUtils";
+import { SnapshotColumns, SnapshotMetrics, SnapshotWorkspaceRow, UnidentifiedSnapshots } from "./SnapshotStorageView";
 import { ImageGenerationSettings } from "./ImageGenerationSettings";
-import {
-  fetchUsageActivity,
-  UsageActivityUnavailable,
-  type UsageActivityCell,
-  type UsageActivityView,
-} from "../usageActivity";
+import type { UsageActivityCell, UsageActivityView } from "../usageActivity";
 import { StateMark, deviceGlyphIcon, stateColor } from "../ui/fleet";
 import { CaptionDragStrip } from "../ui/titleBar";
 import { AccountDevicesPage } from "./AccountDevicesPage";
@@ -57,7 +56,7 @@ import { ExternalAppHooks, ExternalAppSkills, externalSkillRows, type ExternalAp
 import { ExternalAppBatchActions } from "./ExternalAppBatch";
 import { ExternalAppInstructions } from "./ExternalAppInstructions";
 import { ExternalResourceOverview, externalResourceCategoryLabel, matchesExternalResource,
-  type ExternalResourceCategory, type ExternalResourceDetail, type ExternalResourceStatus } from "./ExternalResourceOverview";
+  type ExternalResourceDetail, type ExternalResourceStatus } from "./ExternalResourceOverview";
 import { ExternalResourceDetails, ExternalResourceTable, ExternalResourceTableRow, ExternalResourceToolbar } from "./ExternalResourceTable";
 import { skillsCatalogContextKey, skillsError, skillsLoadedKey, skillsLoading } from "../skillsCatalogStore";
 import { ExternalAppPets, type ExternalPetCatalogSummary } from "./ExternalAppPets";
@@ -108,7 +107,6 @@ import {
   type ExternalCatalogKind,
   type ExternalCatalogItem,
 } from "../externalImportStore";
-import { TabGroup } from "../ui/TabGroup";
 import { ProductBrandIcon } from "../ui/ProductBrandIcon";
 import {
   INSIGHTS_DAY_OPTIONS,
@@ -117,6 +115,7 @@ import {
   cancelInsights,
   closeInsightsModal,
   generateInsightsReport,
+  insightsCancelling,
   insightsDays,
   insightsError,
   insightsGenerating,
@@ -149,6 +148,7 @@ import {
   acpNotice,
   acpProbing,
   acpProbes,
+  acpPresetStatus,
   acpRowStatus,
   availableAcpPresets,
   addAcpPreset,
@@ -197,7 +197,6 @@ import {
 } from "../fontPreferenceStore";
 import {
   formatBytes,
-  formatDate,
   formatBucket,
   formatCount,
   formatPercent,
@@ -288,7 +287,6 @@ import {
   discoverySearchQuery,
   draftTestOutcome,
   mergedDiscoveredOptions,
-  modelTestOutcomes,
   previewRequestUrl,
   remoteDiscoveredModels,
   remoteDiscoveryError,
@@ -311,6 +309,9 @@ import {
   defaultModelSaving,
   defaultModels,
   defaultModelsNotice,
+  defaultModelsLoaded,
+  defaultModelsReadError,
+  modelSettingsReadError,
   deleteModel,
   deleteProviderModels,
   isSelectableForCapability,
@@ -344,6 +345,7 @@ import {
   loadModelCatalog,
   modelSettingsLoaded,
   modelSettingsNotice,
+  modelTestOutcomes,
   normalizeModelFormat,
   openModelForm,
   saveModelDraft,
@@ -435,6 +437,7 @@ import {
   SETTINGS_SECTIONS,
   defaultForField,
   fieldDisplay,
+  loadBrowserChoices,
   fieldEmptyLabel,
   fieldHint,
   fieldLabel,
@@ -506,7 +509,6 @@ import {
   controlHeight,
   designControlColors,
   fontMono,
-  isLightAppearance,
   layout,
   palette,
   radii,
@@ -579,6 +581,7 @@ import {
   listRowHoverBg,
   pushToast,
   type SelectDropdownOption,
+  type SelectDropdownProps,
 } from "../ui/overlays";
 // wave22-p2: the external Chrome or Edge connect status.
 import { ExternalBrowserSection } from "../ui/externalBrowser";
@@ -608,6 +611,7 @@ import {
   computerUseState,
   computerUseStatus,
   loadComputerUseStatus,
+  resetComputerUse,
   openComputerUseSettings,
   requestComputerPermission,
   type ComputerPermissionRow,
@@ -668,18 +672,17 @@ import {
   type AuxPaneDisplayMode,
 } from "../state";
 import {
+  USAGE_CALENDAR_RANGE,
   USAGE_DISTRIBUTIONS,
   USAGE_RANGES,
   chooseUsageDistribution,
-  chooseUsageRange,
   loadUsage,
   setUsageEntryFilter,
   toggleUsageExpanded,
-  usageActivity,
-  usageActivityLoading,
-  usageActivityNotice,
   usageBuckets,
   usageCacheHitRate,
+  usageCalendar,
+  usageCalendarUnavailable,
   usageDistribution,
   usageEndpoints,
   usageEntryFilter,
@@ -834,14 +837,6 @@ export const SETTINGS_PAGE_GROUPS: readonly SettingsPageGroup[] = [
         keywords: ["openbitfun", "super agent", "cloud", "agent", "conversation", "超级代理", "云端"],
         anchors: [],
       },
-      {
-        id: "activity",
-        labelKey: "settings.page.activity",
-        descriptionKey: "settings.page.activityDesc",
-        icon: "activity",
-        keywords: ["activity", "heatmap", "tokens", "insights", "活跃", "热力图", "洞察", "统计"],
-        anchors: [],
-      },
     ],
   },
   {
@@ -932,11 +927,24 @@ export const SETTINGS_PAGE_GROUPS: readonly SettingsPageGroup[] = [
         labelKey: "settings.page.mcp",
         descriptionKey: "settings.page.mcpDesc",
         icon: "plug",
-        keywords: ["mcp", "server", "tools", "oauth", "acp", "external agent", "claude code", "codex", "gemini", "外部代理", "服务器", "工具"],
-        anchors: [
-          { id: "mcp", labelKey: "settings.page.mcp" },
-          { id: "acp", labelKey: "settings.page.externalAgents" },
-        ],
+        keywords: ["mcp", "server", "tools", "oauth", "服务器", "工具"],
+        anchors: [{ id: "mcp", labelKey: "settings.page.mcp" }],
+      },
+      {
+        id: "external-agents",
+        labelKey: "settings.page.externalAgents",
+        descriptionKey: "settings.page.externalAgentsDesc",
+        icon: "agent",
+        keywords: ["acp", "external agent", "claude code", "codex", "opencode", "外部代理", "外部智能体"],
+        anchors: [{ id: "acp", labelKey: "settings.page.externalAgents" }],
+      },
+      {
+        id: "external-import",
+        labelKey: "settings.page.externalImport",
+        descriptionKey: "settings.page.externalImportDesc",
+        icon: "download",
+        keywords: ["external import", "opencode", "claude code", "codex", "外部导入", "导入", "迁移"],
+        anchors: [],
       },
       {
         id: "web-search",
@@ -955,20 +963,15 @@ export const SETTINGS_PAGE_GROUPS: readonly SettingsPageGroup[] = [
         anchors: [{ id: "external-control", labelKey: "externalControl.title" }],
       },
       {
-        id: "external-import",
-        labelKey: "settings.page.externalImport",
-        descriptionKey: "settings.page.externalImportDesc",
-        icon: "download",
-        keywords: ["external import", "opencode", "claude code", "codex", "外部导入", "导入", "迁移"],
-        anchors: [],
-      },
-      {
         id: "usage",
         labelKey: "settings.page.usage",
         descriptionKey: "settings.page.usageDesc",
         icon: "bar-chart",
-        keywords: ["usage", "tokens", "cost", "statistics", "用量", "统计", "费用", "消耗"],
-        anchors: [],
+        keywords: ["usage", "tokens", "cost", "statistics", "heatmap", "用量", "统计", "费用", "消耗", "活跃", "热力图"],
+        anchors: [
+          { id: "activity", labelKey: "settings.usage.calendar" },
+          { id: "insights", labelKey: "settings.usage.insights" },
+        ],
       },
       {
         id: "storage",
@@ -1002,15 +1005,17 @@ export const SETTINGS_PAGE_GROUPS: readonly SettingsPageGroup[] = [
 
 /**
  * Page ids older callers (the agent's "open this screen", the search) still
- * name: automation lives on Execution and external agents on MCP servers now.
+ * name: automation lives on Execution.
  */
 const SETTINGS_PAGE_ALIASES: Partial<Record<SettingsPageId, { pageId: SettingsPageId; anchor: string }>> = {
   automation: { pageId: "execution", anchor: "quick-actions" },
-  "external-agents": { pageId: "mcp", anchor: "acp" },
+  activity: { pageId: "usage", anchor: "activity" },
 };
 
 /** The page an id draws on (an alias resolves to the page that hosts it). */
-export function resolveSettingsPage(id: SettingsPageId): SettingsPageId {
+export function resolveSettingsPage(id: SettingsPageId, anchor?: string): SettingsPageId {
+  // Preserve deep links from builds that embedded ACP in the MCP page.
+  if (id === "mcp" && anchor === "acp") return "external-agents";
   // wave23-E: Account › Super Agent is gated off (`productGates.ts`); a request for it opens Profile.
   if (id === "openbitfun" && !superAgentUi()) return "profile";
   return SETTINGS_PAGE_ALIASES[id]?.pageId ?? id;
@@ -1043,7 +1048,7 @@ export function settingsPageEntry(id: SettingsPageId): SettingsPageEntry {
 
 /** Whether a search destination is visible and its section can be revealed on this surface. */
 export function canOpenSettingsSearchTarget(id: SettingsPageId, anchor?: string): boolean {
-  const pageId = resolveSettingsPage(id);
+  const pageId = resolveSettingsPage(id, anchor);
   const page = ALL_SETTINGS_PAGES.find(entry => entry.id === pageId);
   if (!page || !settingsPageVisible(page)) return false;
   if (pageId === "storage" && !snapshotStorageAvailable()) return false;
@@ -1212,7 +1217,7 @@ function useDeviceScopedLoad(sectionKey: string, ensureInitial: () => void, relo
  */
 export function requestSettingsPage(requested: SettingsPageId, requestedAnchor?: string, clearSearch = false): void {
   const alias = SETTINGS_PAGE_ALIASES[requested];
-  const pageId = resolveSettingsPage(requested);
+  const pageId = resolveSettingsPage(requested, requestedAnchor);
   const anchor = requestedAnchor ?? alias?.anchor;
   if (pageId === selectedSettingsPage()) {
     if (anchor && poolDraftDirty()) {
@@ -1302,7 +1307,7 @@ function applyPendingNavigation(pending: PendingSettingsNavigation): void {
     case "device-page":
       batch(() => {
         if (pending.deviceId && pending.deviceId !== deviceContext()) applyDeviceScope(pending.deviceId);
-        goToSettingsPage(resolveSettingsPage(pending.pageId), pending.anchor, true);
+        goToSettingsPage(resolveSettingsPage(pending.pageId, pending.anchor), pending.anchor ?? SETTINGS_PAGE_ALIASES[pending.pageId]?.anchor, true);
         navigateScene("settings");
       });
       break;
@@ -1448,6 +1453,7 @@ const USAGE_RANGE_KEYS: Record<string, MessageKey> = {
   today: "settings.usage.rangeToday",
   thisWeek: "settings.usage.rangeWeek",
   thisMonth: "settings.usage.rangeMonth",
+  [USAGE_CALENDAR_RANGE]: "settings.usage.lastSixMonths",
   all: "settings.usage.rangeAll",
 };
 
@@ -1778,14 +1784,12 @@ function RowValue(props: { text: string }) {
   );
 }
 
-/** The inset grouped list surface: radius 12, panelRaised, one hairline, no shadow. */
+/** Phone settings use the same quiet groups as the resource pages. */
 function insetGroupStyle(padding = 0) {
   return {
     borderRadius: radii.lg,
     borderCurve: "continuous" as const,
-    borderWidth: 1,
-    borderColor: palette().borderSubtle,
-    backgroundColor: palette().panelRaised,
+    backgroundColor: palette().surfaceSubtle,
     padding,
     overflow: "hidden" as const,
     minWidth: 0,
@@ -1832,7 +1836,7 @@ function SettingsSection(props: {
 }) {
   return (
     <ConfigSection title={repeatsPageTitle(props.title) ? "" : props.title}
-      subtitle={props.subtitle} extra={props.extra} bodyPadding={props.bodyPadding ?? space.lg}
+      subtitle={props.subtitle} extra={props.extra} bodyPadding={props.bodyPadding ?? space.lg} fieldSurface="ambient"
       flush={props.flush}
       notice={<SectionNoticeBanner notice={props.notice ?? ""} onDismiss={props.onDismissNotice} />}>
       {props.children}
@@ -1931,11 +1935,12 @@ function ChoiceControl(props: { spec: FieldSpec; disabled?: boolean }) {
   );
 }
 
-/**
- * A configured-model field: follow (null), the two roles, or one of the
- * enabled chat models by `name · model`. An id the host no longer configures is
- * kept visible as such instead of reading as "follow".
- */
+/** One trigger, keyboard/search behavior and placement for settings model pickers. */
+function SettingsModelSelect(props: SelectDropdownProps) {
+  return <SelectDropdown {...props} size="sm" fullWidth align="end"
+    searchable={props.options.length > 8} placeholder={tr("settings.defaultModels.choose")} />;
+}
+
 function ModelChoiceControl(props: { spec: FieldSpec; disabled?: boolean }) {
   const spec = props.spec;
   const current = (): string => {
@@ -1970,17 +1975,13 @@ function ModelChoiceControl(props: { spec: FieldSpec; disabled?: boolean }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, width: "100%", minWidth: 0 }}>
       <FieldStatus saving={fieldSaving(spec)} saved={fieldJustSaved(spec.id)} />
-      <SelectDropdown
-        size="sm"
+      <SettingsModelSelect
         value={current()}
         options={options()}
-        searchable={options().length > 8}
         testID={spec.id}
         accessibilityLabel={fieldLabel(spec)}
         accessibilityDescription={fieldHint(spec)}
         disabled={props.disabled || fieldSaving(spec)}
-        fullWidth
-        align="end"
         onChange={value => void writeField(spec, value || null)}
       />
     </View>
@@ -2030,9 +2031,9 @@ function ModelTargetChoiceControl(props: { spec: FieldSpec; disabled?: boolean }
   };
   return <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, width: "100%", minWidth: 0 }}>
     <FieldStatus saving={fieldSaving(spec)} saved={fieldJustSaved(spec.id)} />
-    <SelectDropdown size="sm" value={value()} options={options()} searchable={options().length > 8}
+    <SettingsModelSelect value={value()} options={options()}
       testID={spec.id} accessibilityLabel={fieldLabel(spec)} disabled={props.disabled || fieldSaving(spec) || !selected()}
-      fullWidth align="end" onChange={select} />
+      onChange={select} />
   </View>;
 }
 
@@ -3611,6 +3612,10 @@ function McpPageActions() {
   const menuOpen = signal(false);
   const anchor = signal<ViewRef | null>(null);
   return <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+    <If when={mcpAvailable() === true}>
+      <Button label={tr("settings.mcp.json")} variant="ghost" size="sm" leadingIcon="file-code"
+        accessibilityLabel="mcp-json-toggle" disabled={Boolean(mcpBusy())} onPress={openMcpJson} />
+    </If>
     <If when={mcpDocument()}>
       <Button label={tr("settings.mcp.addServer")} variant="primary" size="sm" leadingIcon="plus"
         accessibilityLabel="mcp-add" disabled={Boolean(mcpBusy())} onPress={() => openMcpDraft()} />
@@ -3641,7 +3646,9 @@ function McpSection() {
     mcpAvailable() === null || (mcpLoading() && mcpServerRows().length === 0 && !mcpDocumentLoaded());
   return (
     <View>
-      <View style={{ gap: space.md }}>
+      <ConfigSection flush title={mcpServerRows().length > 0
+        ? tr("settings.mcp.serverCount", { count: formatCount(mcpServerRows().length) })
+        : tr("settings.mcp.configured")} subtitle={tr("settings.mcp.subtitle")} extra={<McpPageActions />}>
         <If when={mcpNotice()}>
           {notice => (
             <FloatingNotice tone="info" message={localizeHostError(notice())} />
@@ -3675,17 +3682,8 @@ function McpSection() {
           </View>
         </If>
 
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-          <If when={mcpAvailable() === true && !mcpIsInitialLoading() && (!mcpListError() || mcpServerRows().length > 0)}>
-            <Text style={textStyle("caption", { tabular: true })}>
-              {tr("settings.mcp.serverCount", { count: formatCount(mcpServerRows().length) })}
-            </Text>
-          </If>
-          <Button label={tr("settings.mcp.json")} variant="ghost" size="sm" leadingIcon="file-code"
-            accessibilityLabel="mcp-json-toggle" style={{ marginLeft: "auto" }} onPress={openMcpJson} />
-        </View>
         <McpServerList />
-        <If when={mcpServerRows().length === 0 && mcpAvailable() === true && !mcpLoading() && !mcpListError()}>
+        <If when={mcpServerRows().length === 0 && mcpAvailable() === true && mcpDocumentUsable() && !mcpLoading() && !mcpListError()}>
           <SettingsEmptyState icon="plug" message={tr("settings.mcp.noServers")} />
         </If>
         <If when={mcpBusy()}>
@@ -3697,7 +3695,7 @@ function McpSection() {
             </View>
           )}
         </If>
-      </View>
+      </ConfigSection>
       <McpJsonEditor onClose={() => requestSettingsTransition({ kind: "mcp-list" })}
         onReload={() => requestSettingsTransition({ kind: "mcp-reload" })} onSave={() => void commitMcpJson()} />
 
@@ -3984,181 +3982,172 @@ function AcpSection() {
   cleanup(closeAcpJson);
   return (
     <If when={acpSupported() !== false}>
-      <SettingsSection
-        flush={true}
-        title={tr("settings.acp.title")}
-        subtitle={tr("settings.acp.subtitle")}
-        extra={
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-            <If when={acpProbing()}>
-              <Spinner size={13} color={palette().accent} />
-            </If>
-            <Button
-              label={tr("settings.mcp.json")}
-              variant="ghost"
-              size="sm"
-              accessibilityLabel="acp-json-toggle"
-              onPress={() => void openAcpJson()}
-            />
-            <IconButton
-              icon="refresh"
-              size="sm"
-              tooltip={acpProbing() ? tr("settings.acp.probing") : tr("settings.acp.reload")}
-              accessibilityLabel="acp-reload"
-              onPress={() => {
-                void loadAcpClients();
-                void probeAcpClients(true);
-              }}
-            />
-          </View>
-        }
-      >
-        <View>
-          <If when={acpNotice()}>
-            {notice => (
-              <FloatingNotice tone="info" message={localizeHostError(notice())} />
-            )}
-          </If>
-
-          <If when={acpListError()}>
-            {message => <FloatingNotice tone="danger" message={localizeHostError(message())} />}
-          </If>
-          <If when={acpSupported() === true && !acpListError() && acpClients().length === 0}>
-            <SettingsEmptyState icon="agent" message={tr("settings.acp.empty")} />
-          </If>
-          <Each of={acpClients()} key={client => client.id}>
-            {(client, index) => (
-              <View
-                style={{
-                  ...configInlineRowStyle,
-                  flexWrap: "wrap",
-                  gap: space.md,
-                  paddingHorizontal: SETTINGS_ROW_INSET,
-                  paddingVertical: space.md,
-                  minHeight: SETTINGS_ROW_MIN,
-                  position: "relative",
-                  ...paintTransition(MOTION_DURATION.fast),
+      <View style={{ gap: layout.sectionGap }}>
+        <SettingsSection
+          flush={true}
+          title={tr("settings.acp.title")}
+          subtitle={tr("settings.acp.subtitle")}
+          extra={
+            <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+              <If when={acpProbing()}>
+                <Spinner size={13} color={palette().accent} />
+              </If>
+              <Button
+                label={tr("settings.mcp.json")}
+                variant="ghost"
+                size="sm"
+                leadingIcon="file-code"
+                disabled={Boolean(acpBusy()) || acpSupported() !== true}
+                accessibilityLabel="acp-json-toggle"
+                onPress={() => void openAcpJson()}
+              />
+              <IconButton
+                icon="refresh"
+                size="sm"
+                tooltip={acpProbing() ? tr("settings.acp.probing") : tr("settings.acp.reload")}
+                disabled={Boolean(acpBusy()) || acpProbing()}
+                accessibilityLabel="acp-reload"
+                onPress={() => {
+                  void loadAcpClients();
+                  void probeAcpClients(true);
                 }}
-                hoverStyle={{ backgroundColor: palette().surfaceSubtle }}
-              >
-                <If when={index() !== 0}>
-                  <RowSeparator edge="top" />
-                </If>
-                <If when={client().status === "running" || client().status === "starting"}>
-                  <View style={{ alignSelf: "flex-start", height: settingsRowLabelLineHeight(), justifyContent: "center" }}>
-                    <StateMark state="working" size={12} />
-                  </View>
-                </If>
-                <View style={{ flex: 1, minWidth: 180, gap: space.hair }}>
-                  <Text
-                    style={{
-                      ...textStyle("body"),
-                      fontWeight: "500",
-                      numberOfLines: 1,
-                      textOverflow: "ellipsis",
-                    }}
-                  >
-                    {`${client().name} · ${client().id}`}
-                  </Text>
-                  <Text
-                    style={{
-                      ...textStyle("mono", { color: palette().textMuted }),
-                      numberOfLines: 1,
-                      textOverflow: "ellipsis-middle",
-                    }}
-                  >
-                    {`${[client().command, ...client().args].filter(Boolean).join(" ") || tr("settings.acp.noCommand")} · ${acpRowStatus(client())}`}
-                  </Text>
-                  <If when={acpProbes()[client().id] && !acpProbes()[client().id].runnable}>
-                    <Text style={textStyle("caption", { color: stateColor("needs_you") })}>
-                      {acpProbes()[client().id].notes.join(" · ")}
-                    </Text>
-                  </If>
-                </View>
-                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", flexShrink: 1, minWidth: 0, gap: space.sm }}>
-                  <Text style={textStyle("caption", { color: palette().textSecondary })}>
-                    {client().enabled ? tr("common.enabled").toLowerCase() : tr("common.disabled").toLowerCase()}
-                  </Text>
-                  <SelectDropdown
-                    size="sm"
-                    value={client().permissionMode || "ask"}
-                    options={ACP_PERMISSION_MODES.map(mode => ({
-                      value: mode,
-                      label: mode === "allow_once" ? tr("settings.acp.permissionAllowOnce")
-                        : mode === "reject_once" ? tr("settings.acp.permissionRejectOnce") : tr("settings.acp.permissionAsk"),
-                      accessibilityLabel: `acp-permission-${client().id}-${mode}`,
-                    }))}
-                    accessibilityLabel={`acp-permission-${client().id}`}
-                    disabled={acpBusy() === client().id}
-                    minWidth={settingsCompact() ? 140 : 180}
-                    align="end"
-                    onChange={mode => void setAcpPermissionMode(client().id, mode)}
-                  />
+              />
+            </View>
+          }
+        >
+          <View>
+            <If when={acpNotice()}>
+              {notice => (
+                <FloatingNotice tone="info" message={localizeHostError(notice())} />
+              )}
+            </If>
+
+            <If when={acpListError()}>
+              {message => <FloatingNotice tone="danger" message={localizeHostError(message())} />}
+            </If>
+            <If when={acpSupported() === null && !acpListError()}><SettingsLoadingLine /></If>
+            <If when={acpSupported() === true && !acpListError() && acpClients().length === 0}>
+              <SettingsEmptyState icon="agent" message={tr(availableAcpPresets().length > 0
+                ? "settings.acp.empty" : "settings.acp.emptyCustom")} />
+            </If>
+            <Each of={acpClients()} key={client => client.id}>
+              {(client, index) => (
+                <ConfigRow
+                  label={client().name || client().id}
+                  description={acpRowStatus(client())}
+                  labelTrailing={
+                    <>
+                      <StateMark state={client().status === "running" || client().status === "starting" ? "working"
+                        : acpProbes()[client().id]?.runnable === false ? "needs_you" : "idle"} size={12} />
+                      <If when={!client().enabled && acpProbes()[client().id]?.runnable === false}>
+                        <Text style={textStyle("caption")}>{tr("common.disabled")}</Text>
+                      </If>
+                    </>
+                  }
+                  topDivider={index() !== 0}
+                  divider={false}
+                  padding={space.md}
+                  controlStyle={{
+                    justifyContent: settingsCompact() ? "flex-start" : "flex-end",
+                    gap: space.sm,
+                  }}
+                >
                   <If when={client().status === "running" || client().status === "starting"}>
-                    <Button
-                      label={tr("common.stop")}
-                      variant="secondary"
-                      size="sm"
-                      accessibilityLabel={`acp-stop-${client().id}`}
-                      onPress={() => void stopAcpClient(client().id)}
-                    />
+                    <Button label={tr("common.stop")} variant="outline" size="sm" pill={false}
+                      testID={`acp-stop-${client().id}`} disabled={Boolean(acpBusy())}
+                      onPress={() => void stopAcpClient(client().id)} />
                   </If>
                   <If when={acpProbes()[client().id]?.cliInstallable && !acpProbes()[client().id]?.tool?.installed}>
-                    <Button
-                      label={
-                        acpBusy() === client().id
-                          ? tr("common.installing")
-                          : tr("settings.acp.installCli")
-                      }
-                      variant="secondary"
-                      size="sm"
-                      accessibilityLabel={`acp-install-${client().id}`}
-                      onPress={() => void installAcpClient(client().id)}
-                    />
+                    <Button label={acpBusy() === client().id ? tr("common.installing") : tr("settings.acp.installCli")}
+                      variant="outline" size="sm" pill={false}
+                      testID={`acp-install-${client().id}`} disabled={Boolean(acpBusy())}
+                      onPress={() => void installAcpClient(client().id)} />
                   </If>
                   <If when={acpProbes()[client().id]?.adapter?.installed === false}>
-                    <Button label={tr("settings.acp.downloadAdapter")} size="sm" variant="secondary"
-                      disabled={!!acpBusy()} onPress={() => void downloadAcpAdapter(client().id)} />
+                    <Button label={tr("settings.acp.downloadAdapter")} variant="outline" size="sm" pill={false}
+                      testID={`acp-download-${client().id}`} disabled={Boolean(acpBusy())}
+                      onPress={() => void downloadAcpAdapter(client().id)} />
                   </If>
-                </View>
-              </View>
-            )}
-          </Each>
-          <If when={acpSupported() === true && !acpListError() && availableAcpPresets().length > 0}>
-            <View style={{ paddingHorizontal: SETTINGS_ROW_INSET, paddingVertical: space.md, gap: space.sm }}>
-              <Text style={textStyle("caption")}>{tr("settings.acp.availablePresets")}</Text>
-              <Each of={availableAcpPresets()} key={preset => preset.id}>
-                {preset => (
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-                    <Text style={{ ...textStyle("body"), flex: 1 }}>{preset().presetName}</Text>
-                    <Button label={tr("common.add")} size="sm" variant="secondary" disabled={!!acpBusy()}
-                      accessibilityLabel={"acp-add-" + preset().id} onPress={() => void addAcpPreset(preset().id)} />
+                  <View
+                    tooltip={tr("settings.acp.permissions")}
+                    style={{
+                      width: settingsCompact() ? undefined : textSize(176),
+                      flexGrow: settingsCompact() ? 1 : 0,
+                      flexShrink: 0,
+                      minWidth: settingsCompact() ? textSize(160) : 0,
+                    }}
+                  >
+                    <SelectDropdown size="sm" fullWidth
+                      value={client().permissionMode || "ask"}
+                      options={ACP_PERMISSION_MODES.map(mode => ({
+                        value: mode,
+                        label: mode === "allow_once" ? tr("settings.acp.permissionAllowOnce")
+                          : mode === "reject_once" ? tr("settings.acp.permissionRejectOnce") : tr("settings.acp.permissionAsk"),
+                        accessibilityLabel: `acp-permission-${client().id}-${mode}`,
+                      }))}
+                      testID={`acp-permission-${client().id}`}
+                      accessibilityLabel={`${client().name || client().id} · ${tr("settings.acp.permissions")}`}
+                      disabled={Boolean(acpBusy())}
+                      align="end"
+                      onChange={mode => void setAcpPermissionMode(client().id, mode)}
+                    />
                   </View>
+                </ConfigRow>
+              )}
+            </Each>
+          </View>
+        </SettingsSection>
+
+        <If when={acpSupported() === true && !acpListError() && availableAcpPresets().length > 0}>
+          <SettingsSection flush={true} title={tr("settings.acp.availablePresets")}>
+            <View>
+              <Each of={availableAcpPresets()} key={preset => preset.id}>
+                {(preset, index) => (
+                  <ConfigRow
+                    label={preset().presetName}
+                    description={acpPresetStatus(preset()) || undefined}
+                    topDivider={index() !== 0}
+                    divider={false}
+                    padding={space.md}
+                    wrap={false}
+                  >
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      pill={false}
+                      leadingIcon="plus"
+                      label={tr("common.add")}
+                      testID={`acp-add-preset-${preset().id}`}
+                      accessibilityLabel={`${tr("common.add")} ${preset().presetName}`}
+                      disabled={Boolean(acpBusy()) || acpProbing()}
+                      loading={acpBusy() === preset().id}
+                      onPress={() => void addAcpPreset(preset().id)}
+                    />
+                  </ConfigRow>
                 )}
               </Each>
             </View>
-          </If>
-        </View>
+          </SettingsSection>
+        </If>
+      </View>
 
-        <JsonConfigDialog open={acpJsonOpen()} ready={acpJsonReady()} dirty={acpJsonDirty()} saving={acpJsonSaving()}
-          title={tr("settings.acp.jsonTitle")} subtitle={tr("settings.acp.jsonSubtitle")}
-          dialogLabel="acp-json-modal" inputLabel="acp-json"
-          status={acpJsonDirty() ? tr("settings.acp.unsavedChanges")
-            : acpJsonReady() ? tr("settings.acp.loaded") : acpJsonNotice() ? "" : tr("common.loading")}
-          value={acpJsonText()} readOnly={acpJsonSaving()} canSave={canSaveAcpJson()}
-          cancelLabel={tr("common.discard")} cancelAccessibilityLabel="acp-json-discard" saveAccessibilityLabel="acp-json-save"
-          onChange={editAcpJson} onClose={() => requestSettingsTransition({ kind: "acp-close" })}
-          onCancel={closeAcpJson} onSave={() => void saveAcpJson()}>
-          <If when={acpJsonNotice()}>
-            {notice => <FloatingNotice tone="danger" message={localizeHostError(notice())} />}
-          </If>
-        </JsonConfigDialog>
-      </SettingsSection>
+      <JsonConfigDialog open={acpJsonOpen()} ready={acpJsonReady()} dirty={acpJsonDirty()} saving={acpJsonSaving()}
+        title={tr("settings.acp.jsonTitle")} subtitle={tr("settings.acp.jsonSubtitle")}
+        dialogLabel="acp-json-modal" inputLabel="acp-json"
+        status={acpJsonDirty() ? tr("settings.acp.unsavedChanges")
+          : acpJsonReady() ? tr("settings.acp.loaded") : acpJsonNotice() ? "" : tr("common.loading")}
+        value={acpJsonText()} readOnly={acpJsonSaving()} canSave={canSaveAcpJson()}
+        cancelLabel={tr("common.discard")} cancelAccessibilityLabel="acp-json-discard" saveAccessibilityLabel="acp-json-save"
+        onChange={editAcpJson} onClose={() => requestSettingsTransition({ kind: "acp-close" })}
+        onCancel={closeAcpJson} onSave={() => void saveAcpJson()}>
+        <If when={acpJsonNotice()}>
+          {notice => <FloatingNotice tone="danger" message={localizeHostError(notice())} />}
+        </If>
+      </JsonConfigDialog>
     </If>
   );
 }
 
-const TREND_BUCKETS = 90;
 interface UsageTrendPlotRow {
   bucket: string;
   shortLabel: string;
@@ -4170,28 +4159,245 @@ interface UsageTrendPlotRow {
 
 const trendBars = computed<UsageTrendPlotRow[]>(() => {
   const hourly = usageGranularity() === "hour";
-  return usageBuckets()
-    .slice(-TREND_BUCKETS)
-    .map(bucket => {
-      const formatted = formatBucket(bucket.bucket, hourly);
-      const shortLabel = hourly
-        ? formatted.split(" ").pop() || formatted
-        : formatted.replace(/^\d{4}-/, "");
-      return {
-        bucket: bucket.bucket,
-        shortLabel,
-        inputTokens: bucket.inputTokens,
-        outputTokens: bucket.outputTokens,
-        cachedTokens: bucket.cachedTokens,
-        totalTokens: bucket.inputTokens + bucket.outputTokens,
-      };
-    });
+  return usageBuckets().map(bucket => {
+    const formatted = formatBucket(bucket.bucket, hourly);
+    const shortLabel = hourly
+      ? formatted.split(" ").pop() || formatted
+      : formatted.replace(/^\d{4}-/, "");
+    return {
+      bucket: bucket.bucket,
+      shortLabel,
+      inputTokens: bucket.inputTokens,
+      outputTokens: bucket.outputTokens,
+      cachedTokens: bucket.cachedTokens,
+      totalTokens: bucket.inputTokens + bucket.outputTokens,
+    };
+  });
 });
 
-function activityTotal(): string {
-  const activity = usageActivity();
-  if (!activity) return "";
-  return formatTokens(activity.totalTokens);
+function UsagePeriodControls() {
+  return <View style={{ ...configInlineRowStyle, gap: space.sm, marginLeft: "auto" }}>
+    <SelectDropdown
+      size="sm"
+      align="end"
+      testID="usage-range-select"
+      accessibilityLabel={tr("settings.usage.rangeLabel")}
+      value={usageRange()}
+      disabled={usageUnsupported()}
+      options={USAGE_RANGES.map(range => ({
+        value: range.value,
+        label: USAGE_RANGE_KEYS[range.value] ? tr(USAGE_RANGE_KEYS[range.value]) : range.label,
+        accessibilityLabel: `usage-range-${range.value}`,
+      }))}
+      onChange={value => {
+        if (value !== usageRange()) void loadUsage(value);
+        if (activeSettingsAnchor() === "activity") activeSettingsAnchor.set(null);
+      }}
+    />
+    <IconButton icon="refresh" size="sm" tooltip={tr("settings.usage.reload")}
+      accessibilityLabel="usage-reload" disabled={usageLoading()} onPress={() => void loadUsage()} />
+  </View>;
+}
+
+function UsageTrend() {
+  const hoveredUsageTrendIdx = signal<number | null>(null);
+  effect(() => {
+    usageBuckets();
+    hoveredUsageTrendIdx.set(null);
+  });
+  const hourly = (): boolean => usageGranularity() === "hour";
+  const hoveredTrendRow = (): UsageTrendPlotRow | null => {
+    const idx = hoveredUsageTrendIdx();
+    if (idx === null) return null;
+    return trendBars()[idx] ?? null;
+  };
+  return <View style={{ minWidth: 0, gap: space.sm }} accessibilityLabel="usage-trend">
+    <View style={{ ...configInlineRowStyle, justifyContent: "space-between", gap: space.sm, flexWrap: "wrap" }}>
+      <Text style={textStyle("caption")}>{tr(hourly() ? "settings.usage.trendHourly" : "settings.usage.trendDaily")}</Text>
+      <If
+        when={hoveredTrendRow()}
+        else={
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+              <View
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: radii.xs,
+                  backgroundColor: palette().accent,
+                }}
+              />
+              <Text style={textStyle("micro")}>{tr("settings.usage.output")}</Text>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+              <View
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: radii.xs,
+                  backgroundColor: palette().accentBorder,
+                }}
+              />
+              <Text style={textStyle("micro")}>{tr("settings.usage.input")}</Text>
+            </View>
+          </View>
+        }
+      >
+        {row => (
+          <Text
+            style={{
+              ...textStyle("caption", { color: palette().text, tabular: true }),
+              fontWeight: "600",
+            }}
+          >
+            {tr("settings.usage.trendHover", {
+              bucket: formatBucket(row().bucket, hourly()),
+              input: formatTokens(row().inputTokens) || "0",
+              output: formatTokens(row().outputTokens) || "0",
+              total: formatTokens(row().totalTokens) || "0",
+            })}
+          </Text>
+        )}
+      </If>
+    </View>
+    <View style={{ paddingLeft: 48, paddingRight: space.sm, paddingTop: space.sm, paddingBottom: space.xl }}>
+      <Plot<UsageTrendPlotRow>
+        data={trendBars()}
+        xScale={{
+          type: "band",
+          paddingInner: 0.38,
+          paddingOuter: 0.14,
+          maxBandWidth: 40,
+        }}
+        yScale={{
+          type: "linear",
+          domain: trendBars().some(b => b.totalTokens > 0) ? undefined : [0, 1],
+        }}
+        crossLineStyle={{
+          backgroundColor: palette().surfaceSubtle,
+          borderRadius: radii.xs,
+        }}
+        accessibilityLabel="usage-trend-chart"
+        onHoverChange={event => hoveredUsageTrendIdx.set(event.index)}
+        style={{ width: "100%", height: 140 }}
+      >
+        <Grid
+          ticks={4}
+          style={{
+            stroke: palette().borderSubtle,
+            strokeWidth: 1,
+            strokeDasharray: "3 3",
+          }}
+        />
+        <PlotAxis
+          placement="left"
+          ticks={4}
+          format={value => (value <= 0 ? "0" : formatTokens(value))}
+          labelStyle={{
+            ...textStyle("micro", { tabular: true }),
+            paddingRight: space.sm,
+          }}
+        />
+        <PlotAxis
+          placement="bottom"
+          ticks={Math.min(settingsCompact() ? 3 : 6, Math.max(1, trendBars().length))}
+          format={value => {
+            const row = trendBars()[Math.round(value)];
+            return row ? row.shortLabel : "";
+          }}
+          labelStyle={{
+            ...textStyle("micro", { tabular: true }),
+            paddingTop: space.sm,
+          }}
+        />
+        <Bar
+          stack="tokens"
+          value="inputTokens"
+          cornerRadii={{ bottomLeft: radii.xs, bottomRight: radii.xs }}
+          inactiveOpacity={0.42}
+          style={{ fill: palette().accentBorder }}
+        />
+        <Bar
+          stack="tokens"
+          value="outputTokens"
+          cornerRadii={{ topLeft: radii.xs, topRight: radii.xs }}
+          inactiveOpacity={0.42}
+          style={{ fill: palette().accent }}
+        />
+      </Plot>
+    </View>
+  </View>;
+}
+
+function UsageSummaryMetric(props: { testID: string; label: string; value: string }) {
+  return <View testID={props.testID} style={{ minWidth: 0, flexGrow: 1, flexBasis: settingsCompact() ? "45%" : "21%", gap: space.xs }}>
+    <Text style={textStyle("caption", { color: palette().textSecondary })}>{props.label}</Text>
+    <Text style={textStyle("sectionTitle", { tabular: true })}>{props.value}</Text>
+  </View>;
+}
+
+function UsageSummary() {
+  const totals = usageTotals;
+  const calendar = usageCalendar;
+  return <View style={{ gap: space.lg, padding: SETTINGS_ROW_INSET }}>
+    <View accessibilityLabel="settings-activity-summary" style={{
+      flexDirection: "row", flexWrap: "wrap", gap: space.md,
+    }}>
+      <UsageSummaryMetric testID="usage-total-tokens" label={tr("settings.usage.total")}
+        value={formatTokens(totals()?.tokens ?? calendar()?.totalTokens ?? 0)} />
+      <If when={totals()}>
+        {stats => <>
+          <UsageSummaryMetric testID="usage-input-tokens" label={tr("settings.usage.inputTokens")} value={formatTokens(stats().inputTokens)} />
+          <UsageSummaryMetric testID="usage-output-tokens" label={tr("settings.usage.outputTokens")} value={formatTokens(stats().outputTokens)} />
+          <UsageSummaryMetric testID="usage-requests" label={tr("settings.usage.requests")} value={formatCount(stats().requests)} />
+        </>}
+      </If>
+      <If when={totals() ? null : calendar()}>
+        {grid => <UsageSummaryMetric testID="usage-active-days" label={tr("settings.activity.activeDays")} value={formatCount(grid().activeDays)} />}
+      </If>
+    </View>
+    <If when={totals() && (totals()!.failedRequests > 0 || totals()!.unknownRequests > 0)}>
+      <Text style={textStyle("caption")}>{tr("settings.usage.failedUnknown", {
+        failed: formatCount(totals()!.failedRequests), unknown: formatCount(totals()!.unknownRequests),
+      })}</Text>
+    </If>
+    <If when={calendar()} else={<If when={trendBars().length > 0}><UsageTrend /></If>}>
+      {grid => <ActivityCalendar activity={grid()} />}
+    </If>
+  </View>;
+}
+
+function ActivityCalendar(props: { activity: UsageActivityView }) {
+  const day = signal<UsageActivityCell | null>(null);
+  effect(() => {
+    props.activity;
+    day.set(null);
+  });
+  const span = () => props.activity.startDate && props.activity.endDate
+    ? `${props.activity.startDate} – ${props.activity.endDate}` : tr("settings.usage.lastSixMonths");
+  return (
+    <View style={{ gap: space.sm }}>
+      <View style={{ ...configInlineRowStyle, flexWrap: "wrap", justifyContent: "space-between", gap: space.sm }}>
+        <Text style={textStyle("caption")}>{tr("settings.usage.calendar")}</Text>
+        <If when={usageTotals()}>
+          <Text style={textStyle("caption", { tabular: true })}>{tr("settings.usage.activeDayCount", { count: formatCount(props.activity.activeDays) })}</Text>
+        </If>
+      </View>
+      <UsageCalendar compact activity={props.activity} label="usage-activity-heatmap" onHoverDay={day.set} />
+      <View style={{ ...configInlineRowStyle, flexWrap: "wrap", justifyContent: "space-between", gap: space.sm }}>
+        <Text tooltip={props.activity.timeZone ? tr("settings.usage.activityPeriod", { zone: props.activity.timeZone }) : undefined}
+          style={textStyle("caption", { color: day() ? palette().text : palette().textSecondary, tabular: true })}>
+          {day() ? tr("settings.usage.dayTokens", { date: day()!.key, tokens: formatCount(day()!.tokens) }) : span()}
+        </Text>
+        <UiTheme.Provider value={componentAppearance()}>
+          <CalendarHeatmapLegend compact colors={usageCalendarColors(true)} start={tr("common.less")} end={tr("common.more")} />
+        </UiTheme.Provider>
+      </View>
+      <If when={!usageTotals()}>
+        <Text style={textStyle("caption")}>{tr("settings.usage.calendarOnly")}</Text>
+      </If>
+    </View>
+  );
 }
 
 function UsageMetricRow(props: { testID: string; label: string; value: string; description?: string; first?: boolean }) {
@@ -4202,7 +4408,7 @@ function UsageMetricRow(props: { testID: string; label: string; value: string; d
   );
 }
 
-function UsageLoadingLine() {
+function SettingsLoadingLine() {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, padding: SETTINGS_ROW_INSET }}>
       <Spinner size={12} color={palette().textMuted} />
@@ -4215,151 +4421,48 @@ function UsageSection() {
   effect(() => {
     deviceContext();
     backendConnection();
-    untracked(() => void loadUsage());
+    const calendarLink = activeSettingsAnchor() === "activity";
+    untracked(() => void loadUsage(calendarLink ? USAGE_CALENDAR_RANGE : usageRange()));
   });
-  const hoveredActivityDay = signal<UsageActivityCell | null>(null);
-  const hoveredUsageTrendIdx = signal<number | null>(null);
-  effect(() => {
-    usageActivity();
-    hoveredActivityDay.set(null);
-  });
-  effect(() => {
-    usageBuckets();
-    hoveredUsageTrendIdx.set(null);
-  });
-  const hourly = (): boolean => usageGranularity() === "hour";
   const hasUsage = () => (usageTotals()?.requests ?? 0) > 0;
-  const hoveredTrendRow = (): UsageTrendPlotRow | null => {
-    const idx = hoveredUsageTrendIdx();
-    if (idx === null) return null;
-    return trendBars()[idx] ?? null;
-  };
+  const hourly = () => usageGranularity() === "hour";
+  const details = signal(false);
+  const showFilter = () => usageVisibleRows().hidden || Boolean(usageEntryFilter());
   const distributionPeak = (): number =>
     usageVisibleRows().rows.reduce((max, row) => Math.max(max, row.tokens), 0);
-  const activitySpan = () => {
-    const activity = usageActivity();
-    return activity?.startDate && activity.endDate
-      ? activity.startDate + " – " + activity.endDate
-      : tr("settings.usage.lastSixMonths");
-  };
-
   return (
     <View style={{ gap: layout.sectionGap }}>
-      <If when={usageActivityLoading() || usageActivity() || (!usageUnsupported() && usageActivityNotice())}>
-        <ConfigSection
-          title={tr("settings.usage.activityHeading", { span: activitySpan() })}
-          bodyPadding={space.lg}
-          bodyStyle={{ gap: space.md }}
-          extra={
-            <If when={Boolean(usageActivity())}>
-              <Text
-                tooltip={usageActivity()?.timeZone ? tr("settings.usage.activityPeriod", { zone: usageActivity()!.timeZone }) : undefined}
-                style={{
-                  ...textStyle("caption", {
-                    color: hoveredActivityDay() ? palette().text : palette().textMuted,
-                    tabular: true,
-                  }),
-                  fontWeight: hoveredActivityDay() ? "600" : "400",
-                }}
-              >
-                {hoveredActivityDay()
-                  ? tr("settings.usage.dayTokens", {
-                      date: hoveredActivityDay()!.key,
-                      tokens: formatTokens(hoveredActivityDay()!.tokens) || "0",
-                    })
-                  : tr("settings.usage.hoverToInspect")}
-              </Text>
-            </If>
-          }
-        >
-          <If when={usageActivityLoading() && !usageActivity()}><UsageLoadingLine /></If>
-          <If when={usageActivity()}>
-            {activity => <UsageCalendar compact activity={activity()} label="usage-activity-heatmap" onHoverDay={hoveredActivityDay.set} />}
-          </If>
-          <If when={usageActivity()}>
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                flexWrap: "wrap",
-                gap: space.sm,
-              }}
-            >
-              <Text style={textStyle("caption")}>
-                {activityTotal()
-                  ? isLightAppearance()
-                    ? tr("settings.usage.heatmapCaptionLightWithTotal", { total: activityTotal() })
-                    : tr("settings.usage.heatmapCaptionDarkWithTotal", { total: activityTotal() })
-                  : isLightAppearance()
-                    ? tr("settings.usage.heatmapCaptionLight")
-                    : tr("settings.usage.heatmapCaptionDark")}
-              </Text>
-              <UiTheme.Provider value={componentAppearance()}>
-                <CalendarHeatmapLegend compact colors={usageCalendarColors(true)} start={tr("common.less")} end={tr("common.more")} />
-              </UiTheme.Provider>
-            </View>
-          </If>
-          <If when={usageActivityNotice()}>
-            {notice => (
-              <FloatingNotice tone="info" message={localizeHostError(notice())} />
-            )}
-          </If>
-        </ConfigSection>
+      <If when={usageNotice()}>
+        {message => <InlineBanner tone="danger" message={localizeHostError(message())}
+          actionLabel={tr("common.retry")} onAction={() => void loadUsage()} />}
       </If>
-
-      <SettingsSection title={tr("settings.usage.overview")} flush
-        notice={usageNotice()} onDismissNotice={() => usageNotice.set("")}>
-        <SettingsRow label={tr("settings.usage.rangeLabel")} first>
-          <SelectDropdown
-            size="sm"
-            fullWidth
-            align="end"
-            testID="usage-range-select"
-            accessibilityLabel={tr("settings.usage.rangeLabel")}
-            value={usageRange()}
-            disabled={usageLoading() || usageUnsupported()}
-            options={USAGE_RANGES.map(range => ({
-              value: range.value,
-              label: USAGE_RANGE_KEYS[range.value] ? tr(USAGE_RANGE_KEYS[range.value]) : range.label,
-              accessibilityLabel: `usage-range-${range.value}`,
-            }))}
-            onChange={value => void chooseUsageRange(value)}
-          />
-        </SettingsRow>
-        <If when={usageUnsupported()}>
-          <SectionFootnote text={tr("settings.usage.unsupported")} />
-        </If>
-        <If when={usageLoading() && !usageTotals()}><UsageLoadingLine /></If>
-        <If when={usageTotals()}>
-          {totals => (
-            <If when={totals().requests > 0} else={
-              <EmptyStateCard
-                icon="bar-chart"
-                title={tr(usageRange() === "all" ? "settings.usage.emptyTitle" : "settings.usage.periodEmptyTitle")}
-                subtitle={tr(usageRange() === "all" ? "settings.usage.emptyHint" : "settings.usage.periodEmptyHint")}
-              />
-            }>
-              <UsageMetricRow testID="usage-total-tokens" label={tr("settings.usage.total")} value={formatTokens(totals().tokens)} />
-              <UsageMetricRow testID="usage-input-tokens" label={tr("settings.usage.inputTokens")} value={formatTokens(totals().inputTokens)} />
-              <UsageMetricRow testID="usage-output-tokens" label={tr("settings.usage.outputTokens")} value={formatTokens(totals().outputTokens)} />
-              <UsageMetricRow testID="usage-requests" label={tr("settings.usage.requests")} value={formatCount(totals().requests)}
-                description={totals().failedRequests > 0 || totals().unknownRequests > 0
-                  ? tr("settings.usage.failedUnknown", {
-                    failed: formatCount(totals().failedRequests),
-                    unknown: formatCount(totals().unknownRequests),
-                  })
-                  : undefined} />
-            </If>
-          )}
-        </If>
-      </SettingsSection>
+      <If when={usageUnsupported()}>
+        <UnsupportedNote title={tr("settings.page.usage")} message={tr("settings.usage.unsupported")} />
+      </If>
+      <If when={usageCalendarUnavailable()}>
+        <UnsupportedNote title={tr("settings.usage.calendar")} message={tr("settings.activity.updateNeeded")} />
+      </If>
+      <If when={usageLoading() && !usageTotals() && !usageCalendar()}><SettingsLoadingLine /></If>
+      <If when={usageTotals() || usageCalendar()}>
+        <SettingsSection title="" flush>
+          <If when={hasUsage() || (!usageTotals() && usageCalendar())} else={
+            <EmptyStateCard
+              icon="bar-chart"
+              title={tr(usageRange() === "all" ? "settings.usage.emptyTitle" : "settings.usage.periodEmptyTitle")}
+              subtitle={tr(usageRange() === "all" ? "settings.usage.emptyHint" : "settings.usage.periodEmptyHint")}
+            />
+          }>
+            <UsageSummary />
+          </If>
+        </SettingsSection>
+      </If>
 
       <If when={hasUsage() && (usageModels().length > 0 || usageGroups().length > 0)}>
         <SettingsSection title={tr("settings.usage.distribution")} flush extra={
             <SegmentedTabs
               size="sm"
               value={usageDistribution()}
+              style={{ backgroundColor: palette().surfaceSubtle }}
               options={USAGE_DISTRIBUTIONS.map(kind => ({
                 value: kind.value,
                 label: USAGE_DISTRIBUTION_KEYS[kind.value]
@@ -4370,22 +4473,24 @@ function UsageSection() {
               onChange={value => chooseUsageDistribution(value)}
             />
         }>
-          <SettingsRow label={tr("common.filter")} first>
-            <SearchField
-              size="sm"
-              value={usageEntryFilter()}
-              onChange={setUsageEntryFilter}
-              placeholder={tr("settings.usage.filterRows")}
-              accessibilityLabel="usage-entry-filter"
-            />
-          </SettingsRow>
+          <If when={showFilter()}>
+            <SettingsRow label={tr("common.filter")} first>
+              <SearchField
+                size="sm"
+                value={usageEntryFilter()}
+                onChange={setUsageEntryFilter}
+                placeholder={tr("settings.usage.filterRows")}
+                accessibilityLabel="usage-entry-filter"
+              />
+            </SettingsRow>
+          </If>
           <If when={usageVisibleRows().total === 0}>
             <SectionFootnote text={tr("settings.usage.noMatchingRows")} />
           </If>
           <If when={usageVisibleRows().rows.length > 0}>
             <View>
               <Each of={usageVisibleRows().rows} key="index">
-                {entry => (
+                {(entry, index) => (
                   <View
                     style={{
                       gap: 6,
@@ -4398,48 +4503,26 @@ function UsageSection() {
                     }}
                     hoverStyle={{ backgroundColor: palette().surfaceSubtle }}
                   >
-                    <RowSeparator edge="top" />
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                      <Text
-                        style={{
-                          color: palette().text,
-                          fontSize: textSize(14),
-                          lineHeight: textLineHeight(14, 1.38),
-                          flex: 1,
-                          minWidth: 0,
-                          numberOfLines: 1,
-                          textOverflow: "ellipsis",
-                        }}
-                      >
+                    <If when={index() > 0 || showFilter()}><RowSeparator edge="top" /></If>
+                    <View style={{ flexDirection: settingsCompact() ? "column" : "row", alignItems: settingsCompact() ? "stretch" : "center",
+                      gap: settingsCompact() ? space.xs : space.sm }}>
+                      <Text style={{ ...textStyle("body"), flexShrink: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
                         {`${entry().name}${entry().providerName ? ` · ${entry().providerName}` : ""}`}
                       </Text>
-                      <Text
-                        style={{
-                          flexShrink: 0,
-                          color: palette().textSecondary,
-                          fontSize: textSize(12),
-                          fontVariant: ["tabular-nums"],
-                        }}
-                      >
-                        {tr("settings.usage.rowMetrics", {
-                          requests: formatCount(entry().requests),
-                          tokens: formatTokens(entry().tokens),
-                        })}
-                      </Text>
-                      <If when={entry().cacheHitRate !== null}>
-                        <Text
-                          style={{
-                            flexShrink: 0,
-                            color: palette().textMuted,
-                            fontSize: textSize(12),
-                            fontVariant: ["tabular-nums"],
-                          }}
-                        >
-                          {tr("settings.usage.cacheBadge", {
-                            rate: formatPercent(entry().cacheHitRate, 0),
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm,
+                        marginLeft: settingsCompact() ? 0 : "auto" }}>
+                        <Text style={textStyle("caption", { tabular: true, color: palette().textSecondary })}>
+                          {tr("settings.usage.rowMetrics", {
+                            requests: formatCount(entry().requests),
+                            tokens: formatTokens(entry().tokens),
                           })}
                         </Text>
-                      </If>
+                        <If when={entry().cacheHitRate !== null}>
+                          <Text style={textStyle("caption", { tabular: true, color: palette().textMuted })}>
+                            {tr("settings.usage.cacheBadge", { rate: formatPercent(entry().cacheHitRate, 0) })}
+                          </Text>
+                        </If>
+                      </View>
                     </View>
                     <View
                       style={{
@@ -4483,131 +4566,18 @@ function UsageSection() {
       </If>
 
       <If when={hasUsage()}>
-        <View style={{ minWidth: 0, gap: space.lg }}>
-          <ConfigSectionHeader title={tr("settings.usage.details")} />
-          <If when={trendBars().length > 0}>
-            <ConfigSection
-              title={hourly()
-                ? tr("settings.usage.trendHours", { count: trendBars().length })
-                : tr("settings.usage.trendDays", { count: trendBars().length })}
-              bodyPadding={space.md}
-              extra={
-                <If
-                  when={hoveredTrendRow()}
-                  else={
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-                        <View
-                          style={{
-                            width: 8,
-                            height: 8,
-                            borderRadius: radii.xs,
-                            backgroundColor: palette().accent,
-                          }}
-                        />
-                        <Text style={textStyle("micro")}>{tr("settings.usage.output")}</Text>
-                      </View>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-                        <View
-                          style={{
-                            width: 8,
-                            height: 8,
-                            borderRadius: radii.xs,
-                            backgroundColor: palette().accentBorder,
-                          }}
-                        />
-                        <Text style={textStyle("micro")}>{tr("settings.usage.input")}</Text>
-                      </View>
-                    </View>
-                  }
-                >
-                  {row => (
-                    <Text
-                      style={{
-                        ...textStyle("caption", { color: palette().text, tabular: true }),
-                        fontWeight: "600",
-                      }}
-                    >
-                      {tr("settings.usage.trendHover", {
-                        bucket: formatBucket(row().bucket, hourly()),
-                        input: formatTokens(row().inputTokens) || "0",
-                        output: formatTokens(row().outputTokens) || "0",
-                        total: formatTokens(row().totalTokens) || "0",
-                      })}
-                    </Text>
-                  )}
-                </If>
-              }
-            >
-              <View style={{ paddingLeft: 48, paddingRight: space.sm, paddingTop: space.sm, paddingBottom: space.xl }}>
-                <Plot<UsageTrendPlotRow>
-                  data={trendBars()}
-                  xScale={{
-                    type: "band",
-                    paddingInner: 0.38,
-                    paddingOuter: 0.14,
-                    maxBandWidth: 40,
-                  }}
-                  yScale={{
-                    type: "linear",
-                    domain: trendBars().some(b => b.totalTokens > 0) ? undefined : [0, 1],
-                  }}
-                  crossLineStyle={{
-                    backgroundColor: palette().surfaceSubtle,
-                    borderRadius: radii.xs,
-                  }}
-                  accessibilityLabel="usage-trend-chart"
-                  onHoverChange={event => hoveredUsageTrendIdx.set(event.index)}
-                  style={{ width: "100%", height: 140 }}
-                >
-                  <Grid
-                    ticks={4}
-                    style={{
-                      stroke: palette().borderSubtle,
-                      strokeWidth: 1,
-                      strokeDasharray: "3 3",
-                    }}
-                  />
-                  <PlotAxis
-                    placement="left"
-                    ticks={4}
-                    format={value => (value <= 0 ? "0" : formatTokens(value))}
-                    labelStyle={{
-                      ...textStyle("micro", { tabular: true }),
-                      paddingRight: space.sm,
-                    }}
-                  />
-                  <PlotAxis
-                    placement="bottom"
-                    ticks={Math.min(6, Math.max(1, trendBars().length))}
-                    format={value => {
-                      const row = trendBars()[Math.round(value)];
-                      return row ? row.shortLabel : "";
-                    }}
-                    labelStyle={{
-                      ...textStyle("micro", { tabular: true }),
-                      paddingTop: space.sm,
-                    }}
-                  />
-                  <Bar
-                    stack="tokens"
-                    value="inputTokens"
-                    cornerRadii={{ bottomLeft: radii.xs, bottomRight: radii.xs }}
-                    inactiveOpacity={0.42}
-                    style={{ fill: palette().accentBorder }}
-                  />
-                  <Bar
-                    stack="tokens"
-                    value="outputTokens"
-                    cornerRadii={{ topLeft: radii.xs, topRight: radii.xs }}
-                    inactiveOpacity={0.42}
-                    style={{ fill: palette().accent }}
-                  />
-                </Plot>
-              </View>
-            </ConfigSection>
-          </If>
-
+        <SettingsSection title="" flush>
+          <ConfigRow label={tr("settings.usage.details")} testID="usage-details-toggle"
+            divider={false} expanded={details()} onPress={() => details.update(open => !open)}>
+            <If when={usageTotals() && usageCacheHitRate(usageTotals()!) !== null}>
+              <RowValue text={tr("settings.usage.cacheHitRate", { rate: formatPercent(usageCacheHitRate(usageTotals()!), 1) })} />
+            </If>
+            <View style={rotatingChevronStyle(details())}><Icon name="chevron-right" size={14} color={palette().textMuted} /></View>
+          </ConfigRow>
+        </SettingsSection>
+      </If>
+      <If when={hasUsage() && details()}>
+        <View style={{ minWidth: 0, gap: layout.sectionGap }}>
           <If when={usageTotals()}>
             {totals => (
               <SettingsSection title={tr("settings.usage.cache")} flush>
@@ -4717,15 +4687,10 @@ function TaskModelsSection() {
                 description={descriptionOf(row().id, row().hint)}
                 first={index() === 0}
               >
-                <SelectDropdown
-                  size="sm"
+                <SettingsModelSelect
                   value={valueOf(row().id)}
                   options={optionsFor(row().id)}
-                  searchable={optionsFor(row().id).length > 8}
                   accessibilityLabel={`task-model-${row().id}`}
-                  minWidth={settingsCompact() ? NUMBER_STEPPER_WIDTH : 220}
-                  maxWidth={settingsCompact() ? undefined : 300}
-                  align="end"
                   onChange={value =>
                     void chooseTaskModel(
                       row().id,
@@ -4764,7 +4729,7 @@ function ModelRow(props: { providerLabel?: string; lastInProvider?: boolean; mod
       .filter(slot => defaultModels()[slot] === id)
       .map(slot => tr(DEFAULT_MODEL_SLOT_KEYS[slot].labelKey));
   };
-  const outcome = () => modelTestOutcomes()[JSON.stringify([deviceContext(), props.model().id])] ?? { status: "idle" as const };
+  const outcome = () => modelTestOutcomes().get(props.model().id) ?? { status: "idle" as const };
   const unavailable = () => modelUnavailableReason(props.model());
   const disabled = () => Boolean(unavailable()) || props.model().enabled === false;
   const menuKey = () => `model-${props.model().id}`;
@@ -4860,7 +4825,7 @@ function ModelRow(props: { providerLabel?: string; lastInProvider?: boolean; mod
               id: "test",
               label: tr("settings.models.testConnection"),
               icon: "activity",
-              disabled: Boolean(unavailable()) || outcome().status === "testing",
+              disabled: disabled() || outcome().status === "testing",
               accessibilityLabel: `model-test-${props.model().id}`,
               onSelect: () => {
                 rowMenuId.set(null);
@@ -5175,8 +5140,6 @@ function providerLabelFor(format: string, host: string): string {
   return FORMAT_DISPLAY_LABELS[format] ?? (format || tr("settings.models.customProvider"));
 }
 
-const modelSearchQuery = signal("");
-
 function groupModelsByProvider(
   models: ReturnType<typeof storedModels>,
   primaryId: string | null | undefined,
@@ -5223,6 +5186,7 @@ function groupCountText(group: ModelProviderGroup): string {
 }
 
 function ModelSection() {
+  const modelSearchQuery = signal("");
   void loadModels();
   const providerGroupExpanded = signal<Record<string, boolean>>({});
   const editorFilterActive = signal(false);
@@ -5452,7 +5416,7 @@ function ModelSection() {
   return (
     <SettingsSection
       flush={true}
-      title={tr("settings.models.title")}
+      title={tr(providerUI() ? "settings.models.providersTitle" : "settings.models.title")}
       notice={modelSettingsNotice()}
       onDismissNotice={() => modelSettingsNotice.set("")}
       extra={
@@ -5460,7 +5424,7 @@ function ModelSection() {
           <Button
             label={tr(providerUI() ? "settings.models.addProvider" : "settings.models.addModel")}
             leadingIcon="plus"
-            variant="secondary"
+            variant="primary"
             size="sm"
             disabled={!modelSettingsLoaded()}
             accessibilityLabel="add-model"
@@ -5473,7 +5437,12 @@ function ModelSection() {
       }
     >
       <View>
-        <If when={!modelSettingsLoaded()}>
+        <If when={modelSettingsReadError()}>
+          <SettingsRow first label={tr("settings.models.readFailed")} description={localizeHostError(modelSettingsReadError())}>
+            <Button label={tr("common.retry")} variant="ghost" size="sm" onPress={() => void loadModels()} />
+          </SettingsRow>
+        </If>
+        <If when={!modelSettingsLoaded() && !modelSettingsReadError()}>
           <View style={{ padding: space.lg }}>
             <Text style={textStyle("caption")}>{tr("settings.models.reading")}</Text>
           </View>
@@ -5493,7 +5462,7 @@ function ModelSection() {
           </View>
         </If>
 
-        <If when={storedModels().length > 0 && showListTools()}>
+        <If when={modelSettingsLoaded() && storedModels().length > 0 && showListTools()}>
           <View
             style={{
               flexDirection: "row",
@@ -5527,13 +5496,13 @@ function ModelSection() {
           </View>
         </If>
 
-        <If when={storedModels().length > 0 && groups().length === 0}>
+        <If when={modelSettingsLoaded() && storedModels().length > 0 && groups().length === 0}>
           <View style={{ paddingHorizontal: SETTINGS_ROW_INSET, paddingVertical: space.lg }}>
             <Text style={textStyle("caption")}>{tr("settings.models.noFilterMatches")}</Text>
           </View>
         </If>
 
-        <Each of={groups()} key={group => group.key}>
+        <Each of={modelSettingsLoaded() ? groups() : []} key={group => group.key}>
           {(group, groupIndex) => {
             const expanded = () => isGroupExpanded(group().key);
             const unavailable = () => Boolean(modelUnavailableReason(group().models[0]));
@@ -5566,7 +5535,6 @@ function ModelSection() {
                       paddingHorizontal: SETTINGS_ROW_INSET,
                       paddingVertical: space.sm,
                       minHeight: SETTINGS_ROW_MIN,
-                      backgroundColor: palette().surfaceTertiary,
                     }}
                   >
                     <View
@@ -5633,7 +5601,7 @@ function ModelSection() {
                             numberOfLines: 1,
                           }}
                         >
-                          {String(group().total ?? group().models.length)}
+                          {formatCount(group().total ?? group().models.length)}
                         </Text>
                       </View>
                       <If when={Boolean(group().host) && (Boolean(group().sourceId) || group().host !== group().label)}>
@@ -6972,7 +6940,7 @@ function DefaultShellRow() {
 const DEFAULT_MODEL_SLOT_KEYS: Record<DefaultModelSlot, { labelKey: MessageKey; emptyKey: MessageKey; capability: string }> = {
   primary: {
     labelKey: "settings.defaultModels.primary",
-    emptyKey: "common.none",
+    emptyKey: "settings.defaultModels.notSet",
     capability: "text_chat",
   },
   fast: {
@@ -6982,17 +6950,17 @@ const DEFAULT_MODEL_SLOT_KEYS: Record<DefaultModelSlot, { labelKey: MessageKey; 
   },
   economy: {
     labelKey: "settings.defaultModels.economy",
-    emptyKey: "common.none",
+    emptyKey: "settings.defaultModels.notSet",
     capability: "text_chat",
   },
   image_understanding: {
     labelKey: "settings.defaultModels.imageUnderstanding",
-    emptyKey: "common.none",
+    emptyKey: "settings.defaultModels.notSet",
     capability: "image_understanding",
   },
   speech_recognition: {
     labelKey: "settings.defaultModels.speechRecognition",
-    emptyKey: "common.none",
+    emptyKey: "settings.defaultModels.notSet",
     capability: "speech_recognition",
   },
 };
@@ -7003,19 +6971,13 @@ const SECONDARY_DEFAULT_SLOTS: ReadonlyArray<DefaultModelSlot> = [
   "image_understanding",
   "speech_recognition",
 ];
-const defaultModelMoreSlotsOpen = signal(false);
-
-/**
- * `ai.default_models`: compact 2-column routing card showing Primary & Fast
- * directly, with specialized capability slots tucked cleanly below a disclosure
- * toggle so the Models page stays scannable at any scale.
- */
 function DefaultModelsSection() {
-  useDeviceScopedLoad("default-models", () => void loadDefaultModels(), () => void loadDefaultModels());
+  const moreSlotsOpen = signal(false);
+  void loadDefaultModels();
   const optionsFor = (slot: DefaultModelSlot) => {
     const meta = DEFAULT_MODEL_SLOT_KEYS[slot];
     const models = storedModels().filter(model => isSelectableForCapability(model, meta.capability));
-    const rows: Array<{ value: string; label: string; description?: string; accessibilityLabel: string }> = [];
+    const rows: SelectDropdownOption<string>[] = [];
     if (slot !== "primary") {
       rows.push({ value: "", label: tr(meta.emptyKey), accessibilityLabel: `default-model-${slot}-none` });
     }
@@ -7031,121 +6993,62 @@ function DefaultModelsSection() {
       rows.push({
         value: current,
         label: tr("settings.field.notConfiguredSuffix", { name: current }),
+        disabled: true,
         accessibilityLabel: `default-model-${slot}-stored`,
       });
     }
     return rows;
   };
-  const configuredSecondaryCount = () =>
-    SECONDARY_DEFAULT_SLOTS.filter(slot => Boolean(defaultModels()[slot])).length;
-
-  const renderSlotCell = (slot: () => DefaultModelSlot) => (
-    <View style={{ gap: space.xs, minWidth: 0 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-        <Text style={textStyle("label")}>{tr(DEFAULT_MODEL_SLOT_KEYS[slot()].labelKey)}</Text>
-        <If when={defaultModelSaving() === slot()}>
-          <Spinner size={11} color={palette().accent} />
-        </If>
-      </View>
-      <SelectDropdown
-        size="sm"
-        value={defaultModels()[slot()] || (slot() === "fast" ? "" : null)}
-        options={optionsFor(slot())}
-        placeholder={tr("settings.defaultModels.choose")}
-        searchable={optionsFor(slot()).length > 8}
-        accessibilityLabel={`default-model-${slot()}`}
-        disabled={defaultModelSaving() !== null || (slot() === "primary" && optionsFor(slot()).length === 0)}
-        minWidth={140}
-        onChange={value => void chooseDefaultModel(slot(), value || null)}
-      />
-    </View>
-  );
+  const slotRow = (slot: DefaultModelSlot, first = false) => {
+    const options = computed(() => optionsFor(slot));
+    const hasChoices = () => options().some(option => option.value && !option.disabled);
+    const clearable = () => slot !== "primary" && Boolean(defaultModels()[slot]);
+    const hint = () => {
+      if (!hasChoices()) return tr("settings.defaultModels.noMatch");
+      if (slot === "primary") return tr("settings.defaultModels.primaryHint");
+      if (slot === "fast") return tr("settings.defaultModels.fastHint");
+      return undefined;
+    };
+    return <SettingsRow label={tr(DEFAULT_MODEL_SLOT_KEYS[slot].labelKey)} description={hint()}
+      first={first} controlWidth={layout.settingsWidth / 2 - SETTINGS_ROW_INSET}>
+      <SettingsModelSelect value={defaultModels()[slot] || (slot === "primary" ? null : "")} options={options()}
+        accessibilityLabel={`default-model-${slot}`} accessibilityDescription={hint()}
+        disabled={defaultModelSaving() !== null || (!hasChoices() && !clearable())}
+        onChange={value => void chooseDefaultModel(slot, value || null)} />
+    </SettingsRow>;
+  };
 
   return (
-    <SettingsGroup
-      id="default-models"
-      title={tr("settings.defaultModels.title")}
-      notice={defaultModelsNotice()}
-      onDismissNotice={() => defaultModelsNotice.set("")}
-    >
-      <View style={{ paddingHorizontal: SETTINGS_ROW_INSET, paddingVertical: space.md }}>
-        <View
-          style={{
-            display: "grid",
-            gridTemplateColumns: settingsCompact() ? "minmax(0, 1fr)" : "repeat(2, minmax(0, 1fr))",
-            gap: space.md,
-          }}
-        >
-          <Each of={[...PRIMARY_DEFAULT_SLOTS]} key={slot => slot}>
-            {slot => renderSlotCell(slot)}
-          </Each>
-        </View>
-      </View>
-      <View style={{ position: "relative" }}>
-        <RowSeparator edge="top" />
-        <SmoothDisclosure
-          open={defaultModelMoreSlotsOpen}
-          content={() => (
-            <View
-              style={{
-                position: "relative",
-                paddingHorizontal: SETTINGS_ROW_INSET,
-                paddingBottom: space.md,
-                paddingTop: space.sm,
-              }}
-            >
-              <RowSeparator edge="top" />
-              <View
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: settingsCompact() ? "minmax(0, 1fr)" : "repeat(2, minmax(0, 1fr))",
-                  gap: space.md,
-                  paddingTop: space.sm,
-                }}
-              >
-                <Each of={[...SECONDARY_DEFAULT_SLOTS]} key={slot => slot}>
-                  {slot => renderSlotCell(slot)}
-                </Each>
-              </View>
-            </View>
-          )}
-        >
-          <View
-            role="button"
-            accessibilityLabel="default-models-more-slots"
-            accessibilityState={{ expanded: defaultModelMoreSlotsOpen() }}
-            onPress={() => defaultModelMoreSlotsOpen.update(v => !v)}
-            style={{
-              ...configInlineRowStyle,
-              justifyContent: "space-between",
-              gap: space.sm,
-              paddingHorizontal: SETTINGS_ROW_INSET,
-              paddingVertical: space.sm,
-              minHeight: SETTINGS_ROW_MIN,
-              cursor: "pointer",
-              userSelect: "none",
-              ...pressTransition(MOTION_DURATION.fast),
-            }}
-            hoverStyle={{ backgroundColor: palette().surfaceSubtle }}
-            activeStyle={tactileActiveStyle(0.99)}
-            focusVisibleStyle={focusRingStyle()}
-          >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-              <View style={{ flexShrink: 0, ...rotatingChevronStyle(defaultModelMoreSlotsOpen()) }}>
-                <Icon name="chevron-right" size={12} color={palette().textMuted} />
-              </View>
-              <Text style={textStyle("caption", { color: palette().textSecondary })}>
-                {tr("settings.defaultModels.moreSlots", { count: SECONDARY_DEFAULT_SLOTS.length })}
-              </Text>
-            </View>
-            <If when={configuredSecondaryCount() > 0}>
-              <Text style={textStyle("caption", { color: palette().textMuted, tabular: true })}>
-                {tr("settings.defaultModels.moreSlotsConfigured", { count: configuredSecondaryCount() })}
-              </Text>
-            </If>
-          </View>
-        </SmoothDisclosure>
-      </View>
+    <SettingsGroup id="default-models" title={tr("settings.defaultModels.title")}
+      notice={defaultModelsNotice()} onDismissNotice={() => defaultModelsNotice.set("")}
+      extra={<View style={configInlineRowStyle}>
+        <If when={defaultModelSaving()}><Spinner size={14} color={palette().accent} /></If>
+        <If when={modelSettingsLoaded() && defaultModelsLoaded()}>
+          <Button size="sm" variant="ghost" accessibilityLabel="default-models-more-slots"
+            label={moreSlotsOpen() ? tr("common.showLess") : tr("settings.defaultModels.moreSlots", { count: formatCount(SECONDARY_DEFAULT_SLOTS.length) })}
+            leadingIcon={moreSlotsOpen() ? "chevron-up" : "chevron-down"}
+            onPress={() => moreSlotsOpen.update(open => !open)} />
+        </If>
+      </View>}>
+      <If when={defaultModelsReadError()}>
+        <SettingsRow first label={tr("settings.defaultModels.readFailed")} description={localizeHostError(defaultModelsReadError())}>
+          <Button size="sm" variant="ghost" label={tr("common.retry")} onPress={() => void loadDefaultModels()} />
+        </SettingsRow>
+      </If>
+      <If when={!defaultModelsReadError() && !modelSettingsReadError() && (!modelSettingsLoaded() || !defaultModelsLoaded())}>
+        <SettingsLoadingLine />
+      </If>
+      <If when={modelSettingsReadError() && !defaultModelsReadError()}>
+        <SettingsRow first label={tr("settings.models.readFailed")} />
+      </If>
+      <If when={modelSettingsLoaded() && defaultModelsLoaded()}>
+        <Each of={[...PRIMARY_DEFAULT_SLOTS]} key={slot => slot}>
+          {slot => slotRow(slot(), slot() === "primary")}
+        </Each>
+        <If when={moreSlotsOpen()}>
+          <Each of={[...SECONDARY_DEFAULT_SLOTS]} key={slot => slot}>{slot => slotRow(slot())}</Each>
+        </If>
+      </If>
     </SettingsGroup>
   );
 }
@@ -7711,68 +7614,12 @@ function OpenBitFunSection() {
   );
 }
 
-// ── Account › Activity (the six-month heatmap the host computes) ──
-
-/** Cell and gap of the activity heatmap (visual spec §4.9: 10 px cells, 2 px gap). */
-const ACTIVITY_CELL = space.sm + space.hair;
-const ACTIVITY_GAP = space.hair;
-const ACTIVITY_CELL_RADIUS = radii.xs;
-/** Accent opacity per level; a day without tokens is `heatmapZero`. */
-const ACTIVITY_STEPS = [0.12, 0.3, 0.5, 0.75, 1] as const;
-
-const activityView = signal<UsageActivityView | null>(null);
-const activityState = signal<"loading" | "ready" | "unsupported" | "failed">("loading");
-const activityNote = signal("");
-
-async function loadActivity(): Promise<void> {
-  if (activityView() === null) activityState.set("loading");
-  try {
-    activityView.set(await fetchUsageActivity());
-    activityState.set("ready");
-    activityNote.set("");
-  } catch (error) {
-    if (error instanceof UsageActivityUnavailable && error.reason === "host_outdated") {
-      activityState.set("unsupported");
-      activityNote.set("");
-    } else {
-      activityState.set("failed");
-      activityNote.set(error instanceof Error ? error.message : String(error ?? ""));
-    }
-  }
-}
-
-/** The week columns of the host's Monday-first grid, as the host sent them. */
-function activityWeeks(): UsageActivityCell[][] {
-  const view = activityView();
-  if (!view) return [];
-  const weeks: UsageActivityCell[][] = [];
-  for (let index = 0; index < view.days.length; index += 7) weeks.push(view.days.slice(index, index + 7));
-  return weeks;
-}
-
-function ActivityCellView(props: { cell: UsageActivityCell }) {
-  const empty = () => !props.cell.inRange;
-  const zero = () => props.cell.inRange && props.cell.tokens <= 0;
-  const stepIndex = () => Math.max(0, Math.min(ACTIVITY_STEPS.length - 1, props.cell.level));
-  return (
-    <View
-      style={{
-        width: ACTIVITY_CELL,
-        height: ACTIVITY_CELL,
-        borderRadius: ACTIVITY_CELL_RADIUS,
-        backgroundColor: empty() ? "transparent" : zero() ? palette().heatmapZero : palette().accent,
-        opacity: empty() || zero() ? 1 : ACTIVITY_STEPS[stepIndex()],
-      }}
-    />
-  );
-}
-
-// ── Account › Activity › Insights (the reports the device's model writes from recent sessions) ──
+// ── Device › Activity & usage › Session insights ──
 
 /** The report's HTML file lives on the device that wrote it; only that device's file manager can show it. */
 function insightsOnThisDevice(): boolean {
   if (!fleetActive()) return true;
-  const id = deviceContext();
+  const id = entryDeviceId();
   return !id || fleetDeviceById(id)?.isClientDevice === true;
 }
 
@@ -7811,6 +7658,8 @@ function InsightsReportRow(props: { index: number; path: string; title: string; 
     <View
       role="button"
       accessibilityLabel={`activity-insight-report-${props.index}`}
+      disabled={insightsGenerating()}
+      accessibilityState={{ disabled: insightsGenerating() }}
       onPress={() => void openInsightsReport(props.path, true)}
       style={{
         position: "relative",
@@ -7846,80 +7695,96 @@ function InsightsReportRow(props: { index: number; path: string; title: string; 
 }
 
 function InsightsSection() {
+  void loadLatestInsights();
+  const compact = ConfigFormCompactContext();
+  const options = signal<SelectDropdownOption[]>([]);
+  const loadingModels = signal(true);
+  const modelError = signal("");
+  const hostName = () => fleetDeviceById(entryDeviceId() ?? "")?.name;
+  let read = 0;
+  cleanup(() => { read++; });
+  // Insights are generated on the entry device. A model of another workspace
+  // must never be presented as a model that can read these conversations.
+  const readModels = async () => {
+    const ticket = ++read;
+    const host = entryDeviceId() ?? "";
+    loadingModels.set(true);
+    modelError.set("");
+    try {
+      const { options: models, primary } = await readChatCatalogForDevice(host);
+      if (ticket !== read) return;
+      const choices = modelPickerCatalog(models, null).flatMap(group => group.rows.map(row => ({
+        value: row.ref, label: row.detail ? `${row.label} · ${row.detail}` : row.label,
+        accessibilityLabel: `activity-insights-model-${row.ref}`,
+      })));
+      options.set(choices);
+      if (!choices.some(row => row.value === insightsModel())) insightsModel.set(primary ?? "");
+    } catch (error) {
+      if (ticket !== read) return;
+      options.set([]);
+      modelError.set(errorMessageOf(error));
+    } finally {
+      if (ticket === read) loadingModels.set(false);
+    }
+  };
+  effect(() => {
+    entryDeviceId();
+    backendConnection();
+    untracked(() => void readModels());
+  });
   return (
     <SettingsSection
       title={tr("settings.insights.title")}
-      subtitle={tr("settings.insights.body")}
-      flush={true}
+      subtitle={hostName() ? tr("settings.insights.bodyOnDevice", { device: hostName()! }) : tr("settings.insights.body")}
+      flush
       extra={
-        <IconButton
-          icon="refresh"
-          size="xs"
-          disabled={insightsLoading()}
-          tooltip={tr("settings.insights.reload")}
-          accessibilityLabel="activity-reload-insights"
-          onPress={() => void loadLatestInsights()}
-        />
+        <IconButton icon="refresh" size="sm" disabled={insightsLoading() || insightsGenerating()}
+          tooltip={tr("settings.insights.reload")} accessibilityLabel="activity-reload-insights"
+          onPress={() => void loadLatestInsights()} />
       }
     >
       <View accessibilityLabel="activity-insights" style={{ minWidth: 0 }}>
-        <View
-          style={{
-            minHeight: SETTINGS_ROW_MIN,
-            paddingHorizontal: SETTINGS_ROW_INSET,
-            paddingVertical: space.sm,
-            ...configInlineRowStyle,
-            flexWrap: "wrap",
-            gap: space.sm,
-          }}
-        >
-          <SelectDropdown
-            size="sm"
-            options={INSIGHTS_DAY_OPTIONS.map(days => ({
-              value: String(days),
-              label: tr("settings.insights.days", { count: days }),
-              accessibilityLabel: `activity-insights-days-${days}`,
-            }))}
-            value={String(insightsDays())}
-            disabled={insightsGenerating()}
-            accessibilityLabel="activity-insights-days"
-            onChange={value => insightsDays.set(Number(value))}
-          />
-          <SelectDropdown
-            size="sm"
-            options={[
-              { value: "primary", label: tr("settings.insights.modelPrimary"), accessibilityLabel: "activity-insights-model-primary" },
-              { value: "fast", label: tr("settings.insights.modelFast"), accessibilityLabel: "activity-insights-model-fast" },
-            ]}
-            value={insightsModel()}
-            disabled={insightsGenerating()}
-            accessibilityLabel="activity-insights-model"
-            onChange={value => insightsModel.set(value === "fast" ? "fast" : "primary")}
-          />
-          <View style={{ flex: 1 }} />
-          <If
-            when={insightsGenerating()}
-            else={
-              <Button
-                label={tr("settings.insights.generate")}
-                variant="secondary"
-                size="sm"
+        <View style={{ gap: space.md, paddingHorizontal: SETTINGS_ROW_INSET, paddingVertical: space.md }}>
+          <View style={{ display: "grid", gap: space.md,
+            gridTemplateColumns: compact() ? "minmax(0, 1fr)" : "repeat(2, minmax(0, 1fr))" }}>
+            <View style={{ gap: space.xs, minWidth: 0 }}>
+              <Text style={textStyle("label")}>{tr("settings.insights.period")}</Text>
+              <SelectDropdown size="sm" fullWidth
+                options={INSIGHTS_DAY_OPTIONS.map(days => ({
+                  value: String(days), label: tr("settings.insights.days", { count: formatCount(days) }),
+                  accessibilityLabel: `activity-insights-days-${days}`,
+                }))}
+                value={String(insightsDays())} disabled={insightsGenerating()}
+                accessibilityLabel="activity-insights-days" onChange={value => insightsDays.set(Number(value))} />
+            </View>
+            <View style={{ gap: space.xs, minWidth: 0 }}>
+              <Text style={textStyle("label")}>{tr("settings.insights.model")}</Text>
+              <If when={loadingModels() || options().length > 0} else={
+                <If when={modelError()} else={
+                  <Button size="sm" variant="outline" leadingIcon="plus" label={tr("settings.models.addModel")}
+                    onPress={() => openDeviceSettings("models", entryDeviceId() ?? undefined)} />
+                }>
+                  <Button size="sm" variant="outline" label={tr("common.retry")} onPress={() => void readModels()} />
+                </If>
+              }>
+                <SettingsModelSelect options={options()} value={insightsModel() || null}
+                  disabled={insightsGenerating() || loadingModels()} accessibilityLabel="activity-insights-model"
+                  onChange={value => insightsModel.set(value)} />
+              </If>
+            </View>
+          </View>
+          <If when={modelError()}>{message => <Text style={textStyle("caption")}>{localizeHostError(message())}</Text>}</If>
+          <View style={{ ...configInlineRowStyle, gap: space.sm, flexWrap: "wrap" }}>
+            <View style={{ flex: 1, minWidth: 0, gap: space.xs }}><InsightsStatusLine /></View>
+            <If when={insightsGenerating()} else={
+              <Button label={tr("settings.insights.generate")} variant="primary" size="sm"
                 accessibilityLabel="activity-generate-insights"
-                onPress={() => void generateInsightsReport()}
-              />
-            }
-          >
-            <Button
-              label={tr("common.cancel")}
-              variant="ghost"
-              size="sm"
-              accessibilityLabel="activity-cancel-insights"
-              onPress={() => void cancelInsights()}
-            />
-          </If>
-        </View>
-        <View style={{ paddingHorizontal: SETTINGS_ROW_INSET, paddingBottom: space.md, gap: space.xs }}>
-          <InsightsStatusLine />
+                disabled={insightsLoading() || loadingModels() || !insightsModel() || !options().length} onPress={() => void generateInsightsReport()} />
+            }>
+              <Button label={tr("common.cancel")} variant="secondary" size="sm" loading={insightsCancelling()}
+                accessibilityLabel="activity-cancel-insights" onPress={() => void cancelInsights()} />
+            </If>
+          </View>
         </View>
         <Each of={insightsMetas().slice(0, 4)} key={item => item.path}>
           {(item, index) => (
@@ -7997,55 +7862,46 @@ function InsightsReader() {
   );
 }
 
-function ActivityPage() {
-  void loadActivity();
-  void loadLatestInsights();
-  return (
-    <View style={{ gap: layout.sectionGap }} accessibilityLabel="settings-activity">
-      <If when={activityState() === "loading"}>
-        <Text style={textStyle("caption", { color: palette().textMuted })}>{tr("settings.loading")}</Text>
-      </If>
-      <If when={activityState() === "unsupported"}>
-        <UnsupportedNote title={tr("settings.page.activity")} message={tr("settings.activity.updateNeeded")} />
-      </If>
-      <If when={activityState() === "failed"}>
-        <FloatingNotice
-          tone="danger"
-          message={localizeHostError(activityNote())}
-          actionLabel={tr("common.retry")}
-          onAction={() => void loadActivity()}
-        />
-      </If>
-      <If when={activityState() === "ready"}>
-        <View style={{ gap: space.lg }}>
-          <Text accessibilityLabel="settings-activity-summary" style={textStyle("body", { color: palette().textSecondary })}>
-            {tr("settings.activity.summary", {
-              tokens: formatTokens(activityView()?.totalTokens ?? 0) || "0",
-              days: activityView()?.activeDays ?? 0,
-            })}
-          </Text>
-          <Scroll smoothWheel horizontal={true} style={{ width: "100%", minWidth: 0 }}>
-            <View
-              accessibilityLabel="settings-activity-heatmap"
-              style={{ flexDirection: "row", gap: ACTIVITY_GAP }}
-            >
-              <Each of={activityWeeks()} key="index">
-                {week => (
-                  <View style={{ flexDirection: "column", gap: ACTIVITY_GAP }}>
-                    <Each of={week()} key="index">
-                      {cell => <ActivityCellView cell={cell()} />}
-                    </Each>
-                  </View>
-                )}
-              </Each>
-            </View>
-          </Scroll>
-        </View>
-      </If>
-      <InsightsSection />
-      <InsightsReader />
+/** Reports are controller-local. Never show the entry device's conversations under a peer's name. */
+function DeviceInsights() {
+  const entry = () => fleetDeviceById(entryDeviceId() ?? "");
+  const onEntry = () => !fleetActive() || !deviceContext() || deviceContext() === entryDeviceId();
+  return <If when={onEntry()} else={
+    <SettingsGroup id="insights-availability" title={tr("settings.insights.title")}>
+      <SettingsRow first label={unsupportedOnDevice()} description={tr("settings.insights.entryOnly")}>
+        <If when={entry()}>
+          {device => <Button size="sm" variant="outline" accessibilityLabel="insights-switch-device"
+            label={tr("settings.insights.switchDevice", { device: device().name })}
+            onPress={() => openDeviceSettings("usage", device().deviceId, "insights")} />}
+        </If>
+      </SettingsRow>
+    </SettingsGroup>
+  }>
+    <InsightsSection />
+    <InsightsReader />
+  </If>;
+}
+
+function UsagePage() {
+  const tab = () => activeSettingsAnchor() === "insights" ? "insights" : "usage";
+  // Search and the legacy Activity link should land at the tabs, with the selected view visible.
+  return <View style={{ minWidth: 0, gap: layout.sectionGap }}>
+    <View style={{ ...configInlineRowStyle, flexWrap: "wrap", gap: space.sm }} ref={node => {
+      registerSectionAnchor("activity", node);
+      registerSectionAnchor("insights", node);
+    }}>
+      <SegmentedTabs size={settingsCompact() ? "sm" : "md"} style={{ backgroundColor: palette().surfaceSubtle }}
+        accessibilityLabel={tr("settings.page.usage")} value={tab()}
+        onChange={value => activeSettingsAnchor.set(value === "usage" ? null : value)}
+        options={[
+          { value: "usage", label: tr("settings.usage.statistics"), testID: "usage-tab-statistics" },
+          { value: "insights", label: tr("settings.usage.insights"), testID: "usage-tab-insights" },
+        ]} />
+      <If when={tab() === "usage"}><UsagePeriodControls /></If>
     </View>
-  );
+    <If when={tab() === "usage"}><UsageSection /></If>
+    <If when={tab() === "insights"}><DeviceInsights /></If>
+  </View>;
 }
 
 // ── Device › Archived sessions ──
@@ -8213,7 +8069,7 @@ function SnapshotStorageSection() {
   const confirming = signal(false);
   const error = signal("");
   const outcome = signal<{ message: string; warning: boolean } | null>(null);
-  const expanded = signal<string[]>([]);
+  const compact = ConfigFormCompactContext();
   let mounted = true;
   let scanTicket = 0;
   cleanup(() => { mounted = false; scanTicket += 1; });
@@ -8223,12 +8079,14 @@ function SnapshotStorageSection() {
     return fleetActive() && target ? { target } : undefined;
   };
   const busy = () => scanning() || cleaning() || confirming();
-  const rows = () => (data()?.workspaces ?? []).filter(row => !workspace() || row.workspaceId === workspace());
-  const count = () => rows().reduce((sum, row) => sum + row.candidates.length, 0);
-  const excluded = () => rows().reduce((sum, row) => sum + row.skippedSessions, 0);
+  const included = (id: string) => !workspace() || id === workspace();
+  const rows = computed(() => (data()?.workspaces ?? []).filter(row => included(row.workspaceId)));
+  const estimate = computed(() => rows().reduce((sum, row) => sum + row.estimatedBytes, 0));
+  const count = computed(() => rows().reduce((sum, row) => sum + row.candidates.length, 0));
+  const excluded = computed(() => rows().reduce((sum, row) => sum + row.skippedSessions, 0));
   const preview = () => tr("storage.preview", {
     sessions: formatCount(count()),
-    size: formatBytes(rows().reduce((sum, row) => sum + row.estimatedBytes, 0)),
+    size: formatBytes(estimate()),
   });
   const describeError = (cause: unknown, command: string) => isCommandUnavailable(cause, command)
     ? tr("storage.hostUnsupported") : localizeHostError(errorMessageOf(cause));
@@ -8261,7 +8119,7 @@ function SnapshotStorageSection() {
       data.set(null);
       error.set("");
       outcome.set(null);
-      expanded.set([]);
+      cleaning.set(false);
       confirming.set(false);
       void scan();
     });
@@ -8295,91 +8153,93 @@ function SnapshotStorageSection() {
     if (!mounted || ticket !== scanTicket) return;
     const summary = tr("storage.result", { sessions: formatCount(removed), skipped: formatCount(skipped), size: formatBytes(freed) });
     outcome.set({ message: [summary, ...errors].join("\n"), warning: skipped > 0 || errors.length > 0 });
+    // scan takes a new ticket and owns the busy state during the refresh.
+    cleaning.set(false);
     await scan();
-    if (mounted && ticket === scanTicket) cleaning.set(false);
   }
 
   return (
-    <View style={{ gap: layout.sectionGap }}>
-      <SettingsGroup id="snapshot-usage" title={tr("storage.snapshots")} description={tr("storage.device")}
-        extra={<IconButton icon="refresh" size="xs" tooltip={tr("storage.refresh")} disabled={busy()}
-          accessibilityLabel="snapshot-storage-refresh" onPress={() => void scan()} />}>
-        <If when={scanning()}><SettingsRow first label={tr("storage.scanning")} /></If>
-        <If when={error()}>{msg => <FloatingNotice tone="danger" message={msg()} />}</If>
-        <If when={data()}>{overview => <>
-          <SettingsRow first label={tr("storage.total")}>
-            <Text style={textStyle("sectionTitle")}>{formatBytes(overview().totalBytes)}</Text>
-          </SettingsRow>
-          <If when={overview().scanErrors.length > 0}>
-            <InlineBanner tone="warning" message={[tr("storage.incomplete"), ...overview().scanErrors].join("\n")} />
-          </If>
-          <Each of={overview().workspaces} key={row => row.workspaceId}>{row =>
-            <SettingsRow label={row().name} description={row().location}>
-              <View style={{ alignItems: "flex-end", gap: space.xs }}>
-                <Text style={textStyle("label")}>{formatBytes(row().bytes)}</Text>
-                <Text style={textStyle("caption")}>{tr("storage.sharedColumn")} · {row().warning ? "—" : formatBytes(row().sharedBytes)}</Text>
+    <View style={{ gap: space.xxl }}>
+      <View style={{ gap: space.md }}>
+        <View style={{ gap: space.xs }}>
+          <ConfigSectionHeader title={tr("storage.snapshots")} extra={
+            <IconButton icon="refresh" size="sm" tooltip={tr("storage.refresh")} disabled={busy()} loading={scanning()}
+              accessibilityLabel="snapshot-storage-refresh" onPress={() => void scan()} />
+          } />
+          <Text style={textStyle("label", { color: palette().textSecondary })}>{tr("storage.device")}</Text>
+        </View>
+        <If when={scanning() && !data()}><Text style={textStyle("caption")}>{tr("storage.scanning")}</Text></If>
+        <If when={error()}>{msg => <InlineBanner tone="danger" message={msg()} />}</If>
+        <If when={data()}>{overview =>
+          <SettingsGroup id="snapshot-cleanup" title={tr("storage.cleanup")} hideTitle>
+            <View style={{ padding: compact() ? space.lg : space.xl, gap: space.lg }}>
+              <View style={{ flexDirection: compact() ? "column" : "row", gap: space.lg,
+                alignItems: compact() ? "stretch" : "center" }}>
+                <View style={{ flex: compact() ? undefined : 1, minWidth: 0 }}>
+                  <SnapshotMetrics total={overview().totalBytes} estimate={estimate()} scanning={scanning()} />
+                </View>
+                <View style={{ flexDirection: compact() ? "row" : "column", gap: space.xs, alignItems: "center",
+                  justifyContent: "space-between", flexWrap: "wrap" }}>
+                  <Button label={tr("storage.cleanup")} variant="primary" size="md" loading={cleaning()}
+                    disabled={busy() || !count()} accessibilityLabel="snapshot-storage-clean" onPress={() => confirming.set(true)} />
+                  <If when={!scanning() && count() > 0}>
+                    <Text style={textStyle("caption")}>{tr("storage.sessionCount", { sessions: formatCount(count()) })}</Text>
+                  </If>
+                </View>
               </View>
-            </SettingsRow>
-          }</Each>
-          <If when={overview().unidentifiedBytes > 0}>
-            <SettingsRow label={tr("storage.unidentified")} description={tr("storage.unidentifiedHint")}>
-              <Text style={textStyle("label")}>{formatBytes(overview().unidentifiedBytes)}</Text>
-            </SettingsRow>
-          </If>
-        </>}</If>
-      </SettingsGroup>
-      <If when={data()}>{overview =>
-        <SettingsGroup id="snapshot-cleanup" title={tr("storage.cleanup")}>
-          <SettingsRow first label={tr("storage.scope")}>
-            <SelectDropdown value={workspace()} size="sm" disabled={busy()} accessibilityLabel="snapshot-storage-workspace"
-              options={[{ value: "", label: tr("storage.allWorkspaces") }, ...overview().workspaces.map(row => ({
-                value: row.workspaceId, label: row.name, description: row.location, accessibilityLabel: "snapshot-scope-" + row.workspaceId,
-              }))]} onChange={value => { workspace.set(value); outcome.set(null); }} />
-          </SettingsRow>
-          <SettingsRow label={tr("storage.period")}>
-            <SelectDropdown<SnapshotPeriod> value={period()} size="sm" disabled={busy()} accessibilityLabel="snapshot-storage-period"
-              options={[
-                { value: "thirtyDays", label: tr("storage.thirtyDays") },
-                { value: "sevenDays", label: tr("storage.sevenDays") },
-                { value: "all", label: tr("storage.all") },
-              ]} onChange={value => {
-                if (value === period()) return;
-                period.set(value);
-                outcome.set(null);
-                void scan();
-              }} />
-          </SettingsRow>
-          <If when={!scanning()}>
-            <Each of={rows()} key={row => row.workspaceId}>{row => <>
-              <If when={row().warning || row().unverifiedReferences}>
-                <InlineBanner tone="warning" message={row().name + " · " + (row().warning ?? tr("storage.unverified"))} />
+              <View style={{ height: 1, backgroundColor: palette().borderSubtle }} />
+              <View style={{ flexDirection: compact() ? "column" : "row", gap: space.lg }}>
+                <View style={{ flex: compact() ? undefined : 1, minWidth: 0, gap: space.sm }}>
+                  <Text style={textStyle("caption")}>{tr("storage.scope")}</Text>
+                  <SelectDropdown value={workspace()} size="sm" fullWidth disabled={busy()} accessibilityLabel="snapshot-storage-workspace"
+                    searchable={overview().workspaces.length > 8}
+                    options={[{ value: "", label: tr("storage.allWorkspaces") }, ...overview().workspaces.map(row => ({
+                      value: row.workspaceId, label: row.name, description: row.location, accessibilityLabel: "snapshot-scope-" + row.workspaceId,
+                    }))]} onChange={value => { workspace.set(value); outcome.set(null); }} />
+                </View>
+                <View style={{ flex: compact() ? undefined : 1, minWidth: 0, gap: space.sm }}>
+                  <Text style={textStyle("caption")}>{tr("storage.period")}</Text>
+                  <SelectDropdown<SnapshotPeriod> value={period()} size="sm" fullWidth disabled={busy()} accessibilityLabel="snapshot-storage-period"
+                    options={[
+                      { value: "thirtyDays", label: tr("storage.thirtyDays") },
+                      { value: "sevenDays", label: tr("storage.sevenDays") },
+                      { value: "all", label: tr("storage.all") },
+                    ]} onChange={value => {
+                      if (value === period()) return;
+                      period.set(value);
+                      outcome.set(null);
+                      void scan();
+                    }} />
+                </View>
+              </View>
+              <If when={scanning() || !count() || excluded() > 0}>
+                <Text style={textStyle("caption")}>{scanning() ? tr("storage.scanning") : [
+                  count() ? "" : tr("storage.noCandidates"),
+                  excluded() ? tr("storage.skipped", { sessions: formatCount(excluded()) }) : "",
+                ].filter(Boolean).join(" ")}</Text>
               </If>
-              <If when={row().candidates.length > 0}>
-                <SettingsRow label={row().name} description={row().location}>
-                  <Button variant="ghost" size="sm" label={tr("storage.sessionCount", { sessions: formatCount(row().candidates.length) })}
-                    trailingIcon={expanded().includes(row().workspaceId) ? "chevron-up" : "chevron-down"}
-                    accessibilityLabel={"snapshot-candidates-" + row().workspaceId}
-                    onPress={() => expanded.update(ids => ids.includes(row().workspaceId)
-                      ? ids.filter(id => id !== row().workspaceId) : [...ids, row().workspaceId])} />
-                </SettingsRow>
-                <If when={expanded().includes(row().workspaceId)}>
-                  <Each of={row().candidates} key={item => item.sessionId}>{item =>
-                    <SettingsRow label={item().name || item().sessionId}>
-                      <Text style={textStyle("caption")}>{item().removed ? tr("storage.removedSession") :
-                        tr("storage.lastActive") + " · " + formatDate(item().activeAt)}</Text>
-                    </SettingsRow>
-                  }</Each>
-                </If>
-              </If>
-            </>}</Each>
-            <SettingsRow label={count() ? preview() : tr("storage.noCandidates")}
-              description={tr("storage.skipped", { sessions: formatCount(excluded()) })}>
-              <Button label={tr("storage.cleanup")} variant="secondary" size="sm" disabled={busy() || !count()}
-                accessibilityLabel="snapshot-storage-clean" onPress={() => confirming.set(true)} />
-            </SettingsRow>
-          </If>
-        </SettingsGroup>
-      }</If>
+            </View>
+          </SettingsGroup>
+        }</If>
+      </View>
+      <If when={data()}>{overview => <View style={{ gap: space.md }}>
+        <If when={overview().scanErrors.length > 0}>
+          <InlineBanner tone="warning" message={[tr("storage.incomplete"), ...overview().scanErrors].join("\n")} />
+        </If>
+        <If when={overview().workspaces.length || overview().unidentifiedBytes}>
+          <Text role="header" style={{ ...textStyle("body"), fontWeight: "600" }}>{tr("storage.breakdown")}</Text>
+          <SettingsGroup id="snapshot-usage" title={tr("storage.breakdown")} hideTitle>
+            <If when={!compact()}><SnapshotColumns /></If>
+            <Each of={overview().workspaces} key={row => row.workspaceId}>{row =>
+              <SnapshotWorkspaceRow row={row()} total={overview().totalBytes}
+                scanning={scanning()} included={included(row().workspaceId)} />
+            }</Each>
+            <If when={overview().unidentifiedBytes > 0}>
+              <UnidentifiedSnapshots bytes={overview().unidentifiedBytes} total={overview().totalBytes} />
+            </If>
+          </SettingsGroup>
+        </If>
+      </View>}</If>
       <If when={outcome()}>{result => <FloatingNotice tone={result().warning ? "warning" : "success"} message={result().message} />}</If>
       <ModalDialog open={confirming()} title={tr("storage.confirmTitle")} size="sm"
         subtitle={tr("storage.confirm", { preview: preview() })} onClose={() => confirming.set(false)}
@@ -8489,7 +8349,7 @@ function ExternalDiscoveryRow(props: { disabled: boolean }) {
   const scope = () => tr(activeWorkspace() ? "settings.externalImports.workspaceScope" : "settings.externalImports.userScope");
   return (
     <SettingsRow label={tr("settings.externalImports.discovery")} description={discovery()?.canChange
-      ? scope() : tr("settings.externalImports.discoveryReadOnly")} first>
+      ? scope() : tr("settings.externalImports.discoveryReadOnly")} wrap={false}>
       <If when={externalDiscoverySaving()}>
         <Spinner size={13} color={palette().accent} />
       </If>
@@ -8512,73 +8372,45 @@ function ExternalSourceControlNotice() {
     onDismiss={() => externalSourceControlError.set(null)} />}</If>;
 }
 
-/** The sources and what they expose, or why the host could not be read. */
-function ExternalApplications(props: {
-  column: ExternalImportColumn;
+/** Resource actions always apply to one source. Discovery itself spans all sources. */
+function ExternalResourceSource(props: {
   choices: ReadonlyArray<{ id: string; displayName: string }>;
   ecosystemId: string;
   locked: boolean;
-  actions?: JSX.Element;
   onSelect: (id: string) => void;
   onRefresh: () => void;
 }) {
-  const snapshot = () => externalSnapshot();
-  const sessionColumn = () => props.column === "sessions";
-  const loading = () => sessionColumn()
-    ? sessionDiscoveryLoad() === "loading" || removedSessionsState() === "loading"
-    : externalLoadState() === "loading";
-  const canRefresh = () => !props.locked && !loading() && (sessionColumn()
-    ? !sessionDiscoveryBusy() && !removedRestoreBusy()
-    : snapshot()?.canRefresh !== false);
+  const loading = () => externalLoadState() === "loading";
   const emptyText = () => {
-    const state = snapshot();
+    const state = externalSnapshot();
+    if (loading()) return tr("common.loading");
     if (state?.discoveryPending) return tr("settings.externalImports.scanning");
     if (state?.discovery && !state.discovery.hasScanned) {
-      return state.discovery.enabled
-        ? tr("settings.externalImports.scanning")
-        : tr("settings.externalImports.notScanned");
+      return tr(state.discovery.enabled ? "settings.externalImports.scanning" : "settings.externalImports.notScanned");
     }
     return tr("settings.externalImports.notDetected");
   };
   return (
-    <SettingsGroup
-      id="external-import-sources"
-      title={tr("settings.externalImports.applications")}
-      extra={
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end", gap: space.sm }}>
-          {props.actions}
-          <If when={loading()}>
-            <Spinner size={13} color={palette().accent} />
-          </If>
-          <Button
-            label={tr("settings.externalImports.refresh")}
-            variant="ghost"
-            size="sm"
-            leadingIcon="refresh"
-            disabled={!canRefresh()}
-            accessibilityLabel={sessionColumn() ? "external-session-import-refresh" : "external-import-refresh"}
-            onPress={props.onRefresh}
-          />
-        </View>
-      }
-    >
-      <If
-        when={props.choices.length > 0}
-        else={
-          <SettingsRow
-            label={tr("settings.externalImports.sourcesTitle")}
-            description={loading() ? tr("common.loading") : sessionColumn()
-              ? tr("settings.externalImports.sessionDiscoveryUnavailable") : emptyText()}
-          />
-        }
-      >
-        <View style={{ minWidth: 0, paddingHorizontal: space.xs, paddingVertical: space.sm }}>
-          <TabGroup accessibilityLabel={tr("settings.externalImports.applications")} size="sm" wrap
-            items={props.choices.map(app => ({
-              value: app.id, label: app.displayName, testID: `external-app-${app.id}`, disabled: props.locked,
-              icon: <ProductBrandIcon productId={app.id} />,
-            }))} value={props.ecosystemId} onChange={props.onSelect} />
-        </View>
+    <SettingsGroup id="external-import-sources" title={tr("settings.externalImports.resourceTitle")}
+      description={tr("settings.externalImports.resourceHint")}
+      extra={<IconButton icon="refresh" size="sm" tooltip={tr("settings.externalImports.refresh")}
+        accessibilityLabel="external-import-refresh" loading={loading()}
+        disabled={props.locked || loading() || externalSnapshot()?.canRefresh === false} onPress={props.onRefresh} />}>
+      <If when={props.choices.length > 0} else={
+        <SettingsRow label={tr("settings.externalImports.applications")} description={emptyText()} first />
+      }>
+        <ConfigRow label={tr("settings.externalImports.applications")} divider={false} wrap={false}
+          controlWidth={230} controlAlign="stretch">
+          <SelectDropdown size="sm" fullWidth align="end" testID="external-resource-source"
+            accessibilityLabel={tr("settings.externalImports.applications")} value={props.ecosystemId}
+            disabled={props.locked || loading()} onChange={props.onSelect}
+            options={props.choices.map(source => ({
+              value: source.id, label: source.displayName, accessibilityLabel: "external-app-" + source.id,
+            }))} />
+        </ConfigRow>
+      </If>
+      <If when={externalSnapshot()?.discovery}>
+        <ExternalDiscoveryRow disabled={props.locked || loading()} />
       </If>
     </SettingsGroup>
   );
@@ -8605,55 +8437,85 @@ function ExternalApplicationCommands(props: { ecosystemId: string; query: string
     source={source(item())?.displayName} location={source(item())?.location} onClose={() => viewed.set(null)} />}</If></>;
 }
 
-function ExternalApplicationSessions(props: { ecosystemId: string; name: string }) {
-  const available = () => canSetSessionDiscovery(props.ecosystemId);
-  const description = () => {
-    if (sessionDiscoveryLoad() === "loading" || removedSessionsState() === "loading") return tr("common.loading");
-    return available() ? undefined : tr("settings.externalImports.sessionDiscoveryUnavailable");
-  };
-  return <SettingsGroup id="external-import-sessions" title="">
-    <SettingsRow label={tr("settings.externalImports.sessionDiscovery", { name: props.name })} description={description()} first>
-      <ToggleSwitch value={sessionDiscoveryConfig()?.[props.ecosystemId] === true}
-        disabled={!available() || Boolean(sessionDiscoveryBusy())}
-        accessibilityLabel={`external-session-discovery-${props.ecosystemId}`}
-        onChange={next => void setSessionDiscovery(props.ecosystemId, next)} />
-    </SettingsRow>
-    <If when={sessionDiscoveryError()}>
-      {error => <FloatingNotice tone="danger" message={localizeHostError(error())} />}
+function ExternalSessionSources(props: {
+  choices: ReadonlyArray<{ id: string; displayName: string }>;
+  locked: boolean;
+  onRefresh: () => void;
+}) {
+  const reading = () => externalLoadState() === "loading" || sessionDiscoveryLoad() === "loading"
+    || removedSessionsState() === "loading" || removedSessionsState() === "idle";
+  const device = () => scopeDeviceName();
+  return <SettingsGroup id="external-session-sources" title={tr("settings.externalImports.sessionList")}
+    description={device() ? tr("settings.externalImports.sessionHintDevice", { device: device() })
+      : tr("settings.externalImports.sessionHint")}
+    extra={<IconButton icon="refresh" size="sm" tooltip={tr("settings.externalImports.refresh")}
+      disabled={props.locked || reading()} loading={reading()} accessibilityLabel="external-session-import-refresh" onPress={props.onRefresh} />}>
+    <If when={sessionDiscoveryError()} else={
+      <If when={removedSessionsState() === "error"}>
+        <InlineBanner tone="danger" message={tr("settings.externalImports.removedLoadFailed")}
+          actionLabel={tr("common.retry")} onAction={() => void loadRemovedSessions()} />
+      </If>
+    }>
+      {message => <InlineBanner tone="danger" message={localizeHostError(message())}
+        actionLabel={tr(sessionDiscoveryLoad() === "error" ? "common.retry" : "common.refresh")}
+        onAction={props.onRefresh} />}
     </If>
+    <If when={props.choices.length > 0 && sessionDiscoveryConfig() !== null} else={
+      <If when={reading()} else={
+        <If when={!sessionDiscoveryError()}>
+          <SettingsRow first label={tr("settings.externalImports.sessionDiscoveryUnavailable")} />
+        </If>
+      }><SettingsLoadingLine /></If>
+    }>
+      <Each of={props.choices} key={source => source.id}>
+        {(source, index) => {
+          const id = () => source().id;
+          const available = () => canSetSessionDiscovery(id());
+          return <ConfigRow label={source().displayName} labelLeading={<ProductBrandIcon productId={id()} size={18} />}
+            topDivider={index() > 0} divider={false} wrap={false} testID={`external-app-${id()}`}>
+            <If when={sessionDiscoveryBusy() === id()}>
+              <Spinner size={13} color={palette().accent} />
+            </If>
+            <If when={!reading() && !available() && sessionDiscoveryLoad() === "ready"}>
+              <Text style={textStyle("caption")}>{tr(removedSessionsState() === "error" ? "common.unavailable" : "settings.externalImports.sessionUnavailable")}</Text>
+            </If>
+            <ToggleSwitch value={sessionDiscoveryConfig()?.[id()] === true}
+              disabled={!available() || reading() || props.locked}
+              testID={`external-session-discovery-${id()}`}
+              accessibilityLabel={tr("settings.externalImports.sessionDiscovery", { name: source().displayName })}
+              onChange={next => void setSessionDiscovery(id(), next)} />
+          </ConfigRow>;
+        }}
+      </Each>
+    </If>
+    <RemovedExternalSessions />
   </SettingsGroup>;
 }
 
-/** Source sessions the user removed from the list, which can be added again. */
-function RemovedExternalSessions(props: { ecosystemId: string }) {
+/** The source and workspace are shown together so restoring does not require guessing the source first. */
+function RemovedExternalSessions() {
   const expanded = signal(false);
-  const rows = () => removedSessions().filter(row => row.ecosystemId === props.ecosystemId);
-  let ecosystemId = props.ecosystemId;
-  effect(() => {
-    const next = props.ecosystemId;
-    if (next === ecosystemId) return;
-    ecosystemId = next;
-    expanded.set(false);
-  });
+  const rows = removedSessions;
   return (
-    <SettingsGroup id="external-import-removed-sessions" title="">
-      <ExternalImportDisclosure label={tr("settings.externalImports.removedTitle")}
-        testID="external-removed-toggle" expanded={expanded()} onPress={() => expanded.set(!expanded())} />
-      <If when={expanded()}>
-        <If when={removedSessionsState() === "error"}>
-          <SettingsRow label={tr("settings.externalImports.removedLoadFailed")} first>
-            <Button label={tr("common.retry")} variant="ghost" size="sm"
-              accessibilityLabel="external-removed-retry" onPress={() => void loadRemovedSessions()} />
-          </SettingsRow>
+    <If when={expanded() || rows().length > 0}>
+      <ConfigRow label={tr("settings.externalImports.removedTitle")} testID="external-removed-toggle"
+        topDivider divider={false} wrap={false} expanded={expanded()} onPress={() => expanded.update(open => !open)}>
+        <If when={rows().length > 0}>
+          <Text style={textStyle("caption", { tabular: true })}>{formatCount(rows().length)}</Text>
         </If>
+        <View style={rotatingChevronStyle(expanded())}>
+          <Icon name="chevron-right" size={14} color={palette().textMuted} />
+        </View>
+      </ConfigRow>
+      <If when={expanded()}>
         <If when={removedSessionsState() === "unsupportedHost"}>
           <SettingsRow label={tr("settings.externalImports.removedUnsupported")} first />
         </If>
         <If when={removedSessionsState() === "loading" || removedSessionsState() === "idle"}>
           <SettingsRow label={tr("common.loading")} first />
         </If>
-        <If when={removedSessionsState() === "ready"}>
-          <If when={rows().length === 0}>
+        <If when={removedSessionsState() === "ready" || removedSessionsState() === "error"}>
+          <If when={rows().length === 0 && removedSessionsState() === "ready"}>
             <SettingsRow label={tr("settings.externalImports.removedEmpty")} first />
           </If>
           <Each of={rows()} key={row => removedSessionKey(row)}>
@@ -8680,27 +8542,11 @@ function RemovedExternalSessions(props: { ecosystemId: string }) {
           </Each>
         </If>
       </If>
-    </SettingsGroup>
+    </If>
   );
 }
 
 type ExternalImportColumn = "sessions" | "resources";
-function ExternalImportDisclosure(props: {
-  label: string;
-  testID: string;
-  expanded: boolean;
-  divider?: boolean;
-  disabled?: boolean;
-  onPress: () => void;
-}) {
-  return <ConfigRow label={props.label} testID={props.testID} onPress={props.onPress}
-    disabled={props.disabled} expanded={props.expanded} topDivider={props.divider}
-    divider={props.expanded} wrap={false}>
-    <View style={rotatingChevronStyle(props.expanded)}>
-      <Icon name="chevron-right" size={14} color={palette().textMuted} />
-    </View>
-  </ConfigRow>;
-}
 
 function ExternalImportSection() {
   const selectedAppId = signal("");
@@ -8716,7 +8562,7 @@ function ExternalImportSection() {
   const instructionSummary = signal<{ id: string; status: ExternalResourceStatus } | null>(null);
   let pageStart: ViewRef | null = null;
   const locked = () => appBatchBusy() || petBusy() || Boolean(mcpImportBusy() || (detail() === "hooks" && hookBatchState()?.busy)
-    || externalSourceControlBusy() || externalDiscoverySaving());
+    || externalSourceControlBusy() || externalDiscoverySaving() || sessionDiscoveryBusy() || removedRestoreBusy());
   const refresh = () => {
     assetsRefreshVersion.update(version => version + 1);
     void loadExternalImport(true);
@@ -8748,7 +8594,6 @@ function ExternalImportSection() {
   });
   const sessionApps = computed(() => externalImportApplications().filter(app => Object.hasOwn(EXTERNAL_SESSION_NAMES, app.id)));
   const assetApps = externalImportApplications;
-  const sessionApp = computed(() => sessionApps().find(choice => choice.id === selectedAppId()) ?? sessionApps()[0] ?? null);
   const app = computed(() => assetApps().find(choice => choice.id === selectedAppId()) ?? assetApps()[0] ?? null);
   const appId = () => app()?.id ?? "";
   const hasRuntimeCatalog = () => !app()?.sessionOnly && app()?.resourceTabs === undefined;
@@ -8783,6 +8628,8 @@ function ExternalImportSection() {
     detail.set(null);
     search.set("");
     petSummary.set(null);
+    hookBatchState.set(null);
+    instructionSummary.set(null);
     selectedAppId.set(id);
   }
   const activeDetail = computed(() => {
@@ -8826,11 +8673,8 @@ function ExternalImportSection() {
     if (snapshot?.discovery?.enabled === false) return disabledLabel();
     return snapshot?.discovery?.hasScanned ? countLabel(0) : availableLabel();
   }
-  function categoryStatus(kind: ExternalResourceCategory): string | null {
+  function categoryStatus(kind: ExternalResourceDetail): string | null {
     switch (kind) {
-      case "preferences":
-      case "memory":
-      case "plugin": return null;
       case "instruction": {
         const summary = instructionSummary();
         return hasInstructions() ? readStatus(summary?.id === appId() ? summary.status : undefined) : null;
@@ -8859,9 +8703,8 @@ function ExternalImportSection() {
       default: return catalogStatus(kind);
     }
   }
-  function openCategory(kind: ExternalResourceCategory) {
+  function openCategory(kind: ExternalResourceDetail) {
     if (locked() || categoryStatus(kind) === null) return;
-    if (kind === "preferences" || kind === "memory" || kind === "plugin") return;
     search.set("");
     detail.set(kind);
   }
@@ -8876,8 +8719,11 @@ function ExternalImportSection() {
   </If>;
   const manageMcp = () => { closeCategory(); requestSettingsPage("mcp"); };
   const managePets = () => { closeCategory(); requestSettingsPage("pet"); };
-  const overview = () => <ExternalResourceOverview ecosystemId={appId()} locked={locked()}
-    onOpen={openCategory} status={categoryStatus} />;
+  const overview = () => <ExternalResourceOverview ecosystemId={appId()} name={app()?.displayName ?? ""}
+    locked={locked()} onOpen={openCategory} status={categoryStatus}
+    actions={<If when={hasRuntimeCatalog() && hasHooks() && Boolean(externalSnapshot())}>
+      <ExternalAppBatchActions appId={appId()} mcpIds={appMcpIds()} hooks={hookBatchState()} onBusyChange={appBatchBusy.set} />
+    </If>} />;
   function canSearch(id: ExternalResourceDetail) {
     switch (id) {
       case "pets": return false;
@@ -8966,7 +8812,7 @@ function ExternalImportSection() {
         />
       </If>
       <If when={externalLoadState() === "error"}>
-        <FloatingNotice
+        <InlineBanner
           tone="danger"
           accessibilityLabel="external-import-error"
           message={`${tr("settings.externalImports.loadFailed")} ${localizeHostError(externalError())}`}
@@ -8975,27 +8821,19 @@ function ExternalImportSection() {
         />
       </If>
       <If when={externalBlock() === "" && externalLoadState() !== "error"}>
-        <TabGroup size="sm" wrap accessibilityLabel={tr("settings.page.externalImport")}
-          value={column()} onChange={selectColumn} items={[
-            { value: "sessions", label: tr("settings.externalImports.sessionsTitle"), testID: "external-import-tab-sessions", disabled: locked() },
-            { value: "resources", label: tr("settings.externalImports.resourceEntry"), testID: "external-import-tab-resources", disabled: locked() },
+        <SegmentedTabs size={settingsCompact() ? "sm" : "md"} style={{ backgroundColor: palette().surfaceSubtle }} disabled={locked()}
+          accessibilityLabel={tr("settings.page.externalImport")} value={column()} onChange={selectColumn} options={[
+            { value: "sessions", label: tr("settings.externalImports.sessionsTitle"), testID: "external-import-tab-sessions" },
+            { value: "resources", label: tr("settings.externalImports.resourceEntry"), testID: "external-import-tab-resources" },
           ]} />
         <If when={column() === "sessions"} else={
           <View testID="external-import-resources" style={{ minWidth: 0, gap: layout.sectionGap }}>
-            <If when={externalSnapshot()?.discovery}>
-              <SettingsGroup id="external-import-resource-discovery" title="">
-                <ExternalDiscoveryRow disabled={locked()} />
-              </SettingsGroup>
-            </If>
-            <ExternalApplications column="resources" choices={assetApps()} ecosystemId={appId()} locked={locked()} onSelect={selectApp} onRefresh={refresh}
-              actions={<If when={hasRuntimeCatalog() && hasHooks() && Boolean(externalSnapshot())}>
-                <ExternalAppBatchActions appId={appId()} mcpIds={appMcpIds()} hooks={hookBatchState()} onBusyChange={appBatchBusy.set} />
-              </If>} />
+            <ExternalResourceSource choices={assetApps()} ecosystemId={appId()} locked={locked()} onSelect={selectApp} onRefresh={refresh} />
             <If when={!detail()}><ExternalSourceControlNotice />{mcpNotice()}</If>
             <If when={externalDiscoveryError()}>{err => <FloatingNotice tone="danger" accessibilityLabel="external-discovery-error"
               message={[tr("settings.externalImports.discoverySaveFailed"), localizeHostError(err())].join(" ")} />}</If>
             <If when={externalSnapshot()}>
-              {overview()}
+              <If when={app()}>{overview()}</If>
               <If when={hasHooks()}>
                 <ExternalAppHooks ecosystemId={appId()} refreshVersion={assetsRefreshVersion()} query={query()}
                   searchControl={canSearch("hooks") ? resourceSearch() : undefined}
@@ -9024,12 +8862,7 @@ function ExternalImportSection() {
           </View>
         }>
           <View testID="external-import-sessions" style={{ minWidth: 0, gap: layout.sectionGap }}>
-            <If when={sessionApp()}>
-              <ExternalApplicationSessions ecosystemId={sessionApp()?.id ?? ""} name={sessionApp()?.displayName ?? ""} />
-            </If>
-            <ExternalApplications column="sessions" choices={sessionApps()} ecosystemId={sessionApp()?.id ?? ""}
-              locked={locked()} onSelect={selectApp} onRefresh={refreshSessions} />
-            <If when={sessionApp()}><RemovedExternalSessions ecosystemId={sessionApp()?.id ?? ""} /></If>
+            <ExternalSessionSources choices={sessionApps()} locked={locked()} onRefresh={refreshSessions} />
           </View>
         </If>
       </If>
@@ -9094,6 +8927,7 @@ function ModelsPage() {
     <SegmentedTabs
       size={settingsCompact() ? "sm" : "md"}
       value={activeTab()}
+      style={{ backgroundColor: palette().surfaceSubtle }}
       scrollable={scrollTabs()}
       options={tabOptions()}
       onChange={tab => requestSettingsTransition({ kind: "models-tab", tab })}
@@ -9201,7 +9035,6 @@ function SettingsPageBody(props: { pageId: SettingsPageId }) {
   }
   if (page === "devices") return <AccountDevicesPage />;
   if (page === "openbitfun") return <OpenBitFunSection />;
-  if (page === "activity") return <ActivityPage />;
   if (page === "storage") return (
     <If when={snapshotStorageAvailable()} else={
       <UnsupportedNote title={tr("settings.page.storage")} message={tr("storage.desktopOnly")} />
@@ -9263,13 +9096,10 @@ function SettingsPageBody(props: { pageId: SettingsPageId }) {
   if (page === "external-import") return <ExternalImportSection />;
   if (page === "web-search") return <WebSearchSection />;
   if (page === "desktop-control") {
-    // wave22-p5: the device's own desktop-control permissions under its switches.
     return (
       <View style={{ gap: layout.sectionGap }}>
-        <FieldSection sectionId="tools" />
+        <BrowserSettings />
         <ComputerUseSection />
-        {/* wave22-p2: the user's own Chrome or Edge. */}
-        <ExternalBrowserSection />
         <If when={windowShellId() === "nsh-desktop" && !isRemotePeerContext()}>
           <ExternalControlSection />
         </If>
@@ -9277,23 +9107,19 @@ function SettingsPageBody(props: { pageId: SettingsPageId }) {
     );
   }
   if (page === "mcp") {
+    return <Anchor id="mcp"><McpSection /></Anchor>;
+  }
+  if (page === "external-agents") {
     return (
-      <View style={{ gap: layout.sectionGap }}>
-        <Anchor id="mcp">
-          <McpSection />
-        </Anchor>
-        <Anchor id="acp">
-          <View style={{ gap: layout.sectionGap }}>
-            <AcpSection />
-            <If when={acpSupported() === false}>
-              <UnsupportedNote title={tr("settings.page.externalAgents")} message={unsupportedOnDevice()} />
-            </If>
-          </View>
-        </Anchor>
-      </View>
+      <Anchor id="acp">
+        <AcpSection />
+        <If when={acpSupported() === false}>
+          <UnsupportedNote title={tr("settings.page.externalAgents")} message={unsupportedOnDevice()} />
+        </If>
+      </Anchor>
     );
   }
-  if (page === "usage") return <UsageSection />;
+  if (page === "usage") return <UsagePage />;
   return (
     <View style={{ gap: layout.sectionGap }}>
       <FieldSection sectionId="diagnostics" />
@@ -9430,11 +9256,19 @@ function SettingsPageViewport(props: { pageId: SettingsPageId; deviceId: string;
   let viewportHeight = 0;
   let contentHeight = 0;
   const formViewportWidth = signal(0);
-  const compactForm = () => formViewportWidth() > 0
-    ? formViewportWidth() <= SETTINGS_FORM_STACK_WIDTH
-    : settingsCompact();
+  const compactForm = () => {
+    if (!formViewportWidth()) return settingsCompact();
+    // Leave room for the three numeric columns at the user's text scale.
+    if (pageId === "storage") {
+      return Math.min(SETTINGS_CONTENT_MAX, formViewportWidth() - settingsGutter() * 2) <= textSize(SETTINGS_FORM_STACK_WIDTH);
+    }
+    return formViewportWidth() <= SETTINGS_FORM_STACK_WIDTH;
+  };
   let lastRestoration = 0;
   const page = () => settingsPageEntry(pageId);
+  const showBack = () => settingsCompact() && !props.shellBackButton;
+  const showSync = () => settingsScopeOf(pageId) === "preferences" && accountSyncCaptionShown();
+  const showTarget = () => pageId === "desktop-control" && Boolean(scopeDeviceName() || computerUseStatus()?.platform);
   const stopRestoring = () => { restoring = false; };
   const restore = () => {
     if (activeSettingsAnchor()) stopRestoring();
@@ -9464,45 +9298,38 @@ function SettingsPageViewport(props: { pageId: SettingsPageId; deviceId: string;
         userSelect: "text", width: "100%", maxWidth: SETTINGS_CONTENT_MAX + settingsGutter() * 2, minWidth: 0,
         paddingHorizontal: settingsGutter(),
         paddingTop: settingsCompact() ? space.lg : space.xl,
-        paddingBottom: space.x5l, gap: pageId === "mcp" ? space.xl : settingsCompact() ? space.x3l : space.x3l + space.xs,
+        paddingBottom: space.x5l, gap: pageId === "storage" ? (settingsCompact() ? space.xs : space.xl)
+          : settingsCompact() ? space.x3l : space.x3l + space.xs,
       }}>
-        <View style={{ flexDirection: "row", flexWrap: pageId === "mcp" ? "wrap" : undefined, alignItems: "center", gap: space.sm }}>
-          <If when={!settingsCompact() || pageId === "mcp" || (settingsScopeOf(pageId) === "preferences" && accountSyncCaptionShown())}>
-            <View selectable style={{ flex: 1, flexBasis: pageId === "mcp" ? space.x5l * 3 : undefined, minWidth: 0, gap: space.xs }}>
-              <If when={!settingsCompact()}>
-                <UiTheme.Provider value={componentAppearance()}>
-                  <PageHeader level={2} titleTestID="settings-page-title" title={tr(page().labelKey)} />
-                </UiTheme.Provider>
-              </If>
-              <If when={pageId === "mcp"}>
-                <Text style={textStyle("caption")}>{tr("settings.mcp.subtitle")}</Text>
-              </If>
-              <If when={settingsScopeOf(pageId) === "preferences" && accountSyncCaptionShown()}>
-                <Text accessibilityLabel="settings-synced" style={textStyle("caption", { color: palette().textMuted })}>
-                  {tr("settings.synced")}
-                </Text>
-              </If>
-            </View>
-          </If>
-          <If when={pageId === "usage"}>
-            <IconButton
-              icon="refresh"
-              size="sm"
-              tooltip={tr("settings.usage.reload")}
-              accessibilityLabel="usage-reload"
-              disabled={usageLoading() || usageActivityLoading()}
-              onPress={() => void loadUsage(true)}
-            />
-          </If>
-          <If when={settingsCompact() && !props.shellBackButton}>
-            <Button label={tr("nav.settings")} variant="ghost" size="sm" leadingIcon="chevron-left"
-              accessibilityLabel="settings-compact-pages" style={{ minHeight: layout.touchTarget, flexShrink: 0 }}
-              onPress={() => requestSettingsTransition({ kind: "compact-list" })} />
-          </If>
-          <If when={pageId === "mcp" && settingsLoaded()}>
-            <McpPageActions />
-          </If>
-        </View>
+        <If when={!settingsCompact() || showBack() || showSync() || showTarget()}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+            <If when={showBack()}>
+              <Button label={tr("nav.settings")} variant="ghost" size="sm" leadingIcon="chevron-left"
+                accessibilityLabel="settings-compact-pages" style={{ minHeight: layout.touchTarget, flexShrink: 0 }}
+                onPress={() => requestSettingsTransition({ kind: "compact-list" })} />
+            </If>
+            <If when={!settingsCompact() || showSync()}>
+              <View selectable style={{ flex: 1, minWidth: 0, gap: space.xs }}>
+                <If when={!settingsCompact()}>
+                  <UiTheme.Provider value={componentAppearance()}>
+                    <PageHeader level={2} titleTestID="settings-page-title" title={tr(page().labelKey)} />
+                  </UiTheme.Provider>
+                </If>
+                <If when={showSync()}>
+                  <Text accessibilityLabel="settings-synced" style={textStyle("caption", { color: palette().textMuted })}>
+                    {tr("settings.synced")}
+                  </Text>
+                </If>
+              </View>
+            </If>
+            <If when={showTarget()}>
+              <Text style={{ ...textStyle("caption"), marginLeft: "auto", color: palette().textSecondary, flexShrink: 1,
+                minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }} accessibilityLabel="control-target">
+                {tr("settings.desktopControl.device", { name: controlDeviceLabel() })}
+              </Text>
+            </If>
+          </View>
+        </If>
         <If when={settingsNotice()}>
           {notice => <FloatingNotice tone={settingsNoticeTone(notice())} message={localizeHostError(notice())}
             onDismiss={() => settingsNotice.set("")} />}
@@ -9839,7 +9666,8 @@ function SettingsNavigationPanel(props: { compact?: boolean; docked?: boolean })
       const section = sectionOfField(field);
       return section ? [resolveSettingsPage(section.page)] : [];
     }));
-    if (acpJsonDirty() || mcpJsonDirty() || mcpDraftDirty() || mcpImportDirty()) pages.add("mcp");
+    if (acpJsonDirty()) pages.add("external-agents");
+    if (mcpJsonDirty() || mcpDraftDirty() || mcpImportDirty()) pages.add("mcp");
     return pages;
   });
   const searchMode = () => settingsSearchQuery().trim().length > 0;
@@ -9887,9 +9715,12 @@ function SettingsNavigationPanel(props: { compact?: boolean; docked?: boolean })
   });
 
   return (
-    <View style={{ flex: 1, minHeight: 0, minWidth: 0, gap: props.docked ? space.sm : metrics.gap, paddingTop: props.docked ? space.xs : inset() }}>
+    <View style={{ flex: 1, minHeight: 0, minWidth: 0, gap: props.docked || props.compact ? space.sm : metrics.gap,
+      paddingTop: props.compact ? 0 : props.docked ? space.xs : inset() }}>
       <View style={{ flexShrink: 0, paddingHorizontal: inset() }}>
         <SearchField value={settingsSearchQuery()} onChange={edit} onSubmit={submit} onClear={clear}
+          surface={props.compact ? "filter" : undefined}
+          pill={props.compact ? false : undefined}
           inputRef={node => { input = node; }}
           onFocus={() => focused.set(true)}
           onBlur={() => {
@@ -9898,20 +9729,19 @@ function SettingsNavigationPanel(props: { compact?: boolean; docked?: boolean })
           }}
           onCompositionChange={value => composing.set(value)}
           accessibilityExpanded={searchMode()} accessibilityActiveDescendant={activeNode()}
-          placeholder={tr("settings.search.placeholder")} size={props.compact ? "lg" : "sm"}
-          style={props.compact ? { height: layout.touchTarget, minHeight: layout.touchTarget } : undefined}
+          placeholder={tr("settings.search.placeholder")} size="sm"
           accessibilityLabel={props.compact ? "settings-compact-search" : "settings-search"} />
       </View>
       <Scroll smoothWheel ref={node => { viewport = node; }} testID="settings-navigation-scroll"
         style={{ flex: 1, minHeight: 0 }} keyboardShouldPersistTaps="handled"
         contentStyle={{ paddingHorizontal: inset(), paddingBottom: space.xl }}>
         <If when={searchMode()} else={
-          <View style={{ gap: props.compact ? layout.sectionGap : space.md }}>
+          <View style={{ gap: props.compact ? space.lg : space.md }}>
             <Each of={SETTINGS_PAGE_GROUPS} key={group => group.id}>
               {group => {
                 const heading = () => tr(group().labelKey);
                 const extra = () => group().id === "device" ? <DeviceScopeChip /> : undefined;
-                return <View>
+                return <View testID={"settings-page-group-" + group().id}>
                   <If when={props.compact} else={<SettingsNavGroupLabel label={heading()} extra={extra()} docked={props.docked} />}>
                     <SectionHeader title={heading()} extra={extra()} />
                   </If>
@@ -10153,8 +9983,58 @@ const COMPUTER_PERMISSION_STATES: Record<string, MessageKey> = {
   unavailable: "computerUse.state.unavailable",
 };
 
-function ComputerPermissionRowView(props: { row: () => ComputerPermissionRow; first: () => boolean }) {
+// Keep the field registry as the single owner of paths, defaults and search entries.
+const controlFields = SETTINGS_SECTIONS.find(section => section.id === "tools")!.fields;
+const preferredBrowser = controlFields.find(field => field.id === "preferred-browser")!;
+
+function controlDeviceLabel(): string {
+  const os = computerUseStatus()?.platform;
+  const platform = os === "macos" ? "macOS" : os === "windows" ? "Windows" : os === "linux" ? "Linux" : os;
+  return [scopeDeviceName(), platform].filter(Boolean).join(" · ");
+}
+
+function BrowserSettings() {
+  return (
+    <Anchor id="tools">
+      <SectionNoticeBanner notice={sectionNotice("tools")} onDismiss={() => setSectionNotice("tools", "")} />
+      <ExternalBrowserSection preference={String(fieldDisplay(preferredBrowser) || preferredBrowser.emptyMeans)}
+        saving={fieldSaving(preferredBrowser)} onRefresh={() => void loadBrowserChoices(true)}>
+        <FieldRow spec={preferredBrowser} first disabled={externalBrowserAction() !== null || externalBrowserUnsupported()} />
+        <FieldRow spec={controlFields.find(field => field.id === "browser-control-auto-connect")!} disabled={externalBrowserUnsupported()} />
+      </ExternalBrowserSection>
+    </Anchor>
+  );
+}
+
+function permissionDescription(row: ComputerPermissionRow): string | undefined {
+  const platform = computerUseStatus()?.platform;
+  if (row.kind === "accessibility") {
+    if (platform === "windows") return tr("computerUse.help.windowsInput");
+    if (platform === "linux") return tr("computerUse.help.linuxAccess");
+    if (platform === "macos") return tr("computerUse.help.access");
+  }
+  if (row.kind === "screen_recording") {
+    if (platform === "windows") {
+      if (row.state !== "unavailable") return tr("computerUse.help.windowsCapture");
+      // Earlier hosts distinguish an unavailable desktop and missing graphics capture in detail only.
+      if (row.detail?.startsWith("Windows interactive desktop")) return tr("computerUse.help.windowsLocked");
+      if (row.detail?.startsWith("Windows Graphics Capture")) return tr("computerUse.help.windowsUnsupported");
+      return tr("computerUse.help.windowsUnavailable");
+    }
+    if (platform === "macos") return tr(row.state === "unavailable"
+      ? "computerUse.help.unlock" : "computerUse.help.capture");
+    if (platform === "linux") return tr("computerUse.help.linuxCapture");
+  }
+  if (platform === "linux" && row.kind === "input_posting") return tr("computerUse.help.linuxInput");
+  return row.detail && localizeHostError(row.detail);
+}
+
+function ComputerPermissionRowView(props: { row: () => ComputerPermissionRow }) {
   const label = () => {
+    if (computerUseStatus()?.platform === "windows") {
+      if (props.row().kind === "accessibility") return tr("computerUse.inputControl");
+      if (props.row().kind === "screen_recording") return tr("computerUse.captureDisplay");
+    }
     const key = COMPUTER_PERMISSION_LABELS[props.row().kind];
     return key ? tr(key) : props.row().kind;
   };
@@ -10164,22 +10044,22 @@ function ComputerPermissionRowView(props: { row: () => ComputerPermissionRow; fi
   };
   const needsAction = () => props.row().state === "required" || props.row().state === "session_required";
   return (
-    <SettingsRow label={label()} description={props.row().detail} first={props.first()}>
+    <SettingsRow label={label()} description={permissionDescription(props.row())}>
       <View
         style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm, marginLeft: "auto" }}
         testID={`computer-use-${props.row().kind}`}
       >
-        <If when={needsAction() && props.row().requestable} else={
-          <Text style={textStyle("caption", { color: needsAction() ? stateColor("needs_you") : palette().textMuted })}>
-            {stateWord()}
-          </Text>
-        }>
+        <Text style={textStyle("caption", { color: needsAction() || props.row().state === "unavailable" ? stateColor("needs_you") : palette().textSecondary })}>
+          {stateWord()}
+        </Text>
+        <If when={needsAction() && props.row().requestable}>
           <Button
-            label={stateWord()}
+            label={tr("computerUse.requestAccess")}
             tooltip={tr("computerUse.request", { permission: label() })}
             variant="outline"
             size="sm"
             loading={computerUseBusy() === props.row().kind}
+            disabled={Boolean(computerUseBusy()) || computerUseState() === "loading"}
             testID={`computer-use-request-${props.row().kind}`}
             accessibilityLabel={`${stateWord()} · ${tr("computerUse.request", { permission: label() })}`}
             onPress={() => void requestComputerPermission(props.row().kind)}
@@ -10190,6 +10070,7 @@ function ComputerPermissionRowView(props: { row: () => ComputerPermissionRow; fi
             label={tr("computerUse.openSettings")}
             variant="ghost"
             size="sm"
+            disabled={Boolean(computerUseBusy()) || computerUseState() === "loading"}
             testID={`computer-use-open-${props.row().kind}`}
             accessibilityLabel={`${tr("computerUse.openSettings")} · ${label()}`}
             onPress={() => void openComputerUseSettings(props.row().kind)}
@@ -10342,43 +10223,38 @@ function ExternalControlSection() {
 function ComputerUseSection() {
   effect(() => {
     deviceContext();
-    void loadComputerUseStatus();
+    backendConnection();
+    untracked(() => {
+      resetComputerUse();
+      void loadComputerUseStatus();
+    });
   });
+  const loading = () => computerUseState() === "loading";
   return (
-    <>
+    <SettingsGroup id="computer-use" title={tr("computerUse.title")}
+      notice={computerUseState() === "failed" ? "" : computerUseNotice()}
+      onDismissNotice={() => computerUseNotice.set("")}
+      extra={<IconButton icon="refresh" size="sm" tooltip={tr("computerUse.refresh")}
+        disabled={loading() || Boolean(computerUseBusy())}
+        accessibilityLabel="computer-use-refresh" onPress={() => void loadComputerUseStatus()} />}>
+      <FieldRow spec={controlFields.find(field => field.id === "computer-use")!} first disabled={computerUseState() === "unsupported"} />
       <If when={computerUseState() === "unsupported"}>
-        <UnsupportedNote title={tr("computerUse.title")} message={unsupportedOnDevice()} />
+        <SettingsRow label={unsupportedOnDevice()} />
       </If>
-      <If when={computerUseState() !== "unsupported"}>
-        <SettingsGroup
-          id="computer-use"
-          title={tr("computerUse.title")}
-          description={tr("computerUse.body")}
-          notice={computerUseNotice() ? localizeHostError(computerUseNotice()) : ""}
-          onDismissNotice={() => computerUseNotice.set("")}
-          extra={
-            <IconButton
-              icon="refresh"
-              size="sm"
-              tooltip={tr("computerUse.refresh")}
-              accessibilityLabel="computer-use-refresh"
-              onPress={() => void loadComputerUseStatus()}
-            />
-          }
-        >
-          <If when={computerUseState() === "loading" && !computerUseStatus()}>
-            <SettingsRow label={tr("computerUse.loading")} first={true} />
-          </If>
-          <Each of={computerUseStatus()?.permissions ?? []} key={row => row.kind}>
-            {(row, index) => <ComputerPermissionRowView row={row} first={() => index() === 0} />}
-          </Each>
-        </SettingsGroup>
+      <If when={loading() && !computerUseStatus()}><SettingsLoadingLine /></If>
+      <If when={computerUseState() === "failed"}>
+        <SettingsRow label={tr("computerUse.readFailed")} description={localizeHostError(computerUseNotice())}>
+          <Button size="sm" variant="ghost" label={tr("common.retry")} onPress={() => void loadComputerUseStatus()} />
+        </SettingsRow>
       </If>
-    </>
+      <Each of={computerUseStatus()?.permissions ?? []} key={row => row.kind}>
+        {row => <ComputerPermissionRowView row={row} />}
+      </Each>
+    </SettingsGroup>
   );
 }
 
-// ── wave22-p5: Device › Diagnostics › settings export and import ──────────────
+// ── Device › Diagnostics › settings export and import ──
 
 async function exportSettingsToClipboard(): Promise<void> {
   try {

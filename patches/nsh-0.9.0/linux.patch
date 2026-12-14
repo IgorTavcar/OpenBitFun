@@ -90,3 +90,134 @@
          // A real keystroke where there are real key events: GTK's
          // shortcut controllers, the focus' key bindings and the input
          // method see it as they see a keyboard's.
+--- a/src/keymap.rs
++++ b/src/keymap.rs
+@@ -505,7 +505,14 @@
+             .as_ref()
+             .is_some_and(|focus| crate::key_focus::is_control(surface, focus));
+     let window = root.id();
++    let composing =
++        LazyCell::new(move || focus.as_ref().is_some_and(crate::text_input::is_composing));
+     move |binding| {
++        // RichEditor binds these keys before the GTK input receives them.
++        // While it has preedit text, GTK must handle deletion and commit.
++        if matches!(binding.keystroke.key, Key::Backspace | Key::Enter) && *composing {
++            return false;
++        }
+         let eligible =
+             |b: &KeyBinding| b.window.is_none_or(|w| w == window) && (b.in_text || !editing);
+         in_window
+@@ -660,6 +667,68 @@
+             .into_iter()
+             .map(|(trigger, binding)| super::Claim { trigger, binding })
+             .collect()
++    }
++
++    #[test]
++    fn composing_input_keeps_backspace_and_enter() {
++        use gtk::prelude::*;
++        use nsh_core::{InputConfig, MountItem, ViewKind};
++
++        use crate::gtk_test::{apply, frame, show, surface, view, wait_until};
++
++        run(|| {
++            let surface = surface();
++            apply(
++                &surface,
++                &[
++                    MountItem::Create {
++                        id: 2,
++                        kind: ViewKind::Input,
++                    },
++                    MountItem::Insert {
++                        parent: ROOT_ID,
++                        child: 2,
++                        before: None,
++                    },
++                    MountItem::Frame {
++                        id: 2,
++                        frame: frame(0.0, 0.0, 160.0, 40.0),
++                    },
++                    MountItem::Input {
++                        id: 2,
++                        config: Box::new(InputConfig {
++                            multiline: true,
++                            ..Default::default()
++                        }),
++                    },
++                ],
++            );
++            let field = view(&surface, 2);
++            let window = show(&surface);
++            assert!(wait_until(|| field.is_mapped()));
++            crate::text_input::focus(&field);
++            assert!(wait_until(|| gtk::prelude::RootExt::focus(&window)
++                .is_some_and(
++                    |focus| focus.is::<gtk::TextView>() && focus.is_ancestor(&field)
++                )));
++            let editor = gtk::prelude::RootExt::focus(&window).unwrap();
++            let backspace = KeyBinding::new(1, stroke("backspace"), When::Always, false);
++            let enter = KeyBinding::new(2, stroke("enter"), When::Always, false);
++            let copy = KeyBinding::new(3, stroke("ctrl+c"), When::Always, false);
++
++            for (preedit, fires) in [("", true), ("xiu", false), ("", true)] {
++                editor.emit_by_name::<()>("preedit-changed", &[&preedit]);
++                let eligible = super::fires(&surface, &surface.root);
++                assert_eq!(
++                    eligible(&backspace),
++                    fires,
++                    "Backspace with preedit {preedit:?}"
++                );
++                assert_eq!(eligible(&enter), fires, "Enter with preedit {preedit:?}");
++                assert!(eligible(&copy));
++            }
++            window.destroy();
++        });
+     }
+
+     /// The lookup a raw view runs: the best match quality first (as
+--- a/src/text_input.rs
++++ b/src/text_input.rs
+@@ -1118,7 +1118,12 @@
+             let config = input.config.borrow();
+             (config.editable, config.submit())
+         };
+-        if key == gtk::gdk::Key::BackSpace && editable && input.editor.borrow().is_empty() {
++        let composing = input.composition.borrow().is_some();
++        if key == gtk::gdk::Key::BackSpace
++            && editable
++            && !composing
++            && input.editor.borrow().is_empty()
++        {
+             c.key_press("Backspace");
+         }
+         // Reported as on macOS; the window's keys then leave the field (or
+@@ -1153,7 +1158,7 @@
+         {
+             // A return that commits a composition belongs to the input
+             // method, which has now seen it (the view must not again).
+-            if !view.im_context_filter_keypress(&event) {
++            if !view.im_context_filter_keypress(&event) && !composing {
+                 c.submitted();
+             }
+             return glib::Propagation::Stop;
+@@ -1847,6 +1852,19 @@
+ /// keyboard to show it over on the desktop, so it stays unmounted.
+ pub(crate) fn accessory(_surface: &Rc<Surface>, _parent: &NshView, child: &NshView) {
+     log::debug!("input accessory {} is not shown on Linux", child.id());
++}
++
++/// Whether the focused GTK editor belongs to an input with active preedit.
++pub(crate) fn is_composing(focus: &gtk::Widget) -> bool {
++    focus
++        .ancestor(NshView::static_type())
++        .and_downcast::<NshView>()
++        .is_some_and(|view| {
++            view.state()
++                .input
++                .as_ref()
++                .is_some_and(|input| input.composition.borrow().is_some())
++        })
+ }
+
+ /// Cancels an active input-method composition in the focused input under

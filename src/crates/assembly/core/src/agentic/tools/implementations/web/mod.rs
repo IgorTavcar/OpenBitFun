@@ -176,19 +176,24 @@ mod tests {
             .description()
             .await
             .expect("WebFetch description should render");
-        assert!(description.contains("ControlHub domain=\"browser\""));
+        assert!(description.contains("ControlHub"));
+        assert!(description.contains("domain=\"browser\""));
         assert!(description.contains("login session"));
-        assert!(description.contains("browser.fetch"));
-        // browser.fetch runs inside the already-connected page, so it must be
-        // described as a same-origin follow-up rather than a standalone
-        // alternative to connect -> navigate -> snapshot.
-        assert!(description.contains("navigate { url, observe: \"article\" }"));
-        assert!(description.contains("same-origin"));
-        assert!(description.contains("CORS"));
-        // Routing must preserve user-owned connection and profile selection.
-        assert!(description.contains("selected, authorized browser connection"));
-        assert!(description.contains("Settings > Browser Control"));
-        assert!(description.contains("do not enable permissions or change profiles"));
+        assert!(description.contains("JavaScript-rendered"));
+        assert!(description.contains("Never bypass explicit permission or access denials"));
+
+        // The deferred browser tool owns navigation and profile instructions.
+        let browser = crate::agentic::tools::implementations::ControlHubTool::new()
+            .description()
+            .await
+            .expect("ControlHub description should render");
+        assert!(browser.contains("navigate { url"));
+        assert!(browser.contains("observe: \"article\""));
+        assert!(browser.contains("Page context: `fetch"));
+        assert!(browser.contains("page credentials and CORS"));
+        assert!(browser.contains("user-authorized connection"));
+        assert!(browser.contains("Settings owns browser/profile selection and consent"));
+        assert!(browser.contains("never enable permissions or switch profiles yourself"));
     }
 
     #[test]
@@ -291,7 +296,12 @@ mod tests {
         assert_eq!(properties.len(), 2);
         assert!(properties.contains_key("query"));
         assert!(properties.contains_key("num_results"));
-        assert_eq!(properties["num_results"]["default"], 10);
+        assert!(properties["num_results"].get("default").is_none());
+        assert!(properties["num_results"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("default 10"));
+        assert_eq!(super::search::result_count(&json!({"query": "test"})), 10);
         assert_eq!(properties["num_results"]["minimum"], 1);
         assert_eq!(properties["num_results"]["maximum"], 20);
         assert_eq!(schema["required"], json!(["query"]));

@@ -24,11 +24,11 @@ function fixture(history?: Record<string, unknown>, capable = true) {
     pointer: { x: 0, y: 200, click: true }, capabilities: ["control-session-v1", "stop-control"],
   };
   const image = { ...frame };
-  const failures = { read: false, stop: false };
+  const failures = { read: false, stop: false, emptyPreview: false };
   backend.handlers["openbitfun.invoke"] = raw => {
     const { action, request } = raw as { action: string; request?: Record<string, unknown> };
     if (action === "computer_use_control_status") return { ok: true, value: status };
-    if (action === "computer_use_control_preview") return { ok: true, value: image };
+    if (action === "computer_use_control_preview") return { ok: true, value: failures.emptyPreview ? null : image };
     if (action === "read_file_content" && failures.read) return { ok: false, error: "Read failed" };
     if (action === "computer_use_control_stop") {
       if (failures.stop) return { ok: false, error: "Stop failed" };
@@ -92,6 +92,7 @@ test("a live preview follows the session owner and stops the displayed generatio
   await app.press("computer-use-preview");
   await app.waitFor("image-lightbox-dialog");
   await app.press("image-lightbox-close");
+  await app.waitFor("image-lightbox-dialog", { state: "gone" });
   await app.press("computer-use-toggle");
   await app.waitFor("computer-use-preview", { state: "gone" });
   await app.press("computer-use-stop");
@@ -101,20 +102,114 @@ test("a live preview follows the session owner and stops the displayed generatio
   expect(data.host.pageHostCalls).toHaveLength(0);
 });
 
-test("updating the screenshot preserves the controls without showing stale pixels", async () => {
+test("the floating preview stays inside the transcript without resizing the list or the composer", async () => {
+  const app = await start(fixture());
+  await app.waitFor("computer-use-preview");
+  const panel = () => app.layout("id:computer-use-panel")!;
+  const transcript = () => app.layout("id:primary-transcript-stage")!;
+  const composer = () => app.layout("id:chat-composer-surface")!;
+  const startPanel = panel();
+  const stage = transcript();
+  const card = composer();
+  expect(app.shows("id:primary-session-controls >> id:computer-use-panel")).toBe(false);
+  expect(startPanel.x).toBeGreaterThan(stage.x);
+  expect(startPanel.x + startPanel.width).toBeLessThan(stage.x + stage.width / 2);
+  expect(startPanel.y).toBeGreaterThan(stage.y + stage.height / 5);
+  expect(startPanel.y + startPanel.height).toBeLessThan(stage.y + stage.height);
+  await app.drag("id:computer-use-drag-handle", { x: 120, y: 90 });
+  expect(panel().x).toBeGreaterThan(startPanel.x);
+  expect(panel().y).toBeGreaterThan(startPanel.y);
+  await app.press("computer-use-toggle");
+  expect(panel().height).toBeLessThan(startPanel.height);
+  expect(transcript()).toEqual(stage);
+  expect(composer()).toEqual(card);
+  await app.press("computer-use-toggle");
+  await app.waitFor("computer-use-preview");
+  await app.setViewport(390, 680);
+  await app.waitFor("computer-use-preview");
+  expect(panel().clipped).toBe(false);
+  expect(panel().x + panel().width).toBeLessThanOrEqual(transcript().x + transcript().width);
+  expect(panel().y + panel().height).toBeLessThanOrEqual(composer().y);
+  await app.press("computer-use-stop");
+  await app.waitFor("id:computer-use-panel", { state: "gone" });
+});
+
+test("the floating preview and its stop action follow the owning session across split panes", async () => {
+  const data = fixture();
+  const app = await start(data);
+  await app.waitFor("id:primary-session-pane >> label:computer-use-preview");
+  await app.press("id:session-split-toggle");
+  await app.press("id:sidebar-session-session-1 >> nth=0");
+  await app.waitFor("id:secondary-composer-draft");
+  await app.hover("id:split-divider-proximity-left");
+  await app.press("split-divider-swap");
+  await app.waitFor("id:secondary-session-pane >> label:computer-use-preview");
+  expect(app.shows("id:primary-session-pane >> id:computer-use-panel")).toBe(false);
+  const panel = app.layout("id:computer-use-panel")!;
+  const stage = app.layout("id:secondary-transcript-stage")!;
+  expect(panel.x).toBeGreaterThanOrEqual(stage.x);
+  expect(panel.x + panel.width).toBeLessThanOrEqual(stage.x + stage.width);
+  await app.press("computer-use-stop");
+  await app.waitFor("id:computer-use-panel", { state: "gone" });
+  expect(data.calls("computer_use_control_stop")).toMatchObject([{ target: OWNER }]);
+});
+
+test("an input gap and then an empty preview keep the same window's last frame without a stale pointer", async () => {
+  const data = fixture();
+  const app = await start(data);
+  await app.waitFor("id:computer-use-pointer");
+  const preview = app.layout("id:computer-use-frame");
+  const stop = app.layout("computer-use-stop");
+  data.status.preview_revision = 0;
+  data.status.action = "app_batch";
+  await app.waitFor("Last screenshot · Run actions");
+  expect(app.layout("id:computer-use-frame")).toEqual(preview);
+  expect(app.shows("id:computer-use-pointer")).toBe(false);
+  expect(app.layout("computer-use-stop")).toEqual(stop);
+  await app.setLifecycle("inactive");
+  data.status.action = "";
+  await app.waitFor("Last screenshot · Click");
+  expect(app.layout("id:computer-use-frame")).toEqual(preview);
+  await app.setLifecycle("active");
+  expect(data.calls("computer_use_control_preview")).toHaveLength(1);
+  data.failures.emptyPreview = true;
+  data.image.preview_revision = data.status.preview_revision = 4;
+  await app.waitUntil(() => data.calls("computer_use_control_preview").length >= 2);
+  expect(app.layout("id:computer-use-frame")).toEqual(preview);
+  data.failures.emptyPreview = false;
+  data.image.image_base64 = "/9j/2QA=";
+  await app.waitFor("id:computer-use-pointer");
+  expect(app.layout("computer-use-stop")).toEqual(stop);
+  expect(app.shows("Last screenshot · Click")).toBe(false);
+});
+
+test("a rebound target clears a held frame and its lightbox before any replacement arrives", async () => {
   const data = fixture();
   const app = await start(data);
   await app.waitFor("computer-use-preview");
+  await app.press("computer-use-preview");
+  await app.waitFor("image-lightbox-dialog");
   data.status.preview_revision = 0;
-  data.status.action = "app_batch";
-  await app.waitFor("id:computer-use-refreshing");
+  await app.waitFor("Last screenshot · Click");
+  expect(app.shows("image-lightbox-dialog")).toBe(true);
+  data.status.target_revision++;
+  await app.waitFor("image-lightbox-dialog", { state: "gone" });
   expect(app.shows("computer-use-preview")).toBe(false);
   expect(app.shows("computer-use-stop")).toBe(true);
-  data.status.action = "";
-  await app.waitFor("id:computer-use-refreshing", { state: "gone" });
+});
+
+test("if the first screenshot fails to decode, the panel keeps its size and can still stop control", async () => {
+  const data = fixture();
+  const app = await start(data);
+  await app.waitFor("id:computer-use-frame");
+  const panel = app.layout("id:computer-use-panel");
+  await app.failImages("data:image/jpeg*");
+  await app.waitFor("Preview unavailable");
   expect(app.shows("computer-use-stop")).toBe(true);
-  data.image.preview_revision = ++data.status.preview_revision;
-  await app.waitFor("computer-use-preview");
+  expect(app.layout("id:computer-use-panel")).toEqual(panel);
+  await app.press("computer-use-stop");
+  await app.waitFor("id:computer-use-panel", { state: "gone" });
+  expect(data.calls("computer_use_control_stop")).toHaveLength(1);
 });
 
 test("a stale preview never crosses owners or a rebound window and disappears on backgrounding", async () => {

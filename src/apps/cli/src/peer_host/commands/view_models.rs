@@ -11,7 +11,8 @@ use openbitfun_core::service::personal_overview::{
     RoutinesOverview, SpacesOverview, SshOverview, UsageOverview, USAGE_SUMMARY_DAYS,
 };
 use openbitfun_core::service::token_usage::{
-    TokenUsageActivityRequest, TokenUsageStatisticsRequest, UsageStatisticsFilterKind,
+    TokenUsageActivityRequest, TokenUsageStatisticsRequest, UsageActivityReportRequest,
+    UsageStatisticsFilterKind,
 };
 use openbitfun_core::service::workspace::navigator::{
     order_workspaces_for_navigator, project_workspace_navigator,
@@ -32,10 +33,10 @@ pub(crate) async fn get_token_usage_activity(
     state: &PeerHostState,
     args: &Value,
 ) -> Result<Value, String> {
-    let request: TokenUsageActivityRequest = parse_request(args)?;
+    let request: UsageActivityReportRequest = parse_request(args)?;
     let activity = state
         .token_usage_service
-        .get_activity(request)
+        .get_activity_report(request)
         .await
         .map_err(|error| error.to_string())?;
     serde_json::to_value(activity).map_err(|error| error.to_string())

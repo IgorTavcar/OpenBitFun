@@ -107,7 +107,7 @@ test("a failed sidebar archive leaves the row visible and shows only the host er
   expect(app.shows("id:sidebar-session-session-1 >> nth=0")).toBe(true);
 });
 
-test("the session header ⋯ copies the session ID and exports the transcript as before", async () => {
+test("the session header ⋯ copies the session ID", async () => {
   const backend = createBackend();
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
   await showAllSessions(app, "Terminal migration");
@@ -115,17 +115,6 @@ test("the session header ⋯ copies the session ID and exports the transcript as
   await app.press("thread-actions-trigger >> nth=0");
   await app.press("session-menu-copy-id-session-2");
   await app.waitUntil(() => app.clipboard() === "session-2");
-
-  await app.press("thread-actions-trigger >> nth=0");
-  await app.press("session-menu-export-session-2");
-  await app.waitUntil(() => callsOf(backend, "export_session_transcript").length === 1);
-  expect(callsOf(backend, "export_session_transcript")[0]?.request).toMatchObject({
-    session_id: "session-2",
-    workspace_id: "workspace-1",
-    tools: true,
-  });
-  // The exported file is on this machine, so it is shown in the file manager.
-  await app.waitUntil(() => backend.reveals.includes("/tmp/exports/session-2.md"));
 });
 
 test("a session of another device is archived and renamed there, and its folder is not offered here", async () => {

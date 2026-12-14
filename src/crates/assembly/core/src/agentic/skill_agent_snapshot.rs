@@ -30,6 +30,25 @@ pub async fn resolve_skill_agent_snapshot(
     context_vars: &std::collections::HashMap<String, String>,
     runtime_tool_restrictions: &ToolRuntimeRestrictions,
 ) -> SkillAgentSnapshotResolution {
+    let tool_description_context = tool_context_runtime::build_tool_description_context(
+        agent_type,
+        workspace,
+        workspace_services,
+        None,
+        None,
+        None,
+        None,
+        context_vars,
+        runtime_tool_restrictions,
+    );
+    resolve_skill_agent_snapshot_for_turn(agent_type, enable_tools, &tool_description_context).await
+}
+
+pub(crate) async fn resolve_skill_agent_snapshot_for_turn(
+    agent_type: &str,
+    enable_tools: bool,
+    context: &tool_context_runtime::ToolUseContext,
+) -> SkillAgentSnapshotResolution {
     if !enable_tools {
         return SkillAgentSnapshotResolution {
             snapshot: TurnSkillAgentSnapshot {
@@ -40,6 +59,7 @@ pub async fn resolve_skill_agent_snapshot(
         };
     }
 
+    let workspace = context.workspace.as_ref();
     let agent_registry = get_agent_registry();
     agent_registry
         .load_custom_agents(
@@ -56,30 +76,19 @@ pub async fn resolve_skill_agent_snapshot(
         )
         .await;
 
-    let tool_description_context = tool_context_runtime::build_tool_description_context(
-        agent_type,
-        workspace,
-        workspace_services,
-        None,
-        None,
-        None,
-        None,
-        context_vars,
-        runtime_tool_restrictions,
-    );
     let manifest = resolve_tool_manifest(
         &tool_policy.allowed_tools,
         &tool_policy.exposure_overrides,
-        &tool_description_context,
+        context,
     )
     .await;
 
     let snapshot = build_skill_agent_snapshot(
         workspace,
-        workspace_services,
+        context.workspace_services(),
         agent_type,
         &manifest,
-        runtime_tool_restrictions,
+        &context.runtime_tool_restrictions,
     )
     .await;
     let tool_listing_sections = build_tool_listing_sections(&manifest, &snapshot);

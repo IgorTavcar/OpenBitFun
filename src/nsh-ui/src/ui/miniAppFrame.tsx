@@ -54,20 +54,24 @@ import {
   localizedSpace,
   openSpaceWindow,
   spaceOpening,
+  spaceInCurrentCatalog,
   spacePermissionBadges,
   spaces,
   spacesBusy,
+  spacesError,
   spacesCatalogDevice,
   stopSpaceWorker,
 } from "../spacesStore";
 import { pinnedSpaceIds, setSpacePinned, spacePinsReady } from "../spaceNavigationStore";
 import { SPACE_FRAME_SHIM, type SpaceFrameSession } from "../spaceFrame";
+import { ResourceList, ResourceRow } from "./ResourceList";
+import { SpaceIcon, spaceIconName } from "./SpaceIcon";
 import { DeviceBadge, StateMark, deviceException } from "./fleet";
 import { Icon } from "./icons";
 import { pressTransition, Spinner, tactileActiveStyle } from "./motion";
 import { FloatingNotice, ModalDialog, pushToast, type DropdownMenuItem } from "./overlays";
 import { Button, focusRingStyle, IconButton, InlineBanner } from "./primitives";
-import { MoreMenu, InsetGroup, STUDIO_TOUCH_MIN, studioCompact } from "./studio";
+import { MoreMenu, InsetGroup, studioCompact } from "./studio";
 import { LibraryInsetDivider, LibraryModalDivider, LibraryModalField, libraryTouchStyle } from "../scenes/LibraryChrome";
 
 function deviceLabel(deviceId: string): string {
@@ -958,7 +962,7 @@ export function MiniAppAuxPane() {
       return {
         id: `aux-space-${item.id}`,
         label: copy.name,
-        icon: "layout-grid",
+        icon: spaceIconName(item.icon),
         accessibilityLabel: `aux-space-pick-${item.id}`,
         onSelect: () => openSpaceInAuxPane({ appId: item.id, name: copy.name, deviceId: toolDeviceId() }),
       };
@@ -973,88 +977,45 @@ export function MiniAppAuxPane() {
       <If
         when={openSpace() && spaceSession() && spaceHostMode() === "aux" ? { current: openSpace()!, session: spaceSession()! } : null}
         else={
-          <Scroll style={{ flex: 1, minHeight: 0 }}>
-            <View style={{ padding: space.lg, gap: space.md }}>
-              <View style={{ gap: space.xs }}>
-                <Text style={{ ...textStyle("sectionTitle", { color: palette().text }) }}>
-                  {tr("spaces.aux.emptyTitle")}
-                </Text>
-                <Text style={textStyle("caption", { color: palette().textSecondary })}>
-                  {tr("spaces.aux.emptySubtitle")}
-                </Text>
+          <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }}>
+            <View style={{ width: "100%", maxWidth: layout.pageWidth + space.xxl * 2, alignSelf: "center",
+              padding: compactLayout() ? layout.phoneGutter : space.xxl, gap: space.lg }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center",
+                justifyContent: "space-between", gap: space.sm }}>
+                <Text role="header" style={textStyle("sectionTitle")}>{tr("spaces.polish.installedSection")}</Text>
+                <Button label={tr("spaces.aux.openLibrary")} variant="ghost" size="sm" trailingIcon="chevron-right"
+                  style={{ paddingHorizontal: space.sm, marginRight: -space.sm }}
+                  accessibilityLabel="aux-space-browse-library" onPress={() => openLibrary("spaces")} />
               </View>
+              <If when={spacesError()}>
+                {error => <InlineBanner tone="danger" message={localizeHostError(error())}
+                  actionLabel={tr("common.retry")} onAction={() => void loadSpaces()} />}
+              </If>
               <If when={spacesBusy() && spaces().length === 0}>
                 <View style={{ paddingVertical: space.lg, alignItems: "center" }}>
-                  <Spinner size={16} />
+                  <Spinner size={space.lg} />
                 </View>
               </If>
-              <If when={spaces().length > 0}>
-                <InsetGroup accessibilityLabel="aux-space-list">
-                  <Each of={spaces()} key={item => item.id}>
-                    {(item, index) => {
-                      const copy = () => localizedSpace(item());
-                      return (
-                        <View
-                          role="button"
-                          accessibilityLabel={`aux-space-open-${item().id}`}
-                          onPress={() => openSpaceInAuxPane({ appId: item().id, name: copy().name, deviceId: toolDeviceId() })}
-                          style={{
-                            position: "relative",
-                            flexDirection: "row",
-                            alignItems: "center",
-                            gap: space.md,
-                            minHeight: 48,
-                            paddingHorizontal: space.md,
-                            paddingVertical: space.sm,
-                            cursor: "pointer",
-                            userSelect: "none",
-                            ...pressTransition(),
-                          }}
-                          hoverStyle={{ backgroundColor: palette().panelHover }}
-                          activeStyle={tactileActiveStyle(0.99)}
-                          focusVisibleStyle={{ ...focusRingStyle(), outlineOffset: -2 }}
-                        >
-                          <If when={index() > 0}>
-                            <LibraryInsetDivider inset={36} />
-                          </If>
-                          <Icon name="layout-grid" size={16} color={palette().textSecondary} />
-                          <View style={{ flex: 1, minWidth: 0, gap: space.hair }}>
-                            <Text
-                              style={{
-                                ...textStyle("body", { color: palette().text }),
-                                fontWeight: "500",
-                                numberOfLines: 1,
-                                textOverflow: "ellipsis",
-                              }}
-                            >
-                              {copy().name}
-                            </Text>
-                            <Text
-                              style={{
-                                ...textStyle("caption", { color: palette().textMuted }),
-                                numberOfLines: 1,
-                                textOverflow: "ellipsis",
-                              }}
-                            >
-                              {copy().description || tr("common.noDescription")}
-                            </Text>
-                          </View>
-                          <Icon name="chevron-right" size={12} color={palette().textMuted} />
-                        </View>
-                      );
-                    }}
-                  </Each>
-                </InsetGroup>
+              <If when={!spacesBusy() && !spacesError() && spaces().length === 0}>
+                <Text style={textStyle("smallBody", { color: palette().textSecondary })}>{tr("spaces.emptyTitle")}</Text>
               </If>
-              <View style={{ flexDirection: "row", justifyContent: "flex-start" }}>
-                <Button
-                  label={tr("spaces.aux.openLibrary")}
-                  variant="secondary"
-                  size="sm"
-                  accessibilityLabel="aux-space-browse-library"
-                  onPress={() => openLibrary("spaces")}
-                />
-              </View>
+              <If when={spaces().length > 0}>
+                <ResourceList items={spaces()} keyOf={item => item.id} accessibilityLabel="aux-space-list">
+                  {item => {
+                    const copy = () => localizedSpace(item());
+                    return (
+                      <ResourceRow
+                        title={copy().name}
+                        label={`aux-space-open-${item().id}`}
+                        description={copy().description || tr("common.noDescription")}
+                        leading={<SpaceIcon icon={item().icon} size={space.lg} color={palette().textSecondary} />}
+                        trailing={<Icon name="chevron-right" size={space.md} color={palette().textMuted} />}
+                        onOpen={() => openSpaceInAuxPane({ appId: item().id, name: copy().name, deviceId: toolDeviceId() })}
+                      />
+                    );
+                  }}
+                </ResourceList>
+              </If>
             </View>
           </Scroll>
         }
@@ -1072,7 +1033,8 @@ export function MiniAppAuxPane() {
                 borderColor: palette().borderSubtle,
               }}
             >
-              <Icon name="layout-grid" size={14} color={palette().textSecondary} />
+              <SpaceIcon icon={pair().current.deviceId === spacesCatalogDevice()
+                ? spaceInCurrentCatalog(pair().current.appId)?.icon ?? "layout-grid" : "layout-grid"} size={space.lg} color={palette().textSecondary} />
               <Text
                 style={{
                   ...textStyle("label", { color: palette().text }),
@@ -1141,77 +1103,33 @@ export function MiniAppAuxPane() {
 
 /** Apps of the account that live on other devices: open one there. */
 export function ElsewhereList(props: {
-  apps: Array<{ appId: string; name: string; description: string; devices: Array<{ deviceId: string }>; needsDevice: boolean }>;
+  apps: Array<{ appId: string; name: string; description: string; icon?: string; devices: Array<{ deviceId: string }>; needsDevice: boolean }>;
   onOpen: (appId: string, deviceId: string) => void;
 }) {
   return (
-    <InsetGroup accessibilityLabel="spaces-elsewhere">
-      <Each of={props.apps} key={app => app.appId}>
-        {(app, index) => {
-          const primaryDeviceId = () => app().devices[0]?.deviceId ?? "";
-          const dev = () => fleetDeviceById(primaryDeviceId());
-          return (
-            <View
-              role="button"
-              accessibilityLabel={`space-elsewhere-${app().appId}`}
-              hitSlop={touchSlop(STUDIO_TOUCH_MIN)}
-              onPress={() => props.onOpen(app().appId, primaryDeviceId())}
-              style={{
-                position: "relative",
-                flexDirection: "row",
-                alignItems: "center",
-                gap: space.md,
-                minHeight: compactLayout() ? layout.touchTarget : 52,
-                paddingHorizontal: space.lg,
-                paddingVertical: space.sm,
-                cursor: "pointer",
-                userSelect: "none",
-                ...pressTransition(),
-              }}
-              hoverStyle={compactLayout() ? undefined : { backgroundColor: palette().panelHover }}
-              activeStyle={tactileActiveStyle(0.99)}
-              focusVisibleStyle={{ ...focusRingStyle(), outlineOffset: -2 }}
-            >
-              <If when={index() > 0}>
-                <LibraryInsetDivider inset={44} />
-              </If>
-              <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "flex-start", gap: space.md }}>
-                <View style={{ height: textStyle("body").lineHeight as number, flexShrink: 0, justifyContent: "center" }}>
-                  <Icon name="layout-grid" size={16} color={palette().textSecondary} />
-                </View>
-                <View style={{ flex: 1, minWidth: 0, gap: space.hair }}>
-                  <Text
-                    style={{
-                      ...textStyle("body", { color: palette().text }),
-                      fontWeight: "500",
-                      numberOfLines: 1,
-                      textOverflow: "ellipsis",
-                    }}
-                  >
-                    {app().name}
-                  </Text>
-                  <Text
-                    style={{
-                      ...textStyle("caption", { color: palette().textMuted }),
-                      numberOfLines: 1,
-                      textOverflow: "ellipsis",
-                    }}
-                  >
-                    {app().description || tr("common.noDescription")}
-                  </Text>
-                </View>
-              </View>
+    <ResourceList items={props.apps} keyOf={app => app.appId} accessibilityLabel="spaces-elsewhere">
+      {app => {
+        const primaryDeviceId = () => app().devices[0]?.deviceId ?? "";
+        const dev = () => fleetDeviceById(primaryDeviceId());
+        return (
+          <ResourceRow
+            title={app().name}
+            description={app().description || tr("common.noDescription")}
+            label={`space-elsewhere-${app().appId}`}
+            leading={<SpaceIcon icon={app().icon || "layout-grid"} size={space.lg} color={palette().textSecondary} />}
+            trailing={<>
               <DeviceBadge
                 name={deviceLabel(primaryDeviceId()) || tr("spaces.p4.anotherDevice")}
                 kind={dev()?.hostKind}
                 exception={dev() ? deviceException(dev()!.state) : undefined}
               />
-              <Icon name="chevron-right" size={12} color={palette().textMuted} />
-            </View>
-          );
-        }}
-      </Each>
-    </InsetGroup>
+              <Icon name="chevron-right" size={space.md} color={palette().textMuted} />
+            </>}
+            onOpen={() => props.onOpen(app().appId, primaryDeviceId())}
+          />
+        );
+      }}
+    </ResourceList>
   );
 }
 

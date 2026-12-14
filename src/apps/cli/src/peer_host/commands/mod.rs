@@ -319,6 +319,7 @@ pub(crate) fn dispatch<'a>(
         "check_path_exists" => Box::pin(filesystem::check_path_exists(state, args)),
         "create_directory" => Box::pin(filesystem::create_directory(state, args)),
         "read_file_content" => Box::pin(filesystem::read_file_content(state, args)),
+        "read_file_chunk" => Box::pin(filesystem::read_file_chunk(state, args)),
         "preview_document" => Box::pin(filesystem::preview_document(state, args)),
         "resolve_file_open_action" => Box::pin(filesystem::resolve_file_open_action(state, args)),
         "write_file_content" => Box::pin(filesystem::write_file_content(state, args)),
@@ -376,6 +377,7 @@ pub(crate) fn dispatch<'a>(
         }
         "update_session_title" => Box::pin(session::update_session_title(state, args)),
         "export_session_transcript" => Box::pin(session::export_session_transcript(state, args)),
+        "render_session_markdown" => Box::pin(session::render_session_markdown(state, args)),
         "archive_session" => Box::pin(session::archive_session(state, args)),
         "unarchive_session" => Box::pin(session::unarchive_session(state, args)),
         "list_archived_sessions" => Box::pin(session::list_archived_sessions(state, args)),
@@ -618,6 +620,7 @@ pub(crate) const HANDLED_COMMANDS: &[&str] = &[
     "ssh_list_saved_connections",
     "open_remote_workspace",
     "read_file_content",
+    "read_file_chunk",
     "preview_document",
     "resolve_file_open_action",
     "write_file_content",
@@ -856,6 +859,7 @@ pub(crate) const HANDLED_COMMANDS: &[&str] = &[
     "update_session_title",
     "get_operation_diff",
     "export_session_transcript",
+    "render_session_markdown",
     // MCP servers, prompts, resources, and remote auth
     "get_mcp_servers",
     "start_mcp_server",

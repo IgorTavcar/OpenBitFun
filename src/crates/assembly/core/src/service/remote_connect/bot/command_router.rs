@@ -222,60 +222,45 @@ fn short_path_name(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
+/// Keep reply numbers stable between the main menu and help.
+fn navigation_items(mode: BotDisplayMode, s: &BotStrings, last_item: MenuItem) -> Vec<MenuItem> {
+    let (new_session, switch_context, switch_mode) = match mode {
+        BotDisplayMode::Pro => (
+            MenuItem::primary(s.item_new_code_session, "/new_code_session"),
+            s.item_switch_workspace,
+            MenuItem::default(s.item_switch_to_assistant, "/assistant"),
+        ),
+        BotDisplayMode::Assistant => (
+            MenuItem::primary(s.item_new_session, "/new"),
+            s.item_switch_assistant,
+            MenuItem::default(s.item_switch_to_expert, "/expert"),
+        ),
+    };
+    vec![
+        new_session,
+        MenuItem::default(s.item_resume_session, "/resume"),
+        MenuItem::default(switch_context, "/switch"),
+        MenuItem::default(s.item_switch_model, "/model"),
+        MenuItem::default(s.item_devices, "/devices"),
+        switch_mode,
+        last_item,
+    ]
+}
+
 fn main_menu_view(state: &BotChatState, s: &'static BotStrings) -> MenuView {
     let title = if state.display_mode == BotDisplayMode::Pro {
         s.main_title_expert
     } else {
         s.main_title_assistant
     };
-    let body = ready_to_chat_body(state, s);
-    let mut items: Vec<MenuItem> = Vec::new();
-    if state.display_mode == BotDisplayMode::Pro {
-        items.push(MenuItem::primary(
-            s.item_new_code_session,
-            "/new_code_session",
-        ));
-        items.push(MenuItem::default(s.item_resume_session, "/resume"));
-        items.push(MenuItem::default(s.item_switch_workspace, "/switch"));
-    } else {
-        items.push(MenuItem::primary(s.item_new_session, "/new"));
-        items.push(MenuItem::default(s.item_resume_session, "/resume"));
-        items.push(MenuItem::default(s.item_switch_assistant, "/switch"));
-    }
-    items.push(MenuItem::default(s.item_switch_model, "/model"));
-    items.push(MenuItem::default(s.item_devices, "/devices"));
-    items.push(MenuItem::default(s.item_settings, "/settings"));
+    let items = navigation_items(
+        state.display_mode,
+        s,
+        MenuItem::default(s.item_help, "/help"),
+    );
     let mut view = MenuView::plain(title).with_items(items);
-    if let Some(b) = body {
-        view = view.with_body(b);
-    }
+    view.body = ready_to_chat_body(state, s);
     view
-}
-
-fn settings_menu_view(state: &BotChatState, s: &'static BotStrings) -> MenuView {
-    let mut items: Vec<MenuItem> = Vec::new();
-    if state.display_mode == BotDisplayMode::Pro {
-        items.push(MenuItem::default(s.item_switch_to_assistant, "/assistant"));
-    } else {
-        items.push(MenuItem::default(s.item_switch_to_expert, "/expert"));
-    }
-    items.push(MenuItem::default(s.item_help, "/help"));
-    items.push(MenuItem::default(s.item_back, "/menu"));
-    let mode_label = if state.display_mode == BotDisplayMode::Pro {
-        s.mode_expert
-    } else {
-        s.mode_assistant
-    };
-    let body = match &state.active_remote_device {
-        Some(dev) => format!(
-            "{mode_label} · {}: {}",
-            s.devices_remote_prefix, dev.device_name
-        ),
-        None => mode_label.to_string(),
-    };
-    MenuView::plain(s.settings_title)
-        .with_body(body)
-        .with_items(items)
 }
 
 fn need_session_view(state: &BotChatState, s: &'static BotStrings) -> MenuView {
@@ -303,7 +288,7 @@ fn confirm_mode_switch_view(target_mode: BotDisplayMode, s: &'static BotStrings)
         "{} → {}\n\n1. {}",
         s.mode_confirm_switch_prefix, target_label, s.item_confirm_switch
     );
-    MenuView::plain(s.settings_title)
+    MenuView::plain(s.switch_mode_title)
         .with_numbered_body(body)
         .with_items(vec![
             MenuItem::primary(s.item_confirm_switch, "1"),
@@ -979,29 +964,19 @@ async fn dispatch(
 
     match cmd {
         BotCommand::Help => {
-            let mut items: Vec<MenuItem> = Vec::new();
-            if state.display_mode == BotDisplayMode::Pro {
-                items.push(MenuItem::primary(
-                    s.item_new_code_session,
-                    "/new_code_session",
-                ));
-                items.push(MenuItem::default(s.item_switch_workspace, "/switch"));
-            } else {
-                items.push(MenuItem::primary(s.item_new_session, "/new"));
-                items.push(MenuItem::default(s.item_switch_assistant, "/switch"));
-            }
-            items.push(MenuItem::default(s.item_resume_session, "/resume"));
-            items.push(MenuItem::default(s.item_switch_model, "/model"));
-            items.push(MenuItem::default(s.item_devices, "/devices"));
-            items.push(MenuItem::default(s.item_settings, "/settings"));
+            let items = navigation_items(
+                state.display_mode,
+                s,
+                MenuItem::default(s.item_back, "/menu"),
+            );
             result_from_menu(
                 state,
-                MenuView::plain(s.welcome_title)
+                MenuView::plain(s.item_help)
                     .with_body(s.help_body)
                     .with_items(items),
             )
         }
-        BotCommand::Settings => result_from_menu(state, settings_menu_view(state, s)),
+        BotCommand::Settings => menu_or_welcome(state, s),
         BotCommand::SwitchMode(target) => switch_mode(state, target, s).await,
         BotCommand::SetVerbose(on) => set_verbose(state, on, s).await,
         BotCommand::SwitchContext => start_switch(state, s).await,
@@ -1322,7 +1297,7 @@ async fn confirm_then_run(
 }
 
 async fn set_verbose(state: &mut BotChatState, _on: bool, s: &'static BotStrings) -> HandleResult {
-    let view = settings_menu_view(state, s).with_body(s.stream_auto_mode_notice);
+    let view = main_menu_view(state, s).with_body(s.stream_auto_mode_notice);
     result_from_menu(state, view)
 }
 
@@ -6279,27 +6254,44 @@ mod menu_tests {
     use super::*;
 
     #[test]
-    fn main_menu_assistant_has_six_items() {
-        let state = BotChatState::new("c".into());
-        let view = main_menu_view(&state, strings_for(BotLanguage::ZhCN));
-        assert_eq!(view.items.len(), 6);
-        assert!(view.items.iter().any(|i| i.command == "/new"));
-        assert!(view.items.iter().any(|i| i.command == "/resume"));
-        assert!(view.items.iter().any(|i| i.command == "/switch"));
-        assert!(view.items.iter().any(|i| i.command == "/model"));
-        assert!(view.items.iter().any(|i| i.command == "/devices"));
-        assert!(view.items.iter().any(|i| i.command == "/settings"));
-    }
-
-    #[test]
-    fn main_menu_expert_has_six_items() {
+    fn main_menu_lists_mode_switch_and_help_after_devices() {
         let mut state = BotChatState::new("c".into());
-        state.display_mode = BotDisplayMode::Pro;
-        let view = main_menu_view(&state, strings_for(BotLanguage::ZhCN));
-        assert_eq!(view.items.len(), 6);
-        assert!(view.items.iter().any(|i| i.command == "/new_code_session"));
-        assert!(view.items.iter().any(|i| i.command == "/model"));
-        assert!(view.items.iter().any(|i| i.command == "/devices"));
+        let s = strings_for(BotLanguage::ZhCN);
+        for (mode, new_session, switch, label) in [
+            (
+                BotDisplayMode::Pro,
+                "/new_code_session",
+                "/assistant",
+                s.item_switch_to_assistant,
+            ),
+            (
+                BotDisplayMode::Assistant,
+                "/new",
+                "/expert",
+                s.item_switch_to_expert,
+            ),
+        ] {
+            state.display_mode = mode;
+            let view = main_menu_view(&state, s);
+            assert_eq!(
+                view.numeric_commands(),
+                [
+                    new_session,
+                    "/resume",
+                    "/switch",
+                    "/model",
+                    "/devices",
+                    switch,
+                    "/help"
+                ]
+            );
+            let text = view.render_plain_text(BotLanguage::ZhCN);
+            assert!(
+                text.contains(&format!("5. 设备\n6. {label}\n7. 帮助")),
+                "{text}"
+            );
+            assert!(!text.contains("设置"), "{text}");
+        }
     }
 
     /// Main menu must NOT surface the random session UUID tail. The user
@@ -6517,25 +6509,37 @@ mod menu_tests {
         assert!(text.contains("发送 0 返回"), "{text}");
     }
 
-    #[test]
-    fn settings_menu_omits_verbose_toggle_and_inbox() {
-        let state = BotChatState::new("c".into());
-        let s = strings_for(BotLanguage::ZhCN);
-        let view = settings_menu_view(&state, s);
-        assert!(
-            !view
-                .items
-                .iter()
-                .any(|item| item.command == "/verbose" || item.command == "/concise"),
-            "verbose/concise toggle must be removed from settings menu"
+    #[tokio::test]
+    async fn main_menu_numbers_switch_both_ways_and_open_help_on_selected_device() {
+        let mut state = BotChatState::new("c".into());
+        state.paired = true;
+        state.display_mode = BotDisplayMode::Pro;
+        state.select_remote_device(RemoteDeviceTarget {
+            device_id: "mac".into(),
+            device_name: "MacBookPro".into(),
+        });
+        let s = strings_for(current_bot_language().await);
+        let main = handle_command(&mut state, BotCommand::Menu, vec![]).await;
+        assert_eq!(main.actions[5].command, "/assistant");
+        assert_eq!(main.actions[6].command, "/help");
+
+        let assistant = handle_command(&mut state, parse_command("6"), vec![]).await;
+        assert_eq!(state.display_mode, BotDisplayMode::Assistant);
+        assert_eq!(assistant.actions[5].command, "/expert");
+        let help = handle_command(&mut state, parse_command("7"), vec![]).await;
+        assert_eq!(help.menu.body.as_deref(), Some(s.help_body));
+        assert_eq!(
+            &help.menu.numeric_commands()[..6],
+            &assistant.menu.numeric_commands()[..6]
         );
-        assert!(
-            !view.items.iter().any(|item| item.command == "/inbox"),
-            "inbox must not exist in IM bot settings menu"
-        );
-        assert!(view.items.iter().any(|item| item.command == "/help"));
-        let body = view.body.as_deref().unwrap_or("");
-        assert!(!body.contains(s.verbose_label), "{body}");
+        assert_eq!(help.actions[6].command, "/menu");
+
+        let back = handle_command(&mut state, parse_command("7"), vec![]).await;
+        assert_eq!(back.menu.title, s.main_title_assistant);
+        assert!(back.reply.contains("MacBookPro"));
+        let expert = handle_command(&mut state, parse_command("6"), vec![]).await;
+        assert_eq!(state.display_mode, BotDisplayMode::Pro);
+        assert_eq!(expert.menu.numeric_commands(), main.menu.numeric_commands());
     }
 
     #[test]
@@ -6593,10 +6597,13 @@ mod menu_tests {
         state.set_pending(PendingAction::SelectDevice {
             options: vec![("local".into(), "Local".into())],
         });
-        let settings = handle_command(&mut state, BotCommand::Settings, vec![]).await;
+        let legacy = handle_command(&mut state, parse_command("/settings"), vec![]).await;
         assert!(state.pending_action.is_none());
-        assert!(settings.menu.items.iter().any(|i| i.command == "/help"));
-        assert!(!settings.menu.items.iter().any(|i| i.command == "/inbox"));
+        let s = strings_for(current_bot_language().await);
+        assert_eq!(
+            legacy.menu.numeric_commands(),
+            main_menu_view(&state, s).numeric_commands()
+        );
 
         // 3. Expired picker intercepts bare numbers, but lets explicit commands run.
         state.set_pending(PendingAction::SelectDevice {
@@ -6611,9 +6618,9 @@ mod menu_tests {
             options: vec![("local".into(), "Local".into())],
         });
         state.pending_expires_at = 0;
-        let direct_cmd = handle_command(&mut state, BotCommand::Settings, vec![]).await;
+        let direct_cmd = handle_command(&mut state, BotCommand::Help, vec![]).await;
         assert!(state.pending_action.is_none());
-        assert!(direct_cmd.menu.items.iter().any(|i| i.command == "/help"));
+        assert_eq!(direct_cmd.menu.body.as_deref(), Some(s.help_body));
 
         // 4. Natural chat message escapes a non-blocking picker instead of
         // being discarded as invalid input.
@@ -6635,11 +6642,14 @@ mod menu_tests {
 
         // 5. Legacy /verbose command does not mutate behavior and returns notice.
         let verbose_res = handle_command(&mut state, BotCommand::SetVerbose(true), vec![]).await;
-        assert!(!verbose_res
-            .menu
-            .items
-            .iter()
-            .any(|i| i.command == "/verbose" || i.command == "/concise"));
+        assert_eq!(
+            verbose_res.menu.body.as_deref(),
+            Some(s.stream_auto_mode_notice)
+        );
+        assert_eq!(
+            verbose_res.menu.numeric_commands(),
+            legacy.menu.numeric_commands()
+        );
     }
 }
 

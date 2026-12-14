@@ -44,7 +44,7 @@ export function baseSpecimens() {
     ActivityItem: () => <ui.ActivityItem title="Workspace created" description="The folder is ready to use." timestamp="10:42"
       leading={icon()} status={<ui.StatusPill tone="success" label="Ready" />} />,
     Alert: () => <ui.Alert title="Unable to save" message="Choose a writable folder and retry." tone="danger" actions={button("Retry")} />,
-    Avatar: () => <ui.Avatar name="Open BitFun" size={40} />,
+    Avatar: () => <ui.Avatar name="OpenBitFun" size={40} />,
     CalendarCell: () => surface(<>
       <ui.CalendarCell date={{ value: "2026-12-07", placeholder: "Choose a date" }} />
       <ui.CalendarCell agenda={{ time: "09:00–10:00", title: "Planning", description: "Workspace review" }} />

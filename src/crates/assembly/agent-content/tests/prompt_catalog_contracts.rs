@@ -90,10 +90,6 @@ const CATALOG_PROMPT_SOURCES: &[(&str, &[u8])] = &[
         include_bytes!("../prompts/shared/session_whiteboard.md"),
     ),
     (
-        "session_whiteboard_target",
-        include_bytes!("../prompts/shared/session_whiteboard_target.md"),
-    ),
-    (
         "standard_mode",
         include_bytes!("../prompts/agents/standard_mode.md"),
     ),

@@ -3,7 +3,7 @@
 // image preview. The file viewer keeps its zoom and rotation when expanded,
 // and exports the original workspace bytes through the controller shell.
 
-import { Animated, Canvas, Clipboard, Image, PanResponder, Scroll, Text, View, cleanup, computed, createAnimatedValue, effect, signal, untracked, windowSize, type AnimatedNode, type CompositeAnimation, type ViewRef, type ViewStyle } from "nsh";
+import { Animated, Canvas, Clipboard, Image, PanResponder, Scroll, Text, View, cleanup, computed, createAnimatedValue, effect, signal, untracked, windowSize, type AnimatedNode, type CompositeAnimation, type ImageProps, type ViewRef, type ViewStyle } from "nsh";
 import { Dialog } from "nsh/base";
 import { isAvailable as desktopMenusAvailable, Menu } from "nsh/desktop";
 import { localBinaryFileExport } from "../bridge";
@@ -316,8 +316,40 @@ function ImageViewerToolbar(props: ImageViewerToolbarProps) {
   );
 }
 
+/** Replacing an Image's src clears its native contents before decoding.
+ * Keep at most the displayed frame and its replacement, including in the
+ * lightbox. An empty source revokes both immediately. */
+export function LiveImage(props: Pick<ImageProps, "style" | "onLoad" | "onError" | "testID" | "accessibilityLabel"> & { src: string }) {
+  let sequence = 0;
+  const next = computed(() => ({ id: ++sequence, src: props.src }));
+  const shown = signal<{ id: number; src: string } | null>(null);
+  effect(() => { if (!props.src) shown.set(null); });
+  const frames = computed(() => {
+    const image = next();
+    const previous = shown();
+    if (!image.src) return [];
+    if (!previous) return [image];
+    return image.src === previous.src ? [previous] : [previous, image];
+  });
+  return <Each of={frames()} key={image => image.id}>{image => {
+    const pending = () => !!shown() && shown()?.id !== image().id;
+    return <Image src={image().src} fadeDuration={0}
+      testID={pending() ? undefined : props.testID}
+      accessibilityLabel={pending() ? undefined : props.accessibilityLabel}
+      accessibilityElementsHidden={pending()}
+      style={[props.style, pending() ? { position: "absolute", opacity: 0, pointerEvents: "none" } : undefined]}
+      onLoad={event => {
+        if (image().id !== next().id) return;
+        shown.set(image());
+        props.onLoad?.(event);
+      }}
+      onError={event => { if (image().id === next().id) props.onError?.(event); }} />;
+  }}</Each>;
+}
+
 export interface ImageViewerSurfaceProps {
   src: () => string;
+  live?: boolean;
   imageAccessibilityLabel?: () => string;
   view: ImageViewState;
   fileName?: string;
@@ -330,6 +362,7 @@ export interface ImageViewerSurfaceProps {
 
 /** Files docks the controls above the image. Session previews use the floating toolbar. */
 export function ImageViewerSurface(props: ImageViewerSurfaceProps) {
+  const ViewerImage = props.live ? LiveImage : Image;
   const naturalSize = signal<{ width: number; height: number } | null>(null);
   const stageSize = signal<{ width: number; height: number } | null>(null);
   const loadFailed = signal(false);
@@ -338,8 +371,7 @@ export function ImageViewerSurface(props: ImageViewerSurfaceProps) {
   cleanup(() => { mounted = false; });
 
   effect(() => {
-    props.src();
-    naturalSize.set(null);
+    if (!props.src() || !props.live) naturalSize.set(null);
     loadFailed.set(false);
   });
 
@@ -516,7 +548,7 @@ export function ImageViewerSurface(props: ImageViewerSurfaceProps) {
                   justifyContent: "center",
                 }}
               >
-                <Image
+                <ViewerImage
                   src={props.src()}
                   accessibilityLabel={props.imageAccessibilityLabel?.() ?? "image-lightbox-img"}
                   onLoad={event => {
@@ -665,6 +697,7 @@ function ImageLightboxView(props: {
     >
       <ImageViewerSurface
         src={() => (typeof props.image.src === "function" ? props.image.src() : props.image.src)}
+        live={typeof props.image.src === "function"}
         view={view}
         fileName={props.image.fileName}
         showClose={true}

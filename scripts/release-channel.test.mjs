@@ -83,15 +83,27 @@ test('build version projection and verification work without npm workspace lockf
     'Cargo.toml',
     `[package]
 name = "build-version-fixture"
-version = "1.0.0" # x-release-please-version
+version.workspace = true
 edition = "2021"
 
 [workspace]
-members = []
+members = ["src/crates/execution/runtime", "src/crates/execution/stream"]
 exclude = ["src/apps/relay-server"]
+
+[workspace.package]
+version = "1.0.0" # x-release-please-version
 `,
   );
   writeFixture(root, 'src/lib.rs', 'pub fn fixture() {}\n');
+  for (const name of ['runtime', 'stream']) {
+    const member = `src/crates/execution/${name}`;
+    const deps = name === 'runtime'
+      ? '[dependencies]\nopenbitfun-stream = { version = "1.0.0", path = "../stream", optional = true }\n'
+      : '';
+    writeFixture(root, `${member}/Cargo.toml`,
+      `[package]\nname = "openbitfun-${name}"\nversion.workspace = true\nedition = "2021"\n${deps}`);
+    writeFixture(root, `${member}/src/lib.rs`, '');
+  }
   writeFixture(
     root,
     'src/apps/relay-server/Cargo.toml',
@@ -142,6 +154,10 @@ exclude = ["src/apps/relay-server"]
   ], { cwd: root, encoding: 'utf8', windowsHide: true });
   assert.equal(versionCheck.status, 0, versionCheck.stderr);
   assert.match(readFileSync(path.join(root, 'Cargo.toml'), 'utf8'), /1\.1\.0-beta\.2/);
+  assert.match(
+    readFileSync(path.join(root, 'src/crates/execution/runtime/Cargo.toml'), 'utf8'),
+    /openbitfun-stream = \{ version = "1\.1\.0-beta\.2", path = "\.\.\/stream", optional = true \}/,
+  );
   assert.match(
     readFileSync(path.join(root, 'src/apps/relay-server/Cargo.toml'), 'utf8'),
     /1\.1\.0-beta\.2/,

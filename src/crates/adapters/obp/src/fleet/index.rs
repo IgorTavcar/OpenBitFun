@@ -110,6 +110,7 @@ struct DeviceEntry {
     cached_fleet_protocol: Option<u32>,
     cached_capabilities: Vec<String>,
     cached_platform: Option<String>,
+    cached_version: Option<String>,
     partition: Option<FleetDigest>,
     /// When the owner last confirmed the partition.
     fresh_at_ms: u64,
@@ -162,6 +163,7 @@ impl DeviceEntry {
                 .link
                 .as_ref()
                 .and_then(|link| link.version.clone())
+                .or_else(|| self.cached_version.clone())
                 .or_else(|| self.version.clone()),
             platform: self
                 .link
@@ -538,7 +540,36 @@ impl FleetIndex {
             {
                 entry.cached_platform = Some(platform.to_string());
             }
+            if let Some(version) = link
+                .version
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                entry.cached_version = Some(version.to_string());
+            }
             entry.link = Some(link);
+            if before != entry.facts(device_id) {
+                state.dirty = true;
+                Self::bump(state, device_id, pending, false);
+            }
+        });
+    }
+
+    /// Marks a presence-only device (such as the account's cloud node, which
+    /// publishes no workspace digest partition) healthy once its link is up.
+    pub fn mark_presence_synced(&self, device_id: &str) {
+        self.change(|state, pending| {
+            let Some(entry) = state.devices.get_mut(device_id) else {
+                return;
+            };
+            if entry.is_self || entry.partition.is_some() {
+                return;
+            }
+            let before = entry.facts(device_id);
+            entry.health = LinkHealth::Synced;
+            entry.health_reason = None;
+            entry.fresh_at_ms = crate::now_ms();
             if before != entry.facts(device_id) {
                 state.dirty = true;
                 Self::bump(state, device_id, pending, false);

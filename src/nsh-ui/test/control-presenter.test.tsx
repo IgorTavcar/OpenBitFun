@@ -2,7 +2,7 @@
 // request leads (`destination`), this UI opens that screen and reports back.
 import { expect, open, test } from "nsh/test";
 import { backendConnection, installBackendConnection } from "../src/bridge";
-import { installControlPresenter } from "../src/controlPresenter";
+import { installControlPresenter, resolveControlDestination } from "../src/controlPresenter";
 import { showAllSessions, createBackend, fleetObpHost, fleetDeviceRow } from "./support";
 
 const DESKTOP = { width: 1440, height: 900, platform: "macos" as const };
@@ -214,4 +214,9 @@ test("an applied entry language change repaints a connected surface without ackn
   await app.waitFor("资源库");
   expect(backend.controlReports?.length ?? 0).toBe(0);
   expect(backend.settingsWrites.length).toBe(0);
+});
+
+test("the Insights action goes straight to analysis inside Activity and usage", () => {
+  expect(resolveControlDestination({ kind: "action", actionId: "surface.insights.open" }, true))
+    .toEqual({ kind: "settings", page: "usage", anchor: "insights" });
 });

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { buildWithCargoInventory, readCargoInventory } from './cargo-build-inventory.mjs';
+import { buildWithCargoInventory, isManagedBuildDirCargo, readCargoInventory } from './cargo-build-inventory.mjs';
 import {
   collectGcPlan,
   extractDepsArtifactHash,
@@ -283,7 +283,11 @@ test('missing or malformed build inventory skips deletion', () => {
   }
 });
 
-test('a fresh Cargo build protects live variants and build scripts while expired artifacts are collected', async () => {
+test('a fresh Cargo build protects live variants and build scripts while expired artifacts are collected', async (t) => {
+  if (isManagedBuildDirCargo()) {
+    t.skip('Active cargo manages shared build-dir outside ./target');
+    return;
+  }
   const { root, cleanup } = fixtureRoot();
   try {
     const profileDir = join(root, 'target', 'debug');

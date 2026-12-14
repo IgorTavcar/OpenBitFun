@@ -283,6 +283,107 @@ fn deferred_tool_changes_append_a_listing_diff_when_the_head_lists_the_baseline(
     assert!(text.contains("- mcp__docs__search"));
 }
 
+#[tokio::test]
+async fn whiteboard_tools_reach_the_first_listing_and_update_an_older_baseline_once() {
+    use super::super::{build_turn_tool_context, test_support::test_coordinator};
+    use crate::agentic::{build_skill_agent_tool_listing_sections_from_snapshot, WorkspaceBinding};
+    use openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS;
+
+    let (coordinator, sessions) = test_coordinator();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = WorkspaceBinding::new(Some("ws".into()), dir.path().into());
+    let metadata = serde_json::json!({"whiteboardContext": {
+        "scope": "session", "sessionId": "chat", "workspaceId": "ws", "visible": false
+    }});
+    let context = build_turn_tool_context(
+        "chat",
+        "Standard",
+        Some(&workspace),
+        None,
+        Some(&metadata),
+        &Default::default(),
+    );
+    let first = coordinator
+        .wrap_user_input("chat", 0, "Standard", None, "Hello".into(), true, &context)
+        .await
+        .unwrap();
+    let listing =
+        build_skill_agent_tool_listing_sections_from_snapshot(&first.skill_agent_snapshot)
+            .deferred_tool_listing
+            .unwrap();
+    for name in WHITEBOARD_SCENE_TOOLS {
+        assert!(listing.contains(&format!("- {name}: ")), "missing {name}");
+    }
+
+    // A board from a different session must not make any scene tools visible.
+    let other = build_turn_tool_context(
+        "other",
+        "Standard",
+        Some(&workspace),
+        None,
+        Some(&metadata),
+        &Default::default(),
+    );
+    let without_board = coordinator
+        .wrap_user_input("other", 0, "Standard", None, "Hello".into(), true, &other)
+        .await
+        .unwrap()
+        .skill_agent_snapshot;
+    assert!(without_board
+        .deferred_tools
+        .as_ref()
+        .unwrap()
+        .iter()
+        .all(|tool| !WHITEBOARD_SCENE_TOOLS.contains(&tool.name.as_str())));
+
+    // Simulate a session that recorded the old incomplete listing on turn zero.
+    sessions
+        .remember_turn_skill_agent_snapshot("chat", 0, without_board.clone())
+        .await;
+    let next = coordinator
+        .wrap_user_input(
+            "chat",
+            1,
+            "Standard",
+            Some("Standard"),
+            "Slides".into(),
+            true,
+            &context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        next.snapshot_persistence,
+        SkillAgentSnapshotPersistence::SaveCurrentTurn
+    );
+    assert!(next.prepended_messages.iter().any(|msg| matches!(
+        &msg.content, MessageContent::Text(text) if text.contains("Added Deferred Tools") && text.contains("- compose_slides:")
+    )));
+    sessions
+        .remember_turn_skill_agent_snapshot("chat", 1, next.skill_agent_snapshot)
+        .await;
+    let unchanged = coordinator
+        .wrap_user_input(
+            "chat",
+            2,
+            "Standard",
+            Some("Standard"),
+            "Continue".into(),
+            true,
+            &context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        unchanged.snapshot_persistence,
+        SkillAgentSnapshotPersistence::None
+    );
+    assert_eq!(
+        sessions.skill_agent_listing_baseline_snapshot("chat").await,
+        Some(without_board)
+    );
+}
+
 #[test]
 fn deferred_tool_changes_are_persisted_without_reminders_when_the_head_renders_current() {
     let (persistence, messages) = plan_listing_update(

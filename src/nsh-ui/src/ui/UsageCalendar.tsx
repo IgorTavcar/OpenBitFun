@@ -7,7 +7,10 @@ import type { UsageActivityCell, UsageActivityView } from "../usageActivity";
 
 export function usageCalendarColors(compact?: boolean): string[] {
   const p = palette();
-  return [compact ? p.heatmapZero : p.border, p.accentSoft, p.accentBorder, p.accentHover, p.accent];
+  // The hover token can be brighter than the accent in dark themes.
+  // Use a single hue so the legend always increases towards the busiest day.
+  const shade = (percent: number) => `color-mix(in srgb, ${p.accent} ${percent}%, transparent)`;
+  return [compact ? p.heatmapZero : p.border, shade(26), shade(48), shade(72), p.accent];
 }
 
 /** Displays the date grid supplied by the host. */
@@ -22,7 +25,7 @@ export function UsageCalendar(props: {
   const cells = computed(() => props.activity.days.flatMap((day, index) => day.inRange ? [{
     day, week: Math.floor(index / 7), weekday: index % 7, level: day.level,
   }] : []));
-  const months = () => props.compact ? undefined : props.activity.monthHeaders.map(month => ({
+  const months = () => props.activity.monthHeaders.map(month => ({
     week: month.weekIndex, label: monthShortLabel(month.monthIndex),
   }));
   return <UiTheme.Provider value={componentAppearance()}>

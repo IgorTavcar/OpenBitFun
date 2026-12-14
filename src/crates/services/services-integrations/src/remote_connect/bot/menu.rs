@@ -60,7 +60,7 @@ impl MenuItem {
 
 /// Unified, platform-agnostic menu/reply view.
 ///
-/// Always provide a short `title` and at most 5 items.  The body field is
+/// Provide a short `title` and concise action labels. The body field is
 /// optional and used for context like "Current session: …" or last dialog
 /// playback.
 #[derive(Debug, Clone, Default)]

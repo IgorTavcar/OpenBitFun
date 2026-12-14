@@ -7046,6 +7046,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_tool_spec_batch_round_trips_through_one_pipeline_message() {
+        use crate::agentic::core::Message;
+        use crate::agentic::tools::product_runtime::{
+            collect_product_loaded_deferred_tool_specs, GetToolSpecTool,
+        };
+        let pipeline = test_tool_pipeline();
+        pipeline
+            .tool_registry
+            .write()
+            .await
+            .register_tool(Arc::new(GetToolSpecTool::new()));
+        let mut context = test_tool_execution_context();
+        context.agent_type = "Claw".into();
+        context.allowed_tools = vec![GET_TOOL_SPEC_TOOL_NAME.into(), "SessionHistory".into()];
+        context.deferred_tools = vec!["SessionHistory".into()];
+
+        for (id, expected) in [("load", "loaded"), ("repeat", "already_loaded")] {
+            let mut call = test_tool_call(id, GET_TOOL_SPEC_TOOL_NAME);
+            call.arguments = json!({"tool_names": ["SessionHistory", "MissingTool"]});
+            let mut results = pipeline
+                .execute_tools(vec![call], context.clone(), ToolExecutionOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(results.len(), 1);
+            let result = results.remove(0).result;
+            assert_eq!(result.tool_id, id);
+            assert!(!result.is_error, "{:?}", result.result_for_assistant);
+            assert_eq!(result.result["results"][0]["status"], expected);
+            assert_eq!(result.result["results"][1]["status"], "unavailable");
+            let text = result.result_for_assistant.as_deref().unwrap();
+            assert_eq!(text.contains("<calling>"), expected == "loaded");
+            let receipts = collect_product_loaded_deferred_tool_specs(
+                &[Message::tool_result(result)],
+                &context.deferred_tools,
+            );
+            if expected == "loaded" {
+                assert_eq!(receipts.len(), 1);
+                context.loaded_deferred_tool_specs = receipts;
+                context.round_id = "round_2".into();
+            } else {
+                assert!(receipts.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn deferred_gateway_executes_without_loaded_get_tool_spec_result() {
         let pipeline = test_tool_pipeline();
         register_capturing_test_tool(&pipeline, "get_weather", Arc::new(Mutex::new(None))).await;

@@ -316,60 +316,96 @@ test("bottom-left Settings button highlights without a border and toggles Settin
   expect(app.accessibility("Settings")?.selected).toBe(false);
 });
 
-test("Windows shares the caption row between navigation, the scene and the system controls", async () => {
+test("Windows keeps navigation in the system caption row above the workbench", async () => {
   const backend = createBackend();
   const app = await open("./fixtures/windowsCaptionApp.tsx", {
     platform: "windows", width: 1440, height: 900, host: { handlers: backend.handlers },
   });
   await app.waitFor("toggle-drawer");
+  const titleBar = app.layout("id:windows-title-bar")!;
+  expect(titleBar.x).toBe(0);
+  expect(titleBar.y).toBe(0);
+  expect(titleBar.width).toBe(1440);
+  expect(titleBar.height).toBe(layout.windowsTitleBarHeight);
   const canvas = app.layout("id:shell-canvas")!;
-  expect(canvas.y).toBe(0);
-  expect(canvas.height).toBe(900);
-  expect(app.layout("toggle-drawer")!.y).toBeLessThan(44);
-  expect(app.shows("id:windows-title-bar")).toBe(false);
+  expect(canvas.y).toBe(titleBar.height);
+  expect(canvas.height).toBe(900 - titleBar.height);
+  const toggle = app.layout("toggle-drawer")!;
+  expect(toggle.y + toggle.height).toBeLessThanOrEqual(titleBar.height);
+  expect(app.layout("topbar-nav-forward")!.x).toBeGreaterThan(toggle.x);
+  expect(app.shows("nav-back")).toBe(false);
 
   await openSession(app, "NSH skeleton");
   await app.waitFor("id:session-title");
   expect(app.layout("id:session-title")!.width).toBeGreaterThan(0);
   await app.press("id:session-split-toggle");
   await app.waitFor("session-pane-close-1");
-  expect(app.layout("id:session-header")!.y).toBe(0);
-  expect(app.layout("id:secondary-session-header")!.y).toBe(0);
-  const close = app.layout("session-pane-close-1")!;
-  expect(close.x + close.width).toBeLessThanOrEqual(1440 - 160);
+  expect(app.layout("id:session-header")!.y).toBe(titleBar.height);
+  expect(app.layout("id:secondary-session-header")!.y).toBe(titleBar.height);
+  expect(app.shows("id:window-caption-divider")).toBe(false);
   await app.press("session-pane-close-1");
   await app.waitUntil(() => !app.shows("id:secondary-session-header"));
-  expect(app.shows("id:window-caption-divider")).toBe(true);
+  expect(app.shows("id:window-caption-divider")).toBe(false);
 
   await app.press("Settings");
   await app.waitFor("nav-settings-page-general");
-  expect(app.layout("settings-scope-list")!.y).toBe(44);
+  expect(app.layout("settings-scope-list")!.y).toBe(titleBar.height + space.sm);
   expect(app.layout("settings-scope-list")!.x).toBe(0);
-  expect(app.layout("id:settings-caption-drag-strip")!.y).toBe(0);
+  expect(app.layout("id:settings-caption-drag-strip")!.y).toBe(titleBar.height);
   expect(app.shows("id:window-caption-divider")).toBe(false);
   await app.press("toggle-drawer");
   await app.waitFor("topbar-nav-back");
-  expect(app.layout("toggle-drawer")!.y).toBeLessThan(44);
-  expect(app.shows("id:scene-top-bar")).toBe(true);
-  const divider = app.layout("id:scene-top-bar >> id:collapsed-nav-divider")!;
-  const forward = app.layout("topbar-nav-forward")!;
-  expect(divider.x).toBeGreaterThan(forward.x + forward.width);
-  expect(divider.x + divider.width).toBeLessThan(app.layout("id:workbench-tabs")!.x);
-  expect(app.layout("settings-scope-list")!.y).toBe(44);
-  expect(app.viewStyle("settings-scope-list")?.backgroundColor ?? null).toBeNull();
+  expect(app.layout("toggle-drawer")).toEqual(toggle);
+  expect(app.layout("topbar-nav-back")!.y).toBeLessThan(titleBar.height);
+  expect(app.shows("id:scene-top-bar")).toBe(false);
   expect(app.layout("id:shell-canvas")!.x).toBe(0);
   await app.press("toggle-drawer");
   await app.press("id:nav-settings-button");
   await app.press("global-search-trigger");
   await app.type("global-search-input", ">agents");
   await app.press("id:global-search-item-command:agents");
-  await app.waitFor("id:library-caption-drag-strip");
   await app.setViewport(960, 800);
-  expect(app.shows("id:windows-title-bar")).toBe(false);
-  expect(app.layout("id:library-caption-drag-strip")!.y).toBe(0);
+  expect(app.shows("id:windows-title-bar")).toBe(true);
+  expect(app.layout("id:windows-title-bar")!.width).toBe(960);
 });
 
-test("desktop workbench tabs keep their width and centered content as close buttons and dividers appear", async () => {
+test("Windows keeps the tool picker label at its natural width when the inspector narrows", async () => {
+  const cases = [
+    ["zh-CN", "更改", 14],
+    ["zh-TW", "瀏覽器", 20],
+    ["en-US", "Whiteboard", 14],
+    ["en-US", "Whiteboard", 20],
+  ] as const;
+  for (const [language, label, fontSize] of cases) {
+    const backend = createBackend({
+      configs: { app: { language } },
+      fontPreference: { uiSize: { level: "custom", customPx: fontSize } },
+    });
+    const app = await open("./fixtures/windowsCaptionApp.tsx", {
+      platform: "windows", width: 1440, height: 900, host: { handlers: backend.handlers },
+      storage: { "openbitfun.nsh.locale.v1": language },
+    });
+    await openSession(app, "NSH skeleton");
+    await app.press("id:session-tools-toggle");
+    await app.waitFor("aux-split-handle-right");
+    await app.drag("aux-split-handle-right", { x: 100 });
+    await app.waitFor("id:aux-tab-picker");
+    await app.press("id:aux-tab-picker");
+    await app.press(`role:listbox >> label:${label}`);
+    const text = `id:aux-tab-picker >> text:${label}`;
+    await app.waitFor(text);
+    const naturalWidth = app.layout(text)!.width;
+    expect(naturalWidth).toBeGreaterThan(fontSize);
+    await app.drag("aux-split-handle-right", { x: 400 });
+    expect(app.layout(text)!.width).toBeGreaterThanOrEqual(naturalWidth - 1);
+    const picker = app.layout("id:aux-tab-picker")!;
+    expect(picker.x + picker.width).toBeLessThanOrEqual(app.layout("aux-dock-toggle")!.x);
+    const close = app.layout("aux-close")!;
+    expect(close.x + close.width).toBeLessThanOrEqual(1440);
+  }
+});
+
+test("desktop workbench tabs keep leading icons aligned as close buttons and dividers appear", async () => {
   const backend = createBackend();
   const app = await open("./fixtures/windowsCaptionApp.tsx", {
     platform: "windows", width: 1440, height: 900, host: { handlers: backend.handlers },
@@ -388,7 +424,7 @@ test("desktop workbench tabs keep their width and centered content as close butt
   const tabFrames = () => [first, second, home, board].map(tab => app.layout(tab));
   const dividerOpacities = () => [second, home, board].map(tab => app.viewStyle(`${tab}-divider`)?.opacity);
   const frames = tabFrames();
-  expect(frames.map(frame => frame?.width)).toEqual(Array(4).fill(frames[0]!.width));
+  expect(app.layout(home)!.width).toBeLessThan(app.layout(second)!.width);
   expect(app.shows(`${first}-divider`)).toBe(false);
   expect(dividerOpacities()).toEqual([1, 1, 0]);
 
@@ -396,15 +432,19 @@ test("desktop workbench tabs keep their width and centered content as close butt
   const homeIcon = app.layout(`${home}-leading`)!;
   const homeLabel = `${home} >> text:Home`;
   const homeTitle = app.layout(homeLabel)!;
-  expect(Math.abs((homeIcon.x + homeTitle.x + homeTitle.width) / 2 - (homeTab.x + homeTab.width / 2)))
-    .toBeLessThanOrEqual(1);
-  expect(homeIcon.x).toBeGreaterThan(homeTab.x + 12);
+  const leadingOffsets = () => [first, second, home, board].map(tab =>
+    app.layout(`${tab}-leading`)!.x - app.layout(tab)!.x);
+  expect(leadingOffsets()).toEqual([8, 8, 8, 8]);
+  expect(app.layout("id:workbench-new-tab")!.height).toBe(homeTab.height);
   expect(homeIcon.x + homeIcon.width).toBeLessThan(homeTitle.x);
   expect(homeTitle.x - (homeIcon.x + homeIcon.width)).toBeLessThanOrEqual(10);
   await app.hover(home);
   const close = app.layout(`${home}-close`)!;
   expect(close.x).toBeGreaterThan(homeTitle.x + homeTitle.width);
   expect(close.x + close.width).toBeLessThan(homeTab.x + homeTab.width);
+  const leadingInset = homeIcon.x - homeTab.x;
+  const closeGlyphInset = (homeTab.x + homeTab.width) - (close.x + close.width) + (close.width - homeIcon.width) / 2;
+  expect(Math.abs(leadingInset - closeGlyphInset)).toBeLessThanOrEqual(1);
   expect(app.viewStyle(`${home}-close`)?.effectiveOpacity).toBe(1);
   expect(app.layout(`${home}-leading`)).toEqual(homeIcon);
   expect(app.layout(homeLabel)).toEqual(homeTitle);
@@ -421,6 +461,7 @@ test("desktop workbench tabs keep their width and centered content as close butt
   await app.waitFor("Port the terminal.");
   await app.hover("nav-task-board");
   expect(dividerOpacities()).toEqual([0, 0, 1]);
+  expect(leadingOffsets()).toEqual([8, 8, 8, 8]);
   expect(tabFrames().map(frame => frame?.width)).toEqual(frames.map(frame => frame?.width));
 });
 
@@ -437,26 +478,29 @@ test("desktop workbench tabs compress before overflowing, auto-scroll the active
   const second = "id:workbench-session-/session-2";
   const home = "id:workbench-scene-overview";
   const board = "id:workbench-scene-task-board";
+  const files = "id:workbench-scene-files";
   const library = "id:workbench-library-agents";
   await openSession(app, "NSH skeleton");
   await openSession(app, "Terminal migration");
   await app.press("nav-overview");
+  await openToolScene(app, "files");
+  await app.waitFor(files);
   await app.press("nav-task-board");
   await app.waitFor(board);
   expect(app.shows(left)).toBe(false);
   expect(app.shows(right)).toBe(false);
-  const fullWidth = app.layout(board)!.width;
+  const fullWidth = app.layout(second)!.width;
 
-  // Moderate narrowing compresses all 4 tabs evenly instead of immediately clipping them into scroll mode.
-  await app.setViewport(1000, 900);
-  await app.waitUntil(() => (app.layout(board)?.width ?? fullWidth) < fullWidth);
-  const compressed = [first, second, home, board].map(id => app.layout(id)!);
-  expect(compressed.every(frame => frame.width === compressed[0]!.width && frame.width < fullWidth)).toBe(true);
+  // Moderate narrowing compresses all 5 tabs evenly instead of immediately clipping them into scroll mode.
+  await app.setViewport(960, 900);
+  await app.waitUntil(() => (app.layout(second)?.width ?? fullWidth) < fullWidth);
+  const compressed = [first, second, home, files, board].map(id => app.layout(id)!);
+  expect(compressed.every(frame => frame.width < fullWidth)).toBe(true);
   expect(compressed.every(frame => !frame.clipped)).toBe(true);
   expect(app.shows(left)).toBe(false);
   expect(app.shows(right)).toBe(false);
 
-  // Adding a 5th tab exceeds the readable compression floor, auto-scrolls the active tab into view,
+  // Adding a 6th tab exceeds the readable compression floor, auto-scrolls the active tab into view,
   // and places scroll buttons cleanly outside the tab scroll viewport without overlap.
   await app.press("global-search-trigger");
   await app.type("global-search-input", ">agents");
@@ -505,7 +549,7 @@ test("desktop workbench tabs compress before overflowing, auto-scroll the active
   expect(widePlus.x - (wideLast.x + wideLast.width)).toBeLessThanOrEqual(space.xs * 2 + 2);
 
   // Narrowing again keeps the active rightmost tab visible and shows left scroll affordance.
-  await app.setViewport(1000, 900);
+  await app.setViewport(960, 900);
   await app.waitFor(left);
   expect(app.layout(library)?.clipped).toBe(false);
 });
@@ -610,7 +654,9 @@ test("desktop workbench tabs keep sessions, Home, and the task board reachable f
   await app.press("nav-overview");
   await app.waitFor("id:personal-overview");
   await app.waitUntil(() => backend.calls.some(call => call.action === "get_personal_overview"));
-  expect(app.layout("id:workbench-scene-overview")!.y).toBeLessThan(44);
+  const overviewTabY = app.layout("id:workbench-scene-overview")!.y;
+  expect(overviewTabY).toBeGreaterThanOrEqual(layout.windowsTitleBarHeight);
+  expect(overviewTabY).toBeLessThan(layout.windowsTitleBarHeight + layout.topBarHeight);
   await app.press("id:overview-agents");
   await app.waitFor("id:workbench-library-agents");
   await app.waitFor("agents-toolbar");
@@ -766,7 +812,7 @@ test("Windows scene and sidebar follow the active appearance's surface colors", 
     (call.request as { value?: string }).value === "system"));
 });
 
-test("workbench and AuxPane active tabs match the left sidebar chrome background across appearances", async () => {
+test("workbench and AuxPane active tabs share a canvas selection across appearances", async () => {
   const presets = [
     "openbitfun-dark",
     "openbitfun-light",
@@ -799,27 +845,36 @@ test("workbench and AuxPane active tabs match the left sidebar chrome background
     await app.waitFor("id:aux-pane-header");
     await app.waitFor("id:aux-tab-selection-capsule");
 
+    const documentTab = app.layout(`${second}-surface`)!;
+    const toolTab = app.layout("label:aux-tab-files")!;
+    expect(toolTab.height).toBe(documentTab.height);
+    expect(Math.abs(toolTab.y - documentTab.y)).toBeLessThanOrEqual(1);
+
     const sidebarBg = expected.chromeBg + "ff";
     await app.waitUntil(() => app.viewStyle("id:docked-sidebar")?.backgroundColor === sidebarBg);
-    expect(app.viewStyle(`${second}-surface`)?.backgroundColor).toBe(sidebarBg);
+    const selection = app.viewStyle(`${second}-surface`)?.backgroundColor;
+    expect(selection).toBeTruthy();
+    expect(selection).not.toBe(sidebarBg);
+    expect(selection).not.toBe(expected.canvas + "ff");
+    if (expected.panelHover.startsWith("#")) expect(selection).toBe(expected.panelHover + "ff");
     expect(app.viewStyle(`${first}-surface`)?.backgroundColor ?? null).toBeNull();
-    expect(app.viewStyle("id:aux-tab-selection-capsule")?.backgroundColor).toBe(sidebarBg);
+    expect(app.viewStyle("id:aux-tab-selection-capsule")?.backgroundColor).toBe(selection);
 
     if (id === "openbitfun-monochrome") {
-      // Monochrome pairs a dark chrome pill with a light canvas; active tab text must stay light on the dark pill.
-      expect(app.spanStyle(`${second} >> text:Terminal migration`).color).toBe(expected.chromeText + "ff");
-      expect(app.spanStyle("label:aux-tab-files >> text:Files").color).toBe(expected.chromeText + "ff");
+      // Monochrome has a light canvas and a dark sidebar. Use canvas text on both rows.
+      expect(app.spanStyle(`${second} >> text:Terminal migration`).color).toBe(expected.text + "ff");
+      expect(app.spanStyle("label:aux-tab-files >> text:Files").color).toBe(expected.text + "ff");
     }
 
     await app.press("aux-tab-git");
     await app.waitFor("label:aux-tab-git >> text:Changes");
-    expect(app.viewStyle("id:aux-tab-selection-capsule")?.backgroundColor).toBe(sidebarBg);
+    expect(app.viewStyle("id:aux-tab-selection-capsule")?.backgroundColor).toBe(selection);
     if (id === "openbitfun-monochrome") {
-      expect(app.spanStyle("label:aux-tab-git >> text:Changes").color).toBe(expected.chromeText + "ff");
+      expect(app.spanStyle("label:aux-tab-git >> text:Changes").color).toBe(expected.text + "ff");
     }
 
     await app.press(first);
-    await app.waitUntil(() => app.viewStyle(`${first}-surface`)?.backgroundColor === sidebarBg);
+    await app.waitUntil(() => app.viewStyle(`${first}-surface`)?.backgroundColor === selection);
     expect(app.viewStyle(`${second}-surface`)?.backgroundColor ?? null).toBeNull();
   }
 });

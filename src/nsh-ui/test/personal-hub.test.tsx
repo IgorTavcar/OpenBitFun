@@ -3,10 +3,11 @@ import { showDevices, composePersonalOverview, createBackend, createDeviceBacken
 
 const DESKTOP = { width: 1440, height: 900, platform: "macos" as const };
 
-/** Settings › Account › Activity: the old Home heatmap, totals and insights (visual spec §4.9). */
-async function openActivity(app: Awaited<ReturnType<typeof open>>): Promise<void> {
+/** Settings › Device › Activity & usage › Insights. */
+async function openInsights(app: Awaited<ReturnType<typeof open>>): Promise<void> {
   await app.press("Settings");
-  await app.press("nav-settings-page-activity");
+  await app.press("nav-settings-page-usage");
+  await app.press("id:usage-tab-insights");
   await app.waitFor("activity-insights");
 }
 
@@ -173,7 +174,7 @@ test("account sign-in runs the host's browser flow in the dialog, polls its stat
   expect(recorded.some(c => c.action === "account_logout" && c.raw)).toBe(true);
 });
 
-test("Account › Activity lists insights reports, opens the reader, and generates a 30-day report", async () => {
+test("Device › Activity lists insights reports, opens the reader, and generates a 30-day report", async () => {
   const base = createBackend();
   let generationAttempt = 0;
 
@@ -262,7 +263,7 @@ test("Account › Activity lists insights reports, opens the reader, and generat
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: base.handlers } });
   await app.waitFor("nav-library");
 
-  await openActivity(app);
+  await openInsights(app);
   await app.waitFor("30-Day Insights");
 
   // Load existing report from list -> opens full Markdown ModalDialog reader.
@@ -648,7 +649,7 @@ test("creating a named assistant rewrites only the IDENTITY.md frontmatter name 
   expect(recorded.some(c => c.action === "write_file_content")).toBe(false);
 });
 
-test("Account › Activity insights take the day range and model the desktop offers and reveal the HTML report", async () => {
+test("Device › Activity insights take the day range and model the desktop offers and reveal the HTML report", async () => {
   const base = createBackend();
   const { recorded } = wrapBackend(base, action => {
     if (action === "account_status") {
@@ -673,18 +674,20 @@ test("Account › Activity insights take the day range and model the desktop off
 
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: base.handlers } });
   await app.waitFor("nav-library");
-  await openActivity(app);
+  await openInsights(app);
   await app.waitFor("activity-generate-insights");
   await app.press("activity-insights-days");
   await app.press("activity-insights-days-7");
   await app.press("activity-insights-model");
-  await app.press("activity-insights-model-fast");
+  expect(app.shows("activity-insights-model-cfg-primary")).toBe(true);
+  expect(app.shows("activity-insights-model-cfg-image")).toBe(false);
+  await app.press("activity-insights-model-cfg-fast");
   await app.press("activity-generate-insights");
   await app.waitFor("insights-show-html");
   const generatePayload = recorded.find(c => c.action === "generate_insights")?.payload as Record<string, unknown> | undefined;
   expect(generatePayload).toMatchObject({
     days: 7,
-    modelId: "fast",
+    modelId: "cfg-fast",
   });
   expect(typeof generatePayload?.generationId).toBe("string");
   expect(String(generatePayload?.generationId ?? "").length).toBeGreaterThan(0);
@@ -780,7 +783,7 @@ test("assistants switch to the compact single-column layout at phone width", asy
 
 // view models (wave 4)
 
-test("Account › Activity asks for an update when the device is older than the activity view model", async () => {
+test("Device › Activity asks for an update when the device is older than the activity view model", async () => {
   const base = createBackend({ personalOverview: false });
   const { recorded } = wrapBackend(base, action => {
     if (action === "get_token_usage_activity") {
@@ -796,13 +799,18 @@ test("Account › Activity asks for an update when the device is older than the 
   });
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: base.handlers } });
   await app.waitFor("nav-library");
-  await openActivity(app);
+  await app.press("Settings");
+  await app.press("nav-settings-page-usage");
+  await app.waitFor("id:usage-total-tokens");
+  const beforeCalendar = recorded.length;
+  await app.press("id:usage-range-select");
+  await app.press("label:usage-range-lastSixMonths");
   await app.waitFor("Update OpenBitFun on this device to see its activity.");
-  expect(app.shows("settings-activity-heatmap")).toBe(false);
+  expect(app.shows("usage-activity-heatmap")).toBe(false);
   expect(recorded.some(call => call.action === "get_token_usage_activity")).toBe(true);
   // No client copy of the host's activity runs against an older device.
   for (const command of ["get_token_usage_statistics", "get_personal_overview"]) {
-    expect(recorded.some(call => call.action === command)).toBe(false);
+    expect(recorded.slice(beforeCalendar).some(call => call.action === command)).toBe(false);
   }
 });
 
@@ -836,7 +844,7 @@ test("an older host without the workspace navigator says so instead of merging l
   expect(base.calls.some(call => call.action === "get_opened_workspaces")).toBe(false);
 });
 
-test("Account › Activity insights preserves partial_report metadata and persona saves pass expectedHash", async () => {
+test("Device › Activity insights preserves partial_report metadata and persona saves pass expectedHash", async () => {
   const base = createBackend();
   const { recorded } = wrapBackend(base, (action, payload) => {
     if (action === "get_latest_insights") return { ok: true, value: [], transport: "dev" };
@@ -875,7 +883,7 @@ test("Account › Activity insights preserves partial_report metadata and person
 
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: base.handlers } });
   await app.waitFor("nav-library");
-  await openActivity(app);
+  await openInsights(app);
   await app.waitFor("activity-generate-insights");
   await app.press("activity-generate-insights");
   await app.waitFor("text:Partial report: 2 report sections failed to generate.");

@@ -219,18 +219,27 @@ test('runner builds in isolated target/desktop-nsh-runner and stages next to bac
   const dest = stageRunnerBinary({ profileDir: 'desktop-dev', target: undefined, env });
   assert.equal(dest, join(work, 'desktop-dev', binName));
   assert.equal(readFileSync(dest, 'utf8'), 'runner-v1');
+  // Explicit src overrides runnerTargetDir (e.g. when Cargo outputs to workspace ./target).
+  const altSrc = join(work, 'alt-runner-target', 'desktop-dev', binName);
+  mkdirSync(join(work, 'alt-runner-target', 'desktop-dev'), { recursive: true });
+  writeFileSync(altSrc, 'runner-v2-alt');
+  const altDest = stageRunnerBinary({ profileDir: 'desktop-dev', target: undefined, env, src: altSrc });
+  assert.equal(altDest, dest);
+  assert.equal(readFileSync(altDest, 'utf8'), 'runner-v2-alt');
   // Re-staging unchanged binary is a no-op; missing target fails loudly.
-  assert.equal(stageRunnerBinary({ profileDir: 'desktop-dev', target: undefined, env }), dest);
+  assert.equal(stageRunnerBinary({ profileDir: 'desktop-dev', target: undefined, env, src: altSrc }), dest);
   assert.throws(
     () => stageRunnerBinary({ profileDir: 'desktop-dev', target: 'x86_64-pc-windows-msvc', env }),
     /Runner binary was not produced/,
   );
 
-  assert.equal(shouldParallelizeCargo({ profile: 'desktop-dev', env: { CI: 'true' }, totalMemBytes: 8e9 }), true);
-  assert.equal(shouldParallelizeCargo({ profile: 'release', env: { CI: 'true' }, totalMemBytes: 32e9 }), false);
-  assert.equal(shouldParallelizeCargo({ profile: 'release', env: {}, totalMemBytes: 32 * 1024 ** 3 }), true);
-  assert.equal(shouldParallelizeCargo({ profile: 'release', env: { OPENBITFUN_PARALLEL_CARGO: '0' }, totalMemBytes: 64 * 1024 ** 3 }), false);
-  assert.equal(shouldParallelizeCargo({ profile: 'release', env: { OPENBITFUN_PARALLEL_CARGO: '1', CI: 'true' }, totalMemBytes: 8e9 }), true);
+  assert.equal(shouldParallelizeCargo({ profile: 'desktop-dev', env: { CI: 'true' }, totalMemBytes: 8e9, managedBuildDir: false }), true);
+  assert.equal(shouldParallelizeCargo({ profile: 'desktop-dev', env: {}, totalMemBytes: 64 * 1024 ** 3, managedBuildDir: true }), false);
+  assert.equal(shouldParallelizeCargo({ profile: 'desktop-dev', env: { OPENBITFUN_PARALLEL_CARGO: '1' }, totalMemBytes: 64 * 1024 ** 3, managedBuildDir: true }), true);
+  assert.equal(shouldParallelizeCargo({ profile: 'release', env: { CI: 'true' }, totalMemBytes: 32e9, managedBuildDir: false }), false);
+  assert.equal(shouldParallelizeCargo({ profile: 'release', env: {}, totalMemBytes: 32 * 1024 ** 3, managedBuildDir: false }), true);
+  assert.equal(shouldParallelizeCargo({ profile: 'release', env: { OPENBITFUN_PARALLEL_CARGO: '0' }, totalMemBytes: 64 * 1024 ** 3, managedBuildDir: false }), false);
+  assert.equal(shouldParallelizeCargo({ profile: 'release', env: { OPENBITFUN_PARALLEL_CARGO: '1', CI: 'true' }, totalMemBytes: 8e9, managedBuildDir: false }), true);
 });
 
 test('copyResources prunes .gz and redundant raw files from nsh-web and docs from companion pets', (t) => {

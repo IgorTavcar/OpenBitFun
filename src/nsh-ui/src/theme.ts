@@ -1321,6 +1321,7 @@ export const SPACE_SCALE: ReadonlyArray<number> = [space.hair, ...Object.values(
 
 export const layout = {
   ...workbenchLayout,
+  windowsTitleBarHeight: 36,
   /** Desktop left-sidebar button height (shared navigation panel item height, 30 px). */
   navItemHeight: designTokens.metrics.navigationPanel.itemHeight,
   /** Vertical gap between adjacent left-sidebar buttons (1 px). */
@@ -1334,15 +1335,19 @@ export const layout = {
   canvasMinWidth: 560,
   /** The inspector becomes a sheet when dual split / BTW panes would drop below this combined width. */
   splitCanvasMinWidth: 680,
-  phoneTopBarHeight: 56,
-  phoneLargeTitleBarHeight: 96,
+  phoneTopBarHeight: 48,
   /** Fallback clearance for the compact chat window's macOS traffic lights. */
   trafficLightInset: 76,
   /** UIKit's compact tab bar content height before the home-indicator inset. */
   phoneSystemTabBarHeight: 49,
-  phoneTabBarHeight: 56,
+  phoneTabBarHeight: 50,
   phoneGutter: 16,
+  // Keep the touch grid independent from the visible shape. A short tab,
+  // an action and a text field still occupy one full row apiece.
   touchTarget: 44,
+  phoneTabHeight: designTokens.metrics.navigationPanel.itemHeight,
+  phoneActionHeight: designTokens.metrics.controlHeight.sm,
+  phoneFieldHeight: 36,
   /** The conversation and session column default (`contentWidth()`). */
   conversationWidth: designTokens.metrics.flowChat.transcriptWidth,
   pageWidth: 720,
@@ -1491,9 +1496,30 @@ export const uiFontBasePx = signal(BASE_FONT_SIZE);
  */
 export const compactLayout = signal(false);
 
+/** Keep the phone's navigation stack when its long edge becomes the width.
+ * A short desktop window or a landscape tablet still uses its workbench. */
+export function usesPhoneLayout(width: number, height: number): boolean {
+  return width > 0 && (width <= layout.phoneMaxWidth ||
+    (platform.idiom === "phone" && height > 0 && height < 600));
+}
+
+/** Search, address and filter fields sit directly on a scene. Keep the
+ * normal invalid, focus and hover tokens, with a quieter resting surface. */
+export const componentFilterAppearance = computed(() => {
+  const appearance = componentAppearance();
+  const colors = palette();
+  return { ...appearance, tokens: { ...appearance.tokens,
+    "control.height.sm": compactLayout() ? layout.touchTarget : appearance.tokens["control.height.sm"],
+    "color.field.background": colors.surfaceSubtle,
+    "color.field.backgroundHover": colors.surfaceSubtle,
+    "color.field.border": "transparent",
+    "color.field.borderHover": colors.border,
+  } };
+});
+
 /** Extra press area around a control `height` tall so a finger gets 44 pt. */
 export function touchSlop(height: number, desktopSlop?: number): number | undefined {
-  if (compactLayout()) return Math.max(0, Math.ceil((44 - height) / 2)) || desktopSlop;
+  if (compactLayout()) return Math.max(0, Math.ceil((layout.touchTarget - height) / 2)) || undefined;
   return desktopSlop;
 }
 

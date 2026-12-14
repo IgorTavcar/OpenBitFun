@@ -348,6 +348,8 @@ export function MobileSegmentedControl<T extends string>(props: Parameters<typeo
 
 export interface MobileNavigationTab {
   id: string;
+  testID?: string;
+  accessibilityLabel?: string;
   label: string;
   selected: boolean;
   renderIcon: (color: string) => JSX.Element;
@@ -376,7 +378,8 @@ function MobileNavigationBar(props: MobileNavigationBarProps) {
       const color = () => token(item().selected ? "color.accent.default" : "color.content.muted");
       const count = () => item().badge ?? 0;
       const iconSize = () => space(5);
-      return <Tab selected={item().selected} accessibilityLabel={props.itemLabel?.(item().id) ?? item().label}
+      return <Tab selected={item().selected} testID={item().testID}
+        accessibilityLabel={item().accessibilityLabel ?? props.itemLabel?.(item().id) ?? item().label}
         onPress={() => item().onPress()} focusVisibleStyle={focusPaint()} activeStyle={{ transform: [{ scale: 0.96 }] }}
         style={{ flex: 1, minWidth: 0, paddingHorizontal: space(1), alignItems: "center", justifyContent: "center",
           gap: space(1) / 2, cursor: "pointer", userSelect: "none", transitionProperty: "transform",

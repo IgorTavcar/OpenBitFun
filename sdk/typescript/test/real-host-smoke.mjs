@@ -41,7 +41,6 @@ async function runParent(outcome) {
   const requestTraces = [];
   let fixtureFailure;
   const server = createServer(async (request, response) => {
-    const index = ++requestCount;
     try {
       if (request.method !== "POST" || request.url !== "/v1/chat/completions") {
         throw new Error("SSE fixture received an unexpected request target");
@@ -53,7 +52,18 @@ async function runParent(outcome) {
       if (body.model !== "fixture-model" || body.stream !== true) {
         throw new Error("SSE fixture received an invalid model request");
       }
-      requestTraces.push(summarizeModelRequest(index, request.url, body));
+      const trace = summarizeModelRequest(requestTraces.length + 1, request.url, body);
+      requestTraces.push(trace);
+      // The Host may title an unnamed query concurrently with its first turn.
+      // A title completion must never consume the scripted Read or resume steps.
+      if (trace.tools.count === 0 && trace.lastMessage.role === "user"
+          && trace.lastMessage.text.endsWith("Please generate session title:")) {
+        writeCompletion(response, [
+          { delta: { role: "assistant", content: "SDK fixture" }, finish_reason: "stop" },
+        ]);
+        return;
+      }
+      const index = ++requestCount;
 
       assert.ok(index <= (embedded ? 5 : 4), "unexpected model request");
       let chunks;
@@ -111,20 +121,7 @@ async function runParent(outcome) {
           { delta: {}, finish_reason: "stop" },
         ];
       }
-      response.writeHead(200, {
-        "content-type": "text/event-stream",
-        "cache-control": "no-cache",
-      });
-      for (const choice of chunks) {
-        const event = {
-          id: "fixture",
-          object: "chat.completion.chunk",
-          model: "fixture-model",
-          choices: [{ index: 0, ...choice }],
-        };
-        response.write(`data: ${JSON.stringify(event)}\n\n`);
-      }
-      response.end("data: [DONE]\n\n");
+      writeCompletion(response, chunks);
     } catch (error) {
       fixtureFailure ??= error;
       response.writeHead(400, { "content-type": "text/plain" });
@@ -186,7 +183,11 @@ async function runParent(outcome) {
     assert.equal(
       exit.code,
       0,
-      `real Host smoke worker failed: ${captured.stderr}`,
+      [
+        `real Host smoke worker (${outcome}) failed at ${lastWorkerPhase(captured.stdout)} after ${String(requestCount)} model requests:`,
+        captured.stderr,
+        formatRequestTraces(requestTraces, apiKey),
+      ].join("\n"),
     );
     assert.equal(requestCount, embedded ? 5 : 4);
     const catalog = JSON.parse(await readFile(join(userRoot, "data", "workspace_data.json"), "utf8"));
@@ -259,7 +260,9 @@ async function runWorker() {
   });
   process.stdout.write("phase:client_started\n");
   let query;
+  let queryClosed = false;
   let sessionId;
+  let runError;
   try {
     query = await client.query({ prompt: "Return the fixture response" });
     process.stdout.write("phase:query_started\n");
@@ -278,6 +281,10 @@ async function runWorker() {
     assert.equal(result.outputText, "OpenBitFun SDK fixture response");
     assert.equal(JSON.stringify(items).includes(apiKey), false);
     process.stdout.write("phase:result_received\n");
+
+    await query.close();
+    queryClosed = true;
+    process.stdout.write("phase:query_closed\n");
 
     const session = await client.sessions.create({ sessionName: "SDK file read" });
     sessionId = session.id;
@@ -307,13 +314,30 @@ async function runWorker() {
     }
     await read.close();
     await session.close();
+  } catch (error) {
+    runError = error;
+    throw error;
   } finally {
-    if (query !== undefined) {
-      await query.close();
-      process.stdout.write("phase:query_closed\n");
+    if (query !== undefined && !queryClosed) {
+      try {
+        await query.close();
+        process.stdout.write("phase:query_closed\n");
+      } catch (closeError) {
+        if (runError === undefined) {
+          throw closeError;
+        }
+        process.stderr.write(`cleanup query.close() after error: ${String(closeError)}\n`);
+      }
     }
-    await client.close();
-    process.stdout.write("phase:client_closed\n");
+    try {
+      await client.close();
+      process.stdout.write("phase:client_closed\n");
+    } catch (closeError) {
+      if (runError === undefined) {
+        throw closeError;
+      }
+      process.stderr.write(`cleanup client.close() after error: ${String(closeError)}\n`);
+    }
   }
 
   if (process.env.OPENBITFUN_SMOKE_RUST_CONSUMER) {
@@ -447,6 +471,23 @@ async function waitForWorker(worker, timeoutMs) {
 function lastWorkerPhase(stdout) {
   const phases = [...stdout.matchAll(/^phase:([a-z_]+)$/gm)];
   return phases.at(-1)?.[1] ?? "worker_start";
+}
+
+function writeCompletion(response, chunks) {
+  response.writeHead(200, {
+    "content-type": "text/event-stream",
+    "cache-control": "no-cache",
+  });
+  for (const choice of chunks) {
+    const event = {
+      id: "fixture",
+      object: "chat.completion.chunk",
+      model: "fixture-model",
+      choices: [{ index: 0, ...choice }],
+    };
+    response.write(`data: ${JSON.stringify(event)}\n\n`);
+  }
+  response.end("data: [DONE]\n\n");
 }
 
 function summarizeModelRequest(index, path, body) {

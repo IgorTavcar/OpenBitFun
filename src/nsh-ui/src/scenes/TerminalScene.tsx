@@ -4,7 +4,6 @@ import { Terminal, type TerminalRef } from "nsh/base";
 import { UiTheme } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { OverflowText } from "../../../../design-system/packages/nsh-ui/src/content";
 import { DocumentTabTrigger, onMiddleClick } from "../../../../design-system/packages/nsh-ui/src/navigation";
-import { ScrollArea } from "../../../../design-system/packages/nsh-ui/src/content";
 import { fleetDeviceById } from "../fleetStore";
 import { formatCount } from "../format";
 import { localizeHostError, tr } from "../i18n";
@@ -71,7 +70,6 @@ import {
   textSize,
   terminalFontFamily,
   textStyle,
-  touchSlop,
 } from "../theme";
 import { deviceException, stateColor, StateMark, type MarkState } from "../ui/fleet";
 import { Icon } from "../ui/icons";
@@ -103,7 +101,7 @@ import {
   type InlineBannerTone,
 } from "../ui/primitives";
 import { RemoteWorkspaceStatusBanner } from "../ui/RemoteWorkspaceStatusBanner";
-import { createSceneWidth, WORKBENCH_TOUCH_MIN } from "../ui/workbenchLayout";
+import { createSceneWidth, DocumentTabSurface, documentTabStyle, toolBarStyle, WORKBENCH_TOUCH_MIN } from "../ui/workbenchLayout";
 import { ToolbarSeparator } from "../ui/Toolbar";
 import { createTerminalColorOutput, encodeTerminalPaste } from "../ui/terminalColors";
 
@@ -176,14 +174,11 @@ function TabChip(props: {
   maxWidth: number;
   compact?: boolean;
   agent?: boolean;
-  /** Stacked (narrow) layout: a taller chip so it is a full touch target. */
-  touch?: boolean;
 }) {
   const hovered = signal(false);
   const menuPosition = signal<Point | null>(null);
   const chipRef = signal<ViewRef | null>(null);
   const innerRadius = concentricRadius(radii.sm, space.hair);
-  const tabHeight = () => (compactLayout() ? layout.touchTarget : 28);
   effect(() => {
     if (!props.active) return;
     const node = chipRef();
@@ -214,27 +209,15 @@ function TabChip(props: {
         if (renamingTerminal() === props.tabId) renamingTerminal.set(null);
         void closeTerminalTab(props.tabId);
       })}
-      hitSlop={props.touch || compactLayout() ? touchSlop(controlHeight.md) : undefined}
       style={{
         boxSizing: "border-box",
-        flexDirection: "row",
-        alignItems: "center",
-        flexShrink: 0,
+        ...documentTabStyle(props.active),
         maxWidth: props.maxWidth,
-        gap: space.hair,
-        minHeight: tabHeight(),
-        paddingLeft: space.sm + 2,
-        paddingRight: space.xs,
-        borderRadius: radii.pill,
-        borderCurve: "continuous",
-        borderWidth: 1,
-        borderColor: "transparent",
-        backgroundColor: props.active ? palette().panelHover : "transparent",
-        userSelect: "none",
         ...paintTransition(MOTION_DURATION.fast),
       }}
       hoverStyle={touchAwareHoverStyle({ backgroundColor: props.active ? palette().panelHover : palette().surfaceSubtle })}
     >
+      <DocumentTabSurface active={props.active} testID="terminal-tab-surface" />
       <UiTheme.Provider value={componentAppearance()}><DocumentTabTrigger
         tooltip={
           !compactLayout() ? (
@@ -254,12 +237,14 @@ function TabChip(props: {
         style={{
           flexDirection: "row",
           alignItems: "center",
-          minWidth: 0,
+          minHeight: compactLayout() ? layout.touchTarget : undefined,
+          minWidth: compactLayout() ? layout.touchTarget : 0,
           maxWidth: props.maxWidth,
           flexShrink: 1,
           gap: space.chip,
           paddingVertical: space.hair,
-          paddingHorizontal: space.hair,
+          paddingLeft: compactLayout() ? space.md : space.hair,
+          paddingRight: space.hair,
           borderRadius: innerRadius,
           borderCurve: "continuous",
           cursor: "pointer",
@@ -336,6 +321,7 @@ function TabChip(props: {
       <IconButton
         icon="close"
         size="xs"
+        boxSize={compactLayout() ? layout.touchTarget : undefined}
         iconSize={12}
         tooltip={tr("terminal.closeShell")}
         accessibilityLabel={"\u00d7"}
@@ -908,21 +894,7 @@ export function TerminalScene(props: { compact?: boolean } = {}) {
       <RemoteWorkspaceStatusBanner compact={props.compact} />
       {/* Full workbench toolbar: tabs, profile controls, and the new terminal split button. */}
       <If when={!narrow()}>
-        <View
-          style={{
-            minHeight: compactLayout() ? layout.touchTarget : 38,
-            paddingHorizontal: props.compact ? space.md : space.lg,
-            paddingVertical: space.xs,
-            flexDirection: "row",
-            flexWrap: "wrap",
-            alignItems: "center",
-            gap: space.sm,
-            flexShrink: 0,
-            borderBottomWidth: 1,
-            borderColor: palette().borderSubtle,
-            backgroundColor: palette().canvas,
-          }}
-        >
+        <View style={{ ...toolBarStyle(), flexWrap: "wrap" }}>
           <Scroll smoothWheel horizontal scrollbar={false} onLayout={tabStrip.onLayout} style={{ flex: 1, minWidth: 140, overflow: "hidden" }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: space.hair }}>
               <Each of={visibleTerminalTabs()} key={tab => tab.id}>
@@ -991,20 +963,7 @@ export function TerminalScene(props: { compact?: boolean } = {}) {
 
       {/* Narrow strip (< 680 pt or phone): tabs, a quiet '+', and one "…" menu. */}
       <If when={narrow()}>
-        <View
-          style={{
-            minHeight: compactLayout() ? WORKBENCH_TOUCH_MIN : 36,
-            paddingHorizontal: space.sm,
-            paddingVertical: space.xs,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: space.xs,
-            flexShrink: 0,
-            borderBottomWidth: 1,
-            borderColor: palette().borderSubtle,
-            backgroundColor: palette().canvas,
-          }}
-        >
+        <View style={toolBarStyle()}>
           <Scroll smoothWheel horizontal scrollbar={false} onLayout={tabStrip.onLayout} style={{ flex: 1, minWidth: 0 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: space.hair }}>
               <Each of={visibleTerminalTabs()} key={tab => tab.id}>
@@ -1018,7 +977,6 @@ export function TerminalScene(props: { compact?: boolean } = {}) {
                     maxWidth={tabMaxWidth()}
                     agent={Boolean(tab().agentCreated)}
                     compact={true}
-                    touch={compactLayout()}
                   />
                 )}
               </Each>
@@ -1366,96 +1324,62 @@ export function TerminalScene(props: { compact?: boolean } = {}) {
         <View
           testID="terminal-mobile-keys"
           style={{
-            height: WORKBENCH_TOUCH_MIN,
             flexShrink: 0,
             borderTopWidth: 1,
             borderColor: palette().borderSubtle,
             backgroundColor: palette().canvasSubtle,
-            justifyContent: "center",
+            paddingHorizontal: space.sm,
+            display: "grid",
+            // Keep the five control keys together and the cursor keys beside Paste.
+            gridTemplateColumns: sceneWidth.width() >= WORKBENCH_TOUCH_MIN * 10 + space.sm * 2
+              ? "repeat(10, minmax(0, 1fr))"
+              : "repeat(5, minmax(0, 1fr))",
           }}
         >
-          <ScrollArea
-            orientation="horizontal"
-            smoothWheel
-            edgeFade
-            edgeColor={palette().canvasSubtle}
-            scrollbarVisibility="hidden"
-            style={{ flex: 1, minWidth: 0 }}
-            contentStyle={{ flexDirection: "row", alignItems: "center", gap: space.xs, paddingLeft: space.sm, paddingRight: space.lg }}
+          <Each
+            of={[
+              { id: "esc", label: "Esc", data: "\x1b" },
+              { id: "tab", label: "Tab", data: "\t" },
+              { id: "ctrl-c", label: "^C", data: "\x03" },
+              { id: "ctrl-d", label: "^D", data: "\x04" },
+              { id: "ctrl-l", label: "^L", data: "\x0c" },
+              { id: "left", label: "←", data: "\x1b[D" },
+              { id: "up", label: "↑", data: "\x1b[A" },
+              { id: "down", label: "↓", data: "\x1b[B" },
+              { id: "right", label: "→", data: "\x1b[C" },
+              { id: "paste", label: tr("common.paste"), data: null },
+            ]}
+            key={item => item.id}
           >
-            <Each
-              of={[
-                { id: "esc", label: "Esc", data: "\x1b" },
-                { id: "tab", label: "Tab", data: "\t" },
-                { id: "ctrl-c", label: "^C", data: "\x03" },
-                { id: "ctrl-d", label: "^D", data: "\x04" },
-                { id: "ctrl-l", label: "^L", data: "\x0c" },
-                { id: "up", label: "↑", data: "\x1b[A" },
-                { id: "down", label: "↓", data: "\x1b[B" },
-                { id: "left", label: "←", data: "\x1b[D" },
-                { id: "right", label: "→", data: "\x1b[C" },
-              ]}
-              key={item => item.id}
-            >
-              {item => (
-                <View
-                  role="button"
-                  accessibilityLabel={`terminal-key-${item().id}`}
-                  hitSlop={touchSlop(32)}
-                  onPress={() => {
-                    triggerTouchHaptic("light");
-                    sendTerminalInput(item().data);
-                  }}
-                  activeStyle={tactileActiveStyle(0.95, { backgroundColor: palette().panelHover })}
-                  style={{
-                    minWidth: 36,
-                    height: 32,
-                    paddingHorizontal: space.sm,
-                    borderRadius: radii.sm,
-                    borderCurve: "continuous",
-                    borderWidth: 1,
-                    borderColor: palette().borderSubtle,
-                    backgroundColor: palette().panelRaised,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    cursor: "pointer",
-                    userSelect: "none",
-                  }}
-                >
-                  <Text style={{ ...textStyle("mono", { color: palette().text }), fontWeight: "500" }}>
-                    {item().label}
-                  </Text>
+            {item => (
+              <View
+                role="button"
+                testID={`terminal-key-${item().id}`}
+                accessibilityLabel={item().label}
+                onPress={() => {
+                  triggerTouchHaptic("light");
+                  const data = item().data;
+                  if (data === null) void activeViewportPaste?.();
+                  else sendTerminalInput(data);
+                }}
+                activeStyle={tactileActiveStyle(0.95, { backgroundColor: palette().panelHover })}
+                style={{
+                  minWidth: 0, height: WORKBENCH_TOUCH_MIN, paddingHorizontal: space.hair,
+                  justifyContent: "center", cursor: "pointer", userSelect: "none",
+                }}
+              >
+                <View style={{
+                  height: controlHeight.sm, borderRadius: radii.sm, borderCurve: "continuous",
+                  backgroundColor: palette().panelRaised, alignItems: "center", justifyContent: "center",
+                }}>
+                  <Text style={{
+                    ...textStyle(item().id === "paste" ? "caption" : "mono", { color: palette().text }),
+                    fontWeight: "500", numberOfLines: 1, textOverflow: "ellipsis", maxWidth: "100%",
+                  }}>{item().label}</Text>
                 </View>
-              )}
-            </Each>
-            <View
-              role="button"
-              accessibilityLabel="terminal-key-paste"
-              hitSlop={touchSlop(32)}
-              onPress={() => {
-                triggerTouchHaptic("light");
-                void activeViewportPaste?.();
-              }}
-              activeStyle={tactileActiveStyle(0.95, { backgroundColor: palette().panelHover })}
-              style={{
-                height: 32,
-                paddingHorizontal: space.sm,
-                borderRadius: radii.sm,
-                borderCurve: "continuous",
-                borderWidth: 1,
-                borderColor: palette().borderSubtle,
-                backgroundColor: palette().panelRaised,
-                alignItems: "center",
-                justifyContent: "center",
-                cursor: "pointer",
-                userSelect: "none",
-              }}
-            >
-              <Text style={{ ...textStyle("caption", { color: palette().text }), fontWeight: "500" }}>
-                {tr("common.paste")}
-              </Text>
-            </View>
-          </ScrollArea>
+              </View>
+            )}
+          </Each>
         </View>
       </If>
 

@@ -23,6 +23,8 @@ import {
   fontMono,
   fontSans,
   palette,
+  radii,
+  space,
   textLineHeight,
   textSize,
   textTracking,
@@ -224,12 +226,12 @@ function buildMarkdownStyles(p: Palette, compact: boolean, base: number): TextVi
     orderedList: {
       marginTop: 0,
       marginBottom: 0,
-      gap: compact ? 6 : 10,
+      gap: compact ? space.xs + space.hair : space.sm,
     },
     unorderedList: {
       marginTop: 0,
       marginBottom: 0,
-      gap: compact ? 3 : 5,
+      gap: space.xs,
     },
     listItem: {
       color: p.text,
@@ -285,9 +287,9 @@ function buildMarkdownStyles(p: Palette, compact: boolean, base: number): TextVi
       fontFamily: fontMono(),
       fontSize: textSize(inlineCodeBase),
       color: p.text,
-      backgroundColor: p.surfaceTertiary,
-      borderRadius: 5,
-      paddingHorizontal: 5,
+      backgroundColor: p.surfaceSubtle,
+      borderRadius: radii.xs,
+      paddingHorizontal: space.xs,
       paddingVertical: 1,
     },
     keyboard: {

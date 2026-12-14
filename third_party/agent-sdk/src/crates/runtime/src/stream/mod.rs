@@ -95,7 +95,7 @@ pub trait StreamEventSink: Send + Sync {
 /// output token limit rather than completed naturally.
 /// Covers OpenAI-compatible "length", Anthropic "max_tokens", Gemini
 /// "MAX_TOKENS", and the Responses API's `incomplete:max_output_tokens`.
-fn is_token_limit_finish_reason(reason: &str) -> bool {
+pub fn is_token_limit_finish_reason(reason: &str) -> bool {
     let normalized = reason.trim().to_ascii_lowercase();
     matches!(
         normalized.as_str(),
@@ -105,6 +105,38 @@ fn is_token_limit_finish_reason(reason: &str) -> bool {
             | "incomplete:max_tokens"
             | "incomplete:max_output_tokens"
     )
+}
+
+/// True when the provider terminated the stream at the output token limit
+/// after producing only internal reasoning (no visible assistant text and
+/// no tool calls).
+#[allow(clippy::too_many_arguments)]
+pub fn is_reasoning_only_token_limit_truncation(
+    partial_recovery_reason: Option<&str>,
+    has_tool_calls: bool,
+    full_text: &str,
+    finish_reason: Option<&str>,
+    full_thinking: &str,
+    thinking_signature: Option<&str>,
+    model_response_replay: Option<&ModelResponseReplayCapture>,
+    reasoning_token_count: Option<u32>,
+) -> bool {
+    let has_reasoning_output = !full_thinking.trim().is_empty()
+        || thinking_signature.is_some_and(|sig| !sig.trim().is_empty())
+        || model_response_replay.is_some_and(|replay| {
+            replay.items.iter().any(|item| {
+                matches!(
+                    item,
+                    obf_agent_core::types::ModelResponseReplayItem::OpaqueReasoning { .. }
+                )
+            })
+        })
+        || reasoning_token_count.is_some_and(|tokens| tokens > 0);
+    partial_recovery_reason.is_none()
+        && !has_tool_calls
+        && full_text.trim().is_empty()
+        && finish_reason.is_some_and(is_token_limit_finish_reason)
+        && has_reasoning_output
 }
 
 fn elapsed_ms_u64(started_at: Instant) -> u64 {
@@ -285,6 +317,29 @@ pub struct StreamResult {
     /// Contains a human-readable reason (e.g. "Stream processing error: ..." or
     /// "Stream processor watchdog timeout ...").
     pub partial_recovery_reason: Option<String>,
+    /// Final provider finish_reason observed on the stream (e.g. "stop", "length",
+    /// "max_tokens", "MAX_TOKENS", "tool_calls").
+    pub finish_reason: Option<String>,
+}
+
+impl StreamResult {
+    /// True when the provider terminated the stream at the output token limit
+    /// after producing only internal reasoning (no visible assistant text and
+    /// no tool calls).
+    pub fn is_reasoning_only_token_limit_truncation(&self) -> bool {
+        is_reasoning_only_token_limit_truncation(
+            self.partial_recovery_reason.as_deref(),
+            !self.tool_calls.is_empty(),
+            &self.full_text,
+            self.finish_reason.as_deref(),
+            &self.full_thinking,
+            self.thinking_signature.as_deref(),
+            self.model_response_replay.as_ref(),
+            self.usage
+                .as_ref()
+                .and_then(|usage| usage.reasoning_token_count),
+        )
+    }
 }
 
 /// Stream processing error with output diagnostics.
@@ -381,6 +436,8 @@ struct StreamContext {
     completed_thinking_streams: HashSet<Option<ReasoningContentKind>>,
     has_effective_output: bool,
     partial_recovery_reason: Option<String>,
+    /// Final non-empty provider finish_reason observed on the stream.
+    finish_reason: Option<String>,
     /// Provider finish_reason indicating the response was cut by the model's
     /// output token limit (e.g. "length", "max_tokens", "MAX_TOKENS").
     token_limit_finish_reason: Option<String>,
@@ -430,6 +487,7 @@ impl StreamContext {
             completed_thinking_streams: HashSet::new(),
             has_effective_output: false,
             partial_recovery_reason: None,
+            finish_reason: None,
             token_limit_finish_reason: None,
             allow_normal_tool_json_repair: options.allow_normal_tool_json_repair,
             suppress_cancel_lifecycle_event: options.suppress_cancel_lifecycle_event,
@@ -467,6 +525,7 @@ impl StreamContext {
             first_chunk_ms: self.first_chunk_ms,
             first_visible_output_ms: self.first_visible_output_ms,
             partial_recovery_reason: self.partial_recovery_reason,
+            finish_reason: self.finish_reason,
         }
     }
 
@@ -1406,8 +1465,11 @@ impl StreamProcessor {
                             ToolCallBoundary::FinishReason,
                             completion,
                         );
-                        if is_token_limit_finish_reason(&reason) {
-                            ctx.token_limit_finish_reason = Some(reason);
+                        if !reason.trim().is_empty() {
+                            if is_token_limit_finish_reason(&reason) {
+                                ctx.token_limit_finish_reason = Some(reason.clone());
+                            }
+                            ctx.finish_reason = Some(reason);
                         }
                     }
                     if has_stream_progress {
@@ -1434,7 +1496,7 @@ impl StreamProcessor {
         // round loop, and truncated tool arguments have their own repair path.
         if ctx.partial_recovery_reason.is_none()
             && ctx.tool_calls.is_empty()
-            && !ctx.full_text.is_empty()
+            && !ctx.full_text.trim().is_empty()
         {
             if let Some(reason) = ctx.token_limit_finish_reason.take() {
                 ctx.partial_recovery_reason = Some(format!(
@@ -3026,5 +3088,180 @@ mod tests {
             ModelResponseReplayItem::OpaqueReasoning { content: Some(content), .. }
                 if content.len() == 1 && content[0].text == "provider reasoning"
         ));
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_token_limit_truncation_surfaces_finish_reason() {
+        for reason in [
+            "length",
+            "max_tokens",
+            "MAX_TOKENS",
+            "incomplete:max_output_tokens",
+        ] {
+            let processor = build_processor();
+            let stream = iter(vec![
+                Ok(UnifiedResponse {
+                    reasoning_content: Some("Deep proof search...".to_string()),
+                    ..Default::default()
+                }),
+                Ok(UnifiedResponse {
+                    text: Some("\n\n ".to_string()),
+                    ..Default::default()
+                }),
+                Ok(UnifiedResponse {
+                    finish_reason: Some(reason.to_string()),
+                    ..Default::default()
+                }),
+            ])
+            .boxed();
+
+            let result = processor
+                .process_stream(
+                    stream,
+                    None,
+                    None,
+                    "session_1".to_string(),
+                    "turn_1".to_string(),
+                    "round_1".to_string(),
+                    "round_1:attempt:1".to_string(),
+                    1,
+                    &CancellationToken::new(),
+                )
+                .await
+                .expect("stream result");
+
+            assert_eq!(result.finish_reason.as_deref(), Some(reason));
+            assert!(result.partial_recovery_reason.is_none());
+            assert!(!result.has_effective_output);
+            assert!(
+                result.is_reasoning_only_token_limit_truncation(),
+                "finish_reason={reason} with reasoning-only output must be classified as reasoning-only token-limit truncation"
+            );
+        }
+
+        // Opaque reasoning replay with token-limit finish also counts as reasoning-only truncation.
+        let processor = build_processor();
+        let stream = iter(vec![Ok(UnifiedResponse {
+            model_response_replay: Some(ModelResponseReplayCapture {
+                protocol: "openai_responses".to_string(),
+                items: vec![ModelResponseReplayItem::OpaqueReasoning {
+                    item_id: Some("rs_1".to_string()),
+                    summary: vec![],
+                    content: None,
+                    opaque_state: "encrypted".to_string(),
+                }],
+            }),
+            finish_reason: Some("incomplete:max_output_tokens".to_string()),
+            ..Default::default()
+        })])
+        .boxed();
+        let result = processor
+            .process_stream(
+                stream,
+                None,
+                None,
+                "session_1".to_string(),
+                "turn_1".to_string(),
+                "round_1".to_string(),
+                "round_1:attempt:1".to_string(),
+                1,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("stream result");
+        assert!(result.is_reasoning_only_token_limit_truncation());
+    }
+
+    #[tokio::test]
+    async fn empty_and_non_length_streams_are_not_reasoning_only_token_limit_truncation() {
+        let cases: Vec<(&str, Vec<UnifiedResponse>)> = vec![
+            ("empty stream", vec![]),
+            (
+                "stop with reasoning only",
+                vec![
+                    UnifiedResponse {
+                        reasoning_content: Some("Thinking...".to_string()),
+                        ..Default::default()
+                    },
+                    UnifiedResponse {
+                        finish_reason: Some("stop".to_string()),
+                        ..Default::default()
+                    },
+                ],
+            ),
+            (
+                "length with zero reasoning",
+                vec![
+                    UnifiedResponse {
+                        reasoning_content: Some(String::new()),
+                        ..Default::default()
+                    },
+                    UnifiedResponse {
+                        finish_reason: Some("length".to_string()),
+                        ..Default::default()
+                    },
+                ],
+            ),
+            (
+                "length with visible text",
+                vec![
+                    UnifiedResponse {
+                        reasoning_content: Some("Thinking...".to_string()),
+                        ..Default::default()
+                    },
+                    UnifiedResponse {
+                        text: Some("Partial answer".to_string()),
+                        ..Default::default()
+                    },
+                    UnifiedResponse {
+                        finish_reason: Some("length".to_string()),
+                        ..Default::default()
+                    },
+                ],
+            ),
+            (
+                "length with tool call",
+                vec![
+                    UnifiedResponse {
+                        reasoning_content: Some("Thinking...".to_string()),
+                        ..Default::default()
+                    },
+                    UnifiedResponse {
+                        tool_call: Some(UnifiedToolCall {
+                            tool_call_index: Some(0),
+                            id: Some("call_1".to_string()),
+                            name: Some("Read".to_string()),
+                            arguments: Some(r#"{"path":"a.rs"}"#.to_string()),
+                            arguments_is_snapshot: false,
+                        }),
+                        finish_reason: Some("length".to_string()),
+                        ..Default::default()
+                    },
+                ],
+            ),
+        ];
+
+        for (label, chunks) in cases {
+            let processor = build_processor();
+            let stream = iter(chunks.into_iter().map(Ok)).boxed();
+            let result = processor
+                .process_stream(
+                    stream,
+                    None,
+                    None,
+                    "session_1".to_string(),
+                    "turn_1".to_string(),
+                    "round_1".to_string(),
+                    "round_1:attempt:1".to_string(),
+                    1,
+                    &CancellationToken::new(),
+                )
+                .await
+                .expect("stream result");
+            assert!(
+                !result.is_reasoning_only_token_limit_truncation(),
+                "case `{label}` must not be classified as reasoning-only token-limit truncation"
+            );
+        }
     }
 }

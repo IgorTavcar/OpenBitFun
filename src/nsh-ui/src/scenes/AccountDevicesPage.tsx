@@ -8,7 +8,8 @@
 // E2E peer migration, and live/offline unbind actions. Older 2.0 hosts fall
 // back cleanly to local status.
 
-import { cleanup, signal, Text, View } from "nsh";
+import { cleanup, computed, signal, Text, View } from "nsh";
+import { formatCount } from "../format";
 import {
   connectorBusy,
   connectorError,
@@ -50,7 +51,7 @@ import { localizeHostError, tr } from "../i18n";
 import { loadObpStatus, obpStatus } from "../obpStore";
 import { superAgentUi } from "../productGates";
 import { compactLayout, layout, palette, space, textStyle } from "../theme";
-import { deviceException, stateColor } from "../ui/fleet";
+import { deviceException, stateColor, StateMark } from "../ui/fleet";
 import { Icon, type IconName } from "../ui/icons";
 import {
   FloatingNotice,
@@ -1034,30 +1035,20 @@ function deviceDetail(device: FleetDevice): string {
   return parts.join(" · ");
 }
 
-/** The device's reachability as the backend reports it; an unknown state draws nothing. */
+/** Pair a status word with a mark so reachability never depends on color. */
 function DeviceStateText(props: { device: FleetDevice }) {
   const exception = () => deviceException(props.device.state);
+  const word = () => {
+    if (exception() === "update_required") return tr("state.updateNeeded");
+    if (exception() === "offline") return tr("state.offline");
+    return tr(props.device.state === "online" ? "settings.devicesPage.online" : "common.unknown");
+  };
   return (
-    <If
-      when={exception()}
-      else={
-        <If when={props.device.state === "online"}>
-          <Text style={textStyle("caption", { color: palette().textSecondary })}>
-            {tr("settings.devicesPage.online")}
-          </Text>
-        </If>
-      }
-    >
-      {kind => (
-        <Text
-          style={textStyle("caption", {
-            color: kind() === "update_required" ? stateColor("needs_you") : stateColor("idle"),
-          })}
-        >
-          {kind() === "update_required" ? tr("state.updateNeeded") : tr("state.offline")}
-        </Text>
-      )}
-    </If>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+      <StateMark size={12} label={word()} state={props.device.state === "online" ? "done"
+        : exception() === "update_required" ? "needs_you" : "idle"} />
+      <Text style={textStyle("caption", { color: palette().textSecondary })}>{word()}</Text>
+    </View>
   );
 }
 
@@ -1083,50 +1074,96 @@ function AllowControlRow() {
   );
 }
 
-function AccountDevicesSection() {
-  const visibleDevices = () =>
-    superAgentUi()
-      ? fleetDevices()
-      : fleetDevices().filter(device => device.hostKind.toLowerCase() !== "cloud");
+const DEVICE_ROWS_PER_PAGE = 5;
 
+/** Keep the navigator's display order. Only mount the visible page of each disclosure. */
+function DeviceRows(props: { rows: FleetDevice[]; offline: boolean }) {
+  const requested = signal(0);
+  const pages = () => Math.ceil(props.rows.length / DEVICE_ROWS_PER_PAGE);
+  const page = () => Math.max(0, Math.min(requested(), pages() - 1));
+  const visibleDevices = computed(() => props.rows.slice(page() * DEVICE_ROWS_PER_PAGE, (page() + 1) * DEVICE_ROWS_PER_PAGE));
+  const group = props.offline ? "offline" : "online";
   return (
-    <View accessibilityLabel="account-devices-section" style={{ gap: space.md }}>
+    <>
+      <Each of={visibleDevices()} key={device => device.deviceId}>
+        {(device, index) => (
+          <ConfigRow
+            accessibilityLabel={`account-device-${device().deviceId}`}
+            label={device().name}
+            description={deviceDetail(device())}
+            wrap={false}
+            padding={space.sm}
+            divider={false}
+            topDivider={props.offline || index() > 0}
+            labelTrailing={
+              device().deviceId && device().hostKind.toLowerCase() !== "cloud" ? (
+                <IconButton
+                  icon="edit"
+                  size="sm"
+                  iconColor={palette().textSecondary}
+                  tooltip={tr("device.menuRename")}
+                  testID={`account-device-rename-${device().deviceId}`}
+                  accessibilityLabel={tr("settings.devicesPage.rename", { name: device().name })}
+                  style={compactLayout() ? { width: layout.touchTarget, height: layout.touchTarget } : undefined}
+                  onPress={() => openRenameDevice(device().deviceId, device().name)}
+                />
+              ) : undefined
+            }
+          >
+            <View style={{ alignItems: "flex-end", flexDirection: compactLayout() ? "column" : "row",
+              gap: compactLayout() ? space.xs : space.md }}>
+              <If when={device().isClientDevice}>
+                <Badge label={tr("devices.thisDevice")} size="xs" />
+              </If>
+              <DeviceStateText device={device()} />
+            </View>
+          </ConfigRow>
+        )}
+      </Each>
+      <If when={pages() > 1}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end",
+          paddingHorizontal: space.lg, paddingVertical: space.sm, gap: space.md }}>
+          <Text style={textStyle("caption", { tabular: true })} accessibilityLiveRegion="polite">
+            {tr("settings.devicesPage.range", {
+              start: formatCount(page() * DEVICE_ROWS_PER_PAGE + 1),
+              end: formatCount(page() * DEVICE_ROWS_PER_PAGE + visibleDevices().length),
+              total: formatCount(props.rows.length),
+            })}
+          </Text>
+          <IconButton icon="chevron-left" size="sm" tooltip={tr("settings.devicesPage.previous")}
+            testID={`account-devices-${group}-previous`} disabled={page() === 0} onPress={() => requested.set(page() - 1)} />
+          <IconButton icon="chevron-right" size="sm" tooltip={tr("settings.devicesPage.next")}
+            testID={`account-devices-${group}-next`} disabled={page() + 1 >= pages()} onPress={() => requested.set(page() + 1)} />
+        </View>
+      </If>
+    </>
+  );
+}
+
+function AccountDevicesSection() {
+  const showOffline = signal(false);
+  const visibleDevices = computed(() => superAgentUi()
+    ? fleetDevices() : fleetDevices().filter(device => device.hostKind.toLowerCase() !== "cloud"));
+  const active = computed(() => visibleDevices().filter(device => deviceException(device.state) !== "offline"));
+  const offline = computed(() => visibleDevices().filter(device => deviceException(device.state) === "offline"));
+  return (
+    <View accessibilityLabel="account-devices-section" style={{ gap: layout.sectionGap }}>
       <ConfigSection title={tr("settings.devicesPage.devices")} accessibilityLabel="account-devices-list" flush>
         <If when={visibleDevices().length > 0}
           else={<ConfigRow label={tr("settings.devicesPage.none")} divider={false} />}>
-          <Each of={visibleDevices()} key={device => device.deviceId}>
-            {(device, index) => (
-              <ConfigRow
-                accessibilityLabel={`account-device-${device().deviceId}`}
-                label={device().name}
-                description={deviceDetail(device())}
-                wrap={false}
-                divider={false}
-                topDivider={index() > 0}
-                labelTrailing={
-                  device().deviceId && device().hostKind.toLowerCase() !== "cloud" ? (
-                    <IconButton
-                      icon="edit"
-                      size="xs"
-                      iconColor={palette().textMuted}
-                      tooltip={tr("device.menuRename")}
-                      accessibilityLabel={`account-device-rename-${device().deviceId}`}
-                      style={compactLayout() ? { width: layout.touchTarget, height: layout.touchTarget } : undefined}
-                      onPress={() => openRenameDevice(device().deviceId, device().name)}
-                    />
-                  ) : undefined
-                }
-              >
-                <If when={device().isClientDevice}>
-                  <Badge label={tr("devices.thisDevice")} size="xs" />
-                </If>
-                <DeviceStateText device={device()} />
-              </ConfigRow>
-            )}
-          </Each>
+          <DeviceRows rows={active()} offline={false} />
+          <If when={offline().length > 0}>
+            <ConfigRow label={tr("state.offline")} topDivider={active().length > 0} divider={false}
+              accessibilityLabel="account-devices-offline" expanded={showOffline()} wrap={false}
+              onPress={() => showOffline.update(value => !value)}>
+              <Text style={textStyle("caption", { tabular: true })}>{formatCount(offline().length)}</Text>
+              <Icon name={showOffline() ? "chevron-down" : "chevron-right"} size={14} color={palette().textMuted} />
+            </ConfigRow>
+            <If when={showOffline()}><DeviceRows rows={offline()} offline /></If>
+          </If>
         </If>
       </ConfigSection>
-      <ConfigSection title="" accessibilityLabel="account-this-device-group" flush notice={<PageError owner="device" />}>
+      <ConfigSection title={tr("settings.devicesPage.access")} accessibilityLabel="account-this-device-group" flush notice={<PageError owner="device" />}>
         <AllowControlRow />
         <ConfigRow
           label={tr("settings.devicesPage.phone")}

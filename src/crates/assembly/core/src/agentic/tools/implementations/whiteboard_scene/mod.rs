@@ -2,7 +2,9 @@
 mod attachment;
 mod read;
 mod schema;
-use crate::agentic::tools::framework::{Tool, ToolRenderOptions, ToolResult, ToolUseContext};
+use crate::agentic::tools::framework::{
+    Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext,
+};
 use crate::agentic::tools::ToolPathOperation;
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use crate::util::types::ToolImageAttachment;
@@ -171,14 +173,20 @@ impl Tool for WhiteboardSceneTool {
     fn name(&self) -> &str {
         self.0
     }
+    fn default_exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
+    }
     async fn description(&self) -> OpenBitFunResult<String> {
         Ok(schema::description(self.0).into())
     }
     fn short_description(&self) -> String {
-        schema::description(self.0).into()
+        schema::short_description(self.0).into()
     }
     fn input_schema(&self) -> Value {
         schema::schema(self.0)
+    }
+    fn output_schema(&self) -> Value {
+        schema::output_schema(self.0)
     }
     fn is_readonly(&self) -> bool {
         readonly(self.0)

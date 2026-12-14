@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
-  "catalogDigest": "d2a6f40340ce0531ca7f61a246c3983a007fb5c4156f46d1a1e92c7656e8b421",
-  "commandCount": 737,
+  "catalogDigest": "df20a57d82a097d2c04e57f7dc852bab3ca549193062159a12d9d30e9c413875",
+  "commandCount": 739,
   "coverage": {
-    "commandCount": 737,
-    "documentedCommandCount": 644,
+    "commandCount": 739,
+    "documentedCommandCount": 646,
     "implementationCommandCount": 93,
     "implementationDigest": "bb69d64c4768f0cf76c2e415d6951b2c7ada4bc3cc56fec4e26a689667e1bb18"
   },
@@ -4695,7 +4695,7 @@
       "visibility": "documented",
       "rustPath": "api::token_usage_api::get_token_usage_activity",
       "sourceFile": "src/apps/desktop/src/api/token_usage_api.rs",
-      "signature": "fn get_token_usage_activity( request: TokenUsageActivityRequest, state: State<'_, AppState>, ) -> Result<TokenUsageActivity, String>",
+      "signature": "fn get_token_usage_activity( request: UsageActivityReportRequest, state: State<'_, AppState>, ) -> Result<UsageActivityReport, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {
@@ -7645,6 +7645,22 @@
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {
+      "id": "read_file_chunk",
+      "moduleId": "commands",
+      "capabilityId": "feature.fleet",
+      "capabilityIds": [
+        "feature.fleet"
+      ],
+      "documentedItemIds": [
+        "feature.fleet:direct-file-management"
+      ],
+      "visibility": "documented",
+      "rustPath": "read_file_chunk",
+      "sourceFile": "src/apps/desktop/src/api/commands.rs",
+      "signature": "fn read_file_chunk( state: State<'_, AppState>, request: ReadFileChunkRequest, ) -> Result<openbitfun_core::service::filesystem::path_operations::ReadFileChunkResult, String>",
+      "remoteWorkspacePolicy": "RemoteRouted"
+    },
+    {
       "id": "read_file_content",
       "moduleId": "commands",
       "capabilityId": null,
@@ -8383,6 +8399,22 @@
       "rustPath": "rename_file",
       "sourceFile": "src/apps/desktop/src/api/commands.rs",
       "signature": "fn rename_file( state: State<'_, AppState>, request: RenameFileRequest, ) -> Result<(), String>",
+      "remoteWorkspacePolicy": "RemoteRouted"
+    },
+    {
+      "id": "render_session_markdown",
+      "moduleId": "session",
+      "capabilityId": "feature.ai-assistant",
+      "capabilityIds": [
+        "feature.ai-assistant"
+      ],
+      "documentedItemIds": [
+        "feature.ai-assistant:session-lifecycle"
+      ],
+      "visibility": "documented",
+      "rustPath": "render_session_markdown",
+      "sourceFile": "src/apps/desktop/src/api/session_api.rs",
+      "signature": "fn render_session_markdown( request: LoadPersistedSessionMetadataRequest, runtime: State<'_, DesktopRuntimeContext>, ) -> Result<String, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {

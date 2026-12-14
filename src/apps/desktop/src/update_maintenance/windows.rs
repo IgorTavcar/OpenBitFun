@@ -1,10 +1,14 @@
 //! Windows locks the running bundle. A detached helper waits for clean exit,
 //! publishes the already verified bundle, and relaunches as the same user.
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use openbitfun_services_core::process_manager::create_detached_command;
+
+use crate::api::update_api::{self, PendingUpdateRecord};
 
 use super::{
     portable::{self, Format},
@@ -16,8 +20,85 @@ pub(super) fn handoff(
     version: &str,
     receipt: &Path,
 ) -> io::Result<PortableHandoff> {
-    use base64::Engine;
     let (stage, lock, target, _) = portable::stage(archive, Format::Zip, version)?;
+    let install_parent = target
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing install parent"))?;
+    let name = target
+        .file_name()
+        .ok_or_else(|| io::Error::other("Missing install name"))?;
+    let lock_path = install_parent.join(format!(".{}.update.lock", name.to_string_lossy()));
+    start_helper(stage, lock, &lock_path, &target, version, receipt, None)
+}
+
+pub(super) fn validate_setup(path: &Path) -> io::Result<()> {
+    let mut magic = [0; 2];
+    File::open(path)?.read_exact(&mut magic)?;
+    if &magic != b"MZ" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The Windows setup package is not an executable",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn handoff_setup(
+    archive: &Path,
+    record: &PendingUpdateRecord,
+    pubkey: &str,
+    receipt: &Path,
+) -> Result<PortableHandoff, String> {
+    let runner = std::env::current_exe().map_err(|error| error.to_string())?;
+    let target = runner.parent().ok_or("Missing installation directory")?;
+    if !portable::is_setup_managed(target).map_err(|error| error.to_string())? {
+        return Err("This application is no longer managed by Windows Setup".into());
+    }
+    let cache = receipt.parent().ok_or("Missing update cache directory")?;
+    let lock_path = cache.join("setup-update.lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| error.to_string())?;
+    lock.try_lock()
+        .map_err(|_| "Another application update is running")?;
+    let stage = tempfile::Builder::new()
+        .prefix(".openbitfun-setup-")
+        .tempdir_in(cache)
+        .map_err(|error| error.to_string())?;
+    let installer = stage.path().join("OpenBitFun-setup.exe");
+    fs::copy(archive, &installer).map_err(|error| error.to_string())?;
+    // Keep writes and deletion denied until the helper opens its own read handle.
+    let _verified = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&installer)
+        .map_err(|error| error.to_string())?;
+    update_api::verify_package_file(&installer, record, pubkey)?;
+    start_helper(
+        stage,
+        lock,
+        &lock_path,
+        target,
+        &record.version,
+        receipt,
+        Some(&installer),
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn start_helper(
+    stage: tempfile::TempDir,
+    lock: File,
+    lock_path: &Path,
+    target: &Path,
+    version: &str,
+    receipt: &Path,
+    installer: Option<&Path>,
+) -> io::Result<PortableHandoff> {
+    use base64::Engine;
     let ready = stage.path().join("ready");
     let system_root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
@@ -42,7 +123,12 @@ pub(super) fn handoff(
         )
         .env("OBF_UPDATE_PARENT", std::process::id().to_string())
         .env("OBF_UPDATE_STAGE", stage.path())
-        .env("OBF_UPDATE_TARGET", &target)
+        .env("OBF_UPDATE_TARGET", target)
+        .env("OBF_UPDATE_LOCK", lock_path)
+        .env(
+            "OBF_UPDATE_INSTALLER",
+            installer.unwrap_or_else(|| Path::new("")),
+        )
         .env("OBF_UPDATE_RECEIPT", receipt)
         .env("OBF_UPDATE_VERSION", version)
         .env("OBF_UPDATE_CURRENT", crate::VERSION)

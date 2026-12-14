@@ -554,6 +554,22 @@ pub struct ReadFileContentRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ReadFileChunkRequest {
+    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
+    pub workspace_id: Option<String>,
+    #[serde(rename = "filePath", alias = "path")]
+    pub file_path: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default, rename = "expectedRevision", alias = "expected_revision")]
+    pub expected_revision: Option<String>,
+    #[serde(default, rename = "remoteConnectionId", alias = "remote_connection_id")]
+    pub remote_connection_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportAgentCompanionPetPackageRequest {
     #[serde(default)]
@@ -1148,25 +1164,36 @@ pub async fn test_ai_config_connection(
     state: State<'_, AppState>,
     request: TestAIConfigConnectionRequest,
 ) -> Result<openbitfun_core::util::types::ConnectionTestResult, String> {
-    let model_name = request.config.name.clone();
-    if let Some(result) = openbitfun_core::agentic::execution::round_model_routing::configuration::test_configured_router_connection(&request.config)
+    let model_id = request.config.id.clone();
+    state
+        .config_service
+        .run_model_connection_test(&model_id, probe_model_connection(&state, request.config))
+        .await
+}
+
+async fn probe_model_connection(
+    state: &State<'_, AppState>,
+    config: openbitfun_core::service::config::types::AIModelConfig,
+) -> Result<openbitfun_core::util::types::ConnectionTestResult, String> {
+    let model_name = config.model_name.clone();
+    if let Some(result) = openbitfun_core::agentic::execution::round_model_routing::configuration::test_configured_router_connection(&config)
         .await.map_err(|error| error.to_string())?
     {
         info!("Router model connection test completed: model={}, success={}, response_time={}ms",
             model_name, result.success, result.response_time_ms);
         return Ok(result);
     }
-    let supports_image_input = request.config.capabilities.iter().any(|cap| {
+    let supports_image_input = config.capabilities.iter().any(|cap| {
         matches!(
             cap,
             openbitfun_core::service::config::types::ModelCapability::ImageUnderstanding
         )
     }) || matches!(
-        request.config.category,
+        config.category,
         openbitfun_core::service::config::types::ModelCategory::Multimodal
     );
 
-    let ai_client = create_transient_ai_client_for_config(&state, request.config)
+    let ai_client = create_transient_ai_client_for_config(state, config)
         .await
         .map_err(|e| {
             error!("Failed to create AI client during test: {}", e);
@@ -2681,6 +2708,26 @@ pub async fn read_file_content(
         &request.file_path,
         request.encoding.as_deref(),
         request.text_encoding,
+        request.remote_connection_id.as_deref(),
+        request.workspace_id.as_deref(),
+    )
+    .await
+}
+
+// @backend-command
+pub async fn read_file_chunk(
+    state: State<'_, AppState>,
+    request: ReadFileChunkRequest,
+) -> Result<openbitfun_core::service::filesystem::path_operations::ReadFileChunkResult, String> {
+    let limit = request.limit.unwrap_or(
+        openbitfun_core::service::filesystem::path_operations::MAX_READ_FILE_CHUNK_BYTES,
+    );
+    super::path_target::read_file_chunk_target(
+        &state,
+        &request.file_path,
+        request.offset,
+        limit,
+        request.expected_revision.as_deref(),
         request.remote_connection_id.as_deref(),
         request.workspace_id.as_deref(),
     )

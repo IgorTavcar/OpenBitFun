@@ -5,7 +5,7 @@ use crate::api::app_state::AppState;
 use crate::host::State;
 use log::error;
 use openbitfun_core::service::token_usage::{
-    TokenUsageActivity, TokenUsageActivityRequest, TokenUsageStatisticsRequest, UsageStatistics,
+    TokenUsageStatisticsRequest, UsageActivityReport, UsageActivityReportRequest, UsageStatistics,
 };
 // @backend-command
 pub async fn get_token_usage_statistics(
@@ -27,12 +27,12 @@ pub async fn get_token_usage_statistics(
 /// client marks the same cells.
 // @backend-command
 pub async fn get_token_usage_activity(
-    request: TokenUsageActivityRequest,
+    request: UsageActivityReportRequest,
     state: State<'_, AppState>,
-) -> Result<TokenUsageActivity, String> {
+) -> Result<UsageActivityReport, String> {
     state
         .token_usage_service
-        .get_activity(request)
+        .get_activity_report(request)
         .await
         .map_err(|e| {
             error!("Failed to load token usage activity: {}", e);

@@ -7,9 +7,6 @@
 // older than the command gets an explicit "update the host" state instead of a
 // client-side projection of trend buckets.
 
-import { invokeCommand, type InvokeCommandOptions } from "./bridge";
-import { isCommandUnavailable } from "./hostCommands";
-
 export const USAGE_ACTIVITY_COMMAND = "get_token_usage_activity";
 /** The desktop's activity panel covers this many calendar months. */
 export const USAGE_ACTIVITY_MONTHS = 6;
@@ -40,16 +37,6 @@ export interface UsageActivityView {
   activeDays: number;
   longestStreak: number;
   currentStreak: number;
-}
-
-/** Why the grid is missing: the host lacks the command, or it failed. */
-export class UsageActivityUnavailable extends Error {
-  constructor(
-    readonly reason: "host_outdated" | "failed",
-    message: string,
-  ) {
-    super(message);
-  }
 }
 
 /**
@@ -107,26 +94,4 @@ export function readUsageActivity(raw: unknown): UsageActivityView {
     longestStreak: num(value.longestStreak),
     currentStreak: num(value.currentStreak),
   };
-}
-
-/** One read of the heatmap in this surface's zone. */
-export async function fetchUsageActivity(
-  months = USAGE_ACTIVITY_MONTHS,
-  options?: InvokeCommandOptions,
-  timeZone = localTimeZone(),
-): Promise<UsageActivityView> {
-  try {
-    const raw = await invokeCommand<unknown>(USAGE_ACTIVITY_COMMAND, {
-      months,
-      includeSubagent: true,
-      ...(timeZone ? { timeZone } : {}),
-    }, options);
-    return readUsageActivity(raw);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (isCommandUnavailable(error, USAGE_ACTIVITY_COMMAND)) {
-      throw new UsageActivityUnavailable("host_outdated", message);
-    }
-    throw new UsageActivityUnavailable("failed", message);
-  }
 }

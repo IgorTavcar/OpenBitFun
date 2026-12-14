@@ -7,6 +7,7 @@ export interface SegmentOption<T extends string> {
   value: T;
   label: string;
   ariaLabel?: string;
+  testID?: string;
   badge?: string | number;
   icon?: LibraryIconName;
   leading?: JSX.Element;
@@ -129,7 +130,7 @@ export function SegmentedControl<T extends string>(props: {
           : segmented() ? "color.content.muted" : "color.action.neutral.content");
         const fallbackThumb = () => !pills() && chosen() && !frame();
         return <View role={props.interaction === "buttons" ? "button" : "tab"} disabled={disabled()}
-          accessibilityLabel={option().ariaLabel ?? option().label}
+          testID={option().testID} accessibilityLabel={option().ariaLabel ?? option().label}
           accessibilityState={props.interaction === "buttons" ? { pressed: chosen() } : { selected: chosen() }}
           hitSlop={props.hitArea?.(height())} focusVisibleStyle={focusPaint()}
           onMouseEnter={() => hovered.set(true)}

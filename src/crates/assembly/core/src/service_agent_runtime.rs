@@ -996,6 +996,10 @@ async fn persist_remote_model_defaults(
     fast: Option<Option<&str>>,
     image_understanding: Option<Option<&str>>,
 ) -> Result<(), String> {
+    // Missing slots mean "leave unchanged". Some(None) explicitly clears a role.
+    if primary.is_none() && fast.is_none() && image_understanding.is_none() {
+        return Ok(());
+    }
     let rejection = config_service
         .update_config("ai", |ai: &mut AIConfig| {
             match merge_remote_model_defaults(ai, primary, fast, image_understanding) {
@@ -4958,8 +4962,11 @@ mod tests {
         let selector = source
             .split("pub(crate) async fn update_remote_session_model")
             .nth(1)
-            .and_then(|source| source.split("/// Persist the shared selector").next())
-            .unwrap();
+            .and_then(|source| {
+                source.split_once("pub(crate) async fn update_remote_model_defaults")
+            })
+            .map(|(selector, _)| selector)
+            .expect("remote session selector before device defaults writer");
         assert!(selector.contains("ensure_remote_binding_runtime_ownership"));
         assert!(selector.contains(
             "coordinator\n                .update_session_model_selection_from_storage_path"

@@ -1181,6 +1181,60 @@ test("spaces: follows miniapp catalogue events without the retired inline creato
   );
 });
 
+test("git: a clean tree has one status and preserves the draft when the split returns", async () => {
+  const backend = createWorkbenchBackend();
+  backend.setGitStatus({ staged: [], unstaged: [], conflicts: [], untracked: [] });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await openToolScene(app, "git");
+  await app.waitFor("label:git-clean-worktree");
+  expect(app.shows("label:git-filter-files")).toBe(false);
+  expect(app.shows("label:git-stage-all")).toBe(false);
+  expect(app.shows("label:Resize changed files pane")).toBe(false);
+  const message = "label:git-commit-message";
+  await app.type(message, "Pending changes");
+
+  const publish = async (revision: number, untracked: string[]) => {
+    backend.setGitStatus({ untracked });
+    await app.host.send("openbitfun.event", {
+      event: "git://status-changed",
+      payload: { workspaceId: "workspace-1", repositoryPath: "/repo", revision, status: backend.gitStatusSnapshot(), cause: "watch" },
+    });
+  };
+  await publish(1, ["/repo/agent-note.md"]);
+  await app.waitFor("label:git-untracked-agent-note.md");
+  expect(app.shows("label:git-clean-worktree")).toBe(false);
+  expect(app.shows("label:git-stage-all")).toBe(true);
+  expect(app.shows("label:Resize changed files pane")).toBe(true);
+  expect(app.value(message)).toBe("Pending changes");
+  await publish(2, []);
+  await app.waitFor("label:git-clean-worktree");
+  expect(app.value(message)).toBe("Pending changes");
+});
+
+test("spaces: the dock and library present the same two apps as aligned, independent rows", async () => {
+  const backend = createWorkbenchBackend();
+  const app = await open("../App.tsx", {
+    ...DESKTOP, width: 1740, host: { handlers: backend.handlers },
+    storage: { "openbitfun.nsh.shell-layout.v1": JSON.stringify({ auxPaneWidth: 720 }) },
+  });
+  await openSession(app, "NSH skeleton");
+  await app.waitFor("id:session-tools-toggle");
+  await app.press("id:session-tools-toggle");
+  await app.press("aux-tab-space");
+  await app.waitFor("label:aux-space-open-space-board");
+  await app.press("aux-space-browse-library");
+  await app.waitFor("id:space-details-space-notes");
+  for (const prefix of ["label:aux-space-open-", "id:space-details-"]) {
+    const board = app.layout(prefix + "space-board")!;
+    const notes = app.layout(prefix + "space-notes")!;
+    expect(board.x).toBe(notes.x);
+    expect(Math.abs(board.y - notes.y)).toBeGreaterThanOrEqual(Math.min(board.height, notes.height));
+  }
+  await app.press("label:space-more-space-notes");
+  await app.waitFor("label:space-menu-inspect-space-notes");
+  expect(app.shows("label:aux-space-open-space-board")).toBe(true);
+});
+
 test("git: live status refresh, commit inspection, untracked additions, batch staging, upstream publish and commit & switch", async () => {
   const backend = createWorkbenchBackend(
     {},
@@ -1524,13 +1578,22 @@ test("studio polish: Routines, Spaces and Devices lay out at phone width with th
   await app.press("Cancel");
   await app.waitFor("label:routine-name-input", { state: "gone" });
 
-  // Spaces: the gallery collapses to one column with installed cards reachable.
+  // On a phone the row has three separate targets for inspecting, opening and managing the app.
   await app.setViewport(1440, 900);
   // The Library stays open across the resize; its tabs switch the scene.
   await app.press("library-tab-spaces");
   await app.waitFor("Release Tracker");
   await app.setViewport(390, 844);
   await app.waitFor("label:space-open-space-board");
+  const details = app.layout("id:space-details-space-board")!;
+  const play = app.layout("label:space-open-space-board")!;
+  const more = app.layout("label:space-more-space-board")!;
+  expect(details.x + details.width).toBeLessThanOrEqual(play.x);
+  expect(play.x + play.width).toBeLessThanOrEqual(more.x);
+  for (const box of [play, more]) {
+    expect(box.width).toBeGreaterThanOrEqual(44);
+    expect(box.height).toBeGreaterThanOrEqual(44);
+  }
   expect(app.shows("label:spaces-create-section")).toBe(false);
 
   // Devices: the session list keeps its rows and its New workspace action at phone width

@@ -1,5 +1,37 @@
 use serde_json::{json, Value};
 
+pub(super) fn short_description(name: &str) -> &'static str {
+    match name {
+        "list_scenes" => "Whiteboard: List attached scenes.",
+        "get_scene" => "Whiteboard: Read scene metadata.",
+        "search_scene_content" => "Whiteboard: Find elements by text, type or frame.",
+        "get_scene_content" => "Whiteboard: Inspect elements and scene state.",
+        "edit_scene_content" => "Whiteboard: Add, edit, delete or reorder elements.",
+        "read_freeform_format" => "Whiteboard: Read drawing conventions.",
+        "read_diagram_format" => "Whiteboard: Read diagram conventions.",
+        "read_presentation_format" => "Whiteboard: Read slide layout conventions.",
+        "create_mermaid_diagram" => "Whiteboard: Draw or revise a Mermaid diagram.",
+        "create_diagram" => "Whiteboard: Draw a diagram from nodes and edges.",
+        "get_diagram" => "Whiteboard: List diagrams or inspect their source.",
+        "create_sticky_notes" => "Whiteboard: Create clusters of sticky notes.",
+        "transform_elements" => "Whiteboard: Move, resize, rotate, flip or copy elements.",
+        "create_chart" => "Whiteboard: Plot data as an editable chart.",
+        "create_table" => "Whiteboard: Create or replace a table.",
+        "add_image" => "Whiteboard: Embed an image.",
+        "check_scene_layout" => "Whiteboard: Detect overflow and text overlap.",
+        "take_screenshot" => "Whiteboard: Preview the scene or draft.",
+        "list_slides" => "Whiteboard: List slides in order.",
+        "create_slide" => "Whiteboard: Create a slide frame.",
+        "compose_slide" => "Whiteboard: Lay out content on one slide.",
+        "compose_slides" => "Whiteboard: Build a slide deck.",
+        "update_slide" => "Whiteboard: Edit slide details or order.",
+        "duplicate_slide" => "Whiteboard: Copy a slide and its contents.",
+        "delete_slide" => "Whiteboard: Delete slide with contents.",
+        "set_slide_animations" => "Whiteboard: Sequence slide reveals.",
+        _ => description(name),
+    }
+}
+
 pub(super) fn description(name: &str) -> &'static str {
     match name {
         "list_scenes"=>"List the local scene attached to this conversation turn.",
@@ -111,6 +143,46 @@ pub(super) fn schema(name: &str) -> Value {
     }
     json!({"type":"object","properties":p,"additionalProperties":false})
 }
+pub(super) fn output_schema(name: &str) -> Value {
+    if name.starts_with("read_") {
+        return json!({
+            "type": "object",
+            "properties": {
+                "topics": {"type":"array", "items":{"type":"string"}},
+                "sections": {"type":"object", "additionalProperties":{"type":"string"}}
+            },
+            "required": ["topics", "sections"]
+        });
+    }
+    // A write returns a staged review receipt. Each generator can also return
+    // its own identifiers and geometry, so keep the result open to those fields.
+    let mut properties = json!({"sceneId":{"type":"string"}});
+    let mut required = vec!["sceneId"];
+    if super::readonly(name) {
+        let list = json!({"type":"array", "items":{"type":"object"}});
+        match name {
+            "list_scenes" => properties["scenes"] = list,
+            "get_scene" => properties["elementCount"] = json!({"type":"integer"}),
+            "get_scene_content" | "search_scene_content" => properties["elements"] = list,
+            "get_diagram" => {
+                properties["diagrams"] = list;
+                properties["diagramId"] = json!({"type":"string"});
+            }
+            "list_slides" => properties["slides"] = list,
+            "check_scene_layout" => properties["layoutIssues"] = list,
+            "take_screenshot" => properties["mimeType"] = json!({"type":"string"}),
+            _ => {}
+        }
+    } else {
+        properties["reviewId"] = json!({"type":"string"});
+        properties["status"] = json!({"const":"pending_review"});
+        properties["layoutStatus"] = json!({"enum":["clear", "needs_revision"]});
+        properties["layoutIssues"] = json!({"type":"array", "items":{"type":"object"}});
+        required.extend(["reviewId", "status"]);
+    }
+    json!({"type":"object", "properties":properties, "required":required})
+}
+
 pub(super) fn guide(name: &str, input: &Value) -> Result<Value, String> {
     let topics=match name {
         "read_diagram_format"=>[("core","Read existing labels and IDs before modifying a diagram."),("diagrams","Use create_diagram with nodes, edges and direction RIGHT or DOWN. Use create_mermaid_diagram with mermaid for source notation."),("editing","Use get_diagram then replaceDiagramId with a full definition or unique find/replace edits. For small changes use edit_scene_content.")],

@@ -5,7 +5,7 @@ import { isRemoteWorkspace as isRemoteWorkspaceRecord, joinWorkspacePath } from 
 import { DiffView } from "nsh/base";
 import { DesignSystemProvider } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { ActionItem } from "../../../../design-system/packages/nsh-ui/src/actions";
-import { TabGroup } from "../../../../design-system/packages/nsh-ui/src/controls";
+import { TabGroup } from "../ui/TabGroup";
 import { basename, formatCount, formatPlural, formatRelativeTime } from "../format";
 import { currentLocale, localizeHostError, tr } from "../i18n";
 import {
@@ -116,7 +116,6 @@ import { toolDeviceId as deviceContext, toolWorkspace as activeWorkspace } from 
 import { navigateScene, openInAuxPane } from "../state";
 import {
   compactLayout,
-  componentAppearance,
   componentWorkbenchAppearance,
   fontMono,
   layout,
@@ -131,7 +130,7 @@ import {
   inputFontSans,
 } from "../theme";
 import { deviceException, stateColor } from "../ui/fleet";
-import { Icon, type IconName } from "../ui/icons";
+import { Icon } from "../ui/icons";
 import { ChoiceIndicator } from "../ui/ChoiceIndicator";
 import { createDiffViewStyles } from "../ui/markdown";
 import {
@@ -171,6 +170,7 @@ import { Toolbar, ToolbarSeparator } from "../ui/Toolbar";
 import { ReviewPlatformView } from "./ReviewPlatformView";
 import {
   createSceneWidth,
+  toolBarStyle,
   StackBackButton,
   WORKBENCH_TOUCH_MIN,
 } from "../ui/workbenchLayout";
@@ -219,11 +219,11 @@ const gitTabs = computed<ReadonlyArray<SegmentedTabOption<GitTab>>>(() => [
 ]);
 
 const compactGitTabs = computed<ReadonlyArray<SegmentedTabOption<GitTab>>>(() => [
-  { value: "working", label: tr("git.tabChanges"), badge: totalWorkingChanges() },
+  { value: "working", label: tr("git.tabChanges"), badge: compactLayout() ? undefined : totalWorkingChanges() },
   { value: "branches", label: tr("git.tabBranches") },
   { value: "history", label: tr("git.tabHistory") },
   { value: "worktrees", label: tr("git.tabWorktrees") },
-  { value: "pull-requests", label: tr("pullRequests.title"), accessibilityLabel: "git-tab-pull-requests" },
+  { value: "pull-requests", label: tr(compactLayout() ? "pullRequests.shortTitle" : "pullRequests.title"), accessibilityLabel: "git-tab-pull-requests" },
 ]);
 
 const branchSelectOptions = computed<ReadonlyArray<SelectDropdownOption<string>>>(() => {
@@ -369,63 +369,18 @@ function QuietStatusText(props: {
   );
 }
 
-/** Calm centered borderless empty prompt for split panes (avoids heavy nested card frames). */
-function QuietGitEmpty(props: { icon: IconName; title: string; subtitle?: string }) {
+function GitViewTabs(props: { options: ReadonlyArray<SegmentedTabOption<GitTab>> }) {
   return (
-    <View
-      style={{
-        alignItems: "center",
-        justifyContent: "center",
-        gap: space.sm,
-        maxWidth: 320,
-        paddingVertical: space.lg,
-      }}
-    >
-      <Icon name={props.icon} size={28} color={palette().textMuted} />
-      <Text
-        style={{
-          ...textStyle("sectionTitle", { color: palette().text }),
-          textAlign: "center",
-        }}
-      >
-        {props.title}
-      </Text>
-      <If when={props.subtitle ?? ""}>
-        {sub => (
-          <Text
-            style={{
-              ...textStyle("caption", { color: palette().textMuted }),
-              textAlign: "center",
-            }}
-          >
-            {sub()}
-          </Text>
-        )}
-      </If>
-    </View>
-  );
-}
-
-/**
- * Sleek hairline-underline tab strip for Git workbench views.
- */
-function GitUnderlineTabs(props: {
-  options: ReadonlyArray<SegmentedTabOption<GitTab>>;
-  value: GitTab;
-  height?: number;
-  paddingHorizontal?: number;
-  onChange: (next: GitTab) => void;
-}) {
-  return <DesignSystemProvider appearance={componentAppearance()}>
     <Scroll smoothWheel horizontal scrollbar={false} style={{ width: "100%", minWidth: 0 }}>
-      <TabGroup<GitTab> variant="underline" value={props.value} onChange={props.onChange} wrap={false}
-        style={{ height: compactLayout() ? WORKBENCH_TOUCH_MIN : props.height ?? 32,
-          alignItems: "stretch", gap: space.lg, paddingHorizontal: props.paddingHorizontal ?? space.md }}
-        items={props.options.map(option => ({ value: option.value, label: option.label,
-          accessibilityLabel: option.accessibilityLabel, badge: option.badge == null ? undefined : option.badge,
-        }))} />
+      <TabGroup<GitTab>
+        size="sm"
+        items={props.options.map(({ value, label, badge, accessibilityLabel }) =>
+          ({ value, label, badge, accessibilityLabel }))}
+        value={gitTab()}
+        onChange={next => gitTab.set(next)}
+      />
     </Scroll>
-  </DesignSystemProvider>;
+  );
 }
 
 function GroupHeader(props: {
@@ -446,10 +401,10 @@ function GroupHeader(props: {
         flexDirection: "row",
         alignItems: "center",
         gap: space.xs,
-        minHeight: props.touch ? WORKBENCH_TOUCH_MIN : 28,
+        minHeight: props.touch ? WORKBENCH_TOUCH_MIN : layout.navItemHeight,
         paddingHorizontal: space.sm,
         paddingVertical: space.xs,
-        borderRadius: radii.xs,
+        borderRadius: radii.md,
         borderCurve: "continuous",
         cursor: "pointer",
         userSelect: "none",
@@ -565,7 +520,7 @@ function GitGroupRows<T>(props: {
         testID={props.testID}
         each={props.items}
         keyExtractor={item => props.keyOf(item)}
-        estimatedItemSize={compactLayout() ? WORKBENCH_TOUCH_MIN : 32}
+        estimatedItemSize={compactLayout() ? WORKBENCH_TOUCH_MIN : layout.navItemHeight}
         contentStyle={{ gap: 2 }}
         style={{ width: "100%" }}
       >
@@ -585,6 +540,9 @@ function GitFileRow(props: GitFileRowProps) {
       <ActionItem
         layout="row"
         touch={props.touch}
+        style={{ borderRadius: radii.md,
+          minHeight: props.touch ? WORKBENCH_TOUCH_MIN : layout.navItemHeight,
+          paddingVertical: space.hair }}
         tooltip={<TooltipBubble text={props.displayPath} />}
         label={props.rowLabel}
         selected={props.selected}
@@ -700,8 +658,14 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
       detailOpen.set(false);
     }
   });
+  // Collapse the split only on a confirmed clean worktree. A live filter,
+  // selection or pending operation still needs its original controls.
+  const clean = () => Boolean(gitStatus()) && totalWorkingChanges() === 0 &&
+    !workingFileFilter() && !selectedGitFile() && !diffLoading() &&
+    !confirmingDiscardFile() && checkedGitPaths().length === 0;
+  const singlePane = () => props.stacked || clean();
   const showList = () => !props.stacked || !detailOpen();
-  const showDetail = () => !props.stacked || detailOpen();
+  const showDetail = () => !clean() && (!props.stacked || detailOpen());
   const select = (target: Parameters<typeof selectGitFile>[0]) => {
     if (props.stacked) detailOpen.set(true);
     void selectGitFile(target);
@@ -730,102 +694,32 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
       <If when={showList()}>
       <View
         style={{
-          width: props.stacked ? "100%" : props.aux ? Math.min(gitSidebarWidth(), 280) : gitSidebarWidth(),
-          flex: props.stacked ? 1 : undefined,
+          width: singlePane() ? "100%" : props.aux ? Math.min(gitSidebarWidth(), 280) : gitSidebarWidth(),
+          flex: singlePane() ? 1 : undefined,
           minHeight: 0,
-          flexShrink: props.stacked ? 1 : 0,
+          flexShrink: singlePane() ? 1 : 0,
           overflow: "hidden",
           flexDirection: "column",
-          borderRightWidth: 0,
-          borderBottomWidth: 0,
-          borderColor: palette().borderSubtle,
-          backgroundColor: props.stacked ? palette().canvas : palette().canvasSubtle,
+          backgroundColor: palette().canvas,
         }}
       >
-        <If
-          when={Boolean(props.compact || props.aux)}
-          else={
-            <View
-              style={{
-                paddingHorizontal: space.md,
-                paddingVertical: space.sm,
-                gap: space.sm,
-                borderBottomWidth: 1,
-                borderColor: palette().borderSubtle,
-              }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-                <Text
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    ...textStyle("caption", { color: palette().textMuted, tabular: true }),
-                    fontWeight: "600",
-                    numberOfLines: 1,
-                    textOverflow: "ellipsis",
-                  }}
-                >
-                  {formatPlural(totalWorkingChanges(), "format.changeOne", "format.changeOther")}
-                </Text>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
-                  <Button
-                    label={tr("git.stageAll")}
-                    size="xs"
-                    variant="ghost"
-                    disabled={gitActionBusy() || totalWorkingChanges() === 0}
-                    accessibilityLabel="git-stage-all"
-                    onPress={() => void stageGitFiles([], true)}
-                  />
-                  <Button
-                    label={tr("git.unstageAll")}
-                    size="xs"
-                    variant="ghost"
-                    disabled={gitActionBusy() || (gitStatus()?.staged.length ?? 0) === 0}
-                    accessibilityLabel="git-unstage-all"
-                    onPress={() =>
-                      void unstageGitFiles((gitStatus()?.staged ?? []).map(file => file.path))
-                    }
-                  />
-                </View>
-              </View>
-              <InputBox
-                size="sm"
-                leadingIcon="search"
-                clearable={true}
-                clearLabel={tr("common.clearFilter")}
-                value={workingFileFilter()}
-                placeholder={tr("git.filterChanged")}
-                accessibilityLabel="git-filter-files"
-                onChange={value => workingFileFilter.set(value)}
-              />
-            </View>
-          }
-        >
-          {/* Compact / AuxPane: single slim filter + batch action row */}
-          <View
-            style={{
-              flexDirection: "row",
-              flexWrap: "wrap",
-              alignItems: "center",
-              gap: space.xs,
-              paddingHorizontal: space.sm,
-              paddingVertical: space.xs + 2,
-              borderBottomWidth: 1,
-              borderColor: palette().borderSubtle,
-            }}
-          >
+        <If when={!clean()}>
+          <View style={{ paddingHorizontal: space.sm, paddingVertical: space.xs, gap: space.xs }}>
             <InputBox
               size="sm"
               leadingIcon="search"
-              clearable={true}
+              clearable
               clearLabel={tr("common.clearFilter")}
               value={workingFileFilter()}
-              placeholder={tr("git.filterFiles")}
+              placeholder={props.compact || props.aux ? tr("git.filterFiles") : tr("git.filterChanged")}
               accessibilityLabel="git-filter-files"
-              style={{ flex: 1, minWidth: 100 }}
+              surface="filter"
               onChange={value => workingFileFilter.set(value)}
             />
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.xs }}>
+              <Text style={{ ...textStyle("caption", { tabular: true }), marginLeft: space.sm, flexGrow: 1 }}>
+                {formatPlural(totalWorkingChanges(), "format.changeOne", "format.changeOther")}
+              </Text>
               <Button
                 label={tr("git.stageAll")}
                 size="xs"
@@ -840,9 +734,7 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
                 variant="ghost"
                 disabled={gitActionBusy() || (gitStatus()?.staged.length ?? 0) === 0}
                 accessibilityLabel="git-unstage-all"
-                onPress={() =>
-                  void unstageGitFiles((gitStatus()?.staged ?? []).map(file => file.path))
-                }
+                onPress={() => void unstageGitFiles((gitStatus()?.staged ?? []).map(file => file.path))}
               />
             </View>
           </View>
@@ -943,15 +835,16 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
           smoothWheel
           style={{ flex: 1, minHeight: 0 }}
           contentStyle={{
-            paddingHorizontal: props.compact ? 6 : 8,
-            paddingTop: props.compact ? 6 : 8,
-            paddingBottom: props.compact ? space.lg : space.md,
-            gap: props.compact ? 6 : 8,
+            flexGrow: clean() ? 1 : undefined,
+            justifyContent: clean() ? "center" : undefined,
+            padding: space.sm,
+            gap: space.sm,
           }}
         >
           <If when={totalWorkingChanges() === 0}>
             <View style={{ alignItems: "center", justifyContent: "center", paddingVertical: 16 }}>
-              <QuietGitEmpty
+              <EmptyStateCard
+                accessibilityLabel="git-clean-worktree"
                 icon="check-circle"
                 title={tr("pane.changes.none")}
                 subtitle={tr("pane.changes.clean")}
@@ -1148,14 +1041,14 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
           </If>
         </Scroll>
 
-        {/* Cohesive unified rounded Commit Composer box (matches Session Composer craft, never clips in short bottom dock) */}
+        {/* Keep the same editor mounted across status updates to preserve drafts and focus. */}
         <View
           style={{
-            padding: props.aux || props.compact ? space.sm : space.md,
+            width: "100%",
+            alignSelf: "center",
+            maxWidth: clean() ? layout.modalFormWidth : undefined,
+            padding: clean() ? space.lg : space.sm,
             gap: space.xs,
-            borderTopWidth: 1,
-            borderColor: palette().borderSubtle,
-            backgroundColor: props.stacked ? palette().canvas : palette().canvasSubtle,
             flexShrink: 0,
           }}
         >
@@ -1164,8 +1057,8 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
               borderRadius: radii.lg,
               borderCurve: "continuous",
               borderWidth: 1,
-              borderColor: palette().border,
-              backgroundColor: palette().inputBg,
+              borderColor: palette().borderSubtle,
+              backgroundColor: palette().panelRaised,
               overflow: "hidden",
               ...paintTransition(MOTION_DURATION.fast),
             }}
@@ -1206,9 +1099,7 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
                 justifyContent: "space-between",
                 gap: space.xs,
                 paddingHorizontal: space.sm + 2,
-                paddingVertical: space.xs + 2,
-                borderTopWidth: 1,
-                borderColor: palette().borderSubtle,
+                paddingVertical: space.xs,
               }}
             >
               <View style={{ flex: 1, minWidth: 0 }}>
@@ -1304,7 +1195,7 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
 
       </If>
 
-      <If when={!props.stacked}>
+      <If when={!singlePane()}>
         <SplitHandle
           accessibilityLabel="Resize changed files pane"
           onReset={() => gitSidebarWidth.set(props.aux ? 268 : 260)}
@@ -1489,7 +1380,7 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
               justifyContent: "center",
             }}
           >
-            <QuietGitEmpty
+            <EmptyStateCard
               icon="git"
               title={selectedGitFile() ? tr("files.noDiffOutput") : tr("git.noFileSelected")}
               subtitle={
@@ -2242,9 +2133,9 @@ function CommitDetailsPane(props: { compact?: boolean; stacked?: boolean; flexGr
                         flexDirection: "row",
                         alignItems: "center",
                         gap: space.sm,
-                        minHeight: compactLayout() ? WORKBENCH_TOUCH_MIN : 28,
+                        minHeight: compactLayout() ? WORKBENCH_TOUCH_MIN : layout.navItemHeight,
                         paddingHorizontal: space.sm,
-                        borderRadius: radii.xs,
+                        borderRadius: radii.md,
                         borderCurve: "continuous",
                         backgroundColor: selectedCommitFile() === file().path ? palette().accentSoft : "transparent",
                         cursor: "pointer",
@@ -2689,6 +2580,7 @@ function GitBranchControls(props: { compact?: boolean }) {
           options={branchSelectOptions()}
           value={gitStatus()?.current_branch ?? ""}
           placeholder={tr("git.branchMenu")}
+          variant="ghost"
           size="sm"
           searchable={!props.compact}
           searchPlaceholder={tr("git.filterBranches")}
@@ -2874,38 +2766,23 @@ export function GitScene(props: GitSceneProps = {}) {
       <If
         when={narrow()}
         else={
-          <Toolbar size={props.compact ? "sm" : "md"}
+          <Toolbar size="sm" style={toolBarStyle()}
             leading={<>
               <GitBranchControls compact={props.compact} />
               <ToolbarSeparator />
               <View style={{ flex: 1, minWidth: 0 }}>
-                <GitUnderlineTabs options={gitTabs()} value={gitTab()} paddingHorizontal={0}
-                  onChange={nextTab => gitTab.set(nextTab)} />
+                <GitViewTabs options={gitTabs()} />
               </View>
             </>}
             trailing={<GitSyncActions compact={props.compact} />} />
         }
       >
-        {/* Narrow (< 600px): compact branch/sync strip over hairline-underline tabs */}
-        <View
-          style={{
-            flexDirection: "column",
-            alignItems: "stretch",
-            borderBottomWidth: 1,
-            borderColor: palette().borderSubtle,
-            backgroundColor: palette().canvas,
-            flexShrink: 0,
-          }}
-        >
-          <Toolbar size="sm" style={{ borderBottomWidth: 0, backgroundColor: "transparent" }}
+        <View style={{ flexShrink: 0 }}>
+          <Toolbar size="sm" style={toolBarStyle()}
             leading={<GitBranchControls compact />} trailing={<GitSyncActions compact />} />
-          <GitUnderlineTabs
-            options={compactGitTabs()}
-            value={gitTab()}
-            height={30}
-            paddingHorizontal={space.sm}
-            onChange={nextTab => gitTab.set(nextTab)}
-          />
+          <View style={{ paddingHorizontal: space.sm, paddingBottom: space.xs }}>
+            <GitViewTabs options={compactGitTabs()} />
+          </View>
         </View>
       </If>
 

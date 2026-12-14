@@ -3233,17 +3233,24 @@ test("prompt suggestion hydrates from persisted transcript view after restart, u
   await openSession(app, "NSH skeleton");
   await app.waitFor("Add the plan and fix the imports.");
 
-  // 1. Persisted suggestion from session metadata is restored immediately on session open (post-restart)
-  // without any extra dismiss `×` button beside the aligned `Tab` pill.
+  // 1. Restored suggestions have one icon aligned with the first line and the send control.
   await app.waitFor("accept-prompt-suggestion");
   expect(app.shows("dismiss-prompt-suggestion")).toBe(false);
+  expect(app.shows("label:accept-prompt-suggestion >> text:Tab")).toBe(false);
+  const arrow = app.layout("accept-prompt-suggestion")!;
+  const editor = app.layout("composer-editor")!;
+  const send = app.layout("Send")!;
+  const card = app.layout("id:chat-composer-surface")!;
+  expect(arrow.width).toBe(arrow.height);
+  expect(Math.abs(arrow.y + arrow.height / 2 - editor.y - editor.height / 2)).toBeLessThanOrEqual(1);
+  expect(Math.abs(arrow.x + arrow.width / 2 - send.x - send.width / 2)).toBeLessThanOrEqual(1);
+  expect(card.height).toBeLessThanOrEqual(96);
 
-  // Clicking the Tab accept button fills the composer and hides the button while text is present;
-  // deleting the accepted text restores the suggestion and Tab button.
-  expect(app.shows("label:accept-prompt-suggestion >> text:Tab")).toBe(true);
+  // Accepting a one-line suggestion keeps the card in place.
   await app.press("accept-prompt-suggestion");
   await app.waitUntil(() => composerValue(app) === "Run the focused unit tests next");
   expect(app.shows("accept-prompt-suggestion")).toBe(false);
+  expect(app.layout("id:chat-composer-surface")).toEqual(card);
 
   await clearComposer(app);
   await app.waitUntil(() => composerValue(app) === "");
@@ -3307,7 +3314,7 @@ test("prompt suggestion hydrates from persisted transcript view after restart, u
   });
   await app.waitFor("accept-prompt-suggestion", { state: "gone" });
 
-  // 4. Compact layout also renders the unified "Tab" keycap (never "Use" / "采用") without inflating to 44x44.
+  // 4. The same arrow stays compact on narrow screens.
   persistedSuggestion = {
     sourceTurnId: "turn-2",
     suggestion: "Run the focused unit tests next",
@@ -3319,11 +3326,11 @@ test("prompt suggestion hydrates from persisted transcript view after restart, u
     host: { handlers: backend.handlers },
   });
   await openSession(compactApp, "NSH skeleton");
-  await compactApp.waitFor("label:accept-prompt-suggestion >> text:Tab");
-  expect(compactApp.shows("label:accept-prompt-suggestion >> text:Use")).toBe(false);
-  const compactTabBox = compactApp.layout("label:accept-prompt-suggestion");
-  expect(compactTabBox).not.toBeNull();
-  expect(compactTabBox!.height).toBeLessThan(32);
+  await compactApp.waitFor("accept-prompt-suggestion");
+  expect(compactApp.shows("label:accept-prompt-suggestion >> text:Tab")).toBe(false);
+  const compactArrow = compactApp.layout("accept-prompt-suggestion")!;
+  expect(compactArrow.height).toBeLessThan(32);
+  expect(compactArrow.width).toBe(compactArrow.height);
 });
 
 test("per-turn snapshot file changes start collapsed, expand on click, and open the diff review modal", async () => {
@@ -3439,7 +3446,7 @@ test("per-turn snapshot file changes start collapsed, expand on click, and open 
     operationId: "op-1",
   });
 
-  // Compact layout keeps the same balanced review bar/button proportions, column alignment, and tight footer spacing (touch area via hitSlop).
+  // The review bar stays compact. Its footer actions have independent touch targets.
   const compactApp = await open("../App.tsx", {
     width: 640,
     height: 820,
@@ -3457,9 +3464,13 @@ test("per-turn snapshot file changes start collapsed, expand on click, and open 
   expect(compactReviewBtn.height).toBeLessThanOrEqual(26);
   const compactCopy = compactApp.layout("copy-answer-turn-2")!;
   const compactFork = compactApp.layout("fork-turn-turn-2")!;
-  expect(compactCopy.width).toBe(28);
-  expect(compactCopy.height).toBe(28);
-  expect(compactFork.x - (compactCopy.x + compactCopy.width)).toBeLessThanOrEqual(2);
+  for (const action of [compactCopy, compactFork]) {
+    expect(action.width).toBe(44);
+    expect(action.height).toBe(44);
+  }
+  const actionGap = compactFork.x - (compactCopy.x + compactCopy.width);
+  expect(actionGap).toBeGreaterThanOrEqual(0);
+  expect(actionGap).toBeLessThanOrEqual(2);
 });
 
 test("welcome page hides the composer and session actions until a session opens", async () => {

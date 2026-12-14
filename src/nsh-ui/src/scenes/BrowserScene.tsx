@@ -104,6 +104,7 @@ import {
   splitPaneOpen,
 } from "../state";
 import { compactLayout, layout, palette, radii, space, textStyle } from "../theme";
+import { toolBarStyle } from "../ui/workbenchLayout";
 import { aboutOpen } from "../ui/AboutDialog";
 import { accountAuthModalOpen } from "../ui/AccountAuthModal";
 import { remoteDisclaimerOpen } from "../remoteDisclaimerStore";
@@ -362,7 +363,7 @@ function moreMenuItems(): DropdownMenuItem[] {
   return items;
 }
 
-function Toolbar(props: { compact: boolean }) {
+function BrowserToolbar() {
   const pagesMenuOpen = signal(false);
   const moreMenuOpen = signal(false);
   const pagesMenuAnchor = signal<ViewRef | null>(null);
@@ -390,18 +391,7 @@ function Toolbar(props: { compact: boolean }) {
   return (
     <View
       accessibilityLabel="browser-toolbar"
-      style={{
-        minHeight: compactLayout() ? layout.touchTarget : 38,
-        flexDirection: "row",
-        flexWrap: compactLayout() ? "wrap" : "nowrap",
-        alignItems: "center",
-        gap: space.xs,
-        paddingHorizontal: props.compact ? space.sm : space.md,
-        paddingVertical: space.xs,
-        flexShrink: 0,
-        borderBottomWidth: 1,
-        borderColor: palette().borderSubtle,
-      }}
+      style={{ ...toolBarStyle(), flexWrap: compactLayout() ? "wrap" : "nowrap" }}
     >
       <IconButton
         icon="chevron-left"
@@ -438,7 +428,8 @@ function Toolbar(props: { compact: boolean }) {
         trailing={loading() ? <Spinner size={12} color={palette().textMuted} /> : undefined}
         size={compactLayout() ? "md" : "sm"}
         accessibilityLabel="browser-address"
-        style={{ flex: 1, minWidth: compactLayout() ? 180 : 120, marginHorizontal: space.xs }}
+        surface="filter"
+        style={{ flex: 1, minWidth: compactLayout() ? 180 : 0, marginHorizontal: space.xs }}
       />
       <If when={browserPages().length > 1}>
         <View ref={(node: ViewRef) => pagesMenuAnchor.set(node ?? null)} style={{ flexShrink: 0 }}>
@@ -568,7 +559,7 @@ function NativeBody(props: { compact: boolean }) {
       }
     >
       <View style={{ flex: 1, minWidth: 0, minHeight: 0, flexDirection: "column" }}>
-        <Toolbar compact={props.compact} />
+        <BrowserToolbar />
         <If when={browserPicking() ? "picking" : ""}>
           <FloatingNotice
             persistent

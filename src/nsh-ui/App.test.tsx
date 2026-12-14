@@ -2070,10 +2070,9 @@ test("a configured model takes its enabled flag and its limits from this page", 
   await app.press("provider-group-toggle-openai-api.openai.com");
   await app.waitFor("model-enabled-model-1");
 
-  // Disabling is a write of the whole list with that one entry changed, so the
-  // fields this page does not draw stay on the stored entry.
+  // The notice uses the same model label as the row. The host keeps unedited fields.
   await app.press("model-enabled-model-1");
-  await app.waitFor("Configured model is disabled");
+  await app.waitFor("Disabled gpt-4.1-mini");
   const disabled = backend.settingsWrites.filter(entry => entry.path === "ai.models").pop()?.value as Array<
     Record<string, unknown>
   >;
@@ -2955,21 +2954,38 @@ test("external agents report why a client cannot run, and the document is writte
   const app = await open("./App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
 
   await app.press("Settings");
-  // External agents live on the MCP servers page now.
   await app.press("nav-settings-page-mcp");
-  await app.waitFor("External agents");
-  // A running client and one whose adapter is missing, each with its own state.
-  await app.waitFor("OpenCode · opencode");
-  await app.waitFor("opencode acp · running");
-  await app.waitFor("Codex CLI · codex");
-  await app.waitFor("npx --yes @agentclientprotocol/codex-acp@latest · missing codex-acp");
-  await app.waitFor("The codex-acp adapter is not installed");
+  await app.waitFor("mcp-json-toggle");
+  expect(app.shows("acp-json-toggle")).toBe(false);
+  await app.press("nav-settings-page-external-agents");
+  await app.waitFor("acp-json-toggle");
+  expect(app.shows("mcp-json-toggle")).toBe(false);
+  await app.waitFor("text:OpenCode");
+  await app.waitFor("text:Running");
+  await app.waitFor("text:Codex CLI");
+  await app.waitFor("Install codex-acp to use this agent");
+  expect(app.texts().join(" ")).not.toContain("@agentclientprotocol/");
+
+  expect(app.texts()).not.toContain("Permission requests");
+  const column = (id: string) => {
+    const { x, width } = app.layout("id:acp-" + id)!;
+    return { x, width };
+  };
+  const picker = column("permission-opencode");
+  expect(picker.width).toBeGreaterThan(0);
+  expect(column("permission-codex")).toEqual(picker);
+  const stopBtn = column("stop-opencode");
+  const downloadBtn = column("download-codex");
+  expect(stopBtn.x + stopBtn.width).toBeLessThan(picker.x);
+  expect(downloadBtn.x + downloadBtn.width).toBe(stopBtn.x + stopBtn.width);
 
   // The adapter download refreshes the requirements before updating the row.
   await app.press("Download adapter");
   expect(adapterDownloads).toEqual([{ clientId: "codex" }]);
-  await app.waitFor("npx --yes @agentclientprotocol/codex-acp@latest · runnable");
+  await app.waitFor("Install codex-acp to use this agent", { state: "gone" });
+  await app.waitFor("text:Disabled");
   await app.waitFor("text:Download adapter", { state: "gone" });
+  expect(column("permission-codex")).toEqual(picker);
 
   await app.press("acp-json-toggle");
   await app.waitFor("acp-json");
@@ -2984,14 +3000,50 @@ test("external agents report why a client cannot run, and the document is writte
   await app.keyboard.press("mod+a");
   await app.paste("acp-json", { text: empty });
   await app.press("acp-json-save");
-  await app.waitFor("No external agent is configured on this machine.");
+  await app.waitFor("No agents configured. Add an ACP agent in the JSON configuration.");
   await app.waitFor("acp-json-modal", { state: "gone" });
   expect(backend.acpSaves).toEqual([empty]);
-  expect(app.shows("OpenCode · opencode")).toBe(false);
+  expect(app.shows("id:acp-permission-opencode")).toBe(false);
 
   await app.press("acp-json-toggle");
   await app.waitFor("acp-json");
   expect(app.value("acp-json")).toBe(empty);
+});
+
+test("ACP presets offer one-click add rows aligned flush right and stop offering configured agents", async () => {
+  const backend = createBackend({ acpClients: [], acpProbes: [
+    { id: "claude-code", presetName: "Claude Code", runnable: true },
+    { id: "codex", presetName: "Codex", adapter: { name: "codex-acp", installed: false }, runnable: false },
+  ] });
+  const invoke = backend.handlers["openbitfun.invoke"];
+  const writes: string[] = [];
+  backend.handlers["openbitfun.invoke"] = data => {
+    const { action, request } = data as { action: string; request?: { clientId: string } };
+    if (action === "add_acp_client_preset") {
+      writes.push(request!.clientId);
+      return { ok: true, value: null };
+    }
+    if (action === "get_acp_clients" && writes.length) {
+      return { ok: true, value: [{ id: "codex", name: "Codex", enabled: true, command: "codex-acp" }] };
+    }
+    return invoke(data);
+  };
+  const app = await open("./App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await app.press("Settings");
+  await app.press("nav-settings-page-external-agents");
+  await app.waitFor("id:acp-add-preset-codex");
+  await app.waitFor("id:acp-add-preset-claude-code");
+  await app.waitFor("text:Installed on this device");
+  await app.waitFor("text:Install codex-acp to use this agent");
+  expect(app.enabled("id:acp-add-preset-codex")).toBe(true);
+  await app.press("id:acp-add-preset-codex");
+  await app.waitUntil(() => writes.length > 0 && app.shows("id:acp-permission-codex"));
+  expect(writes).toEqual(["codex"]);
+  expect(app.shows("id:acp-add-preset-codex")).toBe(false);
+  expect(app.shows("id:acp-add-preset-claude-code")).toBe(true);
+  const presetAdd = app.layout("id:acp-add-preset-claude-code")!;
+  const permission = app.layout("id:acp-permission-codex")!;
+  expect(Math.abs((permission.x + permission.width) - (presetAdd.x + presetAdd.width))).toBeLessThanOrEqual(1);
 });
 
 test("a host without ACP commands hides the external-agents section", async () => {
@@ -2999,7 +3051,7 @@ test("a host without ACP commands hides the external-agents section", async () =
   const app = await open("./App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
 
   await app.press("Settings");
-  await app.press("nav-settings-page-mcp");
+  await app.press("nav-settings-page-external-agents");
   // The section says it is not available here instead of drawing an empty list.
   await app.waitFor("Not available on this device");
   expect(app.shows("acp-json-toggle")).toBe(false);
@@ -3016,6 +3068,8 @@ test("usage draws the host's totals for the chosen range", async () => {
   await app.waitFor("id:usage-input-tokens >> text:90.0K");
   await app.waitFor("id:usage-output-tokens >> text:30.0K");
   await app.waitFor("id:usage-requests >> text:42");
+  expect(app.shows("id:usage-cache-rate")).toBe(false);
+  await app.press("id:usage-details-toggle");
   await app.waitFor("id:usage-cache-rate >> text:50.0%");
   await app.waitFor("id:usage-cache-tokens >> text:40.0K");
   await app.waitFor("id:usage-cache-writes >> text:5.0K");
@@ -3024,8 +3078,7 @@ test("usage draws the host's totals for the chosen range", async () => {
   await app.waitFor("30 req · 100K tokens");
   await app.waitFor("cache 50%");
 
-  // The range decides the bucketing the host is asked for; the fixed activity
-  // window below it asks for days whatever the range is.
+  // A period read supplies both the summary and the chart.
   expect(backend.usageRequests[0]).toMatchObject({ timeRange: "thisMonth", granularity: "day", includeSubagent: true });
   await app.press("id:usage-range-select");
   await app.press("label:usage-range-today");
@@ -3040,60 +3093,74 @@ test("usage draws the host's totals for the chosen range", async () => {
   });
 });
 
-test("usage draws the fixed six-month activity grid beside the range", async () => {
-  const backend = createBackend({ usageActivity: fixtureUsageActivity(new Date("2026-06-01T00:00:00Z")) });
+test("the usage range replaces the trend with a six-month calendar and matching statistics", async () => {
+  const activity = fixtureUsageActivity(new Date("2026-06-01T00:00:00Z"));
+  const backend = createBackend({ usageActivity: { ...activity, statistics: {
+    totalRequests: 9, totalInputTokens: 3100, totalOutputTokens: 900,
+    byModel: [{ key: "history", name: "History model", tokens: 4_000, requests: 9 }],
+  } } });
   const app = await open("./App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
-
   await app.press("Settings");
   await app.press("nav-settings-page-usage");
-  await app.waitFor("Usage");
-  // The grid is the host's view model: its total, not a sum of trend buckets.
-  await app.waitFor("Each cell is one day; the busiest day is darkest. 4.0K tokens over the window.");
-  const heading = "Activity · 2025-12-01 – 2026-06-01, by day";
-  await app.waitFor(heading);
-  expect(app.texts().indexOf(heading)).toBeLessThan(
-    app.texts().indexOf("Selected period"),
-  );
-  expect(app.layout("usage-activity-heatmap")?.height).toBe(96);
-
-  // One read of the host's day-keyed activity, in this surface's zone.
-  const window = backend.usageRequests.find(call => call.command === "get_token_usage_activity");
-  expect(window).toMatchObject({ months: 6, includeSubagent: true });
-  expect(backend.usageRequests.some(call => call.timeRange === "custom")).toBe(false);
-
-  // Switching the range reads the range again; the grid's window does not move.
-  await app.waitUntil(() => app.enabled("id:usage-range-select"));
+  await app.waitFor("usage-trend");
+  expect(app.shows("id:usage-tab-activity")).toBe(false);
+  await app.press("id:usage-range-select");
+  await app.press("label:usage-range-lastSixMonths");
+  await app.waitFor("usage-activity-heatmap");
+  await app.waitFor("2025-12-01 – 2026-06-01");
+  await app.waitFor("id:usage-total-tokens >> text:4.0K");
+  await app.waitFor("id:usage-requests >> text:9");
+  await app.waitFor("Active days · 2");
+  await app.waitFor("History model");
+  expect(app.shows("usage-trend")).toBe(false);
+  expect(app.shows("primary-large · openai")).toBe(false);
+  expect(backend.usageRequests.filter(call => call.command === "get_token_usage_activity")).toMatchObject([
+    { months: 6, includeSubagent: true, includeStatistics: true },
+  ]);
+  const width = app.layout("usage-activity-heatmap")!.width;
+  expect(width).toBeGreaterThan(app.layout("settings-activity-summary")!.width * 0.85);
+  await app.hover("usage-activity-heatmap");
+  await app.waitUntil(() => app.texts().some(text => /^2026-\d{2}-\d{2} · [\d,]+ tokens$/.test(text)));
   await app.press("id:usage-range-select");
   await app.press("label:usage-range-today");
-  await app.waitFor("Each cell is one day; the busiest day is darkest. 4.0K tokens over the window.");
-  expect(backend.usageRequests.filter(call => call.command === "get_token_usage_activity").length).toBe(1);
-
+  await app.waitFor("usage-trend");
+  expect(app.shows("usage-activity-heatmap")).toBe(false);
+  expect(app.shows("History model")).toBe(false);
   await app.waitUntil(() => app.enabled("label:usage-reload"));
   await app.press("label:usage-reload");
-  await app.waitUntil(() => backend.usageRequests.filter(call => call.command === "get_token_usage_activity").length === 2);
-  expect(backend.usageRequests.filter(call => call.timeRange === "today").length).toBe(2);
+  await app.waitUntil(() => backend.usageRequests.filter(call => call.timeRange === "today").length === 2);
+  expect(backend.usageRequests.filter(call => call.command === "get_token_usage_activity")).toHaveLength(1);
 });
 
-test("a host that refuses the activity window keeps the range and says why", async () => {
+test("a failed calendar read keeps the selector available without stale totals", async () => {
   const backend = createBackend({ usageActivity: null });
   const app = await open("./App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
-
   await app.press("Settings");
   await app.press("nav-settings-page-usage");
+  await app.press("id:usage-range-select");
+  await app.press("label:usage-range-lastSixMonths");
+  await app.waitFor("the host answered the range but not the activity window");
+  expect(app.shows("usage-activity-heatmap")).toBe(false);
+  expect(app.shows("id:usage-total-tokens")).toBe(false);
+  await app.press("id:usage-range-select");
+  await app.press("label:usage-range-thisMonth");
   await app.waitFor("id:usage-total-tokens >> text:120K");
-  await app.waitFor("This host would not answer the six-month activity window.");
-  expect(app.texts().join("\n")).not.toContain("tokens over the window.");
 });
 
-test("a host older than the activity view model asks for an update instead of keying days here", async () => {
-  const backend = createBackend({ usageActivityCommand: false });
+test("older devices can still show the calendar without claiming a monthly breakdown", async () => {
+  const backend = createBackend();
   const app = await open("./App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
-
   await app.press("Settings");
   await app.press("nav-settings-page-usage");
   await app.waitFor("id:usage-total-tokens >> text:120K");
-  await app.waitFor("Update OpenBitFun on this device to see the activity chart; its version is too old to compute it.");
-  expect(app.texts().join("\n")).not.toContain("tokens over the window.");
+  await app.press("id:usage-range-select");
+  await app.press("label:usage-range-lastSixMonths");
+  await app.waitFor("usage-activity-heatmap");
+  await app.waitFor("id:usage-total-tokens >> text:4.0K");
+  await app.waitFor("Update OpenBitFun on this device for the model and request breakdown for this period.");
+  expect(app.shows("id:usage-requests")).toBe(false);
+  expect(app.shows("id:usage-details-toggle")).toBe(false);
+  expect(app.shows("primary-large · openai")).toBe(false);
 });
 
 test("a host that offers no usage statistics says so instead of showing zeros", async () => {
@@ -3102,7 +3169,7 @@ test("a host that offers no usage statistics says so instead of showing zeros", 
 
   await app.press("Settings");
   await app.press("nav-settings-page-usage");
-  await app.waitFor("This device reports no usage statistics, so nothing is invented here.");
+  await app.waitFor("Usage statistics are unavailable on this device.");
   expect(app.shows("id:usage-total-tokens")).toBe(false);
 });
 
@@ -3159,7 +3226,8 @@ test("usage lists the busiest five rows and offers the rest", async () => {
   await app.waitFor("Show all 6");
   expect(app.texts()).not.toContain("model-5");
 
-  // The endpoint totals the desktop lists under its detail rows.
+  expect(app.shows("By endpoint")).toBe(false);
+  await app.press("id:usage-details-toggle");
   await app.waitFor("By endpoint");
   await app.waitFor("responses · openai");
 });
@@ -3298,6 +3366,15 @@ test("a host that reports no log folder says so and offers no actions", async ()
 
 test("settings writes tool and hook switches as leaf paths, not whole objects", async () => {
   const backend = createBackend();
+  const base = backend.handlers["openbitfun.invoke"];
+  backend.handlers["openbitfun.invoke"] = data => {
+    const { action } = data as { action: string };
+    if (action === "computer_use_get_status") return { ok: true, value: { computerUseEnabled: true,
+      permissions: { platform: "macos", permissions: [{ kind: "accessibility", state: "granted", requestable: false }] },
+    } };
+    if (action === "browser_control_get_status") return { ok: true, value: { cdpAvailable: false, browserKind: "chrome" } };
+    return base(data);
+  };
   const app = await open("./App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
 
   await app.press("Settings");
@@ -3474,7 +3551,7 @@ test("commit attribution writes its own leaf, and external import reports an uns
   await app.waitFor("Not available on this device");
   expect(app.shows("id:external-removed-toggle")).toBe(false);
   expect(app.shows("id:external-import-tab-resources")).toBe(false);
-  await app.press("nav-settings-page-mcp");
+  await app.press("nav-settings-page-external-agents");
   await app.waitFor("acp-json-toggle");
 });
 
@@ -4520,7 +4597,7 @@ test("About dialog transitions cleanly from check to available, download progres
   await app.waitFor("id:about-update-panel >> text:Ready to install");
   await app.waitFor("id:about-update-panel >> text:1.5.0");
 
-  await app.press("id:about-update-action");
+  await app.press("label:app-update-restart-confirm");
   await app.waitUntil(() => installedVersion === "1.5.0");
 });
 
@@ -4553,16 +4630,14 @@ test("the account menu checks for updates, offers the download and then the rest
   await app.waitFor("label:Update 1.5.0 available", { state: "gone" });
   await app.press("label:account-row");
   await app.press("Download update 1.5.0");
-  await app.waitFor("Update 1.5.0 is ready to install");
-  await app.press("label:Update 1.5.0 is ready to install >> id:toast-dismiss");
-  await app.waitFor("label:Update 1.5.0 is ready to install", { state: "gone" });
-  // A ready update puts one accent dot on the avatar and "Restart to update" in the menu; no banner.
-  await app.waitFor("label:account-update-ready");
+  await app.waitFor("label:app-update-restart-prompt");
+  await app.press("label:app-update-restart-later");
+  await app.waitFor("id:account-update-restart");
   await app.press("label:account-row");
   await app.waitFor("Restart to update");
 });
 
-test("an automatic update shows download progress and offers restart without a second download", async () => {
+test("a background download from an older host still shows progress and asks before restarting", async () => {
   const backend = createBackend();
   const native = nativeWindowHandlers(backend, "windows");
   let version: string | null = null;
@@ -4624,10 +4699,84 @@ test("an automatic update shows download progress and offers restart without a s
   });
   await app.waitFor("Update 2.0.1 is ready to install");
   await app.waitFor("id:app-update-progress", { state: "gone" });
-  await app.press("label:Update 2.0.1 is ready to install >> id:toast-dismiss");
-  await app.waitFor("label:account-update-ready");
+  await app.press("label:app-update-restart-later");
+  await app.waitFor("id:account-update-restart");
   await app.press("label:account-row");
   await app.waitFor("Restart to update");
+});
+
+test("automatic update discovery offers downloads and supersedes a postponed restart", async () => {
+  const backend = createBackend();
+  const native = nativeWindowHandlers(backend, "macos");
+  let available: string | null = null;
+  let pending: string | null = null;
+  let finishDownload: (() => void) | undefined;
+  const downloads: string[] = [];
+  const installs: string[] = [];
+  const app = await open("./App.tsx", {
+    ...DESKTOP,
+    host: { handlers: {
+      ...native.handlers,
+      "openbitfun.invoke": (data: unknown) => {
+        const args = (data ?? {}) as { action?: string; request?: { expectedVersion?: string; version?: string } };
+        if (args.action === "get_pending_update") {
+          return { ok: true, value: {
+            download: null,
+            pending: pending ? { version: pending } : null,
+            available: available ? { latestVersion: available } : null,
+          } };
+        }
+        if (args.action === "download_update" && args.request?.expectedVersion) {
+          const version = args.request.expectedVersion;
+          downloads.push(version);
+          return new Promise(resolve => {
+            finishDownload = () => {
+              pending = version;
+              available = null;
+              resolve({ ok: true, value: { version } });
+            };
+          });
+        }
+        if (args.action === "install_pending_update" && args.request?.version) {
+          installs.push(args.request.version);
+          return { ok: true, value: null };
+        }
+        return backend.handlers["openbitfun.invoke"](data);
+      },
+    } },
+  });
+  await app.waitFor("label:account-row");
+
+  const discover = async (version: string) => {
+    available = version;
+    await app.host.send("openbitfun.event", { event: "update://availability", payload: null });
+    await app.waitFor("id:account-update-download");
+  };
+  const download = async (count: number) => {
+    const click = app.press("id:account-update-download");
+    await app.waitUntil(() => downloads.length === count);
+    await app.waitFor("id:app-update-progress");
+    finishDownload?.();
+    await click;
+    await app.waitFor("label:app-update-restart-prompt");
+  };
+
+  await discover("2.0.1");
+  expect(downloads).toEqual([]);
+  await download(1);
+  await app.press("label:app-update-restart-later");
+  await app.waitFor("id:account-update-restart");
+  await app.press("id:account-update-restart");
+  await app.waitFor("label:app-update-restart-prompt");
+  await app.press("label:app-update-restart-later");
+  expect(installs).toEqual([]);
+
+  await discover("2.0.2");
+  await app.waitFor("id:account-update-restart", { state: "gone" });
+  expect(downloads).toEqual(["2.0.1"]);
+  await download(2);
+  await app.press("label:app-update-restart-confirm");
+  await app.waitUntil(() => installs[0] === "2.0.2");
 });
 
 test("the local updater restores an in-flight download and offers retry on failure", async () => {

@@ -693,6 +693,7 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     // controller's single `nsh-web` bundle so `desktop-nsh` does not ship a
     // duplicate copy of `assets/vendor`.
     op("read_bundled_renderer_asset",                                Agnostic,    ControllerLocal,  REFUSED),
+    op("read_file_chunk",                                            Routed,      Proxied,          HANDLED),
     op("read_file_content",                                          Routed,      Proxied,          HANDLED),
     op("read_mcp_resource",                                          Unaudited,   Proxied,          HANDLED),
     op("record_voice_exchange", Agnostic, Proxied, HANDLED),
@@ -741,6 +742,7 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("remove_project_permission_grant",                            Agnostic,    Proxied,          HANDLED),
     op("remove_recent_workspace",                                    Agnostic,    Proxied,          HANDLED),
     op("rename_file",                                                Routed,      Proxied,          HANDLED),
+    op("render_session_markdown",                                   Routed,      Proxied,          HANDLED),
     op("reorder_opened_workspaces",                                  Agnostic,    Proxied,          HANDLED),
     op("replace_mode_skill_selection",                               Unaudited,   Proxied,          HANDLED),
     op("report_ide_control_result",                                  Unaudited,   ControllerLocal,  REFUSED),

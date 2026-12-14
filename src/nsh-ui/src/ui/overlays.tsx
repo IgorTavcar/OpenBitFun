@@ -15,7 +15,7 @@ import { SelectDropdown as SharedSelectDropdown, type SelectDropdownProps as Sha
 import { ToastHost as SharedToastHost, pushToast } from "../../../../design-system/packages/nsh-ui/src/notifications";
 import { overlayFrameStyle } from "../../../../design-system/packages/nsh-ui/src/surfaces";
 import { tr } from "../i18n";
-import { compactLayout, componentAppearance, controlHeight, designControlColors, inputFontSans, layout, palette, textLineHeight, touchSlop } from "../theme";
+import { compactLayout, componentAppearance, componentFilterAppearance, controlHeight, designControlColors, inputFontSans, layout, palette, textLineHeight, touchSlop } from "../theme";
 import { isHeadlessMotionSync } from "./motion";
 import { openPhoneActionSheet } from "./phone/PhoneActionSheet";
 import { nativeIOSPhone } from "./phone/phoneTokens";
@@ -125,13 +125,16 @@ export function ContextMenuOverlay(props: ContextMenuOverlayProps) {
 }
 
 export type SelectDropdownProps<T extends string = string> = Omit<SharedSelectDropdownProps<T>,
-  "compactItemHeight" | "instantMotion" | "disabledOpacity" | "hitSlop" | "inputFont" | "labels">;
+  "compactItemHeight" | "instantMotion" | "disabledOpacity" | "hitSlop" | "inputFont" | "labels"> & {
+  surface?: "filter";
+};
 
 export function SelectDropdown<T extends string = string>(props: SelectDropdownProps<T>) {
-  return <UiTheme.Provider value={componentAppearance()}>
+  return <UiTheme.Provider value={props.surface === "filter" ? componentFilterAppearance() : componentAppearance()}>
     <SharedSelectDropdown {...props} compactItemHeight={compactLayout() ? layout.touchTarget : undefined}
+      surfaceHeight={compactLayout() && props.surface === "filter" ? layout.phoneFieldHeight : undefined}
       instantMotion={isHeadlessMotionSync()} disabledOpacity={designControlColors()?.disabledOpacity}
-      hitSlop={touchSlop(controlHeight[props.size ?? "md"])}
+      hitSlop={compactLayout() && props.surface === "filter" ? undefined : touchSlop(controlHeight[props.size ?? "md"])}
       inputFont={inputFontSans()}
       labels={{ selection: tr("common.selectEllipsis"), filter: tr("common.filter"),
         filterPlaceholder: tr("common.filter") + "…", empty: tr("common.noMatchingOptions") }} />

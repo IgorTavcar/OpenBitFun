@@ -7,13 +7,6 @@ export const phoneGlassStyle = {
   borderCurve: "continuous",
 } satisfies ViewStyle;
 
-/** Interactive Liquid Glass surface for pressable floating buttons and toolbar pills. */
-export const phoneGlassInteractiveStyle = {
-  glassEffect: "regular interactive",
-  backdropFilter: "blur(24px)",
-  borderCurve: "continuous",
-} satisfies ViewStyle;
-
 export type PhoneMaterialTone = "canvas" | "chrome" | "surface" | "overlay";
 
 interface PhoneMaterialProps {

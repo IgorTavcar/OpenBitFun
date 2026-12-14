@@ -415,8 +415,10 @@ impl PathManager {
             return key;
         }
 
-        let canonical_path =
-            dunce::canonicalize(workspace_path).unwrap_or_else(|_| requested_path.clone());
+        // A removed Windows workspace can still be supplied as a verbatim
+        // path. Use the same prefix normalization as a successful lookup.
+        let canonical_path = dunce::canonicalize(workspace_path)
+            .unwrap_or_else(|_| dunce::simplified(workspace_path).to_path_buf());
         if canonical_path != requested_path {
             if let Some(key) = self.cached_project_runtime_key(&canonical_path) {
                 self.store_project_runtime_key(&requested_path, &key);
@@ -934,6 +936,19 @@ mod tests {
         assert_eq!(slug.len(), 24);
         assert!(slug.chars().all(|ch| ch.is_ascii_hexdigit()));
         assert_eq!(runtime_root.parent(), Some(pm.projects_root().as_path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_workspace_retains_its_runtime_key_across_windows_path_prefixes() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap().join("missing");
+        let pm = PathManager::with_user_root_for_tests(base.path().join("user"));
+        assert!(!root.exists());
+        assert_eq!(
+            pm.project_runtime_key(&root),
+            pm.project_runtime_key(dunce::simplified(&root))
+        );
     }
 
     #[cfg(windows)]

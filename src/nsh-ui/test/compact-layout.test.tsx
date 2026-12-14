@@ -1,5 +1,5 @@
-// The phone layout (visual spec §2.2, §3 PhoneTabBar, §4.2): under 720 px there
-// is no sidebar; a 48 top bar and a tab bar take its place. With the Super Agent
+// The phone layout (visual spec §2.2, §3 PhoneTabBar, §4.2): on narrow windows
+// and landscape phones a top bar and a tab bar replace the sidebar. With the Super Agent
 // UI gated off (the default, `src/productGates.ts`) the tabs are Sessions (the
 // account's device → workspace → session tree, the phone's first screen) and
 // Library, and the avatar opens Settings; with it on they are OpenBitFun,
@@ -60,7 +60,7 @@ test("a phone opens on Sessions, the device tree, with Library as the other tab"
   await app.press("phone-back");
   await app.waitFor("phone-tab-bar");
 
-  // Switching between Sessions (large title) and Library (compact bar) keeps phone-account working on both tabs.
+  // Switching root tabs keeps phone-account working on both.
   await app.press("phone-tab-library");
   await app.waitFor("library-tab-assistants");
   await app.press("phone-account");
@@ -75,6 +75,126 @@ test("a phone opens on Sessions, the device tree, with Library as the other tab"
   await app.waitFor("text:Preferences");
   await app.press("phone-back");
   await app.waitFor("library-tab-assistants");
+});
+
+for (const platform of ["ios", "android"] as const) {
+  test(`the ${platform} phone keeps the current page across both rotations`, async () => {
+    const app = await open("./fixtures/obpApp.tsx", {
+      width: 390, height: 844, platform, host: { handlers: host().handlers },
+    });
+    await app.waitFor("session-list-scene");
+    await app.setViewport(844, 390);
+    expect(app.shows("session-list-scene")).toBe(true);
+    await app.press("phone-tab-library");
+    await app.press("library-tab-spaces");
+    await app.waitFor("spaces-toolbar");
+    await app.setViewport(390, 844);
+    expect(app.shows("spaces-toolbar")).toBe(true);
+    await app.press("phone-tab-all-sessions");
+    await app.waitFor("session-list-scene");
+  });
+}
+
+test("a short desktop window still has its workbench", async () => {
+  const app = await open("./fixtures/obpApp.tsx", {
+    ...MEDIUM, width: 844, height: 390, host: { handlers: host().handlers },
+  });
+  await app.waitFor("toggle-drawer");
+  expect(app.shows("phone-tab-bar")).toBe(false);
+});
+
+test("the library header and touch controls fit the small phone without covering the next row", async () => {
+  const app = await open("./fixtures/obpApp.tsx", {
+    ...PHONE, width: 320, height: 640, host: { handlers: host().handlers },
+  });
+  await app.press("phone-tab-library");
+  await app.press("library-tab-spaces");
+  await app.waitFor("spaces-search");
+  const scope = app.layout("library-scope-chip")!;
+  expect(scope.height).toBeGreaterThanOrEqual(44);
+  expect(app.layout("id:library-scope-chip-surface")!.height).toBe(32);
+  const avatar = app.layout("phone-account")!;
+  expect(scope.x + scope.width).toBeLessThanOrEqual(avatar.x);
+  expect(avatar.y + avatar.height).toBeLessThanOrEqual(app.layout("library-tab-spaces")!.y);
+  const checkTabs = (ids: string[], limit: number) => {
+    let right = 0;
+    for (const id of ids) {
+      const box = app.layout(id)!;
+      expect(box.x).toBeGreaterThanOrEqual(right - 0.5);
+      expect(box.width).toBeGreaterThanOrEqual(44);
+      expect(box.height).toBeGreaterThanOrEqual(44);
+      right = box.x + box.width;
+    }
+    expect(right).toBeLessThanOrEqual(limit + 0.5);
+  };
+  checkTabs(["assistants", "agents", "skills", "spaces", "routines"].map(tab => `library-tab-${tab}`), 320);
+  checkTabs(["library", "cards", "market", "submissions"].map(tab => `spaces-view-${tab}`), app.layout("spaces-refresh")!.x);
+  const tab = app.layout("spaces-view-library")!;
+  const indicator = app.layout("id:spaces-views-indicator")!;
+  expect(indicator.height).toBe(30);
+  expect(indicator.y + indicator.height / 2).toBe(tab.y + tab.height / 2);
+  const search = app.layout("spaces-search")!;
+  for (const id of ["spaces-refresh", "spaces-import-package"]) {
+    const box = app.layout(id)!;
+    expect(box.width).toBeGreaterThanOrEqual(44);
+    expect(box.height).toBeGreaterThanOrEqual(44);
+    expect(box.x + box.width).toBeLessThanOrEqual(320);
+    expect(box.y + box.height <= search.y || box.y >= search.y + search.height).toBe(true);
+  }
+  // The English labels need a second row on the smallest viewport.
+  checkTabs(["spaces-category", "spaces-sort"], 320);
+  const field = app.layout("id:spaces-search-field")!;
+  expect(field.height).toBe(44);
+  expect(search.y + search.height / 2).toBe(field.y + field.height / 2);
+  expect(search.height).toBeLessThan(field.height);
+  expect(field.y + field.height + 10).toBeLessThanOrEqual(app.layout("spaces-category")!.y);
+  expect(app.layout("spaces-category")!.y).toBe(app.layout("spaces-sort")!.y);
+  expect(app.layout("id:spaces-category-surface")!.height).toBe(36);
+  await app.setViewport(390, 640);
+  const collapsed = app.layout("spaces-search")!;
+  const category = app.layout("spaces-category")!;
+  checkTabs(["spaces-category", "spaces-sort"], 390);
+  expect(collapsed.x + collapsed.width).toBeLessThanOrEqual(category.x);
+  expect(category.y).toBeLessThanOrEqual(collapsed.y);
+  await app.type("spaces-search", "A longer query");
+  const editing = app.layout("spaces-search")!;
+  expect(editing.width).toBeGreaterThan(collapsed.width);
+  expect(editing.y + editing.height).toBeLessThanOrEqual(app.layout("spaces-category")!.y);
+  checkTabs(["spaces-category", "spaces-sort"], 390);
+  await app.press("spaces-category");
+  await app.press("spaces-category-developer");
+  expect(app.value("spaces-search")).toBe("A longer query");
+});
+
+test("all six inspector tools have separate touch targets without horizontal scrolling", async () => {
+  const app = await open("./fixtures/obpApp.tsx", {
+    ...PHONE, safeArea: { top: 59, bottom: 34 }, host: { handlers: host().handlers },
+  });
+  await app.press("label:NSH skeleton");
+  await app.waitFor("id:chat-composer-surface");
+  const composer = app.layout("id:chat-composer-surface")!;
+  expect(composer.y + composer.height).toBeLessThanOrEqual(PHONE.height - 34);
+  await app.press("id:session-tools-toggle");
+  await app.waitFor("aux-tab-files");
+  for (const [width, height] of [[320, 640], [360, 800], [430, 932], [800, 360]]) {
+    await app.setViewport(width, height);
+    let right = 0;
+    for (const id of ["git", "files", "terminal", "browser", "whiteboard", "space"]) {
+      const box = app.layout(`aux-tab-${id}`)!;
+      expect(box.x).toBeGreaterThanOrEqual(right - 0.5);
+      expect(box.width).toBeGreaterThanOrEqual(44);
+      expect(box.height).toBeGreaterThanOrEqual(44);
+      right = box.x + box.width;
+    }
+    expect(app.accessibility("aux-tab-whiteboard")?.label).toBe("Whiteboard");
+    const close = app.layout("aux-close")!;
+    expect(right).toBeLessThanOrEqual(close.x);
+    expect(close.x + close.width).toBeLessThanOrEqual(width);
+  }
+  await app.press("aux-tab-space");
+  expect(app.accessibility("aux-tab-space")?.selected).toBe(true);
+  await app.press("aux-close");
+  await app.waitFor("id:session-tools-toggle");
 });
 
 test("with Super Agent on, a phone gets its three tabs and the top bar instead of the sidebar", async () => {
@@ -239,7 +359,7 @@ test("a phone session exposes the right sidebar beside ⋯ with touch-friendly i
   expect(app.shows("aux-dock-drag-handle")).toBe(false);
   const auxHeader = app.layout("id:aux-pane-header")!;
   const closeBox = app.layout("aux-close")!;
-  expect(auxHeader.height).toBe(56);
+  expect(auxHeader.height).toBe(48);
   expect(closeBox.width).toBeGreaterThanOrEqual(44);
   expect(closeBox.height).toBeGreaterThanOrEqual(44);
 

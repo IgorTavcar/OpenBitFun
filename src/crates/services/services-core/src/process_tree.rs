@@ -543,8 +543,31 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_cleanup_terminates_active_process_groups_and_marks_reaped_closed() {
-        let temporary = tempfile::tempdir().expect("create cleanup fixture directory");
-        let pid_file = temporary.path().join("cleanup-descendant.pid");
+        // Cleanup drains the process-wide registry. Give it a separate test process
+        // so it cannot terminate another test's tree while that test is running.
+        const FIXTURE: &str = "OPENBITFUN_UNIX_CLEANUP_PID_FILE";
+        let Some(pid_file) = std::env::var_os(FIXTURE) else {
+            let temporary = tempfile::tempdir().expect("create cleanup fixture directory");
+            let pid_file = temporary.path().join("cleanup-descendant.pid");
+            let mut fixture = crate::process_manager::create_tokio_command(
+                std::env::current_exe().expect("locate test executable"),
+            );
+            let status = fixture
+                .args([
+                    "--exact",
+                    "process_tree::tests::unix_cleanup_terminates_active_process_groups_and_marks_reaped_closed",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, &pid_file)
+                .stdin(Stdio::null())
+                .status()
+                .await
+                .expect("run isolated cleanup test");
+            assert!(status.success(), "isolated cleanup failed: {status}");
+            assert!(pid_file.is_file(), "isolated cleanup test did not run");
+            return;
+        };
+        let pid_file = std::path::PathBuf::from(pid_file);
         let mut command = descendant_fixture(&pid_file);
         command
             .stdin(Stdio::null())

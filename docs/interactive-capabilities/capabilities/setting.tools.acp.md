@@ -11,9 +11,9 @@ title_en: "ACP external agents"
 
 > 设置 / Setting
 
-通过 Agent Client Protocol（ACP）把外部命令行智能体接入同一工作台，利用“本机”、“SSH”与“高级 JSON”三页签管理预设安装、“预下载 ACP”、远端探测与会话权限策略。
+通过 ACP 连接外部智能体，管理适配器与权限请求，在会话中选择要使用的智能体。
 
-Connect external CLI coding agents into OpenBitFun over Agent Client Protocol (ACP) across Local, SSH, and Advanced JSON tabs—covering presets, Predownload ACP, remote detection, and per-agent tool confirmation.
+Connect external agents over ACP, manage their adapters and permissions, and select them in a conversation.
 
 ## 适用场景 / When to use it
 
@@ -61,16 +61,16 @@ Connect external CLI coding agents into OpenBitFun over Agent Client Protocol (A
 
 ## 怎么用 / How to use it
 
-1. 按 ⌘,（Windows / Linux 按 Ctrl+,）打开设置，进入“工具与集成 → ACP”
-   Press ⌘, (Ctrl+, on Windows/Linux) to open Settings, then go to Tools & Integrations → ACP
-2. 从预设中添加 OpenCode、DeepSeek Harness、Antigravity CLI、Pi、Claude Code 或 Codex，按提示安装 CLI 或下载适配器
-   Add an OpenCode, DeepSeek Harness, Antigravity CLI, Pi, Claude Code, or Codex preset and install its CLI or download its adapter as prompted
-3. 点击探测确认可执行文件与登录状态就绪，并按习惯将该智能体的工具确认设为“询问”或“自动通过”
-   Run Probe to confirm the binary and account login are ready, then pick Ask or Auto-approve for that agent’s tool calls
-4. 连接 SSH 远程项目时可切到“SSH”页签刷新远端可用智能体；自定义命令参数则切到“高级 JSON”页签保存
-   Switch to the SSH tab to detect agents installed on active SSH workspaces, or use Advanced JSON for custom ACP commands
+1. 打开「设置 → 设备 → ACP 外部智能体」。
+   Open Settings → Device → ACP external agents.
+2. 在「从预设添加」中选择智能体并点击「添加」。
+   Choose an agent from the preset list and click Add.
+3. 按提示安装所需的 CLI 或适配器，检查权限请求方式。
+   Install the required CLI or adapter if prompted and review its permission settings.
+4. 在会话的智能体菜单中选择已添加的智能体。
+   Select the agent from the conversation’s agent menu.
 
-入口 / Entry: 设置 (⌘, / Ctrl+,) → 工具与集成 → ACP / Settings (⌘, / Ctrl+,) → Tools & Integrations → ACP (`⌘, / Ctrl+,`)
+入口 / Entry: 设置 → 设备 → ACP 外部智能体 / Settings → Device → ACP external agents (`⌘, / Ctrl+,`)
 
 ## 智能体可替你做什么 / What an agent can do for you
 

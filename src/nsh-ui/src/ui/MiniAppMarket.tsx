@@ -84,6 +84,7 @@ import {
   textSize,
   textStyle,
   touchSlop,
+  uiFontScale,
 } from "../theme";
 import {
   LibraryCard,
@@ -272,6 +273,10 @@ export function SpaceCatalogToolbar(props: {
   onCategoryChange: (value: MarketCategory) => void;
   sort?: { value: MarketSort; onChange: (value: MarketSort) => void; rankingsAvailable?: boolean };
 }) {
+  // Allow the pair of filters to wrap as a unit. Return the whole row to
+  // the search field when editing a query, or when labels need more space.
+  const fieldWidth = () => Math.min(120, Math.ceil(2 * layout.touchTarget * Math.max(1, uiFontScale())));
+  const filterStyle = () => compactLayout() ? { flexGrow: 1 } : undefined;
   const categoryOptions = (): ReadonlyArray<SelectDropdownOption<MarketCategory>> =>
     MARKET_CATEGORIES.map(value => ({
       value,
@@ -279,18 +284,19 @@ export function SpaceCatalogToolbar(props: {
       accessibilityLabel: `${props.scope}-category-${value}`,
     }));
   return (
-    <LibraryFilterBar inset>
+    <LibraryFilterBar inset inlineFilters>
       <SearchField
+        surface="filter"
         size="sm"
         pill={false}
         value={props.query}
-        placeholder={props.placeholder}
+        placeholder={compactLayout() ? tr("common.search") : props.placeholder}
+        testID={`${props.scope}-search-field`}
         accessibilityLabel={`${props.scope}-search`}
         onChange={props.onQueryChange}
         style={{
           flex: 1,
-          minWidth: 0,
-          ...(libraryTouchStyle() ?? {}),
+          minWidth: compactLayout() ? props.query ? "100%" : fieldWidth() : 0,
         }}
       />
       <View
@@ -299,28 +305,32 @@ export function SpaceCatalogToolbar(props: {
           alignItems: "center",
           flexWrap: "wrap",
           gap: space.sm,
+          flexGrow: compactLayout() ? 1 : 0,
           flexShrink: 0,
           minWidth: 0,
+          maxWidth: compactLayout() ? "100%" : undefined,
         }}
       >
         <SelectDropdown
+          surface="filter"
           options={categoryOptions()}
           value={props.category}
           size="sm"
-          minWidth={compactLayout() ? 120 : 140}
+          minWidth={compactLayout() ? fieldWidth() : 140}
           accessibilityLabel={`${props.scope}-category`}
-          style={compactLayout() ? { flex: 1, minWidth: 120, ...(libraryTouchStyle() ?? {}) } : undefined}
+          style={filterStyle()}
           onChange={props.onCategoryChange}
         />
         <If when={props.sort}>
           {sort => (
             <SelectDropdown
+              surface="filter"
               options={sortOptions(sort().rankingsAvailable)}
               value={sort().value}
               size="sm"
-              minWidth={compactLayout() ? 120 : 132}
+              minWidth={compactLayout() ? fieldWidth() : 132}
               accessibilityLabel={`${props.scope}-sort`}
-              style={compactLayout() ? { flex: 1, minWidth: 120, ...(libraryTouchStyle() ?? {}) } : undefined}
+              style={filterStyle()}
               onChange={value => sort().onChange(value)}
             />
           )}

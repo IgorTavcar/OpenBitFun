@@ -153,7 +153,7 @@ const ACTION_SCENES: Record<string, SceneId> = {
 
 const ACTION_SETTINGS: Record<string, { page: SettingsPageId; anchor?: string }> = {
   "settings.shortcuts.open": { page: "shortcuts", anchor: "shortcuts" },
-  "surface.insights.open": { page: "activity" },
+  "surface.insights.open": { page: "usage", anchor: "insights" },
   "surface.ecosystemCompatibility.open": { page: "external-import" },
 };
 

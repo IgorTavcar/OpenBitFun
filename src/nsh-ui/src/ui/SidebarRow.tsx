@@ -33,6 +33,7 @@ export function SidebarRow(props: {
         variant={props.variant} disabled={props.disabled} tooltip={tip()} onPress={props.onPress}
         onContextMenu={props.onContextMenu} onLongPress={props.onLongPress}
         height={props.touchSized ? layout.touchTarget : undefined} leadingSize={designTokens.metrics.navigationPanel.iconSize}
+        surfaceHeight={compactLayout() && props.touchSized ? layout.phoneFieldHeight : undefined}
         endContent={props.trailing}
         leading={
           <If when={props.leading} else={<Icon name={props.icon ?? "inbox"} size={space.lg} color={palette().chromeTextMuted} />}>

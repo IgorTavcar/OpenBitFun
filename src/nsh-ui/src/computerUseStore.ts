@@ -5,7 +5,10 @@
 // Requests and the system settings pane run on that device.
 
 import { signal } from "nsh";
-import { invokeCommand } from "./bridge";
+import { backendConnection, invokeCommand } from "./bridge";
+import { isCommandUnavailable } from "./hostCommands";
+import { deviceContext } from "./state";
+import { errorMessageOf } from "./shared/errorUtils";
 
 export type ComputerPermissionState = "granted" | "required" | "session_required" | "not_required" | "unavailable";
 
@@ -32,7 +35,8 @@ function readStatus(raw: unknown): ComputerUseStatus | null {
   if (!raw || typeof raw !== "object") return null;
   const value = raw as Record<string, unknown>;
   const permissions = (value.permissions ?? {}) as Record<string, unknown>;
-  const rows = Array.isArray(permissions.permissions) ? permissions.permissions : [];
+  if (!Array.isArray(permissions.permissions) || !permissions.permissions.length) return null;
+  const rows = permissions.permissions;
   return {
     enabled: value.computerUseEnabled === true,
     platform: typeof permissions.platform === "string" ? permissions.platform : "",
@@ -49,37 +53,65 @@ function readStatus(raw: unknown): ComputerUseStatus | null {
   };
 }
 
-/** Whether an error says the device has no desktop automation at all. */
-function unsupportedError(message: string): boolean {
-  return /computer_use_get_status|not available|unsupported|no answer|not implemented|no handler/i.test(message);
+let scope = 0;
+let read = 0;
+
+export function resetComputerUse(): void {
+  scope++;
+  computerUseStatus.set(null);
+  computerUseBusy.set(null);
+  computerUseNotice.set("");
+  computerUseState.set("loading");
+}
+
+function permissionContext() {
+  const generation = scope;
+  const target = deviceContext();
+  const connection = backendConnection();
+  return { target, current: () => generation === scope && target === deviceContext() && connection === backendConnection() };
 }
 
 export async function loadComputerUseStatus(): Promise<void> {
+  const { target, current } = permissionContext();
+  const ticket = ++read;
   computerUseState.set("loading");
+  computerUseNotice.set("");
   try {
-    const status = readStatus(await invokeCommand<unknown>("computer_use_get_status"));
+    const status = readStatus(await invokeCommand<unknown>("computer_use_get_status", undefined, { target }));
+    if (!current() || ticket !== read) return;
     computerUseStatus.set(status);
     computerUseState.set(status ? "ready" : "unsupported");
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error ?? "");
+    if (!current() || ticket !== read) return;
+    const unsupported = isCommandUnavailable(error, "computer_use_get_status");
     computerUseStatus.set(null);
-    computerUseState.set(unsupportedError(message) ? "unsupported" : "failed");
-    computerUseNotice.set(unsupportedError(message) ? "" : message);
+    computerUseState.set(unsupported ? "unsupported" : "failed");
+    if (!unsupported) computerUseNotice.set(errorMessageOf(error));
   }
 }
 
-/** Asks the OS for one permission on the device; the row shows what it reports afterwards. */
-export async function requestComputerPermission(kind: string): Promise<void> {
+/** A late permission reply must not change the next device's controls. */
+async function permissionAction(kind: string, action: "request" | "open"): Promise<void> {
+  if (computerUseBusy()) return;
+  const { target, current } = permissionContext();
   computerUseBusy.set(kind);
+  computerUseNotice.set("");
   try {
-    await invokeCommand<unknown>("computer_use_request_permission", { kind });
-    computerUseNotice.set("");
+    if (action === "request") {
+      await invokeCommand("computer_use_request_permission", { kind }, { target });
+      if (current()) await loadComputerUseStatus();
+    } else {
+      await invokeCommand("computer_use_open_system_settings", { pane: systemSettingsPane(kind) }, { target });
+    }
   } catch (error) {
-    computerUseNotice.set(error instanceof Error ? error.message : String(error ?? ""));
+    if (current()) computerUseNotice.set(errorMessageOf(error));
   } finally {
-    computerUseBusy.set(null);
-    await loadComputerUseStatus();
+    if (current()) computerUseBusy.set(null);
   }
+}
+
+export function requestComputerPermission(kind: string): Promise<void> {
+  return permissionAction(kind, "request");
 }
 
 /** The system settings pane the backend opens for a permission kind. */
@@ -87,11 +119,6 @@ export function systemSettingsPane(kind: string): string {
   return kind === "screen_recording" ? "screen_capture" : kind;
 }
 
-export async function openComputerUseSettings(kind: string): Promise<void> {
-  try {
-    await invokeCommand<unknown>("computer_use_open_system_settings", { pane: systemSettingsPane(kind) });
-    computerUseNotice.set("");
-  } catch (error) {
-    computerUseNotice.set(error instanceof Error ? error.message : String(error ?? ""));
-  }
+export function openComputerUseSettings(kind: string): Promise<void> {
+  return permissionAction(kind, "open");
 }

@@ -1,3 +1,4 @@
+import { TabGroup } from "../ui/TabGroup";
 import { cleanup, computed, effect, lifecycle, openUrl, Scroll, signal, Text, untracked, View } from "nsh";
 import { fleetActive } from "../bridge";
 import { revealPath } from "../fileStore";
@@ -934,12 +935,13 @@ export function SkillsScene(props: { embedded?: boolean }) {
   };
 
   const viewTabs = () => (
-    <SegmentedTabs
+    <TabGroup
+      wrap
       size="sm"
-      options={[
+      items={[
         { value: "installed" as SkillTab, label: tr("skills.installed"), accessibilityLabel: "skills-tab-installed" },
-        { value: "groups" as SkillTab, label: tr("skills.groups.title"), accessibilityLabel: "skills-tab-groups" },
-        { value: "marketplace" as SkillTab, label: tr("skills.marketplace"), accessibilityLabel: "skills-tab-marketplace" },
+        { value: "groups" as SkillTab, label: tr(compactLayout() ? "skills.groups.titleShort" : "skills.groups.title"), accessibilityLabel: "skills-tab-groups" },
+        { value: "marketplace" as SkillTab, label: tr(compactLayout() ? "market.viewMarket" : "skills.marketplace"), accessibilityLabel: "skills-tab-marketplace" },
       ]}
       value={skillsTab()}
       onChange={chooseTab}
@@ -954,12 +956,13 @@ export function SkillsScene(props: { embedded?: boolean }) {
           when={skillsTab() === "installed"}
           else={
             <SearchField
+              surface="filter"
               size="sm"
               pill={false}
               value={marketSearchQuery()}
-              placeholder={tr("skills.searchMarketplace")}
+              placeholder={tr(compactLayout() ? "skills.groups.searchSkills" : "skills.searchMarketplace")}
               accessibilityLabel="market-search-input"
-              style={{ flex: 1, minWidth: 160, ...(libraryTouchStyle() ?? {}) }}
+              style={{ flex: 1, minWidth: compactLayout() ? 120 : 160, ...(libraryTouchStyle() ?? {}) }}
               onChange={onMarketSearchChange}
               onClear={() => {
                 marketSearchQuery.set("");
@@ -971,26 +974,28 @@ export function SkillsScene(props: { embedded?: boolean }) {
         >
           <>
             <SearchField
+              surface="filter"
               size="sm"
               pill={false}
               value={skillSearchQuery()}
-              placeholder={tr("skills.searchInstalled")}
+              placeholder={tr(compactLayout() ? "common.search" : "skills.searchInstalled")}
               countLabel={
                 hasActiveInstalledFilter()
                   ? `${formatCount(filteredInstalledSkills().length)}/${formatCount(installedSkills().length)}`
                   : undefined
               }
               accessibilityLabel="skills-search-input"
-              style={{ flex: 1, minWidth: 160, ...(libraryTouchStyle() ?? {}) }}
+              style={{ flex: 1, minWidth: compactLayout() ? 120 : 160, ...(libraryTouchStyle() ?? {}) }}
               onChange={val => skillSearchQuery.set(val)}
             />
             <SelectDropdown
+              surface="filter"
               size="sm"
               minWidth={studioCompact() ? 120 : 132}
               options={scopeOptions()}
               value={skillScopeFilter()}
               accessibilityLabel="skills-scope-select"
-              style={studioCompact() ? { width: "100%" } : undefined}
+              style={compactLayout() ? { maxWidth: "44%" } : studioCompact() ? { width: "100%" } : undefined}
               onChange={next => skillScopeFilter.set(next)}
             />
             <If when={skillScopeFilter() !== "all"}>
@@ -1008,12 +1013,13 @@ export function SkillsScene(props: { embedded?: boolean }) {
       }
     >
       <SearchField
+        surface="filter"
         size="sm"
         pill={false}
         value={groupSearch()}
-        placeholder={tr("skills.groups.search")}
+        placeholder={tr(compactLayout() ? "common.search" : "skills.groups.search")}
         accessibilityLabel="skills-groups-search-input"
-        style={{ flex: 1, minWidth: 160, ...(libraryTouchStyle() ?? {}) }}
+        style={{ flex: 1, minWidth: compactLayout() ? 120 : 160, ...(libraryTouchStyle() ?? {}) }}
         onChange={value => groupSearch.set(value)}
         onClear={() => groupSearch.set("")}
       />
@@ -1081,7 +1087,7 @@ export function SkillsScene(props: { embedded?: boolean }) {
               leading={viewTabs()}
               primary={primaryActions()}
             />
-            <LibraryFilterBar accessibilityLabel="skills-filter-bar">
+            <LibraryFilterBar inlineFilters accessibilityLabel="skills-filter-bar">
               {filterBarContent()}
             </LibraryFilterBar>
           </>

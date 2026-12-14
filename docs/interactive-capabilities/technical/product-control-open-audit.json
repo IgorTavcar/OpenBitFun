@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
-  "catalogDigest": "d2a6f40340ce0531ca7f61a246c3983a007fb5c4156f46d1a1e92c7656e8b421",
+  "catalogDigest": "df20a57d82a097d2c04e57f7dc852bab3ca549193062159a12d9d30e9c413875",
   "count": 150,
   "reasonCounts": {
     "externalAuth": 3,
@@ -62,6 +62,7 @@
         "command:copy_session",
         "command:fork_session",
         "command:export_session_transcript",
+        "command:render_session_markdown",
         "command:archive_all_sessions",
         "command:get_session_lineage",
         "command:mark_session_seen"
@@ -2549,11 +2550,11 @@
     {
       "capabilityId": "setting.data.usage",
       "itemId": "time-range",
-      "titleZh": "按最近 24 小时、今天、本周、本月（默认）或全部时间切换统计窗口",
-      "titleEn": "Switch the time window among Last 24 Hours, Today, This Week, This Month (default), or All Time",
+      "titleZh": "切换用量统计的时间范围",
+      "titleEn": "Change the usage time range",
       "reasonCode": "unstructuredInteraction",
-      "reasonZh": "“按最近 24 小时、今天、本周、本月（默认）或全部时间切换统计窗口”用于在面板中交互切换不同时间维度的图表；智能体会为你打开调用统计页。",
-      "reasonEn": "“Switch the time window among Last 24 Hours, Today, This Week, This Month (default), or All Time” lets you interactively slice charts and rankings across time windows; the Agent opens Call Statistics for you.",
+      "reasonZh": "智能体会打开「活动与用量」，由你在下拉菜单中切换用量统计的时间范围。",
+      "reasonEn": "Use “Change the usage time range” after the agent opens Activity & usage to select the dates you want to inspect.",
       "presentationTarget": {
         "kind": "settings",
         "pageId": "data.usage"
@@ -2566,11 +2567,11 @@
     {
       "capabilityId": "setting.data.usage",
       "itemId": "granularity",
-      "titleZh": "随时间范围自动适配小时级或天级趋势柱状图粒度",
-      "titleEn": "Automatically match hourly or daily trend granularity to the selected time range",
+      "titleZh": "按时间范围查看用量趋势",
+      "titleEn": "View usage trends by time range",
       "reasonCode": "unstructuredInteraction",
-      "reasonZh": "“随时间范围自动适配小时级或天级趋势柱状图粒度”随你在调用统计页所选的时间跨度联动更新；智能体会打开调用统计页供你浏览。",
-      "reasonEn": "“Automatically match hourly or daily trend granularity to the selected time range” updates automatically alongside your chosen time range in the Call Statistics view; the Agent opens the page for you.",
+      "reasonZh": "智能体会打开「活动与用量」，由你按时间范围查看用量趋势，图表会随选择更新。",
+      "reasonEn": "“View usage trends by time range” shows a chart that changes with the dates you select after the agent opens Activity & usage.",
       "presentationTarget": {
         "kind": "settings",
         "pageId": "data.usage"
@@ -2583,28 +2584,29 @@
     {
       "capabilityId": "setting.data.usage",
       "itemId": "distribution",
-      "titleZh": "切换“按模型”与“按服务商”分布排行，并在详情查看按请求端点明细",
-      "titleEn": "Compare usage across Model and Provider tabs and inspect per-endpoint details",
+      "titleZh": "按模型或分组比较用量",
+      "titleEn": "Compare usage by model or group",
       "reasonCode": "unstructuredInteraction",
-      "reasonZh": "“切换“按模型”与“按服务商”分布排行，并在详情查看按请求端点明细”支持在多个统计维度间切换并查看占比条，智能体会为你打开调用统计页。",
-      "reasonEn": "“Compare usage across Model and Provider tabs and inspect per-endpoint details” supports interactive tab switching and proportion inspection; the Agent opens Call Statistics for you.",
+      "reasonZh": "智能体会打开「活动与用量」，由你在「用量分布」中按模型或分组比较用量。",
+      "reasonEn": "With “Compare usage by model or group”, you choose a grouping after the agent opens Activity & usage.",
       "presentationTarget": {
         "kind": "settings",
         "pageId": "data.usage"
       },
       "evidence": [
         "source:src/nsh-ui/src/locales/zh-CN.ts#\"settings.usage.byModel\"",
+        "source:src/nsh-ui/src/locales/zh-CN.ts#\"settings.usage.byGroup\"",
         "source:src/nsh-ui/src/locales/zh-CN.ts#\"settings.usage.byEndpoint\""
       ]
     },
     {
       "capabilityId": "setting.data.usage",
       "itemId": "filter",
-      "titleZh": "输入关键词筛选模型、服务商或请求端点的调用明细",
-      "titleEn": "Filter model, provider, or endpoint usage rows by search keyword",
+      "titleZh": "搜索模型或分组",
+      "titleEn": "Search models or groups",
       "reasonCode": "unstructuredInteraction",
-      "reasonZh": "“输入关键词筛选模型、服务商或请求端点的调用明细”适合在可视化列表中边搜边对比数据，智能体会为你打开调用统计页。",
-      "reasonEn": "“Filter model, provider, or endpoint usage rows by search keyword” is designed for interactive filtering inside the usage table; the Agent opens Call Statistics for you.",
+      "reasonZh": "智能体会打开「活动与用量」，由你在「用量分布」的长列表中搜索模型或分组。",
+      "reasonEn": "The agent opens Activity & usage. Type a keyword in “Search models or groups” to find the rows to compare.",
       "presentationTarget": {
         "kind": "settings",
         "pageId": "data.usage"
@@ -2619,8 +2621,8 @@
       "titleZh": "通过堆叠柱状图查看输入与输出 Token 随时间的变化趋势",
       "titleEn": "Track Input and Output token volume over time in the stacked bar chart",
       "reasonCode": "unstructuredInteraction",
-      "reasonZh": "“通过堆叠柱状图查看输入与输出 Token 随时间的变化趋势”需要结合柱状图悬停提示查看各时段波动，智能体会打开调用统计页由你浏览。",
-      "reasonEn": "“Track Input and Output token volume over time in the stacked bar chart” is best explored visually with bar hover tooltips; the Agent opens Call Statistics for you.",
+      "reasonZh": "“通过堆叠柱状图查看输入与输出 Token 随时间的变化趋势”需要结合柱状图悬停提示查看各时段波动，智能体会打开「活动与用量」由你浏览。",
+      "reasonEn": "“Track Input and Output token volume over time in the stacked bar chart” is best explored visually with bar hover tooltips; the Agent opens Activity & usage for you.",
       "presentationTarget": {
         "kind": "settings",
         "pageId": "data.usage"

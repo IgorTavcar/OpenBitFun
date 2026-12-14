@@ -19,9 +19,10 @@ impl ProductLoadedDeferredToolSpecs {
             .collect::<std::collections::HashSet<_>>();
         let mut loaded_by_name = BTreeMap::new();
         for message in messages {
-            if let Some(observation) = get_tool_spec_load_observation(message) {
+            let observations = get_tool_spec_load_observations(message);
+            if !observations.is_empty() {
                 for spec in collect_loaded_deferred_tool_specs(
-                    &[observation],
+                    &observations,
                     deferred_tools,
                     crate::agentic::tools::registry::GET_TOOL_SPEC_TOOL_NAME,
                 ) {
@@ -89,24 +90,46 @@ pub(crate) fn collect_product_loaded_deferred_tool_specs(
     ProductLoadedDeferredToolSpecs::from_messages(messages, deferred_tools).into_loaded_specs()
 }
 
-fn get_tool_spec_load_observation(message: &Message) -> Option<GetToolSpecLoadObservation<'_>> {
+fn get_tool_spec_load_observations(message: &Message) -> Vec<GetToolSpecLoadObservation<'_>> {
     let MessageContent::ToolResult {
         tool_name,
         result,
-        is_error,
+        is_error: false,
         ..
     } = &message.content
     else {
-        return None;
+        return Vec::new();
     };
+    if tool_name != crate::agentic::tools::registry::GET_TOOL_SPEC_TOOL_NAME {
+        return Vec::new();
+    }
 
-    Some(GetToolSpecLoadObservation {
-        spec_fingerprint: result.get("spec_fingerprint").and_then(|v| v.as_str()),
-        tool_name,
-        loaded_tool_name: result.get("tool_name").and_then(|v| v.as_str()),
-        catalog_generation: result.get("catalog_generation").and_then(|v| v.as_u64()),
-        is_error: *is_error,
-    })
+    let batch = result.get("results");
+    let items = match batch {
+        Some(value) => value.as_array().map(Vec::as_slice).unwrap_or_default(),
+        None => std::slice::from_ref(result),
+    };
+    items
+        .iter()
+        .filter(|item| {
+            // A hint must not outlive the full definition after context compression.
+            // Historical single results only guaranteed a name and generation.
+            batch.is_none()
+                || (item["status"] == "loaded"
+                    && item["description"].is_string()
+                    && item["input_schema"].is_object()
+                    && item["spec_fingerprint"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty()))
+        })
+        .map(|item| GetToolSpecLoadObservation {
+            spec_fingerprint: item["spec_fingerprint"].as_str(),
+            tool_name,
+            loaded_tool_name: item["tool_name"].as_str(),
+            catalog_generation: item["catalog_generation"].as_u64(),
+            is_error: false,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -227,6 +250,92 @@ mod tests {
                 )
                 .expect("a fresh spec should remain valid after compaction");
             }
+        }
+    }
+
+    #[test]
+    fn batch_receipts_require_retained_definitions_and_preserve_message_order() {
+        let tools = vec!["Cron".into(), "WebFetch".into(), "Read".into()];
+        let message = |result, is_error| {
+            Message::tool_result(ToolResult {
+                tool_id: "batch".into(),
+                tool_name: GET_TOOL_SPEC_TOOL_NAME.into(),
+                effective_tool_name: None,
+                result,
+                result_for_assistant: None,
+                is_error,
+                duration_ms: None,
+                image_attachments: None,
+            })
+        };
+        let item = |name: &str, status: &str| {
+            json!({
+                "tool_name": name, "status": status, "description": "test", "input_schema": {"type": "object"},
+                "catalog_generation": 42, "spec_fingerprint": "new",
+            })
+        };
+        let data = json!({"results": [
+            item("Cron", "loaded"), item("WebFetch", "loaded"), item("Hidden", "loaded"),
+            {"tool_name": "Read", "status": "loaded", "catalog_generation": 42, "spec_fingerprint": "partial"}
+        ]});
+        let batch = message(data.clone(), false);
+        let hints = message(
+            json!({"results": [
+                item("Cron", "already_loaded"), item("WebFetch", "already_available"),
+                item("Read", "unavailable"), item("Read", "deferred_by_budget"), item("Read", "error")
+            ]}),
+            false,
+        );
+        let legacy = message(
+            json!({"tool_name": "Cron", "catalog_generation": 41}),
+            false,
+        );
+        let collect =
+            |messages: &[Message]| collect_product_loaded_deferred_tool_specs(messages, &tools);
+        assert!(collect(&[message(data, true), hints.clone()]).is_empty());
+        let loaded = collect(&[legacy.clone(), batch.clone(), hints.clone()]);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].tool_name, "Cron");
+        assert_eq!(loaded[1].tool_name, "WebFetch");
+        assert!(loaded
+            .iter()
+            .all(|spec| spec.spec_fingerprint.as_deref() == Some("new")));
+        assert_eq!(collect(&[batch.clone(), legacy])[0].catalog_generation, 41);
+
+        let history = vec![
+            Message::user("Check tools".into()),
+            Message::assistant_with_tools(
+                String::new(),
+                vec![ToolCall {
+                    tool_id: "batch".into(),
+                    tool_name: GET_TOOL_SPEC_TOOL_NAME.into(),
+                    arguments: json!({"tool_names": ["Cron", "WebFetch"]}),
+                    raw_arguments: None,
+                    is_error: false,
+                    parse_error: None,
+                    recovered_from_truncation: false,
+                    repair_kind: Default::default(),
+                }],
+            ),
+            batch,
+        ];
+        let compressor = ContextCompressor::new();
+        for (recent_tokens, count) in [(0, 0), (10_000, 2)] {
+            let plan = compressor
+                .plan_compression("session", &history, 128_000, recent_tokens)
+                .unwrap()
+                .unwrap();
+            let mut compressed = compressor
+                .compress_plan_with_contract(
+                    "session",
+                    plan,
+                    None,
+                    "Cron and WebFetch were loaded.".into(),
+                )
+                .unwrap()
+                .messages;
+            compressed.push(hints.clone());
+            assert_eq!(collect(&compressed).len(), count);
         }
     }
 

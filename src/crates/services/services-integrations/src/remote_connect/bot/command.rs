@@ -4,7 +4,7 @@ pub enum BotCommand {
     /// Show welcome (unpaired) or main menu (paired).  Triggered by
     /// `/start`, `/menu`, `/m`, `菜单`, or `0` at the top level.
     Menu,
-    /// Show settings sub-menu.
+    /// Legacy settings commands and buttons return to the main menu.
     Settings,
     /// Show help text.
     Help,
@@ -69,7 +69,7 @@ pub fn parse_command(text: &str) -> BotCommand {
     }
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
-        // Top-level navigation / settings.
+        // Top-level navigation.
         "/start" | "/menu" | "/m" | "菜单" => return BotCommand::Menu,
         "/settings" | "/s" | "设置" => return BotCommand::Settings,
         "/help" | "/?" | "/h" | "帮助" | "？" => return BotCommand::Help,

@@ -178,7 +178,7 @@ node scripts/diagnostics/export-communications-matrix.mjs --output /tmp/openbitf
 | --- | --- | --- |
 | BOT-01 | 正常配置、错误凭据、缺平台权限、连接失效 | 正确连接或具体配置错误；没有永久假在线 |
 | BOT-02 | 正确/错误/过期配对码，其他聊天对象使用配对码 | 绑定范围和配对有效期可验证；未授权聊天不能控制会话 |
-| BOT-03 | menu/help/settings、中文/数字/全角输入、返回和翻页 | 数字选择与当前 PendingAction 对应，不误作消息或配对 |
+| BOT-03 | 打开 `/menu`，用第 6 项切换模式、第 7 项查看帮助，测试旧 `/settings`、中文/数字/全角输入、返回和翻页 | 主菜单无“设置”，旧命令返回主菜单。数字选择与当前 PendingAction 对应，不误作消息或配对 |
 | BOT-04 | workspace/assistant 切换及创建/恢复会话 | 使用共享会话 owner；SSH 工作区保留 connection identity |
 | BOT-05 | 切换模型、专业/助理模式、verbose/concise | 已支持选项生效；不支持的产品模式有明确说明 |
 | BOT-06 | 普通文本、长中文、Markdown、图片及生成文件返回 | 按 provider 上限分块，顺序完整；文件摘要正确，无静默截尾 |

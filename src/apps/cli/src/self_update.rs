@@ -750,14 +750,37 @@ fn platform_asset(manifest: &CliBinariesManifest, platform: PlatformSpec) -> Res
 
 fn build_client() -> Result<Client> {
     openbitfun_services_core::tls_provider::ensure_ring_crypto_provider();
-    Client::builder()
-        .connect_timeout(Duration::from_secs(8))
-        // Deliberately no `.timeout()`: a whole-request ceiling turns "slow" into
-        // "impossible" for any archive larger than ceiling x link speed. Stalls
-        // are caught by READ_TIMEOUT plus the throughput floor below.
-        .read_timeout(READ_TIMEOUT)
-        .build()
-        .context("build CLI updater HTTP client")
+    let make_builder = || {
+        Client::builder()
+            .connect_timeout(Duration::from_secs(8))
+            // Deliberately no `.timeout()`: a whole-request ceiling turns "slow" into
+            // "impossible" for any archive larger than ceiling x link speed. Stalls
+            // are caught by READ_TIMEOUT plus the throughput floor below.
+            .read_timeout(READ_TIMEOUT)
+    };
+    match make_builder().build() {
+        Ok(client) => Ok(client),
+        Err(error)
+            if error.is_builder()
+                && openbitfun_services_core::tls_provider::is_platform_verifier_init_error(
+                    &error,
+                ) =>
+        {
+            tracing::warn!(
+                "System CA certificates unavailable ({error}); falling back to bundled webpki roots for CLI updater client"
+            );
+            make_builder()
+                .tls_backend_preconfigured(
+                    openbitfun_services_core::tls_provider::bundled_tls_client_config(&[
+                        b"h2",
+                        b"http/1.1",
+                    ]),
+                )
+                .build()
+                .context("build CLI updater HTTP client")
+        }
+        Err(error) => Err(error).context("build CLI updater HTTP client"),
+    }
 }
 
 /// Bytes a source delivers inside [`PROBE_WINDOW`], i.e. its throughput.

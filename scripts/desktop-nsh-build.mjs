@@ -82,8 +82,8 @@ export async function runDesktopNshBuild(options = {}) {
 
   const runnerTask = () =>
     timed('runner', async () => {
-      await buildDesktopCargo({ runner: true, profile, target, devServer, env });
-      stageRunnerBinary({ profileDir, target, env });
+      const result = await buildDesktopCargo({ runner: true, profile, target, devServer, env });
+      stageRunnerBinary({ profileDir, target, env, src: result?.executables?.get('openbitfun-nsh') });
     });
 
   if (parallelCargo) {

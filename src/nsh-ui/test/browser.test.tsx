@@ -594,6 +594,64 @@ test("Settings shows the user's own Chrome and connects through the browser's co
   await app.waitUntil(() => app.texts().includes("Not connected"));
 });
 
+test("Settings keeps manual browser selection available when the device cannot resolve its default", async () => {
+  const backend = createBackend();
+  const base = backend.handlers["openbitfun.invoke"];
+  backend.handlers["openbitfun.invoke"] = data => {
+    const { action } = data as { action: string };
+    if (action === "browser_control_get_status") {
+      if (!backend.settingsWrites.some(write => write.path === "ai.browser_control_preferred_browser" && write.value === "chrome")) {
+        return { ok: false, error: "browser_control_get_status failed: [BROWSER_DEFAULT_UNSUPPORTED] Could not read the default browser" };
+      }
+      return { ok: true, value: { cdpAvailable: false, browserKind: "chrome", defaultCdpSupported: true } };
+    }
+    return base(data);
+  };
+  const host = fleetObpHost(backend, { fleet: { protocol: 1, cursorState: {}, deviceId: "dev-a" }, navigator: settingsFleet() });
+  const app = await open(DEVICE_SETTINGS, { ...DESKTOP, host: { handlers: host.handlers } });
+  await app.press("nav-settings-page-desktop-control");
+  await app.waitUntil(() => app.shows("external-browser-retry") || app.shows("external-browser-unsupported"));
+  expect(app.enabled("preferred-browser")).toBe(true);
+  expect(app.texts().join(" ")).toContain("Choose an installed browser above.");
+  await app.press("preferred-browser");
+  await app.press("preferred-browser-chrome");
+  await app.waitFor("external-browser-state");
+  expect(app.enabled("external-browser-connect")).toBe(true);
+});
+
+test("Settings refreshes the browser and clears old setup instructions after saving a different preference", async () => {
+  const backend = createBackend();
+  const base = backend.handlers["openbitfun.invoke"];
+  const statusReads: string[] = [];
+  backend.handlers["openbitfun.invoke"] = data => {
+    const { action } = data as { action: string };
+    if (action === "browser_control_get_status") {
+      const browserKind = backend.settingsWrites.some(write => write.path === "ai.browser_control_preferred_browser"
+        && write.value === "chrome") ? "chrome" : "edge";
+      statusReads.push(browserKind);
+      return { ok: true, value: { cdpAvailable: false, browserKind, defaultCdpSupported: true } };
+    }
+    if (action === "browser_control_enable_default_cdp") {
+      return { ok: true, value: { success: false, status: "requires_user_profile_setup",
+        browserKind: "edge", setupUrl: "edge://inspect/#remote-debugging" } };
+    }
+    return base(data);
+  };
+  const host = fleetObpHost(backend, { fleet: { protocol: 1, cursorState: {}, deviceId: "dev-a" }, navigator: settingsFleet() });
+  const app = await open(DEVICE_SETTINGS, { ...DESKTOP, host: { handlers: host.handlers } });
+  await app.press("nav-settings-page-desktop-control");
+  await app.waitFor("external-browser-state");
+  await app.press("external-browser-connect");
+  await app.waitFor("external-browser-copy-setup");
+  await app.press("preferred-browser");
+  expect(app.enabled("preferred-browser-edge")).toBe(false);
+  await app.press("preferred-browser-chrome");
+  await app.waitUntil(() => statusReads.includes("chrome"));
+  await app.waitFor("external-browser-state");
+  expect(app.shows("external-browser-copy-setup")).toBe(false);
+  expect(app.texts().join(" ")).not.toContain("edge://");
+});
+
 test("over the fleet, a browser's live view asks the device that runs the session", async () => {
   const { backend, captures } = liveViewBackend(() => ({
     status: "snapshot",

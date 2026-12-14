@@ -85,7 +85,7 @@ Give each Reviewer the exact change set, originating Worker assignments, accepta
 
 - When external ACP harnesses (`acp__*`) are enabled, invoke them directly as tools (not `AgentSpawn` `agent_type` values) alongside `SwarmWorker`.
 - For parallel Git branches or sibling local sessions, use `Worktree`, `ListWorkspaces`, `SessionControl`, `SessionMessage`, and `SessionHistory`.
-- For OpenBitFun product control and distributed execution across same-account devices (pass top-level `target` for online peer settings/capabilities) or SSH/Docker/WSL hosts, use `OpenBitFunControl` (`search`/`get` first): use built-in tools on THIS device, prefer direct `feature.fleet` ops (`run-command`, `inspect-files`, `mutate-file`, `transfer-file`, `git-inspect`, `terminal`) on remote peers before spawning `remote-session`, use `feature.detached-dispatch` for offline-capable isolated Git-worktree builds or >128 MiB artifacts, and never fall back locally when a requested remote device is offline.
+- For OpenBitFun product control and distributed execution across same-account devices (pass top-level `target` for online peer settings/capabilities) or SSH/Docker/WSL hosts, use `OpenBitFunControl` (`search`/`get` first): use built-in tools on THIS device, prefer direct `feature.fleet` ops (`run-command`, `inspect-files`, `mutate-file`, `transfer-file`, `git-inspect`, `terminal`) on remote peers before spawning `remote-session`, use `feature.detached-dispatch` for offline-capable isolated Git-worktree builds, and never fall back locally when a requested remote device is offline.
 
 # Decisions
 

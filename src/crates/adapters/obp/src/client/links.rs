@@ -94,6 +94,16 @@ pub enum LinkState {
     Closed,
 }
 
+/// Snapshot of a link's live state and connection generation (incremented each
+/// time a fresh underlying OBP connection is adopted).
+#[cfg_attr(not(feature = "fleet"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinkStateSnapshot {
+    pub state: LinkState,
+    pub error: Option<String>,
+    pub generation: u64,
+}
+
 /// What a link carries: fleet events only, or the peer's whole stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkInterest {
@@ -405,6 +415,7 @@ struct LinkShared {
     caller: Mutex<Option<LinkCaller>>,
     hello: Mutex<Value>,
     state: Mutex<(LinkState, Option<String>)>,
+    state_tx: watch::Sender<LinkStateSnapshot>,
     closing: watch::Sender<bool>,
     holds: Mutex<Holds>,
     interest: watch::Sender<LinkInterest>,
@@ -447,7 +458,23 @@ impl LinkShared {
     }
 
     fn set_state(&self, state: LinkState, error: Option<String>) {
-        *lock(&self.state) = (state, error);
+        *lock(&self.state) = (state.clone(), error.clone());
+        self.state_tx.send_modify(|snapshot| {
+            snapshot.state = state;
+            snapshot.error = error;
+        });
+        self.arrived.notify_waiters();
+        self.arrivals
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    fn set_connected_adopted(&self) {
+        *lock(&self.state) = (LinkState::Connected, None);
+        self.state_tx.send_modify(|snapshot| {
+            snapshot.state = LinkState::Connected;
+            snapshot.error = None;
+            snapshot.generation = snapshot.generation.wrapping_add(1);
+        });
         self.arrived.notify_waiters();
         self.arrivals
             .send_modify(|count| *count = count.wrapping_add(1));
@@ -522,7 +549,7 @@ impl LinkShared {
             caller: connection.caller(),
             in_flight: Arc::new(InFlight::default()),
         });
-        self.set_state(LinkState::Connected, None);
+        self.set_connected_adopted();
     }
 
     fn push(&self, event: MeshObpEvent) {
@@ -961,6 +988,12 @@ impl PeerLinks {
             caller: Mutex::new(None),
             hello: Mutex::new(Value::Null),
             state: Mutex::new((LinkState::Connected, None)),
+            state_tx: watch::channel(LinkStateSnapshot {
+                state: LinkState::Connected,
+                error: None,
+                generation: 0,
+            })
+            .0,
             closing: watch::channel(false).0,
             holds: Mutex::new(holds),
             interest: watch::channel(interest).0,
@@ -1070,6 +1103,25 @@ impl PeerLinks {
     pub async fn state_of(&self, device_id: &str) -> Option<(LinkState, Option<String>)> {
         let links = self.links.lock().await;
         links.get(device_id).map(|link| link.shared.state())
+    }
+
+    /// Subscribe to state and connection-generation transitions of the link to `device_id`.
+    #[cfg(feature = "fleet")]
+    pub(crate) async fn subscribe_state(
+        &self,
+        device_id: &str,
+    ) -> Option<watch::Receiver<LinkStateSnapshot>> {
+        let links = self.links.lock().await;
+        links
+            .get(device_id)
+            .map(|link| link.shared.state_tx.subscribe())
+    }
+
+    /// The current [`PeerLinkInfo`] of an open link to `device_id`.
+    #[cfg(feature = "fleet")]
+    pub(crate) async fn info_of(&self, device_id: &str) -> Option<PeerLinkInfo> {
+        let links = self.links.lock().await;
+        links.get(device_id).map(|link| self.info(&link.shared))
     }
 
     /// Bumped whenever any link takes an event or changes state.
@@ -1327,6 +1379,12 @@ mod tests {
             caller: Mutex::new(None),
             hello: Mutex::new(Value::Null),
             state: Mutex::new((LinkState::Connected, None)),
+            state_tx: watch::channel(LinkStateSnapshot {
+                state: LinkState::Connected,
+                error: None,
+                generation: 1,
+            })
+            .0,
             closing: watch::channel(false).0,
             holds: Mutex::new(Holds {
                 index: true,

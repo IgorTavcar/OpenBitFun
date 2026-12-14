@@ -237,6 +237,9 @@ import { ProgressBar } from "../ui/ProgressBar";
 import { RemoteWorkspaceStatusBanner } from "../ui/RemoteWorkspaceStatusBanner";
 import {
   createSceneWidth,
+  DocumentTabSurface,
+  documentTabStyle,
+  toolBarStyle,
   StackBackButton,
   WORKBENCH_TOUCH_MIN,
 } from "../ui/workbenchLayout";
@@ -617,7 +620,7 @@ function fileIconForPath(path: string, isDir: boolean, isExpanded: boolean): Ico
 }
 
 function fileIconColor(_path: string, isDir: boolean, selected: boolean): string {
-  if (selected) return palette().accent;
+  if (selected) return palette().text;
   return isDir ? palette().textSecondary : palette().textMuted;
 }
 
@@ -956,44 +959,6 @@ function decorationColor(letter: string | undefined): string {
   return palette().textSecondary;
 }
 
-/** Calm centered borderless empty prompt (never a lonely boxed wireframe card). */
-function QuietEmptyPrompt(props: { icon: IconName; title: string; subtitle?: string }) {
-  return (
-    <View
-      style={{
-        alignItems: "center",
-        justifyContent: "center",
-        gap: space.sm,
-        maxWidth: 340,
-      }}
-    >
-      <View style={{ marginBottom: space.xs }}>
-        <Icon name={props.icon} size={28} color={palette().textMuted} />
-      </View>
-      <Text
-        style={{
-          ...textStyle("sectionTitle", { color: palette().text }),
-          textAlign: "center",
-        }}
-      >
-        {props.title}
-      </Text>
-      <If when={props.subtitle ?? ""}>
-        {sub => (
-          <Text
-            style={{
-              ...textStyle("caption", { color: palette().textSecondary }),
-              textAlign: "center",
-            }}
-          >
-            {sub()}
-          </Text>
-        )}
-      </If>
-    </View>
-  );
-}
-
 function PendingEditBar() {
   return (
     <If when={pendingEdit()}>
@@ -1090,7 +1055,7 @@ function PendingEditBar() {
 }
 
 function InlineSearchModeToggle() {
-  return <TabGroup size="sm" value={searchMode()}
+  return <TabGroup size="sm" wrap value={searchMode()}
     items={[
       { value: "name", label: tr("files.searchNames"), testID: "search-mode-name" },
       { value: "content", label: tr("files.searchContents"), testID: "search-mode-content" },
@@ -1507,26 +1472,26 @@ function renderExplorerRow(
       onLongPress={contextTrigger.onLongPress}
       style={{
         position: "relative",
-        height: touch ? WORKBENCH_TOUCH_MIN : 26,
-        minHeight: touch ? WORKBENCH_TOUCH_MIN : 26,
+        minHeight: touch ? WORKBENCH_TOUCH_MIN : layout.navItemHeight,
         flexDirection: "row",
         alignItems: "center",
         gap: space.xs,
         paddingLeft: explorerIndentLeft(entry.depth),
         paddingRight: touch ? space.xs : space.sm,
         paddingVertical: 0,
-        borderRadius: radii.xs,
+        borderRadius: radii.md,
         borderCurve: "continuous",
-        backgroundColor: hovered() === entry.id || selectedPath() === entry.id ? palette().accentSoft : "transparent",
+        backgroundColor: hovered() === entry.id ? palette().accentSoft
+          : selectedPath() === entry.id ? palette().panelHover : "transparent",
         cursor: entry.disabled ? "default" : "pointer",
         userSelect: "none",
         ...paintTransition(MOTION_DURATION.fast),
       }}
       hoverStyle={touchAwareHoverStyle({
-        backgroundColor:
-          hovered() === entry.id || selectedPath() === entry.id ? palette().accentSoft : palette().panelHover,
+        backgroundColor: hovered() === entry.id ? palette().accentSoft
+          : selectedPath() === entry.id ? palette().panelHover : palette().surfaceSubtle,
       })}
-      activeStyle={{ backgroundColor: palette().accentSoft }}
+      activeStyle={{ backgroundColor: palette().panelHover }}
     >
       <If when={guideLevels.length > 0}>
         <Each of={guideLevels} key={level => level}>
@@ -1717,40 +1682,15 @@ function FileTree(props: {
         flexShrink: props.stacked ? 1 : 0,
         overflow: "hidden",
         flexDirection: "column",
-        borderRightWidth: 0,
-        borderBottomWidth: 0,
-        borderColor: palette().borderSubtle,
-        backgroundColor: props.stacked ? palette().canvas : palette().canvasSubtle,
+        backgroundColor: palette().canvas,
       }}
     >
-      {/* Explorer header: compact 2-row rhythm (title + actions, then search + mode toggle) */}
-      <View
-        style={{
-          paddingHorizontal: props.stacked ? space.md : space.sm + 2,
-          paddingVertical: space.xs + 2,
-          gap: space.xs + 2,
-          borderBottomWidth: 1,
-          borderColor: palette().borderSubtle,
-          backgroundColor: props.stacked ? palette().canvas : palette().canvasSubtle,
-        }}
-      >
-        {/* Row 1: Explorer label + quiet tabular item count + New / Refresh / More */}
-        <View
-          style={{
-            minHeight: compactLayout() ? WORKBENCH_TOUCH_MIN : 24,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: space.xs,
-            minWidth: 0,
-          }}
-        >
+      <View style={{ paddingHorizontal: space.md, paddingBottom: compactLayout() ? space.xs : space.sm, gap: compactLayout() ? 0 : space.xs }}>
+        <View style={{ ...toolBarStyle(), paddingHorizontal: 0 }}>
           <Text
             style={{
-              ...textStyle("caption", {
-                color: props.compact ? palette().textSecondary : palette().text,
-              }),
-              fontWeight: "600",
-              flexShrink: 0,
+              ...textStyle("label"),
+              fontWeight: "600", flexShrink: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis",
             }}
           >
             {tr("files.explorer")}
@@ -1812,8 +1752,8 @@ function FileTree(props: {
           </View>
         </View>
 
-        {/* Row 2: Compact search field + inline Names/Contents mode switcher */}
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.xs }}>
+        <View style={{ flexDirection: props.stacked ? "row" : "column", flexWrap: props.stacked ? "wrap" : "nowrap",
+          alignItems: props.stacked ? "center" : "stretch", gap: space.sm }}>
           <InputBox
             size="sm"
             leadingIcon="search"
@@ -1826,7 +1766,8 @@ function FileTree(props: {
                 : tr("files.searchPlaceholder")
             }
             accessibilityLabel="file-search"
-            style={{ flex: 1, minWidth: 120 }}
+            surface="filter"
+            style={{ flex: props.stacked ? 1 : undefined, minWidth: 120 }}
             onChange={setFileSearchQuery}
             onSubmit={() => void runFileSearch()}
           />
@@ -2000,7 +1941,7 @@ function FileTree(props: {
                 paddingHorizontal: 0,
                 minHeight: 0,
               }}
-              listStyle={{ padding: space.xs, gap: 1 }}
+              listStyle={{ padding: space.sm, gap: layout.navItemGap }}
               style={{ flex: 1, minHeight: 0 }}
               onExpandedChange={event => {
                 const next = new Set(event.expanded);
@@ -2214,23 +2155,14 @@ function OpenFileTabChip(props: {
       style={{
         boxSizing: "border-box",
         position: "relative",
-        flexDirection: "row",
-        alignItems: "center",
-        flexShrink: 0,
-        gap: space.xs,
-        paddingLeft: space.sm + 2,
-        paddingRight: space.xs,
-        height: compactLayout() ? WORKBENCH_TOUCH_MIN : 28,
-        borderRadius: radii.pill,
-        borderCurve: "continuous",
-        backgroundColor: active() ? palette().panelHover : "transparent",
-        userSelect: "none",
+        ...documentTabStyle(active()),
         ...pressTransition(MOTION_DURATION.fast),
       }}
       hoverStyle={touchAwareHoverStyle({
         backgroundColor: active() ? palette().panelHover : palette().surfaceSubtle,
       })}
     >
+      <DocumentTabSurface active={active()} testID="file-tab-surface" />
       <View
         role="tab"
         tooltip={compactLayout() ? undefined : <TooltipBubble text={relativeDisplayPath(props.path, activeWorkspaceRoot())} />}
@@ -2244,7 +2176,9 @@ function OpenFileTabChip(props: {
           flexDirection: "row",
           alignItems: "center",
           gap: space.xs,
-          height: "100%",
+          height: compactLayout() ? layout.touchTarget : "100%",
+          minWidth: compactLayout() ? layout.touchTarget : undefined,
+          paddingLeft: compactLayout() ? space.md : 0,
           // The cap sits on the row: a label's own maxWidth does not bound the
           // tab's size inside the horizontal scroll, which leaves blank space.
           // 20 = icon, gap and padding; the unsaved dot adds its own 10.
@@ -2290,8 +2224,8 @@ function OpenFileTabChip(props: {
       </View>
       <View
         style={{
-          width: 20,
-          height: 20,
+          width: compactLayout() ? layout.touchTarget : 20,
+          height: compactLayout() ? layout.touchTarget : 20,
           alignItems: "center",
           justifyContent: "center",
           flexShrink: 0,
@@ -2303,7 +2237,7 @@ function OpenFileTabChip(props: {
         <IconButton
           icon="close"
           size="xs"
-          boxSize={20}
+          boxSize={compactLayout() ? layout.touchTarget : 20}
           iconSize={11}
           shape="circle"
           tooltip={compactLayout() ? undefined : tr("files.closeTab")}
@@ -2321,22 +2255,7 @@ function OpenFileTabStrip(props: { compact?: boolean }) {
   return (
     <If
       when={openFilePaths().length > 0}
-      else={
-        <Text
-          accessibilityLabel={tr("files.selectToPreview")}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            alignSelf: "center",
-            paddingHorizontal: space.xs,
-            ...textStyle("caption", { color: palette().textMuted }),
-            numberOfLines: 1,
-            textOverflow: "ellipsis",
-          }}
-        >
-          {tr("pane.files.choose")}
-        </Text>
-      }
+      else={<View style={{ flex: 1 }} />}
     >
       <Scroll
         smoothWheel
@@ -3197,10 +3116,10 @@ function PreviewBody(props: { compact?: boolean }) {
             overflow: "hidden",
           }}
         >
-          <QuietEmptyPrompt
+          <EmptyStateCard
             icon="file-code"
             title={tr("pane.files.choose")}
-            subtitle={undefined}
+            accessibilityLabel={tr("files.selectToPreview")}
           />
         </View>
       }
@@ -3230,7 +3149,7 @@ function PreviewBody(props: { compact?: boolean }) {
                     justifyContent: "center",
                   }}
                 >
-                  <QuietEmptyPrompt
+                  <EmptyStateCard
                     icon="git-branch"
                     title={tr("files.noDiffOutput")}
                     subtitle={
@@ -3395,7 +3314,7 @@ function PreviewBody(props: { compact?: boolean }) {
                   <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.xxl }}>
                     <If when={htmlGatewayError()} else={<Spinner size={16} />}>
                       {error => (
-                        <QuietEmptyPrompt
+                        <EmptyStateCard
                           icon="file"
                           title={file().name}
                           subtitle={localizeHostError(error())}
@@ -3441,7 +3360,7 @@ function PreviewBody(props: { compact?: boolean }) {
                     justifyContent: "center",
                   }}
                 >
-                  <QuietEmptyPrompt
+                  <EmptyStateCard
                     icon="file-text"
                     title={file().name}
                     subtitle={pdfPreviewSupported() ? tr("doc.pdfUnavailable") : tr("doc.pdfElsewhere")}
@@ -3513,7 +3432,7 @@ function PreviewBody(props: { compact?: boolean }) {
                 platform.os === "linux" ? "files.mediaUnsupportedLinux" : "files.mediaUnsupported";
               return <View style={{ flex: 1, minHeight: 0, minWidth: 0, justifyContent: "center", padding: props.compact ? space.md : space.xl }}>
                 <If when={!failure()} else={
-                  <QuietEmptyPrompt icon={file().kind === "audio" ? "waveform" : "play"} title={file().name}
+                  <EmptyStateCard icon={file().kind === "audio" ? "waveform" : "play"} title={file().name}
                     subtitle={failure() === "unsupported" ? tr(unsupportedKey) :
                       tr(file().kind === "audio" ? "doc.audioUnavailable" : "doc.videoUnavailable", { name: file().name })} />
                 }>
@@ -3544,7 +3463,7 @@ function PreviewBody(props: { compact?: boolean }) {
                 when={file().content.trim()}
                 else={
                   <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.xxl }}>
-                    <QuietEmptyPrompt icon="file" title={file().name} subtitle={tr("files.documentPreviewEmpty")} />
+                    <EmptyStateCard icon="file" title={file().name} subtitle={tr("files.documentPreviewEmpty")} />
                   </View>
                 }
               >
@@ -3592,7 +3511,7 @@ function PreviewBody(props: { compact?: boolean }) {
                 gap: space.md,
               }}
             >
-              <QuietEmptyPrompt
+              <EmptyStateCard
                 icon="file"
                 title={file().name}
                 subtitle={file().note ? localizeHostError(file().note!) : tr("files.binaryNoPreview")}
@@ -3824,16 +3743,10 @@ function Preview(props: { compact?: boolean; stacked?: boolean; onBack?: () => v
     >
       <View
         style={{
-          height: compactLayout() ? WORKBENCH_TOUCH_MIN : 36,
-          paddingLeft: props.stacked ? 0 : space.xs,
-          paddingRight: space.sm,
-          flexDirection: "row",
+          ...toolBarStyle(),
           alignItems: "stretch",
+          paddingLeft: props.stacked ? 0 : space.xs,
           gap: 0,
-          flexShrink: 0,
-          borderBottomWidth: 1,
-          borderColor: palette().borderSubtle,
-          backgroundColor: palette().canvas,
         }}
       >
         <If
@@ -4125,6 +4038,15 @@ export function FilesScene(props: { compact?: boolean } = {}) {
   const sceneWidth = createSceneWidth();
   /** Stacked (narrow) layout: the preview is pushed over the explorer. */
   const filesStackDetail = signal(false);
+  const backToExplorer = () => {
+    // The stacked tree remounts on Back. Reveal an existing row without
+    // fetching directories or disturbing a search in progress.
+    const path = selectedPath();
+    if (path && !searchQuery().trim() && dirChildren()[dirnameOf(path)]?.some(entry => entry.path === path)) {
+      treeLocateRequest.set(path);
+    }
+    filesStackDetail.set(false);
+  };
   let lastStackedPath: string | null = null;
   const scopeDevice = () => fleetDeviceById(deviceContext());
   const deviceOffline = () => deviceException(scopeDevice()?.state) === "offline";
@@ -4332,7 +4254,7 @@ export function FilesScene(props: { compact?: boolean } = {}) {
             <Preview
               compact={props.compact}
               stacked={true}
-              onBack={() => filesStackDetail.set(false)}
+              onBack={backToExplorer}
             />
           </If>
         </View>

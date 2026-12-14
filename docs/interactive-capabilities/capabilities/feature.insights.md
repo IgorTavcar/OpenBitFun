@@ -53,16 +53,14 @@ Distill your recent conversations, project activity, and model usage into an eng
 
 ## 怎么用 / How to use it
 
-1. 按 ⌘K / Ctrl+K 打开全局搜索，输入「洞察」或「Insights」进入工作洞察页（常看可在外观设置里将其固定到左侧边栏）
-   Press ⌘K / Ctrl+K and search "Insights" to open the Insights scene (or pin it permanently in Appearance → Left sidebar)
-2. 页面会自动检查当前积累的可分析会话范围；选择你想回顾的日期区间与用于撰写报告的模型
-   Pick the date range and model you want to use once OpenBitFun confirms analyzable session activity is available
-3. 点击生成报告（生成途中若想调整范围可随时取消），稍等片刻即可阅读完整分析与改进建议
-   Click Generate (you can cancel anytime if you pick a different range) and read your structured overview, wins, friction points, and tips
-4. 在报告切换器中随时翻阅最新一期或以往保存的历史报告
-   Switch between your latest report and earlier saved reports anytime from the report selector
+1. 打开设置，进入「设备 → 活动与用量 → 会话洞察」。
+   Open Settings → Device → Activity & usage → Insights.
+2. 选择会话范围和分析模型。如当前设备不支持分析，按提示切回接入设备。
+   Select a period and a model. If prompted, switch back to the connected entry device.
+3. 点击「生成报告」，也可以打开已有的报告。
+   Generate a report or open a previous report.
 
-入口 / Entry: 按 ⌘K / Ctrl+K 打开全局搜索 → 输入「洞察」或「Insights」（也可在「设置 → 应用与界面 → 外观 → 左侧导航栏」固定到侧边栏） / Press ⌘K / Ctrl+K → Search "Insights" (or pin Insights to the left sidebar in Settings → Application & Interface → Appearance → Left sidebar) (`⌘K / Ctrl+K`)
+入口 / Entry: 设置 → 设备 → 活动与用量 → 会话洞察 / Settings → Device → Activity & usage → Insights (`⌘K / Ctrl+K`)
 
 ## 智能体可替你做什么 / What an agent can do for you
 

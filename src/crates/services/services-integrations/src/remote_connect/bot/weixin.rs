@@ -797,13 +797,12 @@ impl WeixinProviderClient {
             None => return Err(anyhow!("Media download reference is missing")),
         };
         // Signed URLs, response bodies, and encryption keys stay out of errors/logs.
-        let mut response = crate::reqwest_client_builder()
-            .timeout(Duration::from_secs(120))
-            .build()?
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| anyhow!("Media download request failed"))?;
+        let mut response =
+            crate::build_reqwest_client(|builder| builder.timeout(Duration::from_secs(120)))?
+                .get(url)
+                .send()
+                .await
+                .map_err(|_| anyhow!("Media download request failed"))?;
         if !response.status().is_success() {
             return Err(anyhow!("Media download failed: HTTP {}", response.status()));
         }
@@ -966,9 +965,8 @@ impl WeixinProviderClient {
     }
 
     async fn post_weixin_cdn_upload(&self, cdn_url: &str, ciphertext: &[u8]) -> Result<String> {
-        let client = crate::reqwest_client_builder()
-            .timeout(Duration::from_secs(120))
-            .build()?;
+        let client =
+            crate::build_reqwest_client(|builder| builder.timeout(Duration::from_secs(120)))?;
         let mut last_err: Option<anyhow::Error> = None;
         for attempt in 1..=CDN_UPLOAD_MAX_RETRIES {
             let resp = client

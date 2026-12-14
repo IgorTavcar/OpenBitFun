@@ -53,7 +53,7 @@ import {
 import { Icon, type IconName } from "./icons";
 import { pressTransition, tactileActiveStyle } from "./motion";
 import { sessionIsOnThisMachine } from "./sessionActions";
-import { ASSISTANT_AVATAR_PRESETS, AssistantAvatar, assistantAvatarPreset } from "./studio";
+import { ASSISTANT_AVATAR_PRESETS, AssistantAvatar, assistantAvatarPreset, DEFAULT_ASSISTANT_AVATAR } from "./studio";
 import { openWorkspaceSessionBatch, WorkspaceSessionBatchDialog } from "./workspaceSessionBatch";
 import { FloatingNotice, ModalDialog, pushToast, type DropdownMenuItem } from "./overlays";
 import { Button, focusRingStyle, IconButton, SkeletonBlock, TextField } from "./primitives";
@@ -761,7 +761,9 @@ function WorkspaceIconDialog(): JSX.Element {
             <Each of={ASSISTANT_AVATAR_PRESETS} key={preset => preset}>
               {preset => (
                 <IconTile value={preset()} accessibilityLabel={`workspace-icon-avatar-${preset()}`}>
-                  <AssistantAvatar avatar={preset()} size={space.xxl} />
+                  <If when={preset() === DEFAULT_ASSISTANT_AVATAR} else={<AssistantAvatar avatar={preset()} size={space.xxl} />}>
+                    <Icon name="agent" size={space.xxl} color={palette().textSecondary} />
+                  </If>
                 </IconTile>
               )}
             </Each>

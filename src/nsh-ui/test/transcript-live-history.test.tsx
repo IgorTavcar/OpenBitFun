@@ -17,6 +17,12 @@ import { createBackend, openSession } from "./support";
 
 const DESKTOP = { width: 1440, height: 900, platform: "macos" as const };
 
+// Two folded turns fit before sending. With actions beside short prompts,
+// the live reply needs enough paragraphs for both panes to scroll at 900 pt.
+function liveReply(prefix: string) {
+  return Array.from({ length: 9 }, (_, i) => prefix + (i + 1)).join("\n\n");
+}
+
 function makeFoldedCodingTurn(turnIndex: number, toolCount: number, settled = true) {
   const toolItems = Array.from({ length: toolCount }, (_, i) => ({
     kind: "tool" as const,
@@ -150,7 +156,7 @@ test("scrolling up during an active streaming turn loads earlier history immedia
       sessionId: "session-live-scroll",
       turnId: activeTurnId,
       roundId: "r-live-1",
-      text: "Streaming line 1\n\nStreaming line 2\n\nStreaming line 3\n\nStreaming line 4\n\nStreaming line 5\n\nStreaming line 6",
+      text: liveReply("Streaming line "),
     },
   });
   await app.waitFor("Streaming line 6");
@@ -269,13 +275,24 @@ test("sending before initial transcript load returns still loads settled history
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
   await openSession(app, "Initial session");
   const switchSession = app.press("id:sidebar-session-session-fast-send >> nth=0");
-  await app.waitUntil(() => transcriptCalls.length >= 1, { timeout: 5_000 });
-  await app.waitFor("text:Loading…", { timeout: 5_000 });
+  let typing: Promise<void> | undefined;
+  let sending: Promise<void> | undefined;
+  try {
+    await app.waitUntil(() => transcriptCalls.length >= 1, { timeout: 5_000 });
+    await app.waitFor("text:Loading…", { timeout: 5_000 });
 
-  // User types and sends before the initial transcript read resolves.
-  await app.type("composer", "Immediate question before load finishes");
-  await app.press("label:Send");
-  await app.waitUntil(() => inProgressTurn !== null, { timeout: 5_000 });
+    // User types and sends before the initial transcript read resolves.
+    // Do not await `app.type`/`app.press` before releasing `initialGate`: each
+    // action waits for in-flight host invokes to settle against the held read.
+    typing = app.type("composer", "Immediate question before load finishes");
+    await app.waitFor("Immediate question before load finishes", { timeout: 5_000 });
+    sending = app.press("label:Send");
+    await app.waitUntil(() => inProgressTurn !== null, { timeout: 5_000 });
+  } finally {
+    // Release the initial read (which returned only the unsettled Turn 6 with hasEarlier=true).
+    releaseInitialLoad();
+  }
+  await Promise.all([switchSession, typing, sending]);
   await app.host.send("openbitfun.event", {
     event: "agentic://dialog-turn-started",
     payload: {
@@ -284,10 +301,6 @@ test("sending before initial transcript load returns still loads settled history
       userInput: "Immediate question before load finishes",
     },
   });
-
-  // Now release the initial read (which returned only the unsettled Turn 6 with hasEarlier=true).
-  releaseInitialLoad();
-  await switchSession;
 
   // Window MUST immediately backfill settled historical turns above the running Turn 6!
   await app.waitUntil(
@@ -369,7 +382,7 @@ test("secondary split pane loads earlier history while streaming without waiting
       sessionId: "session-secondary",
       turnId: secTurnId,
       roundId: "r-sec-1",
-      text: "Secondary streaming reply line 1\n\nline 2\n\nline 3\n\nline 4\n\nline 5",
+      text: liveReply("Secondary streaming reply line "),
     },
   });
   await app.waitFor("Secondary streaming reply line 1");

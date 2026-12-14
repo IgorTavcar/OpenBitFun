@@ -168,6 +168,7 @@ export function InlineDeleteConfirm(props: InlineDeleteConfirmProps) {
   ];
   const confirmStyle = (): StyleProp<ViewStyle> => [iconRadiusStyle(), props.buttonStyle];
   const hitSlop = () => touchSlop(buttonSize(), props.compact);
+  const surfaceHeight = () => props.compact ? sizeToken("control.height.sm") : undefined;
   return (
     <If
       when={isConfirming()}
@@ -183,6 +184,7 @@ export function InlineDeleteConfirm(props: InlineDeleteConfirmProps) {
             variant={idleVariant()}
             tone={idleTone()}
             size={buttonSize()}
+            surfaceHeight={surfaceHeight()}
             pill={resolvedPill()}
             hitSlop={hitSlop()}
             disabled={props.disabled}
@@ -226,6 +228,7 @@ export function InlineDeleteConfirm(props: InlineDeleteConfirmProps) {
           }
           variant="ghost"
           size={buttonSize()}
+          surfaceHeight={surfaceHeight()}
           pill={resolvedPill()}
           hitSlop={hitSlop()}
           disabled={Boolean(props.disabled || props.loading)}
@@ -241,6 +244,7 @@ export function InlineDeleteConfirm(props: InlineDeleteConfirmProps) {
           variant={confirmVariant()}
           tone="danger"
           size={buttonSize()}
+          surfaceHeight={surfaceHeight()}
           pill={resolvedPill()}
           hitSlop={hitSlop()}
           disabled={props.disabled}

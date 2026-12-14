@@ -619,6 +619,19 @@ impl DesktopSessionApplication {
             .collect())
     }
 
+    pub(crate) async fn render_session_markdown(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+    ) -> DesktopSessionApplicationResult<String> {
+        let scope = self.resolved_scope(request).await?;
+        self.ensure_runtime_ownership(&scope)?;
+        self.compatibility
+            .render_persisted_session_markdown(&self.storage_path(&scope), session_id)
+            .await
+            .map_err(desktop_core_session_error)
+    }
+
     pub(crate) async fn export_session_transcript(
         &self,
         request: DesktopSessionScopeRequest,

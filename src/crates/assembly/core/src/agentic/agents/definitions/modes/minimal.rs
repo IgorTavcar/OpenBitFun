@@ -23,11 +23,6 @@ impl MinimalHarness {
             "ExecControl",
         ]
         .into_iter()
-        .chain(
-            openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS
-                .iter()
-                .copied(),
-        )
         .map(str::to_string)
         .collect::<Vec<_>>();
         Self { default_tools }
@@ -93,14 +88,6 @@ mod tests {
                 "WriteStdin",
                 "ExecControl"
             ]
-            .into_iter()
-            .chain(
-                openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS
-                    .iter()
-                    .copied()
-            )
-            .map(str::to_string)
-            .collect::<Vec<_>>()
         );
         assert!(!mode.include_dynamic_mcp_tools());
     }

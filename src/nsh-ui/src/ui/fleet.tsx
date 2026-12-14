@@ -518,11 +518,11 @@ export function PhoneTabBar(props: { tabs: PhoneTab[]; bottomInset?: number }) {
   }
   return <SurfaceContext.Provider value="chrome">
     <UiTheme.Provider value={componentChromeAppearance()}>
-      <MobileTabBar label="phone-tab-bar" itemLabel={id => "phone-tab-" + id} height={layout.phoneTabBarHeight}
+      <MobileTabBar label="phone-tab-bar" height={layout.phoneTabBarHeight}
         safeAreaBottom={props.bottomInset} badgeUnderlay={isSplitChromePalette() ? palette().canvas : undefined}
         style={{ backgroundColor: palette().chromeBg, borderColor: palette().chromeBorder }}
         tabs={props.tabs.map(tab => ({
-          id: tab.id, label: tab.label, selected: tab.active, badge: tab.badge, onPress: tab.onPress,
+          id: tab.id, testID: "phone-tab-" + tab.id, label: tab.label, selected: tab.active, badge: tab.badge, onPress: tab.onPress,
           renderIcon: color => tab.icon === "matrix"
             ? <OpenBitFunLogoMark size={19} color={color} />
             : <Icon name={tab.icon as never} size={20} color={color} />,

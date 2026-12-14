@@ -1,4 +1,5 @@
 import {
+  batch,
   cleanup,
   Clipboard,
   computed,
@@ -9,7 +10,6 @@ import {
   lifecycle,
   mount,
   PanResponder,
-  platform,
   safeArea,
   Scroll,
   signal,
@@ -22,7 +22,7 @@ import {
   type ViewRef,
   untracked,
 } from "nsh";
-import { Button as NativeButton } from "nsh/base";
+import { Button as NativeButton, TitleBar } from "nsh/base";
 import {
   backendConnection,
   bindWindowShell,
@@ -53,19 +53,20 @@ import {
   trafficLightInsetPx,
   usesNativeDragRegions,
   windowControlsRightInsetPx,
+  windowFullscreen,
   windowMaximized,
   windowPlatform,
   windowShellId,
 } from "./src/bridge";
 import { SessionWhiteboard } from "./src/ui/SessionWhiteboard";
 import { bindWhiteboardInspector } from "./src/sessionWhiteboard";
-import { CaptionActionStrip, SceneAtWindowTop, SceneCaptionInset, SceneLeadingNavigation, SceneToolbarBottomPadding, SceneWorkbenchTabs, WindowsChromeTitleBar } from "./src/ui/titleBar";
+import { CaptionActionStrip, SceneAtWindowTop, SceneCaptionInset, SceneLeadingNavigation, SceneToolbarBottomPadding, SceneWorkbenchTabs } from "./src/ui/titleBar";
 import { ToolbarSeparator } from "./src/ui/Toolbar";
 import { closeActiveWorkbenchTab, moveWorkbenchSelection, trackWorkbenchTabs, workbenchTabCount, WorkbenchTabs } from "./src/ui/workbenchTabs";
 import { UiTheme } from "../../design-system/packages/nsh-ui/src/appearance";
 import { WorkbenchCanvas } from "../../design-system/packages/nsh-ui/src/workbench";
 import { ScrollArea } from "../../design-system/packages/nsh-ui/src/content";
-import { SideDrawer } from "../../design-system/packages/nsh-ui/src/mobile";
+import { MobileTabBar, SideDrawer } from "../../design-system/packages/nsh-ui/src/mobile";
 import { NavigationItem, NavigationLabel, NavigationPanel, PillTabs, SplitViewSurface, ToolbarGroup } from "../../design-system/packages/nsh-ui/src/navigation";
 import { initialUrlScene, installSystemBack } from "./src/navigationHistory";
 import { subscribeAgentEvents } from "./src/agentEvents";
@@ -203,6 +204,7 @@ import {
   textTracking,
   type AppearanceId,
   compactLayout,
+  usesPhoneLayout,
   layout,
   macToolbarBottomPadding,
   macWindowControlsInset,
@@ -452,12 +454,12 @@ const STUDIO_ONLY_SCENES: ReadonlyArray<SceneId> = ["agents", "skills", "routine
 const WORKBENCH_NAV_SCENES: ReadonlyArray<SceneId> = ["files", "git", "terminal", "browser"];
 
 /** The conversation inspector shares its tabs with the session toolbar. */
-const AUX_TABS: ReadonlyArray<{ id: AuxPaneTab; labelKey: MessageKey; icon: IconName; scene?: SceneId }> = [
-  { id: "git", labelKey: "tools.changes", icon: "git-branch", scene: "git" },
+const AUX_TABS: ReadonlyArray<{ id: AuxPaneTab; labelKey: MessageKey; shortLabelKey?: MessageKey; icon: IconName; scene?: SceneId }> = [
+  { id: "git", labelKey: "tools.changes", shortLabelKey: "tools.shortChanges", icon: "git-branch", scene: "git" },
   { id: "files", labelKey: "tools.files", icon: "folder", scene: "files" },
-  { id: "terminal", labelKey: "tools.terminal", icon: "terminal", scene: "terminal" },
-  { id: "browser", labelKey: "tools.browser", icon: "globe", scene: "browser" },
-  { id: "whiteboard", labelKey: "tools.whiteboard", icon: "shapes" },
+  { id: "terminal", labelKey: "tools.terminal", shortLabelKey: "tools.shortTerminal", icon: "terminal", scene: "terminal" },
+  { id: "browser", labelKey: "tools.browser", shortLabelKey: "tools.shortBrowser", icon: "globe", scene: "browser" },
+  { id: "whiteboard", labelKey: "tools.whiteboard", shortLabelKey: "tools.shortWhiteboard", icon: "shapes" },
   { id: "space", labelKey: "nav.spaces", icon: "layout-grid", scene: "spaces" },
 ];
 
@@ -971,21 +973,6 @@ function AccountAvatar(props: { size: number; testID?: string }) {
           {accountDisplay().identity?.initial ?? ""}
         </Text>
       </If>
-      {/* An update that is ready: a 6 px accent dot on the avatar, no banner. */}
-      <If when={updatePhase() === "ready"}>
-        <View
-          accessibilityLabel="account-update-ready"
-          style={{
-            position: "absolute",
-            right: -space.hair,
-            top: -space.hair,
-            width: space.chip,
-            height: space.chip,
-            borderRadius: radii.pill,
-            backgroundColor: onChrome() ? palette().chromeAccent : palette().accent,
-          }}
-        />
-      </If>
     </View>
   );
 }
@@ -1018,7 +1005,7 @@ function accountMenuItems(): DropdownMenuItem[] {
       label: tr("shell.restartToUpdate"),
       icon: "refresh",
       accessibilityLabel: "footer-update-install",
-      onSelect: () => void installAppUpdate(),
+      onSelect: openAppUpdatePrompt,
     });
   } else if (inAppUpdatesAvailable()) {
     items.push({ ...updateMenuItem() });
@@ -1073,7 +1060,23 @@ function AccountRow() {
         <NavigationItem label="account-row" expanded={accountMenuOpen()} style={{ flex: 1 }}
           onPress={() => accountMenuOpen.update(open => !open)}
           leading={<AccountAvatar size={space.xl} testID="sidebar-account-avatar" />}
-          endContent={<If when={isUpdateDownloading()}><AppUpdateProgress /></If>}>
+          endContent={<If when={isUpdateDownloading()}><AppUpdateProgress /></If>}
+          actions={<>
+            <If when={updatePhase() === "available"}>
+              <IconButton icon="download" size="xs" variant="primary" shape="circle"
+                testID="account-update-download"
+                accessibilityLabel={tr("shell.updates.download", { version: updateVersion() })}
+                tooltip={tr("shell.updates.download", { version: updateVersion() })}
+                onPress={() => void downloadAppUpdate()} />
+            </If>
+            <If when={updatePhase() === "ready"}>
+              <IconButton icon="refresh" size="xs" variant="primary" shape="circle"
+                testID="account-update-restart"
+                accessibilityLabel={tr("shell.restartToUpdate")}
+                tooltip={tr("shell.restartToUpdate")}
+                onPress={openAppUpdatePrompt} />
+            </If>
+          </>}>
           <NavigationLabel testID="sidebar-account-label">{accountLabel()}</NavigationLabel>
         </NavigationItem>
       </UiTheme.Provider>
@@ -1421,12 +1424,17 @@ function errorText(error: unknown): string {
 type UpdatePhase = "idle" | "checking" | "available" | "downloading" | "verifying" | "ready" | "installing";
 type UpdateDownload = { version: string; phase: "downloading" | "verifying"; fraction: number | null };
 type PendingAppUpdate = { version?: string; installError?: string };
-type AppUpdateStatus = { download: UpdateDownload | null; pending: PendingAppUpdate | null };
+type AppUpdateStatus = {
+  download: UpdateDownload | null;
+  pending: PendingAppUpdate | null;
+  available?: { latestVersion?: string } | null;
+};
 const updatePhase = signal<UpdatePhase>("idle");
 const updateVersion = signal<string>("");
 const updateFraction = signal<number | null>(null);
 const updateUpToDate = signal<boolean>(false);
 const updateError = signal<string>("");
+const updatePromptOpen = signal(false);
 let updateRevision = 0;
 
 function isUpdateDownloading(): boolean {
@@ -1472,10 +1480,22 @@ function applyUpdateDownload(download: UpdateDownload): void {
   updateUpToDate.set(false);
   updateVersion.set(download.version);
   updateFraction.set(download.fraction);
+  updatePromptOpen.set(false);
   updatePhase.set(download.phase);
 }
 
-function showReadyUpdate(pending: PendingAppUpdate | null, notify: boolean): void {
+function showAvailableUpdate(version: string): void {
+  updateUpToDate.set(false);
+  updatePromptOpen.set(false);
+  updateVersion.set(version);
+  updatePhase.set("available");
+}
+
+function openAppUpdatePrompt(): void {
+  if (updatePhase() === "ready") updatePromptOpen.set(true);
+}
+
+function showReadyUpdate(pending: PendingAppUpdate | null, prompt: boolean): void {
   if (!pending?.version || updatePhase() === "installing") return;
   const changed = pending.version !== updateVersion() || updatePhase() !== "ready";
   updateUpToDate.set(false);
@@ -1487,13 +1507,11 @@ function showReadyUpdate(pending: PendingAppUpdate | null, notify: boolean): voi
     pushToast(tr("shell.updates.failed", { error: message }), "error");
   } else {
     updateError.set("");
-    if (notify && changed) {
-      pushToast(tr("shell.updates.readyVersion", { version: pending.version }), "info");
-    }
+    if (prompt && changed) openAppUpdatePrompt();
   }
 }
 
-async function readPendingUpdate(notify = false): Promise<void> {
+async function readPendingUpdate(prompt = false, recoverMissingDownload = false): Promise<void> {
   if (!inAppUpdatesAvailable()) return;
   const revision = ++updateRevision;
   try {
@@ -1502,11 +1520,22 @@ async function readPendingUpdate(notify = false): Promise<void> {
     });
     if (revision !== updateRevision) return;
     if (status && "download" in status) {
-      if (status.download) applyUpdateDownload(status.download);
-      else if (status.pending) showReadyUpdate(status.pending, notify);
-      else if (isUpdateDownloading()) updatePhase.set("available");
+      if (status.download) {
+        applyUpdateDownload(status.download);
+        return;
+      }
+      if (updatePhase() === "installing" || (isUpdateDownloading() && !prompt && !recoverMissingDownload)) return;
+      if (status.available?.latestVersion) {
+        showAvailableUpdate(status.available.latestVersion);
+      } else if (status.pending) {
+        showReadyUpdate(status.pending, prompt);
+      } else if (isUpdateDownloading()) {
+        updatePhase.set("available");
+      } else if (status.available === null && updatePhase() === "available") {
+        updatePhase.set("idle");
+      }
     } else {
-      showReadyUpdate(status, notify);
+      showReadyUpdate(status, prompt);
     }
   } catch (error) {
     console.warn("Failed to read pending update", error);
@@ -1535,8 +1564,7 @@ async function checkForAppUpdates(): Promise<void> {
         updatePhase.set("ready");
         pushToast(tr("shell.updates.readyVersion", { version: result.latestVersion }), "info");
       } else {
-        updateVersion.set(result.latestVersion);
-        updatePhase.set("available");
+        showAvailableUpdate(result.latestVersion);
         pushToast(tr("shell.updates.available", { version: result.latestVersion }), "info");
       }
     } else {
@@ -1565,7 +1593,7 @@ async function downloadAppUpdate(): Promise<void> {
     const pending = await invokeCommand<PendingAppUpdate>("download_update", {
       expectedVersion: expected,
     });
-    if (isUpdateDownloading() && updateVersion() !== expected && updateVersion() !== pending?.version) return;
+    if (updateVersion() !== expected && updateVersion() !== pending?.version) return;
     showReadyUpdate(pending?.version ? pending : { version: expected }, true);
   } catch (error) {
     showUpdateDownloadFailure(expected, error);
@@ -1585,6 +1613,7 @@ async function installAppUpdate(): Promise<void> {
   const version = updateVersion();
   if (!version || updatePhase() !== "ready") return;
   updateRevision++;
+  updatePromptOpen.set(false);
   updateError.set("");
   updatePhase.set("installing");
   try {
@@ -1606,7 +1635,7 @@ function aboutUpdateState(): AboutUpdateState {
     error: updateError(),
     onCheck: () => void checkForAppUpdates(),
     onDownload: () => void downloadAppUpdate(),
-    onInstall: () => void installAppUpdate(),
+    onInstall: openAppUpdatePrompt,
   };
 }
 
@@ -1641,7 +1670,7 @@ function updateMenuItem(): DropdownMenuItem {
         label: tr("shell.updates.install", { version: updateVersion() }),
         icon: "refresh",
         accessibilityLabel: "footer-update-install",
-        onSelect: () => void installAppUpdate(),
+        onSelect: openAppUpdatePrompt,
       };
     case "installing":
       return { id: "footer-updates", label: tr("shell.updates.installing"), icon: "refresh", disabled: true };
@@ -2088,7 +2117,7 @@ function resolveAuxDockTarget(dx: number, dy: number, pos: PanPoint | null): Aux
   const w = shellWidth();
   const h = shellHeight();
   const current = auxPaneSide();
-  if (h > 0 && pos && pos.y >= (hasWindowsTitleBar() ? layout.topBarHeight : 0) + h * 0.66) {
+  if (h > 0 && pos && pos.y >= (hasWindowsTitleBar() ? layout.windowsTitleBarHeight : 0) + h * 0.66) {
     return "bottom";
   }
   if (current !== "bottom" && dy > 72 && Math.abs(dy) >= Math.abs(dx) * 0.8) {
@@ -2318,18 +2347,18 @@ function AuxPane(props: { captionInset?: () => number } = {}) {
     <UiTheme.Provider value={componentAppearance()}>
       <PillTabs
         role="tablist"
-        size={compactShell() ? "md" : "sm"}
-        compactInactive={!compactShell() && useCompactTabPills()}
+        shape="row"
+        size="sm"
+        compactInactive={useCompactTabPills()}
         activeId={auxPaneTab()}
-        activeAppearance={componentChromeAppearance()}
         onSelect={id => auxPaneTab.set(id as AuxPaneTab)}
         selectionIndicator={{
           ready: () => Boolean(auxTabFrames()[auxPaneTab()]),
           recordFrame: recordAuxTabFrame,
           view: <SelectionCapsule testID="aux-tab-selection-capsule" value={() => auxPaneTab()} frames={auxTabFrames} style={() => ({
-            borderRadius: radii.pill,
+            borderRadius: radii.md,
             borderCurve: "continuous",
-            backgroundColor: palette().chromeBg,
+            backgroundColor: palette().panelHover,
           })} />,
         }}
         style={{ height: "100%" }}
@@ -2337,12 +2366,12 @@ function AuxPane(props: { captionInset?: () => number } = {}) {
           id: tab.id,
           label: tr(tab.labelKey),
           accessibilityLabel: `aux-tab-${tab.id}`,
-          tooltip: compactShell() ? undefined : <TooltipBubble text={tr(tab.labelKey)} />,
+          tooltip: <TooltipBubble text={tr(tab.labelKey)} />,
           icon: (active, hovered) => (
             <Icon
               name={tab.icon}
-              size={compactShell() ? 14 : 12}
-              color={active ? palette().chromeText : hovered ? palette().textSecondary : palette().textMuted}
+              size={13}
+              color={active ? palette().text : hovered ? palette().textSecondary : palette().textMuted}
             />
           ),
         }))}
@@ -2386,7 +2415,8 @@ function AuxPane(props: { captionInset?: () => number } = {}) {
         minWidth: 0,
         minHeight: 0,
         flexDirection: "column",
-        paddingBottom: compactShell() && (auxFillsScene() || !phoneTabScenes().includes(activeScene())) ? safeArea().bottom : 0,
+        paddingBottom: compactShell() && keyboardFrame().height === 0 && (auxFillsScene() || !phoneTabScenes().includes(activeScene()))
+          ? safeArea().bottom : 0,
         backgroundColor: palette().canvas,
       }}
     >
@@ -2395,14 +2425,14 @@ function AuxPane(props: { captionInset?: () => number } = {}) {
         onLayout={event => headerWidth.set(event.bounds.size.width)}
         style={{
           height: compactShell() ? layout.phoneTopBarHeight : layout.topBarHeight,
-          paddingLeft: compactShell() ? space.md : controlsLead() ? space.sm : space.xs,
+          paddingLeft: compactShell() ? space.xs : controlsLead() ? space.sm : space.xs,
           paddingRight: compactShell() ? space.xs : (props.captionInset?.() ?? 0) + space.md,
           paddingBottom: !auxAsSheet() && (auxPaneSide() !== "bottom" || auxFillsScene())
             ? sceneToolbarBottomPadding()
             : 0,
           flexDirection: "row",
           alignItems: "stretch",
-          gap: compactShell() ? space.sm : space.xs,
+          gap: space.xs,
           flexShrink: 0,
           backgroundColor: palette().canvas,
           borderBottomWidth: 1,
@@ -2469,17 +2499,23 @@ function AuxPane(props: { captionInset?: () => number } = {}) {
             </View>
           }
         >
-          <ScrollArea
-            orientation="horizontal"
-            smoothWheel
-            edgeFade
-            edgeColor={palette().canvas}
-            scrollbarVisibility="hidden"
-            style={{ flex: 1, minWidth: 0 }}
-            contentStyle={{ flexDirection: "row", alignItems: "center", gap: space.xs, paddingRight: space.sm }}
-          >
-            {auxTabItems()}
-          </ScrollArea>
+          <UiTheme.Provider value={componentAppearance()}>
+            <MobileTabBar
+              label="aux-tool-tabs"
+              height={layout.phoneTopBarHeight - 1}
+              safeAreaBottom={0}
+              style={{ flex: 1, minWidth: 0, borderTopWidth: 0, backgroundColor: palette().canvas }}
+              tabs={AUX_TABS.map(tab => ({
+                id: tab.id,
+                testID: `aux-tab-${tab.id}`,
+                accessibilityLabel: tr(tab.labelKey),
+                label: tr(tab.shortLabelKey && headerWidth() < 480 * uiFontScale() ? tab.shortLabelKey : tab.labelKey),
+                selected: auxPaneTab() === tab.id,
+                onPress: () => auxPaneTab.set(tab.id),
+                renderIcon: color => <Icon name={tab.icon} size={18} color={color} />,
+              }))}
+            />
+          </UiTheme.Provider>
         </If>
         <If when={!controlsLead()}>{controls}</If>
       </View>
@@ -2814,10 +2850,10 @@ async function toggleMainWindowFullscreen(): Promise<void> {
 const shellWidth = signal(0);
 const shellHeight = signal(0);
 /** Phone-sized layouts: the sidebar becomes an overlay drawer and side panes fill the scene. */
-const compactShell = computed(() => shellWidth() > 0 && shellWidth() <= layout.phoneMaxWidth);
-const desktopWorkbench = computed(() => nativeWindow() && shellWidth() > layout.phoneMaxWidth);
+const compactShell = computed(() => usesPhoneLayout(shellWidth(), shellHeight()));
 /** Track workbench tabs on all desktop/tablet widths; show on native desktop or in WebUI once 2+ tabs exist. */
-const trackableWorkbench = computed(() => shellWidth() > layout.phoneMaxWidth);
+const trackableWorkbench = computed(() => shellWidth() > 0 && !compactShell());
+const desktopWorkbench = computed(() => nativeWindow() && trackableWorkbench());
 const showWorkbenchTabStrip = computed(() =>
   desktopWorkbench() || (!compactShell() && activeScene() !== "settings" && workbenchTabCount() >= 2),
 );
@@ -2828,9 +2864,11 @@ const sidebarDocked = computed(() => drawerOpen() && !compactShell() && !overlay
 const nativeWindowsCanvas = computed(() => nativeWindow() && windowPlatform() === "windows");
 const nativeMacCanvas = computed(() => nativeWindow() && windowPlatform() === "macos" && !compactShell());
 const windowToolbarBottomPadding = computed(() => nativeMacCanvas() ? macToolbarBottomPadding : 0);
-// The desktop scene and sidebar share the caption row. A compact window cannot
-// reserve the system buttons' width in its touch-sized scene headers.
-const hasWindowsTitleBar = computed(() => nativeWindowsCanvas() && compactShell() && windowControlsRightInsetPx() > 0);
+// Windows hosts the native minimize/maximize/close caption buttons in a dedicated
+// top title bar row so scene toolbars and headers stay unobstructed below it.
+const hasWindowsTitleBar = computed(() =>
+  nativeWindowsCanvas() && !windowFullscreen() && !pageDrawsWindowControls(),
+);
 const workspaceCaptionInset = computed(() => hasWindowsTitleBar() ? 0 : windowControlsRightInsetPx());
 const joinedWindowsCanvas = computed(() => nativeWindowsCanvas() && sidebarDocked());
 const floatingCanvas = computed(() => !compactShell() && !nativeWindowsCanvas());
@@ -2921,11 +2959,11 @@ const sceneCanHostNavigation = computed(() => {
   }
 });
 const inlineSceneNavigation = computed(() =>
-  !compactShell() && !sidebarDocked() && !pageDrawsWindowControls() && sceneCanHostNavigation(),
+  !hasWindowsTitleBar() && !compactShell() && !sidebarDocked() && !pageDrawsWindowControls() && sceneCanHostNavigation(),
 );
 const collapsedSceneNavigation = {
   inset: collapsedNavInset,
-  actions: () => <CollapsedNavActions />,
+  actions: () => <TopBarNavActions />,
 };
 const sceneLeadingNavigation = () => inlineSceneNavigation() && !drawerOpen() ? collapsedSceneNavigation : null;
 
@@ -2966,7 +3004,10 @@ function sceneCaptionInset(): number {
 const dockedAuxMaxHeight = computed(() => {
   const height = shellHeight();
   if (height <= 0) return AUX_MAX_HEIGHT;
-  const canvasHeight = Math.max(0, height - (nativeWindowsCanvas() ? 0 : layout.canvasInset * 2) - layout.topBarHeight);
+  const canvasHeight = Math.max(
+    0,
+    height - (nativeWindowsCanvas() ? 0 : layout.canvasInset * 2) - layout.topBarHeight,
+  );
   const maxByCol = Math.floor(canvasHeight * 0.68) - 9;
   return Math.max(AUX_MIN_HEIGHT, Math.min(AUX_MAX_HEIGHT, maxByCol));
 });
@@ -3004,9 +3045,9 @@ const sheetAuxMaxWidth = computed(() => {
 /** Effective overlay sheet width backed by `auxPaneWidth()` and clamped to the viewport. */
 const sheetAuxWidth = computed(() => Math.max(AUX_MIN_WIDTH, Math.min(sheetAuxMaxWidth(), auxPaneWidth())));
 
-function CollapsedNavActions(props: { surface?: ControlSurface; showDivider?: boolean }) {
+function TopBarNavActions(props: { surface?: ControlSurface; showDivider?: boolean }) {
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: space.hair, flexShrink: 0 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: hasWindowsTitleBar() ? space.sm + space.hair : space.hair, flexShrink: 0 }}>
       <IconButton
         icon="panel-left"
         size="xs"
@@ -3042,15 +3083,16 @@ function CollapsedNavActions(props: { surface?: ControlSurface; showDivider?: bo
 
 function WindowsTitleBar() {
   return (
-    <WindowsChromeTitleBar
-      testID="windows-title-bar"
-      title={() => tr("product.name")}
-      leading={
-        <If when={!compactShell() && !drawerOpen()}>
-          <CollapsedNavActions surface="chrome" />
+    <UiTheme.Provider value={componentChromeAppearance()}>
+      <TitleBar testID="windows-title-bar" style={{
+        height: layout.windowsTitleBarHeight, flexShrink: 0, alignItems: "center",
+        backgroundColor: palette().chromeBg, paddingLeft: space.sm,
+      }}>
+        <If when={!compactShell()}>
+          <TopBarNavActions surface="chrome" showDivider={false} />
         </If>
-      }
-    />
+      </TitleBar>
+    </UiTheme.Provider>
   );
 }
 
@@ -3080,7 +3122,7 @@ function SceneTopBar() {
       }}
     >
       <If when={!drawerOpen()}>
-        <CollapsedNavActions showDivider={showWorkbenchTabStrip()} />
+        <TopBarNavActions showDivider={showWorkbenchTabStrip()} />
       </If>
       <If when={showWorkbenchTabStrip()} else={<View
         focusable={false}
@@ -3133,16 +3175,14 @@ function phoneTitle(scene: SceneId): string {
 }
 
 /**
- * The phone top bar, 56: ☰ conversations | title | avatar on OpenBitFun; the
+ * The phone top bar: ☰ conversations | title | avatar on OpenBitFun; the
  * page title on the other tabs (Library adds its scope chip on the right); ‹
  * and the title on pushed pages. A session draws its own header, so there is
  * none here.
  */
 function PhoneTopBar() {
   const isTab = () => phoneTabScenes().includes(activeScene());
-  const isHome = () => activeScene() === phoneHomeScene();
   const isLibrary = () => activeScene() === "library";
-  const isLarge = () => isTab() && isHome();
   const handleBack = () => {
     if (activeScene() === "settings" && popSettingsCompactSubpage()) return;
     if (canGoBack()) goBackScene();
@@ -3152,7 +3192,7 @@ function PhoneTopBar() {
     <PhoneNavigationBar
       accessibilityLabel="phone-top-bar"
       title={phoneTitle(activeScene())}
-      large={isLarge()}
+      root={isTab()}
       leading={
         <If
           when={isTab()}
@@ -3362,7 +3402,7 @@ function CompactDrawer(props: { open: () => boolean }) {
 function OverlaySidebarDrawer(props: { open: () => boolean }) {
   return <NavigationDrawer open={props.open} width={() => layout.navDrawerWidth} label={tr("tree.workspaces")}
     panelLabel="overlay-sidebar" dismissLabel="overlay-sidebar-scrim">
-    <NavBar />
+    <If when={!hasWindowsTitleBar()}><NavBar /></If>
     <NavPanel onNavigate={() => drawerOpen.set(false)} />
   </NavigationDrawer>;
 }
@@ -3616,6 +3656,23 @@ function AppUpdateProgressNotice() {
   );
 }
 
+function AppUpdateRestartPrompt() {
+  return (
+    <ModalDialog open={updatePromptOpen()} size="sm" accessibilityLabel="app-update-restart-prompt"
+      title={tr("shell.updates.readyVersion", { version: updateVersion() })}
+      onClose={() => updatePromptOpen.set(false)}
+      footer={<View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+        <Button size="sm" variant="secondary" label={tr("shell.updates.later")}
+          accessibilityLabel="app-update-restart-later" onPress={() => updatePromptOpen.set(false)} />
+        <Button size="sm" variant="primary" label={tr("shell.restartToUpdate")}
+          accessibilityLabel="app-update-restart-confirm" onPress={() => void installAppUpdate()} />
+      </View>}
+    >
+      <Text style={textStyle("body", { color: palette().textSecondary })}>{tr("shell.updates.restartMessage")}</Text>
+    </ModalDialog>
+  );
+}
+
 /** The connected device or fleet now ships a newer web UI bundle; reload on the user's cue. */
 function WebUiUpdateNotice() {
   const label = () => {
@@ -3659,8 +3716,11 @@ function StudioApp() {
     cleanup(listenEvent("openbitfun-update-ready", (_, meta) => {
       if (localUpdateEvent(meta.origin)) void readPendingUpdate(true);
     }));
-    cleanup(listenEvent("backend://events-dropped", (_, meta) => {
+    cleanup(listenEvent("update://availability", (_, meta) => {
       if (localUpdateEvent(meta.origin)) void readPendingUpdate();
+    }));
+    cleanup(listenEvent("backend://events-dropped", (_, meta) => {
+      if (localUpdateEvent(meta.origin)) void readPendingUpdate(false, true);
     }));
     untracked(() => { void readPendingUpdate(); });
   });
@@ -3897,8 +3957,11 @@ function StudioApp() {
       onLayout={event => {
         const width = event.bounds.size.width;
         const height = event.bounds.size.height;
-        if (width > 0 && Math.abs(width - shellWidth()) > 1) shellWidth.set(width);
-        if (height > 0 && Math.abs(height - shellHeight()) > 1) shellHeight.set(height);
+        // During rotation a transient pair of two long edges would exit the phone stack.
+        batch(() => {
+          if (width > 0 && Math.abs(width - shellWidth()) > 1) shellWidth.set(width);
+          if (height > 0 && Math.abs(height - shellHeight()) > 1) shellHeight.set(height);
+        });
       }}
       style={{
         flex: 1,
@@ -3930,7 +3993,7 @@ function StudioApp() {
                 // sidebar inward keeps the divider and the canvas in place.
                 width: navWidth() - canvasTopInset(),
                 marginLeft: canvasTopInset(),
-                marginTop: canvasTopInset(),
+                marginTop: hasWindowsTitleBar() ? space.sm : canvasTopInset(),
                 flexShrink: 1,
                 minWidth: layout.navMinWidth - canvasTopInset(),
                 maxWidth: layout.navMaxWidth - canvasTopInset(),
@@ -3939,7 +4002,7 @@ function StudioApp() {
                 backgroundColor: palette().chromeBg,
               }}
             >
-              <NavBar windowInset={canvasTopInset()} />
+              <If when={!hasWindowsTitleBar()}><NavBar windowInset={canvasTopInset()} /></If>
               <NavPanel />
             </View>
             <SplitHandle
@@ -3972,7 +4035,7 @@ function StudioApp() {
         floating={floatingCanvas()} joinsSidebar={joinedWindowsCanvas()}
         insetTop={canvasTopInset()} insetOutside={canvasEdgeInset()} insetLeading={canvasLeftInset()}
         paddingLeft={compactShell() ? safeArea().left : 0} paddingRight={compactShell() ? safeArea().right : 0}
-        paddingBottom={platform.os === "ios" && compactShell() && activeScene() === "sessions" ? keyboardFrame().height : 0}
+        paddingBottom={compactShell() ? keyboardFrame().height : 0}
         radius={layout.canvasRadius} fill={palette().canvas} border={palette().borderSubtle} shadow={palette().shadowSceneEdge}
       >
         <If
@@ -4094,7 +4157,7 @@ function StudioApp() {
             )}
           </If>
         </PhoneEdgeBackGesture>
-        <If when={compactShell() && phoneTabScenes().includes(activeScene()) && !(auxPaneOpen() && auxFillsScene())}>
+        <If when={compactShell() && keyboardFrame().height === 0 && phoneTabScenes().includes(activeScene()) && !(auxPaneOpen() && auxFillsScene())}>
           <PhoneTabs />
         </If>
       </WorkbenchCanvas>
@@ -4140,6 +4203,7 @@ function StudioApp() {
         <LazySshWorkspaceModals />
       </If>
       <AboutDialog update={inAppUpdatesAvailable() ? aboutUpdateState() : undefined} />
+      <AppUpdateRestartPrompt />
       <LanWebUiDialog />
       <CloseAskDialog />
       <ImageLightboxHost />

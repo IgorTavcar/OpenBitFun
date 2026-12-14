@@ -93,11 +93,21 @@ const result = await build({
   alias: {
     react: dirname(require.resolve('react/package.json')),
     'react-dom': dirname(require.resolve('react-dom/package.json')),
+    '@excalidraw/excalidraw/fonts/Fonts': require.resolve('@excalidraw/excalidraw'),
   },
   loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
   plugins: [{
     name: 'whiteboard-assets',
     setup(plugin) {
+      // 0.18.1 ships the Fonts declarations but only exposes the loader inside
+      // its bundle. Share the SDK's registry, embedded faces and fallback order.
+      plugin.onLoad({ filter: /excalidraw[\\/]dist[\\/]prod[\\/]index\.js$/ }, ({ path }) => {
+        const source = readFileSync(path, 'utf8');
+        const fonts = source.match(/([\w$]+)\.loadElementsFonts\(/)?.[1];
+        if (!fonts) throw new Error('Excalidraw font loader was not found');
+        return { contents: source + `\nexport { ${fonts} as Fonts };`, loader: 'js', resolveDir: dirname(path) };
+      });
+
       // Keep the SDK's export dialog and encoders. A native WebView cannot
       // reliably save the detached download links used by browser-fs-access.
       plugin.onResolve({ filter: /^browser-fs-access$/ }, ({ importer }) => {

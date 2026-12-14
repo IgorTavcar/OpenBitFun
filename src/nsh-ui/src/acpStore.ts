@@ -239,6 +239,7 @@ export const ACP_PERMISSION_MODES = ["ask", "allow_once", "reject_once"] as cons
  * editor below stays available for it.
  */
 export async function setAcpPermissionMode(clientId: string, mode: string): Promise<void> {
+  if (acpBusy()) return;
   const device = deviceContext();
   acpBusy.set(clientId);
   acpNotice.set("");
@@ -250,7 +251,7 @@ export async function setAcpPermissionMode(clientId: string, mode: string): Prom
     if (device !== deviceContext()) return;
     await loadAcpClients();
     if (device !== deviceContext()) return;
-    acpNotice.set(`Saved ${clientId}`);
+    acpNotice.set(tr("common.saved"));
   } catch (error) {
     if (device === deviceContext()) acpNotice.set(errorText(error));
   } finally {
@@ -292,6 +293,7 @@ async function clientAction(
   clientId: string,
   label: string,
 ): Promise<void> {
+  if (acpBusy()) return;
   const device = deviceContext();
   acpBusy.set(clientId);
   acpNotice.set("");
@@ -326,24 +328,40 @@ export async function downloadAcpAdapter(clientId: string): Promise<void> {
 
 /** Stops a running client process. */
 export async function stopAcpClient(clientId: string): Promise<void> {
-  await clientAction("stop_acp_client", clientId, "Stopped");
+  await clientAction("stop_acp_client", clientId, tr("settings.acp.stopped"));
 }
 
 /** Installs one client's CLI through the host's package manager. */
 export async function installAcpClient(clientId: string): Promise<void> {
-  await clientAction("install_acp_client_cli", clientId, "Installed");
+  await clientAction("install_acp_client_cli", clientId, tr("settings.acp.installed"));
+}
+
+function missingRequirements(probe: AcpProbe): string[] {
+  const missing: string[] = [];
+  if (probe.tool && !probe.tool.installed) missing.push(probe.tool.name || "CLI");
+  if (probe.adapter && !probe.adapter.installed) missing.push(probe.adapter.name || tr("settings.acp.adapter"));
+  return missing;
 }
 
 /** The one-line state a row shows: a running client, or why it cannot run. */
 export function acpRowStatus(client: AcpClient): string {
+  if (client.status === "running") return tr("common.running");
+  if (client.status === "starting") return tr("settings.acp.starting");
+  if (client.status === "failed" || client.status === "error") return tr("settings.acp.unavailable");
   const probe = acpProbes()[client.id];
-  if (!probe) return client.status;
-  if (probe.runnable) return client.status === "running" ? "running" : "runnable";
-  const missing: string[] = [];
-  if (probe.tool && !probe.tool.installed) missing.push(probe.tool.name || "cli");
-  if (probe.adapter && !probe.adapter.installed) missing.push(probe.adapter.name || "adapter");
-  if (missing.length > 0) return `missing ${missing.join(", ")}`;
-  return probe.notes[0] ?? "not runnable";
+  if (!probe) return !client.enabled ? tr("common.disabled") : client.command ? tr("common.enabled") : tr("settings.acp.noCommand");
+  if (probe.runnable) return tr(client.enabled ? "settings.acp.ready" : "common.disabled");
+  const missing = missingRequirements(probe);
+  return missing.length > 0
+    ? tr("settings.acp.missing", { name: missing.join(", ") })
+    : tr("settings.acp.unavailable");
+}
+
+/** The one-line availability hint for an unconfigured preset. */
+export function acpPresetStatus(probe: AcpProbe): string {
+  if (probe.runnable) return tr("settings.acp.presetReady");
+  const missing = missingRequirements(probe);
+  return missing.length > 0 ? tr("settings.acp.missing", { name: missing.join(", ") }) : "";
 }
 
 /** True when `archive_session` reports that a stale ACP session has no persisted metadata. */

@@ -126,6 +126,8 @@ pub enum PeerHostCapability {
     GitTrackedChangeCountV1,
     /// `read_file_content` accepts `textEncoding` and returns a checked byte identity.
     FileTextEncodingV1,
+    /// `read_file_chunk` streams bounded base64 byte ranges with revision checks.
+    FileChunkReadV1,
     /// The marketplace detail command accepts the installed origin's listing ID.
     MiniappMarketListingIdV1,
     /// Marketplace browse can request the public summaries of explicit listing IDs.
@@ -194,6 +196,7 @@ impl PeerHostCapability {
         Self::TerminalCursorReplayV1,
         Self::GitTrackedChangeCountV1,
         Self::FileTextEncodingV1,
+        Self::FileChunkReadV1,
         Self::MiniappMarketListingIdV1,
         Self::MiniappMarketSummariesV1,
         Self::SnapshotStorageV1,
@@ -258,6 +261,7 @@ impl PeerHostCapability {
             Self::TerminalCursorReplayV1 => "terminal_cursor_replay_v1",
             Self::GitTrackedChangeCountV1 => "git_tracked_change_count_v1",
             Self::FileTextEncodingV1 => "file_text_encoding_v1",
+            Self::FileChunkReadV1 => "file_chunk_read_v1",
             Self::MiniappMarketListingIdV1 => "miniapp_market_listing_id_v1",
             Self::MiniappMarketSummariesV1 => "miniapp_market_summaries_v1",
             Self::SnapshotStorageV1 => "snapshot_storage_v1",
@@ -328,6 +332,7 @@ const DESKTOP_CAPABILITIES: &[PeerHostCapability] = &[
     PeerHostCapability::SshNoneAuthV1,
     PeerHostCapability::GitTrackedChangeCountV1,
     PeerHostCapability::FileTextEncodingV1,
+    PeerHostCapability::FileChunkReadV1,
     PeerHostCapability::MiniappMarketListingIdV1,
     PeerHostCapability::MiniappMarketSummariesV1,
     PeerHostCapability::SnapshotStorageV1,
@@ -375,6 +380,7 @@ const CLI_CAPABILITIES: &[PeerHostCapability] = &[
     PeerHostCapability::TerminalCursorReplayV1,
     PeerHostCapability::GitTrackedChangeCountV1,
     PeerHostCapability::FileTextEncodingV1,
+    PeerHostCapability::FileChunkReadV1,
 ];
 
 /// The capabilities a peer host of the given kind publishes.

@@ -50,6 +50,7 @@ test("an answered live question replaces the pending editor with the host's repl
   });
   await app.press("label:explore-group-explore:tool:live-question");
   await app.waitFor("id:question-reply-live-question >> text:live stable");
+  expect(app.shows("id:question-result-live-question >> text:Question answered")).toBe(true);
   expect(app.shows("id:question-card-live-question")).toBe(false);
 });
 
@@ -80,6 +81,7 @@ test("settled questions show host answers and only fetch omitted detail when ope
   await openSession(app, "NSH skeleton");
   await app.press("label:explore-group-explore:tool:full-answer");
   await app.waitFor("id:question-reply-full-answer >> text:preview stable");
+  expect(app.shows("id:question-result-full-answer >> text:Question answered")).toBe(true);
   expect(app.shows("id:question-reply-full-answer >> text:Which checks for preview?")).toBe(true);
   expect(wholeReads).toBe(0);
 
@@ -97,7 +99,30 @@ test("settled questions show host answers and only fetch omitted detail when ope
   await app.press("id:question-result-cancelled-question");
   await app.press("id:question-result-superseded-question");
   await app.waitFor("Which channel for expired attempt?");
-  expect(app.shows("Send a follow-up")).toBe(false);
+  expect(app.shows("Send late answer")).toBe(false);
+});
+
+test("a single late answer omits both the assistant's prompt and its header", async () => {
+  const backend = createBackend();
+  const base = backend.handlers["openbitfun.invoke"];
+  const input = { questions: [inputFor("release").questions[0]] };
+  backend.handlers["openbitfun.invoke"] = (payload: unknown) => {
+    if ((payload as { action: string }).action !== "get_session_transcript_view") return base(payload);
+    return { ok: true, value: { sessionId: "session-1", mode: "full", cursor: null, hasEarlier: false, turns: [turn([
+      tool("single", { input, result: { status: "timeout" } }),
+    ])] } };
+  };
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  await app.press("label:explore-group-explore:tool:single");
+  await app.press("id:question-result-single");
+  await app.press("label:release stable");
+  await app.press("id:question-send-followup-single");
+  await app.waitFor("id:question-result-single >> text:Late answer sent");
+  expect(backend.calls.find(call => call.action === "submit_user_message")?.request).toMatchObject({
+    text: "Reply to the assistant after the time limit\n\nrelease stable",
+  });
+  expect(app.shows("id:question-reply-single >> text:Which channel for release?")).toBe(true);
 });
 
 test("a timed-out split question retains its draft on failure and sends from the source after swap", async () => {
@@ -169,7 +194,9 @@ test("a timed-out split question retains its draft on failure and sends from the
   expect(turnId).toMatch(/^turn_.+/);
   expect(request).toEqual({
     sessionId: "s-b1", workspaceId: "ws-b", agentType: "Standard", sendDuringTurn: "immediate",
-    text: "Which channel for owner?\nowner stable\n\nWhich checks for owner?\nSmoke\nVerify signatures",
+    text: "Reply to the assistant after the time limit\n\nQuestion 1\nowner stable\n\nQuestion 2\nSmoke\nVerify signatures",
   });
+  expect(app.shows(`${primary} >> id:question-result-shared-question >> text:Late answer sent`)).toBe(true);
+  expect(app.shows(`${primary} >> id:question-reply-shared-question >> text:Which checks for owner?`)).toBe(true);
   expect(host.fleetCalls.some(call => call.command === "submit_user_answers")).toBe(false);
 });

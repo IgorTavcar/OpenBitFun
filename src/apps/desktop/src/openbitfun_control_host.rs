@@ -949,6 +949,7 @@ fn desktop_provider_operation(
             "status",
             "start",
             "stop",
+            "unbind",
             "configure-bot",
             "weixin-login-start",
             "weixin-login-poll",

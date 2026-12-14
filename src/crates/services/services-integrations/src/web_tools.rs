@@ -169,11 +169,12 @@ pub(crate) fn validate_search_request(
 
 impl WebToolNetworkProvider {
     pub async fn fetch_text(url: &str) -> Result<WebFetchResponse, WebToolNetworkError> {
-        let client = crate::reqwest_client_builder()
-            .user_agent(USER_AGENT_VALUE)
-            .timeout(Duration::from_secs(WEB_FETCH_TIMEOUT_SECS))
-            .build()
-            .map_err(|error| WebToolNetworkError::BuildClient(error.to_string()))?;
+        let client = crate::build_reqwest_client(|builder| {
+            builder
+                .user_agent(USER_AGENT_VALUE)
+                .timeout(Duration::from_secs(WEB_FETCH_TIMEOUT_SECS))
+        })
+        .map_err(|error| WebToolNetworkError::BuildClient(error.to_string()))?;
 
         let response = client
             .get(url)
@@ -481,18 +482,19 @@ pub(crate) fn search_client(
     provider: WebSearchProviderId,
     timeout_secs: u64,
 ) -> Result<reqwest::Client, WebSearchError> {
-    crate::reqwest_client_builder()
-        .user_agent(USER_AGENT_VALUE)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|error| {
-            WebSearchError::new(
-                provider,
-                WebSearchErrorKind::InvalidConfiguration,
-                format!("Failed to create web search HTTP client: {error}"),
-            )
-        })
+    crate::build_reqwest_client(|builder| {
+        builder
+            .user_agent(USER_AGENT_VALUE)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(timeout_secs))
+    })
+    .map_err(|error| {
+        WebSearchError::new(
+            provider,
+            WebSearchErrorKind::InvalidConfiguration,
+            format!("Failed to create web search HTTP client: {error}"),
+        )
+    })
 }
 
 async fn post_keyed_search(

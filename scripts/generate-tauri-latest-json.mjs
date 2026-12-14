@@ -7,9 +7,10 @@
 //   platforms["darwin-<arch>"]      the SAME archive + signature: the bridge an
 //                                   installed Tauri build updates through
 //   Windows/Linux native entries are emitted when requested with
-//   --required-platforms and point to the signed portable archives.
+//   --required-platforms. Windows points to Inno Setup and duplicates it in
+//   `setup` for installed clients that read that field. Linux uses the tarball.
 //   manual_installers["darwin-<arch>"]    the DMG
-//   manual_installers["windows-x86_64"]   the native Windows zip
+//   manual_installers["windows-x86_64"]   the Windows Installer
 //   manual_installers["linux-<arch>"]     the native Linux tarball
 //
 // Usage: generate-tauri-latest-json.mjs --assets-dir <collected updater dir>
@@ -67,10 +68,6 @@ for (const file of walkFiles(assetsDir)) {
   platforms[legacyBridgePlatform(asset.arch)] = { ...entry };
 }
 
-if (Object.keys(platforms).length === 0) {
-  fail('No signed native updater archives were found. Expected OpenBitFun-nsh_<version>_<arch>.app.tar.gz with its .sig.');
-}
-
 const manifest = {
   version,
   notes: notesFile && existsSync(notesFile) ? readFileSync(notesFile, 'utf8').trim() : '',
@@ -88,7 +85,9 @@ if (installerAssetsDir) {
   }
   for (const file of walkFiles(installerAssetsDir)) {
     const asset = classifyDesktopReleaseAsset(file);
-    if (asset.kind !== 'manual' || asset.version !== version) {
+    const windowsSetup = asset.kind === 'windows-setup';
+    const manual = asset.kind === 'manual' && !asset.platform.startsWith('windows-');
+    if ((!windowsSetup && !manual) || asset.version !== version) {
       continue;
     }
     if (manualInstallers[asset.platform]) {
@@ -101,8 +100,9 @@ if (installerAssetsDir) {
     const url = releaseUrl(basename(file));
     manualInstallers[asset.platform] = { url, signature_url: `${url}.sig` };
     const nativeKey = `${asset.platform}-nsh`;
-    if (/^(windows|linux)-/.test(asset.platform) && requiredPlatforms.includes(nativeKey)) {
-      platforms[nativeKey] = { url, signature: readFileSync(signaturePath, 'utf8').trim() };
+    if ((windowsSetup || asset.platform.startsWith('linux-')) && requiredPlatforms.includes(nativeKey)) {
+      const entry = { url, signature: readFileSync(signaturePath, 'utf8').trim() };
+      platforms[nativeKey] = windowsSetup ? { ...entry, setup: entry } : entry;
     }
   }
 }
@@ -113,6 +113,9 @@ if (missingManual.length > 0) {
 }
 
 const missingPlatforms = requiredPlatforms.filter((platform) => !platforms[platform]);
+if (Object.keys(platforms).length === 0) {
+  fail('No signed native updater archives were found.');
+}
 if (missingPlatforms.length > 0) {
   fail(`Missing required updater platforms: ${missingPlatforms.join(', ')}`);
 }

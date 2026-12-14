@@ -27,7 +27,8 @@ const presentations: Record<string, ComponentPresentation> = {
   MobileFileButton: "compact", MobileLink: "compact",
   MobileAvatar: "compact", MobileCheckbox: "compact", MobileSwitch: "compact", MobileTag: "compact",
   MobileTextField: "fields", MobileTextarea: "fields",
-  MobileSelect: "fields", MobileStepper: "fields",
+  // The open state mounts a modal choice sheet over the whole workbench.
+  MobileSelect: "interactive", MobileStepper: "fields",
   MobileCard: "cards", MobileStatus: "cards",
   MobileBanner: "stack", MobilePageHeader: "stack", MobileSection: "stack", MobileListRow: "stack",
   MobileRadioGroup: "stack", MobileToolbar: "stack",

@@ -4,6 +4,7 @@
 // here. Display only, as the sidebar tree is (`ui/deviceSidebar.tsx`).
 
 import { Scroll, Text, View, type JSX, type ViewRef } from "nsh";
+import { ControlBackground } from "../../../../design-system/packages/nsh-ui/src/fieldSurface";
 import { openGlobalSearchFromRef } from "../globalSearchStore";
 import { tr } from "../i18n";
 import { layout, palette, radii, space, textStyle } from "../theme";
@@ -27,11 +28,8 @@ function SearchEntry(): JSX.Element {
       style={{
         height: layout.touchTarget,
         paddingHorizontal: space.md,
-        borderRadius: radii.pill,
+        borderRadius: radii.md,
         borderCurve: "continuous",
-        borderWidth: 1,
-        borderColor: palette().border,
-        backgroundColor: palette().panelRaised,
         flexDirection: "row",
         alignItems: "center",
         gap: space.sm,
@@ -39,8 +37,9 @@ function SearchEntry(): JSX.Element {
         ...pressTransition(MOTION_DURATION.fast),
       }}
     >
-      <Icon name="search" size={16} color={palette().chromeTextMuted} />
-      <Text style={{ ...textStyle("body", { color: palette().chromeTextMuted }), flex: 1, minWidth: 0, numberOfLines: 1 }}>
+      <ControlBackground maxHeight={layout.phoneFieldHeight} style={{ borderRadius: radii.md, backgroundColor: palette().surfaceSubtle }} />
+      <Icon name="search" size={16} color={palette().textMuted} />
+      <Text style={{ ...textStyle("body", { color: palette().textMuted }), flex: 1, minWidth: 0, numberOfLines: 1 }}>
         {tr("nav.search")}
       </Text>
     </View>
@@ -56,9 +55,9 @@ export function SessionListScene(): JSX.Element {
       style={{ flex: 1, minHeight: 0, backgroundColor: palette().canvas }}
       contentStyle={{
         paddingHorizontal: layout.phoneGutter,
-        paddingTop: space.md,
+        paddingTop: 0,
         paddingBottom: space.x5l,
-        gap: space.md,
+        gap: space.sm,
       }}
     >
       <SearchEntry />

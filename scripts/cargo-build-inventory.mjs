@@ -1,8 +1,8 @@
 // Cargo emits compiler-artifact for fresh units too. Keep the last successful
 // build's inventory beside its profile so GC can also protect reused outputs.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
@@ -10,6 +10,19 @@ import { randomUUID } from 'node:crypto';
 const inventoryName = '.openbitfun-cargo-inventory-v1.json';
 const hashPattern = /^[0-9a-f]{16}$/;
 const unpublishedProfiles = new Set();
+let managedBuildDirCargoCache;
+
+/**
+ * Returns true when the active `cargo` binary manages its own shared build
+ * directory outside `./target` (e.g. `huacnlee/cargo`), in which case local
+ * `./target` does not hold `deps/` or `.fingerprint/` for OpenBitFun's GC.
+ */
+export function isManagedBuildDirCargo() {
+  if (managedBuildDirCargoCache !== undefined) return managedBuildDirCargoCache;
+  const result = spawnSync('cargo', ['-V'], { encoding: 'utf8', windowsHide: true });
+  managedBuildDirCargoCache = result.status === 0 && String(result.stdout ?? '').includes('huacnlee/cargo');
+  return managedBuildDirCargoCache;
+}
 
 export function readCargoInventory(profileDir) {
   if (unpublishedProfiles.has(resolve(profileDir))) throw new Error('Cargo inventory was not published');
@@ -37,6 +50,7 @@ export async function buildWithCargoInventory(args, { cwd, env, profileDir, root
   const child = spawn('cargo', cargoArgs, { cwd, env, stdio: ['inherit', 'pipe', 'inherit'], windowsHide: true });
   const hashes = new Set();
   const crates = new Set();
+  const executables = new Map();
   let finished = false;
   let complete = true;
   function recordOutput(path) {
@@ -59,6 +73,9 @@ export async function buildWithCargoInventory(args, { cwd, env, profileDir, root
       if (msg.reason === 'build-finished') finished = msg.success;
       if (msg.reason === 'compiler-artifact') {
         crates.add(msg.target.name.replaceAll('-', '_'));
+        if (typeof msg.executable === 'string' && msg.executable) {
+          executables.set(msg.target.name, msg.executable);
+        }
         if (!msg.filenames.length) complete = false;
         for (const path of msg.filenames) recordOutput(path);
       }
@@ -79,6 +96,10 @@ export async function buildWithCargoInventory(args, { cwd, env, profileDir, root
   const inventory = complete && finished && hashes.size && crates.size
     ? { hashes: [...hashes], crates: [...crates], rootPackage, buildId } : null;
   const dest = join(profileDir, inventoryName);
+  if (inventory === null && !existsSync(dest)) {
+    unpublishedProfiles.delete(resolve(profileDir));
+    return { executables, inventory };
+  }
   const temp = `${dest}.${buildId}.tmp`;
   try {
     writeFileSync(temp, JSON.stringify(inventory));
@@ -94,4 +115,5 @@ export async function buildWithCargoInventory(args, { cwd, env, profileDir, root
       console.warn(`[target-gc] Cannot invalidate inventory for ${profileDir}: ${cleanupError.message}`);
     }
   }
+  return { executables, inventory };
 }

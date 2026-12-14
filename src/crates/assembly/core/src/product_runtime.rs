@@ -3203,6 +3203,28 @@ impl CoreAgentRuntimeCompatibility {
         .await
     }
 
+    pub async fn render_persisted_session_markdown(
+        &self,
+        storage_path: &Path,
+        session_id: &str,
+    ) -> OpenBitFunResult<String> {
+        let metadata = self
+            .load_persisted_session_metadata(storage_path, session_id)
+            .await?
+            .ok_or_else(|| {
+                OpenBitFunError::NotFound(format!("Session metadata not found: {session_id}"))
+            })?;
+        let turns = self
+            .load_persisted_session_turns(storage_path, session_id, None)
+            .await?;
+        Ok(
+            crate::agentic::session::transcript_render::render_markdown_transcript(
+                &metadata.session_name,
+                &turns,
+            ),
+        )
+    }
+
     pub async fn export_persisted_session_transcript(
         &self,
         storage_path: &Path,
@@ -6278,6 +6300,12 @@ mod tests {
                 .phase,
             crate::agentic::session::revert::SessionRevertPhase::Staged
         );
+        let markdown = compatibility
+            .render_persisted_session_markdown(&storage_path, session_id)
+            .await
+            .expect("Markdown rendering should respect the staged undo");
+        assert!(markdown.starts_with("# Latest fork\n\n## Turn 1\n\n### User\n\nfork here"));
+        assert!(!markdown.contains("hidden by undo"));
         let visible_tail = compatibility
             .load_persisted_session_turns(&storage_path, session_id, Some(1))
             .await

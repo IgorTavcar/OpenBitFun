@@ -7,7 +7,7 @@ import {
   activeScene, activeSession, activeSessionDevice, activeSessionId, activeWorkspaceId, closeSessionView,
   libraryTab, navigateScene, selectSession, type LibraryTab, type SceneId,
 } from "../state";
-import { componentAppearance, componentChromeAppearance, palette, radii, space } from "../theme";
+import { componentAppearance, palette, space } from "../theme";
 import { workbenchTabs as tabs, type WorkbenchTarget } from "../workbenchTabStore";
 import { Icon, type IconName } from "./icons";
 import { motionReduced } from "./motion";
@@ -195,11 +195,12 @@ export function WorkbenchTabs(props: { onNewSession?: () => void } = {}) {
   const viewport = signal<Size>({ width: 0, height: 0 });
   const scrollOffset = signal(0);
   const scrollRef = signal<ScrollRef | null>(null);
-  const newTabWidth = () => (props.onNewSession ? 26 + space.xs : 0);
+  const tabHeight = computed(() => sizeToken("control.tabGroup.itemHeightSm", componentAppearance()));
+  const tabIconSize = computed(() => sizeToken("control.tabGroup.itemIconSizeSm", componentAppearance()));
+  const newTabWidth = () => (props.onNewSession ? tabHeight() + space.xs : 0);
   // Measure available width from the outer strip (excluding `+`) so showing inline
   // scroll buttons never causes oscillation when the window widens back past overflow.
   const availableScrollWidth = computed(() => Math.max(0, stripWidth() - newTabWidth()));
-  const tabHeight = computed(() => sizeToken("control.tabGroup.itemHeightSm", componentAppearance()));
   const dividerStride = computed(() =>
     sizeToken("border.width.default", componentAppearance()) + sizeToken("space.1", componentAppearance()),
   );
@@ -373,17 +374,16 @@ export function WorkbenchTabs(props: { onNewSession?: () => void } = {}) {
         style={{ minWidth: 0, flexShrink: 1, alignSelf: "stretch" }}
         contentStyle={{ flexDirection: "row", alignItems: "center" }}>
         <View style={{ flexDirection: "row", flexShrink: 0, paddingHorizontal: space.xs }}>
-          <DocumentTabs label={tr("workbench.tabs")}
+          <DocumentTabs label={tr("workbench.tabs")} shape="row"
             tabWidth={metrics().tabWidth}
-            activeAppearance={componentChromeAppearance()}
             items={tabs().map(target => {
               const active = target.id === currentTarget()?.id;
               return {
                 id: target.id,
                 label: titleOf(target),
                 labelTestID: target.scene === "sessions" && active ? "session-title" : undefined,
-                leading: <Icon name={iconOf(target)} size={13} color={active ? palette().chromeText : palette().textMuted} />,
-                trailing: target.pinned ? <Icon name="pin" size={11} color={active ? palette().chromeTextMuted : palette().textMuted} /> : undefined,
+                leading: <Icon name={iconOf(target)} size={tabIconSize()} color={active ? palette().text : palette().textMuted} />,
+                trailing: target.pinned ? <Icon name="pin" size={space.md} color={palette().textSecondary} /> : undefined,
                 closeLabel: tr("workbench.closeTab", { title: titleOf(target) }),
               };
             })}
@@ -401,14 +401,11 @@ export function WorkbenchTabs(props: { onNewSession?: () => void } = {}) {
       <If when={Boolean(props.onNewSession)}>
         <IconButton
           icon="plus"
-          size="xs"
-          boxSize={26}
-          iconSize={13}
-          shape="circle"
+          boxSize={tabHeight()}
+          iconSize={space.lg}
           testID="workbench-new-tab"
           accessibilityLabel={tr("nav.newSession")}
           tooltip={tr("nav.newSession")}
-          style={{ borderRadius: radii.pill, flexShrink: 0 }}
           onPress={() => props.onNewSession?.()}
         />
       </If>
