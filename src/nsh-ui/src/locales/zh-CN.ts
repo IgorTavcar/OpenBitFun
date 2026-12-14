@@ -1950,6 +1950,8 @@ export const zhCNMessages: Record<MessageKey, string> = {
   "settings.models.usedByDefaults": "正被设为 {{count}} 项默认模型，删除后会清除。",
   "settings.models.providerDeletePartial": "已删除 {{removed}}/{{total}} 个模型后中止：{{error}}",
   "settings.models.providerDeleted": "已删除 {{name}}",
+  "settings.models.enabled": "已启用模型 {{name}}",
+  "settings.models.disabled": "已禁用模型 {{name}}",
   "settings.models.deleteProviderConfirm": "确认删除（{{count}} 个模型）",
   "settings.models.deleteProvider": "删除供应商",
   "settings.models.manualModelIds": "手动输入模型 ID",

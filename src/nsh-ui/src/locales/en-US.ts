@@ -1951,6 +1951,8 @@ export const enUSMessages = {
   "settings.models.usedByDefaults": "In use as a default ({{count}}); deleting clears it.",
   "settings.models.providerDeletePartial": "Removed {{removed}} of {{total}} models, then stopped: {{error}}",
   "settings.models.providerDeleted": "Deleted {{name}}",
+  "settings.models.enabled": "Enabled {{name}}",
+  "settings.models.disabled": "Disabled {{name}}",
   "settings.models.deleteProviderConfirm": "Delete all {{count}}",
   "settings.models.deleteProvider": "Delete provider",
   "settings.models.manualModelIds": "Model IDs typed by hand",

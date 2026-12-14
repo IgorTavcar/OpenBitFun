@@ -19,7 +19,9 @@ import {
   modelDraft,
   modelFormOpen,
   modelSettingsNotice,
+  modelTestOutcomes,
   upsertModels,
+  type ConnectionTestOutcome,
   type ModelCatalogModel,
   type ModelCatalogProvider,
   type ModelDraft,
@@ -62,14 +64,6 @@ export interface ConnectionTestResult {
   error_category?: string;
   http_status?: number;
   error_details?: string;
-  errorDetails?: string;
-}
-
-export interface ConnectionTestOutcome {
-  status: "idle" | "testing" | "success" | "error";
-  success?: boolean;
-  message?: string;
-  responseTimeMs?: number;
   errorDetails?: string;
 }
 
@@ -165,7 +159,6 @@ export const discoverySearchQuery = signal("");
 export const selectedDiscoveredIds = signal<string[]>([]);
 
 export const draftTestOutcome = signal<ConnectionTestOutcome>({ status: "idle" });
-export const modelTestOutcomes = signal<Record<string, ConnectionTestOutcome>>({});
 
 export function resetRemoteDiscovery(): void {
   discoveryCoordinator.reset();
@@ -553,27 +546,24 @@ export async function testDraftConnection(draft: ModelDraft): Promise<void> {
 }
 
 export async function testSavedModelConnection(model: StoredModel): Promise<void> {
-  const key = JSON.stringify([deviceContext(), model.id]);
-  const reason = modelUnavailableReason(model);
-  if (reason) {
-    modelTestOutcomes.update(current => ({ ...current, [key]: { status: "error", success: false, errorDetails: reason } }));
-    return;
-  }
-  modelTestOutcomes.update(current => ({ ...current, [key]: { status: "testing" } }));
+  if (model.enabled === false || modelUnavailableReason(model)) return;
+  const testing: ConnectionTestOutcome = { status: "testing" };
+  modelTestOutcomes.update(current => new Map(current).set(model.id, testing));
+  let outcome: ConnectionTestOutcome;
   try {
     const result = await invokeCommand<ConnectionTestResult>("test_ai_config_connection", {
       config: model,
     });
-    const outcome = outcomeFromResult(result);
-    modelTestOutcomes.update(current => ({ ...current, [key]: outcome }));
+    outcome = outcomeFromResult(result);
   } catch (error) {
-    modelTestOutcomes.update(current => ({
-      ...current,
-      [key]: {
-        status: "error",
-        success: false,
-        errorDetails: localizeHostError(error, "model") || tr("settings.models.testFailed"),
-      },
-    }));
+    outcome = {
+      status: "error",
+      success: false,
+      errorDetails: localizeHostError(error, "model") || tr("settings.models.testFailed"),
+    };
+  }
+  // An old host can finish after disable, re-enable or a new test on the same row.
+  if (modelTestOutcomes().get(model.id) === testing) {
+    modelTestOutcomes.update(current => new Map(current).set(model.id, outcome));
   }
 }

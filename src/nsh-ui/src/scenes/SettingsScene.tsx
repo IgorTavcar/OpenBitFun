@@ -286,7 +286,6 @@ import {
   discoverySearchQuery,
   draftTestOutcome,
   mergedDiscoveredOptions,
-  modelTestOutcomes,
   previewRequestUrl,
   remoteDiscoveredModels,
   remoteDiscoveryError,
@@ -345,6 +344,7 @@ import {
   loadModelCatalog,
   modelSettingsLoaded,
   modelSettingsNotice,
+  modelTestOutcomes,
   normalizeModelFormat,
   openModelForm,
   saveModelDraft,
@@ -4728,7 +4728,7 @@ function ModelRow(props: { providerLabel?: string; lastInProvider?: boolean; mod
       .filter(slot => defaultModels()[slot] === id)
       .map(slot => tr(DEFAULT_MODEL_SLOT_KEYS[slot].labelKey));
   };
-  const outcome = () => modelTestOutcomes()[JSON.stringify([deviceContext(), props.model().id])] ?? { status: "idle" as const };
+  const outcome = () => modelTestOutcomes().get(props.model().id) ?? { status: "idle" as const };
   const unavailable = () => modelUnavailableReason(props.model());
   const disabled = () => Boolean(unavailable()) || props.model().enabled === false;
   const menuKey = () => `model-${props.model().id}`;
@@ -4824,7 +4824,7 @@ function ModelRow(props: { providerLabel?: string; lastInProvider?: boolean; mod
               id: "test",
               label: tr("settings.models.testConnection"),
               icon: "activity",
-              disabled: Boolean(unavailable()) || outcome().status === "testing",
+              disabled: disabled() || outcome().status === "testing",
               accessibilityLabel: `model-test-${props.model().id}`,
               onSelect: () => {
                 rowMenuId.set(null);

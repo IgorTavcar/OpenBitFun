@@ -96,11 +96,23 @@ pub(crate) async fn refresh_models_dev_catalog_now() -> Result<Value, String> {
 }
 
 pub(crate) async fn test_ai_config_connection(args: &Value) -> Result<Value, String> {
-    use openbitfun_core::service::config::types::{AIModelConfig, ModelCapability, ModelCategory};
+    use openbitfun_core::service::config::{get_global_config_service, types::AIModelConfig};
     let request = crate::peer_host::args::request_value(args);
     let config: AIModelConfig =
         serde_json::from_value(request.get("config").cloned().ok_or("Missing config")?)
             .map_err(|error| format!("Invalid model configuration: {error}"))?;
+    let model_id = config.id.clone();
+    get_global_config_service()
+        .await
+        .map_err(|error| error.to_string())?
+        .run_model_connection_test(&model_id, probe_model_connection(config))
+        .await
+}
+
+async fn probe_model_connection(
+    config: openbitfun_core::service::config::types::AIModelConfig,
+) -> Result<Value, String> {
+    use openbitfun_core::service::config::types::{ModelCapability, ModelCategory};
     if let Some(result) = openbitfun_core::agentic::execution::round_model_routing::configuration::test_configured_router_connection(&config)
         .await.map_err(|error| error.to_string())?
     {

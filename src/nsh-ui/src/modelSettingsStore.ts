@@ -72,6 +72,17 @@ export const modelSettingsLoaded = signal(false);
 export const modelSettingsReadError = signal("");
 export const modelSettingsNotice = signal("");
 
+export interface ConnectionTestOutcome {
+  status: "idle" | "testing" | "success" | "error";
+  success?: boolean;
+  message?: string;
+  responseTimeMs?: number;
+  errorDetails?: string;
+}
+
+/** Saved-row tests belong to the same device and lifetime as the stored list. */
+export const modelTestOutcomes = signal<ReadonlyMap<string, ConnectionTestOutcome>>(new Map());
+
 /**
  * Request formats the host's providers speak, as the React model editor lists
  * them. The Responses API is `responses`; `response` is an older spelling a
@@ -138,6 +149,15 @@ export async function refreshModelLabels(): Promise<void> {
 function setStoredModels(list: StoredModel[], providers?: StoredProviderGroup[]): void {
   if (providers) storedProviderGroups.set(providers);
   modelListTicket += 1;
+  const tests = modelTestOutcomes();
+  if (tests.size) {
+    const next = new Map<string, ConnectionTestOutcome>();
+    for (const model of list) {
+      const outcome = tests.get(model.id);
+      if (outcome && model.enabled !== false && !model.unavailableReason) next.set(model.id, outcome);
+    }
+    if (next.size !== tests.size) modelTestOutcomes.set(next);
+  }
   storedModels.set(list);
   void refreshModelLabels();
 }
@@ -416,6 +436,7 @@ export async function loadModels(): Promise<void> {
     modelLabelsTicket += 1;
     modelSettingsLoaded.set(false);
     modelSettingsNotice.set("");
+    modelTestOutcomes.set(new Map());
     storedModels.set([]);
     storedProviderGroups.set(null);
     providerCustomBodySupported.set(false);
@@ -891,8 +912,9 @@ async function patchModel(id: string, patch: Omit<ModelUpsert, "id">, done: stri
 }
 
 export async function setModelEnabled(id: string, enabled: boolean): Promise<void> {
-  const name = storedModels().find(entry => entry.id === id)?.name ?? id;
-  await patchModel(id, { enabled }, `${name} is ${enabled ? "enabled" : "disabled"}`);
+  const model = storedModels().find(entry => entry.id === id);
+  const name = model ? modelOptionLabel(model) : id;
+  await patchModel(id, { enabled }, tr(enabled ? "settings.models.enabled" : "settings.models.disabled", { name }));
 }
 
 function positiveInteger(text: string): number | undefined | null {
