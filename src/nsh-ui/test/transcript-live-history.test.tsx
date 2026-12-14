@@ -13,7 +13,7 @@
 //    contract and loads earlier history while its turn streams.
 
 import { expect, open, test } from "nsh/test";
-import { createBackend, openSession } from "./support";
+import { composerValue, createBackend, openSession } from "./support";
 
 const DESKTOP = { width: 1440, height: 900, platform: "macos" as const };
 
@@ -191,6 +191,7 @@ test("scrolling up during an active streaming turn loads earlier history immedia
 });
 
 test("sending before initial transcript load returns still loads settled history above the running turn", async () => {
+  const question = "Immediate question before load finishes";
   const settledHistory = Array.from({ length: 6 }, (_, idx) => makeFoldedCodingTurn(idx, 2));
   let releaseInitialLoad!: () => void;
   const initialGate = new Promise<void>(resolve => {
@@ -284,21 +285,24 @@ test("sending before initial transcript load returns still loads settled history
     // User types and sends before the initial transcript read resolves.
     // Do not await `app.type`/`app.press` before releasing `initialGate`: each
     // action waits for in-flight host invokes to settle against the held read.
-    typing = app.type("composer", "Immediate question before load finishes");
-    await app.waitFor("Immediate question before load finishes", { timeout: 5_000 });
+    typing = app.type("composer", question);
+    // A concurrent waitFor can acquire the driver before type and hold it
+    // for the whole timeout. Poll the draft so the input step can run.
+    await app.waitUntil(() => composerValue(app) === question, { timeout: 5_000 });
     sending = app.press("label:Send");
     await app.waitUntil(() => inProgressTurn !== null, { timeout: 5_000 });
+    expect(inProgressTurn!.user.text).toBe(question);
   } finally {
     // Release the initial read (which returned only the unsettled Turn 6 with hasEarlier=true).
     releaseInitialLoad();
+    await Promise.all([switchSession, typing, sending]);
   }
-  await Promise.all([switchSession, typing, sending]);
   await app.host.send("openbitfun.event", {
     event: "agentic://dialog-turn-started",
     payload: {
       sessionId: "session-fast-send",
       turnId: inProgressTurn!.turnId,
-      userInput: "Immediate question before load finishes",
+      userInput: question,
     },
   });
 
@@ -308,7 +312,7 @@ test("sending before initial transcript load returns still loads settled history
     { timeout: 10_000 },
   );
   await app.waitFor("Historical prompt 5", { timeout: 10_000 });
-  expect(app.shows("Immediate question before load finishes")).toBe(true);
+  expect(app.shows(question)).toBe(true);
 });
 
 test("secondary split pane loads earlier history while streaming without waiting for turn end", async () => {
