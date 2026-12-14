@@ -366,7 +366,6 @@ struct CompressionRuntimeScaffold {
 
 #[derive(Debug, Clone)]
 struct TurnPromptScaffold {
-    current_turn_hint: Option<&'static str>,
     system_prompt_message: Message,
     prepended_prompt_reminders: PrependedPromptReminders,
 }
@@ -596,7 +595,6 @@ struct FinalizeRoundInput<'a> {
     context_window: usize,
     tool_definitions: Option<Vec<ToolDefinition>>,
     reminder_text: &'a str,
-    current_turn_hint: Option<&'a str>,
     messages: &'a [Message],
     prepended_reminders: &'a [&'a str],
     primary_model_facts: &'a PrimaryModelFacts,
@@ -1774,21 +1772,12 @@ impl ExecutionEngine {
             )
             .await?;
 
+        // Keep whiteboard guidance stable across turns and panel visibility changes
+        // so the model can reuse the conversation prefix.
         if input.runtime_context_needs.whiteboard {
             if let Some(guidance) = get_embedded_prompt("session_whiteboard") {
                 system_prompt.push_str("\n\n");
                 system_prompt.push_str(guidance);
-                if input
-                    .context
-                    .context
-                    .get("whiteboardContext")
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                    .is_some_and(|board| board["visible"] == true)
-                {
-                    system_prompt.push_str(
-                        "\nThe user has this conversation's whiteboard open in the side panel.",
-                    );
-                }
             }
         }
         Self::log_turn_prompt_scaffold(
@@ -1800,11 +1789,6 @@ impl ExecutionEngine {
         );
 
         Ok(TurnPromptScaffold {
-            current_turn_hint: if input.runtime_context_needs.whiteboard {
-                get_embedded_prompt("session_whiteboard_target")
-            } else {
-                None
-            },
             system_prompt_message: Message::system(system_prompt),
             prepended_prompt_reminders,
         })
@@ -2079,7 +2063,6 @@ impl ExecutionEngine {
             input.primary_model_facts.supports_image_inputs,
             true,
             input.prepended_reminders,
-            input.current_turn_hint,
         )
         .await?;
 
@@ -2161,7 +2144,6 @@ impl ExecutionEngine {
             attach_images,
             false,
             prepended_reminders,
-            None,
         )
         .await
     }
@@ -2175,7 +2157,6 @@ impl ExecutionEngine {
         attach_images: bool,
         view_image_unavailable: bool,
         prepended_reminders: &[&str],
-        mut current_turn_hint: Option<&str>,
     ) -> OpenBitFunResult<Vec<AIMessage>> {
         let limits = ImageLimits::for_provider(provider);
 
@@ -2205,16 +2186,6 @@ impl ExecutionEngine {
                 || Self::is_stale_interrupted_continue(msg, current_turn_id)
             {
                 continue;
-            }
-
-            // Keep host context next to the new human input even after a long tool history.
-            // This projection leaves the user's transcript and earlier turns untouched.
-            if msg.metadata.turn_id.as_deref() == Some(current_turn_id)
-                && msg.is_actual_user_message()
-            {
-                if let Some(hint) = current_turn_hint.take() {
-                    result.push(AIMessage::user(render_system_reminder(hint.trim())));
-                }
             }
 
             match &msg.content {
@@ -4759,7 +4730,6 @@ impl ExecutionEngine {
                     primary_supports_image_understanding,
                     view_image_unavailable,
                     &send_prepended_reminders,
-                    turn_prompt_scaffold.current_turn_hint,
                 )
                 .await?;
                 let round_lifecycle =
@@ -5413,7 +5383,6 @@ impl ExecutionEngine {
                                 prepended_reminders: &finalize_prepended_reminders,
                                 messages: &finalize_messages,
                                 reminder_text: finalize_reminder,
-                                current_turn_hint: turn_prompt_scaffold.current_turn_hint,
                                 tool_definitions: tool_definitions.clone(),
                                 context_window,
                             })
@@ -5523,7 +5492,6 @@ impl ExecutionEngine {
                             .ordered_reminders(),
                         messages: &correction_messages,
                         reminder_text: &feedback,
-                        current_turn_hint: turn_prompt_scaffold.current_turn_hint,
                         tool_definitions: None,
                         context_window: compression_trigger_budget.context_window,
                     })
@@ -5656,7 +5624,6 @@ impl ExecutionEngine {
                 self.event_queue.clone(),
                 self.session_manager.clone(),
                 PromptSuggestionRequest {
-                    current_turn_hint: turn_prompt_scaffold.current_turn_hint,
                     session_id: context.session_id.clone(),
                     turn_id: context.dialog_turn_id.clone(),
                     messages: messages.clone(),
@@ -6563,7 +6530,6 @@ mod tests {
             true,
             false,
             &[],
-            None,
         )
         .await
         .unwrap();
@@ -6580,7 +6546,6 @@ mod tests {
             true,
             false,
             &[],
-            None,
         )
         .await
         .unwrap();
@@ -6592,51 +6557,6 @@ mod tests {
         let text = outgoing[0].content.as_deref().unwrap();
         assert!(text.contains("Workspace screenshot"));
         assert!(!text.contains("may have changed"));
-    }
-
-    #[tokio::test]
-    async fn whiteboard_target_stays_with_the_followup_after_external_tool_history() {
-        let history = vec![
-            Message::user("Draw the architecture on the board".into()).with_turn_id("old".into()),
-            Message::assistant("I prepared the diagram. Next I can upload it to Feishu.".into())
-                .with_turn_id("old".into()),
-            Message::user("在白板把这张架构图上传上去".into()).with_turn_id("now".into()),
-            Message::assistant("Checking the existing diagram".into()).with_turn_id("now".into()),
-        ];
-        let hint = "The destination is this conversation's OpenBitFun whiteboard";
-        for target in [None, Some(hint)] {
-            let outgoing = ExecutionEngine::build_ai_message_prefix_for_send(
-                &history,
-                "openai",
-                ToolUseContext::for_tool_listing(None, None),
-                "now",
-                Message::image_turn_start(&history, "now"),
-                false,
-                false,
-                &[],
-                target,
-            )
-            .await
-            .unwrap();
-            let followup = 2;
-            assert_eq!(
-                outgoing.len(),
-                history.len() + usize::from(target.is_some())
-            );
-            if target.is_some() {
-                assert!(outgoing[followup]
-                    .content
-                    .as_deref()
-                    .unwrap()
-                    .contains(hint));
-            }
-            assert_eq!(
-                outgoing[followup + usize::from(target.is_some())]
-                    .content
-                    .as_deref(),
-                Some("在白板把这张架构图上传上去")
-            );
-        }
     }
 
     #[tokio::test]
@@ -6662,7 +6582,6 @@ mod tests {
                 true,
                 true,
                 &[],
-                None,
             )
             .await
             .unwrap();
@@ -6967,21 +6886,16 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn prepended_deferred_listing_stays_on_the_session_baseline_when_tools_arrive() {
-        use crate::agentic::skill_agent_snapshot::{
-            DeferredToolSnapshotEntry, TurnSkillAgentSnapshot,
-        };
-
-        let (temp, engine) = super::compression_tests::engine();
-        let session_id = "deferred-listing-session";
-        let workspace_root = temp.path().to_path_buf();
-        let context = crate::agentic::execution::types::ExecutionContext {
+    fn prompt_test_context(
+        session_id: &str,
+        workspace_root: &std::path::Path,
+    ) -> super::ExecutionContext {
+        super::ExecutionContext {
             session_id: session_id.to_string(),
             dialog_turn_id: "turn-1".to_string(),
             turn_index: 1,
             agent_type: "Standard".to_string(),
-            workspace: Some(WorkspaceBinding::new(None, workspace_root.clone())),
+            workspace: Some(WorkspaceBinding::new(None, workspace_root.to_path_buf())),
             context: HashMap::new(),
             subagent_parent_info: None,
             permission_delegation: None,
@@ -6996,7 +6910,69 @@ mod tests {
             round_injection: None,
             emit_lifecycle_events: false,
             recover_partial_on_cancel: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn whiteboard_visibility_and_followups_preserve_the_request_prefix() {
+        let (temp, engine) = super::compression_tests::engine();
+        let mut context = prompt_test_context("board-session", temp.path());
+        let agent = crate::agentic::agents::get_agent_registry()
+            .get_agent("Standard", None)
+            .unwrap();
+        let tools = ["create_mermaid_diagram"];
+        let manifest = resolved_tool_manifest(&tools, &tools);
+        let guidance = super::get_embedded_prompt("session_whiteboard").unwrap();
+        let mut history = Vec::new();
+        let mut previous = Vec::new();
+        for (turn, visible, text) in [
+            ("first", false, "Draw a diagram"),
+            ("next", true, "Revise it"),
+        ] {
+            context.dialog_turn_id = turn.into();
+            context.context.insert(
+                "whiteboardContext".into(),
+                json!({"visible": visible}).to_string(),
+            );
+            let scaffold = engine
+                .resolve_turn_prompt_scaffold(super::TurnPromptScaffoldInput {
+                    context: &context,
+                    current_agent: agent.as_ref(),
+                    model_name: "model",
+                    supports_image_understanding: false,
+                    tool_listing_sections: ToolListingSections::default(),
+                    runtime_context_needs: runtime_context_needs_for_manifest(&manifest),
+                    stage: "test",
+                })
+                .await
+                .unwrap();
+            ExecutionEngine::apply_turn_prompt_scaffold_to_messages(&mut history, &scaffold);
+            history.push(Message::user(text.into()).with_turn_id(turn.into()));
+            let reminders = scaffold.prepended_prompt_reminders.ordered_reminders();
+            let outgoing = ExecutionEngine::build_ai_messages_for_send(
+                &history, "openai", None, None, turn, false, &reminders,
+            )
+            .await
+            .unwrap();
+            assert!(outgoing[0].content.as_deref().unwrap().ends_with(guidance));
+            assert_eq!(outgoing.len(), history.len() + reminders.len());
+            assert_eq!(outgoing.last().unwrap().content.as_deref(), Some(text));
+            assert_eq!(json!(&outgoing[..previous.len()]), json!(&previous));
+            previous = outgoing;
+            history.push(Message::assistant("Done".into()).with_turn_id(turn.into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn prepended_deferred_listing_stays_on_the_session_baseline_when_tools_arrive() {
+        use crate::agentic::skill_agent_snapshot::{
+            DeferredToolSnapshotEntry, TurnSkillAgentSnapshot,
         };
+
+        let (temp, engine) = super::compression_tests::engine();
+        let session_id = "deferred-listing-session";
+        let workspace_root = temp.path().to_path_buf();
+        let context = prompt_test_context(session_id, &workspace_root);
         let agent = crate::agentic::agents::get_agent_registry()
             .get_agent("Standard", None)
             .expect("Standard agent should be registered");
@@ -8298,7 +8274,6 @@ mod tests {
     #[test]
     fn refreshed_turn_prompt_scaffold_replaces_existing_system_message() {
         let scaffold = TurnPromptScaffold {
-            current_turn_hint: None,
             system_prompt_message: Message::system("new system prompt".to_string()),
             prepended_prompt_reminders: PrependedPromptReminders::default(),
         };
@@ -8318,7 +8293,6 @@ mod tests {
     #[test]
     fn refreshed_turn_prompt_scaffold_inserts_system_message_when_missing() {
         let scaffold = TurnPromptScaffold {
-            current_turn_hint: None,
             system_prompt_message: Message::system("new system prompt".to_string()),
             prepended_prompt_reminders: PrependedPromptReminders::default(),
         };
