@@ -21,6 +21,7 @@ import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types";
 import { clearSpot, mermaidElements, NEW_NOTE_SIZE } from "./boardCompose";
 import { applySceneProposal, type SceneProposal } from "./sessionProposal";
 import { selectionImageScale } from "./boardImageScale";
+import { fitTextWidths } from "./textWidths";
 import { sessionLibrary } from "./sessionLibrary";
 import { enableFileExport, finishFileExport, readDataUrl } from "./sessionFileAccess";
 
@@ -69,9 +70,12 @@ function Library({ api }: { api: ExcalidrawImperativeAPI }) {
 }
 function SessionEditor({ scene, lang, libraryIO }: { scene: Scene | null; lang: string; libraryIO: boolean }) {
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
+  const [initialData] = useState(() => scene
+    ? fitTextWidths(scene.elements ?? []).then(elements => ({ ...scene, elements, scrollToContent: true }))
+    : undefined);
   return (
     <Excalidraw
-      initialData={scene ? { ...scene, scrollToContent: true } : undefined}
+      initialData={initialData}
       langCode={lang === "en-US" ? "en" : lang}
       aiEnabled={false}
       theme="light"
@@ -207,7 +211,7 @@ window.addEventListener("keydown", (event) => {
 });
 async function insert(source: string) {
   if (!editor) return;
-  const parsed = await mermaidElements(source, { x: 0, y: 0 });
+  const parsed = await fitTextWidths(await mermaidElements(source, { x: 0, y: 0 }));
   const existing = editor.getSceneElements();
   const x = existing.length
     ? existing.reduce((right, el) => Math.max(right, el.x + el.width), -Infinity) + 80
@@ -264,8 +268,8 @@ async function runReview(review: SceneProposal, preview: boolean) {
     const diagram = source ? await mermaidElements(source, { x: 0, y: 0 }) : [];
     const previouslyApplied = applied.has(review.id);
     const current = editor.getSceneElements();
-    const elements = applySceneProposal(current, review, diagram, previouslyApplied);
-    if (elements === null) {
+    const proposed = applySceneProposal(current, review, diagram, previouslyApplied);
+    if (proposed === null) {
       if (preview) await showPreview(review.id, current, editor.getFiles());
       else {
         closePreview();
@@ -273,6 +277,10 @@ async function runReview(review: SceneProposal, preview: boolean) {
       }
       return;
     }
+    const version = getSceneVersion(current);
+    const elements = await fitTextWidths(proposed, new Set(current));
+    // Never overwrite edits made while the proposal's fonts were loading.
+    if (current !== editor.getSceneElements() || version !== getSceneVersion(current)) throw new Error("stale");
     const additions = review.proposal.scenePatch?.files ?? {};
     const files = Object.values(additions);
     for (const file of files) {
