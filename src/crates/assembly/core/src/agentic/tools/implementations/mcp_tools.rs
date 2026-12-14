@@ -4,6 +4,7 @@ use crate::agentic::tools::framework::{
     PermissionIntent, Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext,
     ValidationResult,
 };
+use crate::agentic::tools::mcp_artifact::capture;
 use crate::service::mcp::adapter::PromptAdapter;
 use crate::service::mcp::get_global_mcp_service;
 use crate::service::mcp::protocol::{MCPPrompt, MCPResource, MCPResourceContent};
@@ -187,7 +188,7 @@ fn render_resource_contents(contents: &[MCPResourceContent], max_chars: usize) -
             truncated_any |= truncated;
             remaining = remaining.saturating_sub(text_chunk.chars().count());
         } else if content.blob.is_some() {
-            rendered.push_str("\n\n[Binary resource content omitted]");
+            rendered.push_str("\n\n[Binary resource]");
         } else {
             rendered.push_str("\n\n[Empty resource content]");
         }
@@ -531,6 +532,12 @@ impl Tool for ReadMCPResourceTool {
         let result = connection.read_resource(uri).await?;
         let content_count = result.contents.len();
         let rendered = render_resource_contents(&result.contents, self.max_render_chars);
+        let rendered = capture::with_references(
+            context,
+            rendered,
+            result.contents.iter().map(capture::resource).enumerate(),
+        )
+        .await;
 
         Ok(vec![ToolResult::ok(
             json!({
