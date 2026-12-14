@@ -8,6 +8,7 @@ import {
 import { parseMermaidToExcalidraw } from '@excalidraw/mermaid-to-excalidraw';
 import { newId } from './id';
 import { boundsOf } from './boardCompose';
+import { fitTextWidths } from './textWidths';
 import { generateContent, transformElements, layoutIssues, diagrams, slides } from './sceneGenerators';
 
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -426,16 +427,26 @@ export async function executeSceneTool({ name, input: a, scene, sceneId }) {
       data = await generateContent(name, a, map, files, edit, parseMermaidToExcalidraw);
   }
   if (/^(list_|get_|search_|check_)/.test(name)) return { data: { sceneId, ...data } };
-  const elements = active();
+  const changedText = [];
   // Newly generated elements start at version one. Existing changes invalidate Excalidraw's element caches.
-  for (const el of elements) {
+  for (const el of map.values()) {
     const old = baseRevisions.get(el.id);
-    if (old && JSON.stringify(el) !== old) {
+    if (old && JSON.stringify(el) === old) continue;
+    if (el.type === 'text') changedText.push(el);
+    if (old) {
       el.version = (el.version ?? 0) + 1;
       el.versionNonce = crypto.getRandomValues(new Uint32Array(1))[0] >>> 1;
       el.updated = Date.now();
     }
   }
+  // The offline renderer has no mounted editor to load the scene fonts.
+  for (const el of await fitTextWidths(changedText)) map.set(el.id, el);
+  for (const item of data.added ?? []) {
+    if (item.type !== 'text') continue;
+    const { x, y, width } = map.get(item.id);
+    Object.assign(item, { x, y, width });
+  }
+  const elements = active();
   const issues = layoutIssues(elements);
   data = { sceneId, ...data, sceneVersion: Math.max(version + 1, getSceneVersion(elements)),
     layoutStatus: issues.length ? 'needs_revision' : 'clear', layoutIssues: issues };
