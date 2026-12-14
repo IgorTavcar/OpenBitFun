@@ -1466,9 +1466,12 @@ impl WorkspaceService {
                     if let Some(search_service) =
                         crate::service::search::get_global_workspace_search_service()
                     {
-                        search_service
+                        if let Err(error) = search_service
                             .remove_workspace_index(&workspace.root_path)
-                            .await;
+                            .await
+                        {
+                            warn!("Failed to remove workspace search index: {error}");
+                        }
                     }
                 }
             }

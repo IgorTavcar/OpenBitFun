@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "digest": "fnv1a64:95b4406eb97ddfb6",
+  "digest": "fnv1a64:efbbe3ddcf3c57c1",
   "capabilities": {
     "ids": [
       "model_routing_v1",
@@ -7332,6 +7332,17 @@
     {
       "id": "search_build_index",
       "surface": "tauri_command",
+      "remoteWorkspace": "RemoteRouted",
+      "peer": {
+        "kind": "proxied"
+      },
+      "cliPeer": {
+        "kind": "handled"
+      }
+    },
+    {
+      "id": "search_clear_index",
+      "surface": "tauri_command",
       "remoteWorkspace": "RemoteUnsupported",
       "peer": {
         "kind": "proxied"
@@ -7376,7 +7387,7 @@
     {
       "id": "search_get_repo_status",
       "surface": "tauri_command",
-      "remoteWorkspace": "RemoteUnsupported",
+      "remoteWorkspace": "RemoteRouted",
       "peer": {
         "kind": "proxied"
       },
@@ -7387,7 +7398,7 @@
     {
       "id": "search_rebuild_index",
       "surface": "tauri_command",
-      "remoteWorkspace": "RemoteUnsupported",
+      "remoteWorkspace": "RemoteRouted",
       "peer": {
         "kind": "proxied"
       },
@@ -13128,6 +13139,14 @@
     },
     {
       "id": "search_build_index",
+      "route": {
+        "kind": "by_owner",
+        "entity": "workspace",
+        "path": "request.workspaceId"
+      }
+    },
+    {
+      "id": "search_clear_index",
       "route": {
         "kind": "by_owner",
         "entity": "workspace",

@@ -108,16 +108,16 @@ slices that are outside pure product logic but still platform-neutral.
   Docker install / GitHub sync so mainland China hosts use configured mirrors.
   Operator guide: `src/apps/relay-server/README.md`. The product wizard is retired. Desktop Tauri
   wrapper: `src/apps/desktop/src/api/relay_deploy_api.rs`.
-- Workspace search owns the local flashgrep daemon/session lifecycle and
+- Workspace search owns the local embedded Flashgrep session lifecycle and
   indexed-search result conversion behind `workspace-search`; product config
-  and workspace bootstrap stay in the core facade as injected hooks. The daemon
+  and workspace bootstrap stay in the core facade as injected hooks. Flashgrep
   returns match positions only, so content output uses
   `search/grouped_line_matches` and hydrates line text from disk in
   `workspace_search/line_hydration.rs`; the preview primitives it shares with
   the ripgrep path live in `openbitfun-services-core::filesystem::content_preview`.
-- Remote SSH workspace-search owns the disabled surface, path/scope/probe,
-  bundle/retry strategy, and flashgrep session/context lifecycle behind a
-  provider boundary.
+- Remote SSH workspace-search invokes the target OpenBitFun CLI over the
+  existing workspace shell. The versioned stdin protocol embeds Flashgrep,
+  keeps the index on the target, and reports unavailable CLI versions explicitly.
 - Browser-control owns provider-neutral browser detection, CDP endpoint HTTP
   probing/page creation, and CDP launch process handling behind
   `browser-control`; product profile paths and tool request/result types stay in higher
@@ -248,7 +248,7 @@ SFTP requests, literal filenames, symlink preservation, invalid targets and
 command rejection, plus the Docker command adapter against a local POSIX shell.
 It does not establish real Docker, Windows WSL, Peer Device or mobile coverage.
 
-For the remote Flashgrep distribution gate and retained protocol helpers, use:
+For the remote Flashgrep availability contract, use:
 
 ```bash
 cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-ssh,workspace-search --lib remote_ssh::workspace_search::service::tests::

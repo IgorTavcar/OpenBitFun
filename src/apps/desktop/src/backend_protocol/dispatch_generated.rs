@@ -614,6 +614,7 @@ pub const NATIVE_COMMANDS: &[(&str, NativeCommandSupport)] = &[
     ("save_web_search_credential", NativeCommandSupport::Native),
     ("scan_workspace_info", NativeCommandSupport::Native),
     ("search_build_index", NativeCommandSupport::Native),
+    ("search_clear_index", NativeCommandSupport::Native),
     ("search_file_contents", NativeCommandSupport::Native),
     ("search_filenames", NativeCommandSupport::Native),
     ("search_files", NativeCommandSupport::Native),
@@ -1364,6 +1365,7 @@ pub(super) fn dispatch<'a>(
         "save_web_search_credential" => command_save_web_search_credential(host, args),
         "scan_workspace_info" => command_scan_workspace_info(host, args),
         "search_build_index" => command_search_build_index(host, args),
+        "search_clear_index" => command_search_clear_index(host, args),
         "search_file_contents" => command_search_file_contents(host, args),
         "search_filenames" => command_search_filenames(host, args),
         "search_files" => command_search_files(host, args),
@@ -7586,6 +7588,17 @@ fn command_search_build_index(host: &Arc<NativeHost>, args: Value) -> DispatchFu
         let result = crate::search_build_index(
             host.command_state("search_build_index")?,
             arg(&args, "request", "search_build_index")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_search_clear_index(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::search_clear_index(
+            host.command_state("search_clear_index")?,
+            arg(&args, "request", "search_clear_index")?,
         ).await;
         CommandResponse(result).finish()
     })

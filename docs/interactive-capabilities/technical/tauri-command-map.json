@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
-  "catalogDigest": "37f3ebffe45f9146686c6583ff9953c37b25c80dd4ab6f67d89c5eb04594a685",
-  "commandCount": 738,
+  "catalogDigest": "df20a57d82a097d2c04e57f7dc852bab3ca549193062159a12d9d30e9c413875",
+  "commandCount": 739,
   "coverage": {
-    "commandCount": 738,
-    "documentedCommandCount": 645,
+    "commandCount": 739,
+    "documentedCommandCount": 646,
     "implementationCommandCount": 93,
     "implementationDigest": "bb69d64c4768f0cf76c2e415d6951b2c7ada4bc3cc56fec4e26a689667e1bb18"
   },
@@ -9342,12 +9342,29 @@
       ],
       "documentedItemIds": [
         "feature.files-editor:search-index-management",
-        "setting.workspace.session:accelerated-search"
+        "setting.workspace.session:accelerated-search",
+        "setting.workspace.session:search-index"
       ],
       "visibility": "documented",
       "rustPath": "search_build_index",
       "sourceFile": "src/apps/desktop/src/api/search_api.rs",
       "signature": "fn search_build_index( state: State<'_, AppState>, request: SearchRepoIndexRequest, ) -> Result<serde_json::Value, String>",
+      "remoteWorkspacePolicy": "RemoteRouted"
+    },
+    {
+      "id": "search_clear_index",
+      "moduleId": "search",
+      "capabilityId": "setting.workspace.session",
+      "capabilityIds": [
+        "setting.workspace.session"
+      ],
+      "documentedItemIds": [
+        "setting.workspace.session:search-index"
+      ],
+      "visibility": "documented",
+      "rustPath": "search_clear_index",
+      "sourceFile": "src/apps/desktop/src/api/search_api.rs",
+      "signature": "fn search_clear_index( state: State<'_, AppState>, request: SearchRepoIndexRequest, ) -> Result<(), String>",
       "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
@@ -9414,7 +9431,7 @@
       "rustPath": "search_get_repo_status",
       "sourceFile": "src/apps/desktop/src/api/search_api.rs",
       "signature": "fn search_get_repo_status( state: State<'_, AppState>, request: SearchRepoIndexRequest, ) -> Result<serde_json::Value, String>",
-      "remoteWorkspacePolicy": "RemoteUnsupported"
+      "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
       "id": "search_rebuild_index",
@@ -9432,7 +9449,7 @@
       "rustPath": "search_rebuild_index",
       "sourceFile": "src/apps/desktop/src/api/search_api.rs",
       "signature": "fn search_rebuild_index( state: State<'_, AppState>, request: SearchRepoIndexRequest, ) -> Result<serde_json::Value, String>",
-      "remoteWorkspacePolicy": "RemoteUnsupported"
+      "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
       "id": "search_referenceable_sessions",

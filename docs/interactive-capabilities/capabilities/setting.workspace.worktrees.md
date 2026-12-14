@@ -28,8 +28,8 @@ Configure local accelerated workspace search, AI Git commit co-author attributio
 
 - **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 为本地工作区开启或关闭加速工作区搜索
   - Enable or disable accelerated workspace search for local projects
-  - 说明：位于本页顶部，开启后利用本地索引显著加快大仓库的文件与代码内容检索；关闭后普通搜索依然可用，连接到远程工作区时该分区会自动隐藏。
-  - Why & how: Located at the top of Workspace & Git for local projects to speed up large-repo file and content queries; standard search keeps working when off, and remote workspaces hide this local-only section.
+  - 说明：开启后可查看当前工作区的索引进度，手动构建或重建索引。本地工作区还支持查看占用、调整磁盘预算和清除索引。关闭后仍可使用普通搜索。
+  - Why & how: Check progress and build or rebuild the current workspace index. Local workspaces also support storage details, a shared disk budget and index removal. Standard search remains available when disabled.
 - **智能体可直接控制 / Direct Agent control** · 开启或关闭智能体创建 Git 提交时的 Co-authored-by 联合作者署名
   - Enable or disable OpenBitFun Co-authored-by attribution on agent-created Git commits
   - 说明：默认开启。启用时智能体生成的 Git 提交说明末尾会自动附带 OpenBitFun 联合作者署名；若团队仓库要求纯个人提交信息，随时可在此关闭。

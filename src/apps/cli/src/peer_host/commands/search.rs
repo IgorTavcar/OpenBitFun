@@ -6,8 +6,9 @@ use std::sync::Arc;
 use openbitfun_core::infrastructure::{FileSearchOutcome, FileSearchResult, SearchMatchType};
 use openbitfun_core::service::filesystem::FileSearchOptions;
 use openbitfun_core::service::search::{
-    workspace_search_daemon_available, workspace_search_feature_enabled, ContentSearchOutputMode,
-    ContentSearchRequest, ContentSearchResult, WorkspaceSearchBackend, WorkspaceSearchRepoPhase,
+    remote_workspace_search_service_for_workspace, search_remote_workspace_contents,
+    workspace_search_feature_enabled, ContentSearchOutputMode, ContentSearchRequest,
+    ContentSearchResult, RemoteContentSearch, WorkspaceSearchBackend, WorkspaceSearchRepoPhase,
 };
 use openbitfun_core::service::workspace::{WorkspaceInfo, WorkspaceKind};
 use serde::{Deserialize, Serialize};
@@ -111,6 +112,8 @@ struct CancelSearchRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SearchRepoIndexRequest {
+    #[serde(default)]
+    include_storage: bool,
     #[serde(default)]
     workspace_id: Option<String>,
     #[serde(default)]
@@ -219,9 +222,8 @@ fn require_local_search_workspace(
     Ok(workspace)
 }
 
-async fn resolve_local_search_workspace_in(
+async fn resolve_search_workspace_in(
     workspace_service: &openbitfun_core::service::workspace::WorkspaceService,
-    command: &str,
     workspace_id: Option<&str>,
     legacy_root: &str,
     legacy_connection: Option<&str>,
@@ -240,7 +242,7 @@ async fn resolve_local_search_workspace_in(
                 "Legacy search workspace cannot be resolved; select its ID".to_string()
             })?
     };
-    require_local_search_workspace(workspace, command)
+    Ok(workspace)
 }
 
 async fn resolve_local_search_workspace(
@@ -250,14 +252,14 @@ async fn resolve_local_search_workspace(
     legacy_root: &str,
     legacy_connection: Option<&str>,
 ) -> Result<WorkspaceInfo, String> {
-    resolve_local_search_workspace_in(
+    let workspace = resolve_search_workspace_in(
         &state.workspace_service,
-        command,
         workspace_id,
         legacy_root,
         legacy_connection,
     )
-    .await
+    .await?;
+    require_local_search_workspace(workspace, command)
 }
 
 fn repo_status_error_message(error: impl std::fmt::Display) -> String {
@@ -268,13 +270,12 @@ fn repo_status_error_message(error: impl std::fmt::Display) -> String {
     format!("Failed to get search repository status: {message}")
 }
 
-async fn require_workspace_search_daemon(
+async fn require_workspace_search(
     state: &PeerHostState,
     request: &SearchRepoIndexRequest,
-) -> Result<String, String> {
-    let workspace = resolve_local_search_workspace(
-        state,
-        "workspace_search",
+) -> Result<WorkspaceInfo, String> {
+    let workspace = resolve_search_workspace_in(
+        &state.workspace_service,
         request.workspace_id.as_deref(),
         &request.root_path,
         None,
@@ -282,17 +283,11 @@ async fn require_workspace_search_daemon(
     .await?;
     if !workspace_search_feature_enabled().await {
         return Err(
-            "Workspace search is disabled. Enable it in Settings > Session Config to use accelerated workspace search."
+            "Workspace search is disabled. Enable it in Settings > Workspace to use accelerated workspace search."
                 .to_string(),
         );
     }
-    if !workspace_search_daemon_available() {
-        return Err(
-            "Workspace search daemon is unavailable. OpenBitFun will continue using legacy search."
-                .to_string(),
-        );
-    }
-    Ok(workspace.root_path.to_string_lossy().into_owned())
+    Ok(workspace)
 }
 
 async fn try_workspace_content_search(
@@ -304,7 +299,7 @@ async fn try_workspace_content_search(
     whole_word: bool,
     max_results: usize,
 ) -> Option<Result<ContentSearchResult, String>> {
-    if !workspace_search_feature_enabled().await || !workspace_search_daemon_available() {
+    if !workspace_search_feature_enabled().await {
         return None;
     }
     let request = ContentSearchRequest {
@@ -478,9 +473,8 @@ pub(crate) async fn search_file_contents(
 ) -> Result<Value, String> {
     let request: SearchFileContentsRequest = serde_json::from_value(request_value(args).clone())
         .map_err(|error| format!("Invalid search_file_contents request: {error}"))?;
-    let workspace = resolve_local_search_workspace(
-        state,
-        "search_file_contents",
+    let workspace = resolve_search_workspace_in(
+        &state.workspace_service,
         request.workspace_id.as_deref(),
         &request.root_path,
         None,
@@ -488,8 +482,23 @@ pub(crate) async fn search_file_contents(
     .await?;
     let root_path = workspace.root_path.to_string_lossy().into_owned();
     let search_id = request.search_id.clone();
-    let cancel_flag = register_search(state, search_id.as_deref());
     let limit = resolve_search_limit(request.max_results, DEFAULT_CONTENT_SEARCH_RESULTS);
+    let cancel_flag = register_search(state, search_id.as_deref());
+    if let Some(connection_id) = workspace.filesystem_connection_id()? {
+        let result = search_remote_workspace_contents(RemoteContentSearch {
+            connection_id: connection_id.to_owned(),
+            root_path,
+            pattern: request.pattern,
+            case_sensitive: request.case_sensitive,
+            use_regex: request.use_regex,
+            whole_word: request.whole_word,
+            limit,
+            cancel_flag,
+        })
+        .await;
+        unregister_search(state, search_id.as_deref());
+        return result.map(|outcome| serialize_search_response(outcome, limit, None));
+    }
     let options = FileSearchOptions {
         include_content: true,
         case_sensitive: request.case_sensitive,
@@ -547,13 +556,50 @@ pub(crate) async fn search_get_repo_status(
 ) -> Result<Value, String> {
     let request: SearchRepoIndexRequest = serde_json::from_value(request_value(args).clone())
         .map_err(|error| format!("Invalid search_get_repo_status request: {error}"))?;
-    let root_path = require_workspace_search_daemon(state, &request).await?;
-    state
-        .workspace_search_service
-        .get_index_status(&root_path)
-        .await
+    let workspace = require_workspace_search(state, &request).await?;
+    let result = if workspace.workspace_kind == WorkspaceKind::Remote {
+        remote_workspace_search_service_for_workspace(&workspace.id)
+            .await?
+            .get_index_status(&workspace.root_path.to_string_lossy())
+            .await
+    } else {
+        state
+            .workspace_search_service
+            .local_index_status(
+                &workspace.root_path,
+                &state.workspace_service,
+                request.include_storage,
+            )
+            .await
+    };
+    result
         .map(|status| serde_json::to_value(status).unwrap_or_else(|_| json!({})))
         .map_err(repo_status_error_message)
+}
+
+pub(crate) async fn search_clear_index(
+    state: &PeerHostState,
+    args: &Value,
+) -> Result<Value, String> {
+    let request: SearchRepoIndexRequest = serde_json::from_value(request_value(args).clone())
+        .map_err(|error| format!("Invalid search_clear_index request: {error}"))?;
+    let id = request
+        .workspace_id
+        .as_deref()
+        .ok_or("A workspace ID is required")?;
+    let workspace = state
+        .workspace_service
+        .require_workspace(id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if workspace.workspace_kind == WorkspaceKind::Remote {
+        return Err("Clearing a remote workspace index is unsupported".into());
+    }
+    state
+        .workspace_search_service
+        .remove_workspace_index(&workspace.root_path)
+        .await?;
+    Ok(Value::Null)
 }
 
 pub(crate) async fn search_build_index(
@@ -562,11 +608,20 @@ pub(crate) async fn search_build_index(
 ) -> Result<Value, String> {
     let request: SearchRepoIndexRequest = serde_json::from_value(request_value(args).clone())
         .map_err(|error| format!("Invalid search_build_index request: {error}"))?;
-    let root_path = require_workspace_search_daemon(state, &request).await?;
-    state
-        .workspace_search_service
-        .build_index(&root_path)
-        .await
+    let workspace = require_workspace_search(state, &request).await?;
+    let result = if workspace.workspace_kind == WorkspaceKind::Remote {
+        remote_workspace_search_service_for_workspace(&workspace.id)
+            .await?
+            .build_index(&workspace.root_path.to_string_lossy())
+            .await
+    } else {
+        state
+            .workspace_search_service
+            .build_index(&workspace.root_path)
+            .await
+            .map_err(|error| error.to_string())
+    };
+    result
         .map(|task| serde_json::to_value(task).unwrap_or_else(|_| json!({})))
         .map_err(|error| format!("Failed to build workspace index: {error}"))
 }
@@ -577,11 +632,20 @@ pub(crate) async fn search_rebuild_index(
 ) -> Result<Value, String> {
     let request: SearchRepoIndexRequest = serde_json::from_value(request_value(args).clone())
         .map_err(|error| format!("Invalid search_rebuild_index request: {error}"))?;
-    let root_path = require_workspace_search_daemon(state, &request).await?;
-    state
-        .workspace_search_service
-        .rebuild_index(&root_path)
-        .await
+    let workspace = require_workspace_search(state, &request).await?;
+    let result = if workspace.workspace_kind == WorkspaceKind::Remote {
+        remote_workspace_search_service_for_workspace(&workspace.id)
+            .await?
+            .rebuild_index(&workspace.root_path.to_string_lossy())
+            .await
+    } else {
+        state
+            .workspace_search_service
+            .rebuild_index(&workspace.root_path)
+            .await
+            .map_err(|error| error.to_string())
+    };
+    result
         .map(|task| serde_json::to_value(task).unwrap_or_else(|_| json!({})))
         .map_err(|error| format!("Failed to rebuild workspace index: {error}"))
 }

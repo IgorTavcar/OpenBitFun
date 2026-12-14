@@ -10829,8 +10829,8 @@
           "id": "remote-behavior",
           "titleZh": "远程工作区明确走远端搜索数据面，绝不静默回退到本机文件",
           "titleEn": "Use an explicit remote-workspace search path without silently falling back to local files",
-          "descriptionZh": "当当前项目位于 SSH 或容器远程工作区时，系统会自动隐藏仅限本机的索引开关并在远端主机执行搜索，杜绝本机与远端内容混淆。",
-          "descriptionEn": "When working in an SSH or container remote workspace, local-only index toggles hide automatically and searches execute on the remote host without leaking local files.",
+          "descriptionZh": "当当前项目位于 SSH 或容器远程工作区时，搜索在选定的远程环境中执行。目标环境装有支持索引搜索的 OpenBitFun CLI 时可使用 Flashgrep。",
+          "descriptionEn": "When working in an SSH or container remote workspace, search runs in the selected remote environment. Flashgrep indexing requires a compatible OpenBitFun CLI installed there.",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
@@ -10844,10 +10844,10 @@
         },
         {
           "id": "accelerated-search",
-          "titleZh": "为本地工作区启用 Flashgrep 加速搜索",
-          "titleEn": "Enable Flashgrep-backed accelerated search for local workspaces",
-          "descriptionZh": "位于“设置 → 编程与开发 → 工作区与 Git”中的“加速工作区搜索”区块，开启“启用加速工作区搜索”即可为本地大型代码库显著提速文件名与全文检索。",
-          "descriptionEn": "Located under Settings → Programming & Development → Workspace & Git as Enable accelerated workspace search, speeding up filename and full-text search across large local repositories.",
+          "titleZh": "启用 Flashgrep 加速工作区搜索",
+          "titleEn": "Enable Flashgrep-backed accelerated workspace search",
+          "descriptionZh": "位于“设置 → 编程与开发 → 工作区与 Git”中的“加速工作区搜索”区块，开启“启用加速工作区搜索”即可为大型代码库加速检索。SSH、Docker 和 WSL 工作区需要在目标环境安装兼容的 OpenBitFun CLI。",
+          "descriptionEn": "Located under Settings → Programming & Development → Workspace & Git as Enable accelerated workspace search, speeding up search across large repositories. SSH, Docker, and WSL workspaces require a compatible OpenBitFun CLI in the target environment.",
           "control": {
             "kind": "direct",
             "operations": [],
@@ -10865,8 +10865,8 @@
           "id": "search-index",
           "titleZh": "后台自动维护本地 Flashgrep 搜索索引并在文件搜索入口查看状态",
           "titleEn": "Maintain local Flashgrep search indexes automatically and inspect status from search surfaces",
-          "descriptionZh": "开启“启用加速工作区搜索”后索引会在后台自动构建与增量更新（设置页本身只提供启用开关，不设手动重建按钮；如需查看仓库索引状态或触发重建，可通过文件搜索服务完成）。",
-          "descriptionEn": "Once Enable accelerated workspace search is turned on, indexes build and update automatically in the background (the Settings page intentionally has only the toggle, while index status and rebuild hooks belong to the workspace search service).",
+          "descriptionZh": "在文件搜索框下查看索引状态和构建进度。在“设置 → 工作区与 Git”查看本地索引占用、调整磁盘预算，或为当前工作区构建、重建和清除索引。",
+          "descriptionEn": "Check index status and progress below file search. In Settings → Workspace & Git, review local disk usage, adjust the shared budget, and build, rebuild or clear the current workspace index.",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
@@ -10875,6 +10875,8 @@
           },
           "evidence": [
             "command:search_get_repo_status",
+            "command:search_build_index",
+            "command:search_clear_index",
             "command:search_rebuild_index"
           ]
         }
@@ -10939,8 +10941,8 @@
           "id": "workspace-search",
           "titleZh": "启用加速工作区搜索",
           "titleEn": "Enable accelerated workspace search",
-          "descriptionZh": "为本地工作区启用 Flashgrep 加速索引搜索（位于“编程与开发 → 工作区与 Git”，远程工作区自动停用隐藏）。",
-          "descriptionEn": "Enable Flashgrep-backed indexed search for local workspaces (under Programming & Development → Workspace & Git; hidden on remote workspaces)."
+          "descriptionZh": "启用 Flashgrep 索引搜索。远程工作区需要在目标环境安装兼容的 OpenBitFun CLI。",
+          "descriptionEn": "Enable Flashgrep indexed search. Remote workspaces require a compatible OpenBitFun CLI in the target environment."
         }
       ]
     },
@@ -11006,13 +11008,13 @@
           "id": "workspace-search",
           "titleZh": "为本地工作区开启或关闭加速工作区搜索",
           "titleEn": "Enable or disable accelerated workspace search for local projects",
-          "descriptionZh": "位于本页顶部，开启后利用本地索引显著加快大仓库的文件与代码内容检索；关闭后普通搜索依然可用，连接到远程工作区时该分区会自动隐藏。",
-          "descriptionEn": "Located at the top of Workspace & Git for local projects to speed up large-repo file and content queries; standard search keeps working when off, and remote workspaces hide this local-only section.",
+          "descriptionZh": "开启后可查看当前工作区的索引进度，手动构建或重建索引。本地工作区还支持查看占用、调整磁盘预算和清除索引。关闭后仍可使用普通搜索。",
+          "descriptionEn": "Check progress and build or rebuild the current workspace index. Local workspaces also support storage details, a shared disk budget and index removal. Standard search remains available when disabled.",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "“为本地工作区开启或关闭加速工作区搜索”会结合当前工作区是否为本机项目动态展示；智能体会为你打开“工作区与 Git → 加速工作区搜索”区域。",
-            "reasonEn": "“Enable or disable accelerated workspace search for local projects” renders dynamically when a local workspace is active; the Agent opens Workspace & Git → Accelerated Workspace Search for you."
+            "reasonZh": "“为本地工作区开启或关闭加速工作区搜索”需要在“工作区与 Git → 工作区搜索”中操作，可用操作取决于当前工作区和索引状态。",
+            "reasonEn": "“Enable or disable accelerated workspace search for local projects” opens Workspace & Git → Workspace search. Available actions depend on the workspace and index state."
           },
           "evidence": [
             "source:src/nsh-ui/src/settingsStore.ts#\"app.ai_experience.enable_workspace_search\""

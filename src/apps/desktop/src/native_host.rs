@@ -53,8 +53,6 @@ pub async fn start_native_backend(host: Arc<NativeHost>) -> Result<BackendServic
         scheduler,
         event_queue,
         event_router,
-        workspace_search_enabled,
-        startup_flashgrep_path,
         app_state,
         session_event_journal,
         desktop_runtime,
@@ -113,18 +111,6 @@ pub async fn start_native_backend(host: Arc<NativeHost>) -> Result<BackendServic
         );
     }
 
-    if workspace_search_enabled {
-        match startup_flashgrep_path {
-            Some(path) => log::info!(
-                "Workspace search daemon startup check passed: path={}",
-                path.display()
-            ),
-            None => log::warn!(
-                "Workspace search daemon startup check failed: {}",
-                openbitfun_core::service::search::workspace_search_daemon_missing_hint()
-            ),
-        }
-    }
     let handle = HostHandle::new(Arc::clone(&host));
     crate::miniapp_desktop::start_native(&handle);
     // Agent MiniApp automation: independent windows answer through their

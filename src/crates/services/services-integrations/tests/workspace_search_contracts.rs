@@ -4,8 +4,6 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use openbitfun_services_integrations::workspace_search::{
-    resolve_workspace_search_daemon_program_path, workspace_search_daemon_binary_name,
-    workspace_search_daemon_binary_names, workspace_search_daemon_missing_hint,
     ContentSearchOutputMode, ContentSearchRequest, WorkspaceSearchService,
 };
 
@@ -54,14 +52,6 @@ async fn indexed_search_requires_a_local_worktree_with_a_commit() {
     assert!(!workspace_search_supports_local_root(&bare).await);
 }
 
-#[test]
-fn daemon_binary_contract_lists_current_platform_candidate() {
-    let primary = workspace_search_daemon_binary_name();
-
-    assert!(!primary.is_empty());
-    assert!(workspace_search_daemon_binary_names().contains(&primary));
-}
-
 #[tokio::test]
 async fn non_indexable_folders_can_search_contents_without_a_daemon() {
     use openbitfun_services_core::filesystem::{FileSearchOptions, FileSystemService};
@@ -71,11 +61,13 @@ async fn non_indexable_folders_can_search_contents_without_a_daemon() {
     let root = directory.path();
     std::fs::write(root.join("example.txt"), "Cas fixture\n").unwrap();
     let filesystem = FileSystemService::default();
+    let indexed_search = WorkspaceSearchService::new();
     for initialized in [false, true] {
         if initialized {
             git(root, &["init", "--quiet"]);
         }
         assert!(!workspace_search_supports_local_root(root).await);
+        assert!(indexed_search.get_index_status(root).await.is_err());
         let result = filesystem
             .search_file_contents_with_progress(
                 root.to_str().unwrap(),
@@ -101,49 +93,31 @@ async fn non_indexable_folders_can_search_contents_without_a_daemon() {
 }
 
 #[test]
-fn daemon_missing_hint_preserves_env_override_guidance() {
-    let hint = workspace_search_daemon_missing_hint();
-
-    assert!(hint.contains("FLASHGREP_DAEMON_BIN"));
-    assert!(hint.contains("flashgrep/"));
-    assert!(hint.contains(workspace_search_daemon_binary_name()));
-}
-
-#[test]
 fn service_constructs_without_core_runtime_dependencies() {
     let _service = WorkspaceSearchService::new();
 }
 
-/// Live end-to-end check that content matches carry real line text.
-///
-/// The flashgrep daemon returns match positions only, so content output is
-/// hydrated from disk. This test spawns the real daemon, so it is ignored by
-/// default; run it with
-/// `cargo test -p openbitfun-services-integrations --features workspace-search
-///  --test workspace_search_contracts -- --ignored`.
 #[tokio::test]
-#[ignore = "spawns the real flashgrep daemon and indexes a temporary repository"]
-async fn content_search_hydrates_real_line_text_and_previews() {
-    let Some(daemon) = resolve_workspace_search_daemon_program_path() else {
-        panic!(
-            "flashgrep daemon binary not found: {}",
-            workspace_search_daemon_missing_hint()
-        );
-    };
-    println!("using daemon: {}", daemon.display());
-
+async fn embedded_search_builds_indexes_and_hydrates_line_previews() {
     let repo = tempfile::tempdir().expect("temp repo should be created");
     let repo_root = repo.path().canonicalize().expect("repo root canonicalizes");
     git(&repo_root, &["init"]);
     git(&repo_root, &["config", "user.email", "test@example.com"]);
     git(&repo_root, &["config", "user.name", "test"]);
+    std::fs::create_dir_all(repo_root.join(".openbitfun")).unwrap();
+    let host_ignore = "/*\n!/agents/\n!/skills/\n";
+    std::fs::write(repo_root.join(".openbitfun/.gitignore"), host_ignore).unwrap();
     std::fs::write(
         repo_root.join("needle.rs"),
         "fn main() {}\nlet answer = compute_needle_value(41 + 1);\n",
     )
     .expect("fixture file should be written");
+    std::fs::write(repo_root.join(".gitignore"), "*.log\n").unwrap();
     git(&repo_root, &["add", "."]);
-    git(&repo_root, &["commit", "-m", "fixture"]);
+    git(
+        &repo_root,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "fixture"],
+    );
 
     let service = WorkspaceSearchService::new();
     let handle = service
@@ -152,17 +126,32 @@ async fn content_search_hydrates_real_line_text_and_previews() {
         .expect("index build should start");
     println!("index task: {:?}", handle.task.state);
 
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
         let status = service
             .get_index_status(&repo_root)
             .await
             .expect("index status should be readable");
         if status.active_task.is_none() {
+            assert!(
+                status.repo_status.snapshot_key.is_some(),
+                "the index build must succeed: {status:?}"
+            );
             break;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(Instant::now() < deadline, "index build did not finish");
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+
+    service.stop().await;
+    let reopened = service
+        .get_index_status(&repo_root)
+        .await
+        .expect("workspace search should reopen after stopping");
+    assert!(
+        reopened.repo_status.snapshot_key.is_some(),
+        "the existing index should be reused"
+    );
 
     let result = service
         .search_content(ContentSearchRequest {
@@ -203,8 +192,39 @@ async fn content_search_hydrates_real_line_text_and_previews() {
     assert_eq!(matched.preview_before.as_deref(), Some("let answer = "));
     assert_eq!(matched.preview_after.as_deref(), Some("(41 + 1);"));
 
-    service.remove_workspace_index(&repo_root).await;
-    service.shutdown_all_daemons().await;
+    git(
+        &repo_root,
+        &["diff", "--exit-code", "HEAD", "--", ".gitignore"],
+    );
+    assert_eq!(
+        std::fs::read(repo_root.join(".openbitfun/.gitignore")).unwrap(),
+        host_ignore.as_bytes()
+    );
+    let usage = service
+        .index_usage(&repo_root, vec![repo_root.clone(), repo_root.clone()])
+        .await
+        .expect("measure the built index");
+    assert!(usage.workspace_bytes > 0);
+    assert_eq!(usage.total_bytes, usage.workspace_bytes);
+    assert_eq!(usage.budget_bytes, 2 << 30);
+    service
+        .remove_workspace_index(&repo_root)
+        .await
+        .expect("clear the idle index");
+    assert!(repo_root.join("needle.rs").is_file());
+    assert_eq!(
+        service
+            .index_usage(&repo_root, vec![])
+            .await
+            .unwrap()
+            .total_bytes,
+        0
+    );
+    let cleared = service.get_index_status(&repo_root).await.unwrap();
+    assert!(cleared.repo_status.snapshot_key.is_none());
+    assert!(!cleared.auto_index_queued);
+    service.shutdown().await;
+    assert!(service.get_index_status(&repo_root).await.is_err());
 }
 
 #[cfg(test)]

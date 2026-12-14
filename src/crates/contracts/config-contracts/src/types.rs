@@ -746,6 +746,8 @@ pub struct AIExperienceConfig {
     pub agent_companion_pet: Option<AgentCompanionPetSelection>,
     /// Whether to enable flashgrep-backed accelerated workspace search.
     pub enable_workspace_search: bool,
+    /// Shared disk budget for local workspace search indexes, in GiB.
+    pub workspace_search_budget_gib: std::num::NonZeroU32,
     /// Local speech-to-text settings for the chat composer.
     pub voice_input: VoiceInputConfig,
     /// User-defined quick actions (post-coding menu); persisted for the web UI.
@@ -2671,6 +2673,7 @@ impl Default for AIExperienceConfig {
             enable_agent_companion: true,
             agent_companion_pet: default_agent_companion_pet(),
             enable_workspace_search: false,
+            workspace_search_budget_gib: std::num::NonZeroU32::new(2).unwrap(),
             voice_input: VoiceInputConfig::default(),
             quick_actions: default_quick_actions(),
             enable_git_commit_coauthor: true,

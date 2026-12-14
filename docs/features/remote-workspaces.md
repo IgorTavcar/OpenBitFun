@@ -1,19 +1,23 @@
 # Remote SSH, container, and WSL workspaces
 
-Flashgrep accelerated search is currently unavailable for remote workspaces, so
-index controls are hidden. Content search still works: it runs through the
-workspace's own file and shell providers, using `rg` or a capable `grep` on the
-target to select candidate files when available and otherwise reading the files
-through the remote provider, which can be slow on large trees. It follows the
-local search defaults (ignore rules at the search root and below, default
-excluded directories, binary and over-10 MB files skipped), except that global
-Git excludes and the exclude file of a parent repository are not applied. Files
-and directories the target refuses to read are skipped and logged. A search that
-fails or times out reports an explicit error. Remote file-name search remains
-available. Global search (the command palette) stays local-only and reports remote
-projects as unsupported, because each keystroke would hold its file results behind
-a remote scan. OpenBitFun never falls back to searching the controller filesystem
-for a remote path.
+With accelerated workspace search enabled, SSH, Docker, and WSL workspaces
+can use Flashgrep through an up-to-date OpenBitFun CLI installed in the target
+environment. Open the Git worktree root with at least one commit. For Docker,
+install the CLI inside the container. For WSL, install it inside the selected
+distribution. The runtime finds `openbitfun` on the target's command path or
+at `~/.local/bin/openbitfun`.
+
+The target CLI compiles Flashgrep as a library and runs it for each request.
+It keeps the index under the workspace's `.openbitfun/search/remote-flashgrep-index`
+directory. Indexed searches use the same auto-index file threshold as local
+workspaces. If the CLI is missing or older than the workspace search protocol,
+ordinary content search continues through the target's file and shell providers.
+An explicit index request returns the reason indexed search is unavailable.
+
+The ordinary search path uses `rg` or a capable `grep` on the target when
+available and otherwise reads files through the workspace provider. Remote
+file-name search is also available. Global search in the command palette stays
+local-only. Remote paths always resolve through the selected workspace.
 
 OpenBitFun remote workspaces use one saved target for the file explorer, terminal,
 Agent commands, and workspace tools. The target can be:
@@ -191,8 +195,8 @@ remote binding, even when another host has a workspace with the same path.
 
 Read, Write, Edit, Delete and LS share their tool logic across local and remote
 workspaces. Only filesystem IO changes provider. Agent Runtime, credentials,
-permissions, Session history and snapshot metadata stay on the OpenBitFun host;
-SSH workspaces do not start a remote OpenBitFun CLI or shared daemon.
+permissions, Session history and snapshot metadata stay on the OpenBitFun host.
+Indexed search uses a short-lived OpenBitFun CLI invocation in the workspace.
 
 New remote file modifications can record snapshots in the host's local mirror,
 isolated by the complete connection identity. A successfully recorded operation

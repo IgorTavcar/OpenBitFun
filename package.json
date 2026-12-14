@@ -52,7 +52,7 @@
     "check:core-boundaries": "pnpm run agent-harness:check && node scripts/check-core-boundaries.mjs",
     "check:core-boundaries:test": "node --test scripts/check-core-boundaries.test.mjs",
     "check:github-config": "node scripts/check-github-config.mjs && node --test scripts/check-github-config.test.mjs",
-    "test:release-packaging": "node --test scripts/release-channel.test.mjs scripts/server-build.test.mjs scripts/generate-brand-assets.test.mjs scripts/macos-icon-bundle.test.mjs scripts/tauri-release-manifest.test.mjs scripts/linux-binaries-manifest.test.mjs scripts/ci/native-release-tooling.test.mjs scripts/desktop-nsh-package-common.test.mjs scripts/prepare-flashgrep-resource.test.mjs",
+    "test:release-packaging": "node --test scripts/release-channel.test.mjs scripts/server-build.test.mjs scripts/generate-brand-assets.test.mjs scripts/macos-icon-bundle.test.mjs scripts/tauri-release-manifest.test.mjs scripts/linux-binaries-manifest.test.mjs scripts/ci/native-release-tooling.test.mjs scripts/desktop-nsh-package-common.test.mjs",
     "fmt:rs": "node scripts/format-changed-rust.mjs",
     "lint:rs": "cargo clippy --workspace --exclude openbitfun-desktop --all-targets",
     "lint:rs:desktop": "cargo clippy -p openbitfun-desktop --all-targets",

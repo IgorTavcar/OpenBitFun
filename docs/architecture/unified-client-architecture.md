@@ -714,8 +714,7 @@ The desktop product builds, runs, packages and ships only as the native NSH app.
   native host launches for independent MiniApp windows), Data Tools (`src/apps/data-tools`) and the installer
   (`OpenBitFun-Installer`). The root `[patch]` entries for tao/wry/tauri-runtime stay for them.
 - **Packages (wave 5).** The three packaging scripts share `scripts/desktop-nsh-package-common.mjs` and bundle
-  what the Tauri bundle carried: the pinned Flashgrep workspace search daemon (`flashgrep/`, macOS
-  `Contents/Resources/flashgrep/`) and the DeepSeek Harness profile (`resources/dsh-profile`), at the paths the
+  the DeepSeek Harness profile (`resources/dsh-profile`) at the paths the
   backend resolvers read. `--product-config` threads a product definition through packaging: bundle and window
   name, bundle identifier and NSH app id (projected into the bundle's `nsh/app.json`), the legacy executable name
   (`binaryName`: the macOS bridge link and the Windows runner, `openbitfun-desktop.exe`), declared icons, and the

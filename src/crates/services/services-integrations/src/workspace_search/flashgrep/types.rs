@@ -1,4 +1,4 @@
-pub(crate) use super::protocol::{
+pub(crate) use flashgrep::daemon::protocol::{
     DirtyFileStats, FileCount, GroupedLineMatchResults, OpenRepoParams, PathScope, QuerySpec,
     RefreshPolicyConfig, RepoConfig, RepoPhase, RepoStatus, SearchBackend, SearchModeConfig,
     SearchResults, TaskKind, TaskPhase, TaskState, TaskStatus, WorkspaceOverlayStatus,

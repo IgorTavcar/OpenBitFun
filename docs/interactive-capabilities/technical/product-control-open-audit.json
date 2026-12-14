@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
-  "catalogDigest": "37f3ebffe45f9146686c6583ff9953c37b25c80dd4ab6f67d89c5eb04594a685",
+  "catalogDigest": "df20a57d82a097d2c04e57f7dc852bab3ca549193062159a12d9d30e9c413875",
   "count": 150,
   "reasonCounts": {
     "externalAuth": 3,
@@ -2021,6 +2021,8 @@
       },
       "evidence": [
         "command:search_get_repo_status",
+        "command:search_build_index",
+        "command:search_clear_index",
         "command:search_rebuild_index"
       ]
     },
@@ -2030,8 +2032,8 @@
       "titleZh": "为本地工作区开启或关闭加速工作区搜索",
       "titleEn": "Enable or disable accelerated workspace search for local projects",
       "reasonCode": "unstructuredInteraction",
-      "reasonZh": "“为本地工作区开启或关闭加速工作区搜索”会结合当前工作区是否为本机项目动态展示；智能体会为你打开“工作区与 Git → 加速工作区搜索”区域。",
-      "reasonEn": "“Enable or disable accelerated workspace search for local projects” renders dynamically when a local workspace is active; the Agent opens Workspace & Git → Accelerated Workspace Search for you.",
+      "reasonZh": "“为本地工作区开启或关闭加速工作区搜索”需要在“工作区与 Git → 工作区搜索”中操作，可用操作取决于当前工作区和索引状态。",
+      "reasonEn": "“Enable or disable accelerated workspace search for local projects” opens Workspace & Git → Workspace search. Available actions depend on the workspace and index state.",
       "presentationTarget": {
         "kind": "settings",
         "pageId": "workspace.worktrees"

@@ -65,10 +65,10 @@ backend (`scripts/ci/desktop-release-env.mjs`). Each release publishes:
 updater archive, and signs the archive with the release key; Apple verification
 then notarizes and staples the DMG. Windows signs `openbitfun-desktop.exe` (the
 NSH runner, named like the Tauri executable it replaces), the backend DLL and
-the bundled Flashgrep daemon with Authenticode before building the Inno Setup
-Installer. The release job adds the detached Minisign signature to the
-Installer. Users of an existing Windows ZIP build must install the Installer
-once to receive subsequent updates in the app.
+the MiniApp shell with Authenticode before building the Inno Setup Installer.
+The release job adds the detached Minisign signature to the Installer. Users of
+an existing Windows ZIP build must install the Installer once to receive
+subsequent updates in the app.
 
 The macOS DMG builds its Retina background with Swift and writes the Finder
 layout using pinned Python tooling, without opening Finder on the runner.
@@ -76,11 +76,13 @@ Local packaging requires Python 3.11 or newer with pip. Set
 `OPENBITFUN_DMG_PYTHON` if the interpreter is outside your normal PATH.
 
 Every package carries what the backend resolves next to its executable
-(`Contents/Resources` on macOS): the pinned Flashgrep workspace search daemon of
-the target (`flashgrep/flashgrep-<triple>`, `resources/flashgrep/VERSION.json`),
-the DeepSeek Harness profile (`resources/dsh-profile`, compiled by
-`scripts/prepare-dsh-profile.mjs`; `OPENBITFUN_SKIP_DSH_PROFILE=1` opts out
-deliberately), the extension Host, the worker host and the web/mobile UI bundles.
+(`Contents/Resources` on macOS). The package includes the DeepSeek Harness
+profile (`resources/dsh-profile`), the extension Host, the worker host, and the
+web/mobile UI bundles. Set `OPENBITFUN_SKIP_DSH_PROFILE=1` to skip compiling the
+profile with `scripts/prepare-dsh-profile.mjs`.
+The backend links the Flashgrep crate for workspace search. When Desktop opens
+a workspace with accelerated search enabled, it rebuilds any older index
+format in the background.
 `--product-config <product.jsonc>` packages a branded product definition: name,
 bundle identifier / NSH app id (`nsh/app.json`), legacy executable name, icons and
 the backend's compile-time data namespace come from the definition

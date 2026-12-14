@@ -25,7 +25,7 @@ pub(crate) struct IndexBudgetReport {
 }
 
 #[derive(Debug)]
-struct IndexDirectory {
+pub(crate) struct IndexDirectory {
     repo_root: PathBuf,
     path: PathBuf,
     bytes: u64,
@@ -33,27 +33,49 @@ struct IndexDirectory {
     recency_rank: usize,
 }
 
-pub(crate) fn enforce(
-    workspace_roots: Vec<PathBuf>,
-    protected_roots: HashSet<PathBuf>,
-) -> Result<IndexBudgetReport, String> {
-    enforce_with_budget(
-        workspace_roots,
-        protected_roots,
-        DEFAULT_INDEX_DISK_BUDGET_BYTES,
-    )
+/// Measure only on an explicit storage request. Status polling must never walk the indexes.
+pub(crate) fn usage(roots: Vec<PathBuf>, current: &Path) -> Result<(u64, u64), String> {
+    let mut total = 0_u64;
+    let mut selected = 0;
+    let mut seen = HashSet::new();
+    for root in roots.into_iter().chain([current.to_owned()]) {
+        let Ok(root) = dunce::canonicalize(root) else {
+            continue;
+        };
+        if !seen.insert(root.clone()) {
+            continue;
+        }
+        let path = storage_root(&root);
+        if path.is_dir() {
+            let bytes = directory_size(&path)?;
+            if root == current {
+                selected = bytes;
+            }
+            total = total.saturating_add(bytes);
+        }
+    }
+    Ok((selected, total))
+}
+
+fn remove_index_directory(root: &Path, path: &Path) -> Result<(), String> {
+    // A checkout may contain symlinks in the product data path.
+    let canonical_root = dunce::canonicalize(root).map_err(|e| e.to_string())?;
+    if dunce::canonicalize(path).map_err(|e| e.to_string())? != storage_root(&canonical_root) {
+        return Err("Refusing to remove a redirected search index".into());
+    }
+    fs::remove_dir_all(path).map_err(|error| {
+        format!(
+            "Failed to remove workspace search index {}: {error}",
+            path.display()
+        )
+    })
 }
 
 pub(crate) fn remove_for_repo(repo_root: PathBuf) -> Result<bool, String> {
     let path = storage_root(&repo_root);
     match fs::metadata(&path) {
         Ok(metadata) if metadata.is_dir() => {
-            fs::remove_dir_all(&path).map_err(|error| {
-                format!(
-                    "failed to remove workspace search index {}: {error}",
-                    path.display()
-                )
-            })?;
+            remove_index_directory(&repo_root, &path)?;
             Ok(true)
         }
         Ok(_) => Ok(false),
@@ -65,11 +87,9 @@ pub(crate) fn remove_for_repo(repo_root: PathBuf) -> Result<bool, String> {
     }
 }
 
-fn enforce_with_budget(
+pub(crate) fn measure_indexes(
     workspace_roots: Vec<PathBuf>,
-    protected_roots: HashSet<PathBuf>,
-    budget_bytes: u64,
-) -> Result<IndexBudgetReport, String> {
+) -> Result<Vec<IndexDirectory>, String> {
     let mut seen = HashSet::new();
     let mut indexes = Vec::new();
     let recency = workspace_roots
@@ -99,6 +119,14 @@ fn enforce_with_budget(
         });
     }
 
+    Ok(indexes)
+}
+
+pub(crate) fn enforce_with_budget(
+    indexes: Vec<IndexDirectory>,
+    protected_roots: HashSet<PathBuf>,
+    budget_bytes: u64,
+) -> Result<IndexBudgetReport, String> {
     let total_before = indexes.iter().map(|index| index.bytes).sum::<u64>();
     let mut total_after = total_before;
     let mut candidates = indexes;
@@ -117,12 +145,7 @@ fn enforce_with_budget(
         if protected_roots.contains(&index.repo_root) {
             continue;
         }
-        fs::remove_dir_all(&index.path).map_err(|error| {
-            format!(
-                "failed to remove workspace search index {}: {error}",
-                index.path.display()
-            )
-        })?;
+        remove_index_directory(&index.repo_root, &index.path)?;
         total_after = total_after.saturating_sub(index.bytes);
         removed.push(index.repo_root);
     }
@@ -197,7 +220,7 @@ mod tests {
         make_index(&oldest, 4);
 
         let report = enforce_with_budget(
-            vec![newest.clone(), older.clone(), oldest.clone()],
+            measure_indexes(vec![newest.clone(), older.clone(), oldest.clone()]).unwrap(),
             HashSet::from([newest.clone()]),
             8,
         )
@@ -217,8 +240,12 @@ mod tests {
         let root = temp.path().join("root");
         make_index(&root, 4);
 
-        let report = enforce_with_budget(vec![root.clone()], HashSet::from([root]), 1)
-            .expect("budget enforcement should succeed");
+        let report = enforce_with_budget(
+            measure_indexes(vec![root.clone()]).unwrap(),
+            HashSet::from([root]),
+            1,
+        )
+        .expect("budget enforcement should succeed");
 
         assert_eq!(report.total_before, 4);
         assert_eq!(report.total_after, 4);

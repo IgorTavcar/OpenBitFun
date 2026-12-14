@@ -10,7 +10,6 @@
 //   nsh/{bundle.nshc,app.json,assets}    the UI bundle (app.json: product id/name)
 //   nsh-web/                             the same UI for browsers/phones (OBP)
 //   resources/{worker_host.js,ext-host/extension-host.js,dsh-profile/}
-//   flashgrep/flashgrep-<triple>-musl    workspace search daemon
 //   <productId>.desktop, <productId>.png desktop entry and icon for an installer
 //   <productId>-nsh.apparmor             WebKit sandbox profile for /opt/<productId>
 //
@@ -29,7 +28,6 @@ import {
   copyResources,
   copyUiBundle,
   dshProfileResource,
-  flashgrepResource,
   parseArgs,
   productIcon,
   requireFiles,
@@ -69,22 +67,13 @@ cpSync(so, join(app, "libopenbitfun_desktop_lib.so"));
 copyUiBundle(nshOut, join(app, "nsh"), identity);
 
 writeWebBundleManifest(join(webOut, "OpenBitFun"), identity);
-const flashgrep = flashgrepResource(options.target);
 copyResources(
   backendResources({
     webSite: join(webOut, "OpenBitFun"),
-    flashgrep,
     dshProfile: dshProfileResource(),
   }),
   app,
 );
-if (!options.target || options.target === process.env.HOST_TRIPLE) {
-  try {
-    run("strip", ["--strip-unneeded", join(app, flashgrep[1])]);
-  } catch {
-    console.warn(`[desktop-package] strip unavailable for ${flashgrep[1]}; shipping unstripped copy`);
-  }
-}
 const icon = productIcon(identity, "linux");
 if (existsSync(icon)) cpSync(icon, join(app, `${identity.productId}.png`));
 writeFileSync(

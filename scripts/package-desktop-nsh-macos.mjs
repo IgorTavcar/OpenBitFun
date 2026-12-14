@@ -12,7 +12,6 @@
 //   Contents/Resources/resources/{worker_host.js,ext-host/extension-host.js}
 //   Contents/Resources/resources/dsh-profile/        DeepSeek Harness bridge
 //   Contents/Resources/resources/agent-companion-pets/  built-in companion pet sprites
-//   Contents/Resources/flashgrep/flashgrep-<triple>  workspace search daemon
 //
 // Usage: node scripts/package-desktop-nsh-macos.mjs [--profile release|release-fast] [--skip-build]
 //          [--skip-dmg] [--updater-archive] [--product-config <product.jsonc>]
@@ -32,7 +31,6 @@ import {
   copyResources,
   copyUiBundle,
   dshProfileResource,
-  flashgrepResource,
   packageTargetTriple,
   parseArgs,
   productIcon,
@@ -94,22 +92,13 @@ copyUiBundle(nshOut, join(contents, "Resources/nsh"), identity);
 const webSite = join(webOut, "OpenBitFun");
 if (!existsSync(webSite)) console.warn("no web bundle; browsers and phones will get the build hint page");
 writeWebBundleManifest(webSite, identity);
-const flashgrep = flashgrepResource(target);
 copyResources(
   [
-    ...backendResources({ webSite, flashgrep, dshProfile: dshProfileResource() }),
+    ...backendResources({ webSite, dshProfile: dshProfileResource() }),
     [productIcon(identity, "macos"), "AppIcon.icns"],
   ],
   join(contents, "Resources"),
 );
-// Strip unstripped symbols from the staged copy (leaving the SHA-256-verified
-// cache in `resources/flashgrep/` untouched), then give it an ad hoc signature
-// so the sealed bundle verifies (release signing replaces it with the Developer
-// ID signature, `scripts/ci/package-native-macos-release.sh`).
-const stagedFlashgrep = join(contents, "Resources", flashgrep[1]);
-run("strip", ["-x", stagedFlashgrep]);
-run("codesign", ["--force", "--sign", "-", stagedFlashgrep]);
-
 
 const xml = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const plist = `<?xml version="1.0" encoding="UTF-8"?>

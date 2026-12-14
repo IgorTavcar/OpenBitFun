@@ -8104,7 +8104,7 @@ export const requiredContentRules = [
   {
     path: 'src/crates/services/services-integrations/src/workspace_search/line_hydration.rs',
     reason:
-      'services-integrations workspace_search must own disk hydration of daemon line positions, because flashgrep never returns line text',
+      'services-integrations workspace_search must own disk hydration of Flashgrep line positions',
     patterns: [
       {
         regex: /\bpub\(crate\)\s+fn\s+hydrate_grouped_line_matches\b/,
@@ -8168,94 +8168,43 @@ export const requiredContentRules = [
   },
   {
     path: 'src/crates/services/services-integrations/src/remote_ssh/workspace_search/mod.rs',
-    reason:
-      'remote SSH workspace_search strategy helpers must stay crate-internal and keep behavior-equivalence tests near the owner',
+    reason: 'Remote indexed search must keep a dependency-light unsupported surface',
     patterns: [
       {
         regex: /#\[cfg\(not\(feature = "remote-ssh-concrete"\)\)\]\s*pub mod disabled\b/s,
         message: 'missing gated service-owned disabled remote workspace search surface',
       },
-      {
-        regex: /\bpub\(crate\)\s+fn\s+build_remote_scope\b/,
-        message: 'remote scope helper must stay crate-internal',
-      },
-      {
-        regex: /\bpub\(crate\)\s+fn\s+shell_escape\b/,
-        message: 'remote shell escaping helper must stay crate-internal',
-      },
-      {
-        regex: /\bpub\(crate\)\s+fn\s+should_retry_remote_scan_fallback_as_files_with_matches\b/,
-        message: 'remote scan fallback retry policy must stay crate-internal',
-      },
-      {
-        regex: /\bremote_workspace_search_paths_preserve_current_contract\b/,
-        message: 'missing remote path contract regression',
-      },
-      {
-        regex: /\bremote_scan_fallback_retry_policy_preserves_current_contract\b/,
-        message: 'missing remote scan fallback retry regression',
-      },
     ],
   },
   {
     path: 'src/crates/services/services-integrations/src/remote_ssh/workspace_search/service.rs',
-    reason:
-      'services-integrations remote SSH workspace_search must own remote flashgrep concrete session, fallback, and binary lifecycle behind provider traits',
+    reason: 'Remote indexed search must negotiate the installed CLI through the workspace transport',
     patterns: [
-      {
-        regex: /\bpub trait RemoteWorkspaceSearchProvider\b/,
-        message: 'missing remote search provider boundary',
-      },
       {
         regex: /\bpub struct RemoteWorkspaceSearchService\b/,
         message: 'missing remote workspace search service owner',
       },
       {
-        regex: /\bpub struct RemoteWorkspaceSearchStdioProtocol\b/,
-        message: 'missing narrow remote stdio protocol facade',
+        regex: /\bWORKSPACE_SEARCH_STDIO_COMMAND\b/,
+        message: 'missing versioned remote Flashgrep entrypoint',
       },
       {
-        regex: /\bREMOTE_STDIO_SESSIONS\b/,
-        message: 'missing remote stdio session lifecycle owner',
-      },
-      {
-        regex: /\bensure_remote_search_context\b/,
-        message: 'missing remote search context lifecycle owner',
-      },
-      {
-        regex: /\bfallback_query\b/,
-        message: 'missing FilesWithMatches fallback query',
-      },
-      {
-        regex: /\bremote_search_rejects_non_linux_before_stdio_open\b/,
-        message: 'missing remote OS gate regression',
+        regex: /\bremote_search_falls_back_when_target_cli_lacks_the_protocol\b/,
+        message: 'missing remote Flashgrep availability regression test',
       },
     ],
   },
   {
     path: 'src/crates/assembly/core/src/service/search/remote.rs',
-    reason:
-      'core remote search runtime must remain a compatibility facade over services-integrations while retaining the transport-neutral workspace stdio bridge adapter',
+    reason: 'Core must resolve the remote workspace by ID and delegate availability to services-integrations',
     patterns: [
       {
         regex: /\bServiceRemoteWorkspaceSearchService\b/,
         message: 'missing services remote search owner delegation',
       },
       {
-        regex: /\bimpl RemoteWorkspaceSearchProvider for CoreRemoteWorkspaceSearchProvider\b/,
-        message: 'missing core remote search provider adapter',
-      },
-      {
         regex: /\brequire_workspace\(workspace_id\)/,
         message: 'remote search must resolve the registered workspace by ID',
-      },
-      {
-        regex: /\bopen_workspace_stdio\b/,
-        message: 'missing transport-neutral workspace stdio bridge adapter',
-      },
-      {
-        regex: /\bRemoteWorkspaceSearchStdioProtocol\b/,
-        message: 'missing narrow stdio protocol facade in core remote bridge',
       },
     ],
   },

@@ -812,6 +812,7 @@ const DEFAULT_CONFIGS: Record<string, unknown> = {
   "app.ai_experience": {
     enable_session_title_generation: true,
     enable_workspace_search: false,
+    workspace_search_budget_gib: 2,
     quick_actions: [
       { id: "commit", label: "Commit", prompt: "Commit all current code changes", enabled: true },
       { id: "create_pr", label: "Create PR", prompt: "Create a Pull Request", enabled: false },
@@ -1195,6 +1196,7 @@ const SETTINGS_DESCRIPTOR: Record<string, Record<string, unknown>> = {
   "app.ai_experience.enable_prompt_suggestion": {"constrained": false, "default": true},
   "app.ai_experience.enable_session_title_generation": {"constrained": false, "default": true},
   "app.ai_experience.enable_workspace_search": {"constrained": false, "default": false},
+  "app.ai_experience.workspace_search_budget_gib": {"constrained": false, "default": 2},
   "app.ai_experience.voice_input.default_language": {"constrained": false, "default": "auto"},
   "app.ai_experience.voice_input.enabled": {"constrained": false, "default": true},
   "app.ai_experience.voice_input.max_recording_seconds": {"constrained": false, "default": 60},

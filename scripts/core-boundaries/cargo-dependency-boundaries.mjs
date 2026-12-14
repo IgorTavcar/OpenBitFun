@@ -185,7 +185,7 @@ const SERVICES_INTEGRATIONS_TOKIO_FEATURES = new Map([
   ['review-platform', ['fs', 'io-util', 'sync']],
   ['speech', ['fs', 'io-util', 'macros', 'rt', 'sync']],
   ['speech-realtime', ['fs', 'io-util', 'macros', 'net', 'rt', 'sync', 'time']],
-  ['workspace-search', ['io-util', 'rt', 'sync', 'time']],
+  ['workspace-search', ['rt', 'sync', 'time']],
   ['script-tool-runtime', ['io-util', 'process', 'rt', 'sync', 'time']],
   ['ptc-runtime', ['io-util', 'process', 'rt', 'sync', 'time']],
 ]);

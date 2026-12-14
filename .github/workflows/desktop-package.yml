@@ -777,7 +777,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $app = 'target/desktop-nsh/windows/OpenBitFun'
           if (-not (Test-Path "$app/openbitfun-desktop.exe")) { throw 'The native Windows package was not produced.' }
-          foreach ($file in @('openbitfun-desktop.exe', 'openbitfun_desktop_lib.dll', 'flashgrep/flashgrep-x86_64-pc-windows-msvc.exe')) {
+          foreach ($file in @('openbitfun-desktop.exe', 'openbitfun_desktop_lib.dll')) {
             $path = Join-Path $app $file
             if (Test-Path $path) { & ./scripts/ci/sign-windows.ps1 -Path (Resolve-Path $path).Path }
           }
