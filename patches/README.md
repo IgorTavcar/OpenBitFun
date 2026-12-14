@@ -127,31 +127,68 @@ continue to use grayscale antialiasing automatically.
 
 ## NSH 0.9.0 smooth wheel scrolling and jitter reduction
 
-Stock `nsh-core` smooth wheel gliding (`src/scroll/wheel_glide.rs`) uses a 200 ms
-ease-in-out curve (`y1 = 0`, slow dead-start and long creeping tail) with an
-unclamped retarget control point (`y1 = X1 * slope`) that overshoots on rapid
-scrolling and drifts backward on direction reversal. In addition,
-`nsh-core/src/scroll.rs` stops ticking a mouse-wheel glide between `glide.end()`
-and `last + WHEEL_IDLE`, leaving the view stalled short of its target until a
-late snap.
+The desktop runners share the wheel curve in `nsh-core`. Windows and Linux
+accumulate notches in the core. The macOS adapter manages its own wheel state.
+Both paths check the incoming direction before adding a notch to the target.
+Otherwise, a short reversal during a burst can leave the target far ahead
+of the visible content and the view keeps moving in the old direction.
 
-- `patches/nsh-0.9.0/core.patch`: replaces the wheel glide with a crisp 83–125 ms
-  monotonic impulse ease-out curve (`y1` clamped to `0..=1` for `C¹` velocity
-  continuity with zero overshoot and instant reversal) and ticks wheel glides
-  through arrival (`now - last <= WHEEL_IDLE || now < glide.end()`). Staged for
-  desktop (Windows, macOS, Linux) and mobile Rust builds via
-  `scripts/nsh-motion-runtime.mjs::coreSource`.
-- `patches/nsh-0.9.0/windows.patch`: snaps non-zoomed scroll translations to
+- `patches/nsh-0.9.0/core.patch` spreads a discrete step over 125–142 ms.
+  Linear Bézier time and an initial slope of 1.2 keep each 60 Hz frame
+  within 20% of an isolated step, including accelerated notches. Repeated
+  steps extend the target at the current speed. Reversals discard queued
+  travel and start from the displayed offset. The frame loop lands on the
+  exact target even when the glide ends before the wheel idle timeout.
+  The same patch makes nested scroll views respect ancestor viewports
+  when scheduling native mounts. A horizontal Markdown table can be as
+  tall as every row combined, even when its enclosing list shows only a
+  few rows. Once the turn reaches `PACE_AFTER`, rows clipped by the list
+  share the existing offscreen budget. Visible rows and those within the
+  next scroll step stay eligible immediately, including after a reversal.
+  Layout, scroll extents and the content available for selection stay intact.
+- `patches/nsh-0.9.0/windows.patch` snaps non-zoomed scroll translations to
   device pixels in `src/view.rs` and `src/render.rs` (matching macOS and Linux
   so Direct2D geometry and DirectWrite grid-fitted glyph baselines move in
   lockstep), paints invalid surfaces directly on `Surface::tick()` (preventing
   input messages from starving `WM_PAINT`), and routes discrete mouse-wheel
   notches on non-snapping/non-paging/non-zooming scroll views through
   `wheel_smooth` (matching Linux).
-- `patches/nsh-0.9.0/macos.patch`: routes discrete notched mouse wheels on all
-  non-snapping/non-paging/non-zooming scroll views through `wheel_glide` while
-  keeping trackpad and Magic Mouse precise-delta gestures native.
-- `patches/nsh-0.9.0/web.patch`: clamps frame deltas in `scrollSmoothly` and
-  `stepScroll` so a `requestAnimationFrame` timestamp preceding `performance.now()`
-  cannot step backward on frame 1, and tightens `scrollSmoothly` decay so
-  non-native wheel/keyboard glides settle crisply without a trailing 1 px creep.
+- `patches/nsh-0.9.0/macos.patch` uses the same curve and reversal check for
+  notches outside paging, snapping and zooming views. Trackpad and Magic
+  Mouse precise-delta gestures keep their native path. It also avoids calling
+  `NSScreen.visibleFrame` for every list update. This query can block the
+  main thread for several milliseconds. Each root keeps its last popup area
+  until the window or display changes, a panel uses the area, or the root
+  loses its screen.
+- `patches/nsh-0.9.0/web.patch` keeps the browser in charge of ordinary
+  scrolling. NSH uses the same cubic for redirected notches and keyboard
+  glides in `scrollSmoothly`. Pixel deltas take over directly. Frame time
+  stays monotonic even when a frame timestamp precedes the input event.
+  After a stall, the glide advances by at most two 60 Hz frames per tick.
+
+Run the wheel and nested scrolling tests against the staged core and the
+web runtimes. The `scroll_compat` target only needs the files in the published
+crate. It exercises a 200-row table in both a scroll view and a virtual list,
+including a jump to the end, a reversal and completion of deferred rows.
+
+```sh
+core=$(node --input-type=module -e 'import { coreSource } from "./scripts/nsh-motion-runtime.mjs"; console.log(coreSource())')
+work=$(mktemp -d)
+cp -R "$core" "$work/nsh-core"
+cargo test --manifest-path "$work/nsh-core/Cargo.toml" --locked --no-default-features --test scroll_compat
+node --test scripts/nsh-motion-runtime.test.mjs
+```
+
+For macOS timing checks, use `NSApplication.run()` with a timer to replay
+the same wheel events over plain messages and messages with large tables.
+Repeatedly running the run loop to a one-millisecond deadline can itself
+delay display callbacks, even in an empty AppKit window. Record display
+link timestamps in memory and compare only intervals with active motion.
+Measure callback arrival relative to `timestamp`, time inside `Surface::frame`
+and completion relative to `targetTimestamp` separately. Check mount batch
+sizes, list `ScrollBy` anchor corrections and total travel. A callback
+deadline measures main-thread work and cannot establish physical display FPS.
+
+With no panel open, recycling cells in a stationary window
+should make no additional `visibleFrame` queries in `popup::work_area`.
+Move and resize the window and open a popover to check that its area updates.

@@ -308,7 +308,37 @@
          return false;
 --- a/src/scroll.rs
 +++ b/src/scroll.rs
-@@ -3241,7 +3241,6 @@
+@@ -63,7 +63,7 @@
+     scroll::{
+         ease_out, indicator_alpha, indicator_hold_left, indicator_span_within, projected, rate,
+         reveal_focus_delta, snap_duration, sticky_shift, thumb_place, thumb_scroll,
+-        wheel_glide::Glide,
++        wheel_glide::{self, Glide},
+     },
+ };
+ use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
+@@ -3206,9 +3206,8 @@
+
+ /// A wheel or trackpad scroll by `(dx, dy)` points (positive: the content
+ /// moves up / left). Without [`wheel_begin`] it is a mouse wheel, which
+-/// settles by itself once it stops; a `notched` one on a `smoothWheel`
+-/// view glides there as Chromium's does ([`nsh_core::scroll::wheel_glide`]), others
+-/// land at once as AppKit's.
++/// settles by itself once it stops. Discrete notches glide on ordinary
++/// scroll views. Precise deltas stay under direct control.
+ pub(crate) fn wheel(
+     surface: &Rc<Surface>,
+     view: &NshView,
+@@ -3220,7 +3219,7 @@
+     if !enabled(view) {
+         return;
+     }
+-    let (gesture, total, prev, glide) = match phase(view) {
++    let (gesture, total, prev, mut glide) = match phase(view) {
+         Phase::Wheel {
+             gesture,
+             total,
+@@ -3241,7 +3240,6 @@
          let b = &s.behavior;
          let smooth = notched
              && !gesture
@@ -316,3 +346,120 @@
              && !b.zooms()
              && !b.snaps()
              && !b.paging
+@@ -3276,10 +3274,13 @@
+             );
+             (Offset::new(x, y), total, Offset::new(rx, ry), false)
+         } else {
+-            // A smooth wheel's steps add up from where the last one
+-            // pointed, not from where its glide has got to. Past an edge
+-            // (the refresh space) wheels only move back.
+-            let from = if smooth { prev } else { pos(s) };
++            // Reversing drops both the pending target and its velocity.
++            let from = if smooth && !wheel_glide::reverses(pos(s).into(), prev.into(), d.into()) {
++                prev
++            } else {
++                glide = None;
++                pos(s)
++            };
+             let to = stop_at_edges(from, d, (min, max));
+             (to, total, to, smooth)
+         }
+--- a/src/popup.rs
++++ b/src/popup.rs
+@@ -5,6 +5,6 @@
+ //!
+ //! The core places these overlays in the visible area of the window's
+-//! screen, in its root view's coordinates ([`sync`] gives it as each batch
+-//! ends and as the window moves, [`window_moved`]). The overlay's `NSView`
++//! screen, in its root view's coordinates (see [`sync`] and
++//! [`window_moved`]). The overlay's `NSView`
+ //! moves into the panel's [`PopupHost`], whose bounds start at the panel's
+ //! place in the root view's coordinates, so the overlay's frame (the
+@@ -91,11 +91,13 @@
+ }
+
+-/// After each batch (and as a window moves or resizes): each root view is
+-/// given the visible area of its window's screen, the overlays marked shown
+-/// beyond their root view get a panel and those no longer marked lose it.
++/// Give overlays marked to show beyond their root view a panel and
++/// close panels that are no longer needed.
+ pub(crate) fn sync(surface: &Surface) {
++    sync_panels(surface, false);
++}
++
++fn sync_panels(surface: &Surface, geometry_changed: bool) {
+     let mut roots = vec![surface.root.clone()];
+     roots.extend(crate::window::roots(surface));
+-    tell_areas(surface, &roots);
+     let shown: Vec<Rc<Popup>> = OPEN.with_borrow(|o| {
+         o.iter()
+@@ -114,5 +116,5 @@
+         }
+     }
+-    for root in roots {
++    for root in &roots {
+         let Some(owner) = root.ns().window() else {
+             continue;
+@@ -124,8 +126,9 @@
+             let known = OPEN.with_borrow(|o| o.iter().any(|p| p.view == view));
+             if !known {
+-                open(surface, &root, &owner, &view);
++                open(surface, root, &owner, &view);
+             }
+         }
+     }
++    tell_areas(surface, &roots, geometry_changed);
+     follow_while_open();
+ }
+@@ -137,5 +140,5 @@
+         return;
+     }
+-    sync(surface);
++    sync_panels(surface, true);
+ }
+
+@@ -148,5 +151,5 @@
+ /// Gives each root view the visible area of its window's screen, in its
+ /// coordinates (none while it has no screen).
+-fn tell_areas(surface: &Surface, roots: &[NshView]) {
++fn tell_areas(surface: &Surface, roots: &[NshView], geometry_changed: bool) {
+     let mut areas = surface.popups.areas.borrow_mut();
+     let ids: Vec<NodeId> = roots.iter().map(NshView::id).collect();
+@@ -154,6 +157,6 @@
+     for root in roots {
+         let id = root.id();
+-        let area = work_area(root);
+         let at = areas.iter().position(|(r, _)| *r == id);
++        let area = work_area(root, at.and_then(|i| areas[i].1), geometry_changed);
+         match at {
+             Some(i) if areas[i].1 == area => continue,
+@@ -168,7 +171,20 @@
+ /// The visible area (the menu bar and the Dock left out) of the screen
+ /// `root`'s window is on, in `root`'s coordinates.
+-fn work_area(root: &NshView) -> Option<Bounds<Points>> {
++fn work_area(
++    root: &NshView,
++    previous: Option<Bounds<Points>>,
++    geometry_changed: bool,
++) -> Option<Bounds<Points>> {
+     let window = root.ns().window()?;
+     let screen = window.screen()?;
++    // NSScreen.visibleFrame can block the main thread for several ms.
++    // Recycled rows don't change the usable screen. Refresh on window and
++    // display changes and while a panel uses it, including its opening batch.
++    if let Some(area) = previous
++        && !geometry_changed
++        && !OPEN.with_borrow(|o| o.iter().any(|p| &p.root == root))
++    {
++        return Some(area);
++    }
+     let in_window = window.convertRectFromScreen(screen.visibleFrame());
+     let r = root.ns().convertRect_fromView(in_window, None);
+--- a/src/system.rs
++++ b/src/system.rs
+@@ -527,4 +527,5 @@
+         crate::window_state::changed(&surface);
+         crate::window::screens_changed(&surface);
++        crate::popup::window_moved(&surface);
+     }
+ }

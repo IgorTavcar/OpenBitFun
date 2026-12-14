@@ -136,17 +136,70 @@
        const count = old ? old._count : 0;
 --- a/nsh.js
 +++ b/nsh.js
-@@ -11926,7 +11926,8 @@
-       // Where the glide is: browsers round the offsets they are given.
-       a.at = [el.scrollLeft, el.scrollTop];
+@@ -11902,13 +11903,27 @@
+       a = el._glide = { x: el.scrollLeft, y: el.scrollTop, frame: 0, timer: 0, last: 0 };
+       this.drive(el, 1);
+     }
+-    // Direct input takes over where the glide is displayed, not where it
+-    // was going. Keep fractional direct deltas between browser roundings.
+-    if (!smooth && a.frame) {
+-      [a.x, a.y] = a.at ?? [el.scrollLeft, el.scrollTop];
+-    }
+-    a.x = Math.min(Math.max(a.x + dx, 0), el.scrollWidth - el.clientWidth);
+-    a.y = Math.min(Math.max(a.y + dy, 0), el.scrollHeight - el.clientHeight);
++    // Direct input and reversals take over at the last displayed offset.
++    const reverse = a.frame && ((a.x - a.at[0]) * dx < 0 || (a.y - a.at[1]) * dy < 0);
++    if (a.frame && (!smooth || reverse)) [a.x, a.y] = a.at;
++    const x = Math.min(Math.max(a.x + dx, 0), el.scrollWidth - el.clientWidth);
++    const y = Math.min(Math.max(a.y + dy, 0), el.scrollHeight - el.clientHeight);
++    if (smooth && (!a.frame || reverse || x !== a.x || y !== a.y)) {
++      if (!a.frame) {
++        a.at = [el.scrollLeft, el.scrollTop];
++        a.last = performance.now();
++      }
++      // Keep distances relative to the target so op_sb can shift a live list.
++      a.dx = x - a.at[0];
++      a.dy = y - a.at[1];
++      a.distance = Math.max(Math.abs(a.dx), Math.abs(a.dy));
++      a.duration = (8.5 - Math.min(1, Math.max(0, (a.distance - 120) / 360))) * 1000 / 60;
++      a.elapsed = 0;
++      if (!a.frame || reverse) a.speed = 0;
++      a.slope = a.speed && a.distance ? Math.min(3, a.speed * a.duration / a.distance) : 1.2;
++    }
++    a.x = x;
++    a.y = y;
+     const settle = () => {
+       if (a.frame || a.timer) return;
+       el._glide = null;
+@@ -11921,16 +11936,18 @@
+       el.scrollLeft = a.x;
+       el.scrollTop = a.y;
+     } else if (!a.frame) {
+-      a.last = performance.now();
+-      // Where the glide is: browsers round the offsets they are given.
+-      a.at = [el.scrollLeft, el.scrollTop];
        const step = (now) => {
 -        const k = 1 - Math.pow(0.75, (now - a.last) / 16.7);
-+        const dt = Math.max(0, Math.min(now - a.last, 50));
-+        const k = 1 - Math.pow(0.55, dt / 16.7);
-         a.last = now;
-         const x = a.at[0] + (a.x - a.at[0]) * k;
-         const y = a.at[1] + (a.y - a.at[1]) * k;
-@@ -12053,7 +12054,7 @@
+-        a.last = now;
+-        const x = a.at[0] + (a.x - a.at[0]) * k;
+-        const y = a.at[1] + (a.y - a.at[1]) * k;
+-        const done = Math.abs(a.x - x) < 0.5 && Math.abs(a.y - y) < 0.5;
+-        a.at = done ? [a.x, a.y] : [x, y];
++        a.elapsed += Math.max(0, Math.min(now - a.last, 1000 / 30)); // Catch up by at most two 60 Hz frames.
++        a.last = Math.max(a.last, now);
++        // Same cubic as wheel_glide. Changing the target preserves speed
++        // and uses the existing frame clock even when input outruns rAF.
++        const t = Math.min(1, a.elapsed / a.duration);
++        const u = 1 - t;
++        const remaining = u * u * (1 + (2 - a.slope) * t);
++        a.speed = a.distance * u * (a.slope + 3 * (2 - a.slope) * t) / a.duration;
++        const done = remaining * a.distance < 0.5;
++        a.at[0] = done ? a.x : a.x - a.dx * remaining;
++        a.at[1] = done ? a.y : a.y - a.dy * remaining;
+         el.scrollLeft = a.at[0];
+         el.scrollTop = a.at[1];
+         a.frame = done ? 0 : requestAnimationFrame(step);
+@@ -12052,7 +12069,7 @@
  
    /** One frame of `el`'s scroll animation (`animateScroll`). */
    stepScroll(el, a, now) {
