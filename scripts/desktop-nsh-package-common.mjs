@@ -52,7 +52,7 @@ import {
   resolveNshEnvironment,
 } from "./build-desktop-web-ui.mjs";
 import { baseSource, platformSource } from "./nsh-motion-runtime.mjs";
-import { buildWithCargoInventory } from "./cargo-build-inventory.mjs";
+import { buildWithCargoInventory, isManagedBuildDirCargo } from "./cargo-build-inventory.mjs";
 import { runGcBestEffort } from "./cargo-target-gc.mjs";
 import { ensureFlashgrepBinary, flashgrepBinaryName } from "./prepare-flashgrep-resource.mjs";
 import { prepareWhiteboardRendererAsset, syncVendorAssets } from "./sync-nsh-vendor-assets.mjs";
@@ -178,14 +178,17 @@ export function runnerBinaryName(target) {
  * `libopenbitfun_desktop_lib` in `target/<target?>/<profileDir>/` so all dev
  * launchers, smoke tests, and packaging scripts keep their existing paths.
  */
-export function stageRunnerBinary({ profileDir, target, env = process.env }) {
+export function stageRunnerBinary({ profileDir, target, env = process.env, src = null }) {
   const name = runnerBinaryName(target);
-  const src = join(runnerTargetDir(env), ...(target ? [target] : []), profileDir, name);
+  const resolvedSrc = src || join(runnerTargetDir(env), ...(target ? [target] : []), profileDir, name);
   const dest = join(cargoOutDir({ profileDir, target }, env), name);
-  if (!existsSync(src)) {
-    throw new Error(`Runner binary was not produced: ${src}`);
+  if (!existsSync(resolvedSrc)) {
+    throw new Error(`Runner binary was not produced: ${resolvedSrc}`);
   }
-  const srcStat = statSync(src);
+  if (resolve(resolvedSrc) === resolve(dest)) {
+    return dest;
+  }
+  const srcStat = statSync(resolvedSrc);
   if (existsSync(dest)) {
     const destStat = statSync(dest);
     if (destStat.size === srcStat.size && Math.abs(destStat.mtimeMs - srcStat.mtimeMs) < 1) {
@@ -195,7 +198,7 @@ export function stageRunnerBinary({ profileDir, target, env = process.env }) {
   mkdirSync(dirname(dest), { recursive: true });
   const tmp = `${dest}.stage-${process.pid}-${Date.now()}`;
   try {
-    copyFileSync(src, tmp);
+    copyFileSync(resolvedSrc, tmp);
     if (!name.endsWith(".exe")) {
       chmodSync(tmp, srcStat.mode | 0o111);
     }
@@ -211,17 +214,22 @@ export function stageRunnerBinary({ profileDir, target, env = process.env }) {
 /**
  * Whether `openbitfun-desktop` and `openbitfun-nsh` runner builds should run
  * concurrently. Non-LTO profiles (`dev`, `desktop-dev`, `release-fast`) always
- * parallelize; `release` (ThinLTO) parallelizes on high-RAM developer hosts and
- * stays sequential on memory-constrained CI runners unless overridden.
+ * parallelize on stock Cargo; `release` (ThinLTO) parallelizes on high-RAM
+ * developer hosts and stays sequential on memory-constrained CI runners unless
+ * overridden. Cargo forks that share one build directory across workspaces
+ * (e.g. `huacnlee/cargo`) default to sequential so the two invocations share
+ * compiled crates cleanly without contending on the shared build-dir locks.
  */
 export function shouldParallelizeCargo({
   profile = "release",
   env = process.env,
   totalMemBytes = totalmem(),
+  managedBuildDir = isManagedBuildDirCargo(),
 } = {}) {
   const override = String(env.OPENBITFUN_PARALLEL_CARGO ?? "").trim().toLowerCase();
   if (override === "0" || override === "false" || override === "off") return false;
   if (override === "1" || override === "true" || override === "on") return true;
+  if (managedBuildDir) return false;
   if (profile !== "release") return true;
   return !env.CI && totalMemBytes >= PARALLEL_RELEASE_MIN_RAM_BYTES;
 }
@@ -232,6 +240,7 @@ export function shouldParallelizeCargo({
  */
 export function runDesktopTargetGc({ profile, target = null, env = process.env, productEnv = {} } = {}) {
   if (env.CI) return;
+  if (isManagedBuildDirCargo()) return;
   const enabled = !["0", "false", "no"].includes(String(env.OPENBITFUN_TARGET_GC ?? "1").toLowerCase());
   if (!enabled) return;
   const baseTargetDir = resolve(root, productEnv.CARGO_TARGET_DIR ?? env.CARGO_TARGET_DIR ?? "target");
@@ -482,8 +491,8 @@ export async function buildAll({ profile, target, nshOut, webOut, productEnv = {
   const startedAt = performance.now();
 
   const buildRunner = async () => {
-    await buildDesktopCargo({ profile, target, runner: true });
-    stageRunnerBinary({ profileDir, target });
+    const result = await buildDesktopCargo({ profile, target, runner: true });
+    stageRunnerBinary({ profileDir, target, src: result?.executables?.get("openbitfun-nsh") });
   };
 
   const nonCargoTasks = [
