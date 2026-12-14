@@ -28,7 +28,47 @@
              // A mouse wheel came to rest (a glide where it was going):
              // snapping views move on to the next snap point in the wheel's
              // direction, and a view pulled past an edge bounces back.
-@@ -3601,6 +3604,26 @@
+@@ -2186,11 +2189,8 @@
+     wheel_by(host, delta, false);
+ }
+
+-/// A mouse wheel's notch of `delta` on a view that [`smooth_wheel`]s: it
+-/// glides there as Chromium's does ([`wheel_glide`]), and a notch during
+-/// the glide moves where it goes on from where the last one pointed, at the
+-/// speed it has, so a run of notches is one motion. It settles as
+-/// [`wheel`] does.
++/// Glide a discrete notch by `delta` ([`wheel_glide`]). Same-direction
++/// notches keep the current speed. The view settles as [`wheel`] does.
+ #[doc(hidden)]
+ pub fn wheel_smooth(host: &impl ScrollHost, delta: Point<Points>) {
+     wheel_by(host, delta, true);
+@@ -2234,7 +2234,7 @@
+     if !enabled(host) {
+         return;
+     }
+-    let (gesture, total, last) = match phase(host) {
++    let (gesture, total, mut last) = match phase(host) {
+         Phase::Wheel {
+             gesture,
+             total,
+@@ -2262,12 +2262,10 @@
+             Offset::new(dy, 0.0)
+         };
+         let pos = s.pos();
+-        // A smooth wheel's notches add up from where the last one pointed,
+-        // not from where its glide has got to.
+-        let from = match last {
+-            Some((raw, _)) if smooth => raw,
+-            _ => pos,
+-        };
++        // Only same-direction notches inherit the target and velocity.
++        last = last
++            .filter(|&(raw, _)| smooth && !wheel_glide::reverses(pos.into(), raw.into(), d.into()));
++        let from = last.map_or(pos, |(raw, _)| raw);
+         // Past an edge (the refresh space) wheels only move back.
+         let one =
+             |p: f32, d: f32, min: f32, max: f32| (p + d).clamp(min.min(p), max.max(min).max(p));
+@@ -3601,6 +3599,30 @@
      }
  
      #[test]
@@ -40,7 +80,11 @@
 +        // The glide finishes before `WHEEL_IDLE` (150 ms): it must land on the
 +        // exact target at `glide.end()` rather than stalling short and snapping
 +        // once `WHEEL_IDLE` elapses.
-+        frame(&host, 130.0);
++        let Phase::Wheel { glide, .. } = host.state.borrow().live.phase else {
++            panic!("missing wheel glide");
++        };
++        assert!(glide.end() < WHEEL_IDLE);
++        frame(&host, glide.end());
 +        assert_eq!(host.state.borrow().y.0, 100.0);
 +        assert!(matches!(
 +            host.state.borrow().live.phase,
@@ -57,7 +101,23 @@
          let host = TestHost::new(lines.clone());
 --- a/src/scroll/wheel_glide.rs
 +++ b/src/scroll/wheel_glide.rs
-@@ -63,17 +63,19 @@
+@@ -1,11 +1,7 @@
+-//! A mouse wheel's smooth scroll, as Chromium animates one
+-//! (`cc/animation/scroll_offset_animation_curve.cc`, `ScrollType::kMouseWheel`):
+-//! each step eases in and out (`cubic-bezier(0.42, 0, 0.58, 1)`) to its
+-//! target over 100–200 ms, shorter the farther it goes; a step during the
+-//! glide moves the target on by its delta and starts a new segment from
+-//! where the glide is, at the speed it has there, so a run of steps flows
+-//! into one motion instead of restarting each time. Without it every step
+-//! landed at once, a jump per event. Times are ms, offsets points.
++//! A discrete wheel step takes 125–142 ms. Same-direction steps extend
++//! the target at the glide's current speed. Reversing cancels the distance
++//! still queued and starts from the last displayed offset.
++//! Times are ms, offsets points.
+ //!
+ //! `smoothWheel` glides a scroll view's notches with it on every desktop:
+ //! the shared scroll views (Linux, Windows, GPUI: [`super::wheel_smooth`])
+@@ -63,17 +59,19 @@
      }
  }
  
@@ -66,8 +126,8 @@
  const FRAME: f64 = 1000.0 / 60.0;
 -/// Chromium's `kInverseDelta*`: steps up to 120 points take 12 frames,
 -/// from 480 points 6, linearly between.
-+/// Steps up to 120 points take 7.5 frames (125 ms), ramping down to 5 frames
-+/// (83 ms) at 480 points for crisp desktop response without trailing mushiness.
++/// Keep even accelerated steps on screen for at least 7.5 frames. A
++/// smaller step gets one more frame, still within the 150 ms idle window.
  const RAMP_START: f64 = 120.0;
  const RAMP_END: f64 = 480.0;
 -const MIN_FRAMES: f64 = 6.0;
@@ -75,25 +135,42 @@
 -/// The ease-in-out curve's control points (`kEaseInOutControlPoints`).
 -const X1: f64 = 0.42;
 -const X2: f64 = 0.58;
-+const MIN_FRAMES: f64 = 5.0;
-+const MAX_FRAMES: f64 = 7.5;
-+/// Impulse ease-out control points: immediate takeoff (`Y1_INITIAL / X1 = 2.8`)
-+/// with smooth monotonic deceleration to rest and zero overshoot (`y1` in `0..=1`).
-+const X1: f64 = 0.25;
-+const Y1_INITIAL: f64 = 0.70;
-+const X2: f64 = 0.35;
++const MIN_FRAMES: f64 = 7.5;
++const MAX_FRAMES: f64 = 8.5;
++/// Linear time (x(t) = t) and initial slope 1.2. The first frame moves
++/// immediately, but peak speed is only 1.35 times the mean for a new step.
++const X1: f64 = 1.0 / 3.0;
++const Y1_INITIAL: f64 = 0.4;
++const X2: f64 = 2.0 / 3.0;
  const Y2: f64 = 1.0;
  /// Chromium's `kEpsilon` (points, and seconds for durations).
  const EPSILON: f64 = 0.01;
-@@ -114,17 +116,16 @@
+@@ -90,8 +88,7 @@
+     retarget: f64,
+     /// When it ends, from `start`.
+     total: f64,
+-    /// The segment's first control point's y: 0, or what carries the
+-    /// previous segment's speed on.
++    /// Initial control point or one carrying the previous segment's speed.
+     y1: f64,
+ }
+
+@@ -113,18 +110,23 @@
+     (frames * FRAME - late).max(0.0)
  }
  
++/// Test the incoming step before accumulating it or clamping to an edge.
++/// Even a small reversal must cancel *all* outstanding travel. The last
++/// displayed position can be a frame behind the interpolated position.
++pub fn reverses(shown: Point<Points>, target: Point<Points>, step: Point<Points>) -> bool {
++    (target.x.0 - shown.x.0) * step.x.0 < 0.0 || (target.y.0 - shown.y.0) * step.y.0 < 0.0
++}
++
  impl Glide {
 -    /// A glide from `initial` to `target` starting `now`: one frame in
 -    /// already, as Chromium starts it (`animation_start_offset`), so the
 -    /// first frame drawn has moved.
-+    /// A glide from `initial` to `target` starting `now` with an ease-out
-+    /// impulse curve so the first frame moves immediately without dead lag.
++    /// A glide from `initial` to `target` starting `now`.
      pub fn new(initial: Point<Points>, target: Point<Points>, now: f64) -> Self {
          let (initial, target) = (Offset::from(initial), Offset::from(target));
          Self {
@@ -107,7 +184,7 @@
          }
      }
  
-@@ -196,26 +197,36 @@
+@@ -196,26 +198,36 @@
          }
          let old_duration = self.total - self.retarget;
          if old_duration <= 0.0 {
@@ -156,7 +233,7 @@
          self.initial = here;
          self.retarget = t;
          self.total = t + duration;
-@@ -327,18 +338,21 @@
+@@ -327,18 +339,20 @@
      #[test]
      fn durations_follow_the_step() {
          let d = |v: f32| segment(y(v), 0.0);
@@ -175,16 +252,15 @@
          let g = Glide::new(Offset::default().into(), to.into(), 0.0);
 -        assert_eq!(g.at(to, -FRAME), Offset::default());
 +        assert_eq!(g.at(to, 0.0), Offset::default());
-+        // Immediate ease-out response: well past halfway by mid-duration.
 +        let first_frame = g.at(to, FRAME).y;
-+        assert!(first_frame > 30.0 && first_frame < 45.0, "{first_frame}");
++        assert!((10.0..20.0).contains(&first_frame), "{first_frame}");
          let mid = g.at(to, g.start + g.total / 2.0).y;
 -        assert!((mid - 50.0).abs() < 0.5);
-+        assert!(mid > 80.0 && mid < 95.0, "{mid}");
++        assert!((55.0..70.0).contains(&mid), "{mid}");
          assert_eq!(g.at(to, g.end()), to);
      }
  
-@@ -354,4 +368,36 @@
+@@ -354,4 +368,40 @@
          assert!((after - before).abs() / before < 0.02, "{before} {after}");
          assert_eq!(h.at(b, h.end()), b);
      }
@@ -207,17 +283,249 @@
 +    #[test]
 +    fn direction_reversal_never_drifts_backward() {
 +        let g = Glide::new(Offset::default().into(), y(200.0).into(), 0.0);
-+        let h = g.moved_on(y(200.0), y(100.0), 32.0);
-+        let start = h.at(y(100.0), 32.0).y;
++        let now = g.end() / 2.0;
++        let h = g.moved_on(y(200.0), y(100.0), now);
++        let start = h.at(y(100.0), now).y;
 +        assert!(start > 100.0);
 +        let mut prev = start;
 +        for step in 1..=20 {
-+            let t = 32.0 + step as f64 * (h.end() - 32.0) / 20.0;
++            let t = now + step as f64 * (h.end() - now) / 20.0;
 +            let cur = h.at(y(100.0), t).y;
-+            assert!(cur <= prev + 1e-4, "drifted forward on reversal: {prev} -> {cur}");
++            assert!(
++                cur <= prev + 1e-4,
++                "drifted forward on reversal: {prev} -> {cur}"
++            );
 +            assert!(cur >= 100.0 - 1e-4, "overshot reversal target: {cur}");
 +            prev = cur;
 +        }
 +        assert_eq!(h.at(y(100.0), h.end()), y(100.0));
 +    }
  }
+--- a/src/core/cull.rs
++++ b/src/core/cull.rs
+@@ -441,4 +441,5 @@
+         ));
+         let sight = scroll.lead(w, h, SIGHT_STEPS).widen((x, y, x + w, y + h));
++        let nested = self.culls_content && self.paces_in(node.parent);
+         let holders = self.view_holders();
+         if self.cull_settled_epoch != self.cull_epoch
+@@ -620,5 +621,11 @@
+                     // In the overscan, not in sight (nor where the scroll goes
+                     // next): within the turn's budget (`pace.rs`).
+-                    let seen = meets(sight);
++                    // A horizontal table can be as tall as its entire
++                    // contents. Past the free budget, only rows in sight
++                    // through the enclosing list or scroll can bypass pacing.
++                    let seen = meets(sight)
++                        && (!nested
++                            || self.pace.made < super::pace::PACE_AFTER
++                            || self.sight(child) == 0.0);
+                     if self.culls_content
+                         && !seen
+--- a/src/core/pace.rs
++++ b/src/core/pace.rs
+@@ -224,5 +224,5 @@
+     /// Whether views made in `parent` may wait: it is in a scroll view or a
+     /// list's cell, whose content shows only within its viewport.
+-    fn paces_in(&self, mut key: Key) -> bool {
++    pub(super) fn paces_in(&self, mut key: Key) -> bool {
+         // A terminal's views are its Cells, as cheap as the core's nodes.
+         if self.layout.grid().is_some() {
+@@ -248,5 +248,5 @@
+     /// most when it has no frame (not laid out). A transform whose reach is
+     /// known (`Core::reach_of`) widens its rectangle by as much.
+-    fn sight(&self, key: Key) -> f32 {
++    pub(super) fn sight(&self, key: Key) -> f32 {
+         let node = &self.nodes[key as usize];
+         let f = node.frame;
+@@ -292,4 +292,9 @@
+                     (-inf, list.offset, inf, list.offset + h)
+                 };
++                // Use the list's anchor-corrected offset above, but include
++                // the next step just as for an ordinary scroll viewport.
++                let view = n.scroll.as_deref().map_or(view, |scroll| {
++                    scroll.lead(w, h, super::cull::SIGHT_STEPS).widen(view)
++                });
+                 far = far.max(gap(r, view));
+             } else if n.kind == Kind::Scroll {
+--- a/tests/scroll_compat.rs
++++ b/tests/scroll_compat.rs
+@@ -82,3 +82,178 @@
+     assert!(!scroll::frame(&host, 1200.0));
+     assert_eq!(host.state.borrow().live.alpha, 0.0);
+ }
++
++fn wheel_host(horizontal: bool) -> LegacyScrollHost {
++    let mut state = ScrollState::default();
++    state.content = Size::new(Points(2000.0), Points(2000.0));
++    state.horizontal = horizontal;
++    state.behavior.smooth_wheel = true;
++    LegacyScrollHost {
++        state: RefCell::new(state),
++        viewport: Size::new(Points(300.0), Points(500.0)),
++        now: Cell::new(0.0),
++        starts: Cell::new(0),
++    }
++}
++
++#[test]
++fn wheel_spreads_even_accelerated_notches_across_frames() {
++    for hz in [60.0_f64, 90.0, 120.0, 144.0] {
++        for distance in [10.0, 40.0, 100.0, 480.0] {
++            let host = wheel_host(false);
++            scroll::wheel_smooth(&host, Point::new(Points(0.0), Points(distance)));
++            let mut prev = 0.0;
++            for frame in 1..=(hz * 0.150).ceil() as u32 {
++                let now = frame as f64 * 1000.0 / hz;
++                host.now.set(now);
++                scroll::frame(&host, now);
++                let y = host.state.borrow().y.0;
++                assert!(y > 0.0 && y >= prev && y <= distance);
++                // At 60 Hz no frame should jump by more than a fifth of the step.
++                assert!(
++                    (y - prev) / distance <= 0.2 * 60.0 / hz as f32,
++                    "{hz} Hz: {prev} -> {y}"
++                );
++                prev = y;
++            }
++            assert_eq!(prev, distance);
++        }
++    }
++}
++
++#[test]
++fn reversing_a_burst_starts_from_the_displayed_offset() {
++    for horizontal in [false, true] {
++        let host = wheel_host(horizontal);
++        let step = |time, dy| {
++            host.now.set(time);
++            scroll::wheel_smooth(&host, Point::new(Points(0.0), Points(dy)));
++        };
++        let frame = |time| {
++            host.now.set(time);
++            scroll::frame(&host, time);
++            let s = host.state.borrow();
++            if horizontal { s.x.0 } else { s.y.0 }
++        };
++        step(0.0, 100.0);
++        step(8.0, 100.0);
++        let shown = frame(32.0);
++        // Reverse between frames while much more than one notch is still queued.
++        step(39.0, -10.0);
++        assert_eq!(frame(39.0), shown);
++        assert!(frame(48.0) < shown);
++        step(55.0, -10.0);
++        assert_eq!(frame(210.0), shown - 20.0);
++        // A direct touchpad gesture must still track the fingers immediately.
++        scroll::wheel_begin(&host);
++        scroll::wheel(&host, Point::new(Points(0.0), Points(3.0)));
++        assert_eq!(frame(211.0), shown - 17.0);
++    }
++}
++
++#[test]
++fn a_tall_table_paces_rows_clipped_by_its_scroll_or_list_ancestor() {
++    use nsh_core::{
++        ApproxTextEngine, CellSlot, Core, MountItem, Op, Prop, ROOT_ID, Style, StylePatch,
++        StyleValue, Tag,
++    };
++
++    type Tree = Core<ApproxTextEngine>;
++
++    fn add(core: &mut Tree, id: u32, tag: Tag, parent: u32, height: f32) {
++        core.apply(Op::Create { id, tag }).unwrap();
++        let mut style = Box::<Style>::default();
++        let mut patch = StylePatch::default();
++        patch
++            .set(&mut style, "height", StyleValue::Number(height))
++            .unwrap();
++        patch
++            .set(&mut style, "width", StyleValue::Number(300.0))
++            .unwrap();
++        core.apply(Op::SetStyle { id, style, patch }).unwrap();
++        core.apply(Op::Insert {
++            parent,
++            child: id,
++            before: None,
++        })
++        .unwrap();
++    }
++
++    fn prop(core: &mut Tree, id: u32, prop: Prop) {
++        core.apply(Op::SetProp { id, prop }).unwrap();
++    }
++
++    fn created(core: &mut Tree) -> Vec<u32> {
++        core.commit()
++            .unwrap()
++            .items
++            .into_iter()
++            .filter_map(|op| match op {
++                MountItem::Create { id, .. } => Some(id),
++                _ => None,
++            })
++            .collect()
++    }
++
++    for outer in [Tag::Scroll, Tag::List] {
++        let mut core = Core::new(ApproxTextEngine, Size::new(Points(320.0), Points(100.0)));
++        add(&mut core, 2, outer, ROOT_ID, 100.0);
++        let mut parent = 2;
++        if outer == Tag::List {
++            prop(&mut core, 2, Prop::EstimatedItemSize(Points(4000.0)));
++            prop(&mut core, 2, Prop::Count(1));
++            core.commit();
++            let mut binds = Vec::new();
++            core.take_list_binds(&mut binds);
++            let (slot, _) = binds[0].binds[0];
++            parent = 5;
++            core.apply(Op::Create {
++                id: parent,
++                tag: Tag::Cell,
++            })
++            .unwrap();
++            prop(&mut core, parent, Prop::Slot(CellSlot::Item(slot)));
++            core.apply(Op::Insert {
++                parent: 2,
++                child: parent,
++                before: None,
++            })
++            .unwrap();
++        }
++        // All 200 rows fit the inner table. Only five fit the outer viewport.
++        add(&mut core, 3, Tag::Scroll, parent, 4000.0);
++        prop(&mut core, 3, Prop::Horizontal(true));
++        add(&mut core, 4, Tag::View, 3, 4000.0);
++        for row in 10..210 {
++            add(&mut core, row, Tag::View, 4, 20.0);
++        }
++        if outer == Tag::List {
++            prop(&mut core, parent, Prop::CellIndex(0));
++        }
++        let mut rows = created(&mut core);
++        assert!((10..15).all(|id| rows.contains(&id)));
++        assert!(!rows.contains(&209), "{outer:?} should pace the far end");
++        assert!(core.has_paced_mounts());
++        // Jump over the backlog, then reverse by four rows. Current and
++        // next-frame rows must mount even if the offscreen budget ran out.
++        core.set_scroll_offset(2, Point::new(Points(0.0), Points(3900.0)), 0);
++        rows.extend(created(&mut core));
++        assert!((205..210).all(|id| rows.contains(&id)), "{outer:?} jump");
++        core.set_scroll_offset(2, Point::new(Points(0.0), Points(3820.0)), 0);
++        rows.extend(created(&mut core));
++        assert!(
++            (197..205).all(|id| rows.contains(&id)),
++            "{outer:?} reversal"
++        );
++        for _ in 0..200 {
++            if !core.has_paced_mounts() {
++                break;
++            }
++            rows.extend(created(&mut core));
++        }
++        assert!(!core.has_paced_mounts());
++        rows.retain(|&id| id >= 10);
++        rows.sort_unstable();
++        assert_eq!(rows, (10..210).collect::<Vec<_>>());
++    }
++}

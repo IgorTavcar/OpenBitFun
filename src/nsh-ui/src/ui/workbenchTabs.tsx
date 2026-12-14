@@ -167,6 +167,7 @@ function tabMenuItems(target?: WorkbenchTarget): DropdownMenuItem[] {
     items.push({
       id: "close-other-tabs",
       label: tr("files.closeOtherTabs"),
+      icon: "copy-x",
       accessibilityLabel: "workbench-close-other-tabs",
       separator: true,
       onSelect: () => dismissOthers(target.id),

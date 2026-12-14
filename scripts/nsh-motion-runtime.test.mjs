@@ -163,16 +163,17 @@ test('NSH web paints native input text only once and leaves ordinary text runs i
   }
 });
 
-test('NSH web scrollSmoothly and stepScroll stay monotonic when rAF timestamp precedes performance.now()', t => {
+function scrollPlayer(t, development = false) {
   const nsh = findMatchingNsh();
   const runtime = nsh && (process.env.NSH_RUNTIME || path.resolve(path.dirname(realpathSync(nsh.binary)), '../runtime'));
   if (!runtime || !existsSync(path.join(runtime, 'web', 'nsh.js'))) {
     return t.skip('NSH web component is not installed');
   }
-  const staged = webRuntimeEnv(process.env, false).NSH_RUNTIME;
+  const staged = webRuntimeEnv(process.env, development).NSH_RUNTIME;
   const source = readFileSync(path.join(staged, 'web', 'nsh.js'), 'utf8');
   let now = 1000;
-  let rafQueue = [];
+  let id = 0;
+  const frames = new Map();
   const prototype = runInNewContext(
     source.replace(/^export /gm, '').replaceAll('import.meta.url', '""') + '\nPlayer.prototype',
     {
@@ -180,8 +181,8 @@ test('NSH web scrollSmoothly and stepScroll stay monotonic when rAF timestamp pr
       navigator: { userAgent: '' },
       window: {},
       performance: { now: () => now },
-      requestAnimationFrame: cb => { rafQueue.push(cb); return rafQueue.length; },
-      cancelAnimationFrame: () => {},
+      requestAnimationFrame: cb => { frames.set(++id, cb); return id; },
+      cancelAnimationFrame: key => frames.delete(key),
       setTimeout: () => 1,
       clearTimeout: () => {},
       TextEncoder,
@@ -191,7 +192,22 @@ test('NSH web scrollSmoothly and stepScroll stay monotonic when rAF timestamp pr
   const player = Object.assign(Object.create(prototype), {
     drive() {},
     ownEnd() {},
+    waitCommandEnd() {},
   });
+  const frame = timestamp => {
+    now = Math.max(now, timestamp);
+    assert.equal(frames.size, 1, 'one frame callback for the whole glide');
+    const [[key, callback]] = frames;
+    frames.delete(key);
+    callback(timestamp);
+  };
+  return { player, frame, frames };
+}
+
+test('NSH web scrollSmoothly and stepScroll stay monotonic when rAF timestamp precedes performance.now()', t => {
+  const runtime = scrollPlayer(t);
+  if (!runtime) return;
+  const { player, frame, frames } = runtime;
 
   // 1. scrollSmoothly: rAF callback timestamp 2 ms before performance.now() must never scroll backward
   //    and must settle crisply within ~150 ms.
@@ -199,21 +215,83 @@ test('NSH web scrollSmoothly and stepScroll stay monotonic when rAF timestamp pr
   player.scrollSmoothly(el, 0, 100, true);
   let prev = 0;
   let frameTime = 998; // precedes performance.now() = 1000
-  for (let i = 0; i < 12 && rafQueue.length > 0; i++) {
-    const cb = rafQueue.shift();
-    cb(frameTime);
+  for (let i = 0; i < 11 && frames.size; i++) {
+    frame(frameTime);
     assert.ok(el.scrollTop >= prev, `scrollSmoothly moved backward: ${prev} -> ${el.scrollTop}`);
     assert.ok(el.scrollTop <= 100, `scrollSmoothly overshot: ${el.scrollTop}`);
+    assert.ok(el.scrollTop - prev <= 20, 'a single 60 Hz frame moved over 20% of the step');
     prev = el.scrollTop;
     frameTime += 16.7;
   }
   assert.equal(el.scrollTop, 100);
+  assert.equal(frames.size, 0);
 
   // 2. stepScroll: rAF timestamp before a.start must clamp t >= 0 (never scroll backward).
-  rafQueue = [];
   const el2 = { scrollLeft: 0, scrollTop: 50, scrollWidth: 200, clientWidth: 200, scrollHeight: 2000, clientHeight: 400 };
   player.animateScroll(el2, 0, 250);
-  const firstStep = rafQueue.shift();
-  firstStep(995); // precedes a.start = 1000
+  frame(frameTime - 20); // precedes the animation start
   assert.equal(el2.scrollTop, 50);
+});
+
+test('NSH web glides redirected notches, reverses from the visible offset and leaves pixel input direct', t => {
+  const runtime = scrollPlayer(t, true);
+  if (!runtime) return;
+  const { player, frame, frames } = runtime;
+  const el = {
+    _horizontal: true, isConnected: true, _applied: 0, scrollLeft: 200, scrollTop: 0,
+    scrollWidth: 2000, clientWidth: 400, scrollHeight: 200, clientHeight: 200,
+  };
+  player.scrollChain = () => [el];
+  player.view = () => el;
+  const wheel = (deltaY, deltaMode = 1) => {
+    let prevented = false;
+    player.wheel({ deltaMode, deltaX: 0, deltaY, preventDefault() { prevented = true; } });
+    return prevented;
+  };
+  // A vertical wheel over a horizontal strip goes through the NSH fallback.
+  assert.equal(wheel(3), true);
+  frame(1016);
+  assert.ok(el.scrollLeft > 200 && el.scrollLeft < 224);
+  wheel(3);
+  wheel(3);
+  frame(1032);
+  const shown = el.scrollLeft;
+  assert.ok(shown > 224 && shown < 320);
+  wheel(-1);
+  frame(1048);
+  assert.ok(el.scrollLeft < shown);
+  // A virtualized list re-anchoring during the glide shifts the destination too.
+  player.op_sb(['sb', 1, 50, 0]);
+  for (let i = 1; i <= 9 && frames.size; i++) frame(1048 + 16 * i);
+  assert.equal(el.scrollLeft, shown - 40 + 50);
+  assert.equal(frames.size, 0);
+  wheel(1);
+  frame(1220);
+  const beforePixel = el.scrollLeft;
+  wheel(-2.5, 0);
+  assert.equal(el.scrollLeft, beforePixel - 2.5);
+  assert.equal(frames.size, 0);
+
+  // A matching scroll axis stays browser-owned.
+  player.wheelLock = null;
+  el._horizontal = false;
+  el.scrollHeight = 2000;
+  assert.equal(wheel(3), false);
+  assert.equal(frames.size, 0);
+});
+
+test('NSH web spreads a stalled frame across the remaining wheel glide', t => {
+  const runtime = scrollPlayer(t);
+  if (!runtime) return;
+  const { player, frame, frames } = runtime;
+  const el = { scrollLeft: 0, scrollTop: 0, scrollWidth: 200, clientWidth: 200, scrollHeight: 2000, clientHeight: 400 };
+  player.scrollSmoothly(el, 0, 480, true);
+  frame(1016);
+  const before = el.scrollTop;
+  frame(1100);
+  // At most two ordinary frames, including at peak speed on an accelerated notch.
+  assert.ok(el.scrollTop > before && el.scrollTop - before <= 480 * 0.36);
+  for (let i = 1; i <= 6 && frames.size; i++) frame(1100 + i * 16);
+  assert.equal(el.scrollTop, 480);
+  assert.equal(frames.size, 0);
 });
