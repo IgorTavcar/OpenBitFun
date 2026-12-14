@@ -1,0 +1,223 @@
+--- a/src/scroll.rs
++++ b/src/scroll.rs
+@@ -1505,20 +1505,23 @@
+             }
+         }
+         Phase::Wheel {
++            last,
+             gesture: false,
+             raw,
+             glide,
+             ..
+-        } if now < glide.end() => {
+-            moved_to(host, glide.value(raw.into(), now).into());
++        } if now - last <= WHEEL_IDLE || now < glide.end() => {
++            if glide != wheel_glide::Glide::default() {
++                moved_to(host, glide.value(raw.into(), now).into());
++            }
+         }
+         Phase::Wheel {
+-            last,
+             total,
+             gesture: false,
+             raw,
+             glide,
+-        } if now - last > WHEEL_IDLE => {
++            ..
++        } => {
+             // A mouse wheel came to rest (a glide where it was going):
+             // snapping views move on to the next snap point in the wheel's
+             // direction, and a view pulled past an edge bounces back.
+@@ -3601,6 +3604,26 @@
+     }
+ 
+     #[test]
++    fn smooth_wheel_arrives_at_glide_end_without_waiting_for_idle() {
++        let mut smooth = scroll_state((300.0, 10_000.0), false);
++        smooth.behavior.smooth_wheel = true;
++        let host = TestHost::new(smooth);
++        wheel_smooth(&host, pt(0.0, 100.0));
++        // The glide finishes before `WHEEL_IDLE` (150 ms): it must land on the
++        // exact target at `glide.end()` rather than stalling short and snapping
++        // once `WHEEL_IDLE` elapses.
++        frame(&host, 130.0);
++        assert_eq!(host.state.borrow().y.0, 100.0);
++        assert!(matches!(
++            host.state.borrow().live.phase,
++            Phase::Wheel { gesture: false, .. }
++        ));
++        frame(&host, WHEEL_IDLE + 1.0);
++        assert_eq!(host.state.borrow().y.0, 100.0);
++        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
++    }
++
++    #[test]
+     fn wheel_line_height_rescales_a_notch() {
+         let mut lines = scroll_state((300.0, 10_000.0), false);
+         let host = TestHost::new(lines.clone());
+--- a/src/scroll/wheel_glide.rs
++++ b/src/scroll/wheel_glide.rs
+@@ -63,17 +63,19 @@
+     }
+ }
+ 
+-/// One 60 Hz frame (ms): Chromium counts its durations in them.
++/// One 60 Hz frame (ms): durations scale with step size in 60 Hz frames.
+ const FRAME: f64 = 1000.0 / 60.0;
+-/// Chromium's `kInverseDelta*`: steps up to 120 points take 12 frames,
+-/// from 480 points 6, linearly between.
++/// Steps up to 120 points take 7.5 frames (125 ms), ramping down to 5 frames
++/// (83 ms) at 480 points for crisp desktop response without trailing mushiness.
+ const RAMP_START: f64 = 120.0;
+ const RAMP_END: f64 = 480.0;
+-const MIN_FRAMES: f64 = 6.0;
+-const MAX_FRAMES: f64 = 12.0;
+-/// The ease-in-out curve's control points (`kEaseInOutControlPoints`).
+-const X1: f64 = 0.42;
+-const X2: f64 = 0.58;
++const MIN_FRAMES: f64 = 5.0;
++const MAX_FRAMES: f64 = 7.5;
++/// Impulse ease-out control points: immediate takeoff (`Y1_INITIAL / X1 = 2.8`)
++/// with smooth monotonic deceleration to rest and zero overshoot (`y1` in `0..=1`).
++const X1: f64 = 0.25;
++const Y1_INITIAL: f64 = 0.70;
++const X2: f64 = 0.35;
+ const Y2: f64 = 1.0;
+ /// Chromium's `kEpsilon` (points, and seconds for durations).
+ const EPSILON: f64 = 0.01;
+@@ -114,17 +116,16 @@
+ }
+ 
+ impl Glide {
+-    /// A glide from `initial` to `target` starting `now`: one frame in
+-    /// already, as Chromium starts it (`animation_start_offset`), so the
+-    /// first frame drawn has moved.
++    /// A glide from `initial` to `target` starting `now` with an ease-out
++    /// impulse curve so the first frame moves immediately without dead lag.
+     pub fn new(initial: Point<Points>, target: Point<Points>, now: f64) -> Self {
+         let (initial, target) = (Offset::from(initial), Offset::from(target));
+         Self {
+             initial,
+-            start: now - FRAME,
++            start: now,
+             retarget: 0.0,
+             total: segment(target - initial, 0.0),
+-            y1: 0.0,
++            y1: Y1_INITIAL,
+         }
+     }
+ 
+@@ -196,26 +197,36 @@
+         }
+         let old_duration = self.total - self.retarget;
+         if old_duration <= 0.0 {
+-            self.total = segment(delta, late);
++            self.initial = here;
++            self.retarget = t;
++            self.total = t + segment(delta, late);
++            self.y1 = Y1_INITIAL;
+             return self;
+         }
+         let velocity = self.velocity(old, t);
+-        // The speed it has bounds the new segment's length (less "rubber
+-        // band" when a fast glide gets a short step)
+-        let bound = if velocity.abs() < EPSILON {
+-            f64::INFINITY
+-        } else {
+-            let b = major(delta) / velocity * 2.5 * 1000.0;
+-            if b < 0.0 { f64::INFINITY } else { b }
+-        };
++        // Reversing direction (or starting from rest) drops prior inertia and
++        // eases out immediately toward the new target without drifting backward.
++        if velocity.abs() < EPSILON || velocity * major(delta) <= 0.0 {
++            let duration = segment(delta, late);
++            self.y1 = Y1_INITIAL;
++            self.initial = here;
++            self.retarget = t;
++            self.total = t + duration;
++            return self;
++        }
++        // Bound the new segment's length so `X1 * slope <= 1.0`, preserving
++        // incoming velocity exactly while guaranteeing a monotonic curve with
++        // zero overshoot.
++        let bound = major(delta) / velocity * (1.0 / X1) * 1000.0;
+         let duration = segment(delta, late).min(bound);
+         if duration / 1000.0 < EPSILON {
++            self.initial = here;
++            self.retarget = t;
+             self.total = t;
+             return self;
+         }
+-        // The new segment starts at the speed the old one had there
+-        let slope = (velocity * (duration / 1000.0) / major(delta)).clamp(-1000.0, 1000.0);
+-        self.y1 = X1 * slope;
++        let slope = velocity * (duration / 1000.0) / major(delta);
++        self.y1 = (X1 * slope).clamp(0.0, 1.0);
+         self.initial = here;
+         self.retarget = t;
+         self.total = t + duration;
+@@ -327,18 +338,21 @@
+     #[test]
+     fn durations_follow_the_step() {
+         let d = |v: f32| segment(y(v), 0.0);
+-        assert!((d(40.0) - 200.0).abs() < 0.01);
+-        assert!((d(300.0) - 150.0).abs() < 0.01);
+-        assert!((d(1000.0) - 100.0).abs() < 0.01);
++        assert!((d(40.0) - MAX_FRAMES * FRAME).abs() < 0.01);
++        assert!((d(300.0) - (MIN_FRAMES + MAX_FRAMES) * 0.5 * FRAME).abs() < 0.01);
++        assert!((d(1000.0) - MIN_FRAMES * FRAME).abs() < 0.01);
+     }
+ 
+     #[test]
+-    fn eases_in_and_out_and_arrives() {
++    fn eases_out_and_arrives() {
+         let to = y(100.0);
+         let g = Glide::new(Offset::default().into(), to.into(), 0.0);
+-        assert_eq!(g.at(to, -FRAME), Offset::default());
++        assert_eq!(g.at(to, 0.0), Offset::default());
++        // Immediate ease-out response: well past halfway by mid-duration.
++        let first_frame = g.at(to, FRAME).y;
++        assert!(first_frame > 30.0 && first_frame < 45.0, "{first_frame}");
+         let mid = g.at(to, g.start + g.total / 2.0).y;
+-        assert!((mid - 50.0).abs() < 0.5);
++        assert!(mid > 80.0 && mid < 95.0, "{mid}");
+         assert_eq!(g.at(to, g.end()), to);
+     }
+ 
+@@ -354,4 +368,36 @@
+         assert!((after - before).abs() / before < 0.02, "{before} {after}");
+         assert_eq!(h.at(b, h.end()), b);
+     }
++
++    #[test]
++    fn fast_retarget_never_overshoots_target() {
++        let g = Glide::new(Offset::default().into(), y(400.0).into(), 0.0);
++        let h = g.moved_on(y(400.0), y(448.0), 32.0);
++        let mut prev = h.at(y(448.0), 32.0).y;
++        for step in 1..=20 {
++            let t = 32.0 + step as f64 * (h.end() - 32.0) / 20.0;
++            let cur = h.at(y(448.0), t).y;
++            assert!(cur >= prev - 1e-4, "went backward: {prev} -> {cur}");
++            assert!(cur <= 448.0 + 1e-4, "overshot target: {cur}");
++            prev = cur;
++        }
++        assert_eq!(h.at(y(448.0), h.end()), y(448.0));
++    }
++
++    #[test]
++    fn direction_reversal_never_drifts_backward() {
++        let g = Glide::new(Offset::default().into(), y(200.0).into(), 0.0);
++        let h = g.moved_on(y(200.0), y(100.0), 32.0);
++        let start = h.at(y(100.0), 32.0).y;
++        assert!(start > 100.0);
++        let mut prev = start;
++        for step in 1..=20 {
++            let t = 32.0 + step as f64 * (h.end() - 32.0) / 20.0;
++            let cur = h.at(y(100.0), t).y;
++            assert!(cur <= prev + 1e-4, "drifted forward on reversal: {prev} -> {cur}");
++            assert!(cur >= 100.0 - 1e-4, "overshot reversal target: {cur}");
++            prev = cur;
++        }
++        assert_eq!(h.at(y(100.0), h.end()), y(100.0));
++    }
+ }

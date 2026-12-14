@@ -124,3 +124,34 @@ default DirectWrite rendering mode (while keeping `DWRITE_RENDERING_MODE_ALIASED
 when font smoothing is off) and enables DirectWrite grid fitting when the monitor
 uses `DWRITE_GRID_FIT_MODE_DEFAULT`. Translucent layers and canvas recordings
 continue to use grayscale antialiasing automatically.
+
+## NSH 0.9.0 smooth wheel scrolling and jitter reduction
+
+Stock `nsh-core` smooth wheel gliding (`src/scroll/wheel_glide.rs`) uses a 200 ms
+ease-in-out curve (`y1 = 0`, slow dead-start and long creeping tail) with an
+unclamped retarget control point (`y1 = X1 * slope`) that overshoots on rapid
+scrolling and drifts backward on direction reversal. In addition,
+`nsh-core/src/scroll.rs` stops ticking a mouse-wheel glide between `glide.end()`
+and `last + WHEEL_IDLE`, leaving the view stalled short of its target until a
+late snap.
+
+- `patches/nsh-0.9.0/core.patch`: replaces the wheel glide with a crisp 83–125 ms
+  monotonic impulse ease-out curve (`y1` clamped to `0..=1` for `C¹` velocity
+  continuity with zero overshoot and instant reversal) and ticks wheel glides
+  through arrival (`now - last <= WHEEL_IDLE || now < glide.end()`). Staged for
+  desktop (Windows, macOS, Linux) and mobile Rust builds via
+  `scripts/nsh-motion-runtime.mjs::coreSource`.
+- `patches/nsh-0.9.0/windows.patch`: snaps non-zoomed scroll translations to
+  device pixels in `src/view.rs` and `src/render.rs` (matching macOS and Linux
+  so Direct2D geometry and DirectWrite grid-fitted glyph baselines move in
+  lockstep), paints invalid surfaces directly on `Surface::tick()` (preventing
+  input messages from starving `WM_PAINT`), and routes discrete mouse-wheel
+  notches on non-snapping/non-paging/non-zooming scroll views through
+  `wheel_smooth` (matching Linux).
+- `patches/nsh-0.9.0/macos.patch`: routes discrete notched mouse wheels on all
+  non-snapping/non-paging/non-zooming scroll views through `wheel_glide` while
+  keeping trackpad and Magic Mouse precise-delta gestures native.
+- `patches/nsh-0.9.0/web.patch`: clamps frame deltas in `scrollSmoothly` and
+  `stepScroll` so a `requestAnimationFrame` timestamp preceding `performance.now()`
+  cannot step backward on frame 1, and tightens `scrollSmoothly` decay so
+  non-native wheel/keyboard glides settle crisply without a trailing 1 px creep.

@@ -134,3 +134,24 @@
        const value = old ? old.value : "";
        const known = old ? old._known : "";
        const count = old ? old._count : 0;
+--- a/nsh.js
++++ b/nsh.js
+@@ -11926,7 +11926,8 @@
+       // Where the glide is: browsers round the offsets they are given.
+       a.at = [el.scrollLeft, el.scrollTop];
+       const step = (now) => {
+-        const k = 1 - Math.pow(0.75, (now - a.last) / 16.7);
++        const dt = Math.max(0, Math.min(now - a.last, 50));
++        const k = 1 - Math.pow(0.55, dt / 16.7);
+         a.last = now;
+         const x = a.at[0] + (a.x - a.at[0]) * k;
+         const y = a.at[1] + (a.y - a.at[1]) * k;
+@@ -12053,7 +12054,7 @@
+ 
+   /** One frame of `el`'s scroll animation (`animateScroll`). */
+   stepScroll(el, a, now) {
+-    const t = Math.min((now - a.start) / SCROLL_MS, 1);
++    const t = Math.min(Math.max((now - a.start) / SCROLL_MS, 0), 1);
+     const k = 1 - (1 - t) ** 3;
+     el.scrollLeft = a.fromX + (a.x - a.fromX) * k;
+     el.scrollTop = a.fromY + (a.y - a.fromY) * k;

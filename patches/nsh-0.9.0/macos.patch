@@ -306,3 +306,13 @@
      let control = || crate::input::control_activation_target(surface, event).is_some();
      let Some((window_root, focus)) = focus_in(surface, &window, root, control) else {
          return false;
+--- a/src/scroll.rs
++++ b/src/scroll.rs
+@@ -3241,7 +3241,6 @@
+         let b = &s.behavior;
+         let smooth = notched
+             && !gesture
+-            && b.smooth_wheel
+             && !b.zooms()
+             && !b.snaps()
+             && !b.paging
