@@ -1,6 +1,5 @@
 import { Text, View, computed, effect, signal, untracked, type JSX, type Signal } from "nsh";
-import { flowMessageWidthLimit, UserMessageSurface } from "../../../../design-system/packages/nsh-ui/src/conversation";
-import type { ToolCallView } from "../format";
+import { formatCount, type ToolCallView } from "../format";
 import { designTokens } from "../generated/designTokens";
 import { tr } from "../i18n";
 import {
@@ -36,22 +35,26 @@ function followUpState(key: string): Signal<FollowUpState> {
   return state;
 }
 
-function QuestionReplyBubble(props: { id: string; replies: QuestionReply[] }) {
+function QuestionReplyCard(props: { id: string; replies: QuestionReply[]; late?: boolean }) {
   return (
-    <UserMessageSurface testID={`question-reply-${props.id}`} style={{ maxWidth: flowMessageWidthLimit(), gap: space.md }}>
-      <Each of={props.replies} key="index">
-        {reply => <View style={{ minWidth: 0, gap: space.xs }}>
-          <Text style={{ ...textStyle("smallBody", { color: palette().userBubbleText }), userSelect: "text" }}>
-            {reply().question}
-          </Text>
-          <Each of={reply().values} key="index">
-            {value => <Text style={{ ...textStyle("caption", { color: palette().textSecondary }), userSelect: "text" }}>
-              {value()}
-            </Text>}
-          </Each>
-        </View>}
-      </Each>
-    </UserMessageSurface>
+    <QuestionDisclosure id={props.id} open label={props.late ? tr("chat.question.lateSent") : tr("chat.question.answered")}>
+      <View testID={`question-reply-${props.id}`} style={{
+        paddingHorizontal: metrics.inlinePadding, paddingBottom: metrics.bodyPadding, gap: space.md,
+      }}>
+        <Each of={props.replies} key="index">
+          {reply => <View style={{ minWidth: 0, gap: space.xs }}>
+            <Text style={{ ...textStyle("smallBody"), fontWeight: "600", userSelect: "text" }}>
+              {reply().question}
+            </Text>
+            <Each of={reply().values} key="index">
+              {value => <Text style={{ ...textStyle("smallBody", { color: palette().textSecondary }), userSelect: "text" }}>
+                {value()}
+              </Text>}
+            </Each>
+          </View>}
+        </Each>
+      </View>
+    </QuestionDisclosure>
   );
 }
 
@@ -103,7 +106,12 @@ function TimedOutQuestion(props: {
     if (state().submitting || state().replies) return;
     const replies = questionReplies(props.questions, answers);
     if (replies.length !== props.questions.length) return;
-    const message = replies.map(reply => [reply.question, ...reply.values].join("\n")).join("\n\n");
+    // The tool has already returned a timeout. Keep its prompts on the card
+    // and send only the user's answers, identified by their original order.
+    const message = [tr("chat.question.lateReply"), ...replies.map(({ values }, index) => {
+      if (replies.length === 1) return values.join("\n");
+      return [tr("chat.question.number", { number: formatCount(index + 1) }), ...values].join("\n");
+    })].join("\n\n");
     state.update(current => ({ ...current, submitting: true, error: false }));
     try {
       const accepted = await props.send(message);
@@ -121,7 +129,7 @@ function TimedOutQuestion(props: {
       <AskUser id={`followup-${props.id}`} questions={props.questions} draft={state().draft}
         busy={state().submitting} submitting={state().submitting}
         title={tr("chat.question.timedOut")}
-        submitLabel={tr("deviceJobs.followUp")}
+        submitLabel={tr("chat.question.sendLate")}
         error={state().error ? tr("chat.question.followUpFailed") : undefined}
         trailing={<IconButton icon="chevron-up" size="xs" accessibilityLabel={tr("chat.question.collapse")}
           onPress={props.onToggle} />}
@@ -129,7 +137,7 @@ function TimedOutQuestion(props: {
         onSubmit={answers => void submit(answers)} />
     </If>
   }>
-    {replies => <QuestionReplyBubble id={props.id} replies={replies()} />}
+    {replies => <QuestionReplyCard id={props.id} replies={replies()} late />}
   </If>;
 }
 
@@ -196,7 +204,7 @@ export function QuestionOutcomeCard(props: {
           </Each>}
         </If>
       }>
-        <QuestionReplyBubble id={props.id} replies={replies()} />
+        <QuestionReplyCard id={props.id} replies={replies()} />
       </If>
     }>
       <QuestionDisclosure id={props.id} label={timedOut() ? tr("chat.question.timedOut") : tr("chat.question.viewResult")}
