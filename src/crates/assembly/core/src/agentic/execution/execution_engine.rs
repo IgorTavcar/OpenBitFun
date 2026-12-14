@@ -2351,11 +2351,14 @@ impl ExecutionEngine {
                         None
                     };
                     let mut assistant_text = result_for_assistant.clone();
+                    // Legacy MCP results only had a placeholder. New results already
+                    // report the saved URI or the capture error for each block.
                     let mcp_image_marker = name.starts_with("mcp__")
                         && assistant_text.as_deref().is_some_and(|text| {
-                            text.lines().any(|line| {
-                                line.starts_with("[Image: image/") && line.ends_with(']')
-                            })
+                            !text.starts_with(crate::agentic::tools::mcp_artifact::RESULT_HEADER)
+                                && text.lines().any(|line| {
+                                    line.starts_with("[Image: image/") && line.ends_with(']')
+                                })
                         });
                     if images.is_none()
                         && (view_image_reply || Self::message_bears_images(msg) || mcp_image_marker)

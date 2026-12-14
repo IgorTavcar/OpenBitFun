@@ -17,6 +17,7 @@ pub mod image_context;
 pub mod implementations;
 mod integer_parser;
 pub mod manifest_resolver;
+pub(crate) mod mcp_artifact;
 #[cfg(feature = "tools-miniapp")]
 pub(crate) mod miniapp_context_runtime;
 #[cfg(feature = "tools-miniapp")]

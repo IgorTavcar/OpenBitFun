@@ -6,6 +6,7 @@ use crate::agentic::tools::framework::{
     DynamicToolInfo, PermissionIntent, Tool, ToolExposure, ToolRenderOptions, ToolResult,
     ToolUseContext, ValidationResult,
 };
+use crate::agentic::tools::mcp_artifact::capture;
 use crate::service::mcp::protocol::{MCPTool, MCPToolResult};
 use crate::service::mcp::server::MCPConnection;
 use crate::util::errors::OpenBitFunResult;
@@ -303,7 +304,22 @@ impl Tool for MCPToolWrapper {
 
         let result_value = serde_json::to_value(&result)?;
 
-        let result_for_assistant = self.render_result_for_assistant(&result_value);
+        let rendered = Self::render_mcp_result_for_assistant(&self.mcp_tool.name, &result);
+        let result_for_assistant = if result.is_error {
+            rendered
+        } else {
+            capture::with_references(
+                context,
+                rendered,
+                result
+                    .content
+                    .iter()
+                    .flatten()
+                    .map(capture::block)
+                    .enumerate(),
+            )
+            .await
+        };
         Ok(vec![build_mcp_tool_bridge_result_with_images(
             result_value,
             result_for_assistant,
