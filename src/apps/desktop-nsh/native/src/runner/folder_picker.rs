@@ -93,10 +93,19 @@ async fn save_file(title: String, file_name: String, bytes: Vec<u8>) -> Result<b
     {
         return Err("Save dialog requires a file name".into());
     }
+    let filters = if file_name.ends_with(".md") {
+        vec![FileDialogFilter {
+            name: Some("Markdown".into()),
+            extensions: vec!["md".into()],
+        }]
+    } else {
+        Vec::new()
+    };
     let selection = pick_file_dialog_platform(FileDialogOptions {
         mode: Some("save".into()),
         title: Some(title),
         default_path: Some(file_name),
+        filters,
         ..FileDialogOptions::default()
     })
     .await?;
@@ -501,6 +510,14 @@ mod windows_picker {
                 // SAFETY: `buffers` outlives the `SetFileTypes` call, which copies the strings.
                 unsafe { dialog.SetFileTypes(&specs) }
                     .map_err(|error| format!("Failed to configure file filters: {error}"))?;
+                if options.is_save() {
+                    if let [extension] = super::normalized_extensions(&options.filters).as_slice() {
+                        let wide_extension = to_wide(extension);
+                        // SAFETY: the NUL-terminated extension is valid for this call.
+                        unsafe { dialog.SetDefaultExtension(PCWSTR(wide_extension.as_ptr())) }
+                            .map_err(|error| format!("Failed to set default extension: {error}"))?;
+                    }
+                }
             }
         }
         Ok(())

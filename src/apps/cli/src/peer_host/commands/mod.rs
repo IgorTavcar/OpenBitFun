@@ -376,6 +376,7 @@ pub(crate) fn dispatch<'a>(
         }
         "update_session_title" => Box::pin(session::update_session_title(state, args)),
         "export_session_transcript" => Box::pin(session::export_session_transcript(state, args)),
+        "render_session_markdown" => Box::pin(session::render_session_markdown(state, args)),
         "archive_session" => Box::pin(session::archive_session(state, args)),
         "unarchive_session" => Box::pin(session::unarchive_session(state, args)),
         "list_archived_sessions" => Box::pin(session::list_archived_sessions(state, args)),
@@ -857,6 +858,7 @@ pub(crate) const HANDLED_COMMANDS: &[&str] = &[
     "update_session_title",
     "get_operation_diff",
     "export_session_transcript",
+    "render_session_markdown",
     // MCP servers, prompts, resources, and remote auth
     "get_mcp_servers",
     "start_mcp_server",

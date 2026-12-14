@@ -418,54 +418,27 @@ test("Skills folder install works on peer devices with in-app Browse and auto-va
   await app.waitUntil(() => host.fleetCalls.some(call => call.target === "dev-b" && call.command === "add_skill"));
 });
 
-test("Peer session Markdown export downloads to the controller instead of opening a remote file manager", async () => {
+test("Peer Markdown export renders on the owner and saves only on the controller", async () => {
   const backend = createBackend();
-  const baseInvoke = backend.handlers["openbitfun.invoke"] as (data: unknown) => unknown;
-  const savedDownloads: Array<Record<string, unknown>> = [];
-  backend.handlers["openbitfun.invoke"] = (data: unknown) => {
-    const args = asRecord(data);
-    const action = String(args.action ?? "");
-    const request = asRecord(args.request);
-    if (action === "export_session_transcript") {
-      return { ok: true, value: { transcriptPath: "/Users/raing/.openbitfun/exports/peer-task.md" }, transport: "dev" };
-    }
-    if (action === "get_file_metadata") {
-      return { ok: true, value: { size: 24, isDir: false }, transport: "dev" };
-    }
-    if (action === "read_file_content" && request.filePath === "/Users/raing/.openbitfun/exports/peer-task.md") {
-      return { ok: true, value: Buffer.from("# Peer transcript\n").toString("base64"), transport: "dev" };
-    }
-    if (action === "save_file_to_downloads") {
-      savedDownloads.push(request);
-      return { ok: true, value: { savedPath: "/Users/mac/Downloads/peer-task.md" }, transport: "dev" };
-    }
-    return baseInvoke(data);
-  };
-
+  const baseInvoke = backend.handlers["openbitfun.invoke"];
+  backend.handlers["openbitfun.invoke"] = data => asRecord(data).action === "render_session_markdown"
+    ? { ok: true, value: "# Peer transcript\n", transport: "dev" } : baseInvoke(data);
   const wire = nativeFleetWire(backend, createPeerFleetNavigator());
+  const dialogs: Array<Record<string, unknown>> = [];
+  wire.handlers["openbitfun.wireSaveTextFile"] = data => {
+    dialogs.push(asRecord(data));
+    return "saved";
+  };
   const app = await open(NATIVE_HARNESS, { ...DESKTOP, host: { handlers: wire.handlers } });
   await app.waitFor("id:sidebar-session-session-peer-1");
-
   await app.hover("id:sidebar-session-session-peer-1");
   await app.press("sidebar-session-actions-session-peer-1");
   await app.waitFor("session-menu-export-session-peer-1");
   await app.press("session-menu-export-session-peer-1");
-
-  await app.waitUntil(() => savedDownloads.length === 1);
-  expect(savedDownloads[0]).toMatchObject({
-    fileName: "peer-task.md",
-    contentBase64: Buffer.from("# Peer transcript\n").toString("base64"),
-  });
-  expect(wire.fleetCalls.some(call => call.target === "dev-b" && call.command === "export_session_transcript")).toBe(true);
-  expect(
-    wire.fleetCalls.some(
-      call =>
-        call.target === "dev-b" &&
-        call.command === "read_file_content" &&
-        asRecord(call.args.request).remoteConnectionId === "",
-    ),
-  ).toBe(true);
-  expect(wire.fleetCalls.some(call => call.command === "reveal_in_explorer")).toBe(false);
+  await app.waitUntil(() => dialogs.length === 1);
+  expect(dialogs[0]).toMatchObject({ text: "# Peer transcript\n", mimeType: "text/markdown" });
+  expect(wire.fleetCalls.some(call => call.target === "dev-b" && call.command === "render_session_markdown")).toBe(true);
+  expect(wire.fleetCalls.some(call => ["export_session_transcript", "save_file_to_downloads", "reveal_in_explorer"].includes(call.command))).toBe(false);
 });
 
 test("Peer Diagnostics log folder opens read-only host browser and Export downloads bundle to controller", async () => {

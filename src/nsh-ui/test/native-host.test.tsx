@@ -111,6 +111,36 @@ test("the native wire carries every command as its Tauri args and never touches 
   expect(Object.keys(configRead?.args ?? {})).toEqual(["request"]);
 });
 
+test("session export uses Save As on the controller and cancellation stays silent", async () => {
+  const backend = createBackend();
+  const wire = wireHost(backend);
+  const dialogs: Array<{ fileName: string; text: string }> = [];
+  wire.handlers["openbitfun.wireSaveTextFile"] = data => {
+    dialogs.push(data as typeof dialogs[number]);
+    return dialogs.length === 1 ? "cancelled" : "saved";
+  };
+  const app = await open("./fixtures/nativeApp.tsx", { ...DESKTOP, host: { handlers: wire.handlers } });
+  await showAllSessions(app, "Terminal migration");
+  await app.press("label:sidebar-device-tree >> Terminal migration >> nth=0");
+  const requestExport = async () => {
+    await app.press("thread-actions-trigger >> nth=0");
+    await app.press("session-menu-export-session-2");
+  };
+  await requestExport();
+  await app.waitUntil(() => dialogs.length === 1);
+  expect(dialogs[0].text).toBe("# Terminal migration\n");
+  expect(/^Terminal migration_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.md$/.test(dialogs[0].fileName)).toBe(true);
+  expect(app.shows("text:Exported Terminal migration as Markdown")).toBe(false);
+  await requestExport();
+  await app.waitFor("text:Exported Terminal migration as Markdown");
+  expect(dialogs.length).toBe(2);
+  expect(wire.invokes.find(call => call.command === "render_session_markdown")?.args.request).toMatchObject({
+    session_id: "session-2", workspace_id: "workspace-1",
+  });
+  expect(wire.invokes.some(call => call.command === "export_session_transcript")).toBe(false);
+  expect(backend.reveals.length).toBe(0);
+});
+
 test("seq-numbered events reach the scenes once, and positional commands stay unwrapped", async () => {
   const backend = createBackend();
   const wire = wireHost(backend);

@@ -2999,6 +2999,8 @@ export function createBackend(options: BackendOptions = {}): Backend {
           };
         }
         return { hostEpoch: 1, revision: 1, instances: [] };
+      case "render_session_markdown":
+        return "# Terminal migration\n";
       case "export_session_transcript":
         return {
           sessionId: String(payload.session_id ?? ""),

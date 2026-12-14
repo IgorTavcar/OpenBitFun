@@ -742,6 +742,7 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("remove_project_permission_grant",                            Agnostic,    Proxied,          HANDLED),
     op("remove_recent_workspace",                                    Agnostic,    Proxied,          HANDLED),
     op("rename_file",                                                Routed,      Proxied,          HANDLED),
+    op("render_session_markdown",                                   Routed,      Proxied,          HANDLED),
     op("reorder_opened_workspaces",                                  Agnostic,    Proxied,          HANDLED),
     op("replace_mode_skill_selection",                               Unaudited,   Proxied,          HANDLED),
     op("report_ide_control_result",                                  Unaudited,   ControllerLocal,  REFUSED),

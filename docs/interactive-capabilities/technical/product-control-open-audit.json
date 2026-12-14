@@ -62,6 +62,7 @@
         "command:copy_session",
         "command:fork_session",
         "command:export_session_transcript",
+        "command:render_session_markdown",
         "command:archive_all_sessions",
         "command:get_session_lineage",
         "command:mark_session_seen"

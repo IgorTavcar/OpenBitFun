@@ -268,6 +268,7 @@ mod tests {
             "update_session_title",
             "get_operation_diff",
             "export_session_transcript",
+            "render_session_markdown",
             "get_mcp_servers",
             "start_mcp_server",
             "stop_mcp_server",
