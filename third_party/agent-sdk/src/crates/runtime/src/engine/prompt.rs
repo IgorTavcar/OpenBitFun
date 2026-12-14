@@ -9,7 +9,7 @@ If the user names a skill (`[$SkillName]` or plain text) or the task clearly mat
 const AGENT_LISTING_TITLE: &str = "# Agent Listing";
 const AGENT_LISTING_GUIDANCE: &str = "Available agent types for `AgentSpawn`:";
 const DEFERRED_TOOL_LISTING_TITLE: &str = "# Deferred Tools";
-const DEFERRED_TOOL_LISTING_GUIDANCE: &str = r#"These tools are not loaded upfront. Call `GetToolSpec` to read a deferred tool's full schema before invoking it with `CallDeferredTool`; reload if compaction or truncation removed the schema."#;
+const DEFERRED_TOOL_LISTING_GUIDANCE: &str = r#"Load the full schemas of the deferred tools you need together in one `GetToolSpec` call using `tool_names`. Invoke each with `CallDeferredTool`. Reload definitions removed by compaction or truncation."#;
 
 pub fn render_direct_tool_listing_body<'a>(
     tool_names: impl IntoIterator<Item = &'a str>,

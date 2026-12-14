@@ -65,17 +65,31 @@ impl Tool for GetToolSpecTool {
     }
 
     fn output_schema(&self) -> Value {
+        let detail = serde_json::json!({
+            "tool_name": {"type": "string"},
+            "description": {"type": "string"},
+            "input_schema": {"type": "object", "additionalProperties": true},
+            "catalog_generation": {"type": "integer"},
+            "spec_fingerprint": {"type": "string"}
+        });
+        let mut item = detail.clone();
+        item["status"] = serde_json::json!({"type": "string", "enum": [
+            "loaded", "already_loaded", "already_available", "unavailable", "error", "deferred_by_budget"
+        ]});
+        item["message"] = serde_json::json!({"type": "string"});
         serde_json::json!({
             "type": "object",
-            "properties": {
-                "tool_name": {"type": "string"},
-                "description": {"type": "string"},
-                "input_schema": {"type": "object", "additionalProperties": true},
-                "catalog_generation": {"type": "integer"},
-                "spec_fingerprint": {"type": "string"}
-            },
-            "required": ["tool_name"],
-            "additionalProperties": true
+            "oneOf": [
+                {
+                    "properties": {"results": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "object", "properties": item, "required": ["tool_name", "status"]}
+                    }},
+                    "required": ["results"]
+                },
+                {"properties": detail, "required": ["tool_name"]}
+            ]
         })
     }
 

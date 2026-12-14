@@ -67,7 +67,7 @@ fn tool_listing_sections_render_only_present_sections() {
         .expect("deferred tool listing should render");
     assert!(deferred_tool_listing.starts_with("# Deferred Tools\n"));
     assert!(deferred_tool_listing.contains(
-        "These tools are not loaded upfront. Call `GetToolSpec` to read a deferred tool's full schema before invoking it with `CallDeferredTool`; reload if compaction or truncation removed the schema."
+        "Load the full schemas of the deferred tools you need together in one `GetToolSpec` call using `tool_names`. Invoke each with `CallDeferredTool`. Reload definitions removed by compaction or truncation."
     ));
     assert!(!deferred_tool_listing.contains("<direct_tools>"));
     assert!(deferred_tool_listing.ends_with("Search: summary"));

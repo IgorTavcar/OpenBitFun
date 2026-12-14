@@ -22,6 +22,24 @@ Notes:
   `Direct`, and `GetToolSpec` plus `CallDeferredTool` are removed from the
   model-visible manifest.
 
+## Loading deferred tools
+
+The native `GetToolSpec` gateway accepts `{"tool_names":["WebSearch","WebFetch"]}`.
+Use an array for a single name too. The executing runtime resolves one visible
+catalog and returns one `results` array in first-requested order, with duplicate
+names removed. Older `{"tool_name":"WebFetch"}` calls keep their single result.
+
+Only `loaded` entries carry new definitions. Use `CallDeferredTool` separately
+for each loaded tool. An `already_loaded` hint relies on a definition still in
+context. Call `already_available` tools directly. An `unavailable` or `error`
+entry does not discard other results.
+
+Multi-tool replies reserve space for status hints within the standard tool
+result character budget. Retry `deferred_by_budget` entries in smaller groups
+or individually. A single definition can exceed the budget to stay complete.
+When compaction removes a result, reload the definitions you still need.
+Loading definitions leaves the model's tool list unchanged.
+
 ## Tool Exposure Table
 
 | Tool | Default state | Overriding agents | Override state |

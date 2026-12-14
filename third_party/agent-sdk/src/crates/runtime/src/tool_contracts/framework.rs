@@ -12,7 +12,7 @@ use obf_agent_core::types::ToolImageAttachment;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -99,7 +99,7 @@ impl fmt::Display for DeferredToolUsageError {
                 get_tool_spec_tool_name,
             } => write!(
                 formatter,
-                "Tool '{tool_name}' has no loaded definition in the current context. Call {get_tool_spec_tool_name} with {{\"tool_name\":\"{tool_name}\"}} to read its full usage instructions and input schema before invoking it. If compaction removed an earlier definition, reload it even if the summary says it was loaded."
+                "Tool '{tool_name}' has no loaded definition in the current context. Call {get_tool_spec_tool_name} with {{\"tool_names\":[\"{tool_name}\"]}} to read its full usage instructions and input schema before invoking it. If compaction removed an earlier definition, reload it even if the summary says it was loaded."
             ),
             Self::ToolUnavailable { tool_name } => write!(
                 formatter,
@@ -385,11 +385,13 @@ pub fn get_tool_spec_input_schema() -> Value {
     serde_json::json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["tool_name"],
+        "required": ["tool_names"],
         "properties": {
-            "tool_name": {
-                "type": "string",
-                "description": "Exact deferred tool name to load, using the tool's canonical casing from the catalog (for example, \"WebFetch\"). Do not pass a URL or an operation name here."
+            "tool_names": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 },
+                "description": "Exact deferred tool names in canonical casing from the catalog. Use an array even for one tool."
             }
         }
     })
@@ -401,9 +403,10 @@ pub fn get_tool_spec_short_description() -> String {
 
 pub fn build_get_tool_spec_description() -> String {
     r#"Read the full schema before first calling a deferred tool through CallDeferredTool.
+Request only the tools you need now. When you need several, load them together in one call, e.g. {"tool_names":["WebSearch","WebFetch"]}.
 
-Do not call GetToolSpec again while its successful result with the full definition is still visible in the current context.
-If compaction or truncation removed that result, call GetToolSpec again before using CallDeferredTool. A summary or past call does not load its definition; reload also if the runtime reports a stale definition."#
+Do not call GetToolSpec again for a tool while its full definition is still visible in the current context.
+If compaction or truncation removed that result, call GetToolSpec again before using CallDeferredTool. A summary or past call does not load its definition. Reload a tool if the runtime reports a stale definition."#
         .to_string()
 }
 
@@ -444,33 +447,32 @@ pub fn get_tool_spec_is_concurrency_safe(_input: Option<&Value>) -> bool {
 }
 
 pub fn render_get_tool_spec_tool_use_message(input: &Value) -> String {
-    let tool_name = input
-        .get("tool_name")
-        .and_then(|value| value.as_str())
-        .unwrap_or("?");
-    format!("Reading tool spec for '{}'.", tool_name)
+    match resolve_get_tool_spec_execution_plan(input, &[]) {
+        Ok(GetToolSpecExecutionPlan::Batch(names)) => {
+            format!("Reading tool specs for {}.", names.join(", "))
+        }
+        Ok(GetToolSpecExecutionPlan::LoadDetail { tool_name }) => {
+            format!("Reading tool spec for '{tool_name}'.")
+        }
+        _ => "Reading tool spec for '?'.".to_string(),
+    }
 }
 
 pub fn validate_get_tool_spec_input(input: &Value) -> ValidationResult {
-    let Some(tool_name) = input.get("tool_name").and_then(|value| value.as_str()) else {
-        return ValidationResult {
+    match resolve_get_tool_spec_execution_plan(input, &[]) {
+        Ok(_) => ValidationResult::default(),
+        Err(error) => ValidationResult {
             result: false,
-            message: Some("tool_name is required and cannot be empty".to_string()),
+            message: Some(match error {
+                GetToolSpecExecutionError::MissingToolName => {
+                    "tool_names must be a non-empty array of tool names".to_string()
+                }
+                _ => error.to_string(),
+            }),
             error_code: Some(400),
             meta: None,
-        };
-    };
-
-    if tool_name.is_empty() {
-        return ValidationResult {
-            result: false,
-            message: Some("tool_name is required and cannot be empty".to_string()),
-            error_code: Some(400),
-            meta: None,
-        };
+        },
     }
-
-    ValidationResult::default()
 }
 
 pub fn build_get_tool_spec_duplicate_load_hint(tool_name: &str) -> String {
@@ -545,16 +547,50 @@ impl std::error::Error for GetToolSpecExecutionError {}
 pub enum GetToolSpecExecutionPlan<'a> {
     DuplicateLoad(ToolResult),
     LoadDetail { tool_name: &'a str },
+    Batch(Vec<&'a str>),
 }
 
 pub fn resolve_get_tool_spec_execution_plan<'a>(
     input: &'a Value,
     loaded_deferred_tool_names: &[String],
 ) -> Result<GetToolSpecExecutionPlan<'a>, GetToolSpecExecutionError> {
+    if let Some(values) = input.get("tool_names") {
+        if input.as_object().is_some_and(|object| object.len() != 1) {
+            return Err(GetToolSpecExecutionError::Detail(
+                "Only tool_names is allowed for batch requests".into(),
+            ));
+        }
+        let values = values.as_array().filter(|v| !v.is_empty()).ok_or_else(|| {
+            GetToolSpecExecutionError::Detail("tool_names must be a non-empty array".into())
+        })?;
+        let mut seen = HashSet::new();
+        let mut names = Vec::new();
+        for value in values {
+            let name = value
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    GetToolSpecExecutionError::Detail(
+                        "Each tool_names entry must be a non-empty string".into(),
+                    )
+                })?;
+            if seen.insert(name) {
+                names.push(name);
+            }
+        }
+        return Ok(GetToolSpecExecutionPlan::Batch(names));
+    }
+
+    // Previously advertised inputs and persisted calls keep their single-result shape.
     let tool_name = input
         .get("tool_name")
-        .and_then(|value| value.as_str())
+        .and_then(Value::as_str)
         .ok_or(GetToolSpecExecutionError::MissingToolName)?;
+    if tool_name.trim().is_empty() {
+        return Err(GetToolSpecExecutionError::Detail(
+            "tool_name is required and cannot be empty".into(),
+        ));
+    }
 
     if loaded_deferred_tool_names
         .iter()
@@ -942,6 +978,13 @@ pub trait ToolCatalogSnapshotProvider<Tool: ?Sized>: Send + Sync {
     async fn tool_snapshot(&self) -> Vec<ToolRef<Tool>>;
 }
 
+/// All lookups in one request must use the same context and visibility policy.
+pub struct GetToolSpecCatalogSnapshot<Tool: ?Sized> {
+    pub catalog_generation: u64,
+    pub deferred_tools: Vec<ToolRef<Tool>>,
+    pub direct_tools: Vec<ToolRef<Tool>>,
+}
+
 #[async_trait]
 pub trait GetToolSpecCatalogProvider<Tool: ?Sized, Context>: Send + Sync
 where
@@ -961,6 +1004,34 @@ where
         context: Option<&Context>,
     ) -> Result<Vec<ToolRef<Tool>>, String> {
         self.deferred_tools_for_get_tool_spec(context).await
+    }
+
+    /// Providers that resolve both exposure classes together can avoid a second lookup.
+    async fn get_tool_spec_snapshot(
+        &self,
+        context: &Context,
+        names: &[&str],
+    ) -> Result<GetToolSpecCatalogSnapshot<Tool>, String>
+    where
+        Tool: ToolRegistryItem,
+    {
+        let catalog_generation = self.catalog_generation().await;
+        let deferred_tools = self.deferred_tools_for_get_tool_spec(Some(context)).await?;
+        let deferred: HashSet<_> = deferred_tools.iter().map(|tool| tool.name()).collect();
+        let direct_tools = if names.iter().all(|name| deferred.contains(name)) {
+            Vec::new()
+        } else {
+            self.available_tools_for_get_tool_spec(Some(context))
+                .await?
+                .into_iter()
+                .filter(|tool| !deferred.contains(tool.name()))
+                .collect()
+        };
+        Ok(GetToolSpecCatalogSnapshot {
+            catalog_generation,
+            deferred_tools,
+            direct_tools,
+        })
     }
 }
 
@@ -1108,6 +1179,18 @@ where
         .description_with_context(context)
         .await
         .unwrap_or_else(|_| format!("Tool: {}", tool.name()));
+    tool_spec_with_description(tool, context, description).await
+}
+
+async fn tool_spec_with_description<Tool, Context>(
+    tool: &Tool,
+    context: &Context,
+    description: String,
+) -> GetToolSpecDetail
+where
+    Tool: ContextualToolManifestItem<Context> + ?Sized,
+    Context: Sync,
+{
     let input_schema = tool.input_schema_for_model_with_context(context).await;
     let output_schema = tool.output_schema();
     let mut contract = serde_json::json!([
@@ -1167,52 +1250,213 @@ where
     Context: Sync,
     Provider: GetToolSpecCatalogProvider<Tool, Context> + ?Sized,
 {
-    let current_generation = provider.catalog_generation().await;
-    // Only legacy receipts can establish freshness without resolving the contextual tool.
-    let legacy_loaded_names = loaded_deferred_tool_specs
+    // A legacy call with a generation-only receipt can be replayed even without
+    // agent context. Batch calls always check visibility in the current snapshot.
+    let mut legacy_loaded = Vec::new();
+    if let Some(name) = input.get("tool_name").and_then(Value::as_str) {
+        if let Some(spec) = loaded_deferred_tool_specs
+            .iter()
+            .find(|spec| spec.tool_name == name && spec.spec_fingerprint.is_none())
+        {
+            if spec.matches(provider.catalog_generation().await, None) {
+                legacy_loaded.push(spec.tool_name.clone());
+            }
+        }
+    }
+    let (names, batch) = match resolve_get_tool_spec_execution_plan(input, &legacy_loaded)? {
+        GetToolSpecExecutionPlan::DuplicateLoad(result) => return Ok(result),
+        GetToolSpecExecutionPlan::LoadDetail { tool_name } => (vec![tool_name], false),
+        GetToolSpecExecutionPlan::Batch(names) => (names, true),
+    };
+    let mut output = GetToolSpecBatch::new(&names)?;
+    let snapshot = provider
+        .get_tool_spec_snapshot(context, &names)
+        .await
+        .map_err(GetToolSpecExecutionError::Detail)?;
+    let deferred: HashMap<_, _> = snapshot
+        .deferred_tools
         .iter()
-        .filter(|spec| spec.matches(current_generation, None))
-        .map(|spec| spec.tool_name.clone())
-        .collect::<Vec<_>>();
-    match resolve_get_tool_spec_execution_plan(input, &legacy_loaded_names)? {
-        GetToolSpecExecutionPlan::DuplicateLoad(result) => Ok(result),
-        GetToolSpecExecutionPlan::LoadDetail { tool_name } => {
-            let deferred_tools = provider
-                .deferred_tools_for_get_tool_spec(Some(context))
-                .await
-                .map_err(GetToolSpecExecutionError::Detail)?;
-
-            if deferred_tools.iter().any(|tool| tool.name() == tool_name) {
-                let detail = resolve_get_tool_spec_detail(
-                    &deferred_tools,
-                    tool_name,
-                    context,
-                    get_tool_spec_tool_name,
-                )
-                .await
-                .map_err(GetToolSpecExecutionError::Detail)?;
-                if loaded_deferred_tool_specs.iter().any(|loaded| {
-                    loaded.tool_name == tool_name
-                        && loaded.matches(current_generation, Some(&detail.spec_fingerprint))
-                }) {
-                    return Ok(build_get_tool_spec_duplicate_load_result(tool_name));
+        .map(|tool| (tool.name(), tool.as_ref()))
+        .collect();
+    let direct: HashSet<_> = snapshot
+        .direct_tools
+        .iter()
+        .map(|tool| tool.name())
+        .collect();
+    let receipts: HashMap<_, _> = loaded_deferred_tool_specs
+        .iter()
+        .map(|spec| (spec.tool_name.as_str(), spec))
+        .collect();
+    for name in names {
+        let item = if name == get_tool_spec_tool_name && (batch || deferred.contains_key(name)) {
+            SpecItem::Error(GetToolSpecBatch::SELF_ERROR)
+        } else if let Some(&tool) = deferred.get(name) {
+            resolve_deferred_spec_item(
+                tool,
+                context,
+                snapshot.catalog_generation,
+                receipts.get(name).copied(),
+                batch,
+            )
+            .await
+        } else if direct.contains(name) {
+            SpecItem::AlreadyAvailable
+        } else {
+            SpecItem::Unavailable
+        };
+        if !batch {
+            return match item {
+                SpecItem::Loaded(detail) => Ok(build_get_tool_spec_detail_result(&detail)),
+                SpecItem::AlreadyLoaded => Ok(build_get_tool_spec_duplicate_load_result(name)),
+                SpecItem::AlreadyAvailable => {
+                    Ok(build_get_tool_spec_already_available_result(name))
                 }
-                let detail = GetToolSpecDetail {
-                    catalog_generation: current_generation,
-                    ..detail
-                };
-                return Ok(build_get_tool_spec_detail_result(&detail));
-            }
+                SpecItem::Unavailable => Ok(build_get_tool_spec_unavailable_deferred_result(name)),
+                SpecItem::Error(_) => Err(GetToolSpecExecutionError::Detail(format!(
+                    "Tool '{name}' cannot inspect itself"
+                ))),
+            };
+        }
+        output.push(name, item);
+    }
+    Ok(output.finish())
+}
 
-            let available_tools = provider
-                .available_tools_for_get_tool_spec(Some(context))
-                .await
-                .map_err(GetToolSpecExecutionError::Detail)?;
-            if available_tools.iter().any(|tool| tool.name() == tool_name) {
-                return Ok(build_get_tool_spec_already_available_result(tool_name));
-            }
+enum SpecItem {
+    Loaded(GetToolSpecDetail),
+    AlreadyLoaded,
+    AlreadyAvailable,
+    Unavailable,
+    Error(&'static str),
+}
 
-            Ok(build_get_tool_spec_unavailable_deferred_result(tool_name))
+async fn resolve_deferred_spec_item<Tool, Context>(
+    tool: &Tool,
+    context: &Context,
+    generation: u64,
+    receipt: Option<&LoadedDeferredToolSpec>,
+    batch: bool,
+) -> SpecItem
+where
+    Tool: ContextualToolManifestItem<Context> + ?Sized,
+    Context: Sync,
+{
+    if receipt.is_some_and(|spec| spec.matches(generation, None)) {
+        return SpecItem::AlreadyLoaded;
+    }
+    let mut detail = if batch {
+        let Ok(description) = tool.description_with_context(context).await else {
+            return SpecItem::Error(GetToolSpecBatch::DESCRIPTION_ERROR);
+        };
+        tool_spec_with_description(tool, context, description).await
+    } else {
+        contextual_tool_spec(tool, context).await
+    };
+    if receipt.is_some_and(|spec| spec.matches(generation, Some(&detail.spec_fingerprint))) {
+        return SpecItem::AlreadyLoaded;
+    }
+    detail.catalog_generation = generation;
+    SpecItem::Loaded(detail)
+}
+
+/// Keep complete definitions and their receipts together. A single oversized
+/// definition must remain retrievable by requesting it on its own.
+struct GetToolSpecBatch {
+    results: Vec<Value>,
+    blocks: Vec<String>,
+    hints: IndexMap<&'static str, Vec<String>>,
+    remaining: usize,
+}
+
+impl GetToolSpecBatch {
+    const LOADED: &'static str = "Already loaded (use CallDeferredTool)";
+    const DIRECT: &'static str = "Already available (call directly)";
+    const UNAVAILABLE: &'static str = "Unavailable in this context";
+    const RETRY: &'static str = "Deferred by budget (retry in smaller batches or individually)";
+    const SELF_ERROR: &'static str = "GetToolSpec cannot inspect itself";
+    const DESCRIPTION_ERROR: &'static str = "Could not read the tool description";
+
+    fn new(names: &[&str]) -> Result<Self, GetToolSpecExecutionError> {
+        // Reserve space for the grouped hints before admitting any schema.
+        let labels = [
+            Self::LOADED,
+            Self::DIRECT,
+            Self::UNAVAILABLE,
+            Self::RETRY,
+            Self::SELF_ERROR,
+            Self::DESCRIPTION_ERROR,
+        ];
+        let reserve = labels.iter().map(|label| label.len() + 3).sum::<usize>()
+            + names
+                .iter()
+                .map(|name| escape_get_tool_spec_xml_text(name).chars().count() + 2)
+                .sum::<usize>();
+        let remaining = if names.len() == 1 {
+            usize::MAX
+        } else {
+            crate::tool_contracts::DEFAULT_MAX_TOOL_RESULT_CHARS
+                .checked_sub(reserve)
+                .ok_or_else(|| {
+                    GetToolSpecExecutionError::Detail(
+                        "Tool names exceed the result budget. Request fewer tools.".into(),
+                    )
+                })?
+        };
+        Ok(Self {
+            remaining,
+            results: Vec::with_capacity(names.len()),
+            blocks: Vec::new(),
+            hints: IndexMap::new(),
+        })
+    }
+
+    fn push(&mut self, name: &str, item: SpecItem) {
+        let escaped = escape_get_tool_spec_xml_text(name);
+        let (status, hint) = match item {
+            SpecItem::Loaded(detail) => {
+                let body = build_get_tool_spec_assistant_detail(
+                    name,
+                    &detail.description,
+                    &detail.input_schema,
+                );
+                let block = format!(
+                    "<tool_spec name=\"{}\">\n{body}\n</tool_spec>",
+                    escaped.replace('"', "&quot;")
+                );
+                if let Some(remaining) = self.remaining.checked_sub(block.chars().count() + 1) {
+                    self.remaining = remaining;
+                    self.blocks.push(block);
+                    let mut data = detail.to_value();
+                    data["status"] = "loaded".into();
+                    self.results.push(data);
+                    return;
+                }
+                ("deferred_by_budget", Self::RETRY)
+            }
+            SpecItem::AlreadyLoaded => ("already_loaded", Self::LOADED),
+            SpecItem::AlreadyAvailable => ("already_available", Self::DIRECT),
+            SpecItem::Unavailable => ("unavailable", Self::UNAVAILABLE),
+            SpecItem::Error(reason) => ("error", reason),
+        };
+        self.hints.entry(hint).or_default().push(escaped);
+        let mut data = serde_json::json!({"tool_name": name, "status": status});
+        if status == "error" {
+            data["message"] = hint.into();
+        }
+        self.results.push(data);
+    }
+
+    fn finish(mut self) -> ToolResult {
+        for (label, names) in self.hints {
+            self.blocks.push(format!("{label}: {}", names.join(", ")));
+        }
+        ToolResult::Result {
+            data: Value::Object(serde_json::Map::from_iter([(
+                "results".into(),
+                Value::Array(self.results),
+            )])),
+            result_for_assistant: Some(self.blocks.join("\n")),
+            image_attachments: None,
         }
     }
 }
@@ -2932,10 +3176,62 @@ mod tests {
     }
 
     #[test]
+    fn get_tool_spec_batch_budgets_rendered_text_without_truncating_definitions() {
+        let limit = crate::tool_contracts::DEFAULT_MAX_TOOL_RESULT_CHARS;
+        let detail = |name: &str, description: String| {
+            SpecItem::Loaded(GetToolSpecDetail {
+                tool_name: name.into(),
+                description,
+                input_schema: json!({"type": "object"}),
+                output_schema: json!({}),
+                catalog_generation: 12,
+                spec_fingerprint: "fp".into(),
+            })
+        };
+        let name = "A\"<&";
+        let mut batch = GetToolSpecBatch::new(&[name, "Big", "Small"]).unwrap();
+        batch.push(name, detail(name, "文".repeat(limit / 2)));
+        batch.push("Big", detail("Big", "<".repeat(limit / 2)));
+        batch.push("Small", detail("Small", "small".into()));
+        let ToolResult::Result {
+            data,
+            result_for_assistant: Some(text),
+            ..
+        } = batch.finish()
+        else {
+            panic!()
+        };
+        assert!(text.chars().count() <= limit);
+        assert!(text.contains("<tool_spec name=\"A&quot;&lt;&amp;\">"));
+        assert_eq!(text.matches("</tool_spec>").count(), 2);
+        assert!(text.contains("retry in smaller batches"));
+        assert_eq!(data["results"][0]["status"], "loaded");
+        assert_eq!(
+            data["results"][1],
+            json!({"tool_name": "Big", "status": "deferred_by_budget"})
+        );
+        assert_eq!(data["results"][2]["status"], "loaded");
+        let mut retry = GetToolSpecBatch::new(&["Big"]).unwrap();
+        retry.push("Big", detail("Big", "<".repeat(limit / 2)));
+        let ToolResult::Result {
+            data,
+            result_for_assistant: Some(text),
+            ..
+        } = retry.finish()
+        else {
+            panic!()
+        };
+        assert_eq!(data["results"][0]["status"], "loaded");
+        assert!(text.ends_with("</tool_spec>"));
+        assert_eq!(text.matches("&lt;").count(), limit / 2);
+    }
+
+    #[test]
     fn get_tool_spec_description_preserves_prompt_contract() {
         let description = build_get_tool_spec_description();
 
         assert!(description.contains("Read the full schema"));
+        assert!(description.contains(r#"{"tool_names":["WebSearch","WebFetch"]}"#));
         assert!(description.contains("Do not call GetToolSpec again"));
         assert!(description.contains("full definition is still visible in the current context"));
         assert!(description

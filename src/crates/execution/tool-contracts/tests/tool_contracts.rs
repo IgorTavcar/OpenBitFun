@@ -1983,20 +1983,39 @@ fn get_tool_spec_contract_preserves_input_schema_and_validation() {
 
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["additionalProperties"], false);
-    assert_eq!(schema["required"], json!(["tool_name"]));
-    assert_eq!(schema["properties"]["tool_name"]["type"], "string");
-    assert!(schema["properties"]["tool_name"]["description"]
+    assert_eq!(schema["required"], json!(["tool_names"]));
+    assert!(schema["properties"].get("tool_name").is_none());
+    let names = &schema["properties"]["tool_names"];
+    assert_eq!(names["type"], "array");
+    assert_eq!(names["minItems"], 1);
+    assert_eq!(names["items"]["type"], "string");
+    assert_eq!(names["items"]["minLength"], 1);
+    assert!(names["description"]
         .as_str()
-        .unwrap_or_default()
+        .unwrap()
         .contains("canonical casing"));
 
-    let missing = validate_get_tool_spec_input(&json!({}));
-    assert!(!missing.result);
+    for invalid in [
+        json!({}),
+        json!({"tool_names": []}),
+        json!({"tool_names": "Git"}),
+        json!({"tool_names": ["Git", " "]}),
+        json!({"tool_names": [1]}),
+        json!({"tool_names": ["Git"], "tool_name": "Git"}),
+    ] {
+        let validation = validate_get_tool_spec_input(&invalid);
+        assert!(!validation.result, "{invalid}");
+        assert_eq!(validation.error_code, Some(400));
+        assert!(
+            openbitfun_agent_tools::resolve_get_tool_spec_execution_plan(&invalid, &[]).is_err()
+        );
+    }
+    let batch = json!({"tool_names": ["Git", "WebFetch", "Git"]});
+    assert!(validate_get_tool_spec_input(&batch).result);
     assert_eq!(
-        missing.message.as_deref(),
-        Some("tool_name is required and cannot be empty")
+        render_get_tool_spec_tool_use_message(&batch),
+        "Reading tool specs for Git, WebFetch."
     );
-    assert_eq!(missing.error_code, Some(400));
 
     let empty = validate_get_tool_spec_input(&json!({ "tool_name": "" }));
     assert!(!empty.result);
@@ -3213,6 +3232,67 @@ async fn deferred_spec_freshness_tracks_context_and_upgrades_legacy_receipts() {
             valid
         );
     }
+}
+
+#[tokio::test]
+async fn get_tool_spec_batch_refreshes_only_stale_definitions_and_isolates_errors() {
+    let provider = ContextualManifestSnapshotProvider {
+        tools: vec![
+            contextual_manifest_tool("WebSearch", ToolExposure::Deferred, None),
+            contextual_manifest_tool("WebFetch", ToolExposure::Deferred, None),
+            contextual_manifest_tool("Read", ToolExposure::Direct, None),
+            contextual_manifest_tool("Hidden", ToolExposure::Deferred, Some("Explore")),
+        ],
+    };
+    let runtime = GetToolSpecRuntime::new(&provider, GET_TOOL_SPEC_TOOL_NAME);
+    let context = ManifestTestContext { agent: "Standard" };
+    let input = json!({"tool_names": ["WebSearch", "WebFetch"]});
+    let ToolResult::Result { data, .. } = runtime.execute(&input, &[], &context).await.unwrap()
+    else {
+        panic!()
+    };
+    let mut receipts: Vec<LoadedDeferredToolSpec> =
+        serde_json::from_value(data["results"].clone()).unwrap();
+    receipts[0].catalog_generation += 1;
+    receipts[1].spec_fingerprint = Some("old".into());
+    let input = json!({"tool_names": ["WebSearch", "GetToolSpec", "Read", "Hidden", "WebFetch", "WebSearch"]});
+    let ToolResult::Result {
+        data,
+        result_for_assistant: Some(text),
+        ..
+    } = runtime.execute(&input, &receipts, &context).await.unwrap()
+    else {
+        panic!()
+    };
+    let items = data["results"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|i| i["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "already_loaded",
+            "error",
+            "already_available",
+            "unavailable",
+            "loaded"
+        ]
+    );
+    assert!(items[..4]
+        .iter()
+        .all(|i| i.get("catalog_generation").is_none()));
+    assert_eq!(items[4]["tool_name"], "WebFetch");
+    assert_ne!(items[4]["spec_fingerprint"], "old");
+    assert_eq!(text.matches("<tool_spec name=").count(), 1);
+    assert!(text.contains("<tool_spec name=\"WebFetch\">"));
+    assert!(text.contains("Already loaded"));
+    assert!(!text.contains("Hidden description"));
+    assert!(
+        GetToolSpecRuntime::new(&ErroringGetToolSpecProvider, GET_TOOL_SPEC_TOOL_NAME)
+            .execute(&input, &[], &context)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
