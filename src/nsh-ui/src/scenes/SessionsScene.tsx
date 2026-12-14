@@ -556,7 +556,6 @@ import {
   MOTION_DURATION,
   MOTION_EASE_DRAWER_BEZIER,
   MOTION_EASE_STANDARD_BEZIER,
-  MOTION_SPRING_SNAPPY,
   MorphSlot,
   REDUCED_MOTION_FADE_MS,
   SlidingRowHighlight,
@@ -4434,14 +4433,16 @@ function LatestPill(props: { visible: () => boolean; onPress?: () => void; acces
       mounted.set(true);
       activeAnim = motionReduced()
         ? Animated.timing(progress, { toValue: 1, duration: REDUCED_MOTION_FADE_MS, easing: MOTION_EASE_STANDARD_BEZIER })
-        : Animated.spring(progress, { toValue: 1, ...MOTION_SPRING_SNAPPY });
+        : Animated.spring(progress, { toValue: 1, stiffness: 860, damping: 56, mass: 1 });
       void activeAnim.start(() => {
         if (seq === ticket) activeAnim = null;
       });
     } else if (untracked(mounted)) {
-      activeAnim = motionReduced()
-        ? Animated.timing(progress, { toValue: 0, duration: REDUCED_MOTION_FADE_MS, easing: MOTION_EASE_STANDARD_BEZIER })
-        : Animated.spring(progress, { toValue: 0, ...MOTION_SPRING_SNAPPY });
+      activeAnim = Animated.timing(progress, {
+        toValue: 0,
+        duration: motionReduced() ? REDUCED_MOTION_FADE_MS : MOTION_DURATION.fast,
+        easing: MOTION_EASE_STANDARD_BEZIER,
+      });
       void activeAnim.start(({ finished }) => {
         if (seq !== ticket) return;
         activeAnim = null;

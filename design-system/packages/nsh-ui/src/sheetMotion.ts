@@ -2,7 +2,9 @@ import {
   Animated, PanResponder, cleanup, createAnimatedValue, effect, signal, untracked,
   type AnimatedNode, type CompositeAnimation, type ViewStyle,
 } from "nsh";
-import { MOTION_EASE_STANDARD_BEZIER, REDUCED_MOTION_FADE_MS, motionReduced } from "./motion";
+import {
+  MOTION_DURATION, MOTION_EASE_DRAWER_BEZIER, MOTION_EASE_STANDARD_BEZIER, REDUCED_MOTION_FADE_MS, motionReduced,
+} from "./motion";
 
 export type SheetEdge = "bottom" | "left" | "right" | "center";
 
@@ -72,27 +74,36 @@ export function createSheetMotion(options: SheetMotionOptions) {
           duration: REDUCED_MOTION_FADE_MS,
           easing: MOTION_EASE_STANDARD_BEZIER,
         })
-      : Animated.spring(progress, {
-          toValue: target,
-          stiffness:
-            target === 1
-              ? edge === "center"
-                ? (compact ? 340 : 400)
-                : (compact ? 300 : 340)
-              : edge === "center"
-                ? 440
-                : 380,
-          damping:
-            target === 1
-              ? edge === "center"
-                ? (compact ? 36 : 38)
-                : (compact ? 34 : 36)
-              : edge === "center"
-                ? 42
-                : 39,
-          mass: 1,
-          ...(velocity !== 0 ? { velocity } : undefined),
-        });
+      : target === 0 && velocity === 0
+        // Non-gesture dismissal unmounts cleanly at deterministic ease-out speed
+        // instead of keeping an invisible sheet mounted through a spring's sub-0.001 tail.
+        ? Animated.timing(progress, {
+            toValue: 0,
+            duration:
+              edge === "center"
+                ? MOTION_DURATION.sheetOutDesktop
+                : compact
+                  ? MOTION_DURATION.sheetOutMobile
+                  : MOTION_DURATION.drawerOut,
+            easing: MOTION_EASE_DRAWER_BEZIER,
+          })
+        : Animated.spring(progress, {
+            toValue: target,
+            stiffness:
+              target === 1
+                ? edge === "center"
+                  ? (compact ? 640 : 760)
+                  : (compact ? 540 : 620)
+                : 820,
+            damping:
+              target === 1
+                ? edge === "center"
+                  ? (compact ? 47 : 52)
+                  : (compact ? 43 : 46)
+                : 55,
+            mass: 1,
+            ...(velocity !== 0 ? { velocity } : undefined),
+          });
     activeAnim = animation;
     void animation.start(({ finished }) => {
       if (animation !== activeAnim) return;

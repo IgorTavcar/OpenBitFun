@@ -26,11 +26,15 @@ export interface SelectionCapsuleProps {
   testID?: string;
 }
 
+const CAPSULE_SPRING_UNIT_PX = 200;
+
 export function SelectionCapsule(props: SelectionCapsuleProps) {
   const mode = () => props.mode ?? "pill";
   const displayedBox = signal<CapsuleFrame | null>(null);
+  // Store center and width in 200px units so NSH's fixed 0.001 rest threshold
+  // corresponds to 0.2px / 0.2px/s instead of spinning ~50 invisible frames chasing 0.001px.
   const center = createAnimatedValue(0);
-  const width = createAnimatedValue(1);
+  const width = createAnimatedValue(1 / CAPSULE_SPRING_UNIT_PX);
   const opacity = createAnimatedValue(1);
   const midpoint = (box: CapsuleFrame) => box.x + box.width / 2;
   let committedValue: string | null = null;
@@ -46,12 +50,16 @@ export function SelectionCapsule(props: SelectionCapsuleProps) {
 
   const springTo = (x: number, w: number, alpha: number, done?: () => void) => {
     const springConfig = props.compact
-      ? { stiffness: 380, damping: 38, mass: 1 }
-      : { stiffness: 460, damping: 42, mass: 1 };
+      ? { stiffness: 1000, damping: 60, mass: 1 }
+      : { stiffness: 1400, damping: 72, mass: 1 };
     const animation = Animated.parallel([
-      Animated.spring(center, { ...springConfig, toValue: x }),
-      Animated.spring(width, { ...springConfig, toValue: w }),
-      Animated.spring(opacity, { ...springConfig, toValue: alpha }),
+      Animated.spring(center, { ...springConfig, toValue: x / CAPSULE_SPRING_UNIT_PX }),
+      Animated.spring(width, { ...springConfig, toValue: w / CAPSULE_SPRING_UNIT_PX }),
+      Animated.timing(opacity, {
+        duration: MOTION_DURATION.fast,
+        easing: MOTION_EASE_SELECTION_BEZIER,
+        toValue: alpha,
+      }),
     ]);
     activeAnim = animation;
     void animation.start(({ finished }) => {
@@ -64,8 +72,8 @@ export function SelectionCapsule(props: SelectionCapsuleProps) {
   const moveTo = (x: number, w: number, alpha: number, duration: number, done?: () => void) => {
     const config = { duration, easing: MOTION_EASE_SELECTION_BEZIER };
     const animation = Animated.parallel([
-      Animated.timing(center, { ...config, toValue: x }),
-      Animated.timing(width, { ...config, toValue: w }),
+      Animated.timing(center, { ...config, toValue: x / CAPSULE_SPRING_UNIT_PX }),
+      Animated.timing(width, { ...config, toValue: w / CAPSULE_SPRING_UNIT_PX }),
       Animated.timing(opacity, { ...config, toValue: alpha }),
     ]);
     activeAnim = animation;
@@ -101,8 +109,8 @@ export function SelectionCapsule(props: SelectionCapsuleProps) {
     destination = target;
     const x = midpoint(target);
     if (!from || sameSelection || instant) {
-      center.set(x);
-      width.set(target.width);
+      center.set(x / CAPSULE_SPRING_UNIT_PX);
+      width.set(target.width / CAPSULE_SPRING_UNIT_PX);
       opacity.set(1);
       displayedBox.set(target);
       return;
@@ -116,8 +124,8 @@ export function SelectionCapsule(props: SelectionCapsuleProps) {
 
     const shift = target.y > from.y ? 8 : -8;
     moveTo(midpoint(from) + shift, from.width, 0, MOTION_DURATION.instant, () => {
-      center.set(x - shift);
-      width.set(target.width);
+      center.set((x - shift) / CAPSULE_SPRING_UNIT_PX);
+      width.set(target.width / CAPSULE_SPRING_UNIT_PX);
       displayedBox.set(target);
       springTo(x, target.width, 1);
     });
@@ -138,7 +146,10 @@ export function SelectionCapsule(props: SelectionCapsuleProps) {
               width: box().width,
               ...(mode() === "underline" ? { bottom: -1, height: 2 } : { top: box().y, height: box().height }),
               opacity,
-              transform: [{ translateX: center.sub(midpoint(box())) }, { scaleX: width.div(box().width) }],
+              transform: [
+                { translateX: center.mul(CAPSULE_SPRING_UNIT_PX).sub(midpoint(box())) },
+                { scaleX: width.div(box().width / CAPSULE_SPRING_UNIT_PX) },
+              ],
             },
             props.style(),
           ]}
