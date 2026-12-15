@@ -18,6 +18,9 @@ pub struct AcpClientSubagentConfig {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub best_for: Option<String>,
+    /// Omitted: discover eligible peers. An explicit empty list disables outgoing tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_to: Option<Vec<String>>,
 }
 
 impl Default for AcpClientSubagentConfig {
@@ -26,6 +29,7 @@ impl Default for AcpClientSubagentConfig {
             enabled: true,
             description: None,
             best_for: None,
+            delegate_to: None,
         }
     }
 }
@@ -153,8 +157,27 @@ mod tests {
 
         let codex = config.acp_clients.get("codex").unwrap();
         assert!(codex.subagent.enabled);
+        assert!(codex.subagent.delegate_to.is_none());
         assert!(codex.subagent.description.is_none());
         assert!(codex.subagent.best_for.is_none());
+    }
+
+    #[test]
+    fn delegation_defaults_and_explicit_restrictions_survive_config_round_trip() {
+        for profile in [
+            serde_json::json!({}),
+            serde_json::json!({"delegateTo":[]}),
+            serde_json::json!({"delegateTo":["codex"]}),
+        ] {
+            let parsed: super::AcpClientSubagentConfig =
+                serde_json::from_value(profile.clone()).unwrap();
+            let serialized = serde_json::to_value(&parsed).unwrap();
+            assert_eq!(serialized.get("delegateTo"), profile.get("delegateTo"));
+            assert_eq!(
+                serde_json::from_value::<super::AcpClientSubagentConfig>(serialized).unwrap(),
+                parsed
+            );
+        }
     }
 
     #[test]

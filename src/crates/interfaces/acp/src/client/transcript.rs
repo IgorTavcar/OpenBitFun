@@ -229,6 +229,34 @@ pub(super) fn update_tool(round: &mut ModelRoundData, event: &ToolEventData, tim
 
 pub(super) fn apply_event(turn: &mut DialogTurnData, event: &AgenticEvent, time: u64) {
     match event {
+        AgenticEvent::UserSteeringInjected {
+            steering_id,
+            display_content,
+            ..
+        } => {
+            // Keep matching the wire prompt during replay. The display transcript
+            // includes each acknowledged follow-up even after a reload.
+            let original = prompt_text(turn).to_owned();
+            let metadata = turn
+                .user_message
+                .metadata
+                .get_or_insert_with(|| serde_json::json!({}));
+            if let Some(map) = metadata.as_object_mut() {
+                map.entry(PROMPT_TEXT_KEY)
+                    .or_insert(Value::String(original));
+                let ids = map
+                    .entry("acpSteeringIds")
+                    .or_insert_with(|| serde_json::json!([]));
+                if let Some(ids) = ids.as_array_mut() {
+                    if ids.iter().any(|id| id.as_str() == Some(steering_id)) {
+                        return;
+                    }
+                    ids.push(Value::String(steering_id.clone()));
+                }
+            }
+            turn.user_message.content.push_str("\n\n");
+            turn.user_message.content.push_str(display_content);
+        }
         AgenticEvent::ModelRoundStarted {
             round_id,
             round_index,

@@ -26,6 +26,90 @@ function withTurns(
   };
 }
 
+test("ACP child cards use their product marks and task text for MCP and direct calls", async () => {
+  resetSubagentLinkStore();
+  const backend = createBackend();
+  const products = [
+    ["claude-code", "Claude Code"], ["codex", "Codex"],
+    ["opencode", "OpenCode"], ["antigravity", "Antigravity"],
+  ];
+  const toolItems = products.map(([id], index) => {
+    const args = { agent_id: "worker-" + index, agent_type: "acp:" + id, prompt: "Introduce yourself" };
+    const input = index === 0 ? { arguments: args, server: "openbitfun", tool: "AgentSpawn" } : args;
+    return { id, toolName: "AgentSpawn", status: "completed", toolCall: { input },
+      toolResult: { result: { status: "completed" }, success: true } };
+  });
+  withTurns(backend, { "session-1": [{
+    turnId: "brand-turn", userMessage: { id: "u", content: "Ask the agents" },
+    modelRounds: [{ toolItems }],
+  }] });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  await app.waitFor("label:subagent-card-antigravity");
+  for (const [id, name] of products) {
+    const card = "label:subagent-card-" + id;
+    expect(app.shows(card + " >> text:" + name)).toBe(true);
+    expect(app.shows(card + " >> id:subagent-logo-" + id)).toBe(true);
+    expect(app.shows(card + " >> text:Introduce yourself")).toBe(true);
+  }
+  await app.press("label:subagent-card-claude-code");
+  await app.waitFor("label:subagent-inspector-close");
+  expect(app.shows("id:subagent-detail-logo-claude-code")).toBe(true);
+});
+
+test("custom ACP cards show the configured name or client id and a terminal in both views", async () => {
+  resetSubagentLinkStore();
+  const backend = createBackend({ agentModes: [
+    { id: "Standard", name: "Standard" },
+    { id: "acp:custom", name: "青禾", runtimeKind: "acp", clientId: "custom" },
+  ] });
+  withTurns(backend, { "session-1": [{
+    turnId: "custom-turn", userMessage: { id: "u", content: "Delegate tasks" },
+    modelRounds: [{ toolItems: ["custom", "removed-client"].map(id => ({
+      id, toolName: "AgentSpawn", status: "completed",
+      toolCall: { input: { arguments: { agent_id: "codex", agent_type: "acp:" + id, prompt: "Check changes" } } },
+      toolResult: { result: { status: "completed" }, success: true },
+    })) }],
+  }] });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  const card = "label:subagent-card-custom";
+  await app.waitFor(card + " >> text:青禾");
+  expect(app.shows(card + " >> id:subagent-acp-terminal")).toBe(true);
+  expect(app.shows(card + " >> text:Check changes")).toBe(true);
+  expect(app.shows("label:subagent-card-removed-client >> text:removed-client")).toBe(true);
+  await app.press(card);
+  await app.waitFor("id:subagent-detail-acp-terminal");
+});
+
+test("a live card switches from the default character to the linked ACP child", async () => {
+  resetSubagentLinkStore();
+  const backend = createBackend();
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  const turn = { sessionId: "session-1", turnId: "live-brand" };
+  await app.host.send("openbitfun.event", {
+    event: "agentic://dialog-turn-started", payload: { ...turn, userInput: "Start worker" },
+  });
+  await app.host.send("openbitfun.event", {
+    event: "agentic://tool-event",
+    payload: { ...turn, roundId: "round-1", toolEvent: {
+      event_type: "Started", tool_id: "spawn", tool_name: "AgentSpawn",
+      params: { agent_id: "codex", prompt: "Ask Claude Code" },
+    } },
+  });
+  const card = "label:subagent-card-spawn";
+  await app.waitFor(card);
+  expect(app.shows(card + " >> text:" + resolveSubagentName("codex"))).toBe(true);
+  await app.host.send("openbitfun.event", {
+    event: "agentic://subagent-session-linked",
+    payload: { sessionId: "child", parentSessionId: turn.sessionId, parentDialogTurnId: turn.turnId,
+      parentToolCallId: "spawn", agentType: "acp:opencode" },
+  });
+  await app.waitFor(card + " >> id:subagent-logo-opencode");
+  expect(app.shows(card + " >> text:OpenCode")).toBe(true);
+});
+
 test("subagent cards keep equal widths and metadata columns across an incomplete row", async () => {
   resetSubagentLinkStore();
   const backend = createBackend();

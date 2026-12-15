@@ -20,6 +20,7 @@ import {
   SubagentCharacterCanvas,
   type SubagentCharacterState,
 } from "../../../../design-system/packages/nsh-ui/src/brandArtwork";
+import { acpClientLabelOnDevice } from "../agentModeStore";
 import { contentWidth } from "../contentWidthStore";
 import { formatDuration, type ToolCallView } from "../format";
 import { tr } from "../i18n";
@@ -36,6 +37,7 @@ import {
 } from "../state";
 import {
   resolveSubagentAvatarId,
+  resolveAcpSubagent,
   resolveSubagentName,
   resolveSubagentPhaseOffset,
 } from "../subagentIdentity";
@@ -60,6 +62,7 @@ import { detailedToolCall, loadToolDetail } from "../toolDetailStore";
 import { normalizeToolName, toolInputRecord } from "../toolPresentation";
 import { stateBorderColor, stateColor } from "./fleet";
 import { Icon } from "./icons";
+import { ProductBrandIcon } from "./ProductBrandIcon";
 import {
   GlintFlowText,
   MOTION_DURATION,
@@ -113,6 +116,7 @@ interface ResolvedSubagentCardModel {
   followupAgentId: string;
   identitySeed: string;
   avatarId: ReturnType<typeof resolveSubagentAvatarId>;
+  acp: ReturnType<typeof resolveAcpSubagent>;
   name: string;
   role: string;
   model: string;
@@ -129,12 +133,16 @@ function resolveSubagentCardModel(
   deviceId: string,
   live: boolean,
 ): ResolvedSubagentCardModel {
-  const input = toolInputRecord(call.input);
+  const rawInput = toolInputRecord(call.input);
   const result = asRecord(call.result);
   const toolCallId = call.id?.trim() || "";
   const normalized = normalizeToolName(call.name);
   const isFollowup = normalized === "agentsendinput";
   const isBackgroundCall = normalized === "agentspawn" || normalized === "agentfork" || isFollowup;
+  // Codex keeps the MCP envelope in both live calls and saved turns.
+  const input = isBackgroundCall && rawInput.arguments
+    ? { ...rawInput, ...toolInputRecord(rawInput.arguments) }
+    : rawInput;
   const agentId = firstString(input, ["agent_id", "agentId"]) || firstString(result, ["agent_id", "agentId"]);
   const followupAgentId = isFollowup ? agentId : "";
 
@@ -158,18 +166,25 @@ function resolveSubagentCardModel(
     call.name;
   const identitySeed = linkedSessionId || fallbackAlias;
   const avatarId = resolveSubagentAvatarId(identitySeed);
-  const name = liveLink?.focusedReviewDisplayLabel?.trim() || resolveSubagentName(identitySeed);
-
-  const role =
-    lineage?.subagentType?.trim() ||
-    lineage?.agentType?.trim() ||
-    liveLink?.agentType?.trim() ||
-    firstString(input, ["agent_type", "agentType", "subagent_type", "subagentType"]) ||
-    (normalized === "agentfork" ? "Fork" : "") ||
-    firstString(input, ["description"]) ||
-    (isFollowup ? firstString(input, ["prompt"]) : "") ||
-    call.detail?.trim() ||
-    tr("subagent.unknownAgent");
+  const inputType = firstString(input, ["agent_type", "agentType", "subagent_type", "subagentType"]);
+  const acp = resolveAcpSubagent(inputType, liveLink?.agentType, lineage?.subagentType, lineage?.agentType);
+  const name = acp
+    ? acp.name || acpClientLabelOnDevice(acp.clientId, deviceId)
+    : liveLink?.focusedReviewDisplayLabel?.trim() || resolveSubagentName(identitySeed);
+  const inputPrompt = typeof input.prompt === "string" ? input.prompt : "";
+  const description = firstString(input, ["description"]);
+  const prompt = inputPrompt.trim() || description;
+  const role = acp
+    ? (description || prompt || "ACP").split("\n", 1)[0].trim()
+    : lineage?.subagentType?.trim() ||
+      lineage?.agentType?.trim() ||
+      liveLink?.agentType?.trim() ||
+      inputType ||
+      (normalized === "agentfork" ? "Fork" : "") ||
+      description ||
+      (isFollowup ? prompt : "") ||
+      call.detail?.trim() ||
+      tr("subagent.unknownAgent");
 
   const model =
     call.subagentModelDisplayName?.trim() ||
@@ -177,9 +192,6 @@ function resolveSubagentCardModel(
     liveLink?.modelId?.trim() ||
     firstString(input, ["model_id", "modelId", "model"]) ||
     "";
-
-  const inputPrompt = typeof input.prompt === "string" ? input.prompt : "";
-  const prompt = inputPrompt.trim() || firstString(input, ["description"]);
 
   const rawStatus = (call.status ?? "").trim().toLowerCase();
   const toolState = persistedToolState(call);
@@ -238,6 +250,7 @@ function resolveSubagentCardModel(
     followupAgentId,
     identitySeed,
     avatarId,
+    acp,
     name,
     role,
     model,
@@ -291,6 +304,23 @@ function SelectablePrompt(props: { text: string }) {
         {props.text}
       </Text>
     </View>
+  );
+}
+
+function AcpSubagentIcon(props: { productId?: string; detail?: boolean }) {
+  const size = props.detail ? 22 : 34;
+  const prefix = props.detail ? "subagent-detail" : "subagent";
+  return (
+    <If when={props.productId} else={
+      <View testID={`${prefix}-acp-terminal`} style={{
+        width: size, height: size, borderRadius: props.detail ? radii.sm : radii.md,
+        backgroundColor: palette().surfaceSubtle, alignItems: "center", justifyContent: "center",
+      }}>
+        <Icon name="terminal" size={props.detail ? 15 : 22} color={palette().textSecondary} />
+      </View>
+    }>
+      {id => <ProductBrandIcon productId={id()} size={props.detail ? 22 : 30} testID={`${prefix}-logo-${id()}`} />}
+    </If>
   );
 }
 
@@ -424,17 +454,21 @@ function SubagentCardItem(props: {
           overflow: "visible",
         }}
       >
-        <SubagentCharacterCanvas
-          id={() => model().avatarId}
-          size={40}
-          state={() => model().state}
-          phaseOffset={phaseOffset}
-          hovered={hovered}
-          pressed={pressed}
-          nodSeq={nodSeq}
-          suppressMotion={suppressCharMotion}
-          overflowPad={6}
-        />
+        <If when={model().acp} else={
+          <SubagentCharacterCanvas
+            id={() => model().avatarId}
+            size={40}
+            state={() => model().state}
+            phaseOffset={phaseOffset}
+            hovered={hovered}
+            pressed={pressed}
+            nodSeq={nodSeq}
+            suppressMotion={suppressCharMotion}
+            overflowPad={6}
+          />
+        }>
+          {acp => <AcpSubagentIcon productId={acp().productId} />}
+        </If>
       </View>
 
       <View style={{ flex: 1, flexBasis: 0, minWidth: 0, gap: space.hair + 1 }}>
@@ -662,7 +696,9 @@ function SubagentDetailDrawer(props: {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
-          <CharacterArt id={props.model().avatarId} size={22} />
+          <If when={props.model().acp} else={<CharacterArt id={props.model().avatarId} size={22} />}>
+            {acp => <AcpSubagentIcon productId={acp().productId} detail />}
+          </If>
           <Text
             style={{
               ...textStyle("label", { color: palette().text }),
@@ -681,7 +717,7 @@ function SubagentDetailDrawer(props: {
               textOverflow: "ellipsis",
             }}
           >
-            {[props.model().role, props.model().model].filter(Boolean).join(" · ")}
+            {[props.model().acp ? "ACP" : props.model().role, props.model().model].filter(Boolean).join(" · ")}
           </Text>
         </View>
 

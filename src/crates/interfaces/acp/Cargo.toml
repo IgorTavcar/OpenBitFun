@@ -8,6 +8,7 @@ description = "OpenBitFun Agent Client Protocol surface"
 [features]
 default = ["client", "server"]
 client = [
+    "dep:axum",
     "openbitfun-agent-tools/acp-bridge",
     "dep:futures",
     "dep:serde",
@@ -43,6 +44,7 @@ server = [
 name = "openbitfun_acp"
 
 [dependencies]
+axum = { workspace = true, optional = true }
 openbitfun-core = { path = "../../assembly/core", optional = true }
 openbitfun-agent-runtime = { path = "../../execution/agent-runtime", optional = true }
 openbitfun-agent-tools = { path = "../../execution/tool-contracts", optional = true }

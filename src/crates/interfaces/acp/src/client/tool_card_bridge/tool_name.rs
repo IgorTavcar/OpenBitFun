@@ -5,6 +5,18 @@ pub(super) fn acp_tool_name(
     raw_input: Option<&serde_json::Value>,
     kind: Option<&ToolKind>,
 ) -> String {
+    // The MCP title takes precedence over generic list and execute heuristics.
+    let title = title.trim();
+    if let Some(tool) = title
+        .strip_prefix("openbitfun: ")
+        .or_else(|| title.strip_prefix("mcp__openbitfun__"))
+        .or_else(|| title.strip_prefix("openbitfun."))
+        .or_else(|| title.strip_prefix("openbitfun/"))
+    {
+        if matches!(tool, "ListAvailableAgents" | "AgentSpawn" | "AgentWait") {
+            return tool.to_owned();
+        }
+    }
     if let Some(name) = raw_input.and_then(tool_name_from_raw_input) {
         if let Some(mapped) = editor_family_tool_name(&name, raw_input) {
             return mapped;

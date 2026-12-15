@@ -42,9 +42,10 @@ pub(super) async fn load(
     active: &mut ActiveSession<'_, Agent>,
     session_id: &str,
     repair_history: bool,
+    servers: Vec<agent_client_protocol::schema::McpServer>,
 ) -> Result<(LoadSessionResponse, History), Error> {
     let response = connection
-        .send_request(LoadSessionRequest::new(remote_id.to_owned(), cwd))
+        .send_request(LoadSessionRequest::new(remote_id.to_owned(), cwd).mcp_servers(servers))
         .block_task();
     tokio::pin!(response);
     let mut history = History {
@@ -91,7 +92,12 @@ pub(super) async fn load(
                 .await
                 .map_err(|error| agent_client_protocol::util::internal_error(error.to_string()))?;
             if let Some((id, text)) = user {
-                history.user_chunk(session_id, &client.client_id, id, text.as_deref());
+                let text = text.as_deref().map(|input| {
+                    input
+                        .strip_prefix(super::delegation::GUIDANCE)
+                        .unwrap_or(input)
+                });
+                history.user_chunk(session_id, &client.client_id, id, text);
             }
             for event in events {
                 history.push(event);

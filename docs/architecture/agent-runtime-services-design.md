@@ -977,6 +977,8 @@ remote probing 或 startup timeout。
 
 ### 4.6 Skills / Prompt / Subagent
 
+[统一 Agent 委派设计](agent-delegation.md)说明本地 ACP 主会话如何派活、如何继续委派、子任务如何调度和领取结果，并列出工作区和权限限制。
+
 建议归属：
 
 - prompt module：Agent Runtime 的 prompt assembly contract。

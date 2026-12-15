@@ -3,6 +3,8 @@
 //! Top-level component that integrates all subsystems and provides a unified interface
 
 mod blank_session;
+mod external_delegation;
+pub use external_delegation::{ExternalDelegationTurn, ExternalSubagentExecutor};
 pub(super) mod native_subagent_recovery;
 
 use super::{
@@ -1074,6 +1076,7 @@ struct PersistedSubagentContinuationContext {
 
 #[derive(Debug, Clone)]
 pub(crate) struct HiddenSubagentExecutionRequest {
+    external_executor: Option<Arc<dyn ExternalSubagentExecutor>>,
     requested_agent_id: Option<String>,
     target_session_id: Option<String>,
     dialog_turn_id: Option<String>,
@@ -11300,6 +11303,7 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
         resume_generation: Option<u32>,
     ) -> OpenBitFunResult<SubagentResult> {
         let HiddenSubagentExecutionRequest {
+            external_executor,
             requested_agent_id: _,
             target_session_id,
             dialog_turn_id,
@@ -11408,10 +11412,14 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
         // Acquire execution capacity before starting the subagent turn. The
         // target hidden session may have been created by the scheduler before
         // this point so per-session queueing can use its real session_id.
-        let (permits, wait_ms) = match self
-            .acquire_subagent_concurrency_permit(&agent_type, cancel_token, initial_deadline)
-            .await
-        {
+        let capacity = if external_executor.is_some() && delegation_policy.nesting_depth > 1 {
+            // Never queue a descendant behind a permit held by its waiting parent.
+            self.try_nested_external_permit().await
+        } else {
+            self.acquire_subagent_concurrency_permit(&agent_type, cancel_token, initial_deadline)
+                .await
+        };
+        let (permits, wait_ms) = match capacity {
             Ok(value) => value,
             Err(error) => {
                 self.cleanup_prepared_hidden_subagent_session_id_if_unsubmitted(
@@ -11899,7 +11907,17 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
             timeout_seconds,
             wait_ms
         );
+        let external_cancel = subagent_cancel_token.clone();
         let mut execution_task = tokio::spawn(async move {
+            if let Some(executor) = external_executor {
+                return external_delegation::execute(
+                    executor,
+                    execution_context,
+                    initial_messages,
+                    external_cancel,
+                )
+                .await;
+            }
             execution_engine
                 .execute_dialog_turn(
                     agent_type_for_execution,
@@ -13471,6 +13489,7 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
                         .session_manager
                         .is_transient_session(&session.session_id);
                     return Ok(HiddenSubagentExecutionRequest {
+                        external_executor: None,
                         requested_agent_id: request.requested_agent_id,
                         target_session_id: Some(session.session_id.clone()),
                         dialog_turn_id: None,
@@ -13574,6 +13593,7 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
                 apply_session_model_target(&mut session_config, resolved_target);
 
                 Ok(HiddenSubagentExecutionRequest {
+                    external_executor: None,
                     requested_agent_id: request.requested_agent_id,
                     target_session_id: None,
                     dialog_turn_id: None,
@@ -13651,6 +13671,7 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
                 initial_messages.push(task_message.clone());
 
                 Ok(HiddenSubagentExecutionRequest {
+                    external_executor: None,
                     requested_agent_id: request.requested_agent_id,
                     target_session_id: None,
                     dialog_turn_id: None,
@@ -14361,6 +14382,7 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
         let logical_agent_type = request.agent_type.clone();
 
         let hidden_request = HiddenSubagentExecutionRequest {
+            external_executor: None,
             requested_agent_id: None,
             target_session_id: None,
             dialog_turn_id: None,
@@ -14410,6 +14432,16 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
         let request = self
             .resolve_hidden_subagent_execution_request(request)
             .await?;
+        self.start_hidden_background_task(request, timeout_seconds, tool_cancellation_token)
+            .await
+    }
+
+    async fn start_hidden_background_task(
+        &self,
+        request: HiddenSubagentExecutionRequest,
+        timeout_seconds: Option<u64>,
+        tool_cancellation_token: Option<CancellationToken>,
+    ) -> OpenBitFunResult<BackgroundSubagentStartResult> {
         let mut request = self
             .prepare_hidden_subagent_execution_request(request)
             .await?;
@@ -14445,22 +14477,21 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
                 ));
             }
         };
-        let parent_session = match self
+        // Host-admitted external turns have their own journal. Native and
+        // Swarm parents still require a loaded Runtime Session.
+        let parent_session = self
             .session_manager
-            .get_session(&subagent_parent_info.session_id)
-        {
-            Some(session) => session,
-            None => {
-                self.cleanup_prepared_hidden_subagent_session_if_unsubmitted(&request)
-                    .await;
-                return Err(OpenBitFunError::NotFound(format!(
-                    "Parent session not found: {}",
-                    subagent_parent_info.session_id
-                )));
-            }
-        };
+            .get_session(&subagent_parent_info.session_id);
         let is_new_swarm_node = is_swarm && request.prepared_session_created;
-        if is_new_swarm_node {
+        if parent_session.is_none() && (is_swarm || request.external_executor.is_none()) {
+            self.cleanup_prepared_hidden_subagent_session_if_unsubmitted(&request)
+                .await;
+            return Err(OpenBitFunError::NotFound(format!(
+                "Parent session not found: {}",
+                subagent_parent_info.session_id
+            )));
+        }
+        if let Some(parent_session) = parent_session.filter(|_| is_new_swarm_node) {
             let parent_can_delegate = get_agent_registry()
                 .can_delegate_in_swarm(
                     &parent_session.agent_type,

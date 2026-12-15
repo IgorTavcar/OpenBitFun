@@ -212,6 +212,15 @@ export function agentLabel(agentType: string, hostLabel?: string): string {
   return id;
 }
 
+/** A saved ACP child may outlive its catalogue entry. Never borrow another device's label. */
+export function acpClientLabelOnDevice(clientId: string, deviceId: string): string {
+  const id = "acp:" + clientId;
+  if (deviceId === activeSessionDevice()) return agentLabel(id);
+  const choices = secondaryAgentChoices();
+  if (!secondaryCatalogKey?.startsWith(deviceId + "\u0000")) return clientId;
+  return choices.find(choice => agentIdsMatch(choice.id, id))?.label || clientId;
+}
+
 export function agentDescription(choice: AgentChoice): string {
   const mode = builtinMode(choice.id);
   return mode && (currentLocale() !== "en-US" || !choice.description)

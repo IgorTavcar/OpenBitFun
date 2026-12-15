@@ -825,6 +825,8 @@ export const acpClosedFeatureProfileRules = [
     featureName: 'client',
     requiredFeatureRefs: [
       'openbitfun-agent-tools/acp-bridge',
+      // Session-bound loopback MCP tools for external ACP agents.
+      'dep:axum',
       'dep:futures',
       'dep:serde',
       // The bundled DeepSeek Harness profile: `dirs` locates $DSH_HOME,

@@ -34,6 +34,23 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn delegation_cards_keep_their_mcp_identity() {
+        for tool in ["ListAvailableAgents", "AgentSpawn", "AgentWait"] {
+            for prefix in [
+                "openbitfun: ",
+                "mcp__openbitfun__",
+                "openbitfun.",
+                "openbitfun/",
+            ] {
+                assert_eq!(
+                    acp_tool_name(&format!("{prefix}{tool}"), None, Some(&ToolKind::Execute)),
+                    tool
+                );
+            }
+        }
+    }
+
+    #[test]
     fn normalizes_execute_tools_to_exec_command_card() {
         let input = json!({ "command": "pnpm test" });
         assert_eq!(

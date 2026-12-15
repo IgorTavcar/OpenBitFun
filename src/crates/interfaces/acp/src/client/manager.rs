@@ -1,4 +1,6 @@
+mod delegation;
 mod replay;
+mod steering;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -162,6 +164,7 @@ impl AcpSessionConfigValue {
 }
 
 pub struct AcpClientService {
+    delegation: delegation::Bridge,
     executions: AcpExecutions,
     config_refresh: Mutex<()>,
     turn_writes: DashMap<String, Arc<Mutex<()>>>,
@@ -206,6 +209,8 @@ impl Drop for AcpPendingPermissionGuard {
 }
 
 struct AcpClientConnection {
+    supports_steering: AtomicBool,
+    remote: bool,
     detached_after_stop: AtomicBool,
     id: String,
     client_id: String,
@@ -220,6 +225,7 @@ struct AcpClientConnection {
 }
 
 struct AcpRemoteSession {
+    delegation: Option<delegation::Binding>,
     metadata: watch::Sender<Option<AcpSessionOptions>>,
     active: Option<ActiveSession<'static, Agent>>,
     models: Option<SessionModelState>,
@@ -247,6 +253,7 @@ impl AcpRemoteSession {
     fn new(metadata: watch::Sender<Option<AcpSessionOptions>>) -> Self {
         Self {
             metadata,
+            delegation: None,
             active: None,
             stop_requested: watch::channel(()).0,
             models: None,
@@ -330,6 +337,7 @@ impl AcpClientService {
         path_manager: Arc<PathManager>,
     ) -> OpenBitFunResult<Arc<Self>> {
         Ok(Arc::new(Self {
+            delegation: Default::default(),
             executions: AcpExecutions::default(),
             config_refresh: Mutex::new(()),
             turn_writes: DashMap::new(),
@@ -1169,11 +1177,10 @@ impl AcpClientService {
             } = self
                 .resolve_start_client_config(client_id, workspace_path, remote_connection_id)
                 .await?;
-            let candidate = Arc::new(AcpClientConnection::new(
-                connection_id.to_string(),
-                client_id.to_string(),
-                config,
-            ));
+            let mut candidate =
+                AcpClientConnection::new(connection_id.to_string(), client_id.to_string(), config);
+            candidate.remote = remote_connection_id.is_some();
+            let candidate = Arc::new(candidate);
 
             match claim_client_start(&self.clients, connection_id, candidate) {
                 ClientStartClaim::Owned(connection) => {
@@ -1291,7 +1298,14 @@ impl AcpClientService {
                             env!("CARGO_PKG_VERSION"),
                         ));
                     let initialize_response = cx.send_request(init).block_task().await?;
-                    let _ = cx_tx.send((cx, initialize_response.agent_capabilities));
+                    let steering = initialize_response
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("steering"))
+                        .and_then(|s| s.get("supported"))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true);
+                    let _ = cx_tx.send((cx, initialize_response.agent_capabilities, steering));
                     let _ = shutdown_rx.await;
                     Ok(())
                 })
@@ -1318,7 +1332,7 @@ impl AcpClientService {
             "ACP startup phase completed: client_id={} connection_id={} phase=initialize duration_ms={} succeeded={}",
             client_id, connection_id, elapsed_ms_u64(initialize_started_at), matches!(&initialized, Ok(Ok(_)))
         );
-        let (cx, agent_capabilities) = match initialized {
+        let (cx, agent_capabilities, steering) = match initialized {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => {
                 connect_task.abort();
@@ -1352,6 +1366,9 @@ impl AcpClientService {
             ));
         }
         *connection.connection.write().await = Some(cx);
+        connection
+            .supports_steering
+            .store(steering, Ordering::Release);
         *connection.agent_capabilities.write().await = Some(agent_capabilities);
         *status = AcpClientStatus::Running;
         info!(
@@ -1997,6 +2014,30 @@ impl AcpClientService {
         session_storage_path: Option<PathBuf>,
         timeout_seconds: Option<u64>,
     ) -> OpenBitFunResult<String> {
+        self.prompt_with_origin(
+            client_id,
+            prompt,
+            workspace_path,
+            remote_connection_id,
+            openbitfun_session_id,
+            session_storage_path,
+            timeout_seconds,
+            None,
+        )
+        .await
+    }
+
+    async fn prompt_with_origin(
+        self: &Arc<Self>,
+        client_id: &str,
+        prompt: String,
+        workspace_path: Option<String>,
+        remote_connection_id: Option<String>,
+        openbitfun_session_id: String,
+        session_storage_path: Option<PathBuf>,
+        timeout_seconds: Option<u64>,
+        origin: Option<delegation::Origin>,
+    ) -> OpenBitFunResult<String> {
         let mut resolved = self
             .resolve_or_create_client_session(
                 client_id,
@@ -2027,6 +2068,10 @@ impl AcpClientService {
                 .as_ref()
                 .ok_or_else(|| OpenBitFunError::service("ACP session was not initialized"))?;
             let remote_session_id = active.session_id().to_string();
+            let _turn =
+                delegation::activate(self, &session, &resolved, &openbitfun_session_id, origin)
+                    .await?;
+            let prompt = delegation::wire_prompt(&_turn, prompt);
             let mut prompt = AcpPrompt::start(active, prompt, None, deadline, stop_requested);
             let result = read_turn_to_string(&mut session, &mut prompt).await;
             if matches!(result, Err(OpenBitFunError::OutcomeUnknown(_))) {
@@ -2082,6 +2127,14 @@ impl AcpClientService {
             None => None,
         };
         let admission_required = admitted_turn.is_some();
+        let delegation_origin = admitted_turn
+            .filter(|_| {
+                remote_connection_id.is_none()
+                    && workspace_path
+                        .as_deref()
+                        .is_some_and(|path| Path::new(path).is_absolute())
+            })
+            .map(|turn| delegation::Origin::root(turn, client_id));
         let resolving = tokio::spawn({
             let service = self.clone();
             let client_id = client_id.to_owned();
@@ -2184,13 +2237,24 @@ impl AcpClientService {
                 .ok_or_else(|| OpenBitFunError::service("ACP session was not initialized"))?;
             let remote_session_id = active.session_id().to_string();
             let is_slash_command = prompt.trim_start().starts_with('/');
+            let _turn = delegation::activate(
+                self,
+                &session,
+                &resolved,
+                &openbitfun_session_id,
+                delegation_origin,
+            )
+            .await?;
             let Some(mut prompt) = self.executions.submit_prompt(
                 &openbitfun_session_id,
                 admitted_turn,
                 |message_id, handoff| {
                     AcpPrompt::start(
                         active,
-                        handoff.map(str::to_owned).unwrap_or(prompt),
+                        delegation::wire_prompt(
+                            &_turn,
+                            handoff.map(str::to_owned).unwrap_or(prompt),
+                        ),
                         message_id,
                         deadline,
                         stop_requested,
@@ -2199,6 +2263,13 @@ impl AcpClientService {
             ) else {
                 return on_event(AcpClientStreamEvent::Cancelled);
             };
+            if let Some(turn) = admitted_turn {
+                self.executions.set_steering_target(
+                    &openbitfun_session_id,
+                    turn,
+                    &remote_session_id,
+                );
+            }
             let mut round_tracker = AcpStreamRoundTracker::new();
             let mut tool_call_tracker = AcpToolCallTracker::new();
 
@@ -2618,8 +2689,23 @@ impl AcpClientService {
             strategies.retain(|step| *step != AcpRemoteSessionStrategy::Load);
             strategies.insert(0, AcpRemoteSessionStrategy::Load);
         }
+        let supports_http = capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.mcp_capabilities.http);
         drop(capabilities);
+        let binding = if client.supports_delegation(supports_http)
+            && delegation::has_targets(&self.load_configs().await?, &client.client_id)
+        {
+            Some(self.delegation.bind().await?)
+        } else {
+            None
+        };
+        let servers = binding
+            .as_ref()
+            .map(|b| vec![b.server()])
+            .unwrap_or_default();
         let mut strategies = strategies.into_iter().peekable();
+
         let mut last_resume_error = None;
 
         while let Some(strategy) = strategies.next() {
@@ -2655,6 +2741,7 @@ impl AcpClientService {
                                 receiver,
                                 openbitfun_session_id,
                                 repair_history,
+                                servers.clone(),
                             ),
                         )
                         .await
@@ -2667,8 +2754,11 @@ impl AcpClientService {
                             client,
                             strategy.startup_phase_name(),
                             CLIENT_STARTUP_TIMEOUT,
-                            cx.send_request(ResumeSessionRequest::new(remote_id.to_owned(), cwd))
-                                .block_task(),
+                            cx.send_request(
+                                ResumeSessionRequest::new(remote_id.to_owned(), cwd)
+                                    .mcp_servers(servers.clone()),
+                            )
+                            .block_task(),
                         )
                         .await
                         .map(|response| new_session_response_from_resume(remote_id, response))
@@ -2679,7 +2769,8 @@ impl AcpClientService {
                         client,
                         strategy.startup_phase_name(),
                         CLIENT_STARTUP_TIMEOUT,
-                        cx.send_request(NewSessionRequest::new(cwd)).block_task(),
+                        cx.send_request(NewSessionRequest::new(cwd).mcp_servers(servers.clone()))
+                            .block_task(),
                     )
                     .await
                 }
@@ -2722,6 +2813,7 @@ impl AcpClientService {
                 require_restore,
             )
             .await?;
+            session.delegation = binding;
             if require_restore {
                 self.required_restores.remove(session_key);
             }
@@ -2912,8 +3004,13 @@ impl AcpClientService {
             .iter()
             .filter(|(_, config)| config.enabled && config.subagent.enabled)
             .map(|(id, config)| {
-                Arc::new(AcpAgentTool::new(id.clone(), config.clone(), self.clone()))
-                    as Arc<dyn openbitfun_core::agentic::tools::framework::Tool>
+                Arc::new(AcpAgentTool::new(
+                    id.clone(),
+                    config,
+                    self.clone(),
+                    config.permission_mode != AcpClientPermissionMode::AllowOnce
+                        && delegation::has_targets(configs, id),
+                )) as Arc<dyn openbitfun_core::agentic::tools::framework::Tool>
             })
             .collect::<Vec<_>>();
 
@@ -3448,6 +3545,8 @@ fn current_unix_timestamp_ms() -> u64 {
 impl AcpClientConnection {
     fn new(id: String, client_id: String, config: AcpClientConfig) -> Self {
         Self {
+            remote: false,
+            supports_steering: AtomicBool::new(false),
             detached_after_stop: AtomicBool::new(false),
             id,
             client_id,
