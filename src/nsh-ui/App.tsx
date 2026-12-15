@@ -1576,6 +1576,7 @@ async function downloadAppUpdate(): Promise<void> {
   try {
     const pending = await invokeCommand<PendingAppUpdate>("download_update", {
       expectedVersion: expected,
+      allowNewerVersion: true,
     });
     if (updateVersion() !== expected && updateVersion() !== pending?.version) return;
     showReadyUpdate(pending?.version ? pending : { version: expected }, true);

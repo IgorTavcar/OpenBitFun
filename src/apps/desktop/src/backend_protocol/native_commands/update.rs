@@ -355,6 +355,7 @@ async fn apply_peer_update(
         host,
         update_api::DownloadUpdateRequest {
             expected_version: Some(version.to_string()),
+            ..Default::default()
         },
     );
     tokio::pin!(transfer);
@@ -552,8 +553,8 @@ async fn download(
     let release = latest_release(&http_client()?, kind)
         .await?
         .ok_or_else(|| "No update available".to_string())?;
+    request.validate_version(&release.version)?;
     let version = release.version.to_string();
-    request.validate_version(&version)?;
     if let Some(record) = cached {
         if staged_version_satisfies(&record, &release.version) {
             return Ok(record.response());

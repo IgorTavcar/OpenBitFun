@@ -4707,20 +4707,24 @@ test("a background download from an older host still shows progress and asks bef
   await app.waitFor("Restart to update");
 });
 
-test("automatic update discovery offers downloads and supersedes a postponed restart", async () => {
+test("automatic update discovery supersedes a postponed restart and downloads a newer release", async () => {
   const backend = createBackend();
   const native = nativeWindowHandlers(backend, "macos");
   let available: string | null = null;
   let pending: string | null = null;
   let finishDownload: (() => void) | undefined;
   const downloads: string[] = [];
+  const offeredVersions: string[] = [];
   const installs: string[] = [];
   const app = await open("./App.tsx", {
     ...DESKTOP,
     host: { handlers: {
       ...native.handlers,
       "openbitfun.invoke": (data: unknown) => {
-        const args = (data ?? {}) as { action?: string; request?: { expectedVersion?: string; version?: string } };
+        const args = (data ?? {}) as {
+          action?: string;
+          request?: { expectedVersion?: string; allowNewerVersion?: boolean; version?: string };
+        };
         if (args.action === "get_pending_update") {
           return { ok: true, value: {
             download: null,
@@ -4728,8 +4732,10 @@ test("automatic update discovery offers downloads and supersedes a postponed res
             available: available ? { latestVersion: available } : null,
           } };
         }
-        if (args.action === "download_update" && args.request?.expectedVersion) {
-          const version = args.request.expectedVersion;
+        if (args.action === "download_update" && args.request?.expectedVersion && available) {
+          expect(args.request.allowNewerVersion).toBe(true);
+          offeredVersions.push(args.request.expectedVersion);
+          const version = available;
           downloads.push(version);
           return new Promise(resolve => {
             finishDownload = () => {
@@ -4754,10 +4760,15 @@ test("automatic update discovery offers downloads and supersedes a postponed res
     await app.host.send("openbitfun.event", { event: "update://availability", payload: null });
     await app.waitFor("id:account-update-download");
   };
-  const download = async (count: number) => {
+  const download = async (count: number, version: string) => {
     const click = app.press("id:account-update-download");
     await app.waitUntil(() => downloads.length === count);
+    await app.host.send("openbitfun.event", {
+      event: "openbitfun-update-progress",
+      payload: { version, phase: "downloading", fraction: 0.42 },
+    });
     await app.waitFor("id:app-update-progress");
+    await app.waitFor("text:42%");
     finishDownload?.();
     await click;
     await app.waitFor("label:app-update-restart-prompt");
@@ -4765,7 +4776,7 @@ test("automatic update discovery offers downloads and supersedes a postponed res
 
   await discover("2.0.1");
   expect(downloads).toEqual([]);
-  await download(1);
+  await download(1, "2.0.1");
   await app.press("label:app-update-restart-later");
   await app.waitFor("id:account-update-restart");
   await app.press("id:account-update-restart");
@@ -4776,9 +4787,13 @@ test("automatic update discovery offers downloads and supersedes a postponed res
   await discover("2.0.2");
   await app.waitFor("id:account-update-restart", { state: "gone" });
   expect(downloads).toEqual(["2.0.1"]);
-  await download(2);
+  // The channel advances again before another availability event reaches the UI.
+  available = "2.0.3";
+  await download(2, "2.0.3");
+  expect(offeredVersions).toEqual(["2.0.1", "2.0.2"]);
+  expect(downloads).toEqual(["2.0.1", "2.0.3"]);
   await app.press("label:app-update-restart-confirm");
-  await app.waitUntil(() => installs[0] === "2.0.2");
+  await app.waitUntil(() => installs[0] === "2.0.3");
 });
 
 test("the local updater restores an in-flight download and offers retry on failure", async () => {
