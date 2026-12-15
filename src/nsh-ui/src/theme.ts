@@ -1446,7 +1446,7 @@ export const motionTiming = {
 /** What never animates (visual spec §2.6). */
 export const NEVER_ANIMATE: ReadonlyArray<string> = [
   "scrolling, or anything driven by scroll",
-  "streamed text reflow (no per-token fade, no caret)",
+  "reflow of existing reply text (only new ink fades in, no caret)",
   "list reorder (rows swap in place with a crossfade)",
   "number tickers",
   "sidebar drag",

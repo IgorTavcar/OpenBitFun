@@ -165,6 +165,8 @@ interface RoundStreamEntry {
   readonly roundId: string;
   readonly text: RoundStreamChannel;
   readonly thinking: RoundStreamChannel;
+  /** Only newly streamed segments enter. Replayed and parked text is already readable. */
+  textStartedAt?: number;
 }
 
 interface ParkedRound {
@@ -676,6 +678,10 @@ export function roundThinkingSignal(roundId: string): Accessor<string> {
 }
 export function getLiveRoundText(roundId: string): string {
   return primarySlot.roundStreams.get(roundId)?.text.displayed() ?? "";
+}
+export function liveTextStartedAt(pane: 0 | 1, roundId: string, start: number): number | undefined {
+  const entry = (pane === 1 ? secondarySlot : primarySlot).roundStreams.get(roundId);
+  return entry?.text.tailOffset === start ? entry.textStartedAt : undefined;
 }
 export function getLiveRoundThinking(roundId: string): string {
   return primarySlot.roundStreams.get(roundId)?.thinking.displayed() ?? "";
@@ -1732,6 +1738,9 @@ function applyTextChunkToSlot(slot: LivePaneSlot, sessionId: string, payload: Te
     } else {
       if (entry.thinking.revealed < entry.thinking.target.length && commitChannelImmediate(entry.thinking)) {
         markSlotContent(slot, true);
+      }
+      if (entry.text.target.length === entry.text.tailOffset) {
+        entry.textStartedAt = snapshotStepStart ? undefined : Date.now();
       }
       appendToChannel(entry.text, chunk);
     }

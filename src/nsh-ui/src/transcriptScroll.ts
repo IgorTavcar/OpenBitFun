@@ -7,8 +7,9 @@
 //    This controller never runs a JS per-frame `scrollToOffset` chase loop.
 // 2. Single owner of bottom-following: keep `maintainVisibleContentPosition={{}}`
 //    for prepend anchoring only; when `following()` is true and content grows,
-//    coalesce tail-follow into at most one `requestAnimationFrame` calling
-//    `scrollToEnd({ animated: false })`.
+//    coalesce tail-follow into one native command per layout frame.
+//    NSH retargets short, measured advances from the displayed
+//    position. Initial positioning and large corrections still snap.
 // 3. Immediate upward-intent detection: observes `onWheel`, `onScrollDragStart`,
 //    and `onScroll` (including inside the bottom band) so the first upward
 //    gesture detaches follow without fighting the user.
@@ -234,6 +235,7 @@ export function createTranscriptScrollController(
   let wasNearStartWhileDetached = false;
 
   let followRafId: number | null = null;
+  let followOffset: number | undefined;
   let restoreRafId: number | null = null;
   let unmeasuredUpProbeRafId: number | null = null;
   let deferredStartTimer: ReturnType<typeof setTimeout> | null = null;
@@ -265,6 +267,7 @@ export function createTranscriptScrollController(
   };
 
   const cancelFollowFrame = () => {
+    followOffset = undefined;
     if (followRafId !== null) {
       cancelFrame(followRafId);
       followRafId = null;
@@ -391,7 +394,7 @@ export function createTranscriptScrollController(
     wheelDetachUntil = Math.max(wheelDetachUntil, now() + graceMs);
   };
 
-  const scheduleFollowEnd = () => {
+  const scheduleFollowEnd = (measuredEnd?: number) => {
     if (!following() || userDragging || !target) return;
     const syncHeadless = options.requestFrame === undefined && (isHeadlessMotionSync() || typeof requestAnimationFrame !== "function");
     if (syncHeadless) {
@@ -399,14 +402,30 @@ export function createTranscriptScrollController(
       options.onAtBottom?.();
       return;
     }
+    // The cell's layout and the list's new extent may arrive in either order.
+    // Measure the same change once, even if a structural update shares the frame.
+    if (measuredEnd !== undefined) followOffset = measuredEnd;
     if (followRafId !== null) return;
     const id = requestFrame(() => {
       followRafId = null;
+      const offset = followOffset;
+      followOffset = undefined;
       if (!following() || userDragging || !target) return;
-      target.scrollToEnd({ animated: false });
+      // An animated scrollToEnd pins a virtual list to a moving target.
+      // A new measurement can restart it even after the wheel took over.
+      // Give NSH a fixed destination for this growth only, no pin or JS tween.
+      if (offset !== undefined && offset > lastClampedY &&
+          canAnimateTranscriptScroll(offset - lastClampedY, lastViewportHeight)) {
+        if (target.scrollToOffset) target.scrollToOffset({ offset, animated: true });
+        else if (target.scrollTo) target.scrollTo({ y: offset, animated: true });
+        else target.scrollToEnd({ animated: false });
+      } else {
+        target.scrollToEnd({ animated: false });
+      }
       options.onAtBottom?.();
     });
     if (id < 0) {
+      followOffset = undefined;
       target.scrollToEnd({ animated: false });
       options.onAtBottom?.();
     } else {
@@ -721,7 +740,7 @@ export function createTranscriptScrollController(
       ) {
         // Content expanded (for example, viewport resize re-wrapped markdown or
         // bottom cells measured taller) while following tail: stay pinned at end.
-        scheduleFollowEnd();
+        scheduleFollowEnd(resized ? undefined : rawMax);
       }
       return;
     }
@@ -775,7 +794,7 @@ export function createTranscriptScrollController(
     ) {
       return;
     }
-    scheduleFollowEnd();
+    scheduleFollowEnd(lastContentHeight + pendingTailGrowth - lastViewportHeight);
   };
 
   const notifyContentChanged = () => {

@@ -56,11 +56,13 @@ import {
   getSecondaryLiveRoundThinking,
   hasLiveContent,
   hasVisibleTextFrom,
+  liveTextStartedAt,
   liveTurn,
   secondaryLiveTurn,
   turnStartedAt,
   type LiveModelRound,
 } from "../agentEvents";
+import { createAnswerReveal, fadeAnswerTail, type AnswerReveal } from "../transcript/answerReveal";
 import {
   TRANSCRIPT_ESTIMATED_ITEM_SIZE,
   TRANSCRIPT_TURN_GAP,
@@ -3473,7 +3475,7 @@ const SESSION_MARKDOWN_EXTENSIONS = [MARKDOWN_MEDIA_EXTENSION];
 const COMPLETED_MARKDOWN_EXTENSIONS = [...SESSION_MARKDOWN_EXTENSIONS, ...MERMAID_MARKDOWN_EXTENSIONS];
 const EMPTY_FIGURES: InlineFigureDirective[] = [];
 
-function MarkdownBody(props: { text: string; live?: boolean; itemKey?: string; turn?: TranscriptTurnView; fullText?: string; pane?: 0 | 1; sessionKey?: string | null; searchKey?: string }) {
+function MarkdownBody(props: { text: string; live?: boolean; reveal?: AnswerReveal; itemKey?: string; turn?: TranscriptTurnView; fullText?: string; pane?: 0 | 1; sessionKey?: string | null; searchKey?: string }) {
   const selection = useTranscriptSelectionSource(() => props.itemKey);
   const owner = computed(() => sessionLinkContext(props.pane, props.sessionKey));
   const parsed = computed(() =>
@@ -3493,6 +3495,15 @@ function MarkdownBody(props: { text: string; live?: boolean; itemKey?: string; t
     const document = TextView.parse(preparedText(), STATIC_MARKDOWN_OPTIONS, extensions());
     return highlightDocument(document, searchRegExp(hit.needle), ordinal => searchHitColor(ordinal === hit.active));
   });
+  // Parse once per slow text update, never per opacity step. Fast output
+  // stays on TextView's incremental Markdown renderer throughout the reveal.
+  const fading = computed(() => Boolean(props.live && props.reveal?.tail() && !hasVisualizeDirective(props.text)));
+  const prose = computed(() => fading() ? TextView.parse(preparedText(), STREAMING_MARKDOWN_OPTIONS, extensions()) : null);
+  const displayDocument = computed(() => {
+    const document = prose();
+    const tail = props.reveal?.tail();
+    return document && tail ? fadeAnswerTail(document, preparedText(), tail, palette().text) : searchDocument();
+  });
   const figures = computed(() => {
     if (props.fullText) {
       return hasVisualizeDirective(props.fullText) ? extractVisualizeDirectives(props.fullText).figures : EMPTY_FIGURES;
@@ -3500,11 +3511,12 @@ function MarkdownBody(props: { text: string; live?: boolean; itemKey?: string; t
     return parsed().figures;
   });
   return (
-    <View style={{ width: "100%", gap: space.sm }}>
+    <View style={{ width: "100%", gap: space.sm, flexShrink: 0 }}
+      onLayout={props.live || props.reveal?.pending() ? props.reveal?.onLayout : undefined}>
       <If when={Boolean(preparedText())}>
         <TextView
-          markdown={searchDocument() ? null : preparedText()}
-          document={searchDocument()}
+          markdown={displayDocument() ? null : preparedText()}
+          document={displayDocument()}
           ref={selection.textViewRef}
           onSelectionChange={selection.changed}
           selectable
@@ -3565,17 +3577,20 @@ function MarkdownBody(props: { text: string; live?: boolean; itemKey?: string; t
  * opens as a preview cut at a safe paragraph break, and lays out the rest only
  * when the reader asks for it, so a session with a few huge answers opens fast.
  */
-function AnswerMarkdown(props: { text: string; live?: boolean; itemKey?: string; preserveFullReply?: boolean; turn?: TranscriptTurnView; pane?: 0 | 1; sessionKey?: string | null; searchKey?: string }) {
+function AnswerMarkdown(props: { text: string; live?: boolean; reveal?: AnswerReveal; itemKey?: string; preserveFullReply?: boolean; turn?: TranscriptTurnView; pane?: 0 | 1; sessionKey?: string | null; searchKey?: string }) {
   const large = computed(() => !props.live && !props.preserveFullReply && props.text.length > LARGE_MARKDOWN_CHARS);
   const cut = computed(() => (large() ? markdownPreviewCut(props.text) : props.text.length));
   const collapsed = computed(
     () => large() && cut() < props.text.length && !isFullReplyExpanded(props.itemKey ?? props.text.slice(0, 64)),
   );
   return (
-    <View style={{ width: "100%", gap: 6 }}>
+    <View
+      style={[{ width: "100%", gap: 6 }, props.reveal?.style()]}
+      onLayout={props.live || props.reveal?.pending() ? props.reveal?.onVisibleLayout : undefined}
+    >
       <If
         when={collapsed()}
-        else={<MarkdownBody text={props.text} live={props.live} itemKey={props.itemKey} turn={props.turn} pane={props.pane} sessionKey={props.sessionKey} searchKey={props.searchKey} />}
+        else={<MarkdownBody text={props.text} live={props.live} reveal={props.reveal} itemKey={props.itemKey} turn={props.turn} pane={props.pane} sessionKey={props.sessionKey} searchKey={props.searchKey} />}
       >
         <MarkdownBody text={markdownPreviewSlice(props.text, cut())} itemKey={props.itemKey} fullText={props.text} turn={props.turn} pane={props.pane} sessionKey={props.sessionKey} searchKey={props.searchKey} />
         <View style={{ alignSelf: "flex-start" }}>
@@ -4828,6 +4843,7 @@ function markRecentlySettledTurn(turnId: string): void {
 function TranscriptTextRow(props: {
   row: () => Extract<TranscriptBlockRow, { kind: "text" }>;
   pane: 0 | 1;
+  onTailResize?: (deltaHeight: number) => void;
   /** Find-in-conversation highlight (`transcriptSearchRowKey`), "" for none. */
   searchKey?: string;
 }) {
@@ -4844,10 +4860,23 @@ function TranscriptTextRow(props: {
         : full.length;
     return full.slice(start, end);
   });
+  const reveal = createAnswerReveal(
+    resolvedText,
+    () => `${props.row().sessionKey}/${props.row().key}`,
+    () => props.row().live,
+    () => {
+      const slice = props.row().liveSlice;
+      if (!slice || typeof slice.pane === "function") return true;
+      const started = liveTextStartedAt(slice.pane, slice.roundId, slice.start);
+      return started !== undefined && Date.now() - started < 500;
+    },
+    props.onTailResize,
+  );
   return (
     <If when={hasVisibleTextFrom(resolvedText())}>
       <AnswerMarkdown
-        text={resolvedText()}
+        text={reveal.text()}
+        reveal={reveal}
         live={props.row().live}
         turn={props.row().transcriptTurn}
         pane={props.pane}
@@ -4926,32 +4955,8 @@ function TranscriptBlockCell(props: {
       ? liveBlockEnterMotion({ travel: 4, duration: 185 })
       : null;
 
-  let lastMeasuredKey = "";
-  let lastMeasuredHeight = 0;
-
-  const handleLiveLayout = (event: { bounds: Bounds }) => {
-    const current = untracked(props.row);
-    const nextHeight = event.bounds.size.height;
-    if (!current.live || current.kind !== "text") {
-      lastMeasuredKey = current.key;
-      lastMeasuredHeight = nextHeight;
-      return;
-    }
-    if (lastMeasuredKey === current.key && lastMeasuredHeight > 0) {
-      const delta = nextHeight - lastMeasuredHeight;
-      if (delta > 0.5) {
-        props.onTailResize?.(delta);
-      }
-    }
-    lastMeasuredKey = current.key;
-    lastMeasuredHeight = nextHeight;
-  };
-
   return (
-    <View
-      style={{ width: "100%", alignItems: "center" }}
-      onLayout={props.row().live && props.row().kind === "text" ? handleLiveLayout : undefined}
-    >
+    <View style={{ width: "100%", alignItems: "center" }}>
       <View
         accessibilityLabel={
           userRow()?.accessibilityLabel ??
@@ -5001,7 +5006,7 @@ function TranscriptBlockCell(props: {
         </If>
 
         <If when={textRow()}>
-          {r => <TranscriptTextRow row={r} pane={props.pane ?? 0} searchKey={searchKey()} />}
+          {r => <TranscriptTextRow row={r} pane={props.pane ?? 0} searchKey={searchKey()} onTailResize={props.onTailResize} />}
         </If>
 
         <If when={itemRow()}>
