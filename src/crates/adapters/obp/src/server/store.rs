@@ -2,8 +2,8 @@
 //!
 //! Files under `<data dir>/obp/` (owner-only permissions on Unix):
 //!
-//! - `owner-token`: the per-launch loopback token, rewritten on every start
-//!   and removed at shutdown;
+//! - `owner-token`: the launch token. Concurrent desktops sharing this
+//!   directory publish their own token under a PID suffix until shutdown;
 //! - `paired-clients.json`: revocable phone/browser credentials, stored as
 //!   SHA-256 digests only;
 //! - `lan-identity.json`: the self-signed TLS certificate and key of the mesh
@@ -164,13 +164,15 @@ pub(crate) struct IssuedCredential {
 pub(crate) struct ObpStore {
     dir: PathBuf,
     owner_token: String,
+    token_path: PathBuf,
+    _token_lease: Option<std::fs::File>,
     clients: Vec<PairedClientRecord>,
     pending: HashMap<String, PendingCode>,
 }
 
 impl ObpStore {
     /// Loads the records under `dir` and writes a fresh owner token.
-    pub(crate) fn open(dir: PathBuf) -> std::io::Result<Self> {
+    pub(crate) fn open(dir: PathBuf, desktop: bool) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
         {
@@ -178,13 +180,34 @@ impl ObpStore {
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
         let owner_token = random_secret(32);
-        write_private(&dir.join(OWNER_TOKEN_FILE), owner_token.as_bytes())?;
+        // Keep pairing records and the TLS identity shared. The discovery
+        // file belongs to one live desktop, even when its port is taken.
+        let mut token_path = dir.join(OWNER_TOKEN_FILE);
+        let mut token_lease = None;
+        if desktop {
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(dir.join("owner-token.lock"))?;
+            match lock.try_lock() {
+                Ok(()) => token_lease = Some(lock),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    token_path = dir.join(format!("owner-token-{}", std::process::id()));
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        write_private(&token_path, owner_token.as_bytes())?;
         let clients = read_json::<ClientsFile>(&dir.join(CLIENTS_FILE))
             .map(|file| file.clients)
             .unwrap_or_default();
         Ok(Self {
             dir,
             owner_token,
+            token_path,
+            _token_lease: token_lease,
             clients,
             pending: HashMap::new(),
         })
@@ -317,7 +340,7 @@ impl ObpStore {
 
     /// Removes the per-launch owner token file.
     pub(crate) fn remove_owner_token(&self) {
-        let _ = std::fs::remove_file(self.dir.join(OWNER_TOKEN_FILE));
+        let _ = std::fs::remove_file(&self.token_path);
     }
 }
 
@@ -328,7 +351,7 @@ mod tests {
     #[test]
     fn codes_are_single_use_and_credentials_are_stored_hashed() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = ObpStore::open(dir.path().to_path_buf()).unwrap();
+        let mut store = ObpStore::open(dir.path().to_path_buf(), true).unwrap();
         let code = store.create_code("Phone".into());
         let issued = store.redeem_code(&code, None).unwrap();
         assert!(store.redeem_code(&code, None).is_err());
@@ -338,9 +361,14 @@ mod tests {
         assert!(!on_disk.contains(&issued.credential));
         // A reopened store (next launch) still knows the client; the token changes.
         let token = store.owner_token().to_string();
-        let reopened = ObpStore::open(dir.path().to_path_buf()).unwrap();
+        let reopened = ObpStore::open(dir.path().to_path_buf(), true).unwrap();
         assert!(reopened.client_for_credential(&issued.credential).is_some());
         assert_ne!(reopened.owner_token(), token);
+        reopened.remove_owner_token();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(OWNER_TOKEN_FILE)).unwrap(),
+            token
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -362,7 +390,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join(IDENTITY_FILE), "{not json").unwrap();
-        let store = ObpStore::open(dir.path().to_path_buf()).unwrap();
+        let store = ObpStore::open(dir.path().to_path_buf(), true).unwrap();
         assert_eq!(store.clients().len(), 1);
         // An unreadable identity is kept aside (not deleted) and replaced.
         let identity = store.lan_identity().unwrap();

@@ -144,6 +144,7 @@ pub(crate) struct DesktopMiniApps {
     launches: tokio::sync::Mutex<()>,
     operations: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
     endpoint: Mutex<Option<ipc::Endpoint>>,
+    #[cfg(unix)]
     socket_dir: Mutex<Option<tempfile::TempDir>>,
     sdk_listeners: Mutex<Vec<crate::host::ListenerId>>,
     liveness_wake: tokio::sync::Notify,
@@ -1031,6 +1032,11 @@ async fn dispatch(app: &HostHandle, method: &str, params: Value) -> Result<Value
         return Ok(Value::Null);
     }
     if method == "openLaunch" {
+        // A second Windows launcher can arrive between IPC publication and
+        // shell attachment. Only opt-in clients know to retry this reply.
+        if params["checkShell"] == true && !app.native().shell().attached() {
+            return Ok(json!({"shellStarting": true}));
+        }
         let _guard = host.launches.lock().await;
         let launch_id = string(&params, "launchId")?;
         uuid::Uuid::parse_str(&launch_id).map_err(|_| "Invalid MiniApp launch identity")?;
@@ -1693,6 +1699,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 
 pub(crate) fn install(app: &HostHandle) -> Result<(), String> {
     let host = app.state::<DesktopMiniApps>();
+    #[cfg(unix)]
     let dir = tempfile::Builder::new()
         .prefix("obf-miniapp-")
         .tempdir()
@@ -1727,7 +1734,10 @@ pub(crate) fn install(app: &HostHandle) -> Result<(), String> {
         .user_data_dir();
     ipc::private_json(&host.channel.endpoint_path(&data_dir), &endpoint)?;
     *host.endpoint.lock().unwrap_or_else(|p| p.into_inner()) = Some(endpoint.clone());
-    *host.socket_dir.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir);
+    #[cfg(unix)]
+    {
+        *host.socket_dir.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir);
+    }
     let handle = app.clone();
     tokio::spawn(async move {
         #[cfg(unix)]

@@ -14,6 +14,7 @@ import trayMark from "../assets/tray-mark.svg";
 
 /** Members the contract marks optional: a host that lacks them is refused per call, loudly. */
 interface OptionalBackendMembers {
+  onReopen?: (listener: () => void) => () => void;
   pickDirectory?: (optionsJson: string) => Promise<string>;
   pickFileDialog?: (optionsJson: string) => Promise<string>;
   saveTextFile?: (optionsJson: string) => Promise<boolean>;
@@ -50,6 +51,7 @@ installBackendConnection(connection);
 
 const shell = createNshDesktopShell({
   trayIcon: trayMark,
+  onReopen: optional.onReopen,
   saveTextFile: typeof optional.saveTextFile === "function"
     ? async options => await optional.saveTextFile!(JSON.stringify(options)) ? "saved" : "cancelled"
     : undefined,
