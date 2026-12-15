@@ -2,13 +2,13 @@
 //!
 //! The projections are the core's, so a CLI host answers the same navigator,
 //! activity grid and overview as the desktop. Overview sections this host does
-//! not own (routines, Spaces) answer `unsupported` instead of reading as zero.
+//! not own (Spaces) answer `unsupported` instead of reading as zero.
 
 use serde_json::Value;
 
 use openbitfun_core::service::personal_overview::{
-    summarize_skills, CountOverview, OverviewSection, PersonalOverview, PersonalOverviewRequest,
-    RoutinesOverview, SpacesOverview, SshOverview, UsageOverview, USAGE_SUMMARY_DAYS,
+    routine_overview, summarize_skills, CountOverview, OverviewSection, PersonalOverview,
+    PersonalOverviewRequest, SpacesOverview, SshOverview, UsageOverview, USAGE_SUMMARY_DAYS,
 };
 use openbitfun_core::service::token_usage::{
     TokenUsageActivityRequest, TokenUsageStatisticsRequest, UsageActivityReportRequest,
@@ -141,7 +141,7 @@ pub(crate) async fn get_personal_overview(
     let overview = PersonalOverview {
         assistants,
         skills,
-        routines: OverviewSection::<RoutinesOverview>::unsupported("Routines"),
+        routines: routine_overview().await,
         spaces: OverviewSection::<SpacesOverview>::unsupported("Spaces"),
         ssh,
         usage,

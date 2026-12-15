@@ -109,6 +109,38 @@ async fn resolve_peer_runtime_uri(
     Ok(Some(resolved.to_string_lossy().into_owned()))
 }
 
+pub(super) async fn archive(
+    command: &str,
+    args: &Value,
+    state: &PeerHostState,
+) -> Result<Value, String> {
+    use openbitfun_core::service::remote_ssh::workspace_state::ensure_saved_connection_services;
+    use openbitfun_services_integrations::remote_ssh::archives;
+    let request = request_value(args);
+    let path = get_string(request, "path")?;
+    let (src, connection) =
+        resolve_peer_file_target(&state.workspace_service, request, &path).await?;
+    let remote = if let Some(id) = connection {
+        let ssh = ensure_saved_connection_services()
+            .await?
+            .get_ssh_manager()
+            .await
+            .ok_or("SSH manager is unavailable")?;
+        Some((ssh, id))
+    } else {
+        None
+    };
+    if command == "compress_path" {
+        archives::compress_path(src, remote)
+            .await
+            .map(Value::String)
+    } else {
+        archives::decompress_path(src, remote)
+            .await
+            .map(Value::String)
+    }
+}
+
 async fn resolve_peer_file_target(
     workspaces: &WorkspaceService,
     request: &Value,

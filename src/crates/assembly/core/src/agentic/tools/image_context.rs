@@ -3,6 +3,7 @@
 //! Through dependency injection mode, tools can access image context without
 //! directly depending on specific implementations.
 
+pub mod upload;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};

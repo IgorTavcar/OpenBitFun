@@ -338,7 +338,7 @@ const DESKTOP_CAPABILITIES: &[PeerHostCapability] = &[
     PeerHostCapability::SnapshotStorageV1,
 ];
 
-/// The CLI peer host has no MiniApp runtime, WSL or SSH connection setup,
+/// The CLI peer host has no MiniApp runtime,
 /// host-native ProductControl providers, or presentation surface.
 const CLI_CAPABILITIES: &[PeerHostCapability] = &[
     PeerHostCapability::ModelRoutingV1,
@@ -377,6 +377,16 @@ const CLI_CAPABILITIES: &[PeerHostCapability] = &[
     PeerHostCapability::WorkspaceHtmlPreviewV1,
     PeerHostCapability::UserQuestionResponse,
     PeerHostCapability::UserQuestionInteractionV1,
+    PeerHostCapability::WslWorkspacesV1,
+    PeerHostCapability::SshPortScopedIdentityV1,
+    PeerHostCapability::SshProxyCommandV1,
+    PeerHostCapability::SshNoneAuthV1,
+    PeerHostCapability::ReviewPlatformV1,
+    PeerHostCapability::PullRequestReviewHistoryV1,
+    PeerHostCapability::SessionReviewRecordsV1,
+    PeerHostCapability::SnapshotStorageV1,
+    PeerHostCapability::WorkspaceLatexPreviewV1,
+    PeerHostCapability::HostTerminalWorkspaceV1,
     PeerHostCapability::TerminalCursorReplayV1,
     PeerHostCapability::GitTrackedChangeCountV1,
     PeerHostCapability::FileTextEncodingV1,
@@ -462,7 +472,7 @@ mod tests {
             PeerHostKind::Desktop,
             PeerHostCapability::MiniappAgentImagesV1
         ));
-        assert!(!advertises(
+        assert!(advertises(
             PeerHostKind::Cli,
             PeerHostCapability::ReviewPlatformV1
         ));

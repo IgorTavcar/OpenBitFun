@@ -19,9 +19,11 @@ mod product_control;
 mod search;
 mod session;
 mod settings_mutations;
+mod shared;
 mod skills;
 mod snapshot;
 mod soft;
+mod ssh;
 mod system;
 mod terminal;
 mod terminal_profiles;
@@ -93,6 +95,102 @@ pub(crate) fn dispatch<'a>(
         "set_active_workspace" => Box::pin(workspace::set_active_workspace(state, args)),
         "reorder_opened_workspaces" => Box::pin(workspace::reorder_opened_workspaces(state, args)),
         "open_workspace" => Box::pin(workspace::open_workspace(state, args)),
+        "remote_close_workspace"
+        | "remote_create_dir"
+        | "remote_download_to_local_path"
+        | "remote_execute"
+        | "remote_exists"
+        | "remote_get_tree"
+        | "remote_get_workspace_info"
+        | "remote_open_workspace"
+        | "remote_read_dir"
+        | "remote_read_file"
+        | "remote_remove"
+        | "remote_remove_workspace"
+        | "remote_rename"
+        | "remote_upload_from_local_path"
+        | "remote_workspace_ensure_connected"
+        | "remote_workspace_link_states"
+        | "remote_write_file"
+        | "ssh_connect"
+        | "ssh_delete_connection"
+        | "ssh_disconnect"
+        | "ssh_disconnect_all"
+        | "ssh_get_config"
+        | "ssh_get_server_info"
+        | "ssh_has_stored_password"
+        | "ssh_is_connected"
+        | "ssh_list_config_hosts"
+        | "ssh_list_docker_containers"
+        | "ssh_list_port_forwards"
+        | "ssh_list_remote_listening_ports"
+        | "ssh_list_wsl_distributions"
+        | "ssh_save_connection"
+        | "ssh_start_port_forward"
+        | "ssh_stop_port_forward"
+        | "ssh_test_connection"
+        | "cancel_transfer" => {
+            Box::pin(ssh::dispatch(command, args, state))
+        }
+        "git_watch_status"
+        | "git_unwatch_status"
+        | "load_git_repo_history"
+        | "save_git_repo_history" => {
+            Box::pin(git::dispatch(command, args, &state.workspace_service))
+        }
+        "fetch_mcp_app_resource"
+        | "send_mcp_app_message"
+        | "submit_mcp_interaction_response"
+        | "get_mcp_tool_ui_uri" => {
+            Box::pin(mcp::app(command, args))
+        }
+        "start_search_file_contents_stream"
+        | "start_search_filenames_stream" => {
+            Box::pin(search::start_stream(command, args, state))
+        }
+        "compress_path"
+        | "decompress_path" => {
+            Box::pin(filesystem::archive(command, args, state))
+        }
+        // Typed requests and operations shared with the desktop host.
+        "apply_patch"
+        | "clean_snapshot_storage"
+        | "compile_workspace_latex"
+        | "compute_diff"
+        | "device_records_overview"
+        | "download_skill_market"
+        | "editor_ai_cancel"
+        | "editor_ai_stream"
+        | "export_local_file_to_path"
+        | "generate_commit_message"
+        | "get_app_state"
+        | "get_default_review_team_definition"
+        | "get_statistics"
+        | "initialize_ai"
+        | "inspect_snapshot_storage"
+        | "list_session_review_records"
+        | "list_skill_market"
+        | "paste_files"
+        | "preview_commit_message"
+        | "quick_commit_message"
+        | "review_platform_clear_auth_token"
+        | "review_platform_get_issue"
+        | "review_platform_get_pull_request_ci_log"
+        | "review_platform_get_pull_request_detail"
+        | "review_platform_get_pull_request_detail_page"
+        | "review_platform_get_pull_request_review_target"
+        | "review_platform_get_pull_request_review_target_by_identity"
+        | "review_platform_get_workspace_context"
+        | "review_platform_get_workspace_snapshot"
+        | "review_platform_list_pull_request_reviews"
+        | "review_platform_update_auth_token"
+        | "save_cloud_speech_config"
+        | "save_merged_diff_content"
+        | "scan_workspace_info"
+        | "search_skill_market"
+        | "upload_image_contexts" => {
+            Box::pin(shared::dispatch(command, args, state))
+        }
         "ssh_list_saved_connections" => Box::pin(workspace::ssh_list_saved_connections()),
         "open_remote_workspace" => Box::pin(workspace::open_remote_workspace(state, args)),
         "cleanup_invalid_workspaces" => Box::pin(workspace::cleanup_invalid_workspaces(state)),
@@ -330,8 +428,8 @@ pub(crate) fn dispatch<'a>(
         "get_file_watch_status" => Box::pin(system::get_file_watch_status()),
         // Workspace search
         "search_files" => Box::pin(search::search_files(state, args)),
-        "search_filenames" => Box::pin(search::search_filenames(state, args)),
-        "search_file_contents" => Box::pin(search::search_file_contents(state, args)),
+        "search_filenames" => Box::pin(search::search(state, args, false)),
+        "search_file_contents" => Box::pin(search::search(state, args, true)),
         "cancel_search" => Box::pin(std::future::ready(search::cancel_search(state, args))),
         "search_get_repo_status" => Box::pin(search::search_get_repo_status(state, args)),
         "search_build_index" => Box::pin(search::search_build_index(state, args)),
@@ -494,10 +592,11 @@ pub(crate) fn dispatch<'a>(
             Box::pin(permission::list_project_permission_audit(state, args))
         }
 
-        // Git (local workspace only)
-        "git_is_repository" => Box::pin(git::git_is_repository(args)),
-        "git_get_repository_trust" => Box::pin(git::git_get_repository_trust(args)),
-        "git_get_repository"
+        // Workspace-scoped Git operations
+        "git_is_repository"
+        | "git_get_repository_trust"
+        | "git_get_graph"
+        | "git_get_repository"
         | "git_get_repository_basic"
         | "git_get_status"
         | "git_get_tracked_change_count"
@@ -507,9 +606,8 @@ pub(crate) fn dispatch<'a>(
         | "git_get_diff"
         | "git_get_changed_files"
         | "git_resolve_revision"
-        | "git_get_file_content" => Box::pin(git::read(command, args)),
-        "git_get_graph" => Box::pin(git::git_get_graph(args)),
-        "git_add_files"
+        | "git_get_file_content"
+        | "git_add_files"
         | "git_reset_files"
         | "git_commit"
         | "git_push"
@@ -525,7 +623,7 @@ pub(crate) fn dispatch<'a>(
         | "git_cherry_pick_continue"
         | "git_list_worktrees"
         | "git_add_worktree"
-        | "git_remove_worktree" => Box::pin(git::mutate(command, state, args)),
+        | "git_remove_worktree" => Box::pin(git::dispatch(command, args, &state.workspace_service)),
         // Managed worktrees
         "worktree_list"
         | "worktree_list_projects"
@@ -617,6 +715,89 @@ pub(crate) const HANDLED_COMMANDS: &[&str] = &[
     "terminal_close",
     "terminal_get_history",
     "terminal_list",
+    "remote_close_workspace",
+    "remote_create_dir",
+    "remote_download_to_local_path",
+    "remote_execute",
+    "remote_exists",
+    "remote_get_tree",
+    "remote_get_workspace_info",
+    "remote_open_workspace",
+    "remote_read_dir",
+    "remote_read_file",
+    "remote_remove",
+    "remote_remove_workspace",
+    "remote_rename",
+    "remote_upload_from_local_path",
+    "remote_workspace_ensure_connected",
+    "remote_workspace_link_states",
+    "remote_write_file",
+    "ssh_connect",
+    "ssh_delete_connection",
+    "ssh_disconnect",
+    "ssh_disconnect_all",
+    "ssh_get_config",
+    "ssh_get_server_info",
+    "ssh_has_stored_password",
+    "ssh_is_connected",
+    "ssh_list_config_hosts",
+    "ssh_list_docker_containers",
+    "ssh_list_port_forwards",
+    "ssh_list_remote_listening_ports",
+    "ssh_list_wsl_distributions",
+    "ssh_save_connection",
+    "ssh_start_port_forward",
+    "ssh_stop_port_forward",
+    "ssh_test_connection",
+    "cancel_transfer",
+    "git_watch_status",
+    "git_unwatch_status",
+    "load_git_repo_history",
+    "save_git_repo_history",
+    "fetch_mcp_app_resource",
+    "send_mcp_app_message",
+    "submit_mcp_interaction_response",
+    "get_mcp_tool_ui_uri",
+    "review_platform_get_workspace_snapshot",
+    "review_platform_get_workspace_context",
+    "review_platform_get_pull_request_detail",
+    "review_platform_get_pull_request_review_target",
+    "review_platform_get_issue",
+    "review_platform_get_pull_request_review_target_by_identity",
+    "review_platform_get_pull_request_detail_page",
+    "review_platform_get_pull_request_ci_log",
+    "review_platform_update_auth_token",
+    "review_platform_clear_auth_token",
+    "compute_diff",
+    "apply_patch",
+    "save_merged_diff_content",
+    "paste_files",
+    "export_local_file_to_path",
+    "upload_image_contexts",
+    "save_cloud_speech_config",
+    "inspect_snapshot_storage",
+    "clean_snapshot_storage",
+    "review_platform_list_pull_request_reviews",
+    "list_session_review_records",
+    "scan_workspace_info",
+    "editor_ai_stream",
+    "editor_ai_cancel",
+    "compile_workspace_latex",
+    "start_search_file_contents_stream",
+    "start_search_filenames_stream",
+    "compress_path",
+    "decompress_path",
+    "get_default_review_team_definition",
+    "generate_commit_message",
+    "quick_commit_message",
+    "preview_commit_message",
+    "list_skill_market",
+    "search_skill_market",
+    "download_skill_market",
+    "get_statistics",
+    "get_app_state",
+    "initialize_ai",
+    "device_records_overview",
     "ssh_list_saved_connections",
     "open_remote_workspace",
     "read_file_content",
@@ -703,6 +884,8 @@ pub(crate) const HANDLED_COMMANDS: &[&str] = &[
     "get_session_mode_catalog",
     "get_config",
     "get_configs",
+    "get_image_generation_providers",
+    "test_image_generation_service",
     "get_current_workspace",
     "workspace_paste_target",
     "workspace_file_upload",

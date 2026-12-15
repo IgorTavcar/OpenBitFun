@@ -1159,6 +1159,11 @@ pub(crate) async fn create_session(state: &PeerHostState, args: &Value) -> Resul
     });
     if session.reused {
         response["reused"] = Value::Bool(true);
+    } else {
+        state
+            .statistics
+            .sessions_created
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(id) = session.workspace_id {
         response["workspaceId"] = Value::String(id);

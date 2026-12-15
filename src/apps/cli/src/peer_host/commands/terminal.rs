@@ -70,6 +70,19 @@ pub(crate) async fn create(_state: &PeerHostState, args: &Value) -> Result<Value
     let mut workspace_id = optional_string(request, "workspaceId");
     let explicit = optional_string(request, "connectionId");
     let mut cwd = optional_string(request, "workingDirectory");
+    let host_target = request
+        .get("hostWorkspaceTarget")
+        .filter(|v| !v.is_null())
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    if host_target.is_some()
+        && workspace_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+    {
+        return Err("Host terminal workspace ID is required".into());
+    }
     let connection = if workspace_id.is_some() || explicit.is_none() {
         let service = openbitfun_core::service::workspace::get_global_workspace_service()
             .ok_or("Workspace service is unavailable")?;
@@ -85,16 +98,12 @@ pub(crate) async fn create(_state: &PeerHostState, args: &Value) -> Result<Value
             .map_err(|e| e.to_string())?
             .ok_or("Terminal workspace ID is unavailable")?;
         workspace_id = Some(workspace.id.clone());
-        cwd.get_or_insert_with(|| workspace.root_path.to_string_lossy().into_owned());
-        match workspace.workspace_kind {
-            openbitfun_core::service::workspace::WorkspaceKind::Remote => Some(
-                workspace
-                    .remote_ssh_connection_id()
-                    .ok_or("Remote workspace is missing its saved SSH connection ID")?
-                    .to_owned(),
-            ),
-            _ => None,
-        }
+        openbitfun_core::service::workspace::terminal_target::resolve(
+            host_target.as_ref(),
+            &workspace.root_path,
+            workspace.filesystem_connection_id()?,
+            &mut cwd,
+        )?
     } else {
         // Explicit connection targets are used by the deployment wizard, which
         // can open a terminal before any workspace has been registered.

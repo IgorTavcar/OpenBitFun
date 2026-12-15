@@ -26,7 +26,7 @@ openbitfun-obp = { path = "../../crates/adapters/obp", features = ["server", "fl
 openbitfun-agent-runtime = { path = "../../crates/execution/agent-runtime", features = ["agent-runtime"] }
 openbitfun-runtime-ports = { path = "../../crates/contracts/runtime-ports", features = ["agent-api", "permission", "workspace-ports"] }
 openbitfun-product-domains = { path = "../../crates/contracts/product-domains" }
-openbitfun-services-integrations = { path = "../../crates/services/services-integrations", features = ["miniapp-market", "skillhub", "remote-ssh-concrete", "speech-realtime"] }
+openbitfun-services-integrations = { path = "../../crates/services/services-integrations", features = ["miniapp-market", "skillhub", "remote-ssh-concrete", "workspace-archives", "speech-realtime"] }
 openbitfun-core-types = { path = "../../crates/contracts/core-types" }
 openbitfun-agent-tools = { path = "../../crates/execution/tool-contracts", features = ["element-token", "computer-use-contract"] }
 openbitfun-transport = { path = "../../crates/adapters/transport" }
@@ -59,9 +59,6 @@ semver = { workspace = true }
 zip = { workspace = true }
 tar = { workspace = true }
 flate2 = { workspace = true }
-bzip2 = { workspace = true }
-xz2 = { workspace = true }
-zstd = { workspace = true }
 thiserror = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
@@ -112,8 +109,6 @@ default = []
 devtools = ["openbitfun-computer-use/test-support"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Keep Linux desktop packages independent of the build distribution's bzip2 SONAME.
-bzip2 = { workspace = true, features = ["static"] }
 libc = { workspace = true }
 
 [lints]

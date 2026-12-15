@@ -389,6 +389,7 @@ export function runManifestParserSelfTest({
     'workspace-watch',
     'product-capabilities',
     'function-agents',
+    'skill-market',
     'tool-packs',
   ]) {
     if (!coreProductFullFeatureAssemblyRule.requiredFeatureRefs.includes(featureName)) {
@@ -565,7 +566,7 @@ export function runManifestParserSelfTest({
     [
       coreManifest,
       'ssh-remote',
-      ['remote-workspace', 'openbitfun-services-integrations/remote-ssh-concrete'],
+      ['remote-workspace', 'dep:base64', 'openbitfun-services-integrations/remote-ssh-concrete'],
     ],
   ];
   for (const [manifestPath, featureName, expectedReferences] of expectedClosedCoreProfiles) {
@@ -696,6 +697,7 @@ export function runManifestParserSelfTest({
     ']',
     'ssh-remote = [',
     '    "remote-workspace",',
+    '    "dep:base64",',
     '    "openbitfun-services-integrations/remote-ssh-concrete",',
     ']',
     '[dependencies]',

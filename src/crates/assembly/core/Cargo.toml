@@ -181,6 +181,7 @@ product-full = [
     "tools-creation",
     "tools-agent-control",
     "function-agents",
+    "skill-market",
     "external-sources",
     "plugin-runtime",
     "opencode-plugin-host",
@@ -448,6 +449,10 @@ plugin-source = [
     "openbitfun-product-domains/plugin-source",
     "openbitfun-services-integrations/plugin-source",
 ]
+skill-market = [
+    "dep:reqwest",
+    "openbitfun-services-integrations/skillhub",
+]
 function-agents = [
     "dep:openbitfun-product-domains",
     "ai-adapter-runtime",
@@ -489,6 +494,7 @@ remote-workspace = [
 tool-packs = ["dep:openbitfun-tool-packs"]
 ssh-remote = [
     "remote-workspace",
+    "dep:base64",
     "openbitfun-services-integrations/remote-ssh-concrete",
 ]
 

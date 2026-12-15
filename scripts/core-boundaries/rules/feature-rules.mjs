@@ -169,7 +169,7 @@ export const optionalDependencyFeatureOwnerRules = [
       'openbitfun-core product/runtime optional dependencies must stay owned by explicit feature gates',
     dependencies: [
       { depName: 'axum', ownerFeatures: ['mcp-runtime'] },
-      { depName: 'base64', ownerFeatures: ['agent-runtime', 'dispatch-store'] },
+      { depName: 'base64', ownerFeatures: ['agent-runtime', 'dispatch-store', 'ssh-remote'] },
       { depName: 'htmd', ownerFeatures: ['agent-runtime'] },
       {
         depName: 'openbitfun-ai-adapters',
@@ -222,6 +222,7 @@ export const optionalDependencyFeatureOwnerRules = [
           'remote-workspace',
           'review-platform',
           'script-tool-runtime',
+          'skill-market',
           'ssh-remote',
           'tools-miniapp',
           'ts',
@@ -259,7 +260,7 @@ export const optionalDependencyFeatureOwnerRules = [
       { depName: 'include_dir', ownerFeatures: ['agent-runtime'] },
       { depName: 'indexmap', ownerFeatures: ['agent-runtime'] },
       { depName: 'md5', ownerFeatures: ['agent-runtime'] },
-      { depName: 'reqwest', ownerFeatures: ['mcp-runtime', 'tools-miniapp'] },
+      { depName: 'reqwest', ownerFeatures: ['mcp-runtime', 'skill-market', 'tools-miniapp'] },
       { depName: 'regex', ownerFeatures: ['agent-runtime'] },
       { depName: 'rusqlite', ownerFeatures: ['agent-runtime'] },
       { depName: 'semver', ownerFeatures: ['tools-miniapp'] },
@@ -784,6 +785,7 @@ export const coreProductFullFeatureAssemblyRule = {
     'workspace-watch',
     'product-capabilities',
     'function-agents',
+    'skill-market',
     'tool-packs',
   ],
   reason: 'openbitfun-core product-full must explicitly assemble current owner feature groups',
@@ -1841,6 +1843,7 @@ export const coreClosedFeatureProfileRules = [
     featureName: 'ssh-remote',
     requiredFeatureRefs: [
       'remote-workspace',
+      'dep:base64',
       'openbitfun-services-integrations/remote-ssh-concrete',
     ],
     allowedTransitiveFeatureRefs: [

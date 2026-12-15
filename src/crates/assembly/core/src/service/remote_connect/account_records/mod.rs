@@ -31,6 +31,12 @@ pub mod agents;
 #[cfg(feature = "mcp-runtime")]
 pub mod mcp;
 pub mod memory_document;
+#[cfg(all(
+    feature = "mcp-runtime",
+    feature = "scheduled-jobs",
+    feature = "ssh-remote"
+))]
+pub mod overview;
 pub mod quick_actions;
 #[cfg(feature = "scheduled-jobs")]
 pub mod routines;

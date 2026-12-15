@@ -7,11 +7,9 @@
 use crate::api::app_state::AppState;
 use crate::api::dto::WorkspaceInfoDto;
 use crate::host::State;
-use openbitfun_core::service::cron::{CronJob, CronSchedule};
 use openbitfun_core::service::personal_overview::{
-    summarize_routines, summarize_skills, summarize_spaces, CountOverview, OverviewSection,
-    PersonalOverview, PersonalOverviewRequest, RoutineFacts, SshOverview, UsageOverview,
-    USAGE_SUMMARY_DAYS,
+    routine_overview, summarize_skills, summarize_spaces, CountOverview, OverviewSection,
+    PersonalOverview, PersonalOverviewRequest, SshOverview, UsageOverview, USAGE_SUMMARY_DAYS,
 };
 use openbitfun_core::service::token_usage::{
     TokenUsageActivityRequest, TokenUsageStatisticsRequest, UsageStatisticsFilterKind,
@@ -70,28 +68,6 @@ pub async fn get_workspace_navigator(
 
 // ── get_personal_overview ───────────────────────────────────────────
 
-fn routine_facts(job: &CronJob) -> RoutineFacts {
-    let next_run_at_ms = job.state.next_run_at_ms.or_else(|| match &job.schedule {
-        CronSchedule::At { at } => chrono::DateTime::parse_from_rfc3339(at)
-            .ok()
-            .map(|at| at.timestamp_millis()),
-        _ => None,
-    });
-    RoutineFacts {
-        id: job.id.clone(),
-        name: job.name.clone(),
-        enabled: job.enabled,
-        next_run_at_ms,
-        last_run_status: job
-            .state
-            .last_run_status
-            .as_ref()
-            .and_then(|status| serde_json::to_value(status).ok())
-            .and_then(|value| value.as_str().map(str::to_string)),
-        schedule: serde_json::to_value(&job.schedule).unwrap_or_default(),
-    }
-}
-
 /// Home's overview in one read: every section is computed by its owner here and
 /// carries its own status, so a failing owner never blanks the others and no
 /// client counts, filters or keys days on its own.
@@ -120,22 +96,7 @@ pub async fn get_personal_overview(
                 .map(|configs| summarize_skills(&configs)),
         )
     };
-    let routines = async {
-        OverviewSection::from_result(
-            crate::api::cron_api::list_cron_jobs(crate::api::cron_api::ListCronJobsRequest {
-                workspace_path: None,
-                workspace_id: None,
-                remote_connection_id: None,
-                session_id: None,
-                target_kind: None,
-            })
-            .await
-            .map(|jobs| {
-                let facts: Vec<RoutineFacts> = jobs.iter().map(routine_facts).collect();
-                summarize_routines(&facts, chrono::Utc::now().timestamp_millis())
-            }),
-        )
-    };
+    let routines = routine_overview();
     let spaces = async {
         let running = match app.js_worker_pool.as_ref() {
             Some(pool) => pool.list_running().await,

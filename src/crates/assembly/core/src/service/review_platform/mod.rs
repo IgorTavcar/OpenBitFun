@@ -5,6 +5,7 @@
 //! Core only preserves the legacy static API, injects OpenBitFun storage paths, and
 //! connects the product remote-workspace classifier.
 
+pub mod operations;
 use crate::infrastructure::try_get_path_manager_arc;
 use std::sync::Arc;
 

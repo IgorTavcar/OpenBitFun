@@ -86,6 +86,7 @@ pub(crate) async fn ensure_peer_host_ready(runtime: &CliRuntimeContext) -> Resul
         active_searches: Arc::new(Mutex::new(HashMap::new())),
         token_usage_service: runtime.token_usage_service().clone(),
         start_time: Instant::now(),
+        statistics: Default::default(),
     };
 
     if set_peer_host_state(state.clone()).is_err() {
@@ -104,6 +105,8 @@ pub(crate) async fn ensure_peer_host_ready(runtime: &CliRuntimeContext) -> Resul
     // `file-system-changed`, so this host must publish its own watch events
     // instead of leaving the tree stale after the first read.
     openbitfun_core::service::initialize_file_watch_service(Arc::new(PeerControllerEventEmitter));
+    openbitfun_core::service::git::status_watch::get_global_git_status_monitor()
+        .set_emitter(Arc::new(PeerControllerEventEmitter));
     tracing::info!("CLI peer host services ready");
     Ok(())
 }

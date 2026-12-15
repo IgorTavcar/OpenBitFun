@@ -5,13 +5,49 @@ use std::sync::Arc;
 
 use openbitfun_core::service::mcp::config::MCPConfigService;
 use openbitfun_core::service::mcp::{
-    get_global_mcp_service, set_global_mcp_service, MCPServerManager, MCPServerType, MCPService,
+    get_global_mcp_service, set_global_mcp_service, MCPServerType, MCPService,
 };
 use openbitfun_core::service::runtime::{RuntimeManager, RuntimeSource};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::peer_host::args::{get_string, request_value};
+
+pub(super) async fn app(command: &str, args: &Value) -> Result<Value, String> {
+    let request = request_value(args);
+    if command == "get_mcp_tool_ui_uri" {
+        let uri =
+            openbitfun_core::agentic::tools::get_mcp_tool_ui_uri(get_string(request, "toolName")?)
+                .await?;
+        return serde_json::to_value(uri).map_err(|e| e.to_string());
+    }
+    let service = mcp_service().await?;
+    match command {
+        "fetch_mcp_app_resource" => serde_json::to_value(
+            apps::fetch_mcp_app_resource(
+                &service,
+                Deserialize::deserialize(request).map_err(|e| e.to_string())?,
+            )
+            .await?,
+        ),
+        "send_mcp_app_message" => serde_json::to_value(
+            apps::send_mcp_app_message(
+                &service,
+                Deserialize::deserialize(request).map_err(|e| e.to_string())?,
+            )
+            .await?,
+        ),
+        "submit_mcp_interaction_response" => serde_json::to_value(
+            apps::submit_mcp_interaction_response(
+                &service,
+                Deserialize::deserialize(request).map_err(|e| e.to_string())?,
+            )
+            .await?,
+        ),
+        _ => return Err(format!("Unknown MCP app command: {command}")),
+    }
+    .map_err(|e| e.to_string())
+}
 
 async fn mcp_service() -> Result<Arc<MCPService>, String> {
     if let Some(service) = get_global_mcp_service() {
@@ -28,16 +64,7 @@ async fn mcp_service() -> Result<Arc<MCPService>, String> {
     Ok(service)
 }
 
-async fn ensure_unscoped_host_mcp_access(
-    manager: &MCPServerManager,
-    server_id: &str,
-) -> Result<(), String> {
-    manager
-        .server_available_for_context(server_id, None, false)
-        .await
-        .then_some(())
-        .ok_or_else(|| "MCP server is unavailable in this product surface".to_string())
-}
+use openbitfun_core::service::mcp::apps::{self, ensure_unscoped_host_mcp_access};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

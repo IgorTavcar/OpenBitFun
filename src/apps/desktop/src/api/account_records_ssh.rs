@@ -16,14 +16,13 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use openbitfun_core::service::remote_connect::account_records::{
-    valid_record_id, AccountRecordPort, ApplyContext, DeviceContext, LocalCollection, LocalItem,
-    RemoteItem, SSH_PROFILES_COLLECTION,
+    valid_record_id, ApplyContext, DeviceContext, LocalCollection, LocalItem, RemoteItem,
+    SSH_PROFILES_COLLECTION,
 };
 use openbitfun_core::service::remote_ssh::{SSHConnectionManager, SavedConnection};
 use openbitfun_obp::fleet::replica::AccountReplica;
 use serde_json::{json, Value};
 
-use super::account_records_api::NeedsSecret;
 use crate::api::app_state::AppState;
 use crate::host::HostHandle;
 
@@ -240,42 +239,15 @@ async fn visible_profiles_on(
     saved
 }
 
-/// The account's profiles that still need a password or a key here.
-pub(crate) async fn profiles_needing_secrets(
-    port: &dyn AccountRecordPort,
-    manager: &SSHConnectionManager,
-) -> Vec<NeedsSecret> {
-    let saved = manager.get_saved_connections().await;
-    let mut needing = Vec::new();
-    for record in port.records(SSH_PROFILES_COLLECTION) {
-        if record.value.is_none() {
-            continue;
-        }
-        let Some(profile) = saved.iter().find(|profile| profile.id == record.id) else {
-            continue;
-        };
-        if profile.uses_local_process() {
-            continue;
-        }
-        let auth = serde_json::to_value(&profile.auth_type).unwrap_or(Value::Null);
-        let missing = match auth["type"].as_str() {
-            Some("Password") if !manager.has_stored_password(&profile.id).await => "password",
-            Some("PrivateKey") if auth["keyPath"].as_str().is_none_or(str::is_empty) => "key",
-            _ => continue,
-        };
-        needing.push(NeedsSecret {
-            id: profile.id.clone(),
-            missing: vec![missing.to_string()],
-        });
-    }
-    needing
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::account_records_api::test_harness::*;
     use super::*;
-    use openbitfun_core::service::remote_connect::account_records::collection_budget;
+    use openbitfun_core::service::remote_connect::account_records::{
+        collection_budget,
+        overview::{profiles_needing_secrets, NeedsSecret},
+        AccountRecordPort,
+    };
     use openbitfun_core::service::remote_ssh::{SSHAuthMethod, SSHConnectionConfig};
 
     struct Side {

@@ -265,6 +265,43 @@ pub fn summarize_spaces(
     }
 }
 
+/// Summarize the executing host's actual scheduler, including one-shot jobs.
+#[cfg(feature = "scheduled-jobs")]
+pub async fn routine_overview() -> OverviewSection<RoutinesOverview> {
+    use crate::service::cron::{get_global_cron_service, CronJob, CronSchedule};
+    fn routine_facts(job: &CronJob) -> RoutineFacts {
+        let next_run_at_ms = job.state.next_run_at_ms.or_else(|| match &job.schedule {
+            CronSchedule::At { at } => chrono::DateTime::parse_from_rfc3339(at)
+                .ok()
+                .map(|at| at.timestamp_millis()),
+            _ => None,
+        });
+        RoutineFacts {
+            id: job.id.clone(),
+            name: job.name.clone(),
+            enabled: job.enabled,
+            next_run_at_ms,
+            last_run_status: job
+                .state
+                .last_run_status
+                .as_ref()
+                .and_then(|status| serde_json::to_value(status).ok())
+                .and_then(|value| value.as_str().map(str::to_string)),
+            schedule: serde_json::to_value(&job.schedule).unwrap_or_default(),
+        }
+    }
+    let Some(service) = get_global_cron_service() else {
+        return OverviewSection::Failed {
+            error: "Scheduled jobs are unavailable in this execution host".into(),
+        };
+    };
+    let jobs = service.list_jobs_filtered(None, None, None).await;
+    let facts: Vec<RoutineFacts> = jobs.iter().map(routine_facts).collect();
+    OverviewSection::Ready {
+        value: summarize_routines(&facts, chrono::Utc::now().timestamp_millis()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
