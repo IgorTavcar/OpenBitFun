@@ -12,6 +12,7 @@ import {
   Canvas,
   Easing,
   LayoutAnimation,
+  ShaderEffect,
   ShaderTransition,
   Text,
   View,
@@ -50,12 +51,12 @@ export type { SheetEdge } from "../../../../design-system/packages/nsh-ui/src/sh
 import { Collapsible } from "nsh/base";
 import { backendConnection, windowShellId } from "../bridge";
 import { formatDuration } from "../format";
-import { compactLayout, isLightAppearance, palette, radii } from "../theme";
+import { compactLayout, isLightAppearance, palette, radii, space } from "../theme";
 
 export {
   MOTION_EASE_DRAWER, MOTION_EASE_DRAWER_BEZIER, MOTION_EASE_EXIT, MOTION_EASE_SMOOTH,
   MOTION_EASE_SMOOTH_BEZIER, MOTION_EASE_STANDARD, MOTION_EASE_STANDARD_BEZIER, REDUCED_MOTION_FADE_MS,
-  createPopupFade, motionReduced, paintTransition, popoverOrigin,
+  createPopupFade, createRowMetrics, motionReduced, paintTransition, popoverOrigin,
   popupMenuTransform, pressTransition, SlidingRowHighlight, tactileActiveStyle, type PaintTransitionStyle,
 } from "../../../../design-system/packages/nsh-ui/src/motion";
 
@@ -1192,81 +1193,93 @@ export function SmoothSwap(props: {
   );
 }
 
-function RollingDigit(props: {
-  text: string;
-  animate: boolean;
-  direction: 1 | -1;
-  style?: StyleProp<TextStyle>;
-}) {
-  const motion =
-    props.animate
-      ? motionReduced()
-        ? createMotion({ enter: reducedOpacitySpec(0.45, 1, REDUCED_MOTION_FADE_MS) })
-        : createMotion({
-            enter: {
-              keyframes: {
-                opacity: [0.15, 1],
-                translateY: [props.direction > 0 ? 6 : -6, 0],
-              },
-              duration: 160,
-              easing: MOTION_EASE_STANDARD_BEZIER,
-            },
-          })
-      : null;
-  return (
-    <Text
-      style={[
-        {
-          fontVariant: ["tabular-nums"],
-        },
-        props.style,
-        motion?.style,
-      ]}
-    >
-      {props.text}
-    </Text>
-  );
-}
+// Sweep across the glyphs as one native text run, preserving kerning, CJK and
+// ligatures. Only the ink's opacity changes, so every theme keeps its contrast.
+const ACTIVITY_SWEEP = `
+fn shade(uv: vec2f) -> vec4f {
+  let ink = sample_content(uv);
+  let center = fract(nsh.time / 2.4) * 1.8 - 0.4;
+  let wave = 1.0 - smoothstep(0.0, 0.4, abs(uv.x - center));
+  return vec4f(ink.rgb, ink.a * (0.72 + 0.28 * wave));
+}`;
 
-/**
- * Smooth in-place numeric ticker: initial value renders statically; subsequent
- * increments/decrements slide only the digits vertically inside a clipped box
- * while surrounding row labels stay completely still.
- */
-export function RollingCount(props: {
-  value: () => number;
-  format?: (n: number) => string;
-  style?: StyleProp<TextStyle>;
-}) {
-  let prev = untracked(() => props.value());
-  let dir: 1 | -1 = 1;
-  let tick = 0;
-  const entry = computed(() => {
-    const next = props.value();
-    if (next !== prev) {
-      dir = next >= prev ? 1 : -1;
-      prev = next;
-      tick += 1;
+/** One stable line. Coalesce bursts into the latest caption, never a backlog. */
+export function ActivityFlowText(props: { text: () => string; style: StyleProp<TextStyle> }) {
+  const current = signal(untracked(props.text));
+  const outgoing = signal("");
+  const progress = createAnimatedValue(1);
+  const fadeOut = progress.interpolate({ inputRange: [0, 0.65], outputRange: [1, 0] });
+  const riseOut = progress.interpolate({ inputRange: [0, 1], outputRange: [0, -space.xs] });
+  const riseIn = progress.interpolate({ inputRange: [0, 1], outputRange: [space.xs, 0] });
+  const animated = computed(() => !isHeadlessMotionSync() && lifecycle() !== "background" && !motionReduced());
+  let lastChange = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+
+  function swap() {
+    timer = undefined;
+    const next = untracked(props.text);
+    const previous = untracked(current);
+    if (next === previous) return;
+    lastChange = Date.now();
+    progress.set(0);
+    outgoing.set(previous);
+    current.set(next);
+    void progress.timing(1, { duration: MOTION_DURATION.contentSwap, easing: "easeInOut" })
+      .then(({ finished }) => {
+        if (finished && !disposed) outgoing.set("");
+      });
+  }
+
+  effect(() => {
+    const next = props.text();
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+    if (!animated()) {
+      progress.set(1);
+      outgoing.set("");
+      current.set(next);
+      return;
     }
-    return {
-      key: `${tick}:${next}`,
-      text: props.format ? props.format(next) : String(next),
-      animate: tick > 0,
-      direction: dir,
-    };
+    if (next === untracked(current)) return;
+    // Fast tool batches can produce multiple phases within a single frame.
+    const delay = lastChange + 600 - Date.now();
+    if (delay > 0) timer = setTimeout(swap, delay);
+    else swap();
   });
+  cleanup(() => {
+    disposed = true;
+    if (timer !== undefined) clearTimeout(timer);
+    void progress.stop();
+  });
+
   return (
-    <View style={{ overflow: "hidden", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-      <Each of={[entry()]} key={item => item.key}>
-        {item => (
-          <RollingDigit
-            text={item().text}
-            animate={item().animate}
-            direction={item().direction}
-            style={props.style}
-          />
+    <View style={{ flex: 1, minWidth: 0, overflow: "hidden" }} accessibilityLiveRegion="polite">
+      <If when={outgoing()}>
+        {text => (
+          <Text
+            accessibilityElementsHidden
+            style={[props.style, {
+              position: "absolute", left: 0, right: 0, top: 0,
+              color: palette().textSecondary, opacity: fadeOut, transform: [{ translateY: riseOut }],
+            }]}
+          >
+            {text()}
+          </Text>
         )}
-      </Each>
+      </If>
+      <View style={{ minWidth: 0, opacity: progress, transform: [{ translateY: riseIn }] }}>
+        <If when={animated() && shadersAvailable()} else={
+          <ActiveFlowText
+            active={animated} text={current} style={props.style}
+            mutedColor={() => palette().textSecondary} staticColor={() => palette().text}
+          />
+        }>
+          <ShaderEffect source={ACTIVITY_SWEEP} style={{ alignSelf: "flex-start", maxWidth: "100%" }}>
+            <Text style={[props.style, { color: palette().text }]}>{current()}</Text>
+          </ShaderEffect>
+        </If>
+      </View>
     </View>
   );
 }

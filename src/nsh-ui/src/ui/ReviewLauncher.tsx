@@ -1,7 +1,7 @@
 // Review launcher sheet (wave 5). Display only: what is listed, refused or
 // launched is the host's answer to `launch_review` (see `src/reviewStore.ts`).
 
-import { Scroll, Text, View, signal, type JSX } from "nsh";
+import { List, Scroll, Text, View, signal, type JSX } from "nsh";
 import { formatCount } from "../format";
 import { tr } from "../i18n";
 import {
@@ -11,6 +11,7 @@ import {
   launchReviewFromSheet,
   reviewAllFiles,
   reviewExcluded,
+  reviewExcludedPaths,
   reviewFocus,
   reviewIntent,
   reviewLauncherOpen,
@@ -65,7 +66,7 @@ function SectionHeader(props: { text: string; trailing?: JSX.Element }) {
 }
 
 function FileRow(props: { file: () => ReviewLaunchFile; first: () => boolean }) {
-  const included = () => !reviewExcluded().includes(props.file().path);
+  const included = () => !reviewExcludedPaths().has(props.file().path);
   return (
     <View
       role="checkbox"
@@ -253,9 +254,10 @@ export function ReviewLauncherDialog() {
               style={{ maxHeight: reviewFileRowHeight() * REVIEW_VISIBLE_FILE_ROWS, minHeight: 0 }}
               scrollbar={true}
             >
-              <Each of={reviewAllFiles()} key={file => file.path}>
+              <List<ReviewLaunchFile> viewport="parent" each={reviewAllFiles()} keyExtractor={file => file.path}
+                estimatedItemSize={reviewFileRowHeight()}>
                 {(file, index) => <FileRow file={file} first={() => index() === 0} />}
-              </Each>
+              </List>
             </Scroll>
           </View>
         </If>

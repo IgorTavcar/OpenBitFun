@@ -330,6 +330,32 @@ test("an outdated device's ⋯ says what it needs", async () => {
   await app.waitFor("text:Needs OpenBitFun 1.3 or later");
 });
 
+test("a detached job log recycles offscreen events without dropping the end of the page", async () => {
+  const backend = createBackend({
+    dispatchJob: {
+      jobId: "long-job", sessionId: "session-7", state: "succeeded", promptPreview: "Nightly suite",
+      workspacePath: "/srv/api", target: { kind: "ssh", connectionId: "conn-1", displayName: "build-box" },
+    },
+    dispatchPageSize: 300,
+    dispatchEvents: Array.from({ length: 300 }, (_, i) => ({
+      type: "jobState", state: i === 299 ? "succeeded" : "running", message: `event-${i}`,
+    })),
+  });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await showDevices(app);
+  await app.press("sidebar-device-actions-local");
+  await app.press("device-jobs-local");
+  await app.waitFor("dispatch-observe-long-job");
+  await app.press("dispatch-observe-long-job");
+  const first = "text:running · event-0";
+  const last = "text:succeeded · event-299";
+  await app.waitFor(first);
+  expect(app.shows(last)).toBe(false);
+  await app.scroll(first, 10000);
+  await app.waitFor(last);
+  expect(app.shows(first)).toBe(false);
+}, 45_000);
+
 test("only this computer's ⋯ lists the jobs it sent; another device's does not", async () => {
   const backend = createBackend({
     dispatchJob: {

@@ -37,7 +37,7 @@ import {
   type PetSessionBubble,
 } from "../companionStore";
 import { tr } from "../i18n";
-import { compactLayout, palette, radii, space, textLineHeight, textStyle, touchSlop } from "../theme";
+import { compactLayout, lineBoxHeight, palette, radii, space, textLineHeight, textStyle, touchSlop } from "../theme";
 import { StateMark, stateBorderColor, stateColor, stateWord, type MarkState } from "./fleet";
 import { Icon } from "./icons";
 import { pressTransition, tactileActiveStyle } from "./motion";
@@ -57,7 +57,8 @@ const promptLineHeight = () => textLineHeight(11, 1.35);
 
 function petBubbleHeight(bubble: PetSessionBubble): number {
   if (bubble.state !== "needs_you") return PET_BUBBLE_HEIGHT;
-  return Math.max(titleLineHeight(), space.lg) + space.hair + promptLineHeight() + (space.chip + PET_BUBBLE_BORDER) * 2;
+  return Math.max(lineBoxHeight(titleLineHeight()), space.lg) + space.hair
+    + lineBoxHeight(promptLineHeight()) + (space.chip + PET_BUBBLE_BORDER) * 2;
 }
 
 /** The highest-priority rows are first. Size both the viewport and native window to fit them. */
@@ -309,6 +310,7 @@ function PetSessionBubbleCard(props: {
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
           <Text
             testID={`pet-bubble-title-${targetId()}`}
+            maxFontSizeMultiplier={waiting() ? undefined : (PET_BUBBLE_HEIGHT - 2 * (space.chip + PET_BUBBLE_BORDER)) / titleLineHeight()}
             style={{
               ...textStyle("caption", { color: palette().text }),
               fontWeight: "500",

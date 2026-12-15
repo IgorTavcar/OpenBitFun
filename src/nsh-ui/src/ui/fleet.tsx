@@ -5,7 +5,7 @@
 // draw the value they are given and derive nothing.
 
 import { Text, View, type StyleProp, type ViewStyle } from "nsh";
-import { Haptics, Icon as SystemTabIcon, TabBar as SystemTabBar, type TabIcon } from "nsh/mobile";
+import * as Mobile from "nsh/mobile";
 import { nativeIOSPhone } from "./phone/phoneTokens";
 import { UiTheme } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { MobileTabBar } from "../../../../design-system/packages/nsh-ui/src/mobile";
@@ -314,7 +314,7 @@ export function DeviceBadge(props: DeviceBadgeProps) {
           flexDirection: "row",
           alignItems: "center",
           gap: xs() ? space.hair : space.xs,
-          height: xs() ? 13 : 16,
+          minHeight: xs() ? 13 : 16,
           minWidth: 0,
           flexShrink: 1,
           maxWidth: props.maxWidth ?? (xs() ? 116 : 160),
@@ -442,17 +442,21 @@ const OPENBITFUN_TAB_SVG = openBitFunTabIconSvg(false);
 const OPENBITFUN_TAB_SELECTED_SVG = openBitFunTabIconSvg(true);
 
 /** Native tab providers need their platform's symbol names or SVG icons. */
-function phoneSystemTabIcons(id: string): { icon: string | TabIcon | null; selectedIcon?: string | TabIcon | null } {
+function phoneSystemTabIcons(id: string): { icon: string | Mobile.TabIcon | null; selectedIcon?: string | Mobile.TabIcon | null } {
   switch (id) {
-    case "openbitfun":
+    case "openbitfun": {
+      const { Icon: SystemTabIcon } = Mobile;
       return {
         icon: <SystemTabIcon symbol="sparkles" svg={OPENBITFUN_TAB_SVG} />,
         selectedIcon: <SystemTabIcon symbol="sparkles" svg={OPENBITFUN_TAB_SELECTED_SVG} />,
       };
+    }
     case "all-sessions":
       return { icon: "message", selectedIcon: "message.fill" };
     case "inbox":
       return { icon: "tray", selectedIcon: "tray.fill" };
+    case "task-board":
+      return { icon: "calendar", selectedIcon: "calendar" };
     case "library":
       return { icon: "square.grid.2x2", selectedIcon: "square.grid.2x2.fill" };
     default:
@@ -467,6 +471,8 @@ function phoneSystemTabIcons(id: string): { icon: string | TabIcon | null; selec
 export function PhoneTabBar(props: { tabs: PhoneTab[]; bottomInset?: number }) {
   const selectedIndex = () => Math.max(0, props.tabs.findIndex(tab => tab.active));
   if (nativeIOSPhone()) {
+    // The web runtime lacks native tab components. Resolve them only on iOS.
+    const { TabBar: SystemTabBar, Haptics } = Mobile;
     const height = () => layout.phoneSystemTabBarHeight + (props.bottomInset ?? 0);
     return (
       <View style={{

@@ -31,12 +31,7 @@ on:
         default: '["linux-x64","linux-arm64","macos-arm64","macos-x64","windows-x64"]'
         type: string
       build_linux_binaries:
-        description: "Whether to build Linux CLI and Relay archives."
-        required: false
-        default: true
-        type: boolean
-      build_relay_image:
-        description: "Whether to validate the Relay runtime image without publishing it."
+        description: "Whether to build Linux CLI archives."
         required: false
         default: true
         type: boolean
@@ -65,7 +60,7 @@ jobs:
   # ── Build platform-independent UI / JS bundles once ───────────────
   build-ui:
     name: Build Shared UI
-    if: ${{ inputs.build_desktop_packages || inputs.build_linux_binaries || inputs.build_relay_image }}
+    if: ${{ inputs.build_desktop_packages || inputs.build_linux_binaries }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -242,8 +237,6 @@ jobs:
       # existing stable updater endpoints until that publishing path exists.
       TAURI_UPDATER_ENDPOINT: https://github.com/openBitFun/OpenBitFun/releases/latest/download/latest-v1.json
       TAURI_UPDATER_FALLBACK_ENDPOINT: https://openbitfun.com/release/latest-v1.json
-      # Nightly relay archives are signed too (linux-binaries.yml receives the
-      # key), so nightly Desktop needs the same trust root to verify them.
       OPENBITFUN_RELEASE_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
       PACKAGE_TARGET: ${{ fromJSON('{"linux-x64":"x86_64-unknown-linux-gnu","linux-arm64":"aarch64-unknown-linux-gnu","macos-arm64":"aarch64-apple-darwin","macos-x64":"x86_64-apple-darwin","windows-x64":"x86_64-pc-windows-msvc"}')[matrix.platform] }}
 
@@ -454,6 +447,18 @@ jobs:
           cargo build --release -p openbitfun-cli
           bash scripts/cli/package-unix.sh "$ASSET_VERSION" "$TARGET" target/release
 
+      - name: Package Windows CLI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          NIGHTLY_VERSION: ${{ inputs.version }}
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $version = ($env:NIGHTLY_VERSION -split '\+')[0]
+          cargo build --locked --release --target $env:PACKAGE_TARGET -p openbitfun-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/cli/package-windows.ps1 -Version $version -Target $env:PACKAGE_TARGET
+
       - name: Sign macOS CLI archive and checksum
         if: runner.os == 'macOS'
         shell: bash
@@ -557,12 +562,12 @@ jobs:
               test -x "$bundle/macos/OpenBitFun.app/Contents/MacOS/OpenBitFun"
               require_one 'macOS DMG' "$bundle"/dmg/*.dmg
               require_one 'macOS updater archive' "$bundle"/macos/OpenBitFun-nsh_*.app.tar.gz
-              cli_archives=(openbitfun-cli-*-"${PACKAGE_TARGET}".tar.gz)
-              [[ ${#cli_archives[@]} -eq 1 ]]
-              test -s "${cli_archives[0]}"
-              test -s "${cli_archives[0]}.sha256"
+              require_one 'macOS CLI' OpenBitFun-CLI-*-${{ matrix.platform }}.tar.gz
+              require_one 'macOS CLI checksum' OpenBitFun-CLI-*-${{ matrix.platform }}.tar.gz.sha256
               ;;
             windows-x64)
+              require_one 'Windows CLI' OpenBitFun-CLI-*-windows-x64.zip
+              require_one 'Windows CLI checksum' OpenBitFun-CLI-*-windows-x64.zip.sha256
               require_one 'Windows Installer' target/desktop-nsh/OpenBitFun-nsh_*-windows-installer.exe
               ;;
             *)
@@ -584,15 +589,17 @@ jobs:
             target/*/release/bundle/macos/OpenBitFun-nsh_*.app.tar.gz.sig
             target/desktop-nsh/OpenBitFun-nsh_*-windows-installer.exe
             target/desktop-nsh/OpenBitFun-nsh_*-linux.tar.gz
-            openbitfun-cli-*-apple-darwin.tar.gz
-            openbitfun-cli-*-apple-darwin.tar.gz.sha256
-            openbitfun-cli-*-apple-darwin.tar.gz.sig
-            openbitfun-cli-*-apple-darwin.tar.gz.sha256.sig
+            OpenBitFun-CLI-*.tar.gz
+            OpenBitFun-CLI-*.tar.gz.sha256
+            OpenBitFun-CLI-*.tar.gz.sig
+            OpenBitFun-CLI-*.tar.gz.sha256.sig
+            OpenBitFun-CLI-*.zip
+            OpenBitFun-CLI-*.zip.sha256
 
   linux-binaries:
-    name: Linux CLI and Relay Server
+    name: Linux CLI
     needs: build-ui
-    if: ${{ inputs.build_linux_binaries || inputs.build_relay_image }}
+    if: ${{ inputs.build_linux_binaries }}
     uses: ./.github/workflows/linux-binaries.yml
     secrets:
       release_signing_key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -605,5 +612,4 @@ jobs:
       artifact_retention_days: ${{ inputs.artifact_retention_days }}
       upload_artifacts: ${{ inputs.upload_artifacts }}
       cache_write: ${{ inputs.cache_write }}
-      validate_relay_image: ${{ inputs.build_relay_image }}
       prebuilt_web_ui_artifact: openbitfun-shared-ui-${{ inputs.artifact_prefix }}-common

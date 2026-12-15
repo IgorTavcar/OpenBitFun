@@ -3,17 +3,17 @@
 id: feature.tasks-automation
 kind: feature
 category: automation
-title_zh: "任务看板与定时任务"
-title_en: "Task Board & Scheduled Jobs"
+title_zh: "定时任务"
+title_en: "Routines"
 ---
 
-# 任务看板与定时任务 / Task Board & Scheduled Jobs
+# 定时任务 / Routines
 
 > 功能 / Feature
 
-在「任务看板」一处查看计划概览、未来 24 小时待执行列表与月度日历，按单次、固定间隔或自定义 Cron 时间表让智能体自动巡检项目、跑回归或写总结，支持跑在已有会话或每次新建会话。
+为工作区安排单次、固定间隔或 Cron 任务。查看未来 24 小时的安排，或在日历上选择一天查看当天的执行计划。
 
-Plan and track automated work in the Task Board—view upcoming runs and a monthly calendar, schedule one-time, interval, or custom Cron jobs scoped to a workspace and agent, and run them in an existing thread or a fresh session.
+Schedule one-time, interval, or Cron jobs for a workspace. Check the next 24 hours or pick a day on the calendar to see its scheduled runs.
 
 ## 适用场景 / When to use it
 
@@ -26,24 +26,24 @@ Plan and track automated work in the Task Board—view upcoming runs and a month
 
 ## 完整功能清单 / Everything included
 
-- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 在计划概览、待执行任务、日历与已暂停/无后续执行列表间清晰管理
-  - Track work across Plan Overview, Scheduled Tasks, Calendar, and Inactive sections
-  - 说明：一眼看到总任务数与 24 小时内即将触发的项，跑完的单次任务或手动暂停的任务会自动归入下方区域不添乱。
-  - Why & how: See total scheduled items and runs due within 24 hours up top, while paused or finished one-time tasks stay neatly grouped below.
+- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 按状态筛选定时任务并查看接下来的安排
+  - Filter routines by status and check upcoming runs
+  - 说明：在同一份列表中查看全部、已启用或已暂停的任务。日历默认列出未来 24 小时内即将执行的任务。
+  - Why & how: Switch between all, enabled, and paused routines in one list. The agenda starts with tasks due in the next 24 hours.
 - **由专用智能体工具控制 / Delegated Agent tool** · `Cron` · 创建、编辑、暂停/启用、删除或立即运行定时任务
   - Create, edit, pause/enable, delete, or immediately trigger scheduled jobs
   - 说明：无论是点开编辑器细调参数，还是在对话里让 AI 帮你新增、改时间或先手动试跑一次，都能顺畅完成。
-  - Why & how: Manage schedules visually in the Todo editor or ask the agent in chat to add, update, pause, remove, or test-run a job immediately.
+  - Why & how: Manage schedules in the routine editor or ask the agent in chat to add, update, pause, remove, or test-run a job.
 - **由专用智能体工具控制 / Delegated Agent tool** · `Cron` · 设置单次、固定间隔或自定义 Cron 时间表
   - Choose one-time, interval, or custom Cron schedule types
   - 说明：既支持“今天 17:30 跑一次”和“每 2 小时跑一次”，也支持标准 Cron 表达式与时区感知，AI 创建前会先核对当前准确时间。5 段表达式的星期字段按标准 Unix 规则：0 和 7 是周日，1-5 是周一到周五（升级说明：旧版本把 1-5 当成周日到周四执行，升级后改为周一到周五；曾用 2-6 凑工作日的任务请改回 1-5）。
   - Why & how: Supports exact one-off timestamps, simple intervals (every N minutes/hours/days), and full timezone-aware Cron expressions verified against live system time. In 5-field expressions the day of week follows standard Unix cron: 0 and 7 are Sunday, 1-5 is Monday to Friday (upgrade note: earlier versions ran 1-5 on Sunday to Thursday; after upgrading it runs Monday to Friday, so jobs that used 2-6 to get weekdays should go back to 1-5).
 - **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 在月度日历上点选日期，直观预览下一次与未来排期分布
   - Click any date on the calendar to preview next and future run occurrences
-  - 说明：复杂 Cron 表达式不用自己心算——在日历上直接看到每天排了几项任务，避免多个重任务撞在同一时刻。
-  - Why & how: No mental Cron math required—see daily job counts on the monthly grid and click any date to inspect what will fire when.
-- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 为每项任务指定工作区、智能体角色、模型及目标会话方式
-  - Configure the workspace, agent role, model, and session target per job
+  - 说明：选择日期查看当天的执行时间。高频任务的日历标记可能不全，未标记的日期也可以点开查看。点击「返回近期」可查看未来 24 小时的安排。
+  - Why & how: Select a date to see its run times. For frequent routines, some dates with runs may have no marker. Select Upcoming to return to the next 24 hours.
+- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 为任务指定工作区、智能体模式和目标会话
+  - Choose the workspace, agent mode, and session for a routine
   - 说明：你可以让例行巡检每次新建干净的会话，也可以让提醒和跟进消息直接追加到你正在聊的那条会话里。
   - Why & how: Run recurring checks in fresh sessions each time, or route reminders and follow-ups straight into an existing conversation thread.
 - **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 支持为本机工作区或已连接的远程环境安排定时执行
@@ -57,16 +57,16 @@ Plan and track automated work in the Task Board—view upcoming runs and a month
 
 ## 怎么用 / How to use it
 
-1. 点击左侧边栏顶部的「任务看板」（或按 ⌘K / Ctrl+K 选择「打开待办」），先确保已打开一个要绑定执行的工作区
-   Click Task Board near the top of the left sidebar (or press ⌘K / Ctrl+K → Open todos) with a target workspace open
-2. 点击右上角「新建待办」，填写任务名称、要交给 AI 执行的提示词，并选择智能体模式与目标会话方式（已有会话 / 新建会话）
-   Click New Todo, enter a clear task name and prompt, and choose the agent mode and session target (Existing session vs New session)
-3. 选择计划类型：单次（指定具体时间）、间隔（每 N 分钟/小时/天）或 Cron 表达式，保存并启用任务
-   Pick a schedule kind—One-time, Interval (every N minutes/hours/days), or Cron—then save and enable the task
-4. 在右侧日历点击任意日期预览排期，或随时暂停、编辑、手动立即触发运行
-   Click any day on the Calendar to preview scheduled runs, or pause, edit, or trigger a run anytime
+1. 打开目标工作区，在侧栏或手机底部选择「定时任务」。也可以按 ⌘K / Ctrl+K 搜索「定时任务」
+   Open the target workspace and select Routines in the sidebar or phone tab bar. You can also press ⌘K / Ctrl+K and search for Routines
+2. 选择「新建定时任务」或加号，填写任务名称和指令，选择智能体模式以及使用已有会话还是新建会话
+   Select New routine or the plus icon, enter a name and prompt, and choose the agent mode and session target
+3. 选择单次、固定间隔或 Cron 执行计划，保存并启用任务
+   Choose a one-time, interval, or Cron schedule, then save and enable the routine
+4. 在日历上选择日期查看当天的安排，或在任务列表中编辑、暂停和恢复任务
+   Select a date on the calendar to see planned runs, or edit, pause, and resume routines in the list
 
-入口 / Entry: 左侧边栏顶部「任务看板」，或按 ⌘K / Ctrl+K → 打开待办（单项目定时任务也可在「项目资源」管理） / Left Sidebar → Task Board, or press ⌘K / Ctrl+K → Open todos (project-scoped jobs also live in Project Resources) (`⌘K / Ctrl+K`)
+入口 / Entry: 侧栏或手机底部「定时任务」，也可按 ⌘K / Ctrl+K 搜索「定时任务」 / Select Routines in the sidebar or phone tab bar, or press ⌘K / Ctrl+K and search for Routines (`⌘K / Ctrl+K`)
 
 ## 智能体可替你做什么 / What an agent can do for you
 

@@ -371,7 +371,7 @@ const { Component: LazyOpenBitFunScene, ready: openBitFunSceneReady } = createLa
   import("./src/scenes/OpenBitFunScene").then(m => m.OpenBitFunScene));
 const LazyLibraryScene = createLazyScene(() => import("./src/scenes/LibraryScene").then(m => m.LibraryScene)).Component;
 const LazyOverviewScene = createLazyScene(() => import("./src/scenes/OverviewScene").then(m => m.OverviewScene)).Component;
-const LazyRoutinesScene = createLazyScene<{ taskBoard?: boolean }>(() => import("./src/scenes/RoutinesScene").then(m => m.RoutinesScene)).Component;
+const LazyRoutinesScene = createLazyScene(() => import("./src/scenes/RoutinesScene").then(m => m.RoutinesScene)).Component;
 const { Component: LazyFilesScene, ready: filesSceneReady } = createLazyScene<{ compact?: boolean }>(() =>
   import("./src/scenes/FilesScene").then(m => m.FilesScene));
 const { Component: LazyGitScene, ready: gitSceneReady } = createLazyScene<{ compact?: boolean }>(() =>
@@ -424,7 +424,7 @@ const SCENE_META: Record<SceneId, SceneMeta> = {
   library: { labelKey: "nav.library", icon: "package" },
   home: { labelKey: "nav.superAgent", icon: "home" },
   overview: { labelKey: "nav.overview", icon: "home" },
-  "task-board": { labelKey: "nav.taskBoard", icon: "clock" },
+  "task-board": { labelKey: "nav.routines", icon: "calendar" },
   sessions: { labelKey: "nav.sessions", icon: "message-circle" },
   assistants: { labelKey: "nav.assistants", icon: "agent" },
   agents: { labelKey: "nav.agents", icon: "cpu" },
@@ -450,10 +450,6 @@ const PRESET_LABEL_KEYS: Record<AppearanceId, MessageKey> = {
   "openbitfun-cyber": "settings.appearance.presetCyber",
   "openbitfun-tokyo-night": "settings.appearance.presetTokyoNight",
 };
-
-const PRIMARY_NAV_SCENES: ReadonlyArray<SceneId> = ["home", "sessions", "assistants"];
-const STUDIO_ONLY_SCENES: ReadonlyArray<SceneId> = ["agents", "skills", "routines", "spaces"];
-const WORKBENCH_NAV_SCENES: ReadonlyArray<SceneId> = ["files", "git", "terminal", "browser"];
 
 /** The conversation inspector shares its tabs with the session toolbar. */
 const AUX_TABS: ReadonlyArray<{ id: AuxPaneTab; labelKey: MessageKey; shortLabelKey?: MessageKey; icon: IconName; scene?: SceneId }> = [
@@ -526,8 +522,9 @@ const SEARCH_COMMANDS: ReadonlyArray<SearchCommandDef> = [
   },
   {
     id: "command:routines",
-    target: "routines",
-    aliases: ["routines", "go to routines", "cron", "schedule"],
+    target: "task-board",
+    aliases: ["routines", "go to routines", "cron", "schedule", "scheduled tasks", "task board", "todos", "tasks",
+      "定时任务", "排程任務", "任务看板", "任務看板", "待办", "待辦"],
     labelKey: "search.cmdRoutines",
     detailKey: "search.cmdRoutinesDetail",
   },
@@ -537,13 +534,6 @@ const SEARCH_COMMANDS: ReadonlyArray<SearchCommandDef> = [
     aliases: ["overview", "home", "personal overview", "首页"],
     labelKey: "search.cmdOverview",
     detailKey: "search.cmdOverviewDetail",
-  },
-  {
-    id: "command:task-board",
-    target: "task-board",
-    aliases: ["task board", "todos", "tasks", "任务看板", "待办"],
-    labelKey: "search.cmdTaskBoard",
-    detailKey: "search.cmdTaskBoardDetail",
   },
   {
     id: "command:library",
@@ -773,7 +763,6 @@ function sceneGroupKey(): string {
     case "assistants":
     case "agents":
     case "skills":
-    case "routines":
     case "spaces":
       return "library";
     case "files":
@@ -788,6 +777,7 @@ function sceneGroupKey(): string {
       return "browser";
     case "overview":
       return "overview";
+    case "routines":
     case "task-board":
       return "task-board";
     default:
@@ -806,7 +796,7 @@ function sceneElementForGroup(group: string) {
     case "overview":
       return <LazyOverviewScene />;
     case "task-board":
-      return <LazyRoutinesScene taskBoard />;
+      return <LazyRoutinesScene />;
     case "files":
       return <LazyFilesScene />;
     case "git":
@@ -964,12 +954,15 @@ function AccountAvatar(props: { size: number; testID?: string }) {
           />
         }
       >
-        <Text
+        <Text adjustsFontSizeToFit
           style={{
             ...textStyle("micro", {
               color: onChrome() ? palette().chromeText : palette().text,
             }),
             fontVariant: undefined,
+            numberOfLines: 1,
+            maxHeight: "100%",
+            maxWidth: "100%",
           }}
         >
           {accountDisplay().identity?.initial ?? ""}
@@ -1339,6 +1332,16 @@ function SuperAgentNavPanel(props: { onNavigate?: () => void }) {
   return (
     <SidebarPanel label={tr("nav.superAgent")} footer={<>
       <View style={{ paddingLeft: navPanelLeftPadding(), paddingRight: space.sm }}>
+        <SidebarRow
+          label={tr("nav.routines")}
+          icon={SCENE_META["task-board"].icon}
+          active={activeScene() === "task-board"}
+          accessibilityLabel="nav-task-board"
+          onPress={() => {
+            navigateScene("task-board");
+            props.onNavigate?.();
+          }}
+        />
         <SidebarRow
           label={tr("nav.library")}
           icon="package"
@@ -2238,7 +2241,7 @@ function AuxPane(props: { captionInset?: () => number } = {}) {
               flexDirection: "row",
               alignItems: "center",
               gap: space.xs,
-              height: controlHeight.xs,
+              minHeight: controlHeight.xs,
               paddingHorizontal: space.xs,
               borderRadius: radii.sm,
               borderCurve: "continuous",
@@ -2426,7 +2429,7 @@ function AuxPane(props: { captionInset?: () => number } = {}) {
         testID="aux-pane-header"
         onLayout={event => headerWidth.set(event.bounds.size.width)}
         style={{
-          height: compactShell() ? layout.phoneTopBarHeight : layout.topBarHeight,
+          minHeight: compactShell() ? layout.phoneTopBarHeight : layout.topBarHeight,
           paddingLeft: compactShell() ? space.xs : controlsLead() ? space.sm : space.xs,
           paddingRight: compactShell() ? space.xs : (props.captionInset?.() ?? 0) + space.md,
           paddingBottom: !auxAsSheet() && (auxPaneSide() !== "bottom" || auxFillsScene())
@@ -2641,8 +2644,13 @@ function resolveSearchCapability(destination: ControlDestination) {
   return target;
 }
 
-function searchCapabilities(query: string): SearchItem[] {
-  return capabilitySearchItems(query, resolveSearchCapability);
+function searchCapabilities(query: string, commands: readonly SearchItem[]): SearchItem[] {
+  // Keep more specific catalog matches, but show a direct scene command only once.
+  return capabilitySearchItems(query, destination => {
+    const target = resolveSearchCapability(destination);
+    if (target?.kind === "scene" && commands.some(command => command.target === target.scene)) return null;
+    return target;
+  });
 }
 
 function runShellSearchItem(item: SearchItem): void {
@@ -2721,9 +2729,8 @@ const COMMAND_ICONS: Readonly<Record<string, IconName>> = {
   assistants: "agent",
   agents: "shapes",
   skills: "bolt",
-  routines: "clock",
   overview: "home",
-  "task-board": "clock",
+  "task-board": SCENE_META["task-board"].icon,
   library: "package",
   files: "folder",
   git: "git-branch",
@@ -3108,7 +3115,7 @@ function SceneTopBar() {
       testID="scene-top-bar"
       {...titlebarBarProps()}
       style={{
-        height: layout.topBarHeight,
+        minHeight: layout.topBarHeight,
         flexShrink: 0,
         minWidth: 0,
         overflow: "hidden",
@@ -3139,12 +3146,11 @@ function SceneTopBar() {
 }
 
 const WORKSPACE_TOOL_SCENES: ReadonlyArray<SceneId> = ["files", "git", "terminal", "browser"];
-/** The phone's tabs when Super Agent is enabled (visual spec §3 PhoneTabBar). */
-const SUPER_AGENT_PHONE_TAB_SCENES: ReadonlyArray<SceneId> = ["openbitfun", "all-sessions", "library"];
-/** With Super Agent gated off, the phone keeps two tabs: Sessions and Library. */
-const DEVICE_PHONE_TAB_SCENES: ReadonlyArray<SceneId> = ["all-sessions", "library"];
+/** The tab bar, root navigation and transition order share the same destinations. */
+const DEVICE_PHONE_TAB_SCENES: readonly SceneId[] = ["all-sessions", "task-board", "library"];
+const SUPER_AGENT_PHONE_TAB_SCENES: readonly SceneId[] = ["openbitfun", ...DEVICE_PHONE_TAB_SCENES];
 
-function phoneTabScenes(): ReadonlyArray<SceneId> {
+function phoneTabScenes(): readonly SceneId[] {
   return superAgentUi() ? SUPER_AGENT_PHONE_TAB_SCENES : DEVICE_PHONE_TAB_SCENES;
 }
 
@@ -3169,8 +3175,9 @@ function phoneTitle(scene: SceneId): string {
       return tr("nav.superAgent");
     case "all-sessions":
       return tr("nav.sessions");
+    case "task-board":
     case "library":
-      return tr("nav.library");
+      return tr(SCENE_META[scene].labelKey);
     case "settings":
       return settingsCompactSubpageTitle() || tr("nav.settings");
     case "files":
@@ -3188,13 +3195,13 @@ function phoneTitle(scene: SceneId): string {
 
 /**
  * The phone top bar: ☰ conversations | title | avatar on OpenBitFun; the
- * page title on the other tabs (Library adds its scope chip on the right); ‹
+ * page title on the other tabs (Routines and Library show the current device); ‹
  * and the title on pushed pages. A session draws its own header, so there is
  * none here.
  */
 function PhoneTopBar() {
   const isTab = () => phoneTabScenes().includes(activeScene());
-  const isLibrary = () => activeScene() === "library";
+  const hasDeviceScope = () => activeScene() === "library" || activeScene() === "task-board";
   const handleBack = () => {
     if (activeScene() === "settings" && popSettingsCompactSubpage()) return;
     if (canGoBack()) goBackScene();
@@ -3234,10 +3241,10 @@ function PhoneTopBar() {
       }
       trailing={
         <>
-          <If when={isLibrary()}>
+          <If when={hasDeviceScope()}>
             <LibraryScopeChip />
           </If>
-          <If when={!isLibrary() && activeScene() !== "all-sessions" && activeScene() !== "settings"}>
+          <If when={!hasDeviceScope() && activeScene() !== "all-sessions" && activeScene() !== "settings"}>
             <IconButton
               icon="search"
               size="md"
@@ -3285,47 +3292,13 @@ function PhoneTabs() {
     if (auxPaneOpen()) auxPaneOpen.set(false);
     navigateScene(scene);
   };
-  const tabs = (): PhoneTab[] => (superAgentUi() ? superAgentTabs() : deviceTabs());
-  // Sessions (the account's device → workspace → session tree) and Library.
-  const deviceTabs = (): PhoneTab[] => [
-    {
-      id: "all-sessions",
-      label: tr("nav.sessions"),
-      icon: SCENE_META["all-sessions"].icon,
-      active: activeScene() === "all-sessions",
-      onPress: () => openTab("all-sessions"),
-    },
-    {
-      id: "library",
-      label: tr("nav.library"),
-      icon: "package",
-      active: activeScene() === "library",
-      onPress: () => openTab("library"),
-    },
-  ];
-  const superAgentTabs = (): PhoneTab[] => [
-    {
-      id: "openbitfun",
-      label: tr("nav.superAgent"),
-      icon: "matrix",
-      active: activeScene() === "openbitfun",
-      onPress: () => openTab("openbitfun"),
-    },
-    {
-      id: "all-sessions",
-      label: tr("nav.sessions"),
-      icon: SCENE_META["all-sessions"].icon,
-      active: activeScene() === "all-sessions",
-      onPress: () => openTab("all-sessions"),
-    },
-    {
-      id: "library",
-      label: tr("nav.library"),
-      icon: "package",
-      active: activeScene() === "library",
-      onPress: () => openTab("library"),
-    },
-  ];
+  const tabs = (): PhoneTab[] => phoneTabScenes().map(scene => ({
+    id: scene,
+    label: tr(SCENE_META[scene].labelKey),
+    icon: scene === "openbitfun" ? "matrix" : SCENE_META[scene].icon,
+    active: activeScene() === scene,
+    onPress: () => openTab(scene),
+  }));
   return <PhoneTabBar tabs={tabs()} bottomInset={safeArea().bottom} />;
 }
 
@@ -3367,7 +3340,7 @@ function CompactDrawer(props: { open: () => boolean }) {
     panelLabel="phone-history-drawer" dismissLabel="compact-drawer-scrim">
       <View
         style={{
-          height: layout.phoneTopBarHeight,
+          minHeight: layout.phoneTopBarHeight,
           flexShrink: 0,
           paddingHorizontal: space.lg,
           flexDirection: "row",

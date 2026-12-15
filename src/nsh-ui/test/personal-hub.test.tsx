@@ -377,12 +377,13 @@ test("assistants scene supports modal creation, dropdown CRUD, persona studio ed
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: base.handlers } });
   await app.waitFor("nav-library");
 
-  // The list sits beside the selected assistant's persona studio.
+  // Open the assistant to read the persona summary.
   await openAssistants(app);
   await app.waitFor("assistant-card-asst-1");
-  expect(app.texts()).toContain("Calm & precise");
+  expect(app.texts()).not.toContain("Calm & precise");
   await app.press("assistant-card-asst-1");
   await app.waitFor("persona-tab-IDENTITY.md");
+  expect(app.texts()).toContain("Calm & precise");
 
   // Primary assistant's Delete item is disabled inside its DropdownMenu.
   await app.press("assistant-actions-asst-1");
@@ -552,7 +553,7 @@ test("assistants repaint when switching between dark and light color schemes", a
 
   await openAssistants(app);
   await app.waitFor("assistant-card-asst-1");
-  const darkAssistantsRailColor = app.spanStyle("An assistant waiting to be defined").color;
+  const darkAssistantRowColor = app.spanStyle("Muse").color;
   // In the Library an open assistant replaces the list.
   await app.press("assistant-card-asst-1");
   await app.waitFor("assistants-back");
@@ -572,7 +573,7 @@ test("assistants repaint when switching between dark and light color schemes", a
   if (app.shows("settings-scope-list")) await app.press("Settings");
   await openAssistants(app);
   await app.waitFor("assistant-card-asst-1");
-  expect(app.spanStyle("An assistant waiting to be defined").color).not.toBe(darkAssistantsRailColor);
+  expect(app.spanStyle("Muse").color).not.toBe(darkAssistantRowColor);
   await app.press("assistant-card-asst-1");
   await app.waitFor("assistants-back");
   expect(app.spanStyle("Muse >> nth=0").color).not.toBe(darkAssistantsHeadingColor);

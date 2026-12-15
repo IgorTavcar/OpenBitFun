@@ -1,5 +1,5 @@
 {
-  "digest": "b50b22bdf59bb016ff0052eaa04a8effd65bb39018780438fa5fdb40624e922b",
+  "digest": "7c73c1192a112c6107053cc4babdcc6099d0197505f9f3af4c96843fbc493156",
   "capabilities": [
     {
       "id": "feature.home-search",
@@ -50,10 +50,10 @@
         "Customize pinned items and ordering in the left sidebar, plus pin favorite Mini App shortcuts",
         "帮我打开键盘快捷键设置",
         "带我去外观设置调整左侧导航栏",
-        "打开任务看板看看今天有哪些计划任务",
+        "打开定时任务，看看今天有哪些安排",
         "Open keyboard shortcut settings for me",
         "Take me to Appearance settings so I can customize the left sidebar",
-        "Open the Task Board so I can check today’s scheduled runs"
+        "Open Routines so I can check today’s scheduled runs"
       ],
       "destination": {
         "kind": "scene",
@@ -1940,21 +1940,20 @@
     {
       "id": "feature.tasks-automation",
       "kind": "feature",
-      "titleZh": "任务看板与定时任务",
-      "titleEn": "Task Board & Scheduled Jobs",
-      "summaryZh": "在「任务看板」一处查看计划概览、未来 24 小时待执行列表与月度日历，按单次、固定间隔或自定义 Cron 时间表让智能体自动巡检项目、跑回归或写总结，支持跑在已有会话或每次新建会话。",
-      "summaryEn": "Plan and track automated work in the Task Board—view upcoming runs and a monthly calendar, schedule one-time, interval, or custom Cron jobs scoped to a workspace and agent, and run them in an existing thread or a fresh session.",
+      "titleZh": "定时任务",
+      "titleEn": "Routines",
+      "summaryZh": "为工作区安排单次、固定间隔或 Cron 任务。查看未来 24 小时的安排，或在日历上选择一天查看当天的执行计划。",
+      "summaryEn": "Schedule one-time, interval, or Cron jobs for a workspace. Check the next 24 hours or pick a day on the calendar to see its scheduled runs.",
       "searchTerms": [
         "feature.tasks-automation",
-        "任务看板与定时任务",
-        "Task Board & Scheduled Jobs",
+        "定时任务",
+        "Routines",
         "扩展与自动化",
         "Extensions & automation",
         "任务看板",
         "任务板",
         "待办",
         "Todo",
-        "定时任务",
         "计划任务",
         "Cron",
         "定时类型",
@@ -1965,24 +1964,24 @@
         "cron",
         "schedule types",
         "recurring task",
-        "计划概览 + 待执行任务 + 月历视图 + 无后续执行归组，排期节奏一目了然",
+        "按启用状态筛选任务，在日历中查看近期安排或指定日期的执行计划",
         "支持单次定时、固定时间间隔（每 N 分钟/小时/天）与带时区的 Cron 表达式",
-        "可自由指定执行工作区、智能体模式、模型，以及续写已有会话还是每次新建会话",
-        "既可在看板可视化创建，也能直接在聊天中一句话让 AI 设好闹钟或周期任务",
-        "See Plan Overview, upcoming 24-hour runs, an interactive Calendar, and paused/completed jobs at a glance",
+        "选择工作区和智能体模式，指定在已有会话中执行或每次新建会话",
+        "在「定时任务」中创建计划，或直接在聊天中请智能体安排任务",
+        "Filter routines by status and check upcoming runs or a specific date on the calendar",
         "Choose one-time timestamps, fixed intervals (every N minutes/hours/days), or timezone-aware Cron expressions",
-        "Bind each job to a workspace, agent mode, and model—targeting either an existing session or a brand-new session each run",
-        "Create and manage jobs visually in the Task Board or simply ask the agent in natural language",
-        "在计划概览、待执行任务、日历与已暂停/无后续执行列表间清晰管理",
-        "Track work across Plan Overview, Scheduled Tasks, Calendar, and Inactive sections",
+        "Choose a workspace and agent mode, then run in an existing session or start a new session each time",
+        "Create a routine in the editor or ask the agent to schedule it in chat",
+        "按状态筛选定时任务并查看接下来的安排",
+        "Filter routines by status and check upcoming runs",
         "创建、编辑、暂停/启用、删除或立即运行定时任务",
         "Create, edit, pause/enable, delete, or immediately trigger scheduled jobs",
         "设置单次、固定间隔或自定义 Cron 时间表",
         "Choose one-time, interval, or custom Cron schedule types",
         "在月度日历上点选日期，直观预览下一次与未来排期分布",
         "Click any date on the calendar to preview next and future run occurrences",
-        "为每项任务指定工作区、智能体角色、模型及目标会话方式",
-        "Configure the workspace, agent role, model, and session target per job",
+        "为任务指定工作区、智能体模式和目标会话",
+        "Choose the workspace, agent mode, and session for a routine",
         "支持为本机工作区或已连接的远程环境安排定时执行",
         "Schedule automated work for local projects or connected remote environments",
         "应用启动就绪后再可靠恢复调度，确保任务环境完整可用",
@@ -2009,8 +2008,8 @@
       "items": [
         {
           "id": "board-views",
-          "titleZh": "在计划概览、待执行任务、日历与已暂停/无后续执行列表间清晰管理",
-          "titleEn": "Track work across Plan Overview, Scheduled Tasks, Calendar, and Inactive sections"
+          "titleZh": "按状态筛选定时任务并查看接下来的安排",
+          "titleEn": "Filter routines by status and check upcoming runs"
         },
         {
           "id": "create-edit",
@@ -2029,8 +2028,8 @@
         },
         {
           "id": "agent-workspace",
-          "titleZh": "为每项任务指定工作区、智能体角色、模型及目标会话方式",
-          "titleEn": "Configure the workspace, agent role, model, and session target per job"
+          "titleZh": "为任务指定工作区、智能体模式和目标会话",
+          "titleEn": "Choose the workspace, agent mode, and session for a routine"
         },
         {
           "id": "local-remote-target",

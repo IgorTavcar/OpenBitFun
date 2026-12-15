@@ -1,8 +1,8 @@
-// Shared Library UI grammar (Assistants, Agents, Skills, Spaces, Routines).
+// Shared controls for the Library and Routines.
 // Every Library tab, sub-view, card, inset row, detail page, and modal form
 // composes these primitives so heights (32 px toolbar / 40 px modal fields),
 // corner radii (8 px controls / 12 px cards & groups), section counts, and
-// interaction feedback stay 100% unified across all 5 tabs.
+// interaction feedback stay 100% unified across tabs.
 
 import { computed, context, signal, Text, View, type JSX, type StyleProp, type ViewRef, type ViewStyle } from "nsh";
 import { ScrollArea } from "../../../../design-system/packages/nsh-ui/src/content";
@@ -12,6 +12,7 @@ import { SelectTrigger } from "../../../../design-system/packages/nsh-ui/src/con
 import { fleetActive } from "../bridge";
 import { fleetDeviceById, fleetDevices } from "../fleetStore";
 import type { FleetDevice } from "../fleetTypes";
+import { formatRelativeTime } from "../format";
 import { tr } from "../i18n";
 import { deviceContext, selectDeviceContext } from "../state";
 import {
@@ -24,12 +25,13 @@ import {
   space,
   textLineHeight,
   textSize,
+  textStyle,
   touchSlop,
 } from "../theme";
-import { deviceGlyphIcon } from "../ui/fleet";
+import { deviceException, deviceGlyphIcon } from "../ui/fleet";
 import type { IconName } from "../ui/icons";
 import { MOTION_DURATION, pressTransition, tactileActiveStyle } from "../ui/motion";
-import { DropdownMenu, type DropdownMenuItem } from "../ui/overlays";
+import { DropdownMenu, FloatingNotice, type DropdownMenuItem } from "../ui/overlays";
 import { Button, IconButton, ToggleSwitch, focusRingStyle, type ButtonVariant } from "../ui/primitives";
 import { SceneCaptionInset } from "../ui/titleBar";
 import { studioCompact, studioGutter } from "../ui/studio";
@@ -100,6 +102,40 @@ export function LibraryScopeChip() {
   );
 }
 
+function scopeOfflineNotice(): string {
+  if (!fleetActive()) return "";
+  const current = fleetDeviceById(deviceContext());
+  if (!current || deviceException(current.state) !== "offline") return "";
+  if (current.state === "unreachable") return tr("device.unreachable");
+  return tr("device.offline", { ago: formatRelativeTime(current.asOfMs) });
+}
+
+/** The phone shell already shows the title and device above the scene. */
+export function DevicePageHeader(props: { title: string; children?: JSX.Element }) {
+  const captionInset = SceneCaptionInset();
+  return (
+    <View style={{
+      ...libraryColumnStyle(),
+      paddingTop: compactLayout() ? 0 : captionInset() > 0 ? space.sm : studioCompact() ? layout.phonePagePaddingTop : space.xxl,
+      gap: space.lg,
+      flexShrink: 0,
+    }}>
+      <If when={!compactLayout()}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, minWidth: 0 }}>
+          <Text role="header" style={{ ...textStyle("pageTitle"), flex: 1, minWidth: 0, numberOfLines: 1 }}>
+            {props.title}
+          </Text>
+          <LibraryScopeChip />
+        </View>
+      </If>
+      {props.children}
+      <If when={scopeOfflineNotice()}>
+        {notice => <FloatingNotice tone="warning" message={notice()} />}
+      </If>
+    </View>
+  );
+}
+
 /** True while Spaces is presenting a full-page detail/listing/app view (hides the Library tab header). */
 export const spaceDetailHeaderHidden = signal(false);
 
@@ -127,11 +163,12 @@ export function libraryTouchStyle(square = false): ViewStyle | undefined {
       };
 }
 
-/** The centred 720 px page column plus its gutters (kept uniform across all 5 Library tabs). */
+/** The centred 720 px page column plus its gutters (kept uniform across all Library tabs). */
 export function libraryColumnStyle(_wide = false): ViewStyle {
   const gutter = libraryGutter();
   return {
     width: "100%",
+    minWidth: 0,
     maxWidth: layout.pageWidth + gutter * 2,
     alignSelf: "center",
     paddingHorizontal: gutter,
@@ -142,6 +179,7 @@ export function libraryColumnStyle(_wide = false): ViewStyle {
 export function libraryBodyStyle(wide = false): ViewStyle {
   return {
     ...libraryColumnStyle(wide),
+    flexDirection: "column",
     paddingBottom: space.x5l,
     gap: compactLayout() ? space.sm : space.xxl,
   };
@@ -153,12 +191,14 @@ const phoneToolbar = context(false);
 export function LibraryToolbar(props: {
   leading?: JSX.Element;
   primary?: JSX.Element;
+  /** Use the remaining width for a search field instead of scrolling tabs. */
+  fillLeading?: boolean;
   wide?: boolean;
   accessibilityLabel?: string;
 }) {
   // Read the slot once so measuring its presence never creates duplicate controls.
   const leading = computed(() => props.leading);
-  const scrollLeading = () => compactLayout() && leading() != null;
+  const scrollLeading = () => compactLayout() && !props.fillLeading && leading() != null;
   return (
     <View
       accessibilityLabel={props.accessibilityLabel}
@@ -166,10 +206,12 @@ export function LibraryToolbar(props: {
         ...libraryColumnStyle(props.wide),
         // The tabs and icon targets each include their own inner gutter.
         ...(scrollLeading() ? { paddingHorizontal: space.sm } : {}),
-        paddingVertical: compactLayout() ? 0 : space.lg,
+        paddingVertical: compactLayout() ? 0 : space.md,
         flexDirection: "row",
         alignItems: "center",
         flexWrap: compactLayout() ? "nowrap" : "wrap",
+        justifyContent: "space-between",
+        paddingBottom: compactLayout() && props.fillLeading ? space.sm : undefined,
         gap: compactLayout() ? space.xs : space.sm,
       }}
     >
@@ -184,13 +226,15 @@ export function LibraryToolbar(props: {
           style={{
             maxWidth: "100%",
             flexWrap: "wrap",
+            flexGrow: scrollLeading() || props.fillLeading ? 0 : 1,
+            justifyContent: "flex-end",
             flexDirection: "row",
             alignItems: "center",
             gap: compactLayout() ? 0 : space.sm,
             flexShrink: 0,
           }}
         >
-          <phoneToolbar.Provider value={scrollLeading()}>
+          <phoneToolbar.Provider value={compactLayout()}>
             {props.primary}
           </phoneToolbar.Provider>
         </View>
@@ -287,54 +331,11 @@ export function LibraryActionButton(props: {
   </If>;
 }
 
-/** Uniform quiet right-aligned tabular count (and optional brief status) on section headers. */
-export function LibrarySectionCount(props: { count: string | number; suffix?: string }) {
-  return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 0 }}>
-      <If when={props.suffix ?? ""}>
-        {extra => (
-          <Text
-            style={{
-              color: palette().textMuted,
-              fontSize: textSize(12),
-              fontVariant: ["tabular-nums"],
-              lineHeight: textLineHeight(12, 1.35),
-            }}
-          >
-            {extra()}
-          </Text>
-        )}
-      </If>
-      <Text
-        style={{
-          color: palette().textMuted,
-          fontSize: textSize(12),
-          fontVariant: ["tabular-nums"],
-          lineHeight: textLineHeight(12, 1.35),
-        }}
-      >
-        {String(props.count)}
-      </Text>
-    </View>
-  );
+export function LibrarySectionCount(props: { count: string | number }) {
+  return <Text style={textStyle("caption", { tabular: true })}>{String(props.count)}</Text>;
 }
 
-/** Inset hairline divider aligned to the text column inside `InsetGroup` rows. */
-export function LibraryInsetDivider(props: { inset?: number }) {
-  return (
-    <View
-      style={{
-        position: "absolute",
-        top: 0,
-        left: props.inset ?? space.lg,
-        right: 0,
-        height: 1,
-        backgroundColor: palette().borderSubtle,
-        pointerEvents: "none",
-      }}
-    />
-  );
-}
+export { InsetDivider as LibraryInsetDivider } from "../ui/studio";
 
 /**
  * Unified architectural card used across all Library grid surfaces (Agents,
@@ -601,7 +602,7 @@ export function LibraryPresetChip(props: {
       }}
       style={{
         boxSizing: "border-box",
-        height: compactLayout() ? layout.touchTarget : 28,
+        minHeight: compactLayout() ? layout.touchTarget : 28,
         paddingHorizontal: space.md,
         borderRadius: radii.sm,
         borderCurve: "continuous",

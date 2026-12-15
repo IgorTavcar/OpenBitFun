@@ -106,7 +106,7 @@ export function Button(props: PressProps & {
     style={[{
       boxSizing: "border-box", width: props.fullWidth ? "100%" : "fit-content", maxWidth: "100%",
       minWidth: fieldSave() ? FIELD_SAVE_MIN_WIDTH : 0,
-      height: fieldSave() ? undefined : height(), minHeight: props.touch ? 44 : fieldSave() ? height() : undefined,
+      minHeight: props.touch ? Math.max(44, height()) : height(),
       paddingHorizontal: padding(),
       flexDirection: "row", alignItems: "center", justifyContent: "center", flexShrink: 0,
       alignSelf: props.fullWidth ? "stretch" : undefined, borderWidth: 1, borderColor: basePaint().border,
@@ -354,7 +354,7 @@ export function SelectTrigger(props: Pick<ViewProps, "testID" | "role" | "disabl
     accessibilityControls={props.accessibilityControls} accessibilityActiveDescendant={props.accessibilityActiveDescendant}
     accessibilityState={props.accessibilityState ?? (props.raised ? { expanded: Boolean(props.open) } : undefined)} onPress={props.onPress}
     style={[{ boxSizing: "border-box", flexDirection: "row", alignItems: "center", minWidth: 0, maxWidth: "100%",
-      height: height(), minHeight: props.raised ? height() : undefined,
+      minHeight: height(),
       gap: props.raised ? space(1) * 1.5 : sizeToken("control.select.contentGap"),
       paddingHorizontal: props.raised ? space(props.touch ? 2 : 3) : props.ghost ? space(2) : sizeToken("control.select.paddingInline"),
       borderRadius: radius(), borderCurve: "continuous",

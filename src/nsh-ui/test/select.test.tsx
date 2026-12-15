@@ -3,6 +3,47 @@ import { expect, open, test } from "nsh/test";
 const FIXTURE = "./fixtures/selectApp.tsx";
 const WINDOW = { width: 580, height: 720, platform: "windows" as const };
 
+test("a large select navigates to recycled rows and restores the selected entry", async () => {
+  const app = await open(FIXTURE, WINDOW);
+  await app.press("id:catalog-select");
+  await app.waitFor("role:option[Entry 0]");
+  expect(app.shows("role:option[Entry 398]")).toBe(false);
+  await app.keyboard.press("end");
+  await app.waitFor("role:option[Entry 398]");
+  expect(app.shows("role:option[Entry 0]")).toBe(false);
+  await app.keyboard.press("home");
+  await app.waitFor("role:option[Entry 0]");
+  await app.keyboard.press("up");
+  await app.waitFor("role:option[Entry 398]");
+  await app.keyboard.press("enter");
+  await app.waitFor("Saved: id-398");
+  await app.waitFor("role:listbox", { state: "gone" });
+  await app.press("id:catalog-select");
+  await app.waitFor("role:option[Entry 398]");
+  await app.press("role:option[Entry 397]");
+  await app.waitFor("Saved: id-397");
+});
+
+test("filtering a large menu resets its scroll and keyboard selection", async () => {
+  const app = await open(FIXTURE, WINDOW);
+  await app.press("id:catalog-select");
+  await app.keyboard.press("end");
+  await app.keyboard.press("enter");
+  await app.waitFor("Saved: id-398");
+  await app.waitFor("role:listbox", { state: "gone" });
+  await app.press("id:catalog-filter");
+  await app.waitFor("role:option[Entry 398]");
+  await app.type("label:Find entry", "Entry 2");
+  await app.waitFor("role:option[Entry 2]");
+  await app.keyboard.press("down");
+  await app.submit("label:Find entry");
+  await app.waitFor("Saved: id-20");
+  await app.press("id:catalog-filter");
+  await app.type("label:Find entry", "Entry 391");
+  await app.press("role:option[Entry 391]");
+  await app.waitFor("Saved: id-391");
+});
+
 test("the shared select uses the listbox and skips disabled options on keyboard selection", async () => {
   const app = await open(FIXTURE, WINDOW);
   const trigger = "id:plain-select";

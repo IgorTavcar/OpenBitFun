@@ -2,7 +2,7 @@ import { cleanup, computed, effect, openUrl, Scroll, signal, Text, untracked, Vi
 import { DiffView } from "nsh/base";
 import { entryDeviceId, fleetActive, invokeCommand, transportKind } from "../bridge";
 import { fleetDeviceById } from "../fleetStore";
-import { formatCount, formatTimestamp } from "../format";
+import { formatCount, formatTimestamp, lineCountOf } from "../format";
 import { isCommandUnavailable } from "../hostCommands";
 import { localizeHostError, tr, type MessageKey } from "../i18n";
 import { pullRequestDraftToken, type PullRequestSection } from "../pullRequestReference";
@@ -151,7 +151,7 @@ function ReviewFileCard(props: { file: ReviewPlatformFile; onAdd: () => void }) 
       <If when={expanded() ? props.file.patch : null}>
         {patch => <DiffView patch={patch()} language={props.file.path || "text"} layout="unified" lineNumbers={true} indicators="bars"
           fontFamily={fontMono()} styles={createDiffViewStyles()}
-          style={{ minWidth: 0, height: Math.min(360, Math.max(90, patch().split("\n").length * 17)) }} />}
+          style={{ minWidth: 0, height: Math.min(360, Math.max(90, lineCountOf(patch(), Math.ceil(360 / 17)) * 17)) }} />}
       </If>
     </ReviewSectionCard>
   );

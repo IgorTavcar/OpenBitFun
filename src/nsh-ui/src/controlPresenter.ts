@@ -139,6 +139,7 @@ const SCENES: Record<string, SceneId> = {
   assistant: "assistants",
   git: "git",
   terminal: "terminal",
+  todos: "task-board",
 };
 
 const ACTION_SCENES: Record<string, SceneId> = {
@@ -148,7 +149,7 @@ const ACTION_SCENES: Record<string, SceneId> = {
   "surface.browser.open": "browser",
   "surface.skills.open": "skills",
   "surface.miniapps.open": "spaces",
-  "surface.todos.open": "routines",
+  "surface.todos.open": SCENES.todos,
 };
 
 const ACTION_SETTINGS: Record<string, { page: SettingsPageId; anchor?: string }> = {

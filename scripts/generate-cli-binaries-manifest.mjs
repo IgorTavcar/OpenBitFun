@@ -2,6 +2,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { releaseFiles, releasePlatforms } from './release-assets.mjs';
 
 function option(name) {
   const index = process.argv.indexOf(name);
@@ -11,86 +13,69 @@ function option(name) {
   return process.argv[index + 1];
 }
 
-const assetsDir = path.resolve(option('--assets-dir'));
-const version = option('--version');
-const tag = option('--tag');
-const repo = option('--repo');
-const out = path.resolve(option('--out'));
-const releaseBase = `https://github.com/${repo}/releases/download/${tag}`;
+export function writeCliManifest({ linux }) {
+  const assetsDir = path.resolve(option('--assets-dir'));
+  const version = option('--version');
+  const tag = option('--tag');
+  const repo = option('--repo');
+  const out = path.resolve(option('--out'));
+  const releaseBase = `https://github.com/${repo}/releases/download/${tag}`;
 
-const platforms = [
-  {
-    key: 'darwin-aarch64',
-    target: 'aarch64-apple-darwin',
-    ext: '.tar.gz',
-  },
-  {
-    key: 'darwin-x86_64',
-    target: 'x86_64-apple-darwin',
-    ext: '.tar.gz',
-  },
-  {
-    key: 'windows-x86_64',
-    target: 'x86_64-pc-windows-msvc',
-    ext: '.zip',
-  },
-];
+  function asset(filename) {
+    const absolutePath = path.join(assetsDir, filename);
+    if (!fs.existsSync(absolutePath)) {
+      throw new Error(`Required CLI release asset was not found: ${absolutePath}`);
+    }
+    const checksum = `${filename}.sha256`;
+    const checksumPath = path.join(assetsDir, checksum);
+    if (!fs.existsSync(checksumPath)) {
+      throw new Error(`Required CLI checksum was not found: ${checksumPath}`);
+    }
+    const entry = {
+      filename,
+      url: `${releaseBase}/${filename}`,
+      sha256Url: `${releaseBase}/${checksum}`,
+    };
+    const checksumSignature = `${checksum}.sig`;
+    if (process.argv.includes('--require-signatures')) {
+      for (const sidecar of [checksumSignature, `${filename}.sig`]) {
+        if (!fs.statSync(path.join(assetsDir, sidecar), { throwIfNoEntry: false })?.size) {
+          throw new Error(`Missing CLI signature: ${sidecar}`);
+        }
+      }
+    }
+    if (fs.existsSync(path.join(assetsDir, checksumSignature))) {
+      entry.sha256SigUrl = `${releaseBase}/${checksumSignature}`;
+    }
+    // Signature is optional: forks build without the release key. A checksum
+    // proves only that the transfer was intact, since whoever serves the archive
+    // serves the checksum too; the signature is what a mirror cannot forge.
+    const signature = `${filename}.sig`;
+    if (fs.existsSync(path.join(assetsDir, signature))) {
+      entry.sigUrl = `${releaseBase}/${signature}`;
+    }
+    return entry;
+  }
 
-// GitHub rewrites characters outside this set when it stores a release asset
-// (`+` becomes `.`, spaces become `.`), which would silently turn every URL in
-// this manifest into a 404. Fail at generation time instead.
-const GITHUB_SAFE_ASSET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-
-function asset(filename) {
-  if (!GITHUB_SAFE_ASSET_NAME.test(filename)) {
-    throw new Error(
-      `Release asset name is not preserved verbatim by GitHub: ${filename}. ` +
-        'Use only alphanumerics, dot, dash and underscore (strip SemVer build metadata).'
-    );
-  }
-  const absolutePath = path.join(assetsDir, filename);
-  if (!fs.existsSync(absolutePath)) {
-    throw new Error(`Required CLI release asset was not found: ${absolutePath}`);
-  }
-  const checksum = `${filename}.sha256`;
-  const checksumPath = path.join(assetsDir, checksum);
-  if (!fs.existsSync(checksumPath)) {
-    throw new Error(`Required CLI checksum was not found: ${checksumPath}`);
-  }
-  const entry = {
-    filename,
-    url: `${releaseBase}/${filename}`,
-    sha256Url: `${releaseBase}/${checksum}`,
+  // Linux clients have always requested a separate manifest.
+  const platforms = releasePlatforms.filter(({ os }) => (os === 'linux') === linux);
+  const manifest = {
+    schemaVersion: 1,
+    version,
+    tag,
+    platforms: Object.fromEntries(
+      platforms.map((platform) => [
+        platform.key,
+        { target: platform.target, cli: asset(releaseFiles(version, platform).cli) },
+      ])
+    ),
   };
-  const checksumSignature = `${checksum}.sig`;
-  if (fs.existsSync(path.join(assetsDir, checksumSignature))) {
-    entry.sha256SigUrl = `${releaseBase}/${checksumSignature}`;
-  }
-  // Signature is optional: forks build without the release key. A checksum
-  // proves only that the transfer was intact, since whoever serves the archive
-  // serves the checksum too; the signature is what a mirror cannot forge.
-  const signature = `${filename}.sig`;
-  if (fs.existsSync(path.join(assetsDir, signature))) {
-    entry.sigUrl = `${releaseBase}/${signature}`;
-  }
-  return entry;
+
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  fs.writeFileSync(out, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  console.log(`Generated CLI binaries manifest: ${out}`);
 }
 
-const manifest = {
-  schemaVersion: 1,
-  version,
-  tag,
-  platforms: Object.fromEntries(
-    platforms.map(({ key, target, ext }) => [
-      key,
-      {
-        target,
-        cli: asset(`openbitfun-cli-${version}-${target}${ext}`),
-      },
-    ])
-  ),
-};
-
-fs.mkdirSync(path.dirname(out), { recursive: true });
-fs.writeFileSync(out, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-console.log(`Generated CLI binaries manifest: ${out}`);
+if (fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  writeCliManifest({ linux: false });
+}

@@ -168,7 +168,7 @@ export function CompactChatSurface(props: {
         testID="compact-chat-header"
         desktop={props.nativeWindow && !hasWindowsTitleBar() ? { windowDrag: true } : undefined}
         style={{
-          height: layout.topBarHeight,
+          minHeight: layout.topBarHeight,
           flexShrink: 0,
           flexDirection: "row",
           alignItems: "center",

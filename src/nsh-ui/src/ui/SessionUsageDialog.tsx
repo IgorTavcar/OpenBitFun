@@ -4,7 +4,7 @@ import { invokeCommand, type InvokeCommandOptions } from "../bridge";
 import { formatCount, formatPercent } from "../format";
 import { isCommandUnavailable } from "../hostCommands";
 import { localizeHostError, tr } from "../i18n";
-import { layout, space, textStyle } from "../theme";
+import { layout, lineBoxHeight, space, textStyle } from "../theme";
 import { ModalDialog } from "./overlays";
 import { ConfigRow, ConfigSection, InlineBanner } from "./primitives";
 
@@ -101,6 +101,8 @@ function tokenSummary(tokens: TokenCounts): string {
 }
 
 export function SessionUsageDialog() {
+  const modelRowHeight = () => Math.max(layout.touchTarget,
+    lineBoxHeight(textStyle("label").lineHeight!) + lineBoxHeight(textStyle("caption").lineHeight!));
   const close = () => dialog.set(null);
   cleanup(close);
   effect(() => {
@@ -134,9 +136,9 @@ export function SessionUsageDialog() {
         </If>
         <If when={Boolean(dialog()?.models?.length)}>
           <ConfigSection title={tr("settings.usage.byModel")} flush>
-            <List<ModelUsage> each={dialog()?.models ?? []} keyExtractor={row => row.modelId} estimatedItemSize={layout.touchTarget}
-              style={{ height: Math.min(dialog()?.models?.length ?? 0, 5) * layout.touchTarget }}>
-              {model => <View style={{ height: layout.touchTarget, justifyContent: "center", paddingHorizontal: space.md }}>
+            <List<ModelUsage> each={dialog()?.models ?? []} keyExtractor={row => row.modelId} estimatedItemSize={modelRowHeight()}
+              style={{ height: Math.min(dialog()?.models?.length ?? 0, 5) * modelRowHeight() }}>
+              {model => <View style={{ minHeight: modelRowHeight(), justifyContent: "center", paddingHorizontal: space.md }}>
                 <Text style={{ ...textStyle("label"), numberOfLines: 1, textOverflow: "ellipsis" }}>{model().modelId}</Text>
                 <Text style={textStyle("caption", { tabular: true })}>{tr("settings.usage.summaryRequestsTokens", {
                   requests: countLabel(model().callCount), tokens: countLabel(model().totalTokens),

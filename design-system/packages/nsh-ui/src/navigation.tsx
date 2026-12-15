@@ -1,7 +1,7 @@
 import { cleanup, computed, PanResponder, reduceMotion, signal, View, type JSX, type Point, type StyleProp, type TextStyle, type ViewProps, type ViewRef, type ViewStyle } from "nsh";
 import { ResizablePanel, ResizablePanelGroup, Tab, Tabs, Toolbar as NativeToolbar,
   ToolbarGroup as NativeToolbarGroup, ToolbarSeparator as NativeToolbarSeparator } from "nsh/base";
-import { focusPaint, sizeToken, space, TextLabel, token, useAppearance, type UiAppearance } from "./appearance";
+import { focusPaint, lineBoxHeight, sizeToken, space, TextLabel, token, useAppearance, type UiAppearance } from "./appearance";
 import { NumberBadge, ScrollArea } from "./content";
 import { IconButton } from "./controls";
 import { ControlBackground } from "./fieldSurface";
@@ -72,7 +72,7 @@ export function NavigationItem(props: {
     onMouseLeave={props.onHover ? () => props.onHover?.(false) : undefined}
     onContextMenu={props.onContextMenu}
     style={[{
-      ...row(), height: props.height ?? (search() ? navigationSize("itemHeight") + space(1) : navigationSize("itemHeight")),
+      ...row(), minHeight: props.height ?? (search() ? navigationSize("itemHeight") + space(1) : navigationSize("itemHeight")),
       borderRadius: radius(),
       borderCurve: "continuous", backgroundColor: props.surfaceHeight ? "transparent" : resting(),
       paddingLeft: navigationSize("itemPaddingInline") + (props.indent ?? 0), paddingRight: navigationSize("itemPaddingInline"),
@@ -89,7 +89,7 @@ export function NavigationItem(props: {
       disabled={disabled()} tooltip={props.tooltip} onPress={disabled() ? undefined : props.onPress}
       onLongPress={props.onLongPress}
       focusVisibleStyle={{ outlineWidth: 2, outlineColor: token("color.focus.ring"), outlineOffset: -1 }}
-      style={{ ...row(), height: "100%", flex: 1, borderRadius: radius(),
+      style={{ ...row(), alignSelf: "stretch", flex: 1, borderRadius: radius(),
         cursor: disabled() ? "default" : search() ? "text" : "pointer", userSelect: "none" }}>
       <If when={props.leading != null}>
         <View style={{ width: size(), height: size(), alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
@@ -209,6 +209,12 @@ export function DocumentTabs(props: {
   shape?: "pill" | "row";
 }) {
   const size = () => sizeToken("control.tabGroup.itemHeightSm");
+  const labelSize = () => {
+    const base = sizeToken("type.label.md.fontSize");
+    return useAppearance().scaleText?.(base) ?? base;
+  };
+  const labelLine = () => Math.round(labelSize() * sizeToken("type.label.md.lineHeight"));
+  const tabHeight = () => Math.max(size(), lineBoxHeight(labelLine()));
   const resolvedTabWidth = () => props.tabWidth ?? size() * 5;
   const inset = () => sizeToken("control.tabGroup.itemPaddingInlineSm");
   const actionSize = () => sizeToken("control.tabGroup.itemActionSize");
@@ -266,7 +272,7 @@ export function DocumentTabs(props: {
           } : undefined}
           style={{
             position: "relative", flexDirection: "row", alignItems: "center",
-            ...tabSizing(), height: size(),
+            ...tabSizing(), height: tabHeight(),
             borderRadius: tabRadius(), borderCurve: "continuous",
             backgroundColor: active() && !capsuleReady() ? tabFill(row(), true, activeAppearance()) : "transparent",
             flexShrink: 0,
@@ -287,7 +293,7 @@ export function DocumentTabs(props: {
                   {item().leading}
                 </View>
               </If>
-              <TextLabel testID={item().labelTestID} size={sizeToken("type.label.md.fontSize")}
+              <TextLabel testID={item().labelTestID} size={labelSize()} lineHeight={labelLine()}
                 tone={active() ? undefined : "secondary"} weight="500"
                 style={{
                   color: active() ? token("color.content.primary", activeAppearance()) : token("color.content.secondary"),
@@ -303,7 +309,7 @@ export function DocumentTabs(props: {
             </View>
           </Tab>
           <View style={{
-            position: "absolute", top: (size() - actionSize()) / 2, right: actionInset(),
+            position: "absolute", top: (tabHeight() - actionSize()) / 2, right: actionInset(),
             width: actionSize(), height: actionSize(),
             alignItems: "center", justifyContent: "center",
             opacity: showClose() ? 1 : 0,
@@ -354,9 +360,14 @@ export function PillTabs(props: {
   style?: StyleProp<ViewStyle>;
 }) {
   const row = () => props.shape === "row";
-  const tabHeight = () => row() ? sizeToken("control.tabGroup.itemHeightSm") : props.size === "md" ? 34 : 26;
+  const tabHeight = () => Math.max(row() ? sizeToken("control.tabGroup.itemHeightSm") : props.size === "md" ? 34 : 26,
+    lineBoxHeight(labelLine()));
   const tabRadius = () => sizeToken(row() ? "radius.md" : "radius.pill");
-  const labelSize = () => sizeToken(row() || props.size === "md" ? "type.label.md.fontSize" : "type.label.sm.fontSize");
+  const labelSize = () => {
+    const base = sizeToken(row() || props.size === "md" ? "type.label.md.fontSize" : "type.label.sm.fontSize");
+    return useAppearance().scaleText?.(base) ?? base;
+  };
+  const labelLine = () => Math.round(labelSize() * sizeToken("type.label.md.lineHeight"));
   const activeAppearance = () => props.activeAppearance ?? useAppearance();
   return <View role={props.role ?? "tablist"} accessibilityLabel={props.label} style={[{
     position: "relative", flexDirection: "row", alignItems: "center",
@@ -403,11 +414,11 @@ export function PillTabs(props: {
       >
         <If when={Boolean(item().icon)}>{item().icon?.(active(), hovered())}</If>
         <If when={showLabel()}>
-          <TextLabel size={labelSize()} tone={active() ? undefined : "secondary"}
+          <TextLabel size={labelSize()} lineHeight={labelLine()} tone={active() ? undefined : "secondary"}
             weight="500"
             style={{
               color: active() ? token("color.content.primary", activeAppearance()) : token("color.content.secondary"),
-              numberOfLines: 1, textOverflow: "ellipsis", userSelect: "none",
+              minWidth: 0, flexShrink: 1, numberOfLines: 1, textOverflow: "ellipsis", userSelect: "none",
             }}>
             {item().label}
           </TextLabel>

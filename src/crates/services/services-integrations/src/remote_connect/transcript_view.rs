@@ -323,8 +323,15 @@ pub fn diff_stats_of(input: &serde_json::Value) -> Option<TranscriptDiffStats> {
         first_input_string(input, DIFF_OLD_TEXT_KEYS, false),
         first_input_string(input, DIFF_NEW_TEXT_KEYS, false),
     ) {
-        let units = old_text.encode_utf16().count() + new_text.encode_utf16().count();
-        if units > MAX_EXACT_DIFF_STATS_UNITS {
+        // UTF-8 byte length bounds the number of UTF-16 units from above.
+        // Only count when necessary, and stop as soon as the limit is exceeded.
+        if old_text.len() + new_text.len() > MAX_EXACT_DIFF_STATS_UNITS
+            && old_text
+                .encode_utf16()
+                .chain(new_text.encode_utf16())
+                .nth(MAX_EXACT_DIFF_STATS_UNITS)
+                .is_some()
+        {
             let (old_count, new_count) = (count_lines(old_text), count_lines(new_text));
             return Some(TranscriptDiffStats {
                 added: new_count.saturating_sub(old_count),
@@ -333,22 +340,21 @@ pub fn diff_stats_of(input: &serde_json::Value) -> Option<TranscriptDiffStats> {
         }
         let mut remaining: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
-        let old_lines: Vec<&str> = old_text.split('\n').collect();
-        for line in &old_lines {
+        let mut removed = 0;
+        for line in old_text.split('\n') {
             *remaining.entry(line).or_default() += 1;
+            removed += 1;
         }
-        let new_lines: Vec<&str> = new_text.split('\n').collect();
-        let mut common = 0;
-        for line in &new_lines {
+        let mut added = 0;
+        for line in new_text.split('\n') {
             if let Some(count) = remaining.get_mut(line).filter(|count| **count > 0) {
                 *count -= 1;
-                common += 1;
+                removed -= 1;
+            } else {
+                added += 1;
             }
         }
-        return Some(TranscriptDiffStats {
-            added: new_lines.len() - common,
-            removed: old_lines.len() - common,
-        });
+        return Some(TranscriptDiffStats { added, removed });
     }
     first_input_string(input, WRITE_CONTENT_KEYS, true).map(|content| TranscriptDiffStats {
         added: count_lines(content),
@@ -1067,22 +1073,26 @@ fn transcript_turn_view(turn: RemoteChatHistoryTurn) -> TranscriptTurnView {
     // parent call is not in this turn has nowhere to be drawn and is dropped,
     // which is what remote clients always did.
     let mut items: Vec<TranscriptItemView> = Vec::new();
-    let mut subagent: Vec<(String, TranscriptItemView)> = Vec::new();
+    let mut children = std::collections::HashMap::<String, Vec<TranscriptItemView>>::new();
     for entry in ordered {
         if entry.is_subagent {
             if let Some(parent) = entry.parent_task_tool_id {
-                subagent.push((parent, entry.item));
+                children.entry(parent).or_default().push(entry.item);
             }
             continue;
         }
         items.push(entry.item);
     }
-    for (parent, child) in subagent {
-        if let Some(TranscriptItemView::Tool { tool, .. }) = items
-            .iter_mut()
-            .find(|item| matches!(item, TranscriptItemView::Tool { tool, .. } if tool.id == parent))
-        {
-            tool.subagent_items.push(child);
+    // Match each parent once, in transcript order. A duplicate id still gives
+    // its children to the first call, including children recorded before it.
+    for item in &mut items {
+        if children.is_empty() {
+            break;
+        }
+        if let TranscriptItemView::Tool { tool, .. } = item {
+            if let Some(nested) = children.remove(&tool.id) {
+                tool.subagent_items = nested;
+            }
         }
     }
 
@@ -1347,7 +1357,7 @@ fn last_settled_prefix(turns: &[TranscriptTurnView]) -> Option<&TranscriptTurnVi
 /// oldest first; `cursor` is what the client passed back from its last read.
 pub fn session_transcript_view(
     session_id: impl Into<String>,
-    turns: Vec<TranscriptTurnView>,
+    mut turns: Vec<TranscriptTurnView>,
     cursor: Option<&str>,
     has_earlier: bool,
 ) -> SessionTranscriptView {
@@ -1366,7 +1376,8 @@ pub fn session_transcript_view(
 
     match anchor {
         Some((position, kept_through_index)) => {
-            let after = turns[position + 1..].to_vec();
+            // Move the suffix, including its tool payloads and attachments.
+            let after = turns.split_off(position + 1);
             let next_cursor = last_settled_prefix(&after)
                 .map(cursor_for)
                 .or_else(|| cursor.map(ToOwned::to_owned));
@@ -1679,6 +1690,46 @@ mod tests {
     }
 
     #[test]
+    fn children_keep_order_and_match_the_first_parent_only() {
+        let mut turn = history_turn(0, false);
+        let round = &mut turn.rounds[0];
+        let mut duplicate = round.tool_items[0].clone();
+        duplicate.order_index = Some(4);
+        round.tool_items.push(duplicate);
+        for (parent, text, order) in [
+            ("tool-task", "early", 0),
+            ("missing", "orphan", 5),
+            ("tool-task", "late", 6),
+        ] {
+            round.text_items.push(RemoteChatHistoryTextItem {
+                id: text.into(),
+                content: text.into(),
+                is_subagent: true,
+                parent_task_tool_id: Some(parent.into()),
+                order_index: Some(order),
+            });
+        }
+        let view = build_transcript_view(vec![turn]);
+        let items = &view[0].items;
+        assert_eq!(items.len(), 4);
+        let TranscriptItemView::Tool { tool, .. } = &items[2] else {
+            panic!("parent")
+        };
+        let ids: Vec<_> = tool
+            .subagent_items
+            .iter()
+            .map(|child| match child {
+                TranscriptItemView::Text { id, .. } => id.as_str(),
+                _ => panic!("text child"),
+            })
+            .collect();
+        assert_eq!(ids, ["early", "text-sub", "late"]);
+        assert!(
+            matches!(&items[3], TranscriptItemView::Tool { tool, .. } if tool.subagent_items.is_empty())
+        );
+    }
+
+    #[test]
     fn view_wire_shape_is_camel_case_and_tagged() {
         let view = build_transcript_view(vec![history_turn(0, false)]);
         let json = serde_json::to_value(&view[0]).unwrap();
@@ -1733,7 +1784,9 @@ mod tests {
 
         // Turn 1 settles: the next read carries just that turn.
         let second = build_transcript_view(vec![history_turn(0, false), history_turn(1, false)]);
+        let payload = second[1].items.as_ptr();
         let delta = session_transcript_view("s", second, Some(&cursor), false);
+        assert_eq!(delta.turns[0].items.as_ptr(), payload);
         assert_eq!(delta.mode, "after");
         assert_eq!(delta.kept_through_index, Some(0));
         assert_eq!(delta.turns.len(), 1);
@@ -2178,6 +2231,17 @@ mod tests {
         );
         assert_eq!(
             stats(serde_json::json!({ "old_text": "same", "new_text": "same" })),
+            Some((0, 0))
+        );
+        // Multi-byte inputs at the UTF-16 limit still use exact counts.
+        let old = "中".repeat(50_000);
+        let new = "🌱".repeat(25_000);
+        assert_eq!(
+            stats(serde_json::json!({ "old_text": old, "new_text": new })),
+            Some((1, 1))
+        );
+        assert_eq!(
+            stats(serde_json::json!({ "old_text": old, "new_text": new + "x" })),
             Some((0, 0))
         );
         // Over 100k UTF-16 units: line counts only.

@@ -30,6 +30,12 @@ for (const workflow of [
 ]) {
   const content = read(workflow);
   assert.match(content, /oven-sh\/setup-bun@v2/);
+  if (content.includes('build-shared-ui.mjs')) {
+    const shared = read('scripts/ci/build-shared-ui.mjs');
+    assert.match(shared, /extension-host/);
+    assert.match(shared, /buildDesktopWebUiAsync/);
+    continue;
+  }
   assert.match(content, /plugin Host resources/);
   assert.match(content, /plugin-host:prepare|extension-host/);
   assert.match(content, /build-cli-web-ui\.mjs/);
@@ -46,14 +52,20 @@ for (const workflow of [
 }
 
 const releaseWorkflow = read('.github/workflows/cli-package.yml');
-assert.match(releaseWorkflow, /primary_binary:\s*"openbitfun"/);
+assert.match(read('scripts/cli/notify-homebrew.sh'), /primary_binary:\s*"openbitfun"/);
 assert.doesNotMatch(releaseWorkflow, /deprecated_binary|deprecated:\s*true/);
 assert.match(releaseWorkflow, /post-publication/i);
 assert.doesNotMatch(releaseWorkflow, /Homebrew release gate/i);
-assert.match(releaseWorkflow, /generate-cli-binaries-manifest\.mjs/);
+assert.match(releaseWorkflow, /scripts\/cli\/prepare-release\.sh/);
+assert.match(releaseWorkflow, /scripts\/cli\/verify-release\.sh/);
 assert.match(releaseWorkflow, /cli-binaries-v1\.json/);
-assert.match(releaseWorkflow, /openbitfun-cli-\*\.zip\.sig/);
-assert.match(releaseWorkflow, /openbitfun-cli-\*\.zip\.sha256\.sig/);
+assert.match(releaseWorkflow, /linux-binaries-v1\.json/);
+assert.match(releaseWorkflow, /cli-release-assets\/OpenBitFun-CLI-\*/);
+assert.match(releaseWorkflow, /generate-release-downloads\.mjs/);
 
 const desktopReleaseWorkflow = read('.github/workflows/desktop-package.yml');
-assert.match(desktopReleaseWorkflow, /gh workflow run cli-package\.yml/);
+assert.match(desktopReleaseWorkflow, /uses: \.\/\.github\/workflows\/cli-package\.yml/);
+assert.doesNotMatch(desktopReleaseWorkflow, /gh workflow run cli-package\.yml/);
+assert.doesNotMatch(releaseWorkflow, /^  release:/m);
+assert.match(releaseWorkflow, /scripts\/set-build-version\.mjs/);
+assert.match(releaseWorkflow, /inputs\.prebuilt_web_ui_artifact/);

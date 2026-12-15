@@ -318,6 +318,10 @@ fn resolve_pipeline_invocation(
 
     // Hooks and permission rules operate on canonical fields, while history
     // retains the model's wire input for replay and diagnostics.
+    crate::agentic::tools::product_runtime::strip_activity_label(
+        &invocation.wire_tool_name,
+        &mut invocation.effective_arguments,
+    );
     if invocation.effective_tool_name == "Skill" {
         use crate::agentic::tools::implementations::SkillTool;
         let name = SkillTool::requested_skill(&invocation.effective_arguments).map(str::to_owned);
@@ -5179,12 +5183,16 @@ mod tests {
             (parallel, json!({"Read": 2}), false),
             (fails_after_read, json!({"Read": 1}), true),
         ] {
+            let mut arguments = json!({ "code": code });
+            if code == parallel {
+                arguments["activity_label"] = json!("Comparing two files");
+            }
             let results = pipeline
                 .execute_tools(
                     vec![ToolCall {
                         tool_id: "outer-ptc".to_string(),
                         tool_name: openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME.to_string(),
-                        arguments: json!({ "code": code }),
+                        arguments,
                         ..ToolCall::default()
                     }],
                     context.clone(),
@@ -6837,6 +6845,32 @@ mod tests {
             .expect("permission audit lock")
             .iter()
             .any(|record| matches!(record.event, PermissionAuditEvent::Cancelled { .. })));
+    }
+
+    #[test]
+    fn activity_label_stays_on_the_wire_but_out_of_execution_and_permissions() {
+        let context = test_tool_execution_context();
+        for (name, original) in [
+            ("ExecCommand", json!({"cmd": "cargo test"})),
+            ("RunCode", json!({"code": "return 42"})),
+            (
+                "Write",
+                json!({"payload":"+++ a.json\n{\"activity_label\": \"file content\"}"}),
+            ),
+            ("mcp__docs__search", json!({"query":"sign-in"})),
+        ] {
+            let mut call = test_tool_call("activity", name);
+            call.arguments = original.clone();
+            call.arguments["activity_label"] = json!("Checking sign-in");
+            let (invocation, error) = resolve_pipeline_invocation(&call, &context);
+            assert!(error.is_none());
+            assert_eq!(invocation.wire_arguments, call.arguments);
+            if name.starts_with("mcp__") {
+                assert_eq!(invocation.effective_arguments, call.arguments);
+            } else {
+                assert_eq!(invocation.effective_arguments, original);
+            }
+        }
     }
 
     #[test]

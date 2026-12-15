@@ -131,12 +131,13 @@ export {
 
 /**
  * Routes. `openbitfun` (the conversation), `sessions` (one session),
- * `library` and `settings` are the destinations of the shell; `files` / `git` /
+ * `overview`, `task-board`, `library` and `settings` are shell destinations.
+ * `files` / `git` /
  * `terminal` / `browser` are the workspace tools; `all-sessions` is the phone's
  * session list (on a wide window the sidebar lists sessions, so it resolves to
  * `sessions`). The older ids stay valid as aliases (`navigateScene` resolves
- * them): `home` is OpenBitFun, the five studio ids are Library tabs, `device`
- * and `devices` are the session list.
+ * them). `home` is OpenBitFun, `routines` opens scheduled work, the resource
+ * ids open Library tabs, and `device` and `devices` open the session list.
  */
 export type SceneId =
   | "openbitfun"
@@ -230,9 +231,9 @@ export function closeSceneTab(scene: SceneId): void {
   }
 }
 
-/** The Library's tabs (visual spec §4.8). */
-export type LibraryTab = "assistants" | "agents" | "skills" | "spaces" | "routines";
-export const LIBRARY_TABS: ReadonlyArray<LibraryTab> = ["assistants", "agents", "skills", "spaces", "routines"];
+/** Reusable resources on the device. Scheduled work has its own route. */
+export const LIBRARY_TABS = ["assistants", "agents", "skills", "spaces"] as const;
+export type LibraryTab = typeof LIBRARY_TABS[number];
 export const libraryTab = signal<LibraryTab>("assistants");
 
 /**
@@ -254,7 +255,8 @@ function sessionListScene(): SceneId {
 
 /**
  * Resolves the older scene ids onto the current routes: `home` is the
- * OpenBitFun conversation, the five studio ids open that Library tab, and
+ * OpenBitFun conversation, `routines` opens the shared schedule, the resource
+ * ids open Library tabs, and
  * `devices`, `device` and `all-sessions` open the session tree (the phone's
  * session list, the desktop's sidebar).
  */
@@ -269,9 +271,10 @@ export function resolveSceneAlias(scene: SceneId): SceneId {
     case "agents":
     case "skills":
     case "spaces":
-    case "routines":
       libraryTab.set(scene);
       return "library";
+    case "routines":
+      return "task-board";
     case "devices":
     case "device":
     case "all-sessions":

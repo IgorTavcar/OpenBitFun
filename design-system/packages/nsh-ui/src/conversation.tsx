@@ -185,7 +185,6 @@ export function TurnNotice(props: {
                     />
                   }
                   style={{
-                    height: sizeToken("control.button.xsHeight"),
                     paddingHorizontal: compactGap(),
                     borderRadius: sizeToken("radius.sm"),
                     borderWidth: 0,

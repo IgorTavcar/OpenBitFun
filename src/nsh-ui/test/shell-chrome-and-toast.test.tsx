@@ -631,8 +631,15 @@ for (const action of ["archive", "delete"] as const) {
   });
 }
 
-test("desktop workbench tabs keep sessions, Home, and the task board reachable from the caption", async () => {
+test("desktop workbench tabs keep sessions, Home, and Routines reachable from the caption", async () => {
   const backend = createBackend();
+  const invoke = backend.handlers["openbitfun.invoke"];
+  backend.handlers["openbitfun.invoke"] = data => {
+    const { action, request } = data as { action: string; request?: unknown };
+    if (action !== "list_cron_jobs" && action !== "preview_cron_occurrences") return invoke(data);
+    backend.calls.push({ action, request, raw: false });
+    return { ok: true, value: action === "list_cron_jobs" ? [] : { jobs: [] }, transport: "dev" };
+  };
   const app = await open("./fixtures/windowsCaptionApp.tsx", {
     platform: "windows", width: 1440, height: 900, host: { handlers: backend.handlers },
   });
@@ -664,6 +671,7 @@ test("desktop workbench tabs keep sessions, Home, and the task board reachable f
 
   await app.press("nav-task-board");
   await app.waitFor("routines-new");
+  await app.waitFor("No routines yet");
   await app.waitUntil(() => backend.calls.some(call => call.action === "list_cron_jobs"));
   await app.press("routines-cal-next");
   await app.press("routines-cal-today");

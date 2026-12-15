@@ -5,6 +5,7 @@ import {
   Clipboard,
   computed,
   effect,
+  fontScale,
   horizontalSizeClass,
   platform,
   safeArea,
@@ -517,6 +518,7 @@ import {
   resolvedAppearanceId,
   resolvedScheme,
   space,
+  lineBoxHeight,
   textLineHeight,
   textSize,
   textStyle,
@@ -773,9 +775,9 @@ export const SETTINGS_PAGE_GROUPS: readonly SettingsPageGroup[] = [
         icon: "palette",
         keywords: [
           "theme", "font", "size", "dark", "light", "content", "width",
-          "sidebar", "navigation", "pin", "pinned", "overview", "task board",
+          "sidebar", "navigation", "pin", "pinned", "overview", "task board", "routines", "scheduled tasks",
           "外观", "主题", "配色", "字体", "字号", "深色", "暗黑", "浅色", "亮色", "内容宽度", "宽度",
-          "侧边栏", "导航", "导航栏", "固定", "排序", "首页", "任务看板",
+          "侧边栏", "导航", "导航栏", "固定", "排序", "首页", "任务看板", "定时任务", "排程任務",
         ],
         anchors: [
           { id: "sidebar-navigation", labelKey: "settings.appearance.sidebarTitle" },
@@ -2101,13 +2103,15 @@ function SettingsNumberStepper(props: {
   const fontSize = (): number => (compactLayout() ? Math.max(16, textSize(14)) : textSize(13));
   const valueStyle = () => ({
     ...textStyle("label", { color: palette().text, tabular: true }),
+    lineHeight: Math.round(fontSize() * 1.4),
     fontWeight: "600" as const,
   });
   const unit = (): string => props.unit ?? "";
   /** The typed value's own width (at least three digits, so it stays easy to click). */
   const inputWidth = (): number => {
     const shown = props.text || props.placeholder || "";
-    return Math.max(approxTextWidth(shown, fontSize()), approxTextWidth("000", fontSize())) + space.xs;
+    const size = fontSize() * fontScale();
+    return Math.max(approxTextWidth(shown, size), approxTextWidth("000", size)) + space.xs;
   };
   return (
     <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: space.sm,
@@ -2120,7 +2124,8 @@ function SettingsNumberStepper(props: {
           flex: props.fill ? 1 : undefined,
           minWidth: 0,
           maxWidth: "100%",
-          height: compactLayout() ? layout.touchTarget : controlHeight.sm,
+          height: Math.max(compactLayout() ? layout.touchTarget : controlHeight.sm,
+            lineBoxHeight(valueStyle().lineHeight) + 2 * (space.hair + 1)),
           flexDirection: "row",
           alignItems: "center",
           padding: space.hair,
@@ -5584,7 +5589,7 @@ function ModelSection() {
                         style={{
                           flexShrink: 0,
                           minWidth: 18,
-                          height: 18,
+                          minHeight: 18,
                           paddingHorizontal: 5,
                           borderRadius: radii.pill,
                           alignItems: "center",
@@ -5818,7 +5823,7 @@ function ModelSection() {
                   }}
                 />
                 {/* Keep the fields below the preview in place while the host resolves it. */}
-                <View style={{ height: previewLines * textLineHeight(previewTypography.size, previewTypography.lineHeight) }}>
+                <View style={{ minHeight: lineBoxHeight(previewLines * textLineHeight(previewTypography.size, previewTypography.lineHeight)) }}>
                   <If when={urlPreview()}>
                     {preview => (
                       <Text
@@ -9630,7 +9635,7 @@ function DeviceScopeChip() {
             flexDirection: "row",
             alignItems: "center",
             gap: space.xs,
-            height: controlHeight.sm,
+            minHeight: controlHeight.sm,
             paddingHorizontal: space.sm,
             minWidth: 0,
             maxWidth: "100%",

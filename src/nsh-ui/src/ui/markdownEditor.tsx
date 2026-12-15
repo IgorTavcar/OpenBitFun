@@ -16,6 +16,7 @@
 // Inline AI asks the document's device through `editorAiStore.ts`.
 
 import { PopupOverlay, PopupPresence, usePopupOpen } from "./popupPresence";
+import { Glyph } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { cleanup, Clipboard, computed, effect, keymap, openUrl, platform, Scroll, signal, Text, untracked, View, WebView, type JSX, type Point, type ViewRef, type WebViewRef } from "nsh";
 import {
   chain,
@@ -71,6 +72,7 @@ import {
 } from "../shortcutsStore";
 import {
   cjkTypography,
+  controlHeight,
   fontMono,
   fontSans,
   layout,
@@ -1383,26 +1385,30 @@ function editorStyles(compact: boolean, inset?: number): RichEditorStyles {
   return styles;
 }
 
+// Fixed artwork keeps italic bearings and code ligatures out of the font
+// shaping path. These buttons remain aligned with the native action icons.
+const formatGlyphs = {
+  bold: ["M6 4h7a4 4 0 0 1 0 8H6V4Z", "M6 12h8a4 4 0 0 1 0 8H6v-8Z"],
+  italic: ["M11 4h8M5 20h8M15 4 9 20"],
+  strike: ["M18 6c-1-2-3-3-6-3-3 0-5 1.5-5 4 0 1 .5 2 1.5 2.5M5.5 18c1 2 3.5 3 6.5 3 3.5 0 6-1.5 6-4 0-2.5-2.5-3.8-6-5M3 12h18"],
+  code: "code",
+} as const;
+
 function BubbleFormatButton(props: {
-  label: string;
+  mark: keyof typeof formatGlyphs;
   active: boolean;
-  accessibilityLabel: string;
-  mono?: boolean;
-  bold?: boolean;
-  italic?: boolean;
-  strike?: boolean;
   onPress: () => void;
 }) {
   return (
     <View
       role="button"
-      accessibilityLabel={props.accessibilityLabel}
+      accessibilityLabel={`doc-format-${props.mark}`}
       accessibilityState={{ selected: props.active }}
       onPress={props.onPress}
       style={{
-        minWidth: 26,
-        height: 24,
-        paddingHorizontal: space.xs,
+        width: controlHeight.xs + space.hair,
+        height: controlHeight.xs,
+        flexShrink: 0,
         borderRadius: radii.sm,
         borderCurve: "continuous",
         alignItems: "center",
@@ -1416,19 +1422,8 @@ function BubbleFormatButton(props: {
       activeStyle={tactileActiveStyle(0.96)}
       focusVisibleStyle={focusRingStyle()}
     >
-      <Text
-        style={{
-          fontFamily: props.mono ? fontMono() : fontSans(),
-          fontSize: textSize(typeScale.caption),
-          lineHeight: textLineHeight(typeScale.caption, 1.2),
-          fontWeight: props.bold ? "600" : "500",
-          fontStyle: props.italic ? "italic" : "normal",
-          textDecorationLine: props.strike ? "line-through" : "none",
-          color: props.active ? palette().accent : palette().text,
-        }}
-      >
-        {props.label}
-      </Text>
+      <Glyph paths={formatGlyphs[props.mark]} size={space.lg}
+        width={props.mark === "bold" ? 3 : 2} color={props.active ? palette().accent : palette().text} />
     </View>
   );
 }
@@ -2005,13 +2000,16 @@ function VisualEditorBody(props: { owner: MarkdownDocumentEditorProps }) {
         bubbleMenu={
           bubbleFade.present() ? (
             <View
+              testID="doc-selection-toolbar"
               accessibilityElementsHidden={!showBubble()}
               style={{
                 opacity: bubbleFade.opacity,
                 pointerEvents: showBubble() ? "auto" : "none",
                 flexDirection: "row",
+                flexWrap: "wrap",
+                maxWidth: width() || undefined,
                 alignItems: "center",
-                gap: 2,
+                gap: space.hair,
                 padding: space.xs,
                 borderRadius: radii.lg,
                 borderWidth: 1,
@@ -2022,31 +2020,23 @@ function VisualEditorBody(props: { owner: MarkdownDocumentEditorProps }) {
             >
               <If when={bubbleContent().selection}>
                 <BubbleFormatButton
-                  label="B"
-                  bold
+                  mark="bold"
                   active={activeBold()}
-                  accessibilityLabel="doc-format-bold"
                   onPress={() => toggleMark("bold")}
                 />
                 <BubbleFormatButton
-                  label="I"
-                  italic
+                  mark="italic"
                   active={activeItalic()}
-                  accessibilityLabel="doc-format-italic"
                   onPress={() => toggleMark("italic")}
                 />
                 <BubbleFormatButton
-                  label="S"
-                  strike
+                  mark="strike"
                   active={activeStrike()}
-                  accessibilityLabel="doc-format-strike"
                   onPress={() => toggleMark("strike")}
                 />
                 <BubbleFormatButton
-                  label="<>"
-                  mono
+                  mark="code"
                   active={activeCode()}
-                  accessibilityLabel="doc-format-code"
                   onPress={() => toggleMark("code")}
                 />
               </If>

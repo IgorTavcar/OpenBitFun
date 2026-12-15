@@ -535,7 +535,7 @@ function MiniAppWindowView(props: {
         accessibilityLabel="miniapp-window-titlebar"
         desktop={{ windowDrag: true }}
         style={{
-          height: 40,
+          minHeight: 40,
           flexDirection: "row",
           alignItems: "center",
           gap: space.sm,

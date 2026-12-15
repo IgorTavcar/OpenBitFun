@@ -59,7 +59,7 @@ export function GlobalSearchPanel(props: {
   open?: () => boolean;
   commands: (query: string) => SearchItem[];
   settings: (query: string) => SearchItem[];
-  capabilities: (query: string) => SearchItem[];
+  capabilities: (query: string, commands: readonly SearchItem[]) => SearchItem[];
   activate: (item: SearchItem) => void;
   icon: (item: SearchItem, fallback: IconName) => IconName;
   shortcut: string;
@@ -146,7 +146,7 @@ function GlobalSearchDialogContent(props: {
   open: () => boolean;
   commands: (query: string) => SearchItem[];
   settings: (query: string) => SearchItem[];
-  capabilities: (query: string) => SearchItem[];
+  capabilities: (query: string, commands: readonly SearchItem[]) => SearchItem[];
   activate: (item: SearchItem) => void;
   icon: (item: SearchItem, fallback: IconName) => IconName;
   shortcut: string;
@@ -175,7 +175,7 @@ function GlobalSearchDialogContent(props: {
     const commands = scope === "content" ? [] : props.commands(query);
     return [
       ...(overview ? frequentCommands.flatMap(id => commands.filter(item => item.id === id)) : commands),
-      ...(scope === "content" ? [] : props.capabilities(query)),
+      ...(scope === "content" ? [] : props.capabilities(query, commands)),
       ...(scope === "all" && !searchActionPrefix() ? [...props.settings(query), ...searchWorkspaceItems(query)] : []),
     ];
   });
@@ -342,7 +342,7 @@ function GlobalSearchDialogContent(props: {
             onClear={() => { edit(""); input?.focus(); }} clearTestID="global-search-clear"
             clearVariant="text" clearLabel={tr("common.clear")}
             trailing={<If when={searchBusy()}><Spinner size={13} color={palette().accent} /></If>}
-            style={{ flex: 1, height: controlHeight.sm }} />}
+            style={{ flex: 1 }} />}
           trailing={
             <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
               <If when={!compactLayout() && searchQuery().length === 0}><KbdHint keys={props.shortcut} /></If>

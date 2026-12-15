@@ -1,14 +1,13 @@
 import { expect, open, test } from "nsh/test";
+import { formatDate } from "../src/format";
 import { dateKeyOf } from "../src/routinesStore";
 import { openSession, openSessionToolTab, openToolScene, showDevices, createBackend, type BackendOptions, selectTreeWorkspace, fleetDeviceRow, fleetObpHost } from "./support";
 
 const DESKTOP = { width: 1440, height: 900, platform: "macos" as const };
 
-/** Routines and Spaces are Library tabs (visual spec §4.8): open the Library, then the tab. */
-async function openLibraryTab(app: Awaited<ReturnType<typeof open>>, tab: "routines" | "spaces"): Promise<void> {
-  await app.waitFor("Library");
-  if (!app.shows(`library-tab-${tab}`)) await app.press("Library");
-  await app.press(`library-tab-${tab}`);
+async function openSpaces(app: Awaited<ReturnType<typeof open>>): Promise<void> {
+  await app.press("nav-library");
+  await app.press("library-tab-spaces");
 }
 
 interface WorkbenchFixtures {
@@ -225,12 +224,18 @@ function createWorkbenchBackend(
                 const sched = (job.schedule ?? {}) as Record<string, unknown>;
                 const every = Number(sched.everyMs ?? 0);
                 const runs: number[] = [];
+                let truncated = false;
                 if (Number.isFinite(next) && every > 0) {
-                  for (let at = next; at <= toMs && runs.length < Number(payload.count ?? 96); at += every) {
-                    if (at >= fromMs) runs.push(at);
+                  for (let at = next; at <= toMs; at += every) {
+                    if (at < fromMs) continue;
+                    if (runs.length >= Number(payload.count ?? 96)) {
+                      truncated = true;
+                      break;
+                    }
+                    runs.push(at);
                   }
                 }
-                return { jobId: job.id, valid: true, occurrences: runs, truncated: false };
+                return { jobId: job.id, valid: true, occurrences: runs, truncated };
               });
         return { handled: true, value: { ...(draft ? { schedule: draft } : {}), jobs } };
       }
@@ -674,7 +679,77 @@ function createWorkbenchBackend(
   };
 }
 
-test("task board: status and search narrow the rows together and reset without refetching", async () => {
+test("routines: an empty device offers one create action without filters", async () => {
+  const backend = createWorkbenchBackend({}, { cronJobs: [] });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await app.press("nav-task-board");
+  await app.waitFor("No routines yet");
+  expect(app.shows("text:Run a check every morning, or a task once at a set time.")).toBe(true);
+  expect(app.shows("label:routines-new")).toBe(true);
+  expect(app.shows("label:routines-empty-action")).toBe(false);
+  expect(app.shows("label:routines-filter-all")).toBe(false);
+  expect(app.shows("library-tab-assistants")).toBe(false);
+});
+
+test("routines: cron expressions and intervals are legible in the same list", async () => {
+  const backend = createWorkbenchBackend({}, { cronJobs: [
+    { id: "cron-1", name: "Morning check", schedule: { kind: "cron", expr: "30 9 * * *" } },
+    { id: "cron-2", name: "Half-hourly", schedule: { kind: "every", everyMs: 30 * 60_000 } },
+  ] });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await app.press("nav-task-board");
+  await app.waitFor("Morning check");
+  expect(app.shows("text:30 9 * * *")).toBe(true);
+  expect(app.texts().some(text => text.includes("Cron:"))).toBe(false);
+  expect(app.shows("text:Every 30m")).toBe(true);
+});
+
+test("routines: an older host lists tasks without reporting an empty agenda", async () => {
+  const backend = createWorkbenchBackend({}, { cronPreviewMissing: true });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await app.press("nav-task-board");
+  await app.waitFor("Daily PR Triage");
+  await app.waitFor("routines-preview-unavailable");
+  expect(app.shows("No enabled runs due within the next 24 hours")).toBe(false);
+  await app.press("routines-cal-today");
+  await app.waitFor("routines-day-section >> label:routines-preview-unavailable");
+  expect(app.shows("No enabled routines projected on this date.")).toBe(false);
+});
+
+test("routines: switching devices targets the new runtime for the list, agenda and edits", async () => {
+  const backend = createWorkbenchBackend();
+  const host = fleetObpHost(backend, {
+    fleet: { protocol: 1, cursorState: {}, deviceId: "entry" },
+    navigator: {
+      revision: 1, full: true, removedDeviceIds: [],
+      devices: [
+        fleetDeviceRow("entry", "Entry desktop", [], { isClientDevice: true }),
+        fleetDeviceRow("peer", "Peer desktop", []),
+      ],
+    },
+  });
+  const app = await open("./fixtures/obpApp.tsx", { ...DESKTOP, host: { handlers: host.handlers } });
+  await app.press("nav-task-board");
+  await app.waitFor("routines-due-section >> text:Daily PR Triage");
+  await app.press("routines-cal-next");
+  await app.press("routines-filter-paused");
+  await app.press("library-scope-chip");
+  await app.press("library-scope-peer");
+  await app.waitFor("On Peer desktop");
+  await app.waitFor("routines-due-section >> text:Daily PR Triage");
+  expect(app.shows("routine-toggle-cron-1")).toBe(true);
+  expect(app.shows("task-board-clear-day")).toBe(false);
+  const calls = (command: string) => host.fleetCalls.filter(call => call.command === command);
+  expect(calls("list_cron_jobs").map(call => call.target)).toEqual(["entry", "peer"]);
+  expect(calls("preview_cron_occurrences").filter(call => call.target === "peer")).toHaveLength(2);
+  await app.press("routine-toggle-cron-1");
+  await app.waitUntil(() => calls("update_cron_job").length === 1);
+  expect(calls("update_cron_job")[0]).toMatchObject({
+    target: "peer", args: { request: { jobId: "cron-1", enabled: false } },
+  });
+});
+
+test("routines: status and search narrow the rows together and reset without refetching", async () => {
   const cronJobs = Array.from({ length: 5 }, (_, i) => ({
     id: `task-${i}`,
     name: `Daily ${i}`,
@@ -705,7 +780,7 @@ test("task board: status and search narrow the rows together and reset without r
   expect(backend.calls.filter(call => call.action === "list_cron_jobs")).toHaveLength(1);
 });
 
-test("task board: selecting a date keeps the number still and flipping months updates the hit targets", async () => {
+test("routines: selecting a date keeps the number still and flipping months updates the hit targets", async () => {
   const backend = createWorkbenchBackend({}, { cronJobs: [] });
   const app = await open("./fixtures/windowsCaptionApp.tsx", {
     ...DESKTOP, platform: "windows", height: 1300, host: { handlers: backend.handlers },
@@ -714,8 +789,8 @@ test("task board: selecting a date keeps the number still and flipping months up
   await app.waitFor("routines-cal-next");
   const now = new Date();
   const day = now.getDate() === 3 ? 4 : 3;
-  const key = (offset: number) => dateKeyOf(new Date(now.getFullYear(), now.getMonth() + offset, day));
-  const cell = (offset: number) => `label:routines-day-${key(offset)}`;
+  const date = (offset: number) => new Date(now.getFullYear(), now.getMonth() + offset, day);
+  const cell = (offset: number) => `label:routines-day-${dateKeyOf(date(offset))}`;
   const position = () => {
     const box = app.layout(`${cell(0)} >> text:${day}`)!;
     return [box.x, box.y];
@@ -727,48 +802,79 @@ test("task board: selecting a date keeps the number still and flipping months up
   await app.press("routines-cal-next");
   await app.press(cell(1));
   expect(app.accessibility(cell(1))?.selected).toBe(true);
-  expect(app.texts()).toContain(key(1));
+  expect(app.texts()).toContain(formatDate(date(1)));
   await app.press("routines-cal-prev");
   await app.press(cell(0));
-  expect(app.texts()).toContain(key(0));
+  expect(app.texts()).toContain(formatDate(date(0)));
   expect(position()).toEqual(before);
 });
 
 test("routines: month navigation and spillover days keep the agenda on the displayed month", async () => {
-  const backend = createWorkbenchBackend();
+  const backend = createWorkbenchBackend({}, { cronJobs: [{
+    id: "daily", name: "Daily PR Triage", enabled: true,
+    schedule: { kind: "every", everyMs: 86_400_000 }, state: { nextRunAtMs: Date.now() + 60_000 },
+  }] });
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
-  await openLibraryTab(app, "routines");
+  await app.press("nav-task-board");
   const previews = () => backend.calls.filter(call => call.action === "preview_cron_occurrences");
   await app.waitUntil(() => previews().length >= 2);
   const today = new Date();
   const nextMonth = new Date(today.getFullYear(), today.getMonth() + 1, 1);
   await app.press("routines-cal-next");
-  expect(app.texts()).toContain(dateKeyOf(nextMonth));
-  // The Library grid starts on Monday. A month starting then has only trailing spillover days.
+  expect(app.texts()).toContain(formatDate(nextMonth));
+  // The calendar starts on Monday. A month starting then has only trailing spillover days.
   const adjacent = nextMonth.getDay() === 1
     ? new Date(nextMonth.getFullYear(), nextMonth.getMonth() + 1, 1)
     : new Date(nextMonth.getFullYear(), nextMonth.getMonth(), 0);
   await app.press(`routines-day-${dateKeyOf(adjacent)}`);
-  expect(app.texts()).toContain(dateKeyOf(adjacent));
+  expect(app.texts()).toContain(formatDate(adjacent));
   const monthStart = new Date(adjacent.getFullYear(), adjacent.getMonth(), 1);
   expect(app.shows(`routines-day-${dateKeyOf(new Date(adjacent.getFullYear(), adjacent.getMonth(), 15))}`)).toBe(true);
   await app.waitUntil(() => previews().length >= 4);
   expect(previews().at(-1)?.request).toMatchObject({ fromMs: monthStart.getTime(), count: 96 });
   expect(previews()).toHaveLength(4);
   await app.press("routines-cal-today");
-  expect(app.texts()).toContain(dateKeyOf(today));
+  expect(app.texts()).toContain(formatDate(today));
+  expect(app.shows("routines-day-section >> text:Upcoming")).toBe(true);
+  await app.press("task-board-clear-day");
+  await app.waitFor("routines-due-section >> text:Daily PR Triage");
+  expect(app.shows("routines-day-section")).toBe(false);
+  expect(previews().filter(call => (call.request as { count: number }).count === 4)).toHaveLength(1);
+});
+
+test("routines: a capped month fetches the selected local day without resetting the upcoming list", async () => {
+  const today = new Date();
+  const inMonth = (day: number) => new Date(today.getFullYear(), today.getMonth(), day);
+  const backend = createWorkbenchBackend({}, { cronJobs: [{
+    id: "checks", name: "Frequent checks", enabled: true,
+    schedule: { kind: "every", everyMs: 5 * 60_000 }, state: { nextRunAtMs: inMonth(1).getTime() },
+  }] });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await app.press("nav-task-board");
+  await app.waitFor("Only some dates are marked. Select a day to check its schedule.");
+  const previews = () => backend.calls.filter(call => call.action === "preview_cron_occurrences");
+  expect(previews()).toHaveLength(2);
+  await app.press(`routines-day-${dateKeyOf(inMonth(25))}`);
+  await app.waitFor("routines-day-section >> text:Frequent checks");
+  expect(app.shows("Only the earliest runs are shown for some routines on this day.")).toBe(true);
+  expect(previews().at(-1)?.request).toMatchObject({
+    fromMs: inMonth(25).getTime(), toMs: inMonth(26).getTime() - 1,
+  });
+  await app.press("task-board-clear-day");
+  await app.waitFor("routines-due-section >> text:Frequent checks");
+  expect(previews()).toHaveLength(3);
 });
 
 test("routines: loads schedules, renders 24h & calendar, creates/edits/toggles/deletes, and reacts to cron://jobs-changed", async () => {
   const backend = createWorkbenchBackend({}, { cronReadyRejects: true });
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
 
-  await openLibraryTab(app, "routines");
+  await app.press("nav-task-board");
   await app.waitFor("Daily PR Triage");
 
   expect(backend.actions()).toContain("notify_cron_host_ready");
   expect(backend.actions()).toContain("list_cron_jobs");
-  expect(app.texts()).toContain("1 active");
+  expect(app.texts()).toContain("1 enabled");
   // Section headers are sentence case in the calm studio layout.
   expect(app.texts()).toContain("Due in the next 24 hours");
 
@@ -783,11 +889,9 @@ test("routines: loads schedules, renders 24h & calendar, creates/edits/toggles/d
   await app.press("label:routines-cal-next");
   await app.press("label:routines-cal-today");
   const today = new Date();
-  const y = today.getFullYear();
-  const m = String(today.getMonth() + 1).padStart(2, "0");
-  const targetDay = `${y}-${m}-15`;
-  await app.press(`label:routines-day-${targetDay}`);
-  await app.waitFor(targetDay);
+  const targetDay = new Date(today.getFullYear(), today.getMonth(), 15);
+  await app.press(`label:routines-day-${dateKeyOf(targetDay)}`);
+  await app.waitFor(formatDate(targetDay));
 
   // Create a new Cron routine inside ModalDialog with SelectDropdown
   await app.press("label:routines-new");
@@ -1095,7 +1199,7 @@ test("spaces: lists miniapps, inspects details/versions/source in ModalDialog, s
   const backend = createWorkbenchBackend();
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
 
-  await openLibraryTab(app, "spaces");
+  await openSpaces(app);
   await app.waitFor("Release Tracker");
   expect(app.texts()).toContain("Focus Pad");
   expect(app.texts().some(t => t.includes("1 active runner") && !t.includes("1 active runners"))).toBe(true);
@@ -1162,7 +1266,7 @@ test("spaces: follows miniapp catalogue events without the retired inline creato
   const backend = createWorkbenchBackend();
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
 
-  await openLibraryTab(app, "spaces");
+  await openSpaces(app);
   await app.waitFor("Release Tracker");
   expect(app.shows("label:space-running-space-board")).toBe(true);
   expect(app.shows("label:spaces-create-section")).toBe(false);
@@ -1403,7 +1507,11 @@ test("the assistant page manages scheduled sessions on the assistant workspace",
   await app.press("assistant-tab-sessions");
   await app.waitFor("Morning plan");
   await app.waitFor("No routines yet");
-  expect(backend.calls.find(call => call.action === "list_cron_jobs")?.request).toEqual({ workspaceId: assistant.id });
+  const reads = () => backend.calls.filter(call => call.action === "list_cron_jobs");
+  expect(reads()[0]?.request).toEqual({ workspaceId: assistant.id });
+  await app.host.send("openbitfun.event", { event: "account://records-applied", payload: { collection: "routines" } });
+  await app.waitUntil(() => reads().length === 2);
+  expect(reads()[1]?.request).toEqual({ workspaceId: assistant.id });
   expect(app.shows("Daily PR Triage")).toBe(false);
 
   await app.press("assistant-routines-new");
@@ -1439,7 +1547,7 @@ test("the assistant page manages scheduled sessions on the assistant workspace",
   await app.waitFor("No routines yet");
 
   await app.press("assistants-back");
-  await app.press("library-tab-routines");
+  await app.press("nav-task-board");
   await app.waitFor("Daily PR Triage");
   expect(app.shows("Daily planning")).toBe(false);
   expect(backend.calls.filter(call => call.action === "list_cron_jobs").at(-1)?.request).toEqual({});
@@ -1453,7 +1561,7 @@ test("routines: selecting an assistant workspace enforces Claw agent mode and re
     currentWorkspaceId: assistant.id,
   });
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
-  await openLibraryTab(app, "routines");
+  await app.press("nav-task-board");
   await app.waitFor("routines-new");
 
   await app.press("routines-new");
@@ -1533,7 +1641,7 @@ test("routines: a routine can run in an existing session of the active workspace
     sessions: [{ sessionId: "session-standup", sessionName: "Standup thread", messageCount: 3 }],
   });
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
-  await openLibraryTab(app, "routines");
+  await app.press("nav-task-board");
   await app.press("label:routines-new");
   await app.waitFor("label:routine-name-input");
   await app.type("label:routine-name-input", "Standup nudge");
@@ -1561,10 +1669,10 @@ test("studio polish: Routines, Spaces and Devices lay out at phone width with th
   const backend = createWorkbenchBackend();
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
 
-  // Routines: embedded inside Library, the calendar card stays in the unified 720px column at desktop and phone widths.
-  await openLibraryTab(app, "routines");
+  // The calendar moves below the same list when there is no room for a side panel.
+  await app.press("nav-task-board");
   await app.waitFor("Daily PR Triage");
-  expect(app.shows("label:routines-calendar-panel")).toBe(false);
+  expect(app.shows("label:routines-calendar-panel")).toBe(true);
   expect(app.shows("label:routines-calendar-card")).toBe(true);
   expect(app.shows("label:routines-cal-today")).toBe(true);
   await app.setViewport(390, 844);
@@ -1572,18 +1680,16 @@ test("studio polish: Routines, Spaces and Devices lay out at phone width with th
   expect(app.shows("label:routines-calendar-panel")).toBe(false);
   expect(app.shows("label:routines-calendar-card")).toBe(true);
   expect(app.shows("label:routine-toggle-cron-1")).toBe(true);
-  expect(app.enabled("label:routines-new")).toBe(true);
-  await app.press("label:routines-new");
+  expect(app.enabled("routines-new")).toBe(true);
+  await app.press("routines-new");
   await app.waitFor("label:routine-name-input");
   await app.press("Cancel");
   await app.waitFor("label:routine-name-input", { state: "gone" });
 
   // On a phone the row has three separate targets for inspecting, opening and managing the app.
-  await app.setViewport(1440, 900);
-  // The Library stays open across the resize; its tabs switch the scene.
+  await app.press("phone-tab-library");
   await app.press("library-tab-spaces");
   await app.waitFor("Release Tracker");
-  await app.setViewport(390, 844);
   await app.waitFor("label:space-open-space-board");
   const details = app.layout("id:space-details-space-board")!;
   const play = app.layout("label:space-open-space-board")!;
@@ -1598,7 +1704,6 @@ test("studio polish: Routines, Spaces and Devices lay out at phone width with th
 
   // Devices: the session list keeps its rows and its New workspace action at phone width
   // (the dispatch form is retired: OpenBitFun starts jobs).
-  await app.setViewport(390, 844);
   await showDevices(app);
   await app.waitFor("label:session-list-scene");
   expect(app.shows("sidebar-new-workspace")).toBe(true);
@@ -1607,7 +1712,7 @@ test("studio polish: Routines, Spaces and Devices lay out at phone width with th
 test("routines: the editor previews and validates through the host scheduler", async () => {
   const backend = createWorkbenchBackend({}, {});
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
-  await openLibraryTab(app, "routines");
+  await app.press("nav-task-board");
   await app.waitFor("Daily PR Triage");
   // The calendar and the due list are read from the host, not parsed here.
   await app.waitFor("Due in the next 24 hours");

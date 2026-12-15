@@ -8,7 +8,7 @@
 // created. A host without the command gets the "update the host" sentence; a
 // remote workspace gets the host's own refusal, never a local fallback.
 
-import { signal } from "nsh";
+import { computed, signal } from "nsh";
 import { fleetActive, invokeCommand } from "./bridge";
 import { localizeHostError, tr, type MessageKey } from "./i18n";
 import { isMissingCommand } from "./settingsMutations";
@@ -159,19 +159,23 @@ export function isReviewCommand(text: string): boolean {
   return /^\/(review|deepreview|deep[-_]review)(\s|$)/i.test(text.trim());
 }
 
-/** The scope the host is asked for: the included paths, or `[]` for every change. */
-export function reviewScopePaths(): string[] {
-  const excluded = new Set(reviewExcluded());
-  if (excluded.size === 0) return [];
-  return reviewAllFiles()
-    .map(file => file.path)
-    .filter(path => !excluded.has(path));
-}
+export const reviewExcludedPaths = computed(() => new Set(reviewExcluded()));
 
-export function reviewSelectedCount(): number {
-  const excluded = new Set(reviewExcluded());
-  return reviewAllFiles().filter(file => !excluded.has(file.path)).length;
-}
+/** The scope the host is asked for: the included paths, or `[]` for every change. */
+export const reviewScopePaths = computed(() => {
+  const excluded = reviewExcludedPaths();
+  const paths: string[] = [];
+  if (excluded.size) {
+    for (const file of reviewAllFiles()) {
+      if (!excluded.has(file.path)) paths.push(file.path);
+    }
+  }
+  return paths;
+});
+
+export const reviewSelectedCount = computed(() =>
+  reviewExcludedPaths().size ? reviewScopePaths().length : reviewAllFiles().length,
+);
 
 function scopeRequest(target: ReviewTarget) {
   return {

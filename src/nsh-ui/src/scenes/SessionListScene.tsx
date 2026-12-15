@@ -26,7 +26,7 @@ function SearchEntry(): JSX.Element {
       activeStyle={tactileActiveStyle(0.985)}
       focusVisibleStyle={focusRingStyle()}
       style={{
-        height: layout.touchTarget,
+        minHeight: layout.touchTarget,
         paddingHorizontal: space.md,
         borderRadius: radii.md,
         borderCurve: "continuous",

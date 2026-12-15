@@ -16,10 +16,12 @@ import {
   controlHeight,
   fontMono,
   layout,
+  lineBoxHeight,
   motionTiming,
   palette,
   radii,
   space,
+  textLineHeight,
   textSize,
   textStyle,
   touchSlop,
@@ -334,7 +336,7 @@ function CodeField(outer: { p: SignInViewProps; onSubmit: () => void }) {
   return (
     <View
       style={{
-        height: CODE_FIELD_HEIGHT,
+        height: Math.max(CODE_FIELD_HEIGHT, lineBoxHeight(textLineHeight(CODE_TEXT_SIZE, 1.3)) + space.hair),
         paddingHorizontal: space.lg,
         flexDirection: "row",
         alignItems: "center",
@@ -378,6 +380,7 @@ function CodeField(outer: { p: SignInViewProps; onSubmit: () => void }) {
           caretColor: palette().accent,
           fontFamily: fontMono(),
           fontSize: compactLayout() ? Math.max(16, textSize(CODE_TEXT_SIZE)) : textSize(CODE_TEXT_SIZE),
+          lineHeight: textLineHeight(CODE_TEXT_SIZE, 1.3),
           fontWeight: "500",
           letterSpacing: CODE_TRACKING,
         }}
@@ -440,7 +443,7 @@ function BrowserStep(outer: { p: SignInViewProps }) {
         {code => (
           <View
             style={{
-              height: CODE_FIELD_HEIGHT,
+              minHeight: CODE_FIELD_HEIGHT,
               paddingHorizontal: space.lg,
               flexDirection: "row",
               alignItems: "center",

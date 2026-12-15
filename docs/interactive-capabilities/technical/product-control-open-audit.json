@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
-  "catalogDigest": "b50b22bdf59bb016ff0052eaa04a8effd65bb39018780438fa5fdb40624e922b",
+  "catalogDigest": "7c73c1192a112c6107053cc4babdcc6099d0197505f9f3af4c96843fbc493156",
   "count": 150,
   "reasonCounts": {
     "externalAuth": 3,
@@ -1149,11 +1149,11 @@
     {
       "capabilityId": "feature.tasks-automation",
       "itemId": "board-views",
-      "titleZh": "在计划概览、待执行任务、日历与已暂停/无后续执行列表间清晰管理",
-      "titleEn": "Track work across Plan Overview, Scheduled Tasks, Calendar, and Inactive sections",
+      "titleZh": "按状态筛选定时任务并查看接下来的安排",
+      "titleEn": "Filter routines by status and check upcoming runs",
       "reasonCode": "unstructuredInteraction",
-      "reasonZh": "「在计划概览、待执行任务、日历与已暂停/无后续执行列表间清晰管理」结合实时倒计时徽章、月历点选与列表分区浏览；智能体会为你直接打开「任务看板」界面。",
-      "reasonEn": "\"Track work across Plan Overview, Scheduled Tasks, Calendar, and Inactive sections\" combines live due-time badges, interactive month-day selection, and grouped sections; the Agent opens the Task Board scene directly for you.",
+      "reasonZh": "「按状态筛选定时任务并查看接下来的安排」需要你在列表中选择筛选条件。智能体会打开「定时任务」，默认展示未来 24 小时的安排。",
+      "reasonEn": "“Filter routines by status and check upcoming runs” opens Routines so you can select a status and review tasks due in the next 24 hours.",
       "presentationTarget": {
         "kind": "action",
         "actionId": "surface.todos.open"
@@ -1168,8 +1168,8 @@
       "titleZh": "在月度日历上点选日期，直观预览下一次与未来排期分布",
       "titleEn": "Click any date on the calendar to preview next and future run occurrences",
       "reasonCode": "unstructuredInteraction",
-      "reasonZh": "「在月度日历上点选日期，直观预览下一次与未来排期分布」用于交互式切换月份与点选具体日期查看当天排期明细；智能体会为你打开任务看板日历视图。",
-      "reasonEn": "\"Click any date on the calendar to preview next and future run occurrences\" lets you flip through months and click individual days to inspect scheduled runs; the Agent opens the Task Board calendar for you.",
+      "reasonZh": "「在月度日历上点选日期，直观预览下一次与未来排期分布」需要你在月历中选择具体日期。智能体会打开「定时任务」，由你查看当天的运行时间。",
+      "reasonEn": "“Click any date on the calendar to preview next and future run occurrences” opens the calendar in Routines. Select a month and day to see the runs scheduled for that date.",
       "presentationTarget": {
         "kind": "action",
         "actionId": "surface.todos.open"
@@ -1181,11 +1181,11 @@
     {
       "capabilityId": "feature.tasks-automation",
       "itemId": "agent-workspace",
-      "titleZh": "为每项任务指定工作区、智能体角色、模型及目标会话方式",
-      "titleEn": "Configure the workspace, agent role, model, and session target per job",
+      "titleZh": "为任务指定工作区、智能体模式和目标会话",
+      "titleEn": "Choose the workspace, agent mode, and session for a routine",
       "reasonCode": "unstructuredInteraction",
-      "reasonZh": "「为每项任务指定工作区、智能体角色、模型及目标会话方式」需要在编辑器中联动选择当前可用工作区、智能体模式与会话目标；智能体会打开任务编辑入口供你配置。",
-      "reasonEn": "\"Configure the workspace, agent role, model, and session target per job\" links live workspace, agent-mode, and target-session selectors in the Todo editor; the Agent opens the task surface so you can configure them.",
+      "reasonZh": "「为任务指定工作区、智能体模式和目标会话」依赖当前设备上可选的工作区和会话。智能体会打开「定时任务」，由你在编辑器中确认目标。",
+      "reasonEn": "“Choose the workspace, agent mode, and session for a routine” requires a selection from the current device’s workspaces and sessions. The agent opens Routines so you can confirm the target in the editor.",
       "presentationTarget": {
         "kind": "action",
         "actionId": "surface.todos.open"
@@ -1200,8 +1200,8 @@
       "titleZh": "支持为本机工作区或已连接的远程环境安排定时执行",
       "titleEn": "Schedule automated work for local projects or connected remote environments",
       "reasonCode": "unstructuredInteraction",
-      "reasonZh": "「支持为本机工作区或已连接的远程环境安排定时执行」需要结合当前已打开或已连接的远程环境选择目标工作区；智能体会打开任务面板交由你确认绑定目标。",
-      "reasonEn": "\"Schedule automated work for local projects or connected remote environments\" depends on selecting among currently open local or connected remote workspaces; the Agent opens the Task Board so you can confirm the target.",
+      "reasonZh": "「支持为本机工作区或已连接的远程环境安排定时执行」需要核对执行设备和已连接的工作区。智能体会打开「定时任务」，由你选择任务的执行环境。",
+      "reasonEn": "“Schedule automated work for local projects or connected remote environments” opens Routines so you can confirm the device and select one of its local or connected workspaces.",
       "presentationTarget": {
         "kind": "action",
         "actionId": "surface.todos.open"
@@ -1216,8 +1216,8 @@
       "titleZh": "应用启动就绪后再可靠恢复调度，确保任务环境完整可用",
       "titleEn": "Wait for host runtime readiness on startup before firing due schedules",
       "reasonCode": "unstructuredInteraction",
-      "reasonZh": "「应用启动就绪后再可靠恢复调度，确保任务环境完整可用」属于宿主生命周期与任务总览检查；智能体会打开任务看板让你直观核对当前已加载的任务列表与下次运行时间。",
-      "reasonEn": "\"Wait for host runtime readiness on startup before firing due schedules\" reflects host scheduler lifecycle and live job-list state; the Agent opens the Task Board so you can verify loaded schedules and next run times.",
+      "reasonZh": "「应用启动就绪后再可靠恢复调度，确保任务环境完整可用」由执行设备控制。智能体会打开「定时任务」，方便你在设备启动后核对已加载的任务及下次运行时间。",
+      "reasonEn": "“Wait for host runtime readiness on startup before firing due schedules” depends on the host’s startup sequence. The agent opens Routines so you can verify which jobs have loaded and when they will run.",
       "presentationTarget": {
         "kind": "action",
         "actionId": "surface.todos.open"

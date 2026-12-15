@@ -143,7 +143,7 @@ export function deviceMenuItems(node: DeviceTreeNode): DropdownMenuItem[] {
         onSelect: async () => { await onDevice(node); navigateScene("overview"); },
       },
       {
-        id: `device-task-board-${id}`, icon: "clock", label: tr("nav.taskBoard"),
+        id: `device-task-board-${id}`, icon: "calendar", label: tr("nav.routines"),
         accessibilityLabel: `device-task-board-${id}`, disabled: unreachable,
         onSelect: async () => { await onDevice(node); navigateScene("task-board"); },
       },
@@ -290,7 +290,7 @@ function UpdateDialog(): JSX.Element {
                   variant="ghost"
                   size={compactLayout() ? "md" : "xs"}
                   accessibilityLabel="device-copy-update-command"
-                  style={compactLayout() ? { height: layout.touchTarget, minHeight: layout.touchTarget } : undefined}
+                  style={compactLayout() ? { minHeight: layout.touchTarget } : undefined}
                   onPress={() => copy(command())}
                 />
               </View>

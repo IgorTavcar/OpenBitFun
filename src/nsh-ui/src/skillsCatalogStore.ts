@@ -303,8 +303,10 @@ export function isMarketItemInstalled(item: SkillMarketRecord): boolean {
   return Boolean(item.source.trim()) && installed.has(installationKey(item.source, item.name));
 }
 
+const disabledSkills = computed(() => new Set(disabledSkillKeys()));
+
 export function isSkillDisabled(skillKey: string): boolean {
-  return disabledSkillKeys().includes(skillKey);
+  return disabledSkills().has(skillKey);
 }
 
 export function canDeleteInstalledSkill(skill: SkillRecord): boolean {

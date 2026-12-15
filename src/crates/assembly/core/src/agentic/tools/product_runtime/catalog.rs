@@ -153,7 +153,57 @@ pub struct ResolvedVisibleTools {
     pub deferred_tools: Vec<Arc<dyn Tool>>,
 }
 
-fn to_core_tool_definition(definition: ToolManifestDefinition) -> ToolDefinition {
+// Only these built-in calls have a model-facing progress field. Never reserve
+// a parameter on arbitrary plugin, MCP or deferred tool schemas.
+fn supports_activity_label(name: &str) -> bool {
+    matches!(
+        name,
+        "Read"
+            | "LS"
+            | "Glob"
+            | "Grep"
+            | "Edit"
+            | "Write"
+            | "Delete"
+            | "ExecCommand"
+            | "WriteStdin"
+            | "ExecControl"
+            | "RunCode"
+            | "WebSearch"
+            | "WebFetch"
+    )
+}
+
+const ACTIVITY_LABEL: &str = "activity_label";
+
+pub(crate) fn strip_activity_label(name: &str, arguments: &mut Value) {
+    if supports_activity_label(name) {
+        if let Some(args) = arguments.as_object_mut() {
+            args.remove(ACTIVITY_LABEL);
+        }
+    }
+}
+
+fn to_core_tool_definition(mut definition: ToolManifestDefinition) -> ToolDefinition {
+    // Ask for the label first so it can be displayed even while a large
+    // program or file payload is still streaming. Older calls omit it.
+    if supports_activity_label(&definition.name) {
+        let schema = &mut definition.parameters;
+        schema["properties"][ACTIVITY_LABEL] = serde_json::json!({
+            "type": "string",
+            "description": "Write first. Name the current goal in the user's language, e.g. 'Checking sign-in redirects'. One short phrase, no commands, counts, secrets or results."
+        });
+        if let Some(order) = schema
+            .get_mut("x-property-order")
+            .and_then(Value::as_array_mut)
+        {
+            order.insert(0, Value::String(ACTIVITY_LABEL.into()));
+        } else {
+            // Providers otherwise put required fields (e.g. Write's entire
+            // payload) before any optional property.
+            schema["x-property-order"] = serde_json::json!([ACTIVITY_LABEL]);
+        }
+    }
     ToolDefinition {
         name: definition.name,
         description: definition.description,
@@ -969,6 +1019,8 @@ mod tests {
             .find(|definition| definition.name == PTC_RUN_CODE_TOOL_NAME)
             .expect("PTC manifest should expose RunCode");
         assert!(!run_code.description.contains("declare function Read"));
+        assert_eq!(run_code.parameters["x-property-order"][0], "activity_label");
+        assert_eq!(run_code.parameters["required"], json!(["code"]));
         let guide = manifest
             .ptc_tool_calling_guide
             .as_deref()
@@ -1830,6 +1882,44 @@ mod tests {
             readonly_names, expected_readonly_names,
             "product readonly catalog facade must preserve registry snapshot order"
         );
+    }
+
+    #[tokio::test]
+    async fn activity_label_is_optional_and_only_advertised_on_owned_model_calls() {
+        let manifest = resolve_product_resolved_tool_manifest(
+            &[
+                "Read".into(),
+                "ExecCommand".into(),
+                "Write".into(),
+                "AskUserQuestion".into(),
+            ],
+            &AgentToolPolicyOverrides::default(),
+            &tool_context(Some("test-agent")),
+        )
+        .await;
+        for (name, required) in [
+            ("Read", "file_path"),
+            ("ExecCommand", "cmd"),
+            ("Write", "payload"),
+        ] {
+            let schema = &manifest
+                .tool_definitions
+                .iter()
+                .find(|tool| tool.name == name)
+                .expect(name)
+                .parameters;
+            assert_eq!(schema["properties"]["activity_label"]["type"], "string");
+            assert_eq!(schema["required"], json!([required]));
+            assert_eq!(schema["x-property-order"][0], "activity_label");
+        }
+        let question = manifest
+            .tool_definitions
+            .iter()
+            .find(|tool| tool.name == "AskUserQuestion")
+            .expect("question");
+        assert!(question.parameters["properties"]
+            .get("activity_label")
+            .is_none());
     }
 
     #[tokio::test]

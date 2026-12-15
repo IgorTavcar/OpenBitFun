@@ -86,9 +86,15 @@ export function acpPromptToken(clientId: string, clientName: string, toolName?: 
   return `ACP ${JSON.stringify(clientName)} (${fields.join(", ")})`;
 }
 
+/** Every token starts with `[$` or has a quoted argument after a space. */
+export function hasPotentialPromptReference(text: string): boolean {
+  return text.includes("[$") || text.includes(' "');
+}
+
 /** Read exactly the prompt that is sent to the runtime, including older saved drafts. */
 export function promptReferencesIn(text: string): PromptReference[] {
   const references: PromptReference[] = [];
+  if (!hasPotentialPromptReference(text)) return references;
   for (const match of text.matchAll(promptPattern)) {
     const [
       token,

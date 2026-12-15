@@ -243,8 +243,8 @@ def describe(url):
     if lower.endswith("-windows.zip"):
         root = name.split("-nsh_", 1)[0]
         return {"fileName": name, "format": "zip", "kind": "archive", "entry": f"{root}/openbitfun-desktop.exe"}
-    if lower.endswith("-linux.tar.gz"):
-        root = name.split("-nsh_", 1)[0]
+    if lower.endswith(("-linux.tar.gz", "-linux-x64.tar.gz", "-linux-arm64.tar.gz")):
+        root = name.split("-nsh_", 1)[0].split("-Desktop-", 1)[0]
         return {"fileName": name, "format": "tar.gz", "kind": "archive", "entry": f"{root}/openbitfun-nsh"}
     if lower.endswith(".app.tar.gz"):
         return {"fileName": name, "format": "app.tar.gz", "kind": "update-package"}
@@ -436,9 +436,8 @@ PY
 # Mirror the standalone macOS and Windows CLI manifest (`cli-binaries-v1.json`)
 # and every archive/checksum/signature it references.
 #
-# Published by `.github/workflows/cli-package.yml` after the Desktop release
-# exists, so a 404 right after release publication is expected; a later cron
-# run picks it up even when `latest-v1.json` is already on the same version.
+# Older releases published these files asynchronously. Retry a missing
+# manifest on the next cron run, including when the desktop version is unchanged.
 fetch_cli_manifest() {
   local attempt status
   CLI_MANIFEST_STATE="unhealthy"
@@ -531,12 +530,8 @@ PY
   fi
 }
 
-# macOS SSH Dispatch uses the standalone CLI archives published by the CLI
-# workflow after the Desktop release exists. They are not represented by
-# linux-binaries-v1.json, so mirror the deterministic names separately. Missing
-# files are normal while that second workflow is still publishing; a later cron
-# run completes the set atomically enough for clients (every install verifies
-# the signed checksum before using an archive).
+# Older releases without cli-binaries-v1.json used Rust target triples for
+# macOS SSH Dispatch. Current releases list these files in their CLI manifest.
 mirror_dispatch_macos_cli_archives() {
   local target filename base_url suffix ready failed checksum_list
   checksum_list=""
@@ -623,9 +618,7 @@ main() {
       "${WEBSITE_RELEASE_DIR}/latest-v1.json") || PUBLISHED_VERSION=""
   fi
   if [ -n "$PUBLISHED_VERSION" ] && [ "$PUBLISHED_VERSION" = "$VERSION" ]; then
-    # cli-package.yml finishes asynchronously after desktop-package.yml, so
-    # pick up cli-binaries-v1.json (macOS/Windows CLI) once it lands even when
-    # Desktop latest-v1.json is already mirrored on this version.
+    # Retry any missing CLI manifest even when Desktop is already mirrored.
     if [ "$RELEASE_CHANNEL" = "stable" ] && [ ! -f "${WEBSITE_RELEASE_DIR}/${VERSION}/cli-binaries-v1.json" ]; then
       RELEASE_ASSET_BASE_URL=$(printf '%s' "$LATEST_JSON" | "$PYTHON" -c "
 import json, sys
@@ -694,9 +687,12 @@ print(bases.pop())
   if [ "$RELEASE_CHANNEL" = "stable" ]; then
     mirror_linux_binaries
     mirror_cli_binaries
-    mirror_dispatch_macos_cli_archives
+    # Pre-manifest releases used target triples in the download URL.
+    if [ ! -f "${VERSION_DIR}/cli-binaries-v1.json" ]; then
+      mirror_dispatch_macos_cli_archives
+    fi
   else
-    log "Skipping stable-only CLI and Relay metadata for the beta channel"
+    log "Skipping stable-only CLI metadata for the beta channel"
   fi
 
   # 5. Download all platform installer packages

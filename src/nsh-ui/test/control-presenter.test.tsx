@@ -85,6 +85,22 @@ test("an Agent request opens the screen the host resolved and reports it", async
   expect(backend.controlReports?.[2]).toMatchObject({ requestId: "r-3", success: true, result: { executed: true } });
 });
 
+test("both todos destinations open the same schedules as the pinned entry", async () => {
+  expect(resolveControlDestination({ kind: "scene", sceneId: "todos" })).toEqual({
+    kind: "scene", scene: "task-board",
+  });
+  const backend = createBackend();
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await app.waitFor("nav-task-board");
+  await request(app, {
+    requestId: "schedule", action: "open", capabilityId: "feature.tasks-automation",
+    destination: { kind: "action", actionId: "surface.todos.open" },
+  });
+  await app.waitFor("routines-toolbar");
+  expect(app.accessibility("nav-task-board")?.selected).toBe(true);
+  expect(backend.controlReports?.[0]).toMatchObject({ success: true, result: { target: "scene:task-board" } });
+});
+
 test("a destination this UI has no screen for fails loudly instead of pretending", async () => {
   const backend = createBackend();
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });

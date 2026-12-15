@@ -31,9 +31,9 @@ on:
         default: false
         type: boolean
       validate_relay_image:
-        description: "Build the Relay runtime image for each native architecture without pushing it."
+        description: "Build and validate Relay locally for CI only."
         required: false
-        default: true
+        default: false
         type: boolean
       prebuilt_web_ui_artifact:
         description: "Optional caller artifact containing target/desktop-nsh/web-release/OpenBitFun."
@@ -318,33 +318,14 @@ jobs:
           test -f "src/apps/extension-host/dist/extension-host.js"
           echo "OPENBITFUN_CLI_WEB_UI_DIR=${WEB_DIR}" >> "$GITHUB_ENV"
 
-      - name: Build CLI and Relay Server
+      - name: Build CLI
         shell: bash
         env:
           RUSTFLAGS: -C link-arg=-fuse-ld=lld
-          # Compiled into the CLI; its presence makes signature verification
-          # mandatory for self-update. Unset on forks, which then fall back to
-          # checksum-only.
           OPENBITFUN_RELEASE_PUBKEY: ${{ secrets.release_pubkey }}
         run: |
-          cargo build --locked --release \
-            --target ${{ matrix.platform.target }} \
-            -p openbitfun-cli \
-            -p openbitfun-relay-server \
-            --bins
-
-      # A binary above this floor cannot start on older distributions, and the
-      # relay one-click deploy installs it into a Debian runtime image. Catch it
-      # here, where the fix is a runner label, rather than as a container that
-      # exits instantly with a loader error.
-      - name: Verify glibc floor
-        shell: bash
-        run: |
-          rel="target/${{ matrix.platform.target }}/release"
-          bash scripts/ci/check-glibc-floor.sh 2.35 \
-            "$rel/openbitfun-relay-server" \
-            "$rel/relay-admin" \
-            "$rel/openbitfun"
+          cargo build --locked --release --target ${{ matrix.platform.target }} -p openbitfun-cli --bins
+          bash scripts/ci/check-glibc-floor.sh 2.35 "target/${{ matrix.platform.target }}/release/openbitfun"
 
       # Reuse the just-built release binary instead of letting install.sh invoke
       # a separate `cargo build -p openbitfun-cli` (different feature unification
@@ -363,13 +344,6 @@ jobs:
           TARGET: ${{ matrix.platform.target }}
         run: bash scripts/cli/package-unix.sh "$ASSET_VERSION" "$TARGET"
 
-      - name: Package Relay Server
-        id: relay-stage
-        shell: bash
-        env:
-          TARGET: ${{ matrix.platform.target }}
-        run: bash scripts/relay/package-unix.sh "$ASSET_VERSION" "$TARGET"
-
       - name: Sign release archives
         shell: bash
         env:
@@ -377,32 +351,31 @@ jobs:
           OPENBITFUN_SIGNING_PASSWORD: ${{ secrets.release_signing_password }}
           OPENBITFUN_SIGNING_PUBKEY: ${{ secrets.release_pubkey }}
           CLI_ARCHIVE: ${{ steps.cli-stage.outputs.archive }}
-          RELAY_ARCHIVE: ${{ steps.relay-stage.outputs.archive }}
-        run: |
-          set -euo pipefail
-          # The .sha256 files are signed too: remote relay hosts have no
-          # minisign, so Desktop verifies the signature over the tiny checksum
-          # file locally and hands the trusted hash to the server, which then
-          # only needs sha256sum.
-          bash scripts/sign-release-assets.sh \
-            "$CLI_ARCHIVE" "${CLI_ARCHIVE}.sha256" \
-            "$RELAY_ARCHIVE" "${RELAY_ARCHIVE}.sha256"
+        run: bash scripts/sign-release-assets.sh "$CLI_ARCHIVE" "${CLI_ARCHIVE}.sha256"
 
       - name: Verify Linux binary outputs
         shell: bash
         env:
           CLI_ARCHIVE: ${{ steps.cli-stage.outputs.archive }}
           CLI_CHECKSUM: ${{ steps.cli-stage.outputs.checksum }}
-          RELAY_ARCHIVE: ${{ steps.relay-stage.outputs.archive }}
-          RELAY_CHECKSUM: ${{ steps.relay-stage.outputs.checksum }}
         run: |
           set -euo pipefail
           test -s "$CLI_ARCHIVE"
           test -s "$CLI_CHECKSUM"
-          test -s "$RELAY_ARCHIVE"
-          test -s "$RELAY_CHECKSUM"
           sha256sum --check "$CLI_CHECKSUM"
-          sha256sum --check "$RELAY_CHECKSUM"
+
+      - name: Build Relay for CI validation
+        if: ${{ inputs.validate_relay_image }}
+        id: relay-stage
+        shell: bash
+        env:
+          RUSTFLAGS: -C link-arg=-fuse-ld=lld
+          TARGET: ${{ matrix.platform.target }}
+        run: |
+          cargo build --locked --release --target "$TARGET" -p openbitfun-relay-server --bins
+          rel="target/$TARGET/release"
+          bash scripts/ci/check-glibc-floor.sh 2.35 "$rel/openbitfun-relay-server" "$rel/relay-admin"
+          bash scripts/relay/package-unix.sh "$ASSET_VERSION" "$TARGET"
 
       - name: Save Cargo registry cache
         if: >-
@@ -482,7 +455,5 @@ jobs:
           path: |
             ${{ steps.cli-stage.outputs.archive }}
             ${{ steps.cli-stage.outputs.checksum }}
-            ${{ steps.relay-stage.outputs.archive }}
-            ${{ steps.relay-stage.outputs.checksum }}
-            *.tar.gz.sig
-            *.tar.gz.sha256.sig
+            OpenBitFun-CLI-*.tar.gz.sig
+            OpenBitFun-CLI-*.tar.gz.sha256.sig

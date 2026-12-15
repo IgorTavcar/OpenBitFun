@@ -1364,12 +1364,12 @@ export function TerminalScene(props: { compact?: boolean } = {}) {
                 }}
                 activeStyle={tactileActiveStyle(0.95, { backgroundColor: palette().panelHover })}
                 style={{
-                  minWidth: 0, height: WORKBENCH_TOUCH_MIN, paddingHorizontal: space.hair,
+                  minWidth: 0, minHeight: WORKBENCH_TOUCH_MIN, paddingHorizontal: space.hair,
                   justifyContent: "center", cursor: "pointer", userSelect: "none",
                 }}
               >
                 <View style={{
-                  height: controlHeight.sm, borderRadius: radii.sm, borderCurve: "continuous",
+                  minHeight: controlHeight.sm, borderRadius: radii.sm, borderCurve: "continuous",
                   backgroundColor: palette().panelRaised, alignItems: "center", justifyContent: "center",
                 }}>
                   <Text style={{

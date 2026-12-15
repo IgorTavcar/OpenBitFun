@@ -86,7 +86,7 @@
      }
 --- a/src/text.rs
 +++ b/src/text.rs
-@@ -63,12 +63,12 @@ use windows::{
+@@ -63,13 +63,14 @@
                  DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
                  DWRITE_FONT_WEIGHT, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
                  DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_GRID_FIT_MODE_DEFAULT,
@@ -94,22 +94,95 @@
 -                DWRITE_INLINE_OBJECT_METRICS, DWRITE_LINE_METRICS,
 -                DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
 -                DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS, DWRITE_PIXEL_GEOMETRY_FLAT,
+-                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+-                DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+-                DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
 +                DWRITE_GRID_FIT_MODE_ENABLED, DWRITE_HIT_TEST_METRICS,
 +                DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, DWRITE_INLINE_OBJECT_METRICS,
 +                DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX,
 +                DWRITE_MEASURING_MODE, DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS,
-                 DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
--                DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-+                DWRITE_RENDERING_MODE_ALIASED,
-                 DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
++                DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
++                DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_RENDERING_MODE_ALIASED,
++                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_STRIKETHROUGH,
++                DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
                  DWRITE_TEXT_ALIGNMENT_JUSTIFIED, DWRITE_TEXT_ALIGNMENT_LEADING,
                  DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
-@@ -3209,23 +3209,29 @@ fn build_rendering_params(monitor: HMONITOR) -> Option<IDWriteRenderingParams> {
-             .cast::<IDWriteRenderingParams1>()
+                 DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+@@ -719,6 +720,8 @@
+ pub(crate) struct WinLayout {
+     runs: Vec<Run>,
+     lines: Vec<Line>,
++    /// Extra paint room, never part of measurement, wrapping or selection.
++    ink_outset: (f32, f32),
+     attachments: Vec<Option<(f32, f32)>>,
+     /// The attachments placed, to hit test lines that hold them (the text
+     /// is not at hand there).
+@@ -2670,6 +2673,7 @@
+                 }
+             }
+             let mut runs = runs.into_iter().peekable();
++            let mut fits_width = true;
+             for (k, (&(start, _end, top, ascent, descent), &(source, source_end))) in
+                 tops.iter().zip(&origins).enumerate()
+             {
+@@ -2687,8 +2691,21 @@
+                         em = run.font.size;
+                         cap_x = Some(run.font.cap_x);
+                     }
++                    // The fallback face can be taller than the paragraph's
++                    // strut. Only the first and last lines meet the clip.
++                    if k == 0 {
++                        out.ink_outset.1 = out.ink_outset.1.max(run.font.extents.0 - ascent);
++                    }
++                    if k + 1 == tops.len() {
++                        out.ink_outset.1 = out.ink_outset.1.max(run.font.extents.1 - descent);
++                    }
+                     out.runs.push(run);
+                 }
++                // Bearings (especially italic I/f) extend past advances.
++                // Allow up to a third of an em for the slant without a
++                // second glyph measurement pass or changing line widths.
++                fits_width &= left >= -0.001 && right <= size.width.0 + 0.001;
++                out.ink_outset.0 = out.ink_outset.0.max(em / 3.0);
+                 for (i, o) in objects.iter().enumerate() {
+                     if let Some((line, x)) = o
+                         && *line == k
+@@ -2726,6 +2743,16 @@
+                     runs: first..out.runs.len(),
+                 });
+             }
++            // Keep a real overflow clipped on its own axis. One DIP covers
++            // fractional frame and baseline snapping on Windows.
++            if !fits_width {
++                out.ink_outset.0 = 0.0;
++            }
++            out.ink_outset.1 = if y <= size.height.0 + 1.0 && !out.runs.is_empty() {
++                out.ink_outset.1 + 1.0
++            } else {
++                0.0
++            };
+             out
+         };
+         match policy {
+@@ -3161,11 +3188,11 @@
+ /// default params when `hwnd` is invalid).
+ ///
+ /// Starts from the monitor's ClearType Tuner settings (preserving gamma,
+-/// contrast, grid-fit mode, and aliased mode when font smoothing is
+-/// disabled), switches smoothed text to symmetric antialiasing
++/// contrast, explicit grid-fit mode, and aliased mode when font smoothing
++/// is disabled). Enable grid fitting by default for small hinted UI fonts.
++/// Smoothed text uses symmetric antialiasing
+ /// (`DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC`) so curves and CJK strokes are
+-/// antialiased on both axes at 1x and 1.5x DPI, and applies minimum gamma and
+-/// contrast floors matching Chromium/Skia.
++/// antialiased on both axes, with minimum gamma and contrast floors.
+ ///
+ /// Text is grayscale-antialiased (ClearType level `0`, flat pixel geometry),
+ /// as Windows 11's own title bars and WinUI text: subpixel ClearType leaves
+@@ -3210,9 +3237,13 @@
              .map_or(enhanced_contrast, |p1| p1.GetGrayscaleEnhancedContrast())
              .max(MIN_TEXT_CONTRAST);
-+        let clear_type_level = base.GetClearTypeLevel();
-+        let pixel_geometry = base.GetPixelGeometry();
          let base_mode = base.GetRenderingMode();
 -        let grid_fit_mode = base
 +        let grid_fit_mode = match base
@@ -123,40 +196,152 @@
          let rendering_mode =
              if base_mode == DWRITE_RENDERING_MODE_ALIASED || !font_smoothing_enabled() {
                  DWRITE_RENDERING_MODE_ALIASED
-             } else {
--                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
-+                base_mode
-             };
-         let custom = factory
-             .CreateCustomRenderingParams(
-                 gamma,
-                 enhanced_contrast,
-                 grayscale_contrast,
--                0.0,
--                DWRITE_PIXEL_GEOMETRY_FLAT,
-+                clear_type_level,
-+                pixel_geometry,
-                 rendering_mode,
-                 grid_fit_mode,
-             )
-@@ -5681,14 +5687,14 @@ mod tests {
-             assert!(params.GetEnhancedContrast() >= MIN_TEXT_CONTRAST);
-             let p1: IDWriteRenderingParams1 = params.cast().unwrap();
+@@ -3622,6 +3653,39 @@
+     base.with_alpha(0.3)
+ }
+
++/// Use the same limits for the draw clip, partial repaint and motion cache.
++/// An explicit clip or mask and zero-sized frames remain hard boundaries.
++pub(crate) fn ink_outset(state: &ViewState) -> (f32, f32) {
++    let Some(text) = &state.text else {
++        return (0.0, 0.0);
++    };
++    if state.clips()
++        || crate::decor::masked(state)
++        || state.frame.size.width.0 <= 0.0
++        || state.frame.size.height.0 <= 0.0
++    {
++        return (0.0, 0.0);
++    }
++    let Some(layout) = text.layout.downcast::<WinLayout>() else {
++        return (0.0, 0.0);
++    };
++    // During a live resize the frame can be smaller than the layout
++    // currently on screen. Do not expose clipped characters on that axis.
++    let (mut x, mut y) = layout.ink_outset;
++    let bounds = text.content;
++    if bounds.origin.x.0 < -1.0
++        || bounds.origin.x.0 + bounds.size.width.0 > state.frame.size.width.0 + 1.0
++    {
++        x = 0.0;
++    }
++    if bounds.origin.y.0 < -1.0
++        || bounds.origin.y.0 + bounds.size.height.0 > state.frame.size.height.0 + 1.0
++    {
++        y = 0.0;
++    }
++    (x, y)
++}
++
+ /// Draws a text view's text.
+ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
+     let Some(drawn) = &state.text else { return };
+@@ -4814,6 +4878,26 @@
+     }
+
+     #[test]
++    fn ink_outset_preserves_overflow_on_each_axis() {
++        let engine = engine();
++        let mut t = text(&[("Unwrapped text 简體", plain(16.0))]);
++        t.no_wrap = true;
++        let prepared = engine.prepare(&t);
++        let measured = engine.measure(&prepared, None);
++        let outset = |width, height| {
++            engine
++                .layout(&prepared, Size::new(width, height))
++                .downcast::<WinLayout>()
++                .unwrap()
++                .ink_outset
++        };
++        let (x, y) = outset(measured.width, measured.height);
++        assert!(x > 0.0 && y > 0.0);
++        assert_eq!(outset(measured.width / 2.0, measured.height), (0.0, y));
++        assert_eq!(outset(measured.width, measured.height / 2.0), (x, 0.0));
++    }
++
++    #[test]
+     fn line_heights() {
+         let engine = engine();
+         let t = text(&[(
+@@ -5683,6 +5767,19 @@
              assert!(p1.GetGrayscaleEnhancedContrast() >= MIN_TEXT_CONTRAST);
--            assert_eq!(params.GetPixelGeometry(), DWRITE_PIXEL_GEOMETRY_FLAT);
--            assert_eq!(params.GetClearTypeLevel(), 0.0);
-+            assert_eq!(params.GetPixelGeometry(), base.GetPixelGeometry());
-+            assert_eq!(params.GetClearTypeLevel(), base.GetClearTypeLevel());
+             assert_eq!(params.GetPixelGeometry(), DWRITE_PIXEL_GEOMETRY_FLAT);
+             assert_eq!(params.GetClearTypeLevel(), 0.0);
++            let fit = base
++                .cast::<IDWriteRenderingParams2>()
++                .unwrap()
++                .GetGridFitMode();
++            let custom = params.cast::<IDWriteRenderingParams2>().unwrap();
++            assert_eq!(
++                custom.GetGridFitMode(),
++                if fit == DWRITE_GRID_FIT_MODE_DEFAULT {
++                    DWRITE_GRID_FIT_MODE_ENABLED
++                } else {
++                    fit
++                }
++            );
              let expected_mode = if base.GetRenderingMode() == DWRITE_RENDERING_MODE_ALIASED
                  || !font_smoothing_enabled()
              {
-                 DWRITE_RENDERING_MODE_ALIASED
-             } else {
--                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
-+                base.GetRenderingMode()
+@@ -5764,15 +5861,23 @@
+         };
+         assert_eq!(rotated.snap_y(12.345), 12.345);
+
+-        // End-to-end draw at 1.0x and 1.5x: two fractional view Y offsets that
+-        // round to the same device row produce identical pixels.
++        // Exercise dense CJK strokes and Latin text on an opaque window target.
+         let engine = engine();
+-        let t = Arc::new(text(&[("Hamburgefonstiv 0123456789", plain(14.0))]));
+-        let (_, layout) = layout_of(&engine, &t, None);
++        let cjk = ResolvedTextStyle {
++            font_family: Some(FontFamily::new(
++                "system-ui, Segoe UI, Microsoft YaHei UI, Microsoft YaHei",
++            )),
++            ..plain(14.0)
++        };
++        let t = Arc::new(text(&[
++            ("根目录满原因排查", cjk),
++            ("Hamburgefonstiv 0123456789", plain(14.0)),
++        ]));
++        let (size, layout) = layout_of(&engine, &t, None);
+         let l = layout.downcast::<WinLayout>().unwrap();
+         let baseline = l.runs[0].baseline;
+-        for scale in [1.0f32, 1.5] {
+-            let w_px = (220.0 * scale).round() as u32;
++        for scale in [1.0f32, 1.25, 1.5, 2.0] {
++            let w_px = ((size.width.0 + 16.0) * scale).ceil() as u32;
+             let h_px = (40.0 * scale).round() as u32;
+             let render_at = |m32: f32| -> Vec<u8> {
+                 let props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
+@@ -5864,8 +5969,27 @@
              };
-             assert_eq!(params.GetRenderingMode(), expected_mode);
-         }
+             // Choose an exact integer device baseline and perturb by ±0.2 device
+             // pixels: both must snap to the same device row and yield identical pixels.
+-            let exact_m32 = (20.0f32 / scale) - baseline;
++            let exact_m32 = (20.0 * scale).round() / scale - baseline;
+             let a = render_at(exact_m32);
++            assert!(a.chunks_exact(4).any(|p| p[0] < 245), "no ink at {scale}x");
++            assert!(
++                a.chunks_exact(4)
++                    .all(|p| p[0].abs_diff(p[1]) <= 1 && p[1].abs_diff(p[2]) <= 1),
++                "colored text fringe at {scale}x"
++            );
++            // At 14 px the counters in 原 and 查 collapsed into solid 7x6
++            // and 7x5 blocks. Check for fused strokes without fixing the
++            // exact shape or position of glyphs across Windows font versions.
++            if scale == 1.0 && font_smoothing_enabled() {
++                for y in 0..=h_px - 5 {
++                    for x in 0..=w_px - 5 {
++                        let solid = (y..y + 5).all(|row| {
++                            (x..x + 5).all(|col| a[((row * w_px + col) * 4) as usize] == 0)
++                        });
++                        assert!(!solid, "merged strokes at ({x}, {y})");
++                    }
++                }
++            }
+             let b = render_at(exact_m32 + 0.2 / scale);
+             let c = render_at(exact_m32 - 0.2 / scale);
+             assert_eq!(a, b, "scale={scale} +0.2px should snap identically");
 --- a/src/view.rs
 +++ b/src/view.rs
 @@ -388,6 +388,33 @@
@@ -195,7 +380,30 @@
      pub(crate) fn child_matrix(&self, child: &ViewState) -> Mat4 {
 --- a/src/render.rs
 +++ b/src/render.rs
-@@ -1554,6 +1554,7 @@
+@@ -7,7 +7,7 @@
+ //!
+ //! 1. shadows and background ([`crate::decor::draw_background`]), then
+ //!    the shader ([`crate::shader`]) clipped to the rounded bounds,
+-//! 2. the content, clipped to the bounds: text, image, canvas,
++//! 2. the content, allowing glyph overhang unless explicitly clipped,
+ //! 3. the children (clipped to the rounded bounds when the view clips),
+ //! 4. the hosted items ([`crate::view::Native`]) and the scroll indicator,
+ //! 5. the border ([`crate::decor::draw_border`]),
+@@ -1477,9 +1477,10 @@
+         // The children are clipped even when nothing of the view draws.
+         cx.push_clip_rounded(crate::geom::rect(0.0, 0.0, w, h), state.radii());
+     } else if content {
+-        // The view's own content stays inside it, as a UIKit view's drawing
+-        // stays in its backing store.
+-        cx.push_clip_rect(0.0, 0.0, w, h);
++        // Glyph ink can extend beyond a text view's layout advances.
++        // Ancestor clips still apply. Images and canvases keep exact bounds.
++        let (dx, dy) = crate::text::ink_outset(&state);
++        cx.push_clip_rect(-dx, -dy, w + 2.0 * dx, h + 2.0 * dy);
+     }
+     if content {
+         crate::text::draw(cx, &state);
+@@ -1554,6 +1555,7 @@
  /// Draws the children of `view` (drawn at `world`); each leaves itself
  /// out when it is out of sight ([`draw_view`]).
  fn draw_children(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
@@ -203,7 +411,7 @@
      view.with_children(|children| {
          for child in children {
              let place = {
-@@ -1567,7 +1568,11 @@
+@@ -1567,7 +1569,11 @@
                      child.forget_painted();
                      continue;
                  }
@@ -216,7 +424,7 @@
              };
              draw_view(cx, child, world, place);
          }
-@@ -1938,8 +1943,9 @@
+@@ -1938,8 +1944,9 @@
          .borrow()
          .as_ref()
          .is_some_and(|b| b.has_backdrops());
@@ -227,7 +435,7 @@
          .map(|rects| merged(pixel_rects(&rects, scale, size)));
      // All of it outside the window (an animation scrolled away): the window
      // already shows this frame, and drawing it whole would cost every frame.
-@@ -1976,6 +1982,25 @@
+@@ -1976,6 +1983,25 @@
          areas.as_deref(),
          None,
      );
@@ -253,6 +461,95 @@
      let painted = started.map(|s| s.elapsed());
      match drawn {
          Ok(drawn) => {
+@@ -5409,6 +5435,88 @@
+         unsafe { gfx.dc.CreateBitmap(size, None, 0, &props) }.unwrap()
+     }
+
++    #[test]
++    fn text_ink_matches_padded_reference_across_display_scales() {
++        use nsh_core::{AttributedText, ResolvedTextStyle, TextEngine, TextSpan};
++        let Ok(gfx) = gfx::get() else { return };
++        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
++        for (label, italic) in [("I", true), ("f", true), ("简體 Ágj", false)] {
++            let text = std::sync::Arc::new(AttributedText {
++                text: label.into(),
++                spans: vec![TextSpan {
++                    start: 0,
++                    end: label.encode_utf16().count() as u32,
++                    style: ResolvedTextStyle {
++                        font_size: Points(17.0),
++                        italic,
++                        color: Color::BLACK,
++                        ..Default::default()
++                    },
++                }],
++                ..Default::default()
++            });
++            let prepared = engine.prepare(&text);
++            let measured = engine.measure(&prepared, None);
++            let layout = engine.layout(&prepared, measured);
++            for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.25] {
++                let size = ((160.0 * scale) as u32, (64.0 * scale) as u32);
++                let render = |pad: f32, clip: bool| {
++                    let surface = Surface::new(Default::default());
++                    surface.resized(size, scale);
++                    surface.root.state_mut().style.background_color =
++                        Color::rgba(255, 255, 255, 255);
++                    let tv = view(
++                        Some(&surface.root),
++                        2,
++                        ViewKind::Text,
++                        rect(
++                            16.0 - pad,
++                            16.0 - pad,
++                            measured.width.0 + 2.0 * pad,
++                            measured.height.0 + 2.0 * pad,
++                        ),
++                    );
++                    tv.state_mut().style.overflow_hidden = clip;
++                    crate::text::set(
++                        &tv,
++                        &text,
++                        &layout,
++                        rect(pad, pad, measured.width.0, measured.height.0),
++                    );
++                    let s = tv.state();
++                    let (x, y) = crate::text::ink_outset(&s);
++                    if clip {
++                        assert_eq!((x, y), (0.0, 0.0));
++                    } else {
++                        assert!(x > 0.0 && y > 0.0);
++                        let damage = own_area(&s);
++                        assert!(damage.left <= -x && damage.top <= -y);
++                    }
++                    drop(s);
++                    let into = opaque_target_at(&gfx, size, scale);
++                    draw_into(&surface, &gfx, &into, scale, false, None, None, None).unwrap();
++                    let pixels = read_opaque(&gfx, &into, size);
++                    if !clip {
++                        tv.state_mut().frame.size.width = measured.width / 2.0;
++                        assert_eq!(crate::text::ink_outset(&tv.state()), (0.0, y));
++                        tv.state_mut().frame.size.width = Points::ZERO;
++                        assert_eq!(crate::text::ink_outset(&tv.state()), (0.0, 0.0));
++                    }
++                    pixels
++                };
++                let reference = render(12.0, true);
++                assert!(reference.chunks_exact(4).any(|p| p[0] < 240));
++                let actual = render(0.0, false);
++                let differences = actual
++                    .iter()
++                    .zip(&reference)
++                    .filter(|(a, b)| a != b)
++                    .count();
++                assert_eq!(differences, 0, "clipped {label:?} at {scale}x");
++            }
++        }
++    }
++
+     fn start_translate_x_transition(
+         surface: &Rc<Surface>,
+         v: &NshView,
 --- a/src/surface.rs
 +++ b/src/surface.rs
 @@ -1263,6 +1263,11 @@
@@ -320,3 +617,19 @@
          shared::wheel_smooth(&host, d);
          return None;
      }
+--- a/src/decor.rs
++++ b/src/decor.rs
+@@ -129,10 +129,10 @@
+         .sum()
+ }
+
+-/// How far the view's own decoration reaches out of its bounds (points):
+-/// shadows, the outline, filters.
++/// How far ink, shadows, outline and filters reach beyond the frame (points).
+ pub(crate) fn outset(state: &ViewState) -> f32 {
+-    let mut o: f32 = 0.0;
++    let (x, y) = crate::text::ink_outset(state);
++    let mut o = x.max(y);
+     let outline = state.style.outline;
+     if outline.is_visible() {
+         o = o.max((outline.offset + outline.width).0);

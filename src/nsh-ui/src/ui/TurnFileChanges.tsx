@@ -2,7 +2,7 @@ import { ChangeCount } from "../../../../design-system/packages/nsh-ui/src/actio
 // Per-turn snapshot file changes card (collapsed by default) and turn snapshot
 // diff review modal.
 
-import { computed, effect, Scroll, signal, Text, View } from "nsh";
+import { computed, effect, List, signal, Text, View } from "nsh";
 import { DiffView } from "nsh/base";
 import {
   getOperationDiff,
@@ -29,6 +29,7 @@ import {
   palette,
   radii,
   space,
+  lineBoxHeight,
   textLineHeight,
   textSize,
   textStyle,
@@ -99,8 +100,15 @@ export function TurnFileChangesCard(props: {
   onReview: (initialFilePath?: string) => void;
 }) {
   const expanded = signal(false);
-  const totalAdded = computed(() => props.changes.reduce((sum, item) => sum + (item.linesAdded || 0), 0));
-  const totalRemoved = computed(() => props.changes.reduce((sum, item) => sum + (item.linesRemoved || 0), 0));
+  const totals = computed(() => {
+    let added = 0;
+    let removed = 0;
+    for (const change of props.changes) {
+      added += change.linesAdded || 0;
+      removed += change.linesRemoved || 0;
+    }
+    return { added, removed };
+  });
   const summaryLabel = computed(() =>
     props.changes.length === 1
       ? tr("sessions.turnFilesChangedOne")
@@ -261,7 +269,7 @@ export function TurnFileChangesCard(props: {
             >
               {summaryLabel()}
             </Text>
-            <ChangeCount variant="inline" additions={totalAdded()} deletions={totalRemoved()} format={formatCount} />
+            <ChangeCount variant="inline" additions={totals().added} deletions={totals().removed} format={formatCount} />
             <View style={{ flexShrink: 0, ...rotatingChevronStyle(expanded()) }}>
               <Icon name="chevron-right" size={13} color={palette().textMuted} />
             </View>
@@ -334,6 +342,13 @@ export function TurnChangesDiffModal(props: {
   const diffError = signal("");
   let loadSeq = 0;
 
+  const selectedIndex = computed(() => {
+    const state = props.review();
+    return state ? Math.max(0, state.changes.findIndex(item => item.filePath === state.selectedPath)) : 0;
+  });
+  const selectedEntry = computed(() => props.review()?.changes[selectedIndex()] ?? null);
+  const tabHeight = () => Math.max(28, lineBoxHeight(textLineHeight(12, 1.3)) + space.hair);
+
   effect(() => {
     const state = props.review();
     if (!state) {
@@ -342,7 +357,7 @@ export function TurnChangesDiffModal(props: {
       loading.set(false);
       return;
     }
-    const target = state.changes.find(item => item.filePath === state.selectedPath) ?? state.changes[0];
+    const target = selectedEntry();
     if (!target) return;
     const seq = ++loadSeq;
     loading.set(true);
@@ -365,12 +380,6 @@ export function TurnChangesDiffModal(props: {
         diffError.set(error instanceof Error ? error.message : String(error));
         loading.set(false);
       });
-  });
-
-  const selectedEntry = computed(() => {
-    const state = props.review();
-    if (!state) return null;
-    return state.changes.find(item => item.filePath === state.selectedPath) ?? state.changes[0] ?? null;
   });
 
   return (
@@ -407,74 +416,75 @@ export function TurnChangesDiffModal(props: {
       <If when={props.review()}>
         {state => (
           <View style={{ flex: 1, gap: space.sm, minHeight: 0 }}>
-            <Scroll
-              smoothWheel
+            <List<TranscriptTurnFileChange>
               horizontal
-              scrollable={state().changes.length > 1}
+              smoothWheel
+              each={state().changes}
+              keyExtractor={item => item.filePath}
+              initialScrollIndex={selectedIndex()}
+              estimatedItemSize={160}
               scrollbar={false}
-              style={{ flexShrink: 0 }}
-              contentStyle={{ flexDirection: "row", alignItems: "center", gap: space.xs }}
+              style={{ height: tabHeight(), flexShrink: 0 }}
+              contentStyle={{ gap: space.xs }}
             >
-              <Each of={state().changes} key={item => item.filePath}>
-                {item => {
-                  const active = computed(() => item().filePath === selectedEntry()?.filePath);
-                  return (
-                    <View
-                      role="button"
-                      accessibilityLabel={`review-file-tab-${basename(item().filePath)}`}
-                      onPress={() => props.onSelectFile(item().filePath)}
+              {item => {
+                const active = computed(() => item().filePath === selectedEntry()?.filePath);
+                return (
+                  <View
+                    role="button"
+                    accessibilityLabel={`review-file-tab-${basename(item().filePath)}`}
+                    onPress={() => props.onSelectFile(item().filePath)}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: space.xs,
+                      paddingHorizontal: space.sm,
+                      height: tabHeight(),
+                      borderRadius: radii.sm,
+                      borderCurve: "continuous",
+                      borderWidth: 1,
+                      borderColor: active() ? palette().accentBorder : palette().borderSubtle,
+                      backgroundColor: active() ? palette().accentSoft : palette().surfaceSubtle,
+                      cursor: "pointer",
+                      userSelect: "none",
+                      ...pressTransition(MOTION_DURATION.fast),
+                    }}
+                    hoverStyle={{ backgroundColor: active() ? palette().accentSoft : palette().panelHover }}
+                  >
+                    <Text
                       style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: space.xs,
-                        paddingHorizontal: space.sm,
-                        height: 28,
-                        borderRadius: radii.sm,
-                        borderCurve: "continuous",
-                        borderWidth: 1,
-                        borderColor: active() ? palette().accentBorder : palette().borderSubtle,
-                        backgroundColor: active() ? palette().accentSoft : palette().surfaceSubtle,
-                        cursor: "pointer",
-                        userSelect: "none",
-                        ...pressTransition(MOTION_DURATION.fast),
+                        color: active() ? palette().text : palette().textSecondary,
+                        fontSize: textSize(12),
+                        lineHeight: textLineHeight(12, 1.3),
+                        fontWeight: active() ? "600" : "500",
                       }}
-                      hoverStyle={{ backgroundColor: active() ? palette().accentSoft : palette().panelHover }}
                     >
-                      <Text
-                        style={{
-                          color: active() ? palette().text : palette().textSecondary,
-                          fontSize: textSize(12),
-                          lineHeight: textLineHeight(12, 1.3),
-                          fontWeight: active() ? "600" : "500",
-                        }}
-                      >
-                        {basename(item().filePath)}
-                      </Text>
-                      <Text
-                        style={{
-                          color: palette().success,
-                          fontSize: textSize(11),
-                          fontFamily: fontMono(),
-                          fontVariant: ["tabular-nums"],
-                        }}
-                      >
-                        {`+${formatCount(item().linesAdded)}`}
-                      </Text>
-                      <Text
-                        style={{
-                          color: palette().danger,
-                          fontSize: textSize(11),
-                          fontFamily: fontMono(),
-                          fontVariant: ["tabular-nums"],
-                        }}
-                      >
-                        {`-${formatCount(item().linesRemoved)}`}
-                      </Text>
-                    </View>
-                  );
-                }}
-              </Each>
-            </Scroll>
+                      {basename(item().filePath)}
+                    </Text>
+                    <Text
+                      style={{
+                        color: palette().success,
+                        fontSize: textSize(11),
+                        fontFamily: fontMono(),
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {`+${formatCount(item().linesAdded)}`}
+                    </Text>
+                    <Text
+                      style={{
+                        color: palette().danger,
+                        fontSize: textSize(11),
+                        fontFamily: fontMono(),
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {`-${formatCount(item().linesRemoved)}`}
+                    </Text>
+                  </View>
+                );
+              }}
+            </List>
 
             <View
               style={{

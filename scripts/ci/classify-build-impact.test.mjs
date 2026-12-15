@@ -218,8 +218,15 @@ test('maps representative changes to the smallest predictive validation', () => 
         reason: 'full-package-input',
       }),
     },
-    {
-      paths: ['scripts/sign-release-assets.sh'],
+    ...[
+      'scripts/sign-release-assets.sh',
+      'scripts/cli/prepare-release.sh',
+      'scripts/cli/verify-release.sh',
+      'scripts/generate-cli-binaries-manifest.mjs',
+      'scripts/generate-release-downloads.mjs',
+      'scripts/release-assets.mjs',
+    ].map((releaseInput) => ({
+      paths: [releaseInput],
       result: expected({
         rustRequired: true,
         desktopPlatforms: allPlatforms,
@@ -228,7 +235,7 @@ test('maps representative changes to the smallest predictive validation', () => 
         dshProfileRequired: true,
         reason: 'full-package-input',
       }),
-    },
+    })),
     {
       paths: ['scripts/ci/classify-build-impact.mjs'],
       result: expected({

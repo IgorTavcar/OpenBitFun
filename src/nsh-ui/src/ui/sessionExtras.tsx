@@ -579,7 +579,7 @@ export function BackgroundCommandsButton(): JSX.Element {
         accessibilityLabel={description()}
         variant="secondary"
         size={compactLayout() ? "sm" : "xs"}
-        style={compactLayout() ? { minWidth: layout.touchTarget, height: layout.touchTarget } : undefined}
+        style={compactLayout() ? { minWidth: layout.touchTarget, minHeight: layout.touchTarget } : undefined}
         onPress={() => {
           const target = goalTarget();
           if (!target) return;

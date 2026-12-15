@@ -19,7 +19,6 @@ import { refreshFleetBots } from "./connectorsStore";
 import { tr } from "./i18n";
 import { loadMcpDocument, refreshMcpServers } from "./mcpStore";
 import { loadQuickActions } from "./quickActionStore";
-import { loadRoutines } from "./routinesStore";
 import { loadSavedConnections } from "./sshRemoteStore";
 import { deviceContext } from "./state";
 
@@ -54,10 +53,11 @@ export interface AccountRecordsOverview {
 const recordsByDevice = signal<Record<string, AccountRecordsOverview | null>>({});
 export const accountRecords = computed(() => recordsByDevice()[deviceContext()] ?? null);
 
-const appliedListeners = new Set<(collection: string) => void>();
+type AppliedListener = (collection: string, origin?: string) => void;
+const appliedListeners = new Set<AppliedListener>();
 
 /** Runs `listener` after account items of a collection landed here. */
-export function onAccountRecordsApplied(listener: (collection: string) => void): () => void {
+export function onAccountRecordsApplied(listener: AppliedListener): () => void {
   appliedListeners.add(listener);
   return () => appliedListeners.delete(listener);
 }
@@ -71,7 +71,7 @@ function subscribe(): void {
     const collection = typeof payload?.collection === "string" ? payload.collection : "";
     for (const listener of appliedListeners) {
       try {
-        listener(collection);
+        listener(collection, meta.origin);
       } catch (error) {
         console.warn(`Applying account records failed: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -136,7 +136,6 @@ const RELOADERS: Record<string, () => void> = {
     void loadMcpDocument();
   },
   "ssh.profiles": () => void loadSavedConnections(),
-  routines: () => void loadRoutines(),
   bots: () => void refreshFleetBots(),
 };
 

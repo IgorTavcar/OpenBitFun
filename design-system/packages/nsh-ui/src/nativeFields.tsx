@@ -1,5 +1,5 @@
 import { Text, View, cleanup, type InputRef, type JSX, type StyleProp, type ViewRef, type ViewStyle } from "nsh";
-import { sizeToken, space, textRecipe, token, useAppearance } from "./appearance";
+import { lineBoxHeight, sizeToken, space, textRecipe, token, useAppearance } from "./appearance";
 import { Button, IconButton } from "./controls";
 import { FieldInput, FieldSurface } from "./fieldSurface";
 import { Icon, type LibraryIconName } from "./icon";
@@ -12,8 +12,8 @@ const textLineHeight = (size: number, leading: number) => Math.round(textSize(si
 // Keep the native editor around the text line. Mobile browsers otherwise
 // redirect taps on adjacent toolbar buttons to a full-height text input.
 // Tapping the rest of the field still focuses the editor via FieldSurface.
-function editorHeight(fontSize: number): number {
-  return Math.max(sizeToken("control.button.xsHeight"), Math.ceil(fontSize * sizeToken("type.label.md.lineHeight")));
+function editorHeight(lineHeight: number): number {
+  return Math.max(sizeToken("control.button.xsHeight"), lineBoxHeight(lineHeight));
 }
 
 export type InputSize = "sm" | "md" | "lg";
@@ -83,13 +83,14 @@ export function TextField(props: TextFieldProps) {
       : false;
   const fieldHeight = () => {
     const base = sizeToken("control.height." + (props.size ?? "md"));
-    return props.compact ? Math.max(base, 36) : base;
+    return Math.max(base, props.compact ? 36 : 0, editorHeight(inputLineHeight()) + 2 * sizeToken("border.width.default"));
   };
   const inputFontSize = () => {
     if (props.fontSize !== undefined) return props.fontSize;
     const base = textSize(props.monospace ? sizeToken("type.code.sm.fontSize") : sizeToken("type.label.md.fontSize"));
     return props.compact ? Math.max(16, base) : base;
   };
+  const inputLineHeight = () => inputFontSize() * sizeToken(props.monospace ? "type.code.sm.lineHeight" : "type.label.md.lineHeight");
   const placeholderColor = () => token("color.field.placeholder");
   return (
     <View style={[{ gap: space(2), minWidth: 0 }, props.style]}>
@@ -160,7 +161,7 @@ export function TextField(props: TextFieldProps) {
           style={{
             flex: 1,
             minWidth: 0,
-            height: props.multiline ? undefined : inset() ? editorHeight(inputFontSize()) : "100%",
+            height: props.multiline ? undefined : inset() ? editorHeight(inputLineHeight()) : "100%",
             minHeight: props.multiline
               ? Math.max(48, (props.minHeight ?? 84) - 16)
               : inset() ? undefined : Math.max(24, fieldHeight() - 2),
@@ -173,7 +174,7 @@ export function TextField(props: TextFieldProps) {
             letterSpacing: props.monospace ? 0 : inputFontSize() * sizeToken("type.label.md.letterSpacing"),
             lineHeight: props.multiline
               ? textLineHeight(props.monospace ? 12 : 13, 1.5)
-              : inputFontSize() * sizeToken(props.monospace ? "type.code.sm.lineHeight" : "type.label.md.lineHeight"),
+              : inputLineHeight(),
           }}
         />
         <If
@@ -276,12 +277,13 @@ export function SearchInput(props: SearchInputProps) {
   const clear = () => props.onClear ? props.onClear() : props.onChange("");
   const fieldHeight = () => {
     const base = sizeToken("control.height." + size());
-    return props.compact ? Math.max(base, 36) : base;
+    return Math.max(base, props.compact ? 36 : 0, editorHeight(inputLineHeight()) + 2 * sizeToken("border.width.default"));
   };
   const inputFontSize = () => {
     const base = textSize(sizeToken("type.label.md.fontSize"));
     return props.compact ? Math.max(16, base) : base;
   };
+  const inputLineHeight = () => inputFontSize() * sizeToken("type.label.md.lineHeight");
   const clearSize = () => props.compact ? fieldHeight() : sizeToken("control.iconButton.xsSize");
   const row = (isPanel: boolean) => (
     <FieldSurface appearance={bare() ? "embedded" : "field"} shape={(props.pill ?? true) ? "pill" : "field"}
@@ -341,7 +343,7 @@ export function SearchInput(props: SearchInputProps) {
         style={{
           flex: 1,
           minWidth: 0,
-          height: props.surfaceHeight ? editorHeight(inputFontSize()) : "100%",
+          height: props.surfaceHeight ? editorHeight(inputLineHeight()) : "100%",
           minHeight: props.surfaceHeight ? undefined : Math.max(24, fieldHeight() - 2),
           color: token(props.disabled ? "color.content.disabled" : "color.content.primary"),
           placeholderColor: placeholderColor(),
@@ -349,7 +351,7 @@ export function SearchInput(props: SearchInputProps) {
           fontFamily: (props.inputFont ?? useAppearance().fontFamily),
           fontSize: inputFontSize(),
           fontWeight: sizeToken("type.label.md.fontWeight"),
-          lineHeight: inputFontSize() * sizeToken("type.label.md.lineHeight"),
+          lineHeight: inputLineHeight(),
           letterSpacing: inputFontSize() * sizeToken("type.label.md.letterSpacing"),
         }}
       />

@@ -88,43 +88,22 @@ test('formal and nightly releases gate publication on Linux binaries', () => {
   assert.match(nightly, /needs:\s*\[[^\]]*build-artifacts[^\]]*\]/);
 
   for (const workflow of [desktop, nightly]) {
-    assert.match(workflow, /openbitfun-relay-server-\*\.tar\.gz/);
-    assert.match(workflow, /openbitfun-cli-\*\.tar\.gz/);
-    assert.match(workflow, /linux-release-assets\/\*\.tar\.gz\.sig/);
-    assert.match(workflow, /linux-release-assets\/\*\.tar\.gz\.sha256\.sig/);
-    assert.match(workflow, /\$\{(?:cli|archive)_url\}\.sha256\.sig/);
+    assert.doesNotMatch(workflow, /openbitfun-relay-server|relay-image\.json|packages:\s*write/);
+    assert.match(workflow, /scripts\/cli\/prepare-release\.sh/);
+    assert.match(workflow, /scripts\/cli\/verify-release\.sh/);
     assert.match(workflow, /linux-binaries-v1\.json/);
+    assert.match(workflow, /cli-binaries-v1\.json/);
   }
-
-  assert.match(reusable, /ubuntu-24\.04-arm/);
+  assert.match(reusable, /os: ubuntu-22\.04-arm/);
   assert.match(reusable, /aarch64-unknown-linux-gnu/);
   assert.match(reusable, /x86_64-unknown-linux-gnu/);
   assert.match(reusable, /scripts\/relay\/package-unix\.sh/);
   assert.match(reusable, /scripts\/cli\/package-unix\.sh/);
 });
 
-test('formal and nightly releases publish signed anonymous multi-platform Relay images', () => {
-  const formal = read('.github/workflows/desktop-package.yml');
-  const nightly = read('.github/workflows/nightly.yml');
+test('standalone Relay validation keeps both image architectures', () => {
   const dockerfile = read('src/apps/relay-server/Dockerfile.release');
   const smoke = read('scripts/relay/smoke-image.sh');
-
-  for (const workflow of [formal, nightly]) {
-    assert.match(workflow, /packages:\s*write/);
-    assert.match(workflow, /docker\/build-push-action@v7/);
-    assert.match(workflow, /platforms:\s*linux\/amd64,linux\/arm64/);
-    assert.match(
-      workflow,
-      /ghcr\.io\/\$\{GITHUB_REPOSITORY_OWNER,,\}\/openbitfun-relay-server/,
-    );
-    assert.match(workflow, /relay-image\.json/);
-    assert.match(workflow, /scripts\/sign-release-assets\.sh relay-image\.json/);
-    assert.match(workflow, /scripts\/relay\/smoke-image\.sh/);
-    assert.match(workflow, /Verify anonymous .*image access|Verify anonymous pull access/);
-    assert.match(workflow, /DOCKER_CONFIG="\$clean_config" docker buildx imagetools inspect/);
-  }
-  assert.match(formal, /latest_release=.*releases\/latest/);
-  assert.doesNotMatch(nightly, /openbitfun-relay-server:latest/);
 
   assert.match(smoke, /for arch in amd64 arm64/);
   assert.match(smoke, /\.State\.Health/);
@@ -138,16 +117,14 @@ test('formal and nightly releases publish signed anonymous multi-platform Relay 
   assert.match(dockerfile, /debian:trixie-slim/);
 });
 
-test('exactly one workflow publishes the Linux CLI archives', () => {
-  // Both cli-package.yml and desktop-package.yml run on `release: published`.
-  // If both built Linux they would upload identical asset names concurrently,
-  // and softprops/action-gh-release deletes a same-named asset before writing,
-  // so the two runs can destroy each other's upload.
+test('only a standalone CLI upload requests its own Linux artifacts from the shared producer', () => {
   const cli = read('.github/workflows/cli-package.yml');
 
+  assert.doesNotMatch(cli, /^  release:/m);
+  assert.match(cli, /^  workflow_call:/m);
   assert.doesNotMatch(cli, /target:\s*x86_64-unknown-linux-gnu/);
   assert.doesNotMatch(cli, /target:\s*aarch64-unknown-linux-gnu/);
-  assert.doesNotMatch(cli, /uses:\s+\.\/\.github\/workflows\/linux-binaries\.yml/);
+  assert.match(cli, /if: needs\.prepare\.outputs\.upload_to_release == 'true'\n    uses: \.\/\.github\/workflows\/linux-binaries\.yml/);
 
   // macOS and Windows stay owned by cli-package.yml.
   assert.match(cli, /target:\s*aarch64-apple-darwin/);
@@ -174,7 +151,7 @@ test('nightly publishes signed macOS CLI archives for SSH dispatch', () => {
   assert.match(nightlyArtifacts, /Package macOS CLI for SSH dispatch/);
   assert.match(nightlyArtifacts, /scripts\/cli\/package-unix\.sh "\$ASSET_VERSION" "\$TARGET"/);
   assert.match(nightlyArtifacts, /steps\.macos-cli\.outputs\.archive/);
-  assert.match(nightlyArtifacts, /openbitfun-cli-\*-apple-darwin\.tar\.gz\.sha256\.sig/);
-  assert.match(nightly, /for target in aarch64-apple-darwin x86_64-apple-darwin/);
-  assert.match(nightly, /\$\{archive\}\.sha256\.sig/);
+  assert.match(nightlyArtifacts, /OpenBitFun-CLI-\*\.tar\.gz\.sha256\.sig/);
+  assert.match(nightlyArtifacts, /scripts\/cli\/package-windows\.ps1/);
+  assert.match(nightly, /scripts\/cli\/verify-release\.sh/);
 });

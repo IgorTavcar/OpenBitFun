@@ -1,5 +1,5 @@
 import { effect, reduceMotion, signal, untracked, View, type JSX, type StyleProp, type TextStyle, type ViewProps, type ViewRef, type ViewStyle } from "nsh";
-import { focusPaint, ink, sizeToken, space, TextLabel, token, useAppearance, type Tone } from "./appearance";
+import { focusPaint, ink, lineBoxHeight, sizeToken, space, TextLabel, token, useAppearance, type Tone } from "./appearance";
 import { Icon, type LibraryIconName } from "./icon";
 import { MOTION_DURATION, paintTransition, tactileActiveStyle } from "./motion";
 
@@ -59,7 +59,6 @@ export function SegmentedControl<T extends string>(props: {
     if (pills() && large()) return sizeToken("control.height.md");
     return metric(large() ? "segmentHeightMd" : "segmentHeight");
   };
-  const height = () => Math.max((props.minHeight ?? 0) - 2 * (pad() + border()), itemHeight());
   const radius = () => {
     if (pills()) return large() ? sizeToken("radius.pill") : metric("pillSegmentRadius");
     if (!segmented()) return metric("segmentRadius");
@@ -116,6 +115,9 @@ export function SegmentedControl<T extends string>(props: {
     const base = sizeToken("type.meta.fontSize");
     return useAppearance().scaleText?.(base) ?? base;
   };
+  const labelLine = () => Math.round(font() * sizeToken("type.label.md.lineHeight"));
+  const height = () => Math.max((props.minHeight ?? 0) - 2 * (pad() + border()), itemHeight(),
+    lineBoxHeight(labelLine()) + (pills() ? 2 : 0));
   const selectedWeight = () => String(sizeToken(segmented()
     ? "type.label.sm.fontWeight" : "type.label.selected.fontWeight")) as TextStyle["fontWeight"];
   return <View role={props.interaction === "buttons" ? "group" : "tablist"} accessibilityLabel={props.label}
@@ -171,13 +173,13 @@ export function SegmentedControl<T extends string>(props: {
             ...paintTransition(MOTION_DURATION.fast) }}>
           {option().leading ?? (option().icon ? <Icon name={option().icon} size={metric(large() ? "iconSizeMd" : "iconSize")} tint={color()} /> : undefined)}
           <TextLabel size={font()} weight={chosen() ? selectedWeight() : sizeToken("type.label.md.fontWeight")}
-            lineHeight={Math.round(font() * sizeToken("type.label.md.lineHeight"))}
+            lineHeight={labelLine()}
             style={{ color: color(), minWidth: 0, flexShrink: props.scrollable ? 0 : 1, userSelect: "none",
               numberOfLines: 1, textOverflow: props.scrollable ? undefined : "ellipsis" }}>{option().label}</TextLabel>
           <If when={option().badge != null ? String(option().badge) : ""}>{badgeText => (
             <View style={{
               minWidth: large() ? 18 : 16,
-              height: large() ? 18 : 16,
+              minHeight: large() ? 18 : 16,
               paddingHorizontal: large() ? 5 : 4,
               borderRadius: sizeToken("radius.pill"),
               alignItems: "center",

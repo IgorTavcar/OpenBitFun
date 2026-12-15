@@ -7,6 +7,7 @@ import test from 'node:test';
 import {
   backendEnv,
   backendResources,
+  buildNativeUiAsync,
   cargoOutDir,
   computeNativeUiFingerprint,
   copyResources,
@@ -160,7 +161,7 @@ test('the packaged web bundle carries its ui-bundle.json, over the untouched fil
   assert.equal(existsSync(join(empty, 'ui-bundle.json')), false);
 });
 
-test('native UI build planning skips up-to-date bundles and keeps stamps outside nshOut', (t) => {
+test('native UI build planning skips up-to-date bundles and keeps stamps outside nshOut', async (t) => {
   const work = mkdtempSync(join(tmpdir(), 'openbitfun-native-ui-plan-'));
   t.after(() => rmSync(work, { recursive: true, force: true }));
   mkdirSync(join(work, 'src/nsh-ui/src'), { recursive: true });
@@ -193,17 +194,25 @@ test('native UI build planning skips up-to-date bundles and keeps stamps outside
   assert.equal(stampFile.startsWith(`${nshOut}${join('/', '')}`), false, 'stamp must live outside nshOut');
   assert.equal(planNativeUiBuild({ nshOut, fingerprint: fp1.fingerprint, apple: true }).shouldBuild, true);
 
-  writeFileSync(stampFile, JSON.stringify({ schema: 1, fingerprint: fp1.fingerprint }));
+  writeFileSync(stampFile, JSON.stringify({ schema: 2, fingerprint: fp1.fingerprint, apple: true }));
   assert.equal(planNativeUiBuild({ nshOut, fingerprint: fp1.fingerprint, apple: true }).shouldBuild, false);
   assert.equal(planNativeUiBuild({ nshOut, fingerprint: fp1.fingerprint, apple: true, force: true }).shouldBuild, true);
-  // Non-Apple bundles also require font notices.
-  assert.equal(planNativeUiBuild({ nshOut, fingerprint: fp1.fingerprint, apple: false }).shouldBuild, true);
-  mkdirSync(join(nshOut, 'third-party/fonts/harmonyos-sans'), { recursive: true });
-  writeFileSync(join(nshOut, 'third-party/fonts/harmonyos-sans/LICENSE.txt'), 'HarmonyOS license');
-  assert.equal(planNativeUiBuild({ nshOut, fingerprint: fp1.fingerprint, apple: false }).shouldBuild, true);
+
+  const prebuilt = () => buildNativeUiAsync({
+    nshOut, target: 'x86_64-pc-windows-msvc', env: { OPENBITFUN_PREBUILT_UI: '1' },
+  });
+  writeFileSync(stampFile, JSON.stringify({ schema: 2, ...fpWin }));
+  assert.equal(planNativeUiBuild({ nshOut, ...fpWin }).shouldBuild, true);
+  await assert.rejects(prebuilt, /missing bundled font notices/);
   mkdirSync(join(nshOut, 'third-party/fonts/fira-code'), { recursive: true });
   writeFileSync(join(nshOut, 'third-party/fonts/fira-code/LICENSE.txt'), 'Fira Code license');
-  assert.equal(planNativeUiBuild({ nshOut, fingerprint: fp1.fingerprint, apple: false }).shouldBuild, false);
+  assert.equal(planNativeUiBuild({ nshOut, ...fpWin }).shouldBuild, false);
+  assert.equal((await prebuilt()).built, false);
+
+  // Old prebuilt bundles still carry the former UI fonts.
+  writeFileSync(stampFile, JSON.stringify({ schema: 1, ...fpWin }));
+  assert.equal(planNativeUiBuild({ nshOut, ...fpWin }).shouldBuild, true);
+  await assert.rejects(prebuilt, /stamp .* is invalid/);
 });
 
 test('runner builds in isolated target/desktop-nsh-runner and stages next to backend lib', (t) => {

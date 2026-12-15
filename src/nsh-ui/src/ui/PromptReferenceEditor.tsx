@@ -4,7 +4,7 @@ import {
   history, keymap, scrollIntoView, setTextSelection, type RichEditorRef, type RichNodeJSON, type RichStepJSON,
 } from "nsh/base";
 import { tr } from "../i18n";
-import { promptReferenceParts, promptReferencesIn } from "../promptReferences";
+import { hasPotentialPromptReference, promptReferenceParts, promptReferencesIn } from "../promptReferences";
 import { dispatchRichEditorKey, richEditorForwardKeys, shortcutRecording } from "../shortcutsStore";
 import { inputFontSans, palette } from "../theme";
 import { ContextMenuOverlay, pushToast, type DropdownMenuItem } from "./overlays";
@@ -27,41 +27,35 @@ const referenceExtension = defineExtension({
 });
 
 function draftDocument(text: string): RichNodeJSON {
-  return {
-    type: "doc",
-    content: text.split(/\r\n?|\n/).map(line => ({
+  const references = hasPotentialPromptReference(text);
+  function paragraph(line: string): RichNodeJSON {
+    if (!references) return { type: "paragraph", content: line ? [{ type: "text", text: line }] : [] };
+    return {
       type: "paragraph",
       content: promptReferenceParts(line).map(part => part.kind === "text"
         ? { type: "text", text: part.text }
         : { type: referenceNode, attrs: { token: part.token } }),
-    })),
-  };
-}
-
-/** Replace complete references typed into a text node, preserving the editor's selection mapping. */
-function typedReferenceSteps(doc: RichNodeJSON): RichStepJSON[] {
-  const steps: RichStepJSON[] = [];
-  let pos = 0;
-  for (const block of doc.content ?? []) {
-    pos += 1;
-    for (const node of block.content ?? []) {
-      if (node.text) {
-        for (const reference of promptReferencesIn(node.text)) {
-          steps.push({
-            stepType: "replace", from: pos + reference.start, to: pos + reference.end,
-            slice: { content: [{ type: referenceNode, attrs: { token: reference.token } }] },
-          });
-        }
-      }
-      pos += node.text?.length ?? 1;
-    }
-    pos += 1;
+    };
   }
-  return steps.reverse();
+  return { type: "doc", content: text.split(/\r\n?|\n/).map(paragraph) };
 }
 
 /** Native positions count each reference atom once while the draft keeps its entire token. */
-function draftProjection(doc: RichNodeJSON) {
+function draftProjection(doc: RichNodeJSON, detectTypedReferences = false) {
+  const steps: RichStepJSON[] = [];
+  const inline = doc.content?.length === 1 ? doc.content[0]?.content : undefined;
+  const plain = inline?.length === 1 ? inline[0]?.text : undefined;
+  // One plain paragraph needs only the document's opening position, even for
+  // a long paste. Rich nodes and paragraph boundaries use the map below.
+  if (plain !== undefined && (!detectTypedReferences || !hasPotentialPromptReference(plain))) {
+    const clamp = (offset: number) => Math.max(0, Math.min(offset, plain.length));
+    return {
+      text: plain,
+      steps,
+      offsetAt: (position: number) => clamp(position - 1),
+      positionAt: (offset: number) => clamp(offset) + 1,
+    };
+  }
   const parts: string[] = [];
   const offsets = [0];
   const positions = [1];
@@ -75,7 +69,18 @@ function draftProjection(doc: RichNodeJSON) {
     for (const node of block.content ?? []) {
       if (node.type === referenceNode) append(String(node.attrs?.token ?? ""), 1);
       else if (node.type === "hardBreak") append("\n", 1);
-      else if (node.text) append(node.text, node.text.length);
+      else if (node.text) {
+        if (detectTypedReferences && hasPotentialPromptReference(node.text)) {
+          const pos = positions[positions.length - 1]!;
+          for (const reference of promptReferencesIn(node.text)) {
+            steps.push({
+              stepType: "replace", from: pos + reference.start, to: pos + reference.end,
+              slice: { content: [{ type: referenceNode, attrs: { token: reference.token } }] },
+            });
+          }
+        }
+        append(node.text, node.text.length);
+      }
     }
   }
   function translate(value: number, source: number[], target: number[]): number {
@@ -92,6 +97,8 @@ function draftProjection(doc: RichNodeJSON) {
   }
   return {
     text: parts.join(""),
+    // Apply from right to left so earlier positions still refer to this revision.
+    steps: steps.reverse(),
     offsetAt: (position: number) => translate(position, positions, offsets),
     positionAt: (offset: number) => translate(offset, offsets, positions),
   };
@@ -256,7 +263,8 @@ export function PromptReferenceEditor(props: {
   function currentProjection() {
     const revision = editor.revision;
     if (projectionRevision !== revision) {
-      projection = draftProjection(editor.doc);
+      // Change and selection events for a transaction share one native snapshot.
+      projection = draftProjection(editor.doc, true);
       projectionRevision = revision;
     }
     return projection;
@@ -364,14 +372,10 @@ export function PromptReferenceEditor(props: {
     insertText,
   };
   function emitChange() {
-    const doc = editor.doc;
-    projection = draftProjection(doc);
-    const snapshot = projection;
-    projectionRevision = editor.revision;
+    const snapshot = currentProjection();
     const selection = currentSelection(snapshot);
-    if (!composition && !editor.composing) {
-      const steps = typedReferenceSteps(doc);
-      if (steps.length) editor.dispatch({ steps, meta: { addToHistory: false } });
+    if (!composition && !editor.composing && snapshot.steps.length) {
+      editor.dispatch({ steps: snapshot.steps, meta: { addToHistory: false } });
     }
     lastRevision = editor.revision;
     if (snapshot.text !== props.draft()) props.onChange(snapshot.text, selection.end);

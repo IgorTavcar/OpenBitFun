@@ -1,4 +1,4 @@
-import { cleanup, createAnimatedValue, effect, Image, lifecycle, reduceMotion, Scroll, signal, View,
+import { cleanup, createAnimatedValue, effect, Image, lifecycle, reduceMotion, Scroll, signal, Text, View,
   type ImageProps, type JSX, type ScrollProps, type ScrollRef, type StyleProp, type TextStyle, type ViewProps, type ViewStyle } from "nsh";
 import { sizeToken, space, TextLabel, token, useAppearance } from "./appearance";
 import { cardFrameStyle } from "./surfaces";
@@ -34,7 +34,9 @@ export function Avatar(props: {
     style={[{ width: size(), height: size(), borderRadius: radius(), flexShrink: 0, overflow: "hidden",
       alignItems: "center", justifyContent: "center", backgroundColor: token("color.surface.tertiary") }, props.style]}>
     <If when={props.src && props.src !== broken()} else={props.children ??
-      <TextLabel size={size() * 0.38} weight="600" tone="secondary">{initials()}</TextLabel>}>
+      <Text adjustsFontSizeToFit style={{ fontFamily: useAppearance().fontFamily, fontSize: size() * 0.38,
+        fontWeight: "600", color: token("color.content.secondary"), numberOfLines: 1,
+        maxWidth: "100%", maxHeight: "100%" }}>{initials()}</Text>}>
       <Image src={props.src!} onError={() => broken.set(props.src)} style={{ width: size(), height: size(), borderRadius: radius(), objectFit: "cover" }} />
     </If>
   </View>;
@@ -152,7 +154,7 @@ export function AppearancePreviewCard(props: {
 
 export function NumberBadge(props: { value: number | string; label?: string; style?: SurfaceStyle }) {
   return <View accessibilityLabel={props.label} style={[{ alignSelf: "center", flexShrink: 0, minWidth: 18,
-    height: 18, paddingHorizontal: 5, alignItems: "center", justifyContent: "center", borderRadius: sizeToken("radius.pill"),
+    minHeight: 18, paddingHorizontal: 5, alignItems: "center", justifyContent: "center", borderRadius: sizeToken("radius.pill"),
     backgroundColor: token("color.surface.tertiary") }, props.style]}>
     <TextLabel size={11} lineHeight={14} weight="500" tone="secondary" style={{ fontVariant: ["tabular-nums"] }}>{props.value}</TextLabel>
   </View>;

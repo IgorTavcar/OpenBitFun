@@ -72,7 +72,8 @@ Assert-LastExitCode 'openbitfun --help'
 Assert-NoRedistributableRuntime $primary
 Assert-PluginHostResources $pluginHostDist
 
-$stageName = "openbitfun-cli-$Version-$Target"
+$stageName = & node (Join-Path $PSScriptRoot '..\release-assets.mjs') $Version $Target
+Assert-LastExitCode 'Resolve CLI release filename'
 $stageDir = Join-Path (Join-Path $OutputDir 'dist-cli') $stageName
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 Copy-Item -LiteralPath $primary -Destination $stageDir -Force

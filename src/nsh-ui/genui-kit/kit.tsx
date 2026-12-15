@@ -257,7 +257,8 @@ export default function kit() {
           if (!props.disabled) props.onPress?.();
         }}
         style={{
-          height: 32,
+          minHeight: 32,
+          maxWidth: "100%",
           paddingHorizontal: 12,
           flexDirection: "row",
           alignItems: "center",
@@ -274,7 +275,7 @@ export default function kit() {
         activeStyle={{ opacity: 0.76 }}
         disabledStyle={{ opacity: 0.4 }}
       >
-        <Text style={{ color: fg(), fontSize: size(13), fontWeight: "500" }}>{props.label}</Text>
+        <Text style={{ color: fg(), fontSize: size(13), fontWeight: "500", flexShrink: 1 }}>{props.label}</Text>
       </View>
     );
   }
@@ -342,7 +343,7 @@ export default function kit() {
           onChange={(event: { value: string }) => props.onChange?.(event.value)}
           onSubmit={() => props.onSubmit?.(props.value)}
           style={{
-            height: 34,
+            minHeight: 34,
             paddingHorizontal: 10,
             borderRadius: 8,
             borderWidth: 1,
@@ -369,6 +370,8 @@ export default function kit() {
       <View
         style={{
           flexDirection: "row",
+          flexWrap: "wrap",
+          maxWidth: "100%",
           alignSelf: "flex-start",
           padding: 2,
           gap: 2,
@@ -384,7 +387,8 @@ export default function kit() {
             onPress={() => props.onChange?.(item.value)}
             style={{
               paddingHorizontal: 10,
-              height: 26,
+              minHeight: 26,
+              maxWidth: "100%",
               justifyContent: "center",
               borderRadius: 6,
               backgroundColor: item.value === props.value ? theme().panelRaised : "transparent",
@@ -437,7 +441,8 @@ export default function kit() {
         style={{
           alignSelf: "flex-start",
           paddingHorizontal: 8,
-          height: 20,
+          minHeight: 20,
+          maxWidth: "100%",
           justifyContent: "center",
           borderRadius: 999,
           backgroundColor: toneColor(props.tone).bg,

@@ -41,12 +41,17 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 // set so a release-contract change cannot merge on compile-only evidence.
 const ALL_PACKAGE_INPUTS = new Set([
   'scripts/ci/classify-build-impact.mjs',
+  'scripts/cli/prepare-release.sh',
+  'scripts/cli/verify-release.sh',
   'scripts/collect-tauri-updater-assets.mjs',
   'scripts/desktop-package-platforms.json',
   'scripts/desktop-release-assets.mjs',
+  'scripts/generate-cli-binaries-manifest.mjs',
   'scripts/generate-linux-binaries-manifest.mjs',
+  'scripts/generate-release-downloads.mjs',
   'scripts/generate-tauri-latest-json.mjs',
   'scripts/openbitfun-release-sync.sh',
+  'scripts/release-assets.mjs',
   'scripts/release-channel.mjs',
   'scripts/set-build-version.mjs',
   'scripts/sign-release-assets.sh',

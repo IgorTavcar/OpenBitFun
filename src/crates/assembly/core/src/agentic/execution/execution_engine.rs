@@ -5023,10 +5023,16 @@ impl ExecutionEngine {
                     last_partial_recovery_reason = round_result.partial_recovery_reason.clone();
                 }
 
-                turn.observe_tool_results(
-                    &round_result.tool_calls,
-                    &round_result.tool_result_messages,
-                );
+                // Varying the progress wording must not change a repeated
+                // call's signature. The committed messages retain the label.
+                let mut observed_calls = round_result.tool_calls;
+                for call in &mut observed_calls {
+                    crate::agentic::tools::product_runtime::strip_activity_label(
+                        &call.tool_name,
+                        &mut call.arguments,
+                    );
+                }
+                turn.observe_tool_results(&observed_calls, &round_result.tool_result_messages);
 
                 let after_round_pressure = Self::estimate_auto_compression_pressure(
                     &messages,

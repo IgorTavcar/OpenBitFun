@@ -13,6 +13,9 @@ const bridgePlatforms = parseListArg(args['bridge-platforms'] || '');
 const forbiddenPlatformPrefixes = parseListArg(args['forbidden-platform-prefixes'] || '');
 const checkUrls = ['1', 'true', 'yes'].includes(String(args['check-urls'] || '').toLowerCase());
 
+// Releases through 2.0.0-beta.5 used the first suffix.
+const isWindowsInstaller = (url) => /-windows-(?:installer|x64|arm64)\.exe$/.test(url);
+
 const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
 if (version && manifest.version !== version) {
   fail(`Manifest version ${manifest.version} does not match expected ${version}`);
@@ -40,13 +43,13 @@ for (const [platform, entry] of Object.entries(manifest.platforms)) {
   if (entry.setup !== undefined) {
     const setup = entry.setup;
     if (!/^windows-(aarch64|x86_64)-nsh$/.test(platform) ||
-        typeof setup?.url !== 'string' || !setup.url.endsWith('-windows-installer.exe') ||
+        typeof setup?.url !== 'string' || !isWindowsInstaller(setup.url) ||
         typeof setup.signature !== 'string' || !setup.signature ||
         setup.url.slice(0, setup.url.lastIndexOf('/')) !== entry.url.slice(0, entry.url.lastIndexOf('/'))) {
       fail(`Invalid signed Windows setup entry for ${platform}`);
     }
   }
-  if (platform.startsWith('windows-') && entry.url.endsWith('-windows-installer.exe') &&
+  if (platform.startsWith('windows-') && isWindowsInstaller(entry.url) &&
       (entry.setup?.url !== entry.url || entry.setup?.signature !== entry.signature)) {
     fail(`Windows installer ${platform} must also be available to clients that read setup`);
   }

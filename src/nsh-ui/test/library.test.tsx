@@ -1,7 +1,4 @@
-// Library (visual spec §4.8): one page for assistants, agents, skills, spaces
-// and routines. The page draws the title, the "On {device}" scope chip, the
-// five tabs and one subtitle; each tab's scene draws only its toolbar and rows
-// under that (no page title, KPI rows or feature-list subtitle of its own).
+// Library contains reusable resources. Scheduled tasks live on their own page.
 
 import { expect, open, test } from "nsh/test";
 import { designTokens } from "../src/generated/designTokens";
@@ -37,31 +34,11 @@ function fleetNavigator() {
   };
 }
 
-function cronJob(id: string, name: string, schedule: Record<string, unknown>): Record<string, unknown> {
-  return {
-    id,
-    name,
-    schedule,
-    payload: { text: "Check open pull requests." },
-    enabled: true,
-    target: {
-      kind: "workspace",
-      workspace: { workspaceId: "workspace-1", workspacePath: "/repo" },
-      launch: { agentType: "Standard", modelId: null },
-    },
-    createdAtMs: 1763000000000,
-    updatedAtMs: 1763000000000,
-    state: {},
-  };
-}
-
-function openLibrary(size: typeof DESKTOP | typeof PHONE = DESKTOP, options: { fleet?: boolean; cronJobs?: Array<Record<string, unknown>> } = {}) {
+function openLibrary(size: typeof DESKTOP | typeof PHONE = DESKTOP, options: { fleet?: boolean } = {}) {
   const backend = createBackend();
   const baseInvoke = backend.handlers["openbitfun.invoke"];
   backend.handlers["openbitfun.invoke"] = (data: unknown) => {
     const action = (data as { action?: string }).action;
-    if (action === "list_cron_jobs") return { ok: true, value: options.cronJobs ?? [] };
-    if (action === "notify_cron_host_ready") return { ok: true, value: null };
     if (action === "get_assistant_workspaces") return { ok: true, value: [] };
     return baseInvoke(data);
   };
@@ -72,25 +49,34 @@ function openLibrary(size: typeof DESKTOP | typeof PHONE = DESKTOP, options: { f
   return open(HARNESS, { ...size, host: { handlers: host.handlers } }).then(app => ({ app, host }));
 }
 
-test("the Library header draws the title, the scope chip, and five tabs", async () => {
+test("the Library header draws the title, the scope chip, and four resource tabs", async () => {
   const { app } = await openLibrary();
   await app.waitFor("Library");
   await app.waitFor("On MacBook");
-  for (const tab of ["Assistants", "Agents", "Skills", "Spaces", "Routines"]) {
+  for (const tab of ["Assistants", "Agents", "Skills", "Spaces"]) {
     expect([tab, app.shows(`text:${tab}`)]).toEqual([tab, true]);
   }
   // The title uses the same page-title role as the design system.
   expect(Number(app.spanStyle("Library").fontSize)).toBe(designTokens.typography.pageTitle.size);
   expect(String(app.spanStyle("Library").fontWeight)).toBe(designTokens.typography.pageTitle.weight);
 
+  const scope = app.layout("library-scope-chip")!;
+  const checkAction = (id: string) => {
+    const action = app.layout(id)!;
+    expect(Math.abs(action.x + action.width - scope.x - scope.width)).toBeLessThanOrEqual(1);
+  };
+  checkAction("assistants-new");
+
   await app.press("library-tab-agents");
   // The hosted scene keeps its toolbar and its one primary button, and drops its own title.
   await app.waitFor("New agent");
+  checkAction("agents-create-bot");
   expect(app.shows("label:agents-search-input")).toBe(true);
   expect(app.texts()).not.toContain("Agents & Subagents");
 
   await app.press("library-tab-skills");
   await app.waitFor("label:skills-search-input");
+  checkAction("skills-install-folder-toggle");
 
   await app.press("library-tab-spaces");
   await app.waitFor("label:spaces-view-library");
@@ -98,15 +84,10 @@ test("the Library header draws the title, the scope chip, and five tabs", async 
   const refresh = app.layout("spaces-refresh")!;
   const gap = refresh.x - (lastTab.x + lastTab.width);
   expect(gap).toBeGreaterThanOrEqual(0);
-  expect(gap).toBeLessThanOrEqual(designTokens.metrics.space.md);
+  checkAction("spaces-import-package");
   expect(refresh.y).toBeLessThan(lastTab.y + lastTab.height);
-  const importFill = app.viewStyle("spaces-import-package")!.backgroundColor;
-  expect(importFill).toBeTruthy();
-
-  await app.press("library-tab-routines");
-  await app.waitFor("New routine");
-  expect(app.viewStyle("routines-new")!.backgroundColor).toBe(importFill);
-  expect(app.layout("routines-refresh")!.x).toBe(app.layout("library-tab-assistants")!.x);
+  expect(app.viewStyle("spaces-import-package")!.backgroundColor).toBeTruthy();
+  expect(app.shows("library-tab-routines")).toBe(false);
 });
 
 test("the scope chip lists runtime devices, disables offline ones and moves the device context", async () => {
@@ -206,33 +187,6 @@ test("Skill Groups reads and saves through the selected runtime and rejects unkn
   await app.waitFor("These groups use a newer format. Update OpenBitFun to edit them.");
   expect(app.enabled("skill-group-create")).toBe(false);
   expect(writes).toHaveLength(1);
-});
-
-test("an empty tab uses the boxless empty state with the Library's words and one action", async () => {
-  const { app } = await openLibrary();
-  await app.waitFor("Library");
-  await app.press("library-tab-routines");
-  await app.waitFor("No routines yet");
-  expect(app.shows("text:Run a check every morning, or a task once at a set time.")).toBe(true);
-  // Single primary CTA lives in the toolbar; empty state does not duplicate it or show empty filters.
-  expect(app.shows("label:routines-new")).toBe(true);
-  expect(app.shows("label:routines-empty-action")).toBe(false);
-  expect(app.shows("label:routines-filter-all")).toBe(false);
-});
-
-test("schedules read as words, and a cron-only schedule shows the expression without a Cron label", async () => {
-  const { app } = await openLibrary(DESKTOP, {
-    cronJobs: [
-      cronJob("cron-1", "Morning check", { kind: "cron", expr: "30 9 * * *" }),
-      cronJob("cron-2", "Half-hourly", { kind: "every", everyMs: 30 * 60_000 }),
-    ],
-  });
-  await app.waitFor("Library");
-  await app.press("library-tab-routines");
-  await app.waitFor("Morning check");
-  expect(app.shows("text:30 9 * * *")).toBe(true);
-  expect(app.texts().some(text => text.includes("Cron:"))).toBe(false);
-  expect(app.shows("text:Every 30m")).toBe(true);
 });
 
 test("on a phone the page keeps the tabs in a horizontal scroller and leaves the chip to the top bar", async () => {

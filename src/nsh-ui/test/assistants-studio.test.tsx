@@ -106,9 +106,14 @@ test("the assistants list puts the primary assistant first and offers delete onl
   await openAssistants(app);
   await app.waitFor("assistant-card-asst-1");
 
-  expect(app.texts()).toContain("Calm · Fox");
-  // An assistant without a vibe says so, as the desktop's card does.
-  expect(app.texts()).toContain("An assistant waiting to be defined");
+  expect(app.texts()).not.toContain("Calm · Fox");
+  expect(app.texts()).not.toContain("An assistant waiting to be defined");
+  expect(app.accessibility("id:assistant-card-asst-1")).toMatchObject({ label: "Muse", description: "Calm · Fox" });
+  await app.type("assistants-search-input", "Scout");
+  await app.waitFor("assistant-card-asst-1", { state: "gone" });
+  expect(app.shows("assistant-card-asst-2")).toBe(true);
+  await app.clear("assistants-search-input");
+  await app.waitFor("assistant-card-asst-1");
   // The page's one primary button creates an assistant.
   expect(app.shows("assistants-new")).toBe(true);
   await app.press("assistants-new");
@@ -147,8 +152,7 @@ test("the primary assistant leads the list even when the host lists it last", as
   await app.waitFor("nav-library");
   await openAssistants(app);
   await app.waitFor("assistant-primary-dot-asst-2");
-  const texts = app.texts();
-  expect(texts.indexOf("Scout")).toBeLessThan(texts.indexOf("Calm · Fox"));
+  expect(app.layout("assistant-card-asst-2")!.y).toBeLessThan(app.layout("assistant-card-asst-1")!.y);
 });
 
 test("the assistant page edits the name in place and the avatar from the picker", async () => {

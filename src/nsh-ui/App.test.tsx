@@ -947,6 +947,8 @@ test("the files scene lists changed files and reviews one as a diff", async () =
   });
   // The patch reaches the review view instead of the file's plain text.
   expect(app.texts().join("\n")).toContain("hello, diff");
+  await app.waitFor("text:+2");
+  await app.waitFor("text:-1");
 });
 
 test("pasting copies the clipboard's files into the workspace", async () => {

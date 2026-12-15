@@ -1,7 +1,7 @@
 import "../../src/agentEvents";
 import { mount, signal, Text, View } from "nsh";
-import { palette, space, textStyle } from "../../src/theme";
-import { Button, IconButton, SearchField, TextField, ToggleSwitch } from "../../src/ui/primitives";
+import { BASE_FONT_SIZE, palette, space, textSize, textStyle, uiFontBasePx } from "../../src/theme";
+import { Button, IconButton, SearchField, SegmentedTabs, TextField, ToggleSwitch } from "../../src/ui/primitives";
 import { TabGroup } from "../../src/ui/TabGroup";
 
 function Controls() {
@@ -41,6 +41,14 @@ function Controls() {
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
         <ToggleSwitch checked={enabled()} testID="reference-switch" accessibilityLabel="Enable notifications" onChange={enabled.set} />
         <ToggleSwitch value={enabled()} disabled testID="reference-disabled-switch" label="Read-only notifications" onChange={enabled.set} />
+      </View>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+        <Button testID="reference-resize" label="Resize" size="sm"
+          onPress={() => uiFontBasePx.set(uiFontBasePx() === 20 ? BASE_FONT_SIZE : 20)} />
+        <SegmentedTabs size="xs" value={tab()} onChange={tab.set}
+          options={[{ value: "recent", label: "预览", testID: "reference-segment" }, { value: "all", label: "Source" }]} />
+        <TextField testID="reference-heading" accessibilityLabel="Heading" size="sm" fontSize={textSize(22)}
+          value={query()} onChange={query.set} />
       </View>
     </View>
   );

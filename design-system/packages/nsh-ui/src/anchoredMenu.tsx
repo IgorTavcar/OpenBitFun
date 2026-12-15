@@ -2,11 +2,11 @@ import {
   Overlay, Scroll, Text, View, computed, effect, keymap, safeArea, signal, untracked, windowSize,
   type Align, type Bounds, type JSX, type KeyEvent, type Placement, type Point, type ViewRef, type ViewStyle,
 } from "nsh";
-import { focusPaint, sizeToken, space, token, useAppearance, type UiAppearance } from "./appearance";
+import { focusPaint, lineBoxHeight, sizeToken, space, token, useAppearance, type UiAppearance } from "./appearance";
 import { Icon, type LibraryIconName } from "./icon";
 import { MenuConfirmItem, MenuItem, MenuList, MenuSection, MenuSeparator } from "./menu";
 import {
-  MOTION_DURATION, MOTION_EASE_DRAWER_BEZIER, SlidingRowHighlight,
+  MOTION_DURATION, MOTION_EASE_DRAWER_BEZIER, SlidingRowHighlight, createRowMetrics,
   popoverOrigin, popupMenuTransform, pressTransition, tactileActiveStyle,
 } from "./motion";
 import { registerEscapeDismiss } from "./overlayStack";
@@ -78,7 +78,7 @@ export function ListRowContent(props: ListRowContentProps) {
       <If when={Boolean(props.leading) || Boolean(props.icon) || Boolean(props.reserveIconSlot)}>
         <View
           style={{
-            height: lineHeight(),
+            minHeight: lineBoxHeight(lineHeight()),
             minWidth: 16,
             flexShrink: 0,
             alignItems: "center",
@@ -129,7 +129,7 @@ export function ListRowContent(props: ListRowContentProps) {
       <If when={Boolean(props.trailing)}>
         <View
           style={{
-            height: lineHeight(),
+            minHeight: lineBoxHeight(lineHeight()),
             flexShrink: 0,
             flexDirection: "row",
             alignItems: "center",
@@ -216,34 +216,19 @@ function AnchoredMenuList(props: Pick<DropdownMenuProps, "compactItemHeight" | "
   const popupProgress = usePopupProgress();
   const open = props.sheetOpen ?? usePopupOpen();
   const confirmingId = () => props.confirmingId;
-  const enabledItems = () => props.items.filter(item => !item.header && !item.disabled && item.label);
-  const hasLeadingIcon = () => props.items.some(item => !item.header && Boolean(item.icon));
+  const enabledItems = computed(() => props.items.filter(item => !item.header && !item.disabled && item.label));
+  const hasLeadingIcon = computed(() => props.items.some(item => !item.header && Boolean(item.icon)));
   const activeId = signal<string | null>(props.sheet ? null : (enabledItems()[0]?.id ?? null));
   const activeDescendant = signal<ViewRef | null>(null);
   const rowRefs = new Map<string, ViewRef>();
-  const rowMetrics = signal<Record<string, { wrapY: number; itemY: number; height: number }>>({});
+  const metrics = createRowMetrics();
   let menuRef: ViewRef | null = null;
-
-  const updateRowMetric = (id: string, patch: Partial<{ wrapY: number; itemY: number; height: number }>) => {
-    rowMetrics.update(current => {
-      const prev = current[id] ?? { wrapY: 0, itemY: 0, height: 0 };
-      const next = { ...prev, ...patch };
-      if (prev.wrapY === next.wrapY && prev.itemY === next.itemY && prev.height === next.height) return current;
-      return { ...current, [id]: next };
-    });
-  };
-  const activeItem = () => {
+  const activeItem = computed(() => {
     const id = activeId();
-    if (!id || confirmingId() !== null) return null;
-    return props.items.find(item => item.id === id && !item.header && !item.disabled) ?? null;
-  };
-  const activeHighlightRect = computed<{ y: number; height: number } | null>(() => {
-    const item = activeItem();
-    if (!item) return null;
-    const metric = rowMetrics()[item.id];
-    if (!metric || metric.height <= 0) return null;
-    return { y: metric.wrapY + metric.itemY, height: metric.height };
+    if (id === null || confirmingId() !== null) return null;
+    return enabledItems().find(item => item.id === id) ?? null;
   });
+  const activeHighlightRect = computed(() => metrics.rect(activeItem()?.id ?? null));
 
   const highlight = (id: string | null, reveal = false) => {
     const node = id === null ? null : rowRefs.get(id) ?? null;
@@ -406,7 +391,7 @@ function AnchoredMenuList(props: Pick<DropdownMenuProps, "compactItemHeight" | "
           <Each of={props.items} key={item => item.id}>
             {item => (
               <View
-                onLayout={event => updateRowMetric(item().id, { wrapY: event.bounds.origin.y })}
+                onLayout={props.sheet ? undefined : event => metrics.update(item().id, { wrapY: event.bounds.origin.y })}
                 style={{ gap: menuSize("rowGap") }}
               >
                 <If when={item().separator}><MenuSeparator /></If>
@@ -422,8 +407,8 @@ function AnchoredMenuList(props: Pick<DropdownMenuProps, "compactItemHeight" | "
                           else rowRefs.delete(id);
                           if (id === activeId()) activeDescendant.set(node);
                         }}
-                        onLayout={event =>
-                          updateRowMetric(item().id, {
+                        onLayout={props.sheet ? undefined : event =>
+                          metrics.update(item().id, {
                             itemY: event.bounds.origin.y,
                             height: event.bounds.size.height,
                           })}

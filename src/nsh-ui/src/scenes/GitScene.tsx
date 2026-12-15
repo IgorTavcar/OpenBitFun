@@ -2,7 +2,7 @@ import { ToolPaneHeader } from "../ui/toolPane";
 import { Canvas, cleanup, Clipboard, computed, effect, List, Scroll, signal, Text, untracked, View, type JSX, type ViewRef } from "nsh";
 import { ensureWorkspaceWatch, openFileAt } from "../fileStore";
 import { isRemoteWorkspace as isRemoteWorkspaceRecord, joinWorkspacePath } from "../shared/workspaceUtils";
-import { DiffView } from "nsh/base";
+import { DiffView, type DiffStats } from "nsh/base";
 import { DesignSystemProvider } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { ActionItem } from "../../../../design-system/packages/nsh-ui/src/actions";
 import { TabGroup } from "../ui/TabGroup";
@@ -72,6 +72,8 @@ import {
   unstageGitFiles,
   workingFileFilter,
   type GitBranchRow,
+  type GitChangedFileRow,
+  type GitWorktreeRow,
   type GitCommitRow,
   type GitTab,
   holdGitStatusWatch,
@@ -254,18 +256,19 @@ const branchSelectOptions = computed<ReadonlyArray<SelectDropdownOption<string>>
   return options;
 });
 
-function matchesBranchFilter(branch: GitBranchRow): boolean {
-  const needle = branchFilter().trim().toLowerCase();
-  return !needle || branch.name.toLowerCase().includes(needle);
-}
-
-const localBranches = computed<GitBranchRow[]>(() =>
-  gitBranches().filter(branch => !branch.remote && matchesBranchFilter(branch)),
-);
-
-const remoteBranches = computed<GitBranchRow[]>(() =>
-  gitBranches().filter(branch => branch.remote && matchesBranchFilter(branch)),
-);
+const branchNeedle = computed(() => branchFilter().trim().toLowerCase());
+const matchingBranches = computed(() => {
+  const needle = branchNeedle();
+  const local: GitBranchRow[] = [];
+  const remote: GitBranchRow[] = [];
+  for (const branch of gitBranches()) {
+    if (needle && !branch.name.toLowerCase().includes(needle)) continue;
+    (branch.remote ? remote : local).push(branch);
+  }
+  return { local, remote };
+});
+const localBranches = () => matchingBranches().local;
+const remoteBranches = () => matchingBranches().remote;
 
 function filterPaths(paths: string[], query: string): string[] {
   const needle = query.trim().toLowerCase();
@@ -294,19 +297,6 @@ const filteredUnstaged = computed(() => {
 const filteredUntracked = computed(() =>
   filterPaths(gitStatus()?.untracked ?? [], workingFileFilter()),
 );
-
-function diffPatchStats(patch: string): { added: number; deleted: number } {
-  let added = 0;
-  let deleted = 0;
-  if (!patch) return { added, deleted };
-  for (const line of patch.split("\n")) {
-    if (line.startsWith("+") && !line.startsWith("+++")) added += 1;
-    else if (line.startsWith("-") && !line.startsWith("---")) deleted += 1;
-  }
-  return { added, deleted };
-}
-
-const selectedDiffStats = computed(() => diffPatchStats(selectedGitDiff()));
 
 function splitDisplayPath(path: string): { fileName: string; dirName: string } {
   const clean = path.replace(/[\\/]+$/, "");
@@ -491,15 +481,7 @@ function RowCheckbox(props: { path: string; label: string }) {
   );
 }
 
-/** Past this many rows a working-copy group mounts only the rows near the viewport. */
-export const GIT_ROWS_VIRTUALIZE_AT = 200;
-
-/**
- * The rows of one working-copy group. A short group renders every row; a long
- * one (a generated tree, a vendored directory) is a `List` laid out in the
- * scene's scroll view (`viewport="parent"`), so only the rows near the
- * viewport exist and a status change never rebuilds thousands of rows.
- */
+/** The scene scrolls all groups together. NSH recycles rows in that viewport. */
 function GitGroupRows<T>(props: {
   items: readonly T[];
   keyOf: (item: T) => string;
@@ -507,26 +489,17 @@ function GitGroupRows<T>(props: {
   children: (item: () => T) => JSX.Element;
 }) {
   return (
-    <If
-      when={props.items.length > GIT_ROWS_VIRTUALIZE_AT}
-      else={
-        <Each of={props.items} key={item => props.keyOf(item)}>
-          {item => props.children(item)}
-        </Each>
-      }
+    <List<T>
+      viewport="parent"
+      testID={props.testID}
+      each={props.items}
+      keyExtractor={props.keyOf}
+      estimatedItemSize={compactLayout() ? WORKBENCH_TOUCH_MIN : layout.navItemHeight}
+      contentStyle={{ gap: space.hair }}
+      style={{ width: "100%" }}
     >
-      <List<T>
-        viewport="parent"
-        testID={props.testID}
-        each={props.items}
-        keyExtractor={item => props.keyOf(item)}
-        estimatedItemSize={compactLayout() ? WORKBENCH_TOUCH_MIN : layout.navItemHeight}
-        contentStyle={{ gap: 2 }}
-        style={{ width: "100%" }}
-      >
-        {item => props.children(item)}
-      </List>
-    </If>
+      {item => props.children(item)}
+    </List>
   );
 }
 
@@ -646,6 +619,8 @@ function openWorkingCopyInFiles(path: string, compact: boolean): void {
 }
 
 function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: boolean }) {
+  const selectedDiffStats = signal<DiffStats | null>(null);
+  const hasDiff = computed(() => !diffLoading() && /\S/.test(selectedGitDiff()));
   // Stacked (narrow) layout: the change list first; a pressed row pushes its diff.
   const detailOpen = signal(false);
   effect(() => {
@@ -863,7 +838,7 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
                 onToggle={() => toggleGroup("conflicts")}
               />
               <If when={expanded().conflicts}>
-                <Each of={filteredConflicts()} key={path => `conflict:${path}`}>
+                <GitGroupRows items={filteredConflicts()} keyOf={path => `conflict:${path}`} testID="git-rows-conflicts">
                   {path => (
                     <GitFileRow
                       displayPath={displayRepoFilePath(path())}
@@ -892,7 +867,7 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
                       }
                     />
                   )}
-                </Each>
+                </GitGroupRows>
               </If>
             </View>
           </If>
@@ -1279,23 +1254,17 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
                   </Text>
                 </View>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 0 }}>
-                  <If when={!diffLoading() && Boolean(selectedGitDiff().trim())}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
-                      <Text
-                        style={{
-                          ...textStyle("mono", { color: palette().textMuted, tabular: true }),
-                        }}
-                      >
-                        {`+${formatCount(selectedDiffStats().added)}`}
-                      </Text>
-                      <Text
-                        style={{
-                          ...textStyle("mono", { color: palette().textMuted, tabular: true }),
-                        }}
-                      >
-                        {`-${formatCount(selectedDiffStats().deleted)}`}
-                      </Text>
-                    </View>
+                  <If when={hasDiff() ? selectedDiffStats() : null}>
+                    {stats => (
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
+                        <Text style={textStyle("mono", { color: palette().textMuted, tabular: true })}>
+                          {`+${formatCount(stats().added)}`}
+                        </Text>
+                        <Text style={textStyle("mono", { color: palette().textMuted, tabular: true })}>
+                          {`-${formatCount(stats().deleted)}`}
+                        </Text>
+                      </View>
+                    )}
                   </If>
                   <Text
                     style={{
@@ -1351,10 +1320,11 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
           </View>
         </If>
 
-        <If when={!diffLoading() && Boolean(selectedGitDiff().trim())}>
+        <If when={hasDiff()}>
           <View style={{ flex: 1, minWidth: 0, minHeight: 0, overflow: "hidden" }}>
             <DiffView
               patch={selectedGitDiff()}
+              onStatsChange={({ stats }) => selectedDiffStats.set(stats)}
               language="text"
               layout={props.compact ? "unified" : gitDiffLayout()}
               indicators="bars"
@@ -1370,7 +1340,7 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
           </View>
         </If>
 
-        <If when={!diffLoading() && !selectedGitDiff().trim()}>
+        <If when={!diffLoading() && !hasDiff()}>
           <View
             style={{
               flex: 1,
@@ -1491,7 +1461,8 @@ function BranchesView(props: { compact?: boolean }) {
                   </Text>
                 </View>
               </If>
-              <Each of={localBranches()} key={branch => `local:${branch.name}`}>
+              <List<GitBranchRow> viewport="parent" each={localBranches()} keyExtractor={branch => branch.name}
+                estimatedItemSize={space.x6l}>
                 {(branch, index) => (
                   <View
                     style={{
@@ -1587,7 +1558,7 @@ function BranchesView(props: { compact?: boolean }) {
                     </If>
                   </View>
                 )}
-              </Each>
+              </List>
             </View>
           </View>
 
@@ -1612,7 +1583,8 @@ function BranchesView(props: { compact?: boolean }) {
                   overflow: "hidden",
                 }}
               >
-                <Each of={remoteBranches()} key={branch => `remote:${branch.name}`}>
+                <List<GitBranchRow> viewport="parent" each={remoteBranches()} keyExtractor={branch => branch.name}
+                  estimatedItemSize={layout.touchTarget}>
                   {(branch, index) => (
                     <View
                       tooltip={<TooltipBubble text={branch().name} />}
@@ -1655,7 +1627,7 @@ function BranchesView(props: { compact?: boolean }) {
                       </View>
                     </View>
                   )}
-                </Each>
+                </List>
               </View>
             </View>
           </If>
@@ -2122,7 +2094,9 @@ function CommitDetailsPane(props: { compact?: boolean; stacked?: boolean; flexGr
                 <If when={commitFilesNote()}>
                   {note => <FloatingNotice tone="warning" message={localizeHostError(note())} />}
                 </If>
-                <Each of={commitFiles()} key={file => file.path}>
+                <List<GitChangedFileRow> viewport="parent" each={commitFiles()} keyExtractor={file => file.path}
+                  estimatedItemSize={compactLayout() ? WORKBENCH_TOUCH_MIN : layout.navItemHeight}
+                  contentStyle={{ gap: space.hair }}>
                   {file => (
                     <View
                       role="button"
@@ -2172,7 +2146,7 @@ function CommitDetailsPane(props: { compact?: boolean; stacked?: boolean; flexGr
                       </Text>
                     </View>
                   )}
-                </Each>
+                </List>
               </View>
             </Scroll>
             <View style={{ flex: 1, minHeight: 0, minWidth: 0, overflow: "hidden", borderTopWidth: 1, borderColor: palette().borderSubtle }}>
@@ -2495,7 +2469,8 @@ function WorktreesView(props: { compact?: boolean }) {
                 overflow: "hidden",
               }}
             >
-              <Each of={gitWorktrees()} key={wt => wt.path}>
+              <List<GitWorktreeRow> viewport="parent" each={gitWorktrees()} keyExtractor={wt => wt.path}
+                estimatedItemSize={space.x6l}>
                 {(wt, index) => (
                   <View
                     style={{
@@ -2578,7 +2553,7 @@ function WorktreesView(props: { compact?: boolean }) {
                     </If>
                   </View>
                 )}
-              </Each>
+              </List>
             </View>
           </If>
         </Scroll>

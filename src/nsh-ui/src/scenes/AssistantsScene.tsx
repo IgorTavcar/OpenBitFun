@@ -1,4 +1,6 @@
-import { cleanup, computed, effect, openUrl, Scroll, signal, Text, untracked, View, type ViewRef } from "nsh";
+import { ResourceList, ResourceRow, ResourceSkeleton } from "../ui/ResourceList";
+import { cleanup, computed, effect, List, openUrl, Scroll, signal, Text, untracked, View, type ViewRef } from "nsh";
+import type { SessionSummary } from "../api";
 import { revealPath } from "../fileStore";
 import { bindShortcutById } from "../shortcutsStore";
 import { isRemoteWorkspace, resolveWorkspaceMarkdownLink } from "../shared/workspaceUtils";
@@ -87,6 +89,7 @@ import {
   palette,
   radii,
   space,
+  lineBoxHeight,
   textLineHeight,
   textSize,
   textStyle,
@@ -113,8 +116,6 @@ import {
 import {
   LibraryActionButton,
   LibraryDetailHeader,
-  LibraryFilterBar,
-  LibraryInsetDivider,
   LibraryModalField,
   LibraryRefreshButton,
   LibraryToolbar,
@@ -303,125 +304,66 @@ export function assistantDetailShown(): boolean {
 type StudioTab = "persona" | "sessions";
 const studioTab = signal<StudioTab>("persona");
 
-/** The row's one line of detail: the vibe and creature, as the desktop's card writes them. */
 function assistantMeta(item: AssistantWorkspaceView): string {
-  return [item.identity.vibe || item.description || tr("assistants.gallery.noVibe"), item.identity.creature]
+  return [item.identity.vibe || item.description, item.identity.creature]
     .filter(Boolean)
     .join(" · ");
 }
 
-function CompanionGalleryRow(props: { item: AssistantWorkspaceView; first: boolean }) {
-  const isSelected = () => selectedAssistantId() === props.item.id;
-  const isPrimary = () => primaryAssistantId() === props.item.id;
-
+function AssistantRow(props: { item: AssistantWorkspaceView }) {
   return (
-    <View
-      style={{
-        position: "relative",
-        minHeight: assistantsEmbedded() ? 60 : STUDIO_TOUCH_MIN + space.sm,
-        flexDirection: "row",
-        alignItems: "center",
-        paddingRight: assistantsEmbedded() ? space.md : 0,
-        borderRadius: listDetailFlow() ? 0 : radii.md,
-        borderCurve: "continuous",
-        backgroundColor: isSelected() && !listDetailFlow() ? palette().panelHover : "transparent",
-        ...paintTransition(MOTION_DURATION.fast),
-      }}
-      hoverStyle={compactLayout() ? undefined : { backgroundColor: palette().panelHover }}
-    >
-      <If when={listDetailFlow() && !props.first}>
-        <LibraryInsetDivider inset={assistantsEmbedded() ? 68 : 56} />
-      </If>
-      <View
-        role="button"
-        accessibilityLabel={`assistant-card-${props.item.id}`}
-        accessibilityState={{ selected: isSelected() }}
-        onPress={() => {
-          studioMenuOpen.set(false);
-          openAssistantConfig(props.item.id);
-        }}
-        style={{
-          flex: 1,
-          minWidth: 0,
-          minHeight: assistantsEmbedded() ? 60 : STUDIO_TOUCH_MIN + space.sm,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: assistantsEmbedded() ? space.md : space.md,
-          paddingLeft: assistantsEmbedded() ? space.lg : space.md,
-          paddingRight: assistantsEmbedded() ? space.sm : space.md,
-          paddingVertical: assistantsEmbedded() ? space.md : space.sm,
-          cursor: "pointer",
-          userSelect: "none",
-          ...pressTransition(MOTION_DURATION.fast),
-        }}
-        activeStyle={tactileActiveStyle(0.99)}
-        focusVisibleStyle={{ ...focusRingStyle(), outlineOffset: -2 }}
-      >
+    <ResourceRow
+      title={props.item.name}
+      testID={`assistant-card-${props.item.id}`}
+      description={assistantMeta(props.item)}
+      inlineMetadata
+      selected={!listDetailFlow() && selectedAssistantId() === props.item.id}
+      leading={
         <AssistantAvatar
           avatar={props.item.identity.avatar}
           emoji={props.item.identity.emoji}
           name={props.item.name}
-          size={assistantsEmbedded() ? 36 : 32}
-          active={isSelected()}
+          size={space.x3l}
+          active={selectedAssistantId() === props.item.id}
           accessibilityLabel={`assistant-avatar-${props.item.id}`}
         />
-        <View style={{ flex: 1, minWidth: 0, gap: space.hair }}>
-          <View style={{ flexDirection: "row", alignItems: "center", minWidth: 0, gap: space.sm }}>
-            <Text
-              style={{
-                flexShrink: 1,
-                minWidth: 0,
-                color: palette().text,
-                fontSize: textSize(14),
-                fontWeight: "500",
-                lineHeight: textLineHeight(14, 1.35),
-                numberOfLines: 1,
-                textOverflow: "ellipsis",
-              }}
-            >
-              {props.item.name}
-            </Text>
-            <If when={isPrimary()}>
-              <Badge
-                label={tr("common.primary")}
-                size="xs"
-                tone="accent"
-                accessibilityLabel={`assistant-primary-dot-${props.item.id}`}
-              />
-            </If>
-          </View>
-          <Text
-            style={{
-              color: palette().textMuted,
-              fontSize: textSize(12),
-              lineHeight: textLineHeight(12, 1.4),
-              numberOfLines: 1,
-              textOverflow: "ellipsis",
-            }}
-          >
-            {assistantMeta(props.item)}
+      }
+      metadata={
+        <If when={primaryAssistantId() === props.item.id}>
+          <Badge label={tr("common.primary")} size="xs" tone="accent"
+            accessibilityLabel={`assistant-primary-dot-${props.item.id}`} />
+        </If>
+      }
+      notice={
+        <If when={!assistantsEmbedded()}>
+          <Text style={{ ...textStyle("caption"), numberOfLines: 1, textOverflow: "ellipsis" }}>
+            {assistantMeta(props.item) || tr("assistants.gallery.noVibe")}
           </Text>
-        </View>
-      </View>
-      <If when={assistantsEmbedded()}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
+        </If>
+      }
+      trailing={
+        <If when={!assistantsEmbedded() && listDetailFlow()}>
+          <Icon name="chevron-right" size={space.md} color={palette().textMuted} />
+        </If>
+      }
+      onOpen={() => {
+        studioMenuOpen.set(false);
+        openAssistantConfig(props.item.id);
+      }}
+      actions={
+        <If when={assistantsEmbedded()}>
           <IconButton
             icon="message-circle"
-            size="xs"
+            size={compactLayout() ? "lg" : "sm"}
+            boxSize={compactLayout() ? layout.touchTarget : undefined}
             tooltip={tr("assistants.chat")}
-            accessibilityLabel={`assistant-row-chat-${props.item.id}`}
-            style={libraryTouchStyle(true)}
+            testID={`assistant-row-chat-${props.item.id}`}
+            accessibilityLabel={tr("assistants.chat")}
             onPress={() => chatWithAssistant(props.item)}
           />
-          <Icon name="chevron-right" size={12} color={palette().textMuted} />
-        </View>
-      </If>
-      <If when={!assistantsEmbedded() && listDetailFlow()}>
-        <View style={{ paddingRight: space.md }}>
-          <Icon name="chevron-right" size={12} color={palette().textMuted} />
-        </View>
-      </If>
-    </View>
+        </If>
+      }
+    />
   );
 }
 
@@ -452,19 +394,6 @@ function CreateAssistantRow() {
       activeStyle={tactileActiveStyle(0.985)}
       focusVisibleStyle={{ ...focusRingStyle(), outlineOffset: -2 }}
     >
-      <If when={studioCompact() && assistants().length > 0}>
-        <View
-          style={{
-            position: "absolute",
-            top: 0,
-            left: 56,
-            right: 0,
-            height: 1,
-            backgroundColor: palette().borderSubtle,
-            pointerEvents: "none",
-          }}
-        />
-      </If>
       <View style={{ width: 32, height: 32, alignItems: "center", justifyContent: "center" }}>
         <Icon name="plus" size={16} color={palette().textMuted} />
       </View>
@@ -610,23 +539,10 @@ function CompanionsRail() {
             />
           </If>
           <If when={assistants().length > 0}>
-            <View
-              style={
-                studioCompact()
-                  ? {
-                      borderRadius: radii.lg,
-                      borderCurve: "continuous",
-                      borderWidth: 1,
-                      borderColor: palette().borderSubtle,
-                      backgroundColor: palette().panelRaised,
-                      overflow: "hidden",
-                    }
-                  : { gap: 2 }
-              }
-            >
-              <Each of={galleryAssistants()} key={item => item.id}>
-                {(item, idx) => <CompanionGalleryRow item={item()} first={idx() === 0} />}
-              </Each>
+            <View style={{ gap: space.xs }}>
+              <ResourceList items={galleryAssistants()} keyOf={item => item.id}>
+                {item => <AssistantRow item={item()} />}
+              </ResourceList>
               <If when={assistants().length < 3}>
                 <CreateAssistantRow />
               </If>
@@ -638,13 +554,24 @@ function CompanionsRail() {
   );
 }
 
-/** The Library's Assistants tab: clean uniform action bar, adaptive search (> 6), and inset list. */
 function AssistantLibraryList() {
-  const showSearch = () => assistants().length > 6 || assistantSearch().trim().length > 0;
   return (
     <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }}>
       <LibraryToolbar
         accessibilityLabel="assistants-toolbar"
+        fillLeading
+        leading={
+          <SearchField
+            surface="filter"
+            size="sm"
+            pill={false}
+            value={assistantSearch()}
+            placeholder={tr("assistants.searchPlaceholder")}
+            accessibilityLabel="assistants-search-input"
+            style={{ flex: 1, minWidth: 0, ...(libraryTouchStyle() ?? {}) }}
+            onChange={val => assistantSearch.set(val)}
+          />
+        }
         primary={
           <>
             <LibraryRefreshButton
@@ -663,20 +590,6 @@ function AssistantLibraryList() {
           </>
         }
       />
-      <If when={showSearch()}>
-        <LibraryFilterBar>
-          <SearchField
-            surface="filter"
-            size="sm"
-            pill={false}
-            value={assistantSearch()}
-            placeholder={tr("assistants.searchPlaceholder")}
-            accessibilityLabel="assistants-search-input"
-            style={{ flex: 1, minWidth: 0, ...(libraryTouchStyle() ?? {}) }}
-            onChange={val => assistantSearch.set(val)}
-          />
-        </LibraryFilterBar>
-      </If>
       <View style={libraryBodyStyle()}>
         <If when={assistantsNotice()}>
           {notice => (
@@ -692,10 +605,7 @@ function AssistantLibraryList() {
           {err => <FloatingNotice tone="danger" message={localizeHostError(err())} />}
         </If>
         <If when={assistantsLoading() && assistants().length === 0}>
-          <View style={{ gap: space.sm }}>
-            <SkeletonBlock height={60} borderRadius={radii.lg} />
-            <SkeletonBlock height={60} borderRadius={radii.lg} />
-          </View>
+          <ResourceSkeleton />
         </If>
         <If when={!assistantsLoading() && assistants().length === 0}>
           <StudioEmpty
@@ -735,11 +645,9 @@ function AssistantLibraryList() {
           />
         </If>
         <If when={visibleGalleryAssistants().length > 0}>
-          <InsetGroup accessibilityLabel="assistants-list">
-            <Each of={visibleGalleryAssistants()} key={item => item.id}>
-              {(item, idx) => <CompanionGalleryRow item={item()} first={idx() === 0} />}
-            </Each>
-          </InsetGroup>
+          <ResourceList items={visibleGalleryAssistants()} keyOf={item => item.id} accessibilityLabel="assistants-list">
+            {item => <AssistantRow item={item()} />}
+          </ResourceList>
         </If>
       </View>
     </Scroll>
@@ -1033,7 +941,8 @@ function AssistantNameEditor(props: { assistant: AssistantWorkspaceView }) {
         style={{
           flex: 1,
           minWidth: 0,
-          height: textLineHeight(22, 1.25),
+          height: lineBoxHeight(textLineHeight(22, 1.25)) + space.hair,
+          lineHeight: textLineHeight(studioCompact() ? 17 : 22, 1.25),
           marginHorizontal: -space.xs,
           paddingHorizontal: space.xs,
           borderRadius: radii.sm,
@@ -1129,7 +1038,8 @@ function AssistantSessionsPane(props: { assistant: AssistantWorkspaceView }) {
             }
           >
             <InsetGroup>
-              <Each of={assistantSessions()} key={item => item.sessionId}>
+              <List<SessionSummary> viewport="parent" each={assistantSessions()} keyExtractor={item => item.sessionId}
+                estimatedItemSize={STUDIO_TOUCH_MIN}>
                 {(session, index) => (
                   <InsetRow
                     first={index() === 0}
@@ -1140,7 +1050,7 @@ function AssistantSessionsPane(props: { assistant: AssistantWorkspaceView }) {
                     onPress={() => void openAssistantSession(props.assistant, session().sessionId)}
                   />
                 )}
-              </Each>
+              </List>
             </InsetGroup>
           </If>
         </View>

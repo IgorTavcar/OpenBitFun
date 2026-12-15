@@ -829,7 +829,7 @@ test("a live round cuts its text at each tool call and shows the tool's result",
     toolEvent: { event_type: "Started", tool_id: "live-1", tool_name: "ExecCommand", params: { cmd: "cargo build" } },
   });
   await app.waitFor("label:explore-group-explore:tool:live-1");
-  expect(app.texts()).toContain("Thinking…");
+  expect(app.texts()).toContain("Running a command…");
   await send("agentic://tool-event", {
     roundId: "r1",
     toolEvent: {
@@ -2870,13 +2870,13 @@ test("consecutive live explore rounds fold directly into one collapsed group wit
     },
   });
 
-  // Both explore-only rounds fold immediately into one collapsed ExploreGroupCard with in-place RollingCount digits.
+  // The two finished reads share a collapsed group.
   await app.waitFor("label:explore-group-explore:tool:read-1");
   expect(app.texts().join("")).toContain("2 files");
   expect(app.texts().join("\n")).not.toContain("a.ts");
   expect(app.texts().join("\n")).not.toContain("b.ts");
 
-  // A third explore tool ticks the numeric counter in-place under the exact same card key.
+  // A third read keeps the same card key and disclosure.
   await app.host.send("openbitfun.event", {
     event: "agentic://tool-event",
     payload: {
@@ -3785,25 +3785,25 @@ test("interleaved thinking and non-explore commands fold both live and settled w
         event_type: "Started",
         tool_id: "cmd-2",
         tool_name: "ExecCommand",
-        params: { command: "footprint -p 123" },
+        params: { command: "footprint -p 123", activity_label: "Checking memory usage" },
       },
     },
   });
 
-  // All non-text steps (thinking-1, cmd-1, thinking-2, running cmd-2) stay folded inside one steady "Thinking…" row.
-  await app.waitFor("label:explore-group-explore:tool:cmd-1");
-  expect(app.texts()).toContain("Thinking…");
-  expect(app.texts()).not.toContain("Running");
-  expect(app.texts().join("")).toContain("2 commands");
+  // The group shows the current activity without exposing commands or reasoning.
+  await app.waitFor("label:explore-group-explore:tool:cmd-1 >> text:Checking memory usage");
+  expect(app.texts()).not.toContain("Thinking…");
+  expect(app.texts().join("")).not.toContain("2 commands");
+  expect(app.texts().join("")).not.toContain("Now checking footprint.");
   expect(app.texts().join("\n")).not.toContain("ps aux");
   expect(app.texts().join("\n")).not.toContain("footprint -p 123");
   expect(app.shows("label:turn-waiting-indicator")).toBe(false);
 
-  // Expanding reveals all inner rows and confirms r-2 thinking is settled (only the outer group heading shows "Thinking…").
+  // Both thoughts have settled when the second command starts.
   await app.press("label:explore-group-explore:tool:cmd-1");
   await app.waitFor("ps aux");
   await app.waitFor("footprint -p 123");
-  expect(app.texts().filter(t => t === "Thinking…").length).toBe(1);
+  expect(app.texts()).not.toContain("Thinking…");
 
   // Once cmd-2 finishes, the group settles immediately to "Ran 2 commands" (never lingering in "Running"
   // or "Thinking…" while session-1 awaits approval) and keeps the expanded rail open.
@@ -3860,7 +3860,7 @@ test("sending a message immediately shows a waiting indicator until streaming st
   expect(app.texts()).not.toContain("Thinking…");
 
   // Hides once a tool starts running inside the folded group, and the folded group absorbs
-  // inter-round waiting in place ("Thinking…") with zero vertical bounce.
+  // inter-round waiting in place with zero vertical bounce.
   await app.host.send("openbitfun.event", {
     event: "agentic://tool-event",
     payload: {
@@ -3877,8 +3877,8 @@ test("sending a message immediately shows a waiting indicator until streaming st
   });
   await app.waitFor("label:explore-group-explore:tool:read-1");
   await app.waitUntil(() => !app.shows("label:turn-waiting-indicator"));
-  // Keeps the steady "Thinking…" label across tool execution and inter-round gaps (never flickers to "Exploring").
-  expect(app.texts()).toContain("Thinking…");
+  // An older runtime without a caption still names the operation and file.
+  expect(app.texts()).toContain("Reading main.rs");
   expect(app.texts()).not.toContain("Exploring");
 
   await app.host.send("openbitfun.event", {
@@ -3895,7 +3895,7 @@ test("sending a message immediately shows a waiting indicator until streaming st
       },
     },
   });
-  await app.waitUntil(() => app.texts().includes("Thinking…"));
+  await app.waitUntil(() => app.texts().includes("Reviewing the results…"));
   expect(app.shows("label:turn-waiting-indicator")).toBe(false);
 
   // Pauses while waiting on a user permission prompt, then resumes when resolved.
@@ -3913,12 +3913,12 @@ test("sending a message immediately shows a waiting indicator until streaming st
     },
   });
   await app.waitFor("allow-once-perm-wait-1");
-  await app.waitUntil(() => !app.texts().includes("Thinking…"));
+  await app.waitUntil(() => !app.texts().includes("Reviewing the results…"));
   expect(app.shows("label:turn-waiting-indicator")).toBe(false);
 
   await app.press("allow-once-perm-wait-1");
   await app.waitFor("allow-once-perm-wait-1", { state: "gone" });
-  await app.waitUntil(() => app.texts().includes("Thinking…"));
+  await app.waitUntil(() => app.texts().includes("Reviewing the results…"));
 
   // Settles cleanly as soon as assistant text begins streaming in the next round.
   await app.host.send("openbitfun.event", {
@@ -3926,7 +3926,7 @@ test("sending a message immediately shows a waiting indicator until streaming st
     payload: { sessionId: "session-wait", turnId: "turn-wait-1", roundId: "r-2", contentType: "text", text: "Boot starts in main." },
   });
   await app.waitFor("Boot starts in main.");
-  await app.waitUntil(() => !app.texts().includes("Thinking…"));
+  await app.waitUntil(() => !app.texts().includes("Reviewing the results…"));
   expect(app.texts()).toContain("Explored");
   expect(app.shows("label:turn-waiting-indicator")).toBe(false);
 
@@ -3962,98 +3962,40 @@ test("multi-command live turn stays in one steady folded row without leaking too
   const initialRow = app.layout("label:turn-waiting-indicator");
   expect(initialRow).not.toBeNull();
 
-  // Command 1 starts directly inside the single folded group row at the same y; label stays steady on "Thinking…".
-  await app.host.send("openbitfun.event", {
-    event: "agentic://tool-event",
-    payload: {
-      sessionId: "session-multi-cmd",
-      turnId: "turn-multi-1",
-      roundId: "r-1",
-      toolEvent: { event_type: "Started", tool_id: "c1", tool_name: "ExecCommand", params: { command: "git status" } },
-    },
-  });
-  await app.waitFor("label:explore-group-explore:tool:c1");
-  await app.waitUntil(() => !app.shows("label:turn-waiting-indicator"));
-  expect(app.texts()).toContain("Thinking…");
-  expect(app.texts()).not.toContain("Running");
-  expect(app.texts().join("")).toContain("1 command");
-  expect(app.texts()).not.toContain("git status");
-  const rowAfterCmd1Start = app.layout("label:explore-group-explore:tool:c1");
-  expect(rowAfterCmd1Start?.y).toBe(initialRow?.y);
+  const group = "label:explore-group-explore:tool:c1";
+  const steps = [
+    ["git status", "Checking the working tree"],
+    ["git log -n 5", "Reviewing recent changes"],
+    ["git diff --stat", "Identifying affected files"],
+  ];
+  for (let index = 0; index < steps.length; index++) {
+    const [command, activity_label] = steps[index]!;
+    const tool = { tool_id: `c${index + 1}`, tool_name: "ExecCommand" };
+    const emit = (event_type: string, fields: Record<string, unknown>) => app.host.send("openbitfun.event", {
+      event: "agentic://tool-event",
+      payload: {
+        sessionId: "session-multi-cmd",
+        turnId: "turn-multi-1",
+        roundId: `r-${index + 1}`,
+        toolEvent: { ...tool, event_type, ...fields },
+      },
+    });
+    await emit("Started", { params: { command, activity_label } });
+    await app.waitFor(`${group} >> text:${activity_label}`);
+    expect(app.shows("label:turn-waiting-indicator")).toBe(false);
+    expect(app.texts()).not.toContain("Thinking…");
+    expect(app.texts().join("")).not.toContain(`${index + 1} command`);
+    expect(app.texts().join("")).not.toContain(command);
+    expect(app.layout(group)?.y).toBe(initialRow?.y);
 
-  // Command 1 finishes -> same row stays "Thinking… 1 command" without horizontal label jumping.
-  await app.host.send("openbitfun.event", {
-    event: "agentic://tool-event",
-    payload: {
-      sessionId: "session-multi-cmd",
-      turnId: "turn-multi-1",
-      roundId: "r-1",
-      toolEvent: { event_type: "Completed", tool_id: "c1", tool_name: "ExecCommand", result: { output: "clean" } },
-    },
-  });
-  await app.waitUntil(() => app.texts().includes("Thinking…"));
-  expect(app.texts()).not.toContain("Running");
-  expect(app.shows("label:turn-waiting-indicator")).toBe(false);
-  expect(app.layout("label:explore-group-explore:tool:c1")?.y).toBe(initialRow?.y);
-
-  // Command 2 runs -> ticks to "Thinking… 2 commands" in place without switching label.
-  await app.host.send("openbitfun.event", {
-    event: "agentic://tool-event",
-    payload: {
-      sessionId: "session-multi-cmd",
-      turnId: "turn-multi-1",
-      roundId: "r-2",
-      toolEvent: { event_type: "Started", tool_id: "c2", tool_name: "ExecCommand", params: { command: "git log -n 5" } },
-    },
-  });
-  await app.waitUntil(() => app.texts().join("").includes("2 commands"));
-  expect(app.texts()).toContain("Thinking…");
-  expect(app.texts()).not.toContain("Running");
-  expect(app.texts()).not.toContain("git log -n 5");
-  expect(app.shows("label:turn-waiting-indicator")).toBe(false);
-  expect(app.layout("label:explore-group-explore:tool:c1")?.y).toBe(initialRow?.y);
-
-  // Command 2 completes -> stays "Thinking… 2 commands".
-  await app.host.send("openbitfun.event", {
-    event: "agentic://tool-event",
-    payload: {
-      sessionId: "session-multi-cmd",
-      turnId: "turn-multi-1",
-      roundId: "r-2",
-      toolEvent: { event_type: "Completed", tool_id: "c2", tool_name: "ExecCommand", result: { output: "5 commits" } },
-    },
-  });
-  await app.waitUntil(() => app.texts().includes("Thinking…"));
-  expect(app.texts()).not.toContain("Running");
-  expect(app.layout("label:explore-group-explore:tool:c1")?.y).toBe(initialRow?.y);
-
-  // Command 3 starts and completes -> ticks to 3 commands at the exact same y without label flip.
-  await app.host.send("openbitfun.event", {
-    event: "agentic://tool-event",
-    payload: {
-      sessionId: "session-multi-cmd",
-      turnId: "turn-multi-1",
-      roundId: "r-3",
-      toolEvent: { event_type: "Started", tool_id: "c3", tool_name: "ExecCommand", params: { command: "git diff --stat" } },
-    },
-  });
-  await app.waitUntil(() => app.texts().join("").includes("3 commands"));
-  expect(app.texts()).toContain("Thinking…");
-  expect(app.texts()).not.toContain("Running");
-  expect(app.texts()).not.toContain("git diff --stat");
-
-  await app.host.send("openbitfun.event", {
-    event: "agentic://tool-event",
-    payload: {
-      sessionId: "session-multi-cmd",
-      turnId: "turn-multi-1",
-      roundId: "r-3",
-      toolEvent: { event_type: "Completed", tool_id: "c3", tool_name: "ExecCommand", result: { output: "2 files" } },
-    },
-  });
-  await app.waitUntil(() => app.texts().includes("Thinking…"));
-  expect(app.texts()).not.toContain("Running");
-  expect(app.layout("label:explore-group-explore:tool:c1")?.y).toBe(initialRow?.y);
+    await emit("Progress", { message: "private command output" });
+    expect(app.texts().join("")).not.toContain("private command output");
+    await emit("Completed", { result: { output: "done" } });
+    // The named task stays readable between rounds even for instant calls.
+    expect(app.texts()).toContain(activity_label);
+    expect(app.shows("label:turn-waiting-indicator")).toBe(false);
+    expect(app.layout(group)?.y).toBe(initialRow?.y);
+  }
 
   // Answer text takes the next row cleanly while the folded row settles to "Ran 3 commands".
   await app.host.send("openbitfun.event", {
@@ -4067,7 +4009,7 @@ test("multi-command live turn stays in one steady folded row without leaking too
     },
   });
   await app.waitFor("Here are the 5 commits from this week.");
-  await app.waitUntil(() => !app.texts().includes("Thinking…"));
+  await app.waitUntil(() => !app.texts().includes("Identifying affected files"));
   expect(app.texts()).toContain("Ran");
   expect(app.texts().join("")).toContain("3 commands");
   expect(app.shows("label:turn-waiting-indicator")).toBe(false);
@@ -4372,67 +4314,83 @@ test("creating a session on the active workspace reuses cached default mode and 
   ).toBe(false);
 });
 
-test("live folded process summary keeps visual space after commas between count segments", async () => {
+test("live actions replace the mixed counters and only use complete, top-level captions", async () => {
+  const sessionId = "session-activity";
   const backend = createBackend({
-    sessions: [
-      {
-        sessionId: "session-comma-space",
-        sessionName: "Comma spacing",
-        lastUpdated: 1763150000000,
-        messageCount: 0,
-        agentType: "Standard",
-      },
-    ],
+    sessions: [{ sessionId, sessionName: "Live activity", messageCount: 0, workspaceId: "workspace-1" }],
   });
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
-  await openSession(app, "Comma spacing");
-  await app.waitFor("How can I help today?");
-
-  const send = (event: string, payload: Record<string, unknown>) =>
+  await openSession(app, "Live activity");
+  const turn = { sessionId, turnId: "turn-activity", roundId: "r1" };
+  backend.setRunningTurn(sessionId, turn.turnId);
+  await app.host.send("openbitfun.event", {
+    event: "agentic://dialog-turn-started", payload: { ...turn, userInput: "Inspect and run" },
+  });
+  const send = (event_type: string, tool_id: string, tool_name: string, params?: unknown) =>
     app.host.send("openbitfun.event", {
-      event,
-      payload: { sessionId: "session-comma-space", turnId: "turn-comma-1", ...payload },
+      event: "agentic://tool-event",
+      payload: { ...turn, toolEvent: { event_type, tool_id, tool_name, params } },
     });
-
-  await send("agentic://dialog-turn-started", { userInput: "Inspect and run" });
-  await send("agentic://tool-event", {
-    roundId: "r-1",
-    toolEvent: { event_type: "Started", tool_id: "read-1", tool_name: "Read", params: { file_path: "/repo/a.ts" } },
+  const group = "label:explore-group-explore:tool:read-1";
+  await send("Started", "read-1", "Read", { file_path: "/repo/a.ts" });
+  await app.waitFor(`${group} >> text:Reading a.ts`);
+  const before = app.layout(group);
+  await send("Started", "grep-1", "Grep", { pattern: "foo", activity_label: "Finding callers" });
+  await app.waitFor(`${group} >> text:Finding callers`);
+  await send("Completed", "grep-1", "Grep");
+  await app.waitFor(`${group} >> text:Reading a.ts`);
+  await send("Completed", "read-1", "Read");
+  await send("ParamsPartial", "exec-1", "ExecCommand", '{"activity_label":"Checking');
+  await app.waitFor(`${group} >> text:Preparing the next step…`);
+  expect(app.texts()).not.toContain("Checking");
+  await send("ParamsPartial", "exec-1", "ExecCommand", '  the\\nlogin flow", "cmd": "secret');
+  await app.waitFor(`${group} >> text:Checking the login flow`);
+  await send("Started", "exec-1", "ExecCommand", {
+    cmd: "secret", activity_label: "Checking the login flow", nested: { activity_label: "Wrong" },
   });
-  await send("agentic://tool-event", {
-    roundId: "r-1",
-    toolEvent: { event_type: "Completed", tool_id: "read-1", tool_name: "Read", result: { content: "a" } },
-  });
-  await send("agentic://tool-event", {
-    roundId: "r-1",
-    toolEvent: { event_type: "Started", tool_id: "grep-1", tool_name: "Grep", params: { pattern: "foo" } },
-  });
-  await send("agentic://tool-event", {
-    roundId: "r-1",
-    toolEvent: { event_type: "Completed", tool_id: "grep-1", tool_name: "Grep", result: { matches: 2 } },
-  });
-  await send("agentic://tool-event", {
-    roundId: "r-1",
-    toolEvent: { event_type: "Started", tool_id: "exec-1", tool_name: "ExecCommand", params: { command: "ls" } },
-  });
+  expect(app.texts()).toContain("Checking the login flow");
+  const text = app.texts().join("");
+  for (const hidden of ["secret", "Wrong", "1 file", "1 search", "1 command"]) expect(text).not.toContain(hidden);
+  expect(app.layout(group)?.height).toBe(before?.height);
+  expect(app.layout(group)?.y).toBe(before?.y);
 
-  const groupSelector = "label:explore-group-explore:tool:read-1";
-  await app.waitFor(groupSelector);
-  await app.waitUntil(() => app.texts().join("").includes("1 command"));
+  await send("ParamsPartial", "write-1", "Write", '{"nested":{"activity_label":"Not a caption"}');
+  await app.waitFor(`${group} >> text:Preparing the next step…`);
+  expect(app.texts().join("")).not.toContain("Not a caption");
+  await send("ConfirmationNeeded", "write-1", "Write", { file_path: "/repo/b.ts" });
+  await app.waitFor(`${group} >> text:Awaiting approval`);
+  await send("Completed", "exec-1", "ExecCommand");
+  await app.waitFor(`${group} >> text:Awaiting approval`);
+  expect(app.texts()).not.toContain("Checking the login flow");
+});
 
-  const firstComma = app.layout(`${groupSelector} >> text:, >> nth=0`);
-  const secondCount = app.layout(`${groupSelector} >> text:1 >> nth=1`);
-  const secondComma = app.layout(`${groupSelector} >> text:, >> nth=1`);
-  const thirdCount = app.layout(`${groupSelector} >> text:1 >> nth=2`);
-
-  expect(firstComma).not.toBeNull();
-  expect(secondCount).not.toBeNull();
-  expect(secondComma).not.toBeNull();
-  expect(thirdCount).not.toBeNull();
-
-  // Standalone <Text>{", "}</Text> loses trailing whitespace in text layout; marginRight keeps an explicit 4px gap.
-  expect(secondCount!.x - (firstComma!.x + firstComma!.width)).toBeGreaterThanOrEqual(4);
-  expect(thirdCount!.x - (secondComma!.x + secondComma!.width)).toBeGreaterThanOrEqual(4);
+test("remote activity stays in its own pane and fast updates settle on the latest goal", async () => {
+  const backend = createBackend();
+  const { app } = await openSplitWithRemoteSession(backend);
+  await app.waitFor("id:secondary-composer-draft");
+  const sessionId = "s-b1";
+  const turnId = "peer-turn";
+  backend.setRunningTurn(sessionId, turnId);
+  let seq = 0;
+  const send = (event: string, fields: Record<string, unknown>) => app.host.send("openbitfun.obpFrames", [JSON.stringify({
+    jsonrpc: "2.0", method: "event",
+    params: { seq: ++seq, origin: "dev-b", event, payload: { sessionId, turnId, roundId: "r1", ...fields } },
+  })]);
+  const read = (id: string, activity_label?: string) => send("agentic://tool-event", {
+    toolEvent: { event_type: "Started", tool_id: id, tool_name: "Read",
+      params: { file_path: `/srv/repo/${id}.ts`, activity_label } },
+  });
+  await send("agentic://dialog-turn-started", { userInput: "Check login" });
+  await read("route");
+  await app.waitFor("id:secondary-session-pane >> text:Reading route.ts");
+  await read("auth", "Checking authentication");
+  await read("guard", "Inspecting navigation");
+  await read("logout", "Checking session expiry");
+  await app.waitFor("id:secondary-session-pane >> text:Checking session expiry");
+  await app.waitFor("Checking authentication", { state: "gone" });
+  expect(app.texts()).not.toContain("Inspecting navigation");
+  expect(app.shows("id:primary-session-pane >> text:Checking session expiry")).toBe(false);
+  expect(app.texts().join("")).not.toContain("/srv/repo/");
 });
 
 test("composer endActions keep uniform optical spacing across model pill, shield, context ring, and submit button", async () => {

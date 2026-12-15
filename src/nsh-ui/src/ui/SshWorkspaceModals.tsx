@@ -11,6 +11,7 @@
 import {
   Clipboard,
   effect,
+  List,
   openUrl,
   Scroll,
   signal,
@@ -367,7 +368,7 @@ function PathPickerField(props: {
       }}
       style={{
         boxSizing: "border-box",
-        height: compactLayout() ? layout.touchTarget : controlHeight.md,
+        minHeight: compactLayout() ? layout.touchTarget : controlHeight.md,
         minWidth: 0,
         flexDirection: "row",
         alignItems: "center",
@@ -2857,7 +2858,8 @@ function RemoteFileBrowserModal() {
               scrollbar={true}
             >
               <View>
-                <Each of={filteredBrowserEntries()} key={entry => entry.path}>
+                <List<RemoteFileEntry> viewport="parent" each={filteredBrowserEntries()} keyExtractor={entry => entry.path}
+                  estimatedItemSize={compactLayout() ? layout.touchTarget : 34}>
                   {entry => {
                     const isSelected = () => browserSelectedPath() === entry().path;
                     const inert = () =>
@@ -2965,7 +2967,7 @@ function RemoteFileBrowserModal() {
                       </View>
                     );
                   }}
-                </Each>
+                </List>
 
                 <If when={!browserLoading() && filteredBrowserEntries().length === 0}>
                   <View

@@ -213,7 +213,7 @@ function ImageViewerToolbar(props: ImageViewerToolbarProps) {
         onPress={() => props.onZoomChange("fit")}
         style={{
           minWidth: 46,
-          height: 24,
+          minHeight: 24,
           paddingHorizontal: space.xs,
           borderRadius: radii.pill,
           alignItems: "center",
@@ -253,7 +253,7 @@ function ImageViewerToolbar(props: ImageViewerToolbarProps) {
         accessibilityLabel={props.zoom() === "fit" ? "image-zoom-actual" : "image-zoom-fit"}
         onPress={() => props.onZoomChange(props.zoom() === "fit" ? 1 : "fit")}
         style={{
-          height: 24,
+          minHeight: 24,
           paddingHorizontal: space.sm,
           borderRadius: radii.pill,
           alignItems: "center",

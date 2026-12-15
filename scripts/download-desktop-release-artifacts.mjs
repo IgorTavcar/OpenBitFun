@@ -15,9 +15,12 @@ export function planReleaseArtifactDownloads(repository, tag, runs) {
     })),
     ...['linux-x64', 'linux-arm64'].map((platform) => ({
       name: `openbitfun-linux-${tag}-${platform}`,
-      job: `Linux CLI and Relay Server / Linux Binaries (${platform})`, directory: 'linux-release-assets',
+      job: `Linux CLI / Linux Binaries (${platform})`, directory: 'cli-release-assets',
     })),
-    { name: `openbitfun-relay-image-${tag}`, job: 'Publish Relay Server Image', directory: 'relay-image-assets' },
+    ...['macos-arm64', 'macos-x64', 'windows-x64'].map((platform) => ({
+      name: `openbitfun-cli-${tag}-${platform}`,
+      job: `macOS and Windows CLI / Build (${platform})`, directory: 'cli-release-assets',
+    })),
   ];
   const found = new Map();
   for (const { run, jobs, artifacts } of runs) {

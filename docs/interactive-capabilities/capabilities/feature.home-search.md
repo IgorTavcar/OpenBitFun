@@ -40,8 +40,8 @@ Jump into agents, apps, skills, and devices from Home, press ⌘K / Ctrl+K to se
   - Why & how: Opening files or terminals beside a chat reveals the opposite pane automatically and remembers pane state per session; use ⌘\ / Ctrl+\ to split, ⌘Shift+M to maximize, ⌘Shift+E for overview, and ⌘Shift+T to reopen closed tabs.
 - **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 自定义左侧边栏固定入口与顺序，并固定常用的 Mini App 快捷图标
   - Customize pinned items and ordering in the left sidebar, plus pin favorite Mini App shortcuts
-  - 说明：左侧边栏默认精简保留「首页」与「任务看板」，避免视觉拥挤；你可以随时把「智能体」「助理」「小应用」「技能」「发现技能」「洞察」或已安装的 Mini App 固定到侧边栏并调整上下顺序。
-  - Why & how: The sidebar starts clean with Home and Task Board pinned by default; pin Agents, Assistants, Mini Apps, Skills, Discover Skills, Insights, or individual Mini Apps and reorder them anytime.
+  - 说明：桌面端默认固定「首页」和「定时任务」。在「设置 → 外观 → 左侧导航栏」中可以固定资源库、助理、智能体、技能或空间，并调整顺序。
+  - Why & how: The desktop sidebar starts with Home and Routines. In Settings → Appearance → Left sidebar, pin Library, Assistants, Agents, Skills, or Spaces and reorder the entries.
 
 ## 怎么用 / How to use it
 
@@ -75,8 +75,8 @@ Jump into agents, apps, skills, and devices from Home, press ⌘K / Ctrl+K to se
   - “Open keyboard shortcut settings for me”
 - “带我去外观设置调整左侧导航栏”
   - “Take me to Appearance settings so I can customize the left sidebar”
-- “打开任务看板看看今天有哪些计划任务”
-  - “Open the Task Board so I can check today’s scheduled runs”
+- “打开定时任务，看看今天有哪些安排”
+  - “Open Routines so I can check today’s scheduled runs”
 
 ## 实用贴士 / Good to know
 

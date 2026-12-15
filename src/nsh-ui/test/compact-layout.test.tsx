@@ -1,10 +1,6 @@
-// The phone layout (visual spec §2.2, §3 PhoneTabBar, §4.2): on narrow windows
-// and landscape phones a top bar and a tab bar replace the sidebar. With the Super Agent
-// UI gated off (the default, `src/productGates.ts`) the tabs are Sessions (the
-// account's device → workspace → session tree, the phone's first screen) and
-// Library, and the avatar opens Settings; with it on they are OpenBitFun,
-// Sessions and Library, and ☰ opens the conversation history. A session (a
-// pushed page) draws without the tab bar.
+// Narrow windows and landscape phones replace the sidebar with Sessions,
+// Routines and Library. Super Agent adds OpenBitFun and its history drawer.
+// A pushed session draws its own header without the tab bar.
 
 import { expect, open, test } from "nsh/test";
 import { createBackend, fleetDeviceRow, fleetObpHost, fleetSessionRow } from "./support";
@@ -39,11 +35,11 @@ function host() {
   });
 }
 
-test("a phone opens on Sessions, the device tree, with Library as the other tab", async () => {
+test("a phone opens on Sessions, the device tree, with Routines and Library as sibling tabs", async () => {
   const entry = host();
   const app = await open("./fixtures/obpApp.tsx", { ...PHONE, host: { handlers: entry.handlers } });
   await app.waitFor("phone-tab-bar");
-  for (const tab of ["all-sessions", "library"]) {
+  for (const tab of ["all-sessions", "task-board", "library"]) {
     expect([tab, app.shows(`phone-tab-${tab}`)]).toEqual([tab, true]);
   }
   expect(app.shows("phone-tab-inbox")).toBe(false);
@@ -60,7 +56,12 @@ test("a phone opens on Sessions, the device tree, with Library as the other tab"
   await app.press("phone-back");
   await app.waitFor("phone-tab-bar");
 
-  // Switching root tabs keeps phone-account working on both.
+  await app.press("phone-tab-task-board");
+  await app.waitFor("routines-toolbar");
+  expect(app.shows("library-scope-chip")).toBe(true);
+  expect(app.shows("phone-back")).toBe(false);
+  expect(app.shows("library-tab-routines")).toBe(false);
+  // Switching root tabs keeps phone-account working.
   await app.press("phone-tab-library");
   await app.waitFor("library-tab-assistants");
   await app.press("phone-account");
@@ -127,7 +128,7 @@ test("the library header and touch controls fit the small phone without covering
     }
     expect(right).toBeLessThanOrEqual(limit + 0.5);
   };
-  checkTabs(["assistants", "agents", "skills", "spaces", "routines"].map(tab => `library-tab-${tab}`), 320);
+  checkTabs(["assistants", "agents", "skills", "spaces"].map(tab => `library-tab-${tab}`), 320);
   checkTabs(["library", "cards", "market", "submissions"].map(tab => `spaces-view-${tab}`), app.layout("spaces-refresh")!.x);
   const tab = app.layout("spaces-view-library")!;
   const indicator = app.layout("id:spaces-views-indicator")!;
@@ -197,11 +198,11 @@ test("all six inspector tools have separate touch targets without horizontal scr
   await app.waitFor("id:session-tools-toggle");
 });
 
-test("with Super Agent on, a phone gets its three tabs and the top bar instead of the sidebar", async () => {
+test("with Super Agent on, a phone gets its four tabs and the top bar instead of the sidebar", async () => {
   const entry = host();
   const app = await open(APP_SUPER_AGENT, { ...PHONE, host: { handlers: entry.handlers } });
   await app.waitFor("phone-tab-bar");
-  for (const tab of ["openbitfun", "all-sessions", "library"]) {
+  for (const tab of ["openbitfun", "all-sessions", "task-board", "library"]) {
     expect([tab, app.shows(`phone-tab-${tab}`)]).toEqual([tab, true]);
   }
   expect(app.shows("phone-tab-inbox")).toBe(false);

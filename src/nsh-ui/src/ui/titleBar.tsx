@@ -54,7 +54,7 @@ export function CaptionDragStrip(props: { testID?: string; backgroundColor?: str
         focusable={false}
         desktop={atWindowTop() ? { windowDrag: true } : undefined}
         style={{
-          height: layout.topBarHeight,
+          minHeight: layout.topBarHeight,
           flexShrink: 0,
           flexDirection: "row",
           paddingLeft: tabs?.visible() ? space.xs : undefined,

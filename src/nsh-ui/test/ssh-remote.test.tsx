@@ -918,6 +918,33 @@ test("Remote Docker password in the connection form is scoped to its SSH host an
   }
 });
 
+test("Remote File Browser recycles long directories and opens the filtered POSIX path", async () => {
+  const ssh = createSshBackend();
+  const invoke = ssh.base.handlers["openbitfun.invoke"];
+  const entries = Array.from({ length: 300 }, (_, i) => ({
+    name: `module-${1000 + i}`, path: `/home/deploy/module-${1000 + i}`, isDir: true,
+  }));
+  ssh.base.handlers["openbitfun.invoke"] = data => {
+    const { action, raw } = asRecord(data);
+    if (action === "remote_read_dir" && asRecord(raw).path === "/home/deploy") {
+      return { ok: true, value: entries, transport: "dev" };
+    }
+    return invoke(data);
+  };
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: ssh.base.handlers } });
+  await app.waitFor("nav-library");
+  await openSshModalViaUi(app);
+  await app.press("ssh-browse-conn-prod-1");
+  await app.waitFor("remote-entry-module-1000");
+  expect(app.shows("remote-entry-module-1299")).toBe(false);
+  await app.scroll("remote-entry-module-1000", 15000);
+  await app.waitFor("remote-entry-module-1299");
+  expect(app.shows("remote-entry-module-1000")).toBe(false);
+  await app.type("remote-browser-filter", "module-1125");
+  await app.press("remote-entry-module-1125");
+  await app.waitUntil(() => ssh.callsFor("remote_read_dir").some(call => call.payload.path === "/home/deploy/module-1125"));
+}, 30_000);
+
 test("Remote File Browser handles POSIX navigation, mkdir, rename, delete, and rebind conflict", async () => {
   const ssh = createSshBackend({
     conflictOwners: { "/home/deploy/apps/openbitfun-api": "conn-staging-2" },

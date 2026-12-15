@@ -22,6 +22,7 @@ import {
   type PromptAnswer,
 } from "../attentionStore";
 import { fleetDeviceById } from "../fleetStore";
+import { lineCountOf } from "../format";
 import { invokeCommand } from "../bridge";
 import type { FleetPrompt } from "../fleetTypes";
 import { tr } from "../i18n";
@@ -89,7 +90,7 @@ const COLLAPSE_LINES = 3;
 const COLLAPSE_CHARS = 280;
 
 function needsCollapse(text: string): boolean {
-  return text.split("\n").length > COLLAPSE_LINES || text.length > COLLAPSE_CHARS;
+  return text.length > COLLAPSE_CHARS || lineCountOf(text, COLLAPSE_LINES + 1) > COLLAPSE_LINES;
 }
 
 /** The indent of rows 2 and 3: the 16 mark box plus its 12 gap. */
@@ -144,7 +145,7 @@ function OpenLink(props: { onOpen: () => void }) {
         justifyContent: "center",
         gap: space.hair,
         minWidth: compactLayout() ? layout.touchTarget : undefined,
-        height: compactLayout() ? layout.touchTarget : controlHeight.sm,
+        minHeight: compactLayout() ? layout.touchTarget : controlHeight.sm,
         paddingHorizontal: space.sm,
         borderRadius: radii.md,
         borderCurve: "continuous",
@@ -570,7 +571,7 @@ export function PromptAttention(props: PromptAttentionProps) {
                 accessibilityLabel={`allow-once-${props.prompt.promptId}`}
                 loading={busy() && status()?.reply === "once"}
                 disabled={busy() || phase() === "held"}
-                style={compactLayout() ? { height: layout.touchTarget, minWidth: layout.touchTarget } : undefined}
+                style={compactLayout() ? { minHeight: layout.touchTarget, minWidth: layout.touchTarget } : undefined}
                 onPress={() => reply("once")}
               />
               <Button
@@ -581,7 +582,7 @@ export function PromptAttention(props: PromptAttentionProps) {
                 accessibilityLabel={`allow-always-${props.prompt.promptId}`}
                 loading={busy() && status()?.reply === "always"}
                 disabled={busy() || phase() === "held"}
-                style={compactLayout() ? { height: layout.touchTarget, minWidth: layout.touchTarget } : undefined}
+                style={compactLayout() ? { minHeight: layout.touchTarget, minWidth: layout.touchTarget } : undefined}
                 onPress={() => reply("always")}
               />
               <Button
@@ -591,7 +592,7 @@ export function PromptAttention(props: PromptAttentionProps) {
                 accessibilityLabel={`deny-${props.prompt.promptId}`}
                 loading={busy() && status()?.reply === "reject"}
                 disabled={busy() || phase() === "held"}
-                style={compactLayout() ? { height: layout.touchTarget, minWidth: layout.touchTarget } : undefined}
+                style={compactLayout() ? { minHeight: layout.touchTarget, minWidth: layout.touchTarget } : undefined}
                 onPress={() => reply("reject")}
               />
               {props.extraActions}
@@ -600,7 +601,7 @@ export function PromptAttention(props: PromptAttentionProps) {
                   label={tr("common.tryAgain")}
                   variant="ghost"
                   size="sm"
-                  style={compactLayout() ? { height: layout.touchTarget, minWidth: layout.touchTarget } : undefined}
+                  style={compactLayout() ? { minHeight: layout.touchTarget, minWidth: layout.touchTarget } : undefined}
                   onPress={() => resetPromptStatus(props.prompt)}
                 />
               </If>
@@ -665,7 +666,7 @@ export function ReviewNotesBar(props: ReviewNotesBarProps) {
           size="sm"
           loading={props.sending}
           accessibilityLabel="review-notes-send"
-          style={compactLayout() ? { height: layout.touchTarget } : undefined}
+          style={compactLayout() ? { minHeight: layout.touchTarget } : undefined}
           onPress={() => props.onSend()}
         />
       </View>

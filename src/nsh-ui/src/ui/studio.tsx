@@ -32,6 +32,7 @@ import {
   space,
   textLineHeight,
   textSize,
+  textStyle,
   textTracking,
   typeScale,
 } from "../theme";
@@ -195,6 +196,8 @@ export function StudioBody(props: { children?: JSX.Element; style?: StyleProp<Vi
 
 export interface StudioSectionProps {
   title?: string;
+  /** Formatted count beside the heading, separate from any trailing status or action. */
+  count?: string;
   /** Trailing quiet control(s) on the header line (ghost buttons, a "+" or "…"). */
   trailing?: JSX.Element;
   /** One muted line under the section content (a footnote, not a subtitle). */
@@ -221,7 +224,8 @@ export function StudioSection(props: StudioSectionProps) {
           <Text
             role="header"
             style={{
-              flex: 1,
+              flex: props.count ? undefined : 1,
+              flexShrink: 1,
               minWidth: 0,
               color: palette().textSecondary,
               fontSize: textSize(13),
@@ -233,6 +237,13 @@ export function StudioSection(props: StudioSectionProps) {
           >
             {props.title ?? ""}
           </Text>
+          <If when={props.count}>
+            {count => (
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={textStyle("caption", { tabular: true })}>{count()}</Text>
+              </View>
+            )}
+          </If>
           <If when={Boolean(props.trailing)}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
               {props.trailing}
@@ -272,6 +283,23 @@ export function InsetGroup(props: {
         {props.children}
       </Card>
     </DesignSystemProvider>
+  );
+}
+
+/** Inset hairline divider aligned to the text column inside `InsetGroup` rows. */
+export function InsetDivider(props: { inset?: number }) {
+  return (
+    <View
+      style={{
+        position: "absolute",
+        top: 0,
+        left: props.inset ?? space.lg,
+        right: 0,
+        height: 1,
+        backgroundColor: palette().borderSubtle,
+        pointerEvents: "none",
+      }}
+    />
   );
 }
 

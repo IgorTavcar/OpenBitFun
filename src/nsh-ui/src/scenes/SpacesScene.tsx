@@ -3,7 +3,7 @@ import { cleanup, computed, effect, Image, Scroll, signal, Text, untracked, View
 import { backendConnection } from "../bridge";
 import { rendererAssets } from "../documentRenderers";
 import { Editor } from "nsh/base";
-import { formatCount, formatPlural } from "../format";
+import { formatCount, formatPlural, lineCountOf } from "../format";
 import { localizeHostError, tr } from "../i18n";
 import { installedSpaceRows } from "../installedSpaceCatalog";
 import {
@@ -58,7 +58,6 @@ import {
   LibraryModalDivider,
   LibraryModalField,
   LibraryRefreshButton,
-  LibrarySectionCount,
   LibraryToolbar,
   libraryBodyStyle,
   libraryTouchStyle,
@@ -164,11 +163,6 @@ function sourceTabFilename(tab: SpaceSourceTab): string {
   if (tab === "css") return "styles.css";
   if (tab === "ui_js") return "ui.js";
   return "worker.js";
-}
-
-function sourceLineCount(code: string): number {
-  if (!code) return 0;
-  return code.split(/\r?\n/).length;
 }
 
 export { spaceIconName };
@@ -371,7 +365,7 @@ function InstalledSpaceRow(props: {
       leading={<SpaceIcon icon={app().icon} color={palette().textSecondary} size={space.lg} />}
       testID={`space-details-${app().id}`}
       label={tr("spaces.detail.open", { name: copy().name })}
-      description={copy().description || tr("common.noDescription")}
+      description={copy().description}
       viewRef={props.onRef}
       onOpen={props.onDetails}
       metadata={
@@ -577,7 +571,7 @@ function InstalledSpaceDetails(props: {
 }
 
 function SpaceInspectorModal() {
-  const lineCount = () => sourceLineCount(selectedSpaceSourceCode());
+  const lineCount = computed(() => lineCountOf(selectedSpaceSourceCode()));
   const copy = () => {
     const detail = selectedSpaceDetail();
     return detail ? localizedSpace(detail) : undefined;
@@ -1149,7 +1143,9 @@ export function SpacesScene(props: { embedded?: boolean }) {
             >
               <LibraryToolbar accessibilityLabel="spaces-toolbar" leading={spaceViewTabs()} primary={toolbarActions()} />
             </If>
-            <StudioBody style={props.embedded ? libraryBodyStyle() : undefined}>
+            <StudioBody style={props.embedded
+              ? { ...libraryBodyStyle(), gap: compactLayout() ? space.xs : space.lg }
+              : undefined}>
               <If when={spacesView() === "market"}>
                 <MiniAppMarketView onCardRef={(slug, node) => restoreCardFocus("market", slug, node)} />
               </If>
@@ -1186,15 +1182,13 @@ export function SpacesScene(props: { embedded?: boolean }) {
                 <StudioSection
                   title={tr("spaces.polish.installedSection")}
                   accessibilityLabel="spaces-installed-section"
+                  count={formatCount(spaces().length)}
                   trailing={
-                    <LibrarySectionCount
-                      count={formatCount(spaces().length)}
-                      suffix={
-                        runningSpaceWorkers().length > 0
-                          ? formatPlural(runningSpaceWorkers().length, "spaces.activeWorkersOne", "spaces.activeWorkers")
-                          : undefined
-                      }
-                    />
+                    <If when={runningSpaceWorkers().length > 0}>
+                      <Text style={textStyle("caption", { tabular: true })}>
+                        {formatPlural(runningSpaceWorkers().length, "spaces.activeWorkersOne", "spaces.activeWorkers")}
+                      </Text>
+                    </If>
                   }
                 >
                   <If when={spaces().length === 0 && spacesBusy() && spacesInitialLoad()}>

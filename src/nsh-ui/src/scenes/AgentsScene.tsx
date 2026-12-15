@@ -82,7 +82,6 @@ import {
   LibraryModalField,
   LibraryModalToggleRow,
   LibraryRefreshButton,
-  LibrarySectionCount,
   LibraryToolbar,
   libraryBodyStyle,
   libraryTouchStyle,
@@ -150,17 +149,6 @@ function sourceLabel(source: AgentSource): string {
   return tr("common.external");
 }
 
-function cardBadgeLabel(item: AgentCatalogItem): string {
-  if (item.kind === "subagent") return tr("agents.subagent");
-  if (item.source === "builtin") return tr("common.builtin");
-  if (item.source === "external") return tr("common.external");
-  return tr("common.custom");
-}
-
-function distinctSubtitle(item: AgentCatalogItem): string {
-  return item.externalProviderLabel || "";
-}
-
 function builderTitle(): string {
   const draft = builderDraft();
   if (draft.mode === "create") return tr("agents.createBot");
@@ -210,10 +198,6 @@ function resetCatalogFilters(): void {
   agentSearchQuery.set("");
 }
 
-function cardMetaLine(item: AgentCatalogItem): string {
-  return [cardBadgeLabel(item), distinctSubtitle(item)].filter(Boolean).join(" · ");
-}
-
 function botMenuItems(item: AgentCatalogItem): DropdownMenuItem[] {
   const open = () => {
     void openAgentInspector(item);
@@ -258,14 +242,13 @@ function botMenuItems(item: AgentCatalogItem): DropdownMenuItem[] {
 }
 
 function AgentRow(props: { item: AgentCatalogItem }) {
-  const description = () => plainDescriptionText(props.item.description) || tr("common.noDescription");
   return (
     <ResourceRow
       title={props.item.name}
       leading={<Icon name={props.item.kind === "subagent" ? "sparkles" : "agent"} size={space.lg} color={palette().textSecondary} />}
       metadata={<Text style={{ ...textStyle("caption"), numberOfLines: 1, flexShrink: 1,
-        textOverflow: "ellipsis" }}>{cardMetaLine(props.item)}</Text>}
-      description={description()}
+        textOverflow: "ellipsis" }}>{props.item.externalProviderLabel || sourceLabel(props.item.source)}</Text>}
+      description={plainDescriptionText(props.item.description)}
       detail={botSummaryLine(props.item)}
       testID={`agent-configure-${props.item.id}`}
       onOpen={() => void openAgentInspector(props.item)}
@@ -282,7 +265,6 @@ function AgentRow(props: { item: AgentCatalogItem }) {
             />
           </If>
           <MoreMenu
-            size="xs"
             accessibilityLabel={`agent-actions-${props.item.id}`}
             tooltip={tr("agents.botActions")}
             items={botMenuItems(props.item)}
@@ -1153,8 +1135,17 @@ export function AgentsScene(props: { embedded?: boolean }) {
       onPress={openCreate}
     />
   );
-  const harnessButton = () => <LibraryActionButton label={tr("agents.harness.title")} variant="secondary"
-    leadingIcon="layers" accessibilityLabel="agents-open-harnesses" onPress={() => harnessGalleryOpen.set(true)} />;
+  const harnessButton = () => (
+    <IconButton
+      icon="layers"
+      size="sm"
+      boxSize={compactLayout() ? layout.touchTarget : undefined}
+      tooltip={tr("agents.harness.title")}
+      testID="agents-open-harnesses"
+      accessibilityLabel={tr("agents.harness.title")}
+      onPress={() => harnessGalleryOpen.set(true)}
+    />
+  );
 
   return (
     <View
@@ -1171,8 +1162,8 @@ export function AgentsScene(props: { embedded?: boolean }) {
               actions={
                 <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
                   {reloadButton()}
-                  {createButton()}
                   {harnessButton()}
+                  {createButton()}
                 </View>
               }
               extra={<StudioToolbar leading={kindTabs()} trailing={filterControls()} />}
@@ -1186,8 +1177,8 @@ export function AgentsScene(props: { embedded?: boolean }) {
               primary={
                 <>
                   {reloadButton()}
-                  {createButton()}
                   {harnessButton()}
+                  {createButton()}
                 </>
               }
             />
@@ -1254,7 +1245,7 @@ export function AgentsScene(props: { embedded?: boolean }) {
           <If when={filteredModeAgents().length > 0}>
             <StudioSection
               title={tr("agents.sectionPrimary")}
-              trailing={<LibrarySectionCount count={formatCount(filteredModeAgents().length)} />}
+              count={formatCount(filteredModeAgents().length)}
             >
               <ResourceList items={filteredModeAgents()} keyOf={item => item.uid}>
                 {item => <AgentRow item={item()} />}
@@ -1265,7 +1256,7 @@ export function AgentsScene(props: { embedded?: boolean }) {
           <If when={filteredSubagentAgents().length > 0}>
             <StudioSection
               title={tr("agents.subagents")}
-              trailing={<LibrarySectionCount count={formatCount(filteredSubagentAgents().length)} />}
+              count={formatCount(filteredSubagentAgents().length)}
             >
               <ResourceList items={filteredSubagentAgents()} keyOf={item => item.uid}>
                 {item => <AgentRow item={item()} />}

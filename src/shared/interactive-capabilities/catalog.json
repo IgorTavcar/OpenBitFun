@@ -154,8 +154,8 @@
         "id": "cli-and-scheduled-work",
         "titleZh": "纯终端极客流与全天候定时自动化",
         "titleEn": "Terminal-native CLI/TUI & scheduled automation",
-        "descriptionZh": "在终端里直接输入 openbitfun 开启交互式 TUI 或用 exec 跑脚本流水线，配合任务看板、个人助理与后台守护进程定时生成日报或巡检仓库。",
-        "descriptionEn": "Launch the interactive openbitfun TUI or scriptable exec runs in any terminal, and pair the Task Board with Personal Assistants for recurring automated checkups.",
+        "descriptionZh": "在终端里直接输入 openbitfun 开启交互式 TUI，或用 exec 跑脚本。配合定时任务、个人助理和后台守护进程，可以定期生成日报或巡检仓库。",
+        "descriptionEn": "Launch the interactive openbitfun TUI or run scripts with exec. Use Routines with Personal Assistants for recurring checks.",
         "capabilityIds": [
           "feature.cli-tui",
           "feature.tasks-automation",
@@ -206,7 +206,7 @@
         "order": 5,
         "titleZh": "技能扩展、自动化与工作洞察",
         "titleEn": "Skills, automation, Computer Use & insights",
-        "descriptionZh": "用可复用 Skills、定时任务看板、受控的外部浏览器/桌面操作与周期性工作洞察报告放大你的效率。",
+        "descriptionZh": "用可复用的技能、定时任务和受控的浏览器与桌面操作处理日常工作，通过洞察报告回顾工作进展。",
         "descriptionEn": "Extend agents with reusable Skills, scheduled jobs, authorized browser/desktop control, and retrospective work insights."
       },
       {
@@ -749,8 +749,8 @@
           "id": "sidebar-pins",
           "titleZh": "自定义左侧边栏固定入口与顺序，并固定常用的 Mini App 快捷图标",
           "titleEn": "Customize pinned items and ordering in the left sidebar, plus pin favorite Mini App shortcuts",
-          "descriptionZh": "左侧边栏默认精简保留「首页」与「任务看板」，避免视觉拥挤；你可以随时把「智能体」「助理」「小应用」「技能」「发现技能」「洞察」或已安装的 Mini App 固定到侧边栏并调整上下顺序。",
-          "descriptionEn": "The sidebar starts clean with Home and Task Board pinned by default; pin Agents, Assistants, Mini Apps, Skills, Discover Skills, Insights, or individual Mini Apps and reorder them anytime.",
+          "descriptionZh": "桌面端默认固定「首页」和「定时任务」。在「设置 → 外观 → 左侧导航栏」中可以固定资源库、助理、智能体、技能或空间，并调整顺序。",
+          "descriptionEn": "The desktop sidebar starts with Home and Routines. In Settings → Appearance → Left sidebar, pin Library, Assistants, Agents, Skills, or Spaces and reorder the entries.",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
@@ -777,12 +777,12 @@
       "agentExamplesZh": [
         "帮我打开键盘快捷键设置",
         "带我去外观设置调整左侧导航栏",
-        "打开任务看板看看今天有哪些计划任务"
+        "打开定时任务，看看今天有哪些安排"
       ],
       "agentExamplesEn": [
         "Open keyboard shortcut settings for me",
         "Take me to Appearance settings so I can customize the left sidebar",
-        "Open the Task Board so I can check today’s scheduled runs"
+        "Open Routines so I can check today’s scheduled runs"
       ],
       "tipsZh": [
         "用 Alt+1 / Alt+2 / Alt+3 可以快速聚焦顶部场景栏的前三个常驻标签；在右侧代码画布里用 ⌘1–9 / Ctrl+1–9 可直接切换编辑器标签。",
@@ -5370,10 +5370,10 @@
       "id": "feature.tasks-automation",
       "kind": "feature",
       "categoryId": "automation",
-      "titleZh": "任务看板与定时任务",
-      "titleEn": "Task Board & Scheduled Jobs",
-      "summaryZh": "在「任务看板」一处查看计划概览、未来 24 小时待执行列表与月度日历，按单次、固定间隔或自定义 Cron 时间表让智能体自动巡检项目、跑回归或写总结，支持跑在已有会话或每次新建会话。",
-      "summaryEn": "Plan and track automated work in the Task Board—view upcoming runs and a monthly calendar, schedule one-time, interval, or custom Cron jobs scoped to a workspace and agent, and run them in an existing thread or a fresh session.",
+      "titleZh": "定时任务",
+      "titleEn": "Routines",
+      "summaryZh": "为工作区安排单次、固定间隔或 Cron 任务。查看未来 24 小时的安排，或在日历上选择一天查看当天的执行计划。",
+      "summaryEn": "Schedule one-time, interval, or Cron jobs for a workspace. Check the next 24 hours or pick a day on the calendar to see its scheduled runs.",
       "keywordsZh": [
         "任务看板",
         "任务板",
@@ -5394,29 +5394,29 @@
         "recurring task"
       ],
       "highlightsZh": [
-        "计划概览 + 待执行任务 + 月历视图 + 无后续执行归组，排期节奏一目了然",
+        "按启用状态筛选任务，在日历中查看近期安排或指定日期的执行计划",
         "支持单次定时、固定时间间隔（每 N 分钟/小时/天）与带时区的 Cron 表达式",
-        "可自由指定执行工作区、智能体模式、模型，以及续写已有会话还是每次新建会话",
-        "既可在看板可视化创建，也能直接在聊天中一句话让 AI 设好闹钟或周期任务"
+        "选择工作区和智能体模式，指定在已有会话中执行或每次新建会话",
+        "在「定时任务」中创建计划，或直接在聊天中请智能体安排任务"
       ],
       "highlightsEn": [
-        "See Plan Overview, upcoming 24-hour runs, an interactive Calendar, and paused/completed jobs at a glance",
+        "Filter routines by status and check upcoming runs or a specific date on the calendar",
         "Choose one-time timestamps, fixed intervals (every N minutes/hours/days), or timezone-aware Cron expressions",
-        "Bind each job to a workspace, agent mode, and model—targeting either an existing session or a brand-new session each run",
-        "Create and manage jobs visually in the Task Board or simply ask the agent in natural language"
+        "Choose a workspace and agent mode, then run in an existing session or start a new session each time",
+        "Create a routine in the editor or ask the agent to schedule it in chat"
       ],
       "items": [
         {
           "id": "board-views",
-          "titleZh": "在计划概览、待执行任务、日历与已暂停/无后续执行列表间清晰管理",
-          "titleEn": "Track work across Plan Overview, Scheduled Tasks, Calendar, and Inactive sections",
-          "descriptionZh": "一眼看到总任务数与 24 小时内即将触发的项，跑完的单次任务或手动暂停的任务会自动归入下方区域不添乱。",
-          "descriptionEn": "See total scheduled items and runs due within 24 hours up top, while paused or finished one-time tasks stay neatly grouped below.",
+          "titleZh": "按状态筛选定时任务并查看接下来的安排",
+          "titleEn": "Filter routines by status and check upcoming runs",
+          "descriptionZh": "在同一份列表中查看全部、已启用或已暂停的任务。日历默认列出未来 24 小时内即将执行的任务。",
+          "descriptionEn": "Switch between all, enabled, and paused routines in one list. The agenda starts with tasks due in the next 24 hours.",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "「在计划概览、待执行任务、日历与已暂停/无后续执行列表间清晰管理」结合实时倒计时徽章、月历点选与列表分区浏览；智能体会为你直接打开「任务看板」界面。",
-            "reasonEn": "\"Track work across Plan Overview, Scheduled Tasks, Calendar, and Inactive sections\" combines live due-time badges, interactive month-day selection, and grouped sections; the Agent opens the Task Board scene directly for you."
+            "reasonZh": "「按状态筛选定时任务并查看接下来的安排」需要你在列表中选择筛选条件。智能体会打开「定时任务」，默认展示未来 24 小时的安排。",
+            "reasonEn": "“Filter routines by status and check upcoming runs” opens Routines so you can select a status and review tasks due in the next 24 hours."
           },
           "evidence": [
             "source:src/nsh-ui/src/scenes/RoutinesScene.tsx#calendar"
@@ -5427,7 +5427,7 @@
           "titleZh": "创建、编辑、暂停/启用、删除或立即运行定时任务",
           "titleEn": "Create, edit, pause/enable, delete, or immediately trigger scheduled jobs",
           "descriptionZh": "无论是点开编辑器细调参数，还是在对话里让 AI 帮你新增、改时间或先手动试跑一次，都能顺畅完成。",
-          "descriptionEn": "Manage schedules visually in the Todo editor or ask the agent in chat to add, update, pause, remove, or test-run a job immediately.",
+          "descriptionEn": "Manage schedules in the routine editor or ask the agent in chat to add, update, pause, remove, or test-run a job.",
           "control": {
             "kind": "delegate",
             "tools": [
@@ -5478,13 +5478,13 @@
           "id": "calendar-occurrences",
           "titleZh": "在月度日历上点选日期，直观预览下一次与未来排期分布",
           "titleEn": "Click any date on the calendar to preview next and future run occurrences",
-          "descriptionZh": "复杂 Cron 表达式不用自己心算——在日历上直接看到每天排了几项任务，避免多个重任务撞在同一时刻。",
-          "descriptionEn": "No mental Cron math required—see daily job counts on the monthly grid and click any date to inspect what will fire when.",
+          "descriptionZh": "选择日期查看当天的执行时间。高频任务的日历标记可能不全，未标记的日期也可以点开查看。点击「返回近期」可查看未来 24 小时的安排。",
+          "descriptionEn": "Select a date to see its run times. For frequent routines, some dates with runs may have no marker. Select Upcoming to return to the next 24 hours.",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "「在月度日历上点选日期，直观预览下一次与未来排期分布」用于交互式切换月份与点选具体日期查看当天排期明细；智能体会为你打开任务看板日历视图。",
-            "reasonEn": "\"Click any date on the calendar to preview next and future run occurrences\" lets you flip through months and click individual days to inspect scheduled runs; the Agent opens the Task Board calendar for you."
+            "reasonZh": "「在月度日历上点选日期，直观预览下一次与未来排期分布」需要你在月历中选择具体日期。智能体会打开「定时任务」，由你查看当天的运行时间。",
+            "reasonEn": "“Click any date on the calendar to preview next and future run occurrences” opens the calendar in Routines. Select a month and day to see the runs scheduled for that date."
           },
           "evidence": [
             "source:src/nsh-ui/src/routinesStore.ts#occurrence"
@@ -5492,15 +5492,15 @@
         },
         {
           "id": "agent-workspace",
-          "titleZh": "为每项任务指定工作区、智能体角色、模型及目标会话方式",
-          "titleEn": "Configure the workspace, agent role, model, and session target per job",
+          "titleZh": "为任务指定工作区、智能体模式和目标会话",
+          "titleEn": "Choose the workspace, agent mode, and session for a routine",
           "descriptionZh": "你可以让例行巡检每次新建干净的会话，也可以让提醒和跟进消息直接追加到你正在聊的那条会话里。",
           "descriptionEn": "Run recurring checks in fresh sessions each time, or route reminders and follow-ups straight into an existing conversation thread.",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "「为每项任务指定工作区、智能体角色、模型及目标会话方式」需要在编辑器中联动选择当前可用工作区、智能体模式与会话目标；智能体会打开任务编辑入口供你配置。",
-            "reasonEn": "\"Configure the workspace, agent role, model, and session target per job\" links live workspace, agent-mode, and target-session selectors in the Todo editor; the Agent opens the task surface so you can configure them."
+            "reasonZh": "「为任务指定工作区、智能体模式和目标会话」依赖当前设备上可选的工作区和会话。智能体会打开「定时任务」，由你在编辑器中确认目标。",
+            "reasonEn": "“Choose the workspace, agent mode, and session for a routine” requires a selection from the current device’s workspaces and sessions. The agent opens Routines so you can confirm the target in the editor."
           },
           "evidence": [
             "source:src/nsh-ui/src/scenes/RoutinesScene.tsx#workspace"
@@ -5515,8 +5515,8 @@
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "「支持为本机工作区或已连接的远程环境安排定时执行」需要结合当前已打开或已连接的远程环境选择目标工作区；智能体会打开任务面板交由你确认绑定目标。",
-            "reasonEn": "\"Schedule automated work for local projects or connected remote environments\" depends on selecting among currently open local or connected remote workspaces; the Agent opens the Task Board so you can confirm the target."
+            "reasonZh": "「支持为本机工作区或已连接的远程环境安排定时执行」需要核对执行设备和已连接的工作区。智能体会打开「定时任务」，由你选择任务的执行环境。",
+            "reasonEn": "“Schedule automated work for local projects or connected remote environments” opens Routines so you can confirm the device and select one of its local or connected workspaces."
           },
           "evidence": [
             "source:src/nsh-ui/src/routinesStore.ts#remoteSshHost"
@@ -5531,8 +5531,8 @@
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "「应用启动就绪后再可靠恢复调度，确保任务环境完整可用」属于宿主生命周期与任务总览检查；智能体会打开任务看板让你直观核对当前已加载的任务列表与下次运行时间。",
-            "reasonEn": "\"Wait for host runtime readiness on startup before firing due schedules\" reflects host scheduler lifecycle and live job-list state; the Agent opens the Task Board so you can verify loaded schedules and next run times."
+            "reasonZh": "「应用启动就绪后再可靠恢复调度，确保任务环境完整可用」由执行设备控制。智能体会打开「定时任务」，方便你在设备启动后核对已加载的任务及下次运行时间。",
+            "reasonEn": "“Wait for host runtime readiness on startup before firing due schedules” depends on the host’s startup sequence. The agent opens Routines so you can verify which jobs have loaded and when they will run."
           },
           "evidence": [
             "command:list_cron_jobs",
@@ -5541,16 +5541,16 @@
         }
       ],
       "stepsZh": [
-        "点击左侧边栏顶部的「任务看板」（或按 ⌘K / Ctrl+K 选择「打开待办」），先确保已打开一个要绑定执行的工作区",
-        "点击右上角「新建待办」，填写任务名称、要交给 AI 执行的提示词，并选择智能体模式与目标会话方式（已有会话 / 新建会话）",
-        "选择计划类型：单次（指定具体时间）、间隔（每 N 分钟/小时/天）或 Cron 表达式，保存并启用任务",
-        "在右侧日历点击任意日期预览排期，或随时暂停、编辑、手动立即触发运行"
+        "打开目标工作区，在侧栏或手机底部选择「定时任务」。也可以按 ⌘K / Ctrl+K 搜索「定时任务」",
+        "选择「新建定时任务」或加号，填写任务名称和指令，选择智能体模式以及使用已有会话还是新建会话",
+        "选择单次、固定间隔或 Cron 执行计划，保存并启用任务",
+        "在日历上选择日期查看当天的安排，或在任务列表中编辑、暂停和恢复任务"
       ],
       "stepsEn": [
-        "Click Task Board near the top of the left sidebar (or press ⌘K / Ctrl+K → Open todos) with a target workspace open",
-        "Click New Todo, enter a clear task name and prompt, and choose the agent mode and session target (Existing session vs New session)",
-        "Pick a schedule kind—One-time, Interval (every N minutes/hours/days), or Cron—then save and enable the task",
-        "Click any day on the Calendar to preview scheduled runs, or pause, edit, or trigger a run anytime"
+        "Open the target workspace and select Routines in the sidebar or phone tab bar. You can also press ⌘K / Ctrl+K and search for Routines",
+        "Select New routine or the plus icon, enter a name and prompt, and choose the agent mode and session target",
+        "Choose a one-time, interval, or Cron schedule, then save and enable the routine",
+        "Select a date on the calendar to see planned runs, or edit, pause, and resume routines in the list"
       ],
       "agentExamplesZh": [
         "每天早上 9 点帮我检查这个仓库的失败测试并生成汇总报告",
@@ -5569,8 +5569,8 @@
       "operations": [],
       "directoryGroupId": "skills-automation",
       "order": 51,
-      "entryPathZh": "左侧边栏顶部「任务看板」，或按 ⌘K / Ctrl+K → 打开待办（单项目定时任务也可在「项目资源」管理）",
-      "entryPathEn": "Left Sidebar → Task Board, or press ⌘K / Ctrl+K → Open todos (project-scoped jobs also live in Project Resources)",
+      "entryPathZh": "侧栏或手机底部「定时任务」，也可按 ⌘K / Ctrl+K 搜索「定时任务」",
+      "entryPathEn": "Select Routines in the sidebar or phone tab bar, or press ⌘K / Ctrl+K and search for Routines",
       "shortcut": "⌘K / Ctrl+K",
       "scenariosZh": [
         "每个工作日早上 9:00 自动检查仓库最新提交、昨晚 CI 结果与未合并 PR，汇总成早报放进项目会话",
@@ -5810,12 +5810,12 @@
         "Pair qualitative workflow takeaways with token and cache-hit statistics to tune your model mix"
       ],
       "tipsZh": [
-        "为什么默认在侧边栏没看到？为了让日常编码界面保持清爽，侧边栏默认只固定「任务看板」；用 ⌘K / Ctrl+K 秒开，或去「设置 → 应用与界面 → 外观 → 左侧导航栏」一键固定即可。",
+        "按 ⌘K / Ctrl+K 搜索「洞察」，即可打开工作洞察。",
         "刚装好还没数据时：需要先积累一定量的真实会话互动，Insights 才能提炼出有价值的模式分析。",
         "和「调用统计」怎么配合看？查账单级 Token 明细去「设置 → 数据与维护 → 调用统计」；看工作内容总结与提效建议来「洞察」。"
       ],
       "tipsEn": [
-        "Where is it in the sidebar? To keep the default sidebar clean, Insights isn’t pinned out of the box—open it instantly via ⌘K / Ctrl+K, or pin it in Settings → Appearance → Left sidebar.",
+        "Press ⌘K / Ctrl+K and search for Insights to open it.",
         "New install? Run a few real coding or assistant sessions first so Insights has meaningful activity to analyze.",
         "Insights vs Call Statistics: visit Settings → Data & Maintenance → Call Statistics for raw token charts, and Insights for narrative retrospectives and workflow coaching."
       ],
@@ -12702,12 +12702,12 @@
       "tipsZh": [
         "安全红线提醒：克隆陌生开源仓库时请保持“启用项目 Hook 文件”关闭！开启该开关意味着允许仓库里的 `.openbitfun/config/hooks.json` 在智能体生命周期中运行任意本机 Shell 命令。",
         "两个 Hooks 开关是层级关系：如果关闭了第一道“启用 Hooks”总开关，即使“启用项目 Hook 文件”处于勾选状态，项目级 Hooks 也不会执行。",
-        "需要定期按时间表（如每天早上 9 点）自动跑任务而非响应会话事件？请使用主侧边栏的「任务看板」（而非设置页中的 Hooks）。"
+        "需要每天早上 9 点等按时间触发的任务时，请打开「定时任务」。"
       ],
       "tipsEn": [
         "Security first: keep Enable project hook files turned OFF when cloning unfamiliar repositories, as `.openbitfun/config/hooks.json` runs shell commands with your user account permissions.",
         "The two gates are hierarchical: turning off the main Enable hooks switch disables project-level hooks as well.",
-        "Looking to run jobs on a clock (such as every weekday morning) rather than on turn lifecycle events? Open Task Board in the main sidebar rather than Hooks."
+        "To run a job on a schedule, such as every weekday morning, open Routines."
       ],
       "agentExamplesZh": [
         "打开 Hooks 设置",

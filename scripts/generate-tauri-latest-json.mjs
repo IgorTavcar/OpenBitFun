@@ -22,6 +22,7 @@ import { basename, dirname, join } from 'path';
 import {
   classifyDesktopReleaseAsset,
   legacyBridgePlatform,
+  publicDesktopAssetName,
 } from './desktop-release-assets.mjs';
 
 const args = parseArgs(process.argv.slice(2));
@@ -60,7 +61,7 @@ for (const file of walkFiles(assetsDir)) {
   }
   const entry = {
     signature: readFileSync(sigPath, 'utf8').trim(),
-    url: releaseUrl(basename(file)),
+    url: releaseUrl(publicDesktopAssetName(file)),
   };
   platforms[asset.platform] = entry;
   // The bridge: an installed Tauri build reads `darwin-<arch>` and installs the
@@ -97,7 +98,7 @@ if (installerAssetsDir) {
     if (!existsSync(signaturePath)) {
       fail(`Missing signed manual installer pair: ${file} and ${signaturePath}`);
     }
-    const url = releaseUrl(basename(file));
+    const url = releaseUrl(publicDesktopAssetName(file));
     manualInstallers[asset.platform] = { url, signature_url: `${url}.sig` };
     const nativeKey = `${asset.platform}-nsh`;
     if ((windowsSetup || asset.platform.startsWith('linux-')) && requiredPlatforms.includes(nativeKey)) {

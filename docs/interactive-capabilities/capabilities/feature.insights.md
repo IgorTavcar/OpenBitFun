@@ -86,8 +86,8 @@ Distill your recent conversations, project activity, and model usage into an eng
 
 ## 实用贴士 / Good to know
 
-- 为什么默认在侧边栏没看到？为了让日常编码界面保持清爽，侧边栏默认只固定「任务看板」；用 ⌘K / Ctrl+K 秒开，或去「设置 → 应用与界面 → 外观 → 左侧导航栏」一键固定即可。
-  - Where is it in the sidebar? To keep the default sidebar clean, Insights isn’t pinned out of the box—open it instantly via ⌘K / Ctrl+K, or pin it in Settings → Appearance → Left sidebar.
+- 按 ⌘K / Ctrl+K 搜索「洞察」，即可打开工作洞察。
+  - Press ⌘K / Ctrl+K and search for Insights to open it.
 - 刚装好还没数据时：需要先积累一定量的真实会话互动，Insights 才能提炼出有价值的模式分析。
   - New install? Run a few real coding or assistant sessions first so Insights has meaningful activity to analyze.
 - 和「调用统计」怎么配合看？查账单级 Token 明细去「设置 → 数据与维护 → 调用统计」；看工作内容总结与提效建议来「洞察」。

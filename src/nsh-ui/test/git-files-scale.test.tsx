@@ -320,3 +320,51 @@ test("300 changed files: rows are virtualized, and checking, select all and stag
   // The staged files leave the selection; the one left unchecked was never in it.
   await app.waitUntil(() => !app.shows("label:git-batch-bar"));
 }, 45_000);
+
+test("many matches in a single file recycle individual search rows and reveal the chosen line", async () => {
+  const backend = createBackend({
+    fileContent: { "/repo/main.rs": Array.from({ length: MANY }, (_, i) => `needle-${i + 1}`).join("\n") },
+  });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await openToolScene(app, "files");
+  await app.waitFor("file-search");
+  await app.press("search-mode-content");
+  await app.type("file-search", "needle-");
+  await app.keyboard.press("Return");
+  const first = "search-hit-main.rs:1";
+  const last = `search-hit-main.rs:${MANY}`;
+  await app.waitFor(first);
+  expect(app.shows(last)).toBe(false);
+  await app.scroll(first, 50 * MANY);
+  await app.waitFor(last);
+  expect(app.shows(first)).toBe(false);
+  await app.press(last);
+  await app.waitFor("file-editor");
+  await app.waitFor(`needle-${MANY}`);
+}, 30_000);
+
+test("large branch lists release distant rows and filtering keeps the right checkout action", async () => {
+  const backend = createBackend();
+  const branches = Array.from({ length: MANY }, (_, i) => ({ name: `topic-${i}`, current: false, remote: false }));
+  const base = backend.handlers["openbitfun.invoke"];
+  backend.handlers["openbitfun.invoke"] = (data: unknown) => {
+    const { action } = data as { action: string };
+    const answer = (value: unknown) => ({ ok: true, value, transport: "dev" });
+    if (action === "git_is_repository") return answer(true);
+    if (action === "git_get_repository_trust") return answer({ state: "trusted", repositoryPath: "/repo" });
+    if (action === "git_get_branches") return answer(branches);
+    return base(data);
+  };
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await openToolScene(app, "git");
+  await app.waitFor("Working Copy");
+  await app.press("label:git-staged-main.rs");
+  await app.waitFor("text:+2");
+  await app.waitFor("text:-1");
+  await app.press("Branches");
+  await app.waitFor("label:git-checkout-topic-0");
+  expect(app.shows("label:git-checkout-topic-299")).toBe(false);
+  await app.type("label:git-filter-branches", "topic-299");
+  await app.waitFor("label:git-checkout-topic-299");
+  expect(app.shows("label:git-checkout-topic-0")).toBe(false);
+}, 30_000);

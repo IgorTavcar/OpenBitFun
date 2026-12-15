@@ -4,7 +4,7 @@
   "title": "OpenBitFun Playbook",
   "origin": "https://playbook.openbitfun.com",
   "source": "src/shared/interactive-capabilities/catalog.json",
-  "digest": "b50b22bdf59bb016ff0052eaa04a8effd65bb39018780438fa5fdb40624e922b",
+  "digest": "7c73c1192a112c6107053cc4babdcc6099d0197505f9f3af4c96843fbc493156",
   "ownerDigest": "6b7e3ff34a3a8e35c5a10892053f247752d02963e535699ea4d58954aa500e0a",
   "searchAcceptance": [
     {
@@ -26383,12 +26383,12 @@
       "agentExamplesZh": [
         "帮我打开键盘快捷键设置",
         "带我去外观设置调整左侧导航栏",
-        "打开任务看板看看今天有哪些计划任务"
+        "打开定时任务，看看今天有哪些安排"
       ],
       "agentExamplesEn": [
         "Open keyboard shortcut settings for me",
         "Take me to Appearance settings so I can customize the left sidebar",
-        "Open the Task Board so I can check today’s scheduled runs"
+        "Open Routines so I can check today’s scheduled runs"
       ],
       "destination": {
         "kind": "scene",
@@ -26506,10 +26506,10 @@
         "Customize pinned items and ordering in the left sidebar, plus pin favorite Mini App shortcuts",
         "帮我打开键盘快捷键设置",
         "带我去外观设置调整左侧导航栏",
-        "打开任务看板看看今天有哪些计划任务",
+        "打开定时任务，看看今天有哪些安排",
         "Open keyboard shortcut settings for me",
         "Take me to Appearance settings so I can customize the left sidebar",
-        "Open the Task Board so I can check today’s scheduled runs"
+        "Open Routines so I can check today’s scheduled runs"
       ],
       "docsUrl": "https://playbook.openbitfun.com/capabilities/feature.home-search/"
     },
@@ -32194,10 +32194,10 @@
       "id": "feature.tasks-automation",
       "kind": "feature",
       "categoryId": "automation",
-      "titleZh": "任务看板与定时任务",
-      "titleEn": "Task Board & Scheduled Jobs",
-      "summaryZh": "在「任务看板」一处查看计划概览、未来 24 小时待执行列表与月度日历，按单次、固定间隔或自定义 Cron 时间表让智能体自动巡检项目、跑回归或写总结，支持跑在已有会话或每次新建会话。",
-      "summaryEn": "Plan and track automated work in the Task Board—view upcoming runs and a monthly calendar, schedule one-time, interval, or custom Cron jobs scoped to a workspace and agent, and run them in an existing thread or a fresh session.",
+      "titleZh": "定时任务",
+      "titleEn": "Routines",
+      "summaryZh": "为工作区安排单次、固定间隔或 Cron 任务。查看未来 24 小时的安排，或在日历上选择一天查看当天的执行计划。",
+      "summaryEn": "Schedule one-time, interval, or Cron jobs for a workspace. Check the next 24 hours or pick a day on the calendar to see its scheduled runs.",
       "keywordsZh": [
         "任务看板",
         "任务板",
@@ -32218,27 +32218,27 @@
         "recurring task"
       ],
       "highlightsZh": [
-        "计划概览 + 待执行任务 + 月历视图 + 无后续执行归组，排期节奏一目了然",
+        "按启用状态筛选任务，在日历中查看近期安排或指定日期的执行计划",
         "支持单次定时、固定时间间隔（每 N 分钟/小时/天）与带时区的 Cron 表达式",
-        "可自由指定执行工作区、智能体模式、模型，以及续写已有会话还是每次新建会话",
-        "既可在看板可视化创建，也能直接在聊天中一句话让 AI 设好闹钟或周期任务"
+        "选择工作区和智能体模式，指定在已有会话中执行或每次新建会话",
+        "在「定时任务」中创建计划，或直接在聊天中请智能体安排任务"
       ],
       "highlightsEn": [
-        "See Plan Overview, upcoming 24-hour runs, an interactive Calendar, and paused/completed jobs at a glance",
+        "Filter routines by status and check upcoming runs or a specific date on the calendar",
         "Choose one-time timestamps, fixed intervals (every N minutes/hours/days), or timezone-aware Cron expressions",
-        "Bind each job to a workspace, agent mode, and model—targeting either an existing session or a brand-new session each run",
-        "Create and manage jobs visually in the Task Board or simply ask the agent in natural language"
+        "Choose a workspace and agent mode, then run in an existing session or start a new session each time",
+        "Create a routine in the editor or ask the agent to schedule it in chat"
       ],
       "items": [
         {
           "id": "board-views",
-          "titleZh": "在计划概览、待执行任务、日历与已暂停/无后续执行列表间清晰管理",
-          "titleEn": "Track work across Plan Overview, Scheduled Tasks, Calendar, and Inactive sections",
+          "titleZh": "按状态筛选定时任务并查看接下来的安排",
+          "titleEn": "Filter routines by status and check upcoming runs",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "「在计划概览、待执行任务、日历与已暂停/无后续执行列表间清晰管理」结合实时倒计时徽章、月历点选与列表分区浏览；智能体会为你直接打开「任务看板」界面。",
-            "reasonEn": "\"Track work across Plan Overview, Scheduled Tasks, Calendar, and Inactive sections\" combines live due-time badges, interactive month-day selection, and grouped sections; the Agent opens the Task Board scene directly for you."
+            "reasonZh": "「按状态筛选定时任务并查看接下来的安排」需要你在列表中选择筛选条件。智能体会打开「定时任务」，默认展示未来 24 小时的安排。",
+            "reasonEn": "“Filter routines by status and check upcoming runs” opens Routines so you can select a status and review tasks due in the next 24 hours."
           }
         },
         {
@@ -32286,19 +32286,19 @@
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "「在月度日历上点选日期，直观预览下一次与未来排期分布」用于交互式切换月份与点选具体日期查看当天排期明细；智能体会为你打开任务看板日历视图。",
-            "reasonEn": "\"Click any date on the calendar to preview next and future run occurrences\" lets you flip through months and click individual days to inspect scheduled runs; the Agent opens the Task Board calendar for you."
+            "reasonZh": "「在月度日历上点选日期，直观预览下一次与未来排期分布」需要你在月历中选择具体日期。智能体会打开「定时任务」，由你查看当天的运行时间。",
+            "reasonEn": "“Click any date on the calendar to preview next and future run occurrences” opens the calendar in Routines. Select a month and day to see the runs scheduled for that date."
           }
         },
         {
           "id": "agent-workspace",
-          "titleZh": "为每项任务指定工作区、智能体角色、模型及目标会话方式",
-          "titleEn": "Configure the workspace, agent role, model, and session target per job",
+          "titleZh": "为任务指定工作区、智能体模式和目标会话",
+          "titleEn": "Choose the workspace, agent mode, and session for a routine",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "「为每项任务指定工作区、智能体角色、模型及目标会话方式」需要在编辑器中联动选择当前可用工作区、智能体模式与会话目标；智能体会打开任务编辑入口供你配置。",
-            "reasonEn": "\"Configure the workspace, agent role, model, and session target per job\" links live workspace, agent-mode, and target-session selectors in the Todo editor; the Agent opens the task surface so you can configure them."
+            "reasonZh": "「为任务指定工作区、智能体模式和目标会话」依赖当前设备上可选的工作区和会话。智能体会打开「定时任务」，由你在编辑器中确认目标。",
+            "reasonEn": "“Choose the workspace, agent mode, and session for a routine” requires a selection from the current device’s workspaces and sessions. The agent opens Routines so you can confirm the target in the editor."
           }
         },
         {
@@ -32308,8 +32308,8 @@
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "「支持为本机工作区或已连接的远程环境安排定时执行」需要结合当前已打开或已连接的远程环境选择目标工作区；智能体会打开任务面板交由你确认绑定目标。",
-            "reasonEn": "\"Schedule automated work for local projects or connected remote environments\" depends on selecting among currently open local or connected remote workspaces; the Agent opens the Task Board so you can confirm the target."
+            "reasonZh": "「支持为本机工作区或已连接的远程环境安排定时执行」需要核对执行设备和已连接的工作区。智能体会打开「定时任务」，由你选择任务的执行环境。",
+            "reasonEn": "“Schedule automated work for local projects or connected remote environments” opens Routines so you can confirm the device and select one of its local or connected workspaces."
           }
         },
         {
@@ -32319,22 +32319,22 @@
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
-            "reasonZh": "「应用启动就绪后再可靠恢复调度，确保任务环境完整可用」属于宿主生命周期与任务总览检查；智能体会打开任务看板让你直观核对当前已加载的任务列表与下次运行时间。",
-            "reasonEn": "\"Wait for host runtime readiness on startup before firing due schedules\" reflects host scheduler lifecycle and live job-list state; the Agent opens the Task Board so you can verify loaded schedules and next run times."
+            "reasonZh": "「应用启动就绪后再可靠恢复调度，确保任务环境完整可用」由执行设备控制。智能体会打开「定时任务」，方便你在设备启动后核对已加载的任务及下次运行时间。",
+            "reasonEn": "“Wait for host runtime readiness on startup before firing due schedules” depends on the host’s startup sequence. The agent opens Routines so you can verify which jobs have loaded and when they will run."
           }
         }
       ],
       "stepsZh": [
-        "点击左侧边栏顶部的「任务看板」（或按 ⌘K / Ctrl+K 选择「打开待办」），先确保已打开一个要绑定执行的工作区",
-        "点击右上角「新建待办」，填写任务名称、要交给 AI 执行的提示词，并选择智能体模式与目标会话方式（已有会话 / 新建会话）",
-        "选择计划类型：单次（指定具体时间）、间隔（每 N 分钟/小时/天）或 Cron 表达式，保存并启用任务",
-        "在右侧日历点击任意日期预览排期，或随时暂停、编辑、手动立即触发运行"
+        "打开目标工作区，在侧栏或手机底部选择「定时任务」。也可以按 ⌘K / Ctrl+K 搜索「定时任务」",
+        "选择「新建定时任务」或加号，填写任务名称和指令，选择智能体模式以及使用已有会话还是新建会话",
+        "选择单次、固定间隔或 Cron 执行计划，保存并启用任务",
+        "在日历上选择日期查看当天的安排，或在任务列表中编辑、暂停和恢复任务"
       ],
       "stepsEn": [
-        "Click Task Board near the top of the left sidebar (or press ⌘K / Ctrl+K → Open todos) with a target workspace open",
-        "Click New Todo, enter a clear task name and prompt, and choose the agent mode and session target (Existing session vs New session)",
-        "Pick a schedule kind—One-time, Interval (every N minutes/hours/days), or Cron—then save and enable the task",
-        "Click any day on the Calendar to preview scheduled runs, or pause, edit, or trigger a run anytime"
+        "Open the target workspace and select Routines in the sidebar or phone tab bar. You can also press ⌘K / Ctrl+K and search for Routines",
+        "Select New routine or the plus icon, enter a name and prompt, and choose the agent mode and session target",
+        "Choose a one-time, interval, or Cron schedule, then save and enable the routine",
+        "Select a date on the calendar to see planned runs, or edit, pause, and resume routines in the list"
       ],
       "agentExamplesZh": [
         "每天早上 9 点帮我检查这个仓库的失败测试并生成汇总报告",
@@ -32354,15 +32354,14 @@
       "options": [],
       "searchTerms": [
         "feature.tasks-automation",
-        "任务看板与定时任务",
-        "Task Board & Scheduled Jobs",
+        "定时任务",
+        "Routines",
         "扩展与自动化",
         "Extensions & automation",
         "任务看板",
         "任务板",
         "待办",
         "Todo",
-        "定时任务",
         "计划任务",
         "Cron",
         "定时类型",
@@ -32373,24 +32372,24 @@
         "cron",
         "schedule types",
         "recurring task",
-        "计划概览 + 待执行任务 + 月历视图 + 无后续执行归组，排期节奏一目了然",
+        "按启用状态筛选任务，在日历中查看近期安排或指定日期的执行计划",
         "支持单次定时、固定时间间隔（每 N 分钟/小时/天）与带时区的 Cron 表达式",
-        "可自由指定执行工作区、智能体模式、模型，以及续写已有会话还是每次新建会话",
-        "既可在看板可视化创建，也能直接在聊天中一句话让 AI 设好闹钟或周期任务",
-        "See Plan Overview, upcoming 24-hour runs, an interactive Calendar, and paused/completed jobs at a glance",
+        "选择工作区和智能体模式，指定在已有会话中执行或每次新建会话",
+        "在「定时任务」中创建计划，或直接在聊天中请智能体安排任务",
+        "Filter routines by status and check upcoming runs or a specific date on the calendar",
         "Choose one-time timestamps, fixed intervals (every N minutes/hours/days), or timezone-aware Cron expressions",
-        "Bind each job to a workspace, agent mode, and model—targeting either an existing session or a brand-new session each run",
-        "Create and manage jobs visually in the Task Board or simply ask the agent in natural language",
-        "在计划概览、待执行任务、日历与已暂停/无后续执行列表间清晰管理",
-        "Track work across Plan Overview, Scheduled Tasks, Calendar, and Inactive sections",
+        "Choose a workspace and agent mode, then run in an existing session or start a new session each time",
+        "Create a routine in the editor or ask the agent to schedule it in chat",
+        "按状态筛选定时任务并查看接下来的安排",
+        "Filter routines by status and check upcoming runs",
         "创建、编辑、暂停/启用、删除或立即运行定时任务",
         "Create, edit, pause/enable, delete, or immediately trigger scheduled jobs",
         "设置单次、固定间隔或自定义 Cron 时间表",
         "Choose one-time, interval, or custom Cron schedule types",
         "在月度日历上点选日期，直观预览下一次与未来排期分布",
         "Click any date on the calendar to preview next and future run occurrences",
-        "为每项任务指定工作区、智能体角色、模型及目标会话方式",
-        "Configure the workspace, agent role, model, and session target per job",
+        "为任务指定工作区、智能体模式和目标会话",
+        "Choose the workspace, agent mode, and session for a routine",
         "支持为本机工作区或已连接的远程环境安排定时执行",
         "Schedule automated work for local projects or connected remote environments",
         "应用启动就绪后再可靠恢复调度，确保任务环境完整可用",

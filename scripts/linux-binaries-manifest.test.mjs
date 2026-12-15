@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,150 +8,85 @@ import test from 'node:test';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 
-test('generates GitHub URLs for both Linux CLI and Relay architectures', () => {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'openbitfun-linux-manifest-'));
-  const assets = path.join(temp, 'assets');
-  const out = path.join(temp, 'linux-binaries-v1.json');
-  fs.mkdirSync(assets);
-
-  for (const target of [
-    'x86_64-unknown-linux-gnu',
-    'aarch64-unknown-linux-gnu',
-  ]) {
-    for (const filename of [
-      `openbitfun-cli-1.2.3-${target}.tar.gz`,
-      `openbitfun-relay-server-${target}.tar.gz`,
-    ]) {
-      fs.writeFileSync(path.join(assets, filename), '');
-      fs.writeFileSync(path.join(assets, `${filename}.sha256`), '');
+function linuxManifest(t, version, extraArgs = []) {
+  const assets = fs.mkdtempSync(path.join(os.tmpdir(), 'openbitfun-linux-manifest-'));
+  t.after(() => fs.rmSync(assets, { recursive: true, force: true }));
+  const out = path.join(assets, 'linux-binaries-v1.json');
+  for (const arch of ['x64', 'arm64']) {
+    const name = `OpenBitFun-CLI-${version}-linux-${arch}.tar.gz`;
+    for (const suffix of ['', '.sha256', ...(arch === 'x64' ? ['.sig', '.sha256.sig'] : [])]) {
+      fs.writeFileSync(path.join(assets, name + suffix), 'fixture');
     }
   }
+  const result = spawnSync(process.execPath, [
+    'scripts/generate-linux-binaries-manifest.mjs', '--assets-dir', assets,
+    '--version', version, '--tag', `v${version}`, '--repo', 'example/OpenBitFun', '--out', out, ...extraArgs,
+  ], { cwd: repoRoot, encoding: 'utf8', windowsHide: true });
+  const manifest = fs.existsSync(out) && JSON.parse(fs.readFileSync(out, 'utf8'));
+  return { ...result, manifest };
+}
 
-  const result = spawnSync(
-    process.execPath,
-    [
-      'scripts/generate-linux-binaries-manifest.mjs',
-      '--assets-dir',
-      assets,
-      '--version',
-      '1.2.3',
-      '--tag',
-      'v1.2.3',
-      '--repo',
-      'GCWing/OpenBitFun',
-      '--out',
-      out,
-    ],
-    { cwd: repoRoot, encoding: 'utf8' }
-  );
-  assert.equal(result.status, 0, result.stderr);
-
-  const manifest = JSON.parse(fs.readFileSync(out, 'utf8'));
+test('Linux manifest exposes both CLI architectures without requiring Relay', (t) => {
+  const { status, stderr, manifest } = linuxManifest(t, '1.2.3');
+  assert.equal(status, 0, stderr);
   assert.equal(manifest.schemaVersion, 1);
-  assert.equal(manifest.platforms.linux_x86_64, undefined);
-  assert.match(
-    manifest.platforms['linux-x86_64'].cli.url,
-    /releases\/download\/v1\.2\.3\/openbitfun-cli-1\.2\.3-x86_64/
-  );
-  assert.match(
-    manifest.platforms['linux-aarch64'].relay.sha256Url,
-    /openbitfun-relay-server-aarch64-unknown-linux-gnu\.tar\.gz\.sha256$/
-  );
+  assert.deepEqual(Object.keys(manifest.platforms).sort(), ['linux-aarch64', 'linux-x86_64']);
+  for (const [key, name] of [['x86_64', 'x64'], ['aarch64', 'arm64']]) {
+    const entry = manifest.platforms[`linux-${key}`];
+    assert.equal(entry.target, `${key}-unknown-linux-gnu`);
+    assert.equal(entry.relay, undefined);
+    assert.equal(entry.cli.url, `https://github.com/example/OpenBitFun/releases/download/v1.2.3/OpenBitFun-CLI-${manifest.version}-linux-${name}.tar.gz`);
+    assert.equal(entry.cli.sha256Url, `${entry.cli.url}.sha256`);
+    assert.equal(entry.cli.sigUrl, name === 'x64' ? `${entry.cli.url}.sig` : undefined);
+    assert.equal(entry.cli.sha256SigUrl, name === 'x64' ? `${entry.cli.url}.sha256.sig` : undefined);
+  }
 });
 
-test('publishes sigUrl when a signature is present, omits it otherwise', () => {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'openbitfun-linux-manifest-sig-'));
-  const assets = path.join(temp, 'assets');
-  const out = path.join(temp, 'linux-binaries-v1.json');
-  fs.mkdirSync(assets);
+test('public CLI manifests require signatures for every platform', (t) => {
+  const result = linuxManifest(t, '2.0.0-beta.6', ['--require-signatures']);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Missing CLI signature: .*linux-arm64/);
+  assert.equal(result.manifest, false);
+});
 
-  for (const target of ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']) {
-    for (const filename of [
-      `openbitfun-cli-1.2.3-${target}.tar.gz`,
-      `openbitfun-relay-server-${target}.tar.gz`,
-    ]) {
-      fs.writeFileSync(path.join(assets, filename), '');
-      fs.writeFileSync(path.join(assets, `${filename}.sha256`), '');
-    }
+test('CLI preparation checks all five archive names and hashes, including Windows CRLF', {
+  skip: process.platform === 'win32' || spawnSync('sha256sum', ['--version'], { windowsHide: true }).status !== 0,
+}, (t) => {
+  const assets = fs.mkdtempSync(path.join(os.tmpdir(), 'openbitfun-cli-checksums-'));
+  t.after(() => fs.rmSync(assets, { recursive: true, force: true }));
+  const prepare = () => spawnSync('bash', [
+    'scripts/cli/prepare-release.sh', assets, '2.0.0', 'v2.0.0', 'example/OpenBitFun',
+  ], { cwd: repoRoot, encoding: 'utf8', windowsHide: true, env: { ...process.env, OPENBITFUN_SIGNING_KEY: '' } });
+  const expected = [];
+  for (const suffix of ['linux-arm64.tar.gz', 'linux-x64.tar.gz', 'macos-arm64.tar.gz', 'macos-x64.tar.gz', 'windows-x64.zip']) {
+    const name = `OpenBitFun-CLI-2.0.0-${suffix}`;
+    const file = path.join(assets, name);
+    const line = `${createHash('sha256').update(name).digest('hex')}  ${name}`;
+    expected.push(line);
+    fs.writeFileSync(file, name);
+    fs.writeFileSync(`${file}.sha256`, line + (name.endsWith('.zip') ? '\r\n' : '\n'));
+    fs.writeFileSync(`${file}.sig`, 'archive signature');
+    fs.writeFileSync(`${file}.sha256.sig`, 'checksum signature');
   }
-  // Sign only the x86_64 CLI, so both branches are covered in one run.
-  fs.writeFileSync(
-    path.join(assets, 'openbitfun-cli-1.2.3-x86_64-unknown-linux-gnu.tar.gz.sig'),
-    ''
-  );
-  fs.writeFileSync(
-    path.join(assets, 'openbitfun-cli-1.2.3-x86_64-unknown-linux-gnu.tar.gz.sha256.sig'),
-    ''
-  );
-
-  const result = spawnSync(
-    process.execPath,
-    [
-      'scripts/generate-linux-binaries-manifest.mjs',
-      '--assets-dir', assets,
-      '--version', '1.2.3',
-      '--tag', 'v1.2.3',
-      '--repo', 'GCWing/OpenBitFun',
-      '--out', out,
-    ],
-    { cwd: repoRoot, encoding: 'utf8' }
-  );
+  const result = prepare();
   assert.equal(result.status, 0, result.stderr);
-
-  const manifest = JSON.parse(fs.readFileSync(out, 'utf8'));
-  assert.match(
-    manifest.platforms['linux-x86_64'].cli.sigUrl,
-    /openbitfun-cli-1\.2\.3-x86_64-unknown-linux-gnu\.tar\.gz\.sig$/
-  );
-  assert.match(
-    manifest.platforms['linux-x86_64'].cli.sha256SigUrl,
-    /openbitfun-cli-1\.2\.3-x86_64-unknown-linux-gnu\.tar\.gz\.sha256\.sig$/
-  );
-  assert.equal(manifest.platforms['linux-x86_64'].relay.sigUrl, undefined);
-  assert.equal(manifest.platforms['linux-x86_64'].relay.sha256SigUrl, undefined);
-  assert.equal(manifest.platforms['linux-aarch64'].cli.sigUrl, undefined);
+  assert.equal(fs.readFileSync(path.join(assets, 'SHA256SUMS'), 'utf8'), expected.join('\n') + '\n');
+  const windows = path.join(assets, 'OpenBitFun-CLI-2.0.0-windows-x64.zip');
+  assert.match(fs.readFileSync(`${windows}.sha256`, 'utf8'), /\r\n$/);
+  fs.writeFileSync(`${windows}.sha256`, expected[0] + '\n');
+  assert.notEqual(prepare().status, 0, 'a valid checksum for a different platform must be rejected');
+  fs.rmSync(windows);
+  assert.match(prepare().stderr, /Expected five CLI archives/);
 });
 
-test('rejects versions whose build metadata GitHub would rewrite in asset names', () => {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'openbitfun-linux-manifest-meta-'));
-  const assets = path.join(temp, 'assets');
-  const out = path.join(temp, 'linux-binaries-v1.json');
-  fs.mkdirSync(assets);
-
-  const version = '1.2.3-nightly.20260724+abc1234';
-  for (const target of ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']) {
-    for (const filename of [
-      `openbitfun-cli-${version}-${target}.tar.gz`,
-      `openbitfun-relay-server-${target}.tar.gz`,
-    ]) {
-      fs.writeFileSync(path.join(assets, filename), '');
-      fs.writeFileSync(path.join(assets, `${filename}.sha256`), '');
-    }
-  }
-
-  const result = spawnSync(
-    process.execPath,
-    [
-      'scripts/generate-linux-binaries-manifest.mjs',
-      '--assets-dir',
-      assets,
-      '--version',
-      version,
-      '--tag',
-      'nightly',
-      '--repo',
-      'GCWing/OpenBitFun',
-      '--out',
-      out,
-    ],
-    { cwd: repoRoot, encoding: 'utf8' }
-  );
-  assert.notEqual(result.status, 0, 'build metadata must not reach a release asset name');
+test('rejects versions whose build metadata GitHub would rewrite in asset names', (t) => {
+  const result = linuxManifest(t, '1.2.3-nightly.20260724+abc1234');
+  assert.notEqual(result.status, 0);
   assert.match(result.stderr, /not preserved verbatim by GitHub/);
-  assert.equal(fs.existsSync(out), false);
+  assert.equal(result.manifest, false);
 });
 
-test('openbitfun sync mirrors both products and their checksums', () => {
+test('mirror tolerates historical Linux manifests with an optional Relay product', () => {
   const syncScript = fs.readFileSync(
     path.join(repoRoot, 'scripts/openbitfun-release-sync.sh'),
     'utf8'
@@ -214,9 +150,9 @@ test('generates GitHub URLs and signatures for macOS and Windows CLI archives', 
   fs.mkdirSync(assets);
 
   for (const filename of [
-    'openbitfun-cli-2.0.1-aarch64-apple-darwin.tar.gz',
-    'openbitfun-cli-2.0.1-x86_64-apple-darwin.tar.gz',
-    'openbitfun-cli-2.0.1-x86_64-pc-windows-msvc.zip',
+    'OpenBitFun-CLI-2.0.1-macos-arm64.tar.gz',
+    'OpenBitFun-CLI-2.0.1-macos-x64.tar.gz',
+    'OpenBitFun-CLI-2.0.1-windows-x64.zip',
   ]) {
     fs.writeFileSync(path.join(assets, filename), '');
     fs.writeFileSync(path.join(assets, `${filename}.sha256`), '');
@@ -249,23 +185,23 @@ test('generates GitHub URLs and signatures for macOS and Windows CLI archives', 
   ]);
   assert.match(
     manifest.platforms['darwin-aarch64'].cli.url,
-    /releases\/download\/v2\.0\.1\/openbitfun-cli-2\.0\.1-aarch64-apple-darwin\.tar\.gz$/
+    /releases\/download\/v2\.0\.1\/OpenBitFun-CLI-2\.0\.1-macos-arm64\.tar\.gz$/
   );
   assert.match(
     manifest.platforms['darwin-x86_64'].cli.sigUrl,
-    /openbitfun-cli-2\.0\.1-x86_64-apple-darwin\.tar\.gz\.sig$/
+    /OpenBitFun-CLI-2\.0\.1-macos-x64\.tar\.gz\.sig$/
   );
   assert.match(
     manifest.platforms['windows-x86_64'].cli.url,
-    /openbitfun-cli-2\.0\.1-x86_64-pc-windows-msvc\.zip$/
+    /OpenBitFun-CLI-2\.0\.1-windows-x64\.zip$/
   );
   assert.match(
     manifest.platforms['windows-x86_64'].cli.sigUrl,
-    /openbitfun-cli-2\.0\.1-x86_64-pc-windows-msvc\.zip\.sig$/
+    /OpenBitFun-CLI-2\.0\.1-windows-x64\.zip\.sig$/
   );
   assert.match(
     manifest.platforms['windows-x86_64'].cli.sha256SigUrl,
-    /openbitfun-cli-2\.0\.1-x86_64-pc-windows-msvc\.zip\.sha256\.sig$/
+    /OpenBitFun-CLI-2\.0\.1-windows-x64\.zip\.sha256\.sig$/
   );
 });
 
@@ -590,7 +526,7 @@ test('native website downloads use the Windows Installer and Linux tarball', (t)
     manual_installers: {
       'darwin-aarch64': manual('OpenBitFun_1.3.0_aarch64.dmg'),
       'windows-x86_64': manual('OpenBitFun-nsh_1.3.0_x64-windows-installer.exe'),
-      'linux-x86_64': manual('OpenBitFun-nsh_1.3.0_x86_64-linux.tar.gz'),
+      'linux-x86_64': manual('OpenBitFun-Desktop-1.3.0-linux-x64.tar.gz'),
     },
   };
   fs.writeFileSync(path.join(versionDir, 'latest-v1.json'), `${JSON.stringify(updater, null, 2)}\n`);
@@ -611,7 +547,7 @@ test('native website downloads use the Windows Installer and Linux tarball', (t)
   assert.deepEqual(Object.keys(website.platforms).sort(), ['darwin-aarch64', 'linux-x86_64', 'windows-x86_64']);
   assert.equal(website.platforms['windows-x86_64'].url, `${base}/OpenBitFun-nsh_1.3.0_x64-windows-installer.exe`);
   assert.equal(website.platforms['windows-x86_64'].signatureUrl, `${base}/OpenBitFun-nsh_1.3.0_x64-windows-installer.exe.sig`);
-  assert.equal(website.platforms['linux-x86_64'].url, `${base}/OpenBitFun-nsh_1.3.0_x86_64-linux.tar.gz`);
+  assert.equal(website.platforms['linux-x86_64'].url, `${base}/OpenBitFun-Desktop-1.3.0-linux-x64.tar.gz`);
   assert.equal(website.platforms['darwin-aarch64'].url, `${base}/OpenBitFun_1.3.0_aarch64.dmg`);
   // The website runs the Windows installer and tells Linux users which binary to launch.
   const describe = ({ fileName, format, kind, entry }) => ({ fileName, format, kind, entry });
@@ -622,7 +558,7 @@ test('native website downloads use the Windows Installer and Linux tarball', (t)
     entry: undefined,
   });
   assert.deepEqual(describe(website.platforms['linux-x86_64']), {
-    fileName: 'OpenBitFun-nsh_1.3.0_x86_64-linux.tar.gz',
+    fileName: 'OpenBitFun-Desktop-1.3.0-linux-x64.tar.gz',
     format: 'tar.gz',
     kind: 'archive',
     entry: 'OpenBitFun/openbitfun-nsh',

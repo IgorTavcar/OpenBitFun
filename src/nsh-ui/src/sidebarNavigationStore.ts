@@ -30,11 +30,13 @@ export const DESKTOP_DEFAULT_SIDEBAR_PINS: readonly string[] = Object.freeze([
 ]);
 export const WEB_DEFAULT_SIDEBAR_PINS: readonly string[] = Object.freeze([
   "builtin.library",
+  "builtin.task-board",
 ]);
 
-/** Legacy 1.x IDs mapped onto their 2.0 destinations. */
+/** Normalize local and synced IDs before deduplication, keeping the first position. */
 const LEGACY_ID_ALIASES: Readonly<Record<string, string>> = {
   "builtin.todos": "builtin.task-board",
+  "builtin.routines": "builtin.task-board",
   "builtin.miniapps": "builtin.spaces",
   "builtin.skills.installed": "builtin.skills",
 };

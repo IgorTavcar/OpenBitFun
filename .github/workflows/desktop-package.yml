@@ -45,16 +45,10 @@ on:
           - macos-arm64
           - macos-x64
           - windows-x64
-      relay_image_only:
-        description: "Publish only the Relay Server image and signed descriptor (no Desktop packages)."
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   actions: write
   contents: write
-  packages: write
 
 concurrency:
   group: desktop-package-${{ (github.event.release.prerelease || inputs.release_channel == 'beta') && 'beta' || github.event.release.tag_name || inputs.tag_name || github.sha }}${{ (inputs.target_platform && inputs.target_platform != 'all') && format('-{0}', inputs.target_platform) || '' }}
@@ -72,7 +66,6 @@ jobs:
       upload_to_release: ${{ steps.meta.outputs.upload_to_release }}
       checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
       release_channel: ${{ steps.meta.outputs.release_channel }}
-      relay_image_only: ${{ steps.meta.outputs.relay_image_only }}
       target_platform: ${{ inputs.target_platform || 'all' }}
       package_matrix: ${{ steps.platforms.outputs.matrix }}
     steps:
@@ -91,7 +84,6 @@ jobs:
           INPUT_CHECKOUT_REF: ${{ inputs.checkout_ref }}
           INPUT_RELEASE_CHANNEL: ${{ inputs.release_channel }}
           INPUT_UPLOAD_TO_RELEASE: ${{ inputs.upload_to_release }}
-          INPUT_RELAY_IMAGE_ONLY: ${{ inputs.relay_image_only }}
         run: |
           set -euo pipefail
 
@@ -109,9 +101,6 @@ jobs:
             TAG="${INPUT_TAG_NAME}"
             VERSION="${TAG#v}"
             CHANNEL="${INPUT_RELEASE_CHANNEL:-stable}"
-            # Image-only rebuilds use the same immutable source tag as their
-            # archives. Using the workflow branch breaks the tag/SHA guard and
-            # can combine a new Dockerfile with unrelated release binaries.
             if [[ -n "${INPUT_CHECKOUT_REF}" ]]; then
               CHECKOUT_REF="${INPUT_CHECKOUT_REF}"
             else
@@ -158,13 +147,11 @@ jobs:
           echo "upload_to_release=$UPLOAD" >> "$GITHUB_OUTPUT"
           echo "checkout_ref=$CHECKOUT_REF" >> "$GITHUB_OUTPUT"
           echo "release_channel=$CHANNEL"  >> "$GITHUB_OUTPUT"
-          echo "relay_image_only=${INPUT_RELAY_IMAGE_ONLY:-false}" >> "$GITHUB_OUTPUT"
 
       - name: Verify stable release notes
         if: >-
           steps.meta.outputs.release_channel == 'stable' &&
           steps.meta.outputs.upload_to_release == 'true' &&
-          steps.meta.outputs.relay_image_only != 'true' &&
           (inputs.target_platform || 'all') == 'all' &&
           !inputs.artifact_run_ids &&
           !inputs.verification_recovery_run_id
@@ -185,7 +172,6 @@ jobs:
         id: platforms
         env:
           TARGET_PLATFORM: ${{ inputs.target_platform || 'all' }}
-          RELAY_IMAGE_ONLY: ${{ inputs.relay_image_only }}
           ARTIFACT_RUN_IDS: ${{ inputs.artifact_run_ids }}
           VERIFICATION_RECOVERY_RUN_ID: ${{ inputs.verification_recovery_run_id }}
           UPLOAD_TO_RELEASE: ${{ steps.meta.outputs.upload_to_release }}
@@ -195,18 +181,15 @@ jobs:
           const all = JSON.parse(fs.readFileSync('scripts/desktop-package-platforms.json', 'utf8'));
           const target = process.env.TARGET_PLATFORM;
           if (process.env.ARTIFACT_RUN_IDS &&
-              (!/^\d+(,\d+)*$/.test(process.env.ARTIFACT_RUN_IDS) || target !== 'all' || process.env.RELAY_IMAGE_ONLY === 'true')) {
-            throw new Error('Artifact finalization requires run IDs, target all, and no relay_image_only');
+              (!/^\d+(,\d+)*$/.test(process.env.ARTIFACT_RUN_IDS) || target !== 'all')) {
+            throw new Error('Artifact finalization requires run IDs and target all');
           }
           if (!['all', 'macos-arm64', 'macos-x64', 'windows-x64'].includes(target)) {
             throw new Error(`Unsupported Desktop recovery target: ${target}`);
           }
-          if (target !== 'all' && process.env.RELAY_IMAGE_ONLY === 'true') {
-            throw new Error('A Desktop recovery target cannot be combined with relay_image_only');
-          }
           if (process.env.VERIFICATION_RECOVERY_RUN_ID &&
               (!/^\d+$/.test(process.env.VERIFICATION_RECOVERY_RUN_ID) || !target.startsWith('macos-') ||
-               process.env.ARTIFACT_RUN_IDS || process.env.RELAY_IMAGE_ONLY === 'true' ||
+               process.env.ARTIFACT_RUN_IDS ||
                process.env.UPLOAD_TO_RELEASE !== 'true')) {
             throw new Error('Verification recovery requires one Mac target, signing, and no other recovery mode');
           }
@@ -220,7 +203,7 @@ jobs:
     name: Build Shared UI
     runs-on: ubuntu-24.04
     needs: prepare
-    if: needs.prepare.outputs.relay_image_only != 'true' && !inputs.artifact_run_ids && !inputs.verification_recovery_run_id
+    if: ${{ !inputs.artifact_run_ids && !inputs.verification_recovery_run_id }}
     timeout-minutes: 25
     outputs:
       prebuilt_ui: ${{ steps.capabilities.outputs.prebuilt_ui }}
@@ -408,7 +391,7 @@ jobs:
     name: Package (${{ matrix.platform.name }})
     runs-on: ${{ matrix.platform.os }}
     needs: [prepare, build-ui]
-    if: needs.prepare.outputs.relay_image_only != 'true' && !inputs.artifact_run_ids && !inputs.verification_recovery_run_id
+    if: ${{ !inputs.artifact_run_ids && !inputs.verification_recovery_run_id }}
     env:
       NODE_OPTIONS: --max-old-space-size=6144
       OPENBITFUN_ENABLE_UPDATER_ARTIFACTS: ${{ needs.prepare.outputs.upload_to_release }}
@@ -418,9 +401,6 @@ jobs:
       # The native updater verifies packages with the release key compiled into
       # the backend (`OPENBITFUN_NATIVE_UPDATER_PUBKEY`, from this secret).
       TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
-      # Same trust root, compiled into the Desktop binary so one-click relay
-      # deploy can verify the signed checksum locally and hand the remote host
-      # a hash it does not have to trust the mirror for.
       OPENBITFUN_RELEASE_PUBKEY: ${{ secrets.OPENBITFUN_RELEASE_PUBKEY || secrets.TAURI_UPDATER_PUBKEY }}
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -930,10 +910,9 @@ jobs:
           set -euo pipefail
           mapfile -t matches < <(find windows-bundle -type f -name "$INSTALLER")
           [[ "${#matches[@]}" -eq 1 ]]
-          mkdir windows-installer
-          cp "${matches[0]}" "windows-installer/$INSTALLER"
-          bash scripts/sign-release-assets.sh "windows-installer/$INSTALLER"
-          test -s "windows-installer/$INSTALLER.sig"
+          node scripts/stage-github-release-assets.mjs --out-dir windows-installer "${matches[0]}"
+          bash scripts/sign-release-assets.sh windows-installer/*.exe
+          test -s windows-installer/*.exe.sig
 
       - uses: actions/upload-artifact@v6
         with:
@@ -1020,10 +999,9 @@ jobs:
           if-no-files-found: error
 
   linux-binaries:
-    name: Linux CLI and Relay Server
+    name: Linux CLI
     needs: [prepare, build-ui]
     if: >-
-      needs.prepare.outputs.relay_image_only != 'true' &&
       needs.prepare.outputs.target_platform == 'all' &&
       !inputs.artifact_run_ids
     uses: ./.github/workflows/linux-binaries.yml
@@ -1038,211 +1016,25 @@ jobs:
       cache_write: true
       prebuilt_web_ui_artifact: ${{ needs.build-ui.outputs.prebuilt_ui == 'true' && format('openbitfun-shared-ui-{0}-common', needs.prepare.outputs.release_tag) || '' }}
 
-  # Publish the Relay once, as a multi-platform image. User servers only pull
-  # this image; they no longer download an archive and build a runtime image.
-  publish-relay-image:
-    name: Publish Relay Server Image
-    needs: [prepare, linux-binaries]
+  cli-binaries:
+    name: macOS and Windows CLI
+    needs: [prepare, build-ui]
     if: >-
-      always() &&
       needs.prepare.outputs.target_platform == 'all' &&
-      !inputs.artifact_run_ids &&
-      (needs.prepare.outputs.upload_to_release == 'true' ||
-       needs.prepare.outputs.relay_image_only == 'true') &&
-      (needs.prepare.outputs.relay_image_only == 'true' ||
-       needs.linux-binaries.result == 'success')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      packages: write
-    steps:
-      - name: Resolve image repository
-        shell: bash
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/openbitfun-relay-server" >> "$GITHUB_ENV"
+      !inputs.artifact_run_ids
+    uses: ./.github/workflows/cli-package.yml
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+    with:
+      checkout_ref: ${{ needs.prepare.outputs.checkout_ref }}
+      tag_name: ${{ needs.prepare.outputs.release_tag }}
+      prebuilt_web_ui_artifact: ${{ needs.build-ui.outputs.prebuilt_ui == 'true' && format('openbitfun-shared-ui-{0}-common', needs.prepare.outputs.release_tag) || '' }}
 
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.prepare.outputs.checkout_ref }}
-
-      - name: Download Relay archives from this release run
-        if: needs.prepare.outputs.relay_image_only != 'true'
-        uses: actions/download-artifact@v7
-        with:
-          pattern: openbitfun-linux-${{ needs.prepare.outputs.release_tag }}-*
-          path: linux-release-assets
-          merge-multiple: true
-
-      - name: Download Relay archives from the existing release (image-only backfill)
-        if: needs.prepare.outputs.relay_image_only == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          mkdir -p linux-release-assets
-          gh release download "${RELEASE_TAG}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --dir linux-release-assets \
-            --pattern 'openbitfun-relay-server-*.tar.gz' \
-            --pattern 'openbitfun-relay-server-*.tar.gz.sha256'
-
-      - name: Verify image inputs
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -f linux-release-assets/openbitfun-relay-server-x86_64-unknown-linux-gnu.tar.gz
-          test -f linux-release-assets/openbitfun-relay-server-aarch64-unknown-linux-gnu.tar.gz
-          for archive in linux-release-assets/openbitfun-relay-server-*.tar.gz; do
-            (cd linux-release-assets && sha256sum --check "$(basename "${archive}").sha256")
-          done
-          cp src/apps/relay-server/Dockerfile.release linux-release-assets/Dockerfile.release
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - name: Resolve image tags
-        id: image-tags
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-          IMAGE_ONLY: ${{ needs.prepare.outputs.relay_image_only }}
-          RELEASE_CHANNEL: ${{ needs.prepare.outputs.release_channel }}
-        run: |
-          set -euo pipefail
-          asset_version="${RELEASE_VERSION%%+*}"
-          {
-            echo 'value<<EOF'
-            echo "${IMAGE}:${RELEASE_TAG}"
-            echo "${IMAGE}:${asset_version}"
-            if [[ "${IMAGE_ONLY}" == "true" && "${RELEASE_CHANNEL}" == "stable" ]]; then
-              # Backfilling an older release must not roll the floating tag
-              # backwards. GitHub's latest endpoint excludes prereleases.
-              latest_release="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
-              if [[ "${RELEASE_TAG}" == "${latest_release}" ]]; then
-                echo "${IMAGE}:latest"
-              fi
-            elif [[ "${RELEASE_CHANNEL}" == "stable" ]]; then
-              # The normal release workflow can create the GitHub Release only
-              # after packaging, so it cannot rely on /releases/latest yet.
-              echo "${IMAGE}:latest"
-            fi
-            echo EOF
-          } >>"$GITHUB_OUTPUT"
-
-      - name: Build and push multi-platform image
-        id: image
-        uses: docker/build-push-action@v7
-        with:
-          context: linux-release-assets
-          file: linux-release-assets/Dockerfile.release
-          platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: false
-          sbom: false
-          # Override the labels even when rebuilding a tag from before the transfer.
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
-          build-args: |
-            VERSION=${{ needs.prepare.outputs.version }}
-            REVISION=${{ needs.prepare.outputs.release_tag }}
-          tags: ${{ steps.image-tags.outputs.value }}
-
-      - name: Smoke-test published image on both platforms
-        shell: bash
-        env:
-          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-        run: bash scripts/relay/smoke-image.sh "${IMAGE}@${IMAGE_DIGEST}"
-
-      - name: Verify manifest and generate signed descriptor
-        shell: bash
-        env:
-          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-          OPENBITFUN_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          OPENBITFUN_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          OPENBITFUN_SIGNING_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
-        run: |
-          set -euo pipefail
-          [[ "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
-          docker buildx imagetools inspect "${IMAGE}@${IMAGE_DIGEST}" --raw >relay-image-manifest.json
-          jq -e '
-            [.manifests[].platform | .os + "/" + .architecture] as $platforms
-            | ($platforms | index("linux/amd64")) != null
-            and ($platforms | index("linux/arm64")) != null
-          ' relay-image-manifest.json >/dev/null
-          jq -n \
-            --arg image "${IMAGE}" \
-            --arg tag "${RELEASE_TAG}" \
-            --arg version "${RELEASE_VERSION}" \
-            --arg digest "${IMAGE_DIGEST}" \
-            '{
-              schema_version: 1,
-              image: $image,
-              tag: $tag,
-              version: $version,
-              digest: $digest,
-              platforms: ["linux/amd64", "linux/arm64"]
-            }' >relay-image.json
-          bash scripts/sign-release-assets.sh relay-image.json
-          test -s relay-image.json.sig
-
-      # The package is private on first creation. This deliberately fails until
-      # its visibility is changed to public, preventing an apparently green
-      # release that anonymous customer servers cannot pull.
-      - name: Verify anonymous pull access
-        shell: bash
-        env:
-          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-        run: |
-          set -euo pipefail
-          docker logout ghcr.io >/dev/null 2>&1 || true
-          clean_config="$(mktemp -d)"
-          trap 'rm -rf "$clean_config"' EXIT
-          DOCKER_CONFIG="$clean_config" docker buildx imagetools inspect \
-            "${IMAGE}@${IMAGE_DIGEST}" >/dev/null
-
-      - name: Upload signed image descriptor
-        uses: actions/upload-artifact@v6
-        with:
-          name: openbitfun-relay-image-${{ needs.prepare.outputs.release_tag }}
-          if-no-files-found: error
-          retention-days: 7
-          path: |
-            relay-image.json
-            relay-image.json.sig
-
-      - name: Attach descriptor to an existing release (image-only backfill)
-        if: needs.prepare.outputs.relay_image_only == 'true'
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ needs.prepare.outputs.release_tag }}
-          prerelease: ${{ needs.prepare.outputs.release_channel == 'beta' }}
-          make_latest: "false"
-          files: |
-            relay-image.json
-            relay-image.json.sig
-          fail_on_unmatched_files: true
-
-  # ── Upload assets to GitHub Release ────────────────────────────────
   upload-release-assets:
     name: Upload Release Assets
-    needs: [prepare, package, linux-binaries, publish-relay-image]
+    needs: [prepare, package, linux-binaries, cli-binaries]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&
@@ -1251,10 +1043,10 @@ jobs:
       (inputs.artifact_run_ids ||
        (needs.package.result == 'success' &&
         needs.linux-binaries.result == 'success' &&
-        needs.publish-relay-image.result == 'success'))
+        needs.cli-binaries.result == 'success'))
     runs-on: ubuntu-latest
     permissions:
-      actions: write
+      actions: read
       contents: write
     env:
       # The desktop ships as the native app. `darwin-<arch>-nsh` is its in-app
@@ -1285,15 +1077,16 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           pattern: openbitfun-linux-${{ needs.prepare.outputs.release_tag }}-*
-          path: linux-release-assets
+          path: cli-release-assets
           merge-multiple: true
 
-      - name: Download Relay image descriptor
+      - name: Download macOS and Windows CLI artifacts
         if: ${{ !inputs.artifact_run_ids }}
         uses: actions/download-artifact@v7
         with:
-          name: openbitfun-relay-image-${{ needs.prepare.outputs.release_tag }}
-          path: relay-image-assets
+          pattern: openbitfun-cli-${{ needs.prepare.outputs.release_tag }}-*
+          path: cli-release-assets
+          merge-multiple: true
 
       - name: Download verified artifacts from completed producers
         if: inputs.artifact_run_ids
@@ -1310,10 +1103,8 @@ jobs:
         run: |
           echo "Release assets:"
           find release-assets -type f | sort
-          echo "Linux CLI and Relay Server assets:"
-          find linux-release-assets -type f | sort
-          echo "Relay image descriptor:"
-          find relay-image-assets -type f | sort
+          echo "CLI assets:"
+          find cli-release-assets -type f | sort
 
       - name: Collect updater assets
         run: |
@@ -1323,14 +1114,15 @@ jobs:
             --out-dir release-updater-assets \
             --required-platforms darwin-aarch64-nsh,darwin-x86_64-nsh
 
-      - name: Generate Linux binaries manifest
+      - name: Sign CLI packages and generate both manifests
+        shell: bash
+        env:
+          OPENBITFUN_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          OPENBITFUN_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          OPENBITFUN_SIGNING_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
-          node scripts/generate-linux-binaries-manifest.mjs \
-            --assets-dir linux-release-assets \
-            --version "${{ needs.prepare.outputs.version }}" \
-            --tag "${{ needs.prepare.outputs.release_tag }}" \
-            --repo "${{ github.repository }}" \
-            --out linux-release-assets/linux-binaries-v1.json
+          bash scripts/cli/prepare-release.sh cli-release-assets \
+            "${{ needs.prepare.outputs.version }}" "${{ needs.prepare.outputs.release_tag }}" "$GITHUB_REPOSITORY"
 
       # The macOS updater archives are signed in their package jobs. Sign what
       # people download by hand, with the same key, so every published desktop
@@ -1387,30 +1179,6 @@ jobs:
             --forbidden-platform-prefixes "${FORBIDDEN_UPDATER_PLATFORM_PREFIXES}" \
             --required-manual-platforms "${REQUIRED_MANUAL_PLATFORMS}"
 
-      - name: Verify staged Relay image descriptor
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-          ARTIFACT_RUN_IDS: ${{ inputs.artifact_run_ids }}
-        run: |
-          set -euo pipefail
-          owner="$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
-          image="ghcr.io/${owner}/openbitfun-relay-server"
-          legacy_image=""
-          # Trusted recovery artifacts may have been signed before the repository transfer.
-          if [[ "$GITHUB_REPOSITORY_ID" == "1147866277" && -n "$ARTIFACT_RUN_IDS" ]]; then
-            legacy_image="ghcr.io/gcwing/openbitfun-relay-server"
-          fi
-          jq -e --arg tag "$RELEASE_TAG" --arg version "$RELEASE_VERSION" \
-            --arg image "$image" --arg legacy "$legacy_image" '
-              .schema_version == 1 and .tag == $tag and .version == $version and
-              (.image == $image or ($legacy != "" and .image == $legacy)) and
-              (.platforms | sort == ["linux/amd64", "linux/arm64"]) and
-              (.digest | test("^sha256:[0-9a-f]{64}$"))
-            ' relay-image-assets/relay-image.json >/dev/null
-          test -s relay-image-assets/relay-image.json.sig
-
       - name: Stage release assets
         shell: bash
         run: |
@@ -1428,15 +1196,10 @@ jobs:
             release-assets/**/OpenBitFun-nsh_*-linux.tar.gz \
             release-assets/**/OpenBitFun-nsh_*-linux.tar.gz.sig \
             release-assets/minisign.pub \
-            linux-release-assets/openbitfun-cli-*.tar.gz \
-            linux-release-assets/openbitfun-cli-*.tar.gz.sha256 \
-            linux-release-assets/openbitfun-relay-server-*.tar.gz \
-            linux-release-assets/openbitfun-relay-server-*.tar.gz.sha256 \
-            linux-release-assets/*.tar.gz.sig \
-            linux-release-assets/*.tar.gz.sha256.sig \
-            linux-release-assets/linux-binaries-v1.json \
-            relay-image-assets/relay-image.json \
-            relay-image-assets/relay-image.json.sig
+            cli-release-assets/OpenBitFun-CLI-* \
+            cli-release-assets/linux-binaries-v1.json \
+            cli-release-assets/cli-binaries-v1.json \
+            cli-release-assets/SHA256SUMS
 
       # Old Desktop and CLI clients follow GitHub Latest. Keep their feeds on
       # the pinned legacy manifests checked into the repository; only versioned
@@ -1485,18 +1248,10 @@ jobs:
           gh release upload "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
             --clobber release-upload-assets/*
           gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
-            --json body --jq .body > release-notes.md
-          if ! grep -q '<!-- openbitfun-mobile-release -->' release-notes.md; then
-            cat >> release-notes.md <<EOF
-
-          <!-- openbitfun-mobile-release -->
-          ### Native mobile
-
-          Native Android, iOS and HarmonyOS development and releases have moved to
-          [OpenBitFun-Mobile](https://github.com/openBitFun/OpenBitFun-Mobile).
-          [Mobile releases](https://github.com/openBitFun/OpenBitFun-Mobile/releases).
-          EOF
-          fi
+            --json body,assets > release-state.json
+          node scripts/generate-release-downloads.mjs --release release-state.json \
+            --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --version "$RELEASE_VERSION" \
+            --out release-notes.md
           gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
             --title "OpenBitFun ${RELEASE_VERSION}" --notes-file release-notes.md \
             --draft=false --prerelease="${RELEASE_PRERELEASE}" --latest="${RELEASE_LATEST}"
@@ -1529,34 +1284,10 @@ jobs:
             --required-manual-platforms "${REQUIRED_MANUAL_PLATFORMS}" \
             --check-urls true
 
-      - name: Verify published Linux binaries manifest
+      - name: Verify published CLI manifests and downloads
         run: |
-          curl -fsSL --retry 5 --retry-delay 3 \
-            "https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.release_tag }}/linux-binaries-v1.json" \
-            -o linux-binaries.published.json
-          test "$(jq -r '.version' linux-binaries.published.json)" = "${{ needs.prepare.outputs.version }}"
-          jq -e '.platforms | has("linux-x86_64") and has("linux-aarch64")' linux-binaries.published.json >/dev/null
-          while IFS= read -r archive_url; do
-            test -n "${archive_url}"
-            curl -fsSLI --retry 5 --retry-delay 3 "${archive_url}" -o /dev/null
-            curl -fsSL --retry 5 --retry-delay 3 "${archive_url}.sha256" -o /dev/null
-            curl -fsSL --retry 5 --retry-delay 3 "${archive_url}.sig" -o /dev/null
-            curl -fsSL --retry 5 --retry-delay 3 "${archive_url}.sha256.sig" -o /dev/null
-          done < <(jq -r '.platforms[] | .cli.url, .relay.url' linux-binaries.published.json)
-
-      - name: Verify published Relay image descriptor
-        shell: bash
-        run: |
-          curl -fsSL --retry 5 --retry-delay 3 \
-            "https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.release_tag }}/relay-image.json" \
-            -o relay-image.published.json
-          curl -fsSL --retry 5 --retry-delay 3 \
-            "https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.release_tag }}/relay-image.json.sig" \
-            -o relay-image.published.json.sig
-          # These exact bytes were signed in the image job. Detect a stale or
-          # crossed upload pair before advertising a release as ready.
-          cmp relay-image-assets/relay-image.json relay-image.published.json
-          cmp relay-image-assets/relay-image.json.sig relay-image.published.json.sig
+          bash scripts/cli/verify-release.sh release-upload-assets \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/${{ needs.prepare.outputs.release_tag }}"
 
       - name: Resolve beta channel promotion
         id: beta-channel
@@ -1643,24 +1374,6 @@ jobs:
           echo "Beta channel manifest did not converge to ${CANDIDATE_VERSION}." >&2
           exit 1
 
-      # GitHub releases published with GITHUB_TOKEN do not trigger `on: release`
-      # workflows. Dispatch cli-package.yml so macOS and Windows CLI archives
-      # and cli-binaries-v1.json are published alongside every stable release.
-      - name: Trigger macOS and Windows CLI release
-        if: >-
-          github.event_name != 'release' &&
-          needs.prepare.outputs.release_channel == 'stable'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh workflow run cli-package.yml \
-            --ref "${GITHUB_REF_NAME}" \
-            -f "tag_name=${RELEASE_TAG}" \
-            -f "upload_to_release=true"
-
       # Nudge the configured download mirror to sync now instead of on its next
       # 10-minute cron tick. Until the mirror has these bytes, clients have
       # only the GitHub origin to fall back to. Best effort: the cron run is
@@ -1684,3 +1397,11 @@ jobs:
             -d "{\"tag\":\"${RELEASE_TAG}\",\"channel\":\"${RELEASE_CHANNEL}\"}" \
             "${SYNC_WEBHOOK_URL}" >/dev/null
           echo "Mirror sync requested for ${RELEASE_TAG}."
+
+      - name: Notify homebrew-tap (post-publication)
+        if: needs.prepare.outputs.release_channel == 'stable'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_DISPATCH_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          TAP_REPOSITORY: ${{ vars.HOMEBREW_TAP_REPOSITORY }}
+        run: bash scripts/cli/notify-homebrew.sh

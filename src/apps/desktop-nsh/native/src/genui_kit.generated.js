@@ -193,7 +193,8 @@ function kit() {
 		return __rt.component(View, { "role": "button", get "accessibilityLabel"() { return (props.label); }, get "disabled"() { return (Boolean(props.disabled)); }, "onPress": (() => {
 			if (!props.disabled) props.onPress?.();
 		}), get "style"() { return ({
-			height: 32,
+			minHeight: 32,
+			maxWidth: "100%",
 			paddingHorizontal: 12,
 			flexDirection: "row",
 			alignItems: "center",
@@ -208,7 +209,8 @@ function kit() {
 		}); }, get "hoverStyle"() { return ({ opacity: .88 }); }, get "activeStyle"() { return ({ opacity: .76 }); }, get "disabledStyle"() { return ({ opacity: .4 }); }, get "children"() { return __rt.component(Text, { get "style"() { return ({
 			color: fg(),
 			fontSize: size(13),
-			fontWeight: "500"
+			fontWeight: "500",
+			flexShrink: 1
 		}); }, get "children"() { return () => (props.label); } }); } });
 	}
 	function Toggle(props) {
@@ -233,7 +235,7 @@ function kit() {
 			color: theme().textSecondary,
 			fontSize: size(12)
 		}); }, get "children"() { return () => (props.label); } }) : null), __rt.component(Input, { get "value"() { return (props.value); }, get "placeholder"() { return (props.placeholder); }, "onChange": ((event) => props.onChange?.(event.value)), "onSubmit": (() => props.onSubmit?.(props.value)), get "style"() { return ({
-			height: 34,
+			minHeight: 34,
 			paddingHorizontal: 10,
 			borderRadius: 8,
 			borderWidth: 1,
@@ -252,6 +254,8 @@ function kit() {
 		} : option);
 		return __rt.component(View, { get "style"() { return ({
 			flexDirection: "row",
+			flexWrap: "wrap",
+			maxWidth: "100%",
 			alignSelf: "flex-start",
 			padding: 2,
 			gap: 2,
@@ -259,7 +263,8 @@ function kit() {
 			backgroundColor: theme().surfaceTertiary
 		}); }, get "children"() { return () => (items().map((item) => __rt.component(View, { "role": "tab", get "accessibilityLabel"() { return (item.label); }, get "accessibilityState"() { return ({ selected: item.value === props.value }); }, "onPress": (() => props.onChange?.(item.value)), get "style"() { return ({
 			paddingHorizontal: 10,
-			height: 26,
+			minHeight: 26,
+			maxWidth: "100%",
 			justifyContent: "center",
 			borderRadius: 6,
 			backgroundColor: item.value === props.value ? theme().panelRaised : "transparent",
@@ -287,7 +292,8 @@ function kit() {
 		return __rt.component(View, { get "style"() { return ({
 			alignSelf: "flex-start",
 			paddingHorizontal: 8,
-			height: 20,
+			minHeight: 20,
+			maxWidth: "100%",
 			justifyContent: "center",
 			borderRadius: 999,
 			backgroundColor: toneColor(props.tone).bg

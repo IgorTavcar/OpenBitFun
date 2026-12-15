@@ -17,12 +17,10 @@ window the NSH web target ran in during the migration.
 - **Native desktop.** `src/apps/desktop-nsh/App.tsx` installs the in-process
   connection (`src/jsonWireConnection.ts` over the `openbitfun/native` module) and
   the native window shell (`src/nshDesktopShell.ts`), then mounts this app.
-  Windows and Linux builds enter through `BundledFontsApp.tsx` to register the
-  bundled HarmonyOS Sans fonts before mount. The UI uses the SC face for Simplified
-  Chinese, the base face for English and system fonts for Traditional Chinese.
-  That entry also registers Fira Code (400/500/600), retained from the former React
-  UI. Code blocks, inline code, editors and terminals share the mono stack: Latin
-  uses Fira Code, and missing glyphs follow the active locale's UI font. Cached
+  Windows and Linux builds enter through `BundledFontsApp.tsx` to register
+  Fira Code (400/500/600) before mount. Code blocks, inline code, editors and
+  terminals share the mono stack. Latin uses Fira Code when available, and
+  missing glyphs follow the active locale's UI font. Cached
   widget styles include that family so changing the display language updates code too.
 - **Browser / phone.** `servedBackend.ts` installs `webSocketConnection.ts` when the
   page was served by a backend's OBP listener (`#nsh-params`).
@@ -158,8 +156,17 @@ process.
 - Default light and dark colors, semantic typography, spacing, and control
   sizes come from the design-system token sources in `design-system/packages`.
   After changing a shared token, run `node scripts/generate-nsh-design-tokens.mjs`.
-  The frontend color audit checks the generated NSH projection. The native
-  desktop entry registers the bundled HarmonyOS Sans families before mounting.
+  The frontend color audit checks the generated NSH projection.
+- UI and prose use `system-ui` at every display scale on all surfaces. The
+  display language orders installed Simplified and Traditional Chinese fallback
+  families. Chinese text requires a system font with those glyphs, such as
+  Noto Sans CJK on Linux. Windows RichEdit takes one face, so inputs request
+  Microsoft YaHei UI or Microsoft JhengHei UI directly.
+- Give text controls a minimum height so their content can grow. NSH applies
+  the OS text scale to font sizes and line heights. Where an editor, tab
+  indicator or virtual list needs a numeric slot height, use `lineBoxHeight`
+  on the app-scaled line height. It includes the OS text scale and rounds
+  outward to a device pixel. Keep the original line height on the text.
 - The shared desktop modal, dropdown menu, and Select use the design system's
   sizing, insets, and surfaces. Menus opened at a trigger or pointer use the same
   keyboard navigation and in-place confirmation. Escape cancels an in-place
@@ -329,7 +336,7 @@ what the surface does show instead of claiming a behavior it does not have.
 | Feature point | React owner | NSH status |
 |---|---|---|
 | Assistant gallery & primary designation | `scenes/profile/views/NurseryGallery`, `AssistantCard` | ported (`AssistantsScene` opens on a card gallery, primary first and large, with open/close workspace, set-primary and delete per card and a create card below three assistants; `src/assistantStore.ts`: `get_assistant_workspaces`, `get_primary_assistant_workspace`, `create_assistant_workspace` (which opens the new assistant's page), `set_primary_assistant_workspace`, `reset_assistant_workspace`, `delete_assistant_workspace` behind `InlineConfirmBar` with primary-delete guard) |
-| Assistant config page | `scenes/profile/views/AssistantConfigPage`, `AssistantAvatarPicker`, `ScheduledJobsView` | Ported. The name and avatar use the assistant identity commands, and the Sessions tab opens that assistant's sessions. Scheduled sessions below the list use the same rows, scheduler previews and editor as Library › Routines. `list_cron_jobs { workspaceId }` scopes the list to the assistant's workspace on its runtime. Users can create, edit, pause, resume and delete routines there. Each run can start a session with the assistant or use one of its existing sessions. An unrelated edit preserves the saved target and schedule. |
+| Assistant config page | `scenes/profile/views/AssistantConfigPage`, `AssistantAvatarPicker`, `ScheduledJobsView` | Ported. The name and avatar use the assistant identity commands, and the Sessions tab opens that assistant's sessions. Scheduled sessions below the list use the same rows, scheduler previews and editor as the Routines page. `list_cron_jobs { workspaceId }` scopes the list to the assistant's workspace on its runtime. Users can create, edit, pause, resume and delete routines there. Each run can start a session with the assistant or use one of its existing sessions. An unrelated edit preserves the saved target and schedule. |
 | Persona & Soul Studio (`IDENTITY.md`, `SOUL.md`, `USER.md`) | `scenes/profile/views/AssistantConfigPage` | ported (the page's three persona links open an editor dialog with `SegmentedTabs` across the POSIX-joined files via `read_file_content`, treating missing files as empty drafts, the shared visual Markdown editor (source `Input` on request or when the fidelity guard needs it) with a live Markdown preview, `write_file_content` save, `reset_workspace_persona_files` behind `InlineConfirmBar`, and quick message launch via `startQuickPromptInSession(..., "Claw")`) |
 
 ### Agents
@@ -351,9 +358,23 @@ what the surface does show instead of claiming a behavior it does not have.
 
 ### Routines
 
+The Routines page (`task-board`) shows schedules for the selected runtime. The
+`routines` link, `todos` control destination and `surface.todos.open` action open it without changing the
+Library's selection of Assistants, Agents, Skills or Spaces. The sidebar
+normalizes `builtin.todos` and `builtin.routines` to `builtin.task-board` before
+deduplicating local and synced pins. Phones show Sessions, Routines and
+Library as separate tabs.
+
+The calendar sits next to the list on wide screens and below it on smaller
+screens. Its agenda shows the next run of each enabled routine due in the
+next 24 hours until the user picks a date. If the host caps the monthly
+preview, the calendar flags incomplete markers and requests the selected
+day from the scheduler. Upcoming restores the 24-hour list. The assistant detail page
+shares the editor and keeps its workspace scope across account sync events.
+
 | Feature point | React owner | NSH status |
 |---|---|---|
-| Scheduled Cron Jobs & 24 h feed | `scenes/cron`, `CronAPI` | ported (`RoutinesScene` + `src/routinesStore.ts`: `notify_cron_host_ready`, `cron://jobs-changed` subscription with `cleanup()`, `list_cron_jobs`, `create_cron_job`, `update_cron_job`, `delete_cron_job`, `ToggleSwitch` enable/pause, `All` / `Active` / `Paused` filter, Due in Next 24 Hours cards, preserving existing `"session"` targets) |
+| Scheduled Cron Jobs & 24 h feed | `scenes/cron`, `CronAPI` | ported (`RoutinesScene` + `src/routinesStore.ts`: `notify_cron_host_ready`, `cron://jobs-changed` subscription with `cleanup()`, `list_cron_jobs`, `create_cron_job`, `update_cron_job`, `delete_cron_job`, `ToggleSwitch` enable/pause, `All` / `Enabled` / `Paused` filter, next 24 hours agenda, preserving existing `"session"` targets) |
 | Interactive Month Calendar & Routine Editor | `scenes/cron` | ported (7-column Mon–Sun month calendar highlighting today and scheduled dates with day-click occurrence filter, alongside `Every` / `Cron` / `At` schedule editor with workspace and agent selection) |
 
 ### Devices & Connectors

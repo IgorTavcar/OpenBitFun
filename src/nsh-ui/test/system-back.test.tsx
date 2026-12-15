@@ -2,6 +2,7 @@
 // instead of leaving the app; at the first scene Android leaves as usual.
 import { expect, open, test } from "nsh/test";
 import { addressForScene, parseSceneFromUrl } from "../src/navigationHistory";
+import { libraryTab, resolveSceneAlias } from "../src/state";
 import { createBackend, showAllSessions } from "./support";
 
 test("the scene fragment keeps the loader's own parameters and parses valid scenes", () => {
@@ -16,6 +17,15 @@ test("the scene fragment keeps the loader's own parameters and parses valid scen
   expect(parseSceneFromUrl("https://x.test/app/#file=a.js&scene=library")).toBe("library");
   expect(parseSceneFromUrl("https://x.test/app/#scene=unknown-scene")).toBeNull();
   expect(parseSceneFromUrl("https://x.test/app/")).toBeNull();
+});
+
+test("both schedule links open one destination without changing the Library selection", () => {
+  const previous = libraryTab();
+  for (const name of ["routines", "task-board"]) {
+    const scene = parseSceneFromUrl("https://x.test/app/#scene=" + name);
+    expect(scene && resolveSceneAlias(scene)).toBe("task-board");
+    expect(libraryTab()).toBe(previous);
+  }
 });
 
 test("Android's back returns to the previous scene", async () => {

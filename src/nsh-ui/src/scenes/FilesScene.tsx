@@ -28,6 +28,7 @@ import {
 } from "nsh";
 import {
   DiffView,
+  type DiffStats,
   Editor,
   Tree,
   type EditorRef,
@@ -906,22 +907,6 @@ function fileMenuItems(target: string | null = selectedPath()): DropdownMenuItem
   return items;
 }
 
-function diffPatchStats(patch: string): { added: number; deleted: number } {
-  let added = 0;
-  let deleted = 0;
-  if (!patch) return { added, deleted };
-  for (const line of patch.split("\n")) {
-    if (line.startsWith("+") && !line.startsWith("+++")) added += 1;
-    else if (line.startsWith("-") && !line.startsWith("---")) deleted += 1;
-  }
-  return { added, deleted };
-}
-
-const openFileDiffStats = computed(() => {
-  const file = openFile();
-  return file?.kind === "diff" ? diffPatchStats(file.content) : { added: 0, deleted: 0 };
-});
-
 function relativeDisplayPath(filePath: string, rootPath: string): string {
   const cleanRoot = rootPath.replace(/[\\/]+$/, "");
   if (cleanRoot) {
@@ -1148,9 +1133,11 @@ function ChangedFiles(props: { compact?: boolean }) {
       <If when={gitListOpen()}>
         <Scroll smoothWheel style={{ maxHeight: props.compact ? 120 : 176, minHeight: 0 }}>
           <View style={{ paddingHorizontal: space.xs, paddingBottom: space.xs, gap: 2 }}>
-            <Each of={changedPaths()} key={path => path}>
+            <List<string> viewport="parent" each={changedPaths()} keyExtractor={path => path}
+              estimatedItemSize={compactLayout() ? WORKBENCH_TOUCH_MIN : layout.navItemHeight}
+              contentStyle={{ gap: space.hair }}>
               {path => <ChangedFileRow path={path()} />}
-            </Each>
+            </List>
           </View>
         </Scroll>
       </If>
@@ -1223,20 +1210,33 @@ function ChangedFileRow(props: { path: string }) {
   );
 }
 
-interface SearchGroup {
-  path: string;
-  hits: SearchHit[];
+interface SearchRow {
+  key: string;
+  hit: SearchHit;
+  /** A file header opens its first match. Only content searches show a count. */
+  header: boolean;
+  count?: number;
 }
 
-/** Hits grouped by file, in the order the host ranked their first match. */
-const searchGroups = computed<SearchGroup[]>(() => {
+/** One native cell per header or match, even if all hits are in one file. */
+const searchRows = computed(() => {
   const groups = new Map<string, SearchHit[]>();
   for (const hit of searchResults()) {
     const list = groups.get(hit.path);
     if (list) list.push(hit);
     else groups.set(hit.path, [hit]);
   }
-  return [...groups.entries()].map(([path, hits]) => ({ path, hits }));
+  const rows: SearchRow[] = [];
+  for (const [path, hits] of groups) {
+    const header: SearchRow = { key: `file:${path}`, hit: hits[0]!, header: true };
+    rows.push(header);
+    const firstMatch = rows.length;
+    for (const hit of hits) {
+      if (hit.line !== undefined) rows.push({ key: `line:${hit.line}:${path}`, hit, header: false });
+    }
+    if (rows.length > firstMatch) header.count = hits.length;
+  }
+  return { rows, fileCount: groups.size };
 });
 
 /** One match line: the text before it, the match highlighted, the text after it. */
@@ -1319,7 +1319,7 @@ function SearchResults(props: { compact?: boolean; onOpenDetail: () => void }) {
             : searchMode() === "content"
               ? tr("files.searchSummary", {
                   matches: formatPlural(searchResults().length, "format.matchOne", "format.matchOther"),
-                  files: formatCount(searchGroups().length),
+                  files: formatCount(searchRows().fileCount),
                 })
               : formatPlural(searchResults().length, "format.matchOne", "format.matchOther")}
         </Text>
@@ -1337,13 +1337,15 @@ function SearchResults(props: { compact?: boolean; onOpenDetail: () => void }) {
       </View>
       <Scroll smoothWheel style={{ maxHeight: props.compact ? 160 : 280, minHeight: 0 }}>
         <View style={{ paddingHorizontal: space.xs, paddingBottom: space.xs, paddingTop: 2, gap: 2 }}>
-          <Each of={searchGroups()} key={group => group.path}>
-            {group => (
-              <View style={{ gap: 2 }}>
+          <List<SearchRow> viewport="parent" each={searchRows().rows} keyExtractor={row => row.key}
+            estimatedItemSize={compactLayout() ? WORKBENCH_TOUCH_MIN : layout.navItemHeight}
+            contentStyle={{ gap: space.hair }}>
+            {row => (
+              <If when={row().header} else={<SearchMatchRow hit={row().hit} onOpen={() => void openHit(row().hit)} />}>
                 <View
                   role="button"
-                  tooltip={<TooltipBubble text={relativeDisplayPath(group().path, activeWorkspaceRoot())} />}
-                  onPress={() => void openHit(group().hits[0])}
+                  tooltip={<TooltipBubble text={relativeDisplayPath(row().hit.path, activeWorkspaceRoot())} />}
+                  onPress={() => void openHit(row().hit)}
                   style={{
                     flexDirection: "row",
                     alignItems: "center",
@@ -1359,9 +1361,9 @@ function SearchResults(props: { compact?: boolean; onOpenDetail: () => void }) {
                   focusVisibleStyle={focusRingStyle()}
                 >
                   <Icon
-                    name={fileIconForPath(group().path, false, false)}
+                    name={fileIconForPath(row().hit.path, false, false)}
                     size={14}
-                    color={fileIconColor(group().path, false, false)}
+                    color={fileIconColor(row().hit.path, false, false)}
                   />
                   <Text
                     style={{
@@ -1373,7 +1375,7 @@ function SearchResults(props: { compact?: boolean; onOpenDetail: () => void }) {
                       textOverflow: "ellipsis-middle",
                     }}
                   >
-                    {basename(group().path)}
+                    {basename(row().hit.path)}
                   </Text>
                   <Text
                     style={{
@@ -1384,30 +1386,22 @@ function SearchResults(props: { compact?: boolean; onOpenDetail: () => void }) {
                       textOverflow: "ellipsis-start",
                     }}
                   >
-                    {parentHintOf(group().path, activeWorkspaceRoot())}
+                    {parentHintOf(row().hit.path, activeWorkspaceRoot())}
                   </Text>
-                  <If when={group().hits.some(hit => hit.line !== undefined)}>
+                  <If when={row().count !== undefined}>
                     <Text
                       style={{
                         ...textStyle("caption", { color: palette().textMuted, tabular: true }),
                         flexShrink: 0,
                       }}
                     >
-                      {formatCount(group().hits.length)}
+                      {formatCount(row().count ?? 0)}
                     </Text>
                   </If>
                 </View>
-                <Each
-                  of={group()
-                    .hits.filter(hit => hit.line !== undefined)
-                    .map((hit, idx) => ({ hit, key: `${hit.path}:${hit.line}:${idx}` }))}
-                  key={entry => entry.key}
-                >
-                  {entry => <SearchMatchRow hit={entry().hit} onOpen={() => void openHit(entry().hit)} />}
-                </Each>
-              </View>
+              </If>
             )}
-          </Each>
+          </List>
         </View>
       </Scroll>
     </View>
@@ -2414,7 +2408,7 @@ function FindToggle(props: { label: string; a11y: string; active: boolean; toolt
       onPress={props.onPress}
       style={{
         minWidth: 24,
-        height: compactLayout() ? 32 : 24,
+        minHeight: compactLayout() ? 32 : 24,
         paddingHorizontal: space.xs,
         borderRadius: radii.xs,
         borderCurve: "continuous",
@@ -2979,7 +2973,7 @@ function ReadOnlyPreviewBar(props: { file: OpenFile; compact?: boolean }) {
   );
 }
 
-function PreviewBody(props: { compact?: boolean }) {
+function PreviewBody(props: { compact?: boolean; onDiffStats: (stats: DiffStats) => void }) {
   const contextPosition = signal<Point | null>(null);
   const editorMenuItems = (): DropdownMenuItem[] => [
     { id: "copy", label: tr("common.copy"), icon: "copy", disabled: !hasCodeSelection(),
@@ -3137,7 +3131,7 @@ function PreviewBody(props: { compact?: boolean }) {
         >
           <If when={file().kind === "diff"}>
             <If
-              when={Boolean(file().content.trim())}
+              when={/\S/.test(file().content)}
               else={
                 <View
                   style={{
@@ -3177,6 +3171,7 @@ function PreviewBody(props: { compact?: boolean }) {
                 </If>
                 <DiffView
                   patch={file().content}
+                  onStatsChange={({ stats }) => props.onDiffStats(stats)}
                   language="text"
                   layout={props.compact ? "unified" : fileDiffLayout()}
                   indicators="bars"
@@ -3648,6 +3643,7 @@ function DocumentModeTabs(props: { narrow?: boolean }) {
 }
 
 function Preview(props: { compact?: boolean; stacked?: boolean; onBack?: () => void }) {
+  const openFileDiffStats = signal<DiffStats | null>(null);
   const docMenuOpen = signal(false);
   const docMenuAnchor = signal<ViewRef | null>(null);
   const previewMenuOpen = signal(false);
@@ -3971,15 +3967,17 @@ function Preview(props: { compact?: boolean; stacked?: boolean; onBack?: () => v
                   {tr("files.unsavedChanges")}
                 </Text>
               </If>
-              <If when={file().kind === "diff" && Boolean(file().content.trim())}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
-                  <Text style={{ ...textStyle("mono", { color: palette().textMuted, tabular: true }) }}>
-                    {`+${formatCount(openFileDiffStats().added)}`}
-                  </Text>
-                  <Text style={{ ...textStyle("mono", { color: palette().textMuted, tabular: true }) }}>
-                    {`-${formatCount(openFileDiffStats().deleted)}`}
-                  </Text>
-                </View>
+              <If when={file().kind === "diff" && /\S/.test(file().content) ? openFileDiffStats() : null}>
+                {stats => (
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
+                    <Text style={textStyle("mono", { color: palette().textMuted, tabular: true })}>
+                      {`+${formatCount(stats().added)}`}
+                    </Text>
+                    <Text style={textStyle("mono", { color: palette().textMuted, tabular: true })}>
+                      {`-${formatCount(stats().deleted)}`}
+                    </Text>
+                  </View>
+                )}
               </If>
               <If when={gitChanges()[file().path]?.letter ?? ""}>
                 {letter => (
@@ -4025,7 +4023,7 @@ function Preview(props: { compact?: boolean; stacked?: boolean; onBack?: () => v
       </If>
 
       <FileAttentionNotices />
-      <PreviewBody compact={narrow()} />
+      <PreviewBody compact={narrow()} onDiffStats={openFileDiffStats.set} />
       <If when={openFile() && (isEditableKind(openFile()!.kind) || openFile()?.kind === "diff" || canReopenWithEncoding()) && !tablePreviewing() && !latexPreviewOnly() &&
         (!narrow() || editorRef() || canReopenWithEncoding())}>
         <EditorStatusBar compact={narrow()} />

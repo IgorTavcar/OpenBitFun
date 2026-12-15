@@ -1,9 +1,13 @@
-import { List, Text, View, type JSX, type ViewRef } from "nsh";
+import { computed, List, Text, View, type JSX, type ViewRef } from "nsh";
 import { compactLayout, layout, palette, radii, space, textStyle } from "../theme";
 import { pressTransition } from "./motion";
-import { focusRingStyle, SkeletonBlock } from "./primitives";
+import { focusRingStyle, resolveTooltip, SkeletonBlock } from "./primitives";
+import { InsetDivider, InsetGroup } from "./studio";
 
-/** The parent scene owns scrolling. Let the row's highlight extend into its gutter. */
+const leadingSize = space.x3l;
+const textInset = space.md + leadingSize + space.md;
+
+/** A single inset group in the scene's scroll viewport, including for long catalogs. */
 export function ResourceList<T>(props: {
   items: readonly T[];
   keyOf: (item: T) => string;
@@ -11,70 +15,81 @@ export function ResourceList<T>(props: {
   children: (item: () => T) => JSX.Element;
 }) {
   return (
-    <View accessibilityLabel={props.accessibilityLabel} style={{ minWidth: 0, marginHorizontal: -space.sm }}>
+    <InsetGroup accessibilityLabel={props.accessibilityLabel} style={{ width: "100%", minWidth: 0 }}>
       <List<T> viewport="parent" each={props.items} keyExtractor={props.keyOf}
-        estimatedItemSize={space.x6l} contentStyle={{ gap: layout.navItemGap }}>
-        {item => props.children(item)}
+        estimatedItemSize={layout.settingsRowMinHeight}>
+        {(item, index) => (
+          <View style={{ position: "relative", minWidth: 0 }}>
+            <If when={index() > 0}><InsetDivider inset={textInset} /></If>
+            {props.children(item)}
+          </View>
+        )}
       </List>
-    </View>
+    </InsetGroup>
   );
 }
 
-/** Keep identity, optional metadata and description in one column. The actions
- * are siblings of the main target so they have their own focus and press paths. */
+/** Keep the catalog scannable. Details are available on hover or by opening
+ * the item. Row actions have independent focus and press targets. */
 export function ResourceRow(props: {
   title: string;
   label?: string;
-  description: string;
+  description?: string;
   detail?: string;
   leading: JSX.Element;
   metadata?: JSX.Element;
+  inlineMetadata?: boolean;
+  notice?: JSX.Element;
   trailing?: JSX.Element;
   actions?: JSX.Element;
+  muted?: boolean;
+  selected?: boolean;
   testID?: string;
   viewRef?: (node: ViewRef | null) => void;
   onOpen: () => void;
 }) {
+  const stack = () => compactLayout() && !props.inlineMetadata;
+  const summary = computed(() => [props.description, props.detail].filter(Boolean).join("\n"));
   return (
     <View
       style={{
         flexDirection: "row", alignItems: "center", gap: space.sm, minWidth: 0,
-        paddingRight: space.sm, borderRadius: radii.md, borderCurve: "continuous", ...pressTransition(),
+        paddingRight: space.sm, backgroundColor: props.selected ? palette().panelHover : "transparent",
+        ...pressTransition(),
       }}
-      hoverStyle={compactLayout() ? undefined : { backgroundColor: palette().surfaceSubtle }}
+      hoverStyle={compactLayout() ? undefined : { backgroundColor: palette().panelHover }}
     >
       <View
         ref={node => props.viewRef?.(node)}
         role="button"
         testID={props.testID}
         accessibilityLabel={props.label ?? props.title}
-        accessibilityDescription={props.detail ? props.description + "\n" + props.detail : props.description}
+        accessibilityDescription={summary()}
+        accessibilityState={{ selected: props.selected }}
+        tooltip={resolveTooltip(summary(), props.title)}
         onPress={props.onOpen}
         style={{
-          flex: 1, minWidth: 0, alignSelf: "stretch", minHeight: layout.touchTarget,
-          flexDirection: "row", alignItems: "center", gap: space.md, paddingLeft: space.sm,
-          paddingVertical: space.md, borderRadius: radii.md, borderCurve: "continuous",
-          cursor: "pointer", userSelect: "none",
+          flex: 1, minWidth: 0, alignSelf: "stretch", minHeight: layout.settingsRowMinHeight,
+          flexDirection: "row", alignItems: "center", gap: space.md, paddingLeft: space.md,
+          paddingVertical: space.sm, cursor: "pointer", userSelect: "none",
         }}
         activeStyle={{ backgroundColor: palette().panelHover }}
         focusVisibleStyle={{ ...focusRingStyle(), outlineOffset: -space.hair }}
       >
-        <View style={{ width: space.xl, flexShrink: 0, alignItems: "center", alignSelf: "flex-start",
-          justifyContent: "center", height: textStyle("body").lineHeight }}>
+        <View style={{ width: leadingSize, height: leadingSize, flexShrink: 0,
+          alignItems: "center", justifyContent: "center" }}>
           {props.leading}
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: space.hair }}>
-          <View style={{ flexDirection: "row", alignItems: "center", minWidth: 0, gap: space.sm }}>
-            <Text style={{ ...textStyle("body"), fontWeight: "500", flexShrink: 1, minWidth: 0,
-              numberOfLines: 1, textOverflow: "ellipsis" }}>{props.title}</Text>
+          <View style={{ flexDirection: stack() ? "column" : "row", alignItems: stack() ? "stretch" : "center",
+            minWidth: 0, gap: stack() ? space.hair : space.sm }}>
+            <Text style={{ ...textStyle("body", { color: props.muted ? palette().textSecondary : palette().text }),
+              fontWeight: "500", flexShrink: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
+              {props.title}
+            </Text>
             {props.metadata}
           </View>
-          <Text style={{ ...textStyle("caption", { color: palette().textSecondary }),
-            numberOfLines: 2, textOverflow: "ellipsis" }}>{props.description}</Text>
-          <If when={props.detail}>
-            {detail => <Text style={{ ...textStyle("caption", { tabular: true }), numberOfLines: 1,
-              textOverflow: "ellipsis" }}>{detail()}</Text>}
-          </If>
+          {props.notice}
         </View>
         {props.trailing}
       </View>
@@ -85,6 +100,6 @@ export function ResourceRow(props: {
 
 export function ResourceSkeleton() {
   return <View accessibilityLabel="gallery-skeleton" style={{ gap: space.md }}>
-    <Each of={[0, 1, 2, 3]}>{() => <SkeletonBlock height={space.x5l} borderRadius={radii.md} />}</Each>
+    <Each of={[0, 1, 2, 3]}>{() => <SkeletonBlock height={layout.settingsRowMinHeight} borderRadius={radii.md} />}</Each>
   </View>;
 }

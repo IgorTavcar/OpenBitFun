@@ -1,6 +1,6 @@
 // Workspace-scoped session cleanup. The owner supplies the catalogue and applies
 // each mutation; selection and confirmation stay in this driving surface.
-import { signal, Text, View, type JSX } from "nsh";
+import { List, signal, Text, View, type JSX } from "nsh";
 import { normalizeSessionSummary, type SessionPage, type SessionSummary } from "../api";
 import { backendConnection, fleetActive, invokeCommand } from "../bridge";
 import { forgetComposerDraft } from "../composerDraftStore";
@@ -252,7 +252,10 @@ export function WorkspaceSessionBatchDialog(): JSX.Element {
         <If when={!loading() && !notice() && rows().length === 0}>
           <Text style={textStyle("body", { color: palette().textSecondary })}>{tr("sessionBatch.empty")}</Text>
         </If>
-        <Each of={rows()} key={row => row.sessionId}>{row => <SessionRow row={row()} />}</Each>
+        <List<SessionSummary> viewport="parent" each={rows()} keyExtractor={row => row.sessionId}
+          estimatedItemSize={layout.touchTarget} contentStyle={{ gap: space.md }}>
+          {row => <SessionRow row={row()} />}
+        </List>
       </View>
     </ModalDialog>
   );

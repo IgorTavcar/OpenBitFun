@@ -1,11 +1,12 @@
 import { computed, effect, Scroll, signal, untracked, View, type Point, type ScrollRef, type Size } from "nsh";
 import { sizeToken, UiTheme } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { DocumentTabs } from "../../../../design-system/packages/nsh-ui/src/navigation";
+import { LIBRARY_TAB_ICONS } from "../sidebarNavigation";
 import { accountStatus } from "../homeStore";
 import { tr, type MessageKey } from "../i18n";
 import {
   activeScene, activeSession, activeSessionDevice, activeSessionId, activeWorkspaceId, closeSessionView,
-  libraryTab, navigateScene, selectSession, type LibraryTab, type SceneId,
+  libraryTab, navigateScene, selectSession, type SceneId,
 } from "../state";
 import { componentAppearance, palette, space } from "../theme";
 import { workbenchTabs as tabs, type WorkbenchTarget } from "../workbenchTabStore";
@@ -22,7 +23,7 @@ import {
 
 const sceneLabels: Partial<Record<SceneId, MessageKey>> = {
   overview: "nav.overview",
-  "task-board": "nav.taskBoard",
+  "task-board": "nav.routines",
   openbitfun: "nav.superAgent",
   settings: "nav.settings",
   files: "tools.files",
@@ -33,7 +34,7 @@ const sceneLabels: Partial<Record<SceneId, MessageKey>> = {
 
 const sceneIcons: Partial<Record<SceneId, IconName>> = {
   overview: "home",
-  "task-board": "clock",
+  "task-board": "calendar",
   openbitfun: "sparkles",
   settings: "settings",
   files: "folder",
@@ -42,14 +43,6 @@ const sceneIcons: Partial<Record<SceneId, IconName>> = {
   browser: "globe",
   sessions: "message-circle",
   library: "package",
-};
-
-const libraryIcons: Record<LibraryTab, IconName> = {
-  assistants: "agent",
-  agents: "cpu",
-  skills: "sparkles",
-  spaces: "layout-grid",
-  routines: "clock",
 };
 
 export const workbenchTabCount = computed(() => tabs().length);
@@ -113,7 +106,7 @@ function titleOf(target: WorkbenchTarget): string {
 }
 
 function iconOf(target: WorkbenchTarget): IconName {
-  if (target.scene === "library") return libraryIcons[target.section];
+  if (target.scene === "library") return LIBRARY_TAB_ICONS[target.section];
   return sceneIcons[target.scene] ?? "message-circle";
 }
 

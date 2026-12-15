@@ -792,7 +792,8 @@ test("AgentsScene creates, edits, deletes custom mode and configures/resets buil
   await app.type("builder-description-input", "Updated design specialist.");
   await app.press("builder-save");
 
-  await app.waitFor("Updated design specialist.");
+  await app.waitUntil(() => app.accessibility("id:agent-configure-architect")?.description?.includes("Updated design specialist.") === true);
+  expect(app.texts()).not.toContain("Updated design specialist.");
   const updateCall = mock.callFor("update_custom_agent")[0];
   expect(updateCall?.raw).toBe(false);
   expect(updateCall?.request).toEqual({
@@ -1071,7 +1072,8 @@ test("AgentsScene creates, edits, configures, reloads, and deletes subagents", a
   await app.press("subagent-model-model-1");
   await app.press("builder-save");
 
-  await app.waitFor("Runs full regression checks.");
+  await app.waitUntil(() => app.accessibility("id:agent-configure-qa-bot")?.description?.includes("Runs full regression checks.") === true);
+  expect(app.texts()).not.toContain("Runs full regression checks.");
   expect(mock.callFor("update_subagent")[0]).toMatchObject({
     raw: false,
     request: {
@@ -1152,6 +1154,39 @@ test("AgentsScene creates, edits, configures, reloads, and deletes subagents", a
   });
 });
 
+test("installed skill groups stack within the filters at desktop and phone widths", async () => {
+  const mock = createAgentsSkillsBackend({ includeShadowedSkill: true });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: mock.handlers } });
+  await showAllSessions(app, "NSH skeleton");
+  await openLibraryTab(app, "skills");
+  await app.waitFor("skills-list-builtin");
+  expect(app.texts()).not.toContain("Structured code review checklist.");
+  await app.hover("id:skill-inspect-user::openbitfun::reviewer");
+  await app.waitFor("text:Structured code review checklist.");
+  await app.hover("skills-scope-select");
+  await app.waitFor("text:Structured code review checklist.", { state: "gone" });
+  for (const width of [1868, 960, 375, 320]) {
+    await app.setViewport(width, 900);
+    await app.waitFor("skills-list-user");
+    const scope = app.layout("skills-scope-select")!;
+    const groups = ["project", "user", "builtin"].map(id => app.layout(`skills-list-${id}`)!);
+    let bottom = scope.y + scope.height;
+    for (const group of groups) {
+      expect(group.y).toBeGreaterThanOrEqual(bottom);
+      expect(group.x).toBe(groups[0].x);
+      expect(group.width).toBe(groups[0].width);
+      expect(group.x + group.width).toBeLessThanOrEqual(width);
+      expect(Math.abs(group.x + group.width - scope.x - scope.width)).toBeLessThanOrEqual(1);
+      bottom = group.y + group.height;
+    }
+  }
+  expect(app.texts()).not.toContain("Structured code review checklist.");
+  expect(app.accessibility("id:skill-inspect-user::openbitfun::reviewer")).toMatchObject({
+    label: "Code Reviewer",
+    description: "Structured code review checklist.",
+  });
+});
+
 test("SkillsScene toggles global disabled, inspects SKILL.md, validates, installs, and deletes skills", async () => {
   const mock = createAgentsSkillsBackend({ includeShadowedSkill: true });
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: mock.handlers } });
@@ -1189,8 +1224,9 @@ test("SkillsScene toggles global disabled, inspects SKILL.md, validates, install
   });
 
   // Inspect SKILL.md via read_file_content
-  await app.press("label:skill-inspect-user::openbitfun::reviewer");
+  await app.press("id:skill-inspect-user::openbitfun::reviewer");
   await app.waitFor("Path: /skills/reviewer");
+  await app.waitFor("Structured code review checklist.");
   await app.waitFor("Inspect diffs for correctness and missing tests.");
   expect(mock.callFor("read_file_content")[0]).toMatchObject({
     raw: false,
@@ -1380,11 +1416,36 @@ test("Skill Groups copy, edit, reorder and delete while preserving unavailable m
   expect(groupWrites).toHaveLength(5);
 });
 
+test("SkillsScene recycles a large catalog and toggles the filtered skill", async () => {
+  const mock = createAgentsSkillsBackend();
+  const invoke = mock.handlers["openbitfun.invoke"];
+  mock.handlers["openbitfun.invoke"] = data => {
+    if ((data as { action: string }).action !== "get_skill_configs") return invoke(data);
+    const skills = Array.from({ length: 300 }, (_, i) => ({
+      key: `user::openbitfun::pack-${1000 + i}`,
+      name: `Pack ${1000 + i}`,
+      path: `/skills/pack-${1000 + i}`,
+      level: "user", sourceSlot: "openbitfun", sourceId: "openbitfun", canToggle: true,
+    }));
+    return { ok: true, value: { skills, diagnostics: [], importOperationsVersion: 3 }, transport: "dev" };
+  };
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: mock.handlers } });
+  await openLibraryTab(app, "skills");
+  await app.waitFor("id:skill-inspect-user::openbitfun::pack-1000");
+  expect(app.shows("id:skill-inspect-user::openbitfun::pack-1299")).toBe(false);
+  await app.type("skills-search-input", "pack 1299");
+  await app.waitFor("label:skill-toggle-user::openbitfun::pack-1299");
+  await app.press("label:skill-toggle-user::openbitfun::pack-1299");
+  expect(mock.callFor("set_global_skill_disabled")[0]?.request).toMatchObject({
+    skillKey: "user::openbitfun::pack-1299", disabled: true,
+  });
+}, 30_000);
+
 test("SkillsScene hides inactive installed controls and restores their filtered rows", async () => {
   const mock = createAgentsSkillsBackend();
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: mock.handlers } });
   await openLibraryTab(app, "skills");
-  const row = "label:skill-inspect-user::openbitfun::reviewer";
+  const row = "id:skill-inspect-user::openbitfun::reviewer";
   await app.waitFor(row);
   await app.type("skills-search-input", "Reviewer");
   for (const tab of ["groups", "marketplace"]) {

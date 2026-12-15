@@ -3,6 +3,7 @@ import { cleanup, computed, createMotion, effect, Scroll, signal, Text, untracke
 import type { SessionSummary } from "../api";
 import {
   formatCount,
+  formatDate,
   formatDuration,
   formatMonthYear,
   formatPlural,
@@ -12,11 +13,14 @@ import {
 import { localizeHostError, tr } from "../i18n";
 import {
   activeRoutineCount,
+  agendaStatus,
   calendarCells,
+  calendarDate,
   calendarMonth,
   calendarYear,
   closeRoutineEditor,
   confirmDeleteRoutine,
+  dateKeyOf,
   dueNext24Hours,
   editorOpen,
   ensureCronHostReady,
@@ -26,6 +30,7 @@ import {
   loadRoutines,
   openCreateRoutineDraft,
   openEditRoutineDraft,
+  partialCalendar,
   draftSchedulePreview,
   routineIssueText,
   routineDraft,
@@ -41,7 +46,6 @@ import {
   selectedDayOccurrences,
   stepCalendarMonth,
   subscribeRoutinesChanged,
-  sundayCalendarCells,
   toggleRoutineEnabled,
   updateRoutineDraft,
   type CronJobRecord,
@@ -68,6 +72,7 @@ import {
 import { DesignSystemProvider } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { CalendarCell, CalendarGrid as LibraryCalendarGrid } from "../../../../design-system/packages/nsh-ui/src/calendar";
 import {
+  DevicePageHeader,
   LibraryActionButton,
   LibraryFilterBar,
   LibraryInsetDivider,
@@ -109,9 +114,7 @@ import {
   STUDIO_TOUCH_MIN,
   StudioBody,
   StudioEmpty,
-  StudioHeader,
   StudioSection,
-  StudioToolbar,
   studioCompact,
   trackStudioWidth,
 } from "../ui/studio";
@@ -124,7 +127,6 @@ import {
 } from "../ui/overlays";
 import {
   Button,
-  ConfigSection,
   focusRingStyle,
   IconButton,
   InlineBanner,
@@ -165,11 +167,6 @@ function scheduleKindSegmentOptions(): ReadonlyArray<SegmentedTabOption<RoutineS
   ];
 }
 
-function todayDayKey(): string {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-}
-
 const EVERY_PRESET_MINUTES: ReadonlyArray<number> = [15, 30, 60, 360, 1440];
 
 function cronPresets(): ReadonlyArray<{ label: string; expr: string }> {
@@ -183,7 +180,7 @@ function cronPresets(): ReadonlyArray<{ label: string; expr: string }> {
 
 const filterTabOptions = computed<ReadonlyArray<SegmentedTabOption<RoutineFilter>>>(() => [
   { value: "all", label: tr("common.all"), accessibilityLabel: "routines-filter-all" },
-  { value: "active", label: tr("common.active"), accessibilityLabel: "routines-filter-active" },
+  { value: "active", label: tr("common.enabled"), accessibilityLabel: "routines-filter-active" },
   { value: "paused", label: tr("common.paused"), accessibilityLabel: "routines-filter-paused" },
 ]);
 
@@ -255,14 +252,7 @@ function schedulePreviewLine(kind: RoutineScheduleKind): { valid: boolean; text:
 
 /** Free-text filter over the routine names and prompts already loaded. */
 const routineQuery = signal("");
-/** The next-24-hours list draws this many runs until it is expanded. */
-const DUE_ROW_CAP = 5;
-const dueExpanded = signal(false);
-/** The selected day's runs draw this many rows until expanded. */
-const DAY_ROW_CAP = 8;
-const dayExpanded = signal(false);
-/** The scene's own laid-out width: the calendar sits beside the list only when both fit. */
-const routinesWidth = signal(0);
+const AGENDA_ROW_CAP = 5;
 const SIDE_CALENDAR_MIN_WIDTH = 1040;
 
 const visibleRoutines = computed<CronJobRecord[]>(() => {
@@ -275,24 +265,6 @@ const visibleRoutines = computed<CronJobRecord[]>(() => {
       (job.payload.text ?? "").toLowerCase().includes(query),
   );
 });
-
-const visibleDue = computed(() => {
-  const all = dueNext24Hours();
-  return dueExpanded() ? all : all.slice(0, DUE_ROW_CAP);
-});
-
-const visibleDayOccurrences = computed(() => {
-  const all = selectedDayOccurrences();
-  return dayExpanded() ? all : all.slice(0, DAY_ROW_CAP);
-});
-
-function sideCalendar(embedded?: boolean): boolean {
-  // Embedded inside Library, stay strictly on the shared 720px page column so
-  // switching Library tabs never jumps horizontally.
-  if (embedded) return false;
-  const width = routinesWidth();
-  return width >= SIDE_CALENDAR_MIN_WIDTH;
-}
 
 function routineMarkState(job: CronJobRecord): MarkState {
   if (!job.enabled) return "idle";
@@ -490,6 +462,8 @@ function RoutineRow(props: {
                   fontSize: textSize(12),
                   fontVariant: ["tabular-nums"],
                   lineHeight: textLineHeight(12, 1.4),
+                  numberOfLines: compactLayout() ? 2 : undefined,
+                  textOverflow: "ellipsis",
                 }}
               >
                 {meta()}
@@ -527,9 +501,9 @@ function RoutineRow(props: {
 }
 
 /** Quiet "Show all N" / "Show less" link under a capped list. */
-function ExpandLink(props: { total: number; cap: number; expanded: boolean; onToggle: () => void; accessibilityLabel: string }) {
+function ExpandLink(props: { total: number; expanded: boolean; onToggle: () => void; accessibilityLabel: string }) {
   return (
-    <If when={props.total > props.cap}>
+    <View style={{ paddingHorizontal: space.md, paddingBottom: space.sm }}>
       <View
         role="button"
         accessibilityLabel={props.accessibilityLabel}
@@ -549,54 +523,10 @@ function ExpandLink(props: { total: number; cap: number; expanded: boolean; onTo
         focusVisibleStyle={focusRingStyle()}
       >
         <Text style={{ color: palette().accent, fontSize: textSize(13), lineHeight: textLineHeight(13, 1.35) }}>
-          {props.expanded ? tr("common.showLess") : `${tr("common.showAll")} (${props.total})`}
+          {props.expanded ? tr("common.showLess") : `${tr("common.showAll")} (${formatCount(props.total)})`}
         </Text>
       </View>
-    </If>
-  );
-}
-
-function DueSection() {
-  const hasTomorrow = () => {
-    const today = todayDayKey();
-    return visibleDue().some(item => item.dayKey !== today);
-  };
-  return (
-    <If when={dueNext24Hours().length > 0}>
-      <StudioSection
-        title={tr("routines.polish.dueSection")}
-        accessibilityLabel="routines-due-section"
-      >
-        <InsetGroup>
-          <Each of={visibleDue()} key={item => `due:${item.job.id}:${item.atMs}`}>
-            {(item, index) => {
-              const dueLabel = () =>
-                item().dayKey !== todayDayKey()
-                  ? tr("routines.tomorrowTime", { time: item().timeLabel })
-                  : item().timeLabel;
-              return (
-                <InsetRow
-                  first={index() === 0}
-                  leading={<TimeLabel label={dueLabel()} wide={hasTomorrow()} />}
-                  label={item().job.name}
-                  detail={`${scheduleText(item().job.schedule)} · ${routineTargetLabel(item().job)}`}
-                  chevron
-                  accessibilityLabel={`routine-due-${item().job.id}-${item().atMs}`}
-                  onPress={() => openEditRoutineDraft(item().job)}
-                />
-              );
-            }}
-          </Each>
-        </InsetGroup>
-        <ExpandLink
-          total={dueNext24Hours().length}
-          cap={DUE_ROW_CAP}
-          expanded={dueExpanded()}
-          accessibilityLabel="routines-due-expand"
-          onToggle={() => dueExpanded.update(open => !open)}
-        />
-      </StudioSection>
-    </If>
+    </View>
   );
 }
 
@@ -648,13 +578,10 @@ function RoutineListSection() {
       }
     >
       <StudioSection
-        title={tr("routines.polish.listSection")}
+        title={tr("routines.polish.listSection", { count: formatCount(visibleRoutines().length) || "0" })}
         trailing={
-          <If when={!isEmpty()}>
-            <LibrarySectionCount
-              count={formatCount(routines().length)}
-              suffix={tr("routines.activeCount", { count: activeRoutineCount() })}
-            />
+          <If when={!isEmpty() && routineFilter() === "all" && !routineQuery().trim()}>
+            <LibrarySectionCount count={tr("routines.activeCount", { count: formatCount(activeRoutineCount()) || "0" })} />
           </If>
         }
       >
@@ -717,8 +644,7 @@ function RoutinesElsewhereSection() {
   );
 }
 
-function CalendarGrid(props: { taskBoard?: boolean; boardDay?: string | null; onChooseBoardDay?: (day: string) => void } = {}) {
-  const gap = () => props.taskBoard ? space.sm : space.hair;
+function CalendarGrid() {
   const gridMotion = createMotion();
   const monthKey = () => `${calendarYear()}-${calendarMonth()}`;
   let previousMonth = untracked(monthKey);
@@ -736,10 +662,10 @@ function CalendarGrid(props: { taskBoard?: boolean; boardDay?: string | null; on
   return (
     <DesignSystemProvider appearance={componentAppearance()}>
     <View style={{ gap: space.xs }}>
-      <LibraryCalendarGrid style={{ gap: gap() }}>
-        <Each of={weekdayShortLabels(!props.taskBoard, props.taskBoard)} key="index">
+      <LibraryCalendarGrid style={{ gap: space.hair }}>
+        <Each of={weekdayShortLabels()} key="index">
           {(day, idx) => {
-            const weekend = () => props.taskBoard ? idx() === 0 || idx() === 6 : idx() >= 5;
+            const weekend = () => idx() >= 5;
             return <View style={{ alignItems: "center", paddingVertical: space.xs }}>
               <Text
                 style={{
@@ -756,19 +682,19 @@ function CalendarGrid(props: { taskBoard?: boolean; boardDay?: string | null; on
           }}
         </Each>
       </LibraryCalendarGrid>
-      <LibraryCalendarGrid style={{ rowGap: props.taskBoard ? space.sm : space.xs, columnGap: gap(), opacity: gridMotion.opacity }}>
+      <LibraryCalendarGrid style={{ rowGap: space.xs, columnGap: space.hair, opacity: gridMotion.opacity }}>
         {/* Each slot keeps its button across page turns. Labels and presses follow its current date. */}
-        <Each of={props.taskBoard ? sundayCalendarCells() : calendarCells()} key="index">
+        <Each of={calendarCells()} key="index">
           {cell => {
-            const selected = () => props.taskBoard ? props.boardDay === cell().dayKey : cell().isSelected;
+            const selected = () => cell().isSelected;
             return <CalendarCell
               label={`routines-day-${cell().dayKey}`}
               selected={selected()}
               hitSlop={touchSlop(36)}
               tooltip={
-                !compactLayout() && cell().occurrenceCount > 0 ? (
+                !compactLayout() && !partialCalendar() && cell().occurrenceCount > 0 ? (
                   <TooltipBubble
-                    text={`${cell().dayKey} · ${formatPlural(
+                    text={`${formatDate(calendarDate(cell().dayKey))} · ${formatPlural(
                       cell().occurrenceCount,
                       "format.occurrenceOne",
                       "format.occurrenceOther",
@@ -776,25 +702,14 @@ function CalendarGrid(props: { taskBoard?: boolean; boardDay?: string | null; on
                   />
                 ) : undefined
               }
-              onPress={() => {
-                const dayKey = cell().dayKey;
-                dayExpanded.set(false);
-                selectCalendarDay(dayKey);
-                props.onChooseBoardDay?.(dayKey);
-              }}
+              onPress={() => selectCalendarDay(cell().dayKey)}
               style={{
                 minWidth: 0,
-                height: props.taskBoard ? 84 : compactLayout() ? layout.touchTarget : 42,
+                height: compactLayout() ? layout.touchTarget : 42,
                 borderRadius: radii.md,
                 borderCurve: "continuous",
-                alignItems: props.taskBoard ? "flex-start" : "center",
-                justifyContent: props.taskBoard ? "flex-start" : "center",
-                padding: props.taskBoard ? space.sm : 0,
-                borderWidth: props.taskBoard ? 1 : 0,
-                borderColor: selected() || cell().isToday ? palette().borderStrong : "transparent",
-                backgroundColor: props.taskBoard
-                  ? cell().inCurrentMonth ? palette().surfaceSubtle : palette().panelRaised
-                  : undefined,
+                alignItems: "center",
+                justifyContent: "center",
                 gap: space.xs,
                 cursor: "pointer",
                 userSelect: "none",
@@ -812,13 +727,13 @@ function CalendarGrid(props: { taskBoard?: boolean; boardDay?: string | null; on
             >
               <View
                 style={{
-                  width: props.taskBoard ? undefined : 28,
-                  height: props.taskBoard ? undefined : 28,
+                  width: 28,
+                  height: 28,
                   borderRadius: radii.pill,
-                  borderWidth: props.taskBoard ? 0 : 1,
+                  borderWidth: 1,
                   ...paintTransition(),
                   borderColor: cell().isToday && !cell().isSelected ? palette().accentBorder : "transparent",
-                  backgroundColor: props.taskBoard ? "transparent" : cell().isSelected
+                  backgroundColor: selected()
                     ? palette().actionSolid
                     : cell().isToday
                       ? palette().accentSoft
@@ -828,8 +743,9 @@ function CalendarGrid(props: { taskBoard?: boolean; boardDay?: string | null; on
                 }}
               >
                 <Text
+                  adjustsFontSizeToFit
                   style={{
-                    color: props.taskBoard ? cell().inCurrentMonth ? palette().text : palette().textMuted : cell().isSelected
+                    color: selected()
                       ? palette().actionSolidFg
                       : cell().isToday
                         ? palette().accent
@@ -841,9 +757,12 @@ function CalendarGrid(props: { taskBoard?: boolean; boardDay?: string | null; on
                     fontWeight: cell().isToday || selected() ? "600" : "500",
                     fontVariant: ["tabular-nums"],
                     lineHeight: textLineHeight(12, 1.2),
+                    numberOfLines: 1,
+                    maxWidth: "100%",
+                    maxHeight: "100%",
                   }}
                 >
-                  {String(cell().dayNumber)}
+                  {formatCount(cell().dayNumber)}
                 </Text>
               </View>
               <View
@@ -869,8 +788,8 @@ function CalendarGrid(props: { taskBoard?: boolean; boardDay?: string | null; on
 }
 
 /** Unified month calendar + selected day agenda card (split 2-column on wide canvas, stacked when narrow). */
-function CalendarBlock(props: { stacked?: boolean; agendaOnly?: boolean; onClearDay?: () => void } = {}) {
-  const split = () => !props.agendaOnly && !props.stacked && !studioCompact() && !compactLayout();
+function CalendarBlock(props: { stacked?: boolean } = {}) {
+  const split = () => !props.stacked && !studioCompact() && !compactLayout();
   return (
     <View
       accessibilityLabel="routines-calendar-card"
@@ -887,7 +806,6 @@ function CalendarBlock(props: { stacked?: boolean; agendaOnly?: boolean; onClear
       }}
     >
       {/* Left pane: compact month header + tactile 7-column calendar grid */}
-      <If when={!props.agendaOnly}>
       <View
         style={{
           flex: split() ? 1.15 : undefined,
@@ -902,7 +820,7 @@ function CalendarBlock(props: { stacked?: boolean; agendaOnly?: boolean; onClear
             flexDirection: "row",
             alignItems: "center",
             gap: space.hair,
-            height: 44,
+            minHeight: 44,
             paddingLeft: space.lg,
             paddingRight: space.sm,
             borderBottomWidth: 1,
@@ -970,106 +888,109 @@ function CalendarBlock(props: { stacked?: boolean; agendaOnly?: boolean; onClear
         </View>
         <View style={{ paddingHorizontal: space.md, paddingVertical: space.md }}>
           <CalendarGrid />
-        </View>
-      </View>
-      </If>
-
-      {/* Right pane: selected day's scheduled runs */}
-      <View style={{ flex: split() ? 1 : undefined, minWidth: 0, flexDirection: "column" }}>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: space.sm,
-            height: 44,
-            paddingHorizontal: space.lg,
-            borderBottomWidth: 1,
-            borderColor: palette().borderSubtle,
-            backgroundColor: palette().canvasSubtle,
-          }}
-        >
-          <Text
-            role="header"
-            style={{
-              flex: 1,
-              minWidth: 0,
-              color: palette().text,
-              fontSize: textSize(13),
-              fontWeight: "600",
-              fontVariant: ["tabular-nums"],
-              lineHeight: textLineHeight(13, 1.3),
-              numberOfLines: 1,
-            }}
-          >
-            {selectedCalendarDay()}
-          </Text>
-          <If when={selectedDayOccurrences().length > 0}>
-            <Text
-              style={{
-                flexShrink: 0,
-                color: palette().accent,
-                fontSize: textSize(12),
-                fontWeight: "500",
-                fontVariant: ["tabular-nums"],
-                lineHeight: textLineHeight(12, 1.3),
-              }}
-            >
-              {formatPlural(selectedDayOccurrences().length, "format.occurrenceOne", "format.occurrenceOther")}
+          <If when={partialCalendar()}>
+            <Text style={{ ...textStyle("caption"), marginTop: space.sm, textAlign: "center" }}>
+              {tr("routines.partialMonth")}
             </Text>
           </If>
-          <If when={props.onClearDay}>
-            <Button label={tr("common.clear")} variant="outline" size="sm" accessibilityLabel="task-board-clear-day"
-              onPress={() => props.onClearDay?.()} />
-          </If>
-        </View>
-        <View style={{ flex: 1, minHeight: split() ? 220 : 84, justifyContent: selectedDayOccurrences().length > 0 ? "flex-start" : "center" }}>
-          <If
-            when={selectedDayOccurrences().length > 0}
-            else={
-              <View style={{ alignItems: "center", justifyContent: "center", paddingHorizontal: space.lg, paddingVertical: space.xl, gap: space.xs }}>
-                <Icon name="calendar" size={18} color={palette().textMuted} />
-                <Text
-                  style={{
-                    color: palette().textMuted,
-                    fontSize: textSize(12),
-                    lineHeight: textLineHeight(12, 1.45),
-                    textAlign: "center",
-                  }}
-                >
-                  {tr("routines.noRunsOnDate")}
-                </Text>
-              </View>
-            }
-          >
-            <View>
-              <Each of={visibleDayOccurrences()} key={occ => `${occ.job.id}:${occ.atMs}`}>
-                {(occ, index) => (
-                  <InsetRow
-                    first={index() === 0}
-                    leading={<TimeLabel label={occ().timeLabel} />}
-                    label={occ().job.name}
-                    detail={routineTargetLabel(occ().job)}
-                    chevron
-                    onPress={() => openEditRoutineDraft(occ().job)}
-                  />
-                )}
-              </Each>
-              <If when={selectedDayOccurrences().length > DAY_ROW_CAP}>
-                <View style={{ paddingHorizontal: space.md, paddingBottom: space.sm }}>
-                  <ExpandLink
-                    total={selectedDayOccurrences().length}
-                    cap={DAY_ROW_CAP}
-                    expanded={dayExpanded()}
-                    accessibilityLabel="routines-day-expand"
-                    onToggle={() => dayExpanded.update(open => !open)}
-                  />
-                </View>
-              </If>
-            </View>
-          </If>
         </View>
       </View>
+      <CalendarAgenda split={split()} />
+    </View>
+  );
+}
+
+/** The same agenda shows either upcoming tasks or the runs on a selected day. */
+function CalendarAgenda(props: { split: boolean }) {
+  const expanded = signal(false);
+  const day = selectedCalendarDay;
+  const items = () => day() ? selectedDayOccurrences() : dueNext24Hours();
+  const visible = computed(() => expanded() ? items() : items().slice(0, AGENDA_ROW_CAP));
+  const tomorrow = (key: string) => !day() && key !== dateKeyOf(new Date());
+  const previewNotice = () => {
+    if (agendaStatus() === "unavailable") return tr("routines.previewNeedsHostUpdate");
+    if (agendaStatus() === "failed") return tr("routines.previewFailed");
+    return "";
+  };
+  const wideTime = computed(() => visible().some(item => tomorrow(item.dayKey)));
+  effect(() => {
+    day();
+    expanded.set(false);
+  });
+
+  return (
+    <View style={{ flex: props.split ? 1 : undefined, minWidth: 0 }} accessibilityLabel={day() ? "routines-day-section" : "routines-due-section"}>
+      <View style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: space.sm,
+        minHeight: layout.touchTarget,
+        paddingHorizontal: space.lg,
+        borderBottomWidth: 1,
+        borderColor: palette().borderSubtle,
+        backgroundColor: palette().canvasSubtle,
+      }}>
+        <Text role="header" style={{ ...textStyle("label", { tabular: true }), flex: 1, minWidth: 0, fontWeight: "600" }}>
+          {day() ? formatDate(calendarDate(day())) : tr("routines.polish.dueSection")}
+        </Text>
+        <If when={items().length > 0 && agendaStatus() !== "partial"}>
+          <Text style={textStyle("caption", { tabular: true, color: palette().accent })}>
+            {day() ? formatPlural(items().length, "format.occurrenceOne", "format.occurrenceOther") : formatCount(items().length)}
+          </Text>
+        </If>
+        <If when={day()}>
+          <Button label={tr("routines.showUpcoming")} variant="ghost" size="sm" accessibilityLabel="task-board-clear-day"
+            style={libraryTouchStyle()} onPress={() => selectCalendarDay("")} />
+        </If>
+      </View>
+      <If when={agendaStatus() === "partial"}>
+        <Text style={{ ...textStyle("caption"), paddingHorizontal: space.lg, paddingTop: space.md }}>
+          {tr("routines.partialDay")}
+        </Text>
+      </If>
+      <If
+        when={items().length > 0}
+        else={
+          <View style={{ flex: props.split ? 1 : undefined, alignItems: "center", justifyContent: "center",
+            paddingHorizontal: space.lg, paddingVertical: space.xl, gap: space.xs }}>
+            <If when={agendaStatus() === "loading"} else={
+              <If when={previewNotice()} else={
+                <>
+                  <Icon name="calendar" size={18} color={palette().textMuted} />
+                  <Text style={{ ...textStyle("caption"), textAlign: "center" }}>
+                    {tr(day() ? "routines.noRunsOnDate" : "routines.noneDueNext24h")}
+                  </Text>
+                </>
+              }>
+                {message => <Text accessibilityLabel="routines-preview-unavailable"
+                  style={{ ...textStyle("caption"), textAlign: "center" }}>{message()}</Text>}
+              </If>
+            }>
+              <Spinner size={16} />
+            </If>
+          </View>
+        }
+      >
+        <Each of={visible()} key={occ => `${occ.job.id}:${occ.atMs}`}>
+          {(occ, index) => (
+            <InsetRow
+              first={index() === 0}
+              leading={<TimeLabel wide={wideTime()} label={tomorrow(occ().dayKey)
+                ? tr("routines.tomorrowTime", { time: occ().timeLabel }) : occ().timeLabel} />}
+              label={occ().job.name}
+              detail={routineTargetLabel(occ().job)}
+              chevron
+              accessibilityLabel={`routine-${day() ? "day" : "due"}-${occ().job.id}-${occ().atMs}`}
+              onPress={() => openEditRoutineDraft(occ().job)}
+            />
+          )}
+        </Each>
+        <If when={items().length > AGENDA_ROW_CAP}>
+          <ExpandLink total={items().length} expanded={expanded()}
+            accessibilityLabel={day() ? "routines-day-expand" : "routines-due-expand"}
+            onToggle={() => expanded.update(open => !open)} />
+        </If>
+      </If>
     </View>
   );
 }
@@ -1479,238 +1400,112 @@ export function AssistantRoutinesSection(props: {
   );
 }
 
-function RoutinesBody(props: { embedded?: boolean }) {
+function RoutinesToolbar() {
   return (
-    <StudioBody style={props.embedded ? libraryBodyStyle() : undefined}>
-      <If when={routinesError()}>
-        {err => <FloatingNotice tone="danger" message={localizeHostError(err())} />}
-      </If>
-
-      <If when={routines().length > 0}>
-        <DueSection />
-      </If>
-
-      <RoutineListSection />
-
-      <If when={routinesElsewhere().length > 0}>
-        <RoutinesElsewhereSection />
-      </If>
-
-      <If when={!sideCalendar(props.embedded)}>
-        <CalendarBlock />
-      </If>
-    </StudioBody>
-  );
-}
-
-function TaskBoardCalendar() {
-  const selectedDay = signal<string | null>(null);
-  const shift = (delta: number) => {
-    selectedDay.set(null);
-    stepCalendarMonth(delta);
-  };
-  return <StudioSection title={tr("routines.polish.calendarSection")} trailing={
-    <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-      <IconButton icon="chevron-left" size="xs" accessibilityLabel="routines-cal-prev"
-        tooltip={tr("routines.prevMonth")} onPress={() => shift(-1)} />
-      <Icon name="calendar" size={14} color={palette().text} />
-      <Text style={textStyle("label", { tabular: true })}>{formatMonthYear(calendarYear(), calendarMonth())}</Text>
-      <IconButton icon="chevron-right" size="xs" accessibilityLabel="routines-cal-next"
-        tooltip={tr("routines.nextMonth")} onPress={() => shift(1)} />
-      <Button label={tr("common.today")} size="sm" variant="outline" accessibilityLabel="routines-cal-today"
-        onPress={() => { selectedDay.set(null); jumpCalendarToday(); }} />
-    </View>
-  }>
-    <CalendarGrid taskBoard boardDay={selectedDay()} onChooseBoardDay={day => selectedDay.set(selectedDay() === day ? null : day)} />
-    <If when={selectedDay()}><CalendarBlock agendaOnly onClearDay={() => selectedDay.set(null)} /></If>
-  </StudioSection>;
-}
-
-function TaskBoardBody() {
-  const count = (number: number) => formatCount(number) || "0";
-  const ready = () => !routinesBusy() && !routinesError();
-  const pending = computed(() => visibleRoutines().filter(job => job.enabled));
-  const paused = computed(() => visibleRoutines().filter(job => !job.enabled));
-  const filtering = () => routineFilter() !== "all" || !!routineQuery().trim();
-  const pausedSection = () => (
-    <StudioSection title={tr("common.paused")}><RoutineRows jobs={paused()} /></StudioSection>
-  );
-  const metrics = () => [
-    { label: tr("taskBoard.pending"), value: count(activeRoutineCount()) },
-    { label: tr("taskBoard.due"), value: count(dueNext24Hours().length) },
-  ];
-  const tasksTitle = () => ready() ? tr("taskBoard.taskCount", { count: count(pending().length) }) : tr("taskBoard.pending");
-  return <StudioBody style={{ gap: space.x5l }}>
-    <ConfigSection title={tr("taskBoard.plan")} flush extra={<Icon name="calendar" size={14} />}>
-      <View style={{ flexDirection: "row", paddingVertical: space.md, minHeight: 64 }}>
-        <Each of={metrics()} key={metric => metric.label}>{(metric, index) =>
-          <View style={{ flex: 1, minWidth: 0, gap: space.xs, paddingHorizontal: space.lg,
-            borderLeftWidth: index() === 0 ? 0 : 1, borderColor: palette().borderSubtle }}>
-            <Text style={textStyle("body", { tabular: true })}>
-              {ready() ? tr("taskBoard.items", { count: metric().value }) : routinesBusy() ? "…" : "—"}
-            </Text>
-            <Text style={textStyle("caption")}>{metric().label}</Text>
-          </View>
-        }</Each>
-      </View>
-    </ConfigSection>
-    <If when={ready() && filtering() && visibleRoutines().length === 0}>
-      <FilteredRoutinesEmpty />
-    </If>
-    <If when={!ready() || (!filtering() && pending().length === 0)}>
-      <ConfigSection title={tasksTitle()} flush>
-        <View style={{ minHeight: 96, alignItems: "center", justifyContent: "center", padding: space.lg }}>
-          <If when={routinesBusy()} else={
-            <If when={routinesError()} else={<Text style={textStyle("smallBody")}>{tr("taskBoard.empty")}</Text>}>
-              {message => <FloatingNotice tone="danger" message={localizeHostError(message())} />}
-            </If>
-          }><Spinner size={16} /></If>
-        </View>
-      </ConfigSection>
-    </If>
-    <If when={ready() && pending().length > 0}>
-      <StudioSection title={tasksTitle()}><RoutineRows jobs={pending()} /></StudioSection>
-    </If>
-    <If when={ready() && filtering() && paused().length > 0}>{pausedSection()}</If>
-    <TaskBoardCalendar />
-    <If when={ready() && !filtering() && paused().length > 0}>{pausedSection()}</If>
-  </StudioBody>;
-}
-
-export function RoutinesScene(props: { embedded?: boolean; taskBoard?: boolean }) {
-  const refreshControls = () => (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-      <If when={routinesBusy()}>
-        <Spinner size={14} />
-      </If>
-      <LibraryRefreshButton
-        accessibilityLabel="routines-refresh"
-        tooltip={tr("routines.refreshTooltip")}
-        disabled={routinesBusy()}
-        onPress={() => void loadRoutines()}
+    <>
+      <LibraryToolbar
+        accessibilityLabel="routines-toolbar"
+        leading={
+          <If when={routines().length > 0}>
+            <TabGroup size="sm" items={filterTabOptions()} value={routineFilter()} onChange={next => routineFilter.set(next)} />
+          </If>
+        }
+        primary={
+          <>
+            <LibraryRefreshButton
+              accessibilityLabel="routines-refresh"
+              tooltip={tr("routines.refreshTooltip")}
+              disabled={routinesBusy()}
+              onPress={() => void loadRoutines()}
+            />
+            <LibraryActionButton
+              label={tr("routines.newRoutine")}
+              leadingIcon="plus"
+              accessibilityLabel="routines-new"
+              onPress={() => openCreateRoutineDraft()}
+            />
+          </>
+        }
       />
-    </View>
+      <If when={routines().length > 4 || routineQuery().trim().length > 0}>
+        <LibraryFilterBar accessibilityLabel="routines-filter-bar">
+          <SearchField
+            surface="filter"
+            size="sm"
+            pill={false}
+            value={routineQuery()}
+            placeholder={tr("routines.polish.searchPlaceholder")}
+            accessibilityLabel="routines-search-input"
+            style={{ flex: 1, minWidth: 0, ...libraryTouchStyle() }}
+            onChange={value => routineQuery.set(value)}
+          />
+        </LibraryFilterBar>
+      </If>
+    </>
   );
-  const newButton = () => props.taskBoard ? (
-    <Button label={tr("taskBoard.create")} size="sm" variant="primary" leadingIcon="plus" accessibilityLabel="routines-new"
-      onPress={() => openCreateRoutineDraft()} />
-  ) : (
-    <LibraryActionButton
-      label={tr("routines.newRoutine")}
-      variant="primary"
-      leadingIcon="plus"
-      accessibilityLabel="routines-new"
-      onPress={() => openCreateRoutineDraft()}
-    />
-  );
-  const filterTabs = () => (
-    <If when={routines().length > 0}>
-      <TabGroup wrap size="sm" items={filterTabOptions()} value={routineFilter()} onChange={next => routineFilter.set(next)} />
-    </If>
-  );
-  const showSearch = () => routines().length > 4 || routineQuery().trim().length > 0;
-  const searchField = () => (
-    <If when={showSearch()}>
-      <SearchField
-        surface="filter"
-        size="sm"
-        pill={false}
-        value={routineQuery()}
-        placeholder={tr("routines.polish.searchPlaceholder")}
-        accessibilityLabel="routines-search-input"
-        style={{
-          flex: 1,
-          minWidth: 0,
-          ...(libraryTouchStyle() ?? {}),
-        }}
-        onChange={value => routineQuery.set(value)}
-      />
-    </If>
-  );
+}
+
+/** One schedule list per runtime, with the calendar beside it when space permits. */
+export function RoutinesScene() {
+  const sideCalendar = signal(false);
+  const showCalendar = () => !routinesError() || routines().length > 0;
   effect(() => {
-    // The device the Library looks at (fleet) or the driven peer (older backends).
-    const scopeKey = `local:${deviceContext()}`;
-    void scopeKey;
-    ensureCronHostReady();
-    void loadRoutines();
-    void loadAccountRecords();
+    const device = deviceContext();
+    untracked(() => {
+      routineQuery.set("");
+      routineFilter.set("all");
+      ensureCronHostReady();
+      void loadRoutines();
+      void loadAccountRecords(device);
+    });
   });
-
   cleanup(subscribeRoutinesChanged());
 
   return (
-    <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
-    <If when={props.taskBoard}><CaptionDragStrip /></If>
-    <View
-      onLayout={event => {
-        trackStudioWidth(event);
-        const width = Math.round(event.bounds.size.width);
-        if (width > 0) routinesWidth.set(width);
-      }}
-      style={{ flex: 1, minWidth: 0, minHeight: 0, flexDirection: "row", backgroundColor: palette().canvas }}
-    >
-      <Scroll smoothWheel style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
-        <If
-          when={props.embedded}
-          else={
-            <StudioHeader
-              title={tr(props.taskBoard ? "nav.taskBoard" : "routines.title")}
-              subtitle={tr(props.taskBoard ? "taskBoard.subtitle" : "routines.subtitle")}
-              style={props.taskBoard && !studioCompact() ? { paddingTop: space.x3l, paddingBottom: space.sm } : undefined}
-              actions={
-                <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-                  <If when={!props.taskBoard}>{refreshControls()}</If>
-                  {newButton()}
-                </View>
-              }
-              extra={<StudioToolbar leading={filterTabs()} trailing={searchField()} />}
-            />
-          }
-        >
-          <>
-            <LibraryToolbar
-              accessibilityLabel="routines-toolbar"
-              leading={filterTabs()}
-              primary={
-                <>
-                  {refreshControls()}
-                  {newButton()}
-                </>
-              }
-            />
-            <If when={showSearch()}>
-              <LibraryFilterBar accessibilityLabel="routines-filter-bar">
-                {searchField()}
-              </LibraryFilterBar>
+    <View style={{ flex: 1, minWidth: 0, minHeight: 0, backgroundColor: palette().canvas }}>
+      <CaptionDragStrip />
+      <View
+        onLayout={event => {
+          trackStudioWidth(event);
+          sideCalendar.set(event.bounds.size.width >= SIDE_CALENDAR_MIN_WIDTH);
+        }}
+        style={{ flex: 1, minWidth: 0, minHeight: 0, flexDirection: "row" }}
+      >
+        <Scroll smoothWheel style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
+          <DevicePageHeader title={tr("nav.routines")} />
+          <RoutinesToolbar />
+          <StudioBody style={libraryBodyStyle()}>
+            <If when={routinesError()}>
+              {err => <FloatingNotice tone="danger" message={localizeHostError(err())} />}
             </If>
-          </>
-        </If>
-        <If when={props.taskBoard} else={<RoutinesBody embedded={props.embedded} />}>
-          <TaskBoardBody />
-        </If>
-      </Scroll>
-
-      <If when={!props.taskBoard && sideCalendar(props.embedded)}>
-        <Scroll
-          smoothWheel
-          accessibilityLabel="routines-calendar-panel"
-          style={{
-            width: 340,
-            flexShrink: 0,
-            alignSelf: "stretch",
-            minHeight: 0,
-            borderLeftWidth: 1,
-            borderColor: palette().borderSubtle,
-            backgroundColor: palette().canvas,
-          }}
-          contentStyle={{ paddingHorizontal: space.xl, paddingTop: space.xxl, paddingBottom: space.x3l }}
-        >
-          <CalendarBlock stacked />
+            <RoutineListSection />
+            <If when={showCalendar() && !sideCalendar()}>
+              <CalendarBlock />
+            </If>
+            <If when={routinesElsewhere().length > 0}>
+              <RoutinesElsewhereSection />
+            </If>
+          </StudioBody>
         </Scroll>
-      </If>
-
+        <If when={showCalendar() && sideCalendar()}>
+          <Scroll
+            smoothWheel
+            accessibilityLabel="routines-calendar-panel"
+            style={{
+              width: 340,
+              flexShrink: 0,
+              alignSelf: "stretch",
+              minHeight: 0,
+              borderLeftWidth: 1,
+              borderColor: palette().borderSubtle,
+            }}
+            contentStyle={{ paddingHorizontal: space.xl, paddingTop: space.xxl, paddingBottom: space.x3l }}
+          >
+            <CalendarBlock stacked />
+          </Scroll>
+        </If>
+      </View>
       <RoutineEditorModal />
-    </View>
     </View>
   );
 }

@@ -25,16 +25,10 @@ const OVERVIEW = {
   skillMarketsNeedToken: [],
 };
 
-async function openLibraryRoutines(app: Awaited<ReturnType<typeof open>>): Promise<void> {
-  await app.waitFor("Library");
-  if (!app.shows("library-tab-routines")) await app.press("Library");
-  await app.press("library-tab-routines");
-}
-
 test("routines of another device are listed with the device that runs them", async () => {
   const backend = createBackend({ accountRecords: OVERVIEW });
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
-  await openLibraryRoutines(app);
+  await app.press("nav-task-board");
   await app.waitFor("label:routine-elsewhere-cron_remote_1");
   expect(app.texts()).toContain("On your other devices");
   expect(app.texts()).toContain("Nightly backup check");
@@ -58,8 +52,8 @@ test("an MCP server from the account asks for its secret on this device", async 
 test("a host without account records draws nothing extra", async () => {
   const backend = createBackend();
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
-  await openLibraryRoutines(app);
-  await app.waitFor("library-tab-routines");
+  await app.press("nav-task-board");
+  await app.waitFor("routines-toolbar");
   await app.waitUntil(() => backend.actions().includes("device_records_overview"));
   expect(app.shows("label:routines-elsewhere")).toBe(false);
   await app.press("Settings");

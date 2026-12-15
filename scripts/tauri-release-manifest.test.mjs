@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { releaseNotes } from './generate-release-downloads.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 
@@ -110,7 +111,7 @@ test('native release manifest bridges installed Tauri builds to the native macOS
   for (const arch of ['aarch64', 'x86_64']) {
     const native = manifest.platforms[`darwin-${arch}-nsh`];
     assert.equal(native.url,
-      `https://github.com/GCWing/OpenBitFun/releases/download/v1.2.3/OpenBitFun-nsh_1.2.3_${arch}.app.tar.gz`);
+      `https://github.com/GCWing/OpenBitFun/releases/download/v1.2.3/OpenBitFun-Desktop-1.2.3-macos-${arch === 'aarch64' ? 'arm64' : 'x64'}.app.tar.gz`);
     // Signatures are copied byte for byte: they cover the archive bytes.
     assert.equal(native.signature, `signature of OpenBitFun-nsh_1.2.3_${arch}.app.tar.gz`);
     assert.deepEqual(manifest.platforms[`darwin-${arch}`], native, 'the Tauri key carries the same archive');
@@ -120,12 +121,12 @@ test('native release manifest bridges installed Tauri builds to the native macOS
   ]);
   const base = 'https://github.com/GCWing/OpenBitFun/releases/download/v1.2.3';
   assert.deepEqual(manifest.manual_installers['darwin-aarch64'], {
-    url: `${base}/OpenBitFun_1.2.3_aarch64.dmg`, signature_url: `${base}/OpenBitFun_1.2.3_aarch64.dmg.sig`,
+    url: `${base}/OpenBitFun-Desktop-1.2.3-macos-arm64.dmg`, signature_url: `${base}/OpenBitFun-Desktop-1.2.3-macos-arm64.dmg.sig`,
   });
-  assert.equal(manifest.manual_installers['darwin-x86_64'].url, `${base}/OpenBitFun_1.2.3_x64.dmg`);
-  assert.equal(manifest.manual_installers['windows-x86_64'].url, `${base}/OpenBitFun-nsh_1.2.3_x64-windows-installer.exe`);
-  assert.equal(manifest.manual_installers['linux-x86_64'].url, `${base}/OpenBitFun-nsh_1.2.3_x86_64-linux.tar.gz`);
-  assert.equal(manifest.manual_installers['linux-aarch64'].url, `${base}/OpenBitFun-nsh_1.2.3_aarch64-linux.tar.gz`);
+  assert.equal(manifest.manual_installers['darwin-x86_64'].url, `${base}/OpenBitFun-Desktop-1.2.3-macos-x64.dmg`);
+  assert.equal(manifest.manual_installers['windows-x86_64'].url, `${base}/OpenBitFun-Desktop-1.2.3-windows-x64.exe`);
+  assert.equal(manifest.manual_installers['linux-x86_64'].url, `${base}/OpenBitFun-Desktop-1.2.3-linux-x64.tar.gz`);
+  assert.equal(manifest.manual_installers['linux-aarch64'].url, `${base}/OpenBitFun-Desktop-1.2.3-linux-arm64.tar.gz`);
 
   const verified = verify(release.out);
   assert.equal(verified.status, 0, verified.stderr);
@@ -165,7 +166,13 @@ test('requested native keys use the signed Windows Installer and Linux archives'
   for (const platform of targets) {
     const update = manifest.platforms[`${platform}-nsh`];
     assert.equal(update.url, manifest.manual_installers[platform].url);
-    assert.equal(update.signature, `signature of ${path.basename(update.url)}`);
+    const privateName = {
+      'windows-x86_64': `OpenBitFun-nsh_${version}_x64-windows-installer.exe`,
+      'linux-x86_64': `OpenBitFun-nsh_${version}_x86_64-linux.tar.gz`,
+      'linux-aarch64': `OpenBitFun-nsh_${version}_aarch64-linux.tar.gz`,
+    }[platform];
+    assert.equal(update.signature, `signature of ${privateName}`);
+    assert.doesNotMatch(update.url, /nsh/);
     assert.equal(manifest.platforms[platform], undefined);
   }
   const verified = run('scripts/verify-tauri-latest-json.mjs', [
@@ -189,10 +196,10 @@ test('a Windows-only feed ignores old ZIP assets and keeps the setup field for i
   assert.equal(generated.status, 0, generated.stderr);
   const manifest = JSON.parse(fs.readFileSync(release.out, 'utf8'));
   assert.deepEqual(Object.keys(manifest.platforms), [platform]);
-  assert.match(manifest.platforms[platform].url, /-windows-installer\.exe$/);
+  assert.match(manifest.platforms[platform].url, /-windows-x64\.exe$/);
   assert.equal(manifest.manual_installers['windows-x86_64'].url, manifest.platforms[platform].url);
   assert.deepEqual(manifest.platforms[platform].setup, {
-    url: `https://github.com/GCWing/OpenBitFun/releases/download/v${version}/${installer}`,
+    url: `https://github.com/GCWing/OpenBitFun/releases/download/v${version}/OpenBitFun-Desktop-${version}-windows-x64.exe`,
     signature: `signature of ${installer}`,
   });
   const verified = run('scripts/verify-tauri-latest-json.mjs', [
@@ -300,6 +307,88 @@ test('stages GitHub release assets in a flat directory', () => {
   assert.equal(fs.readFileSync(path.join(out, 'installer.exe'), 'utf8'), 'installer');
 });
 
+test('the download table and the updater point to the same signed, staged release', (t) => {
+  const version = '2.0.0-beta.6';
+  const release = nativeRelease(t, version);
+  const tag = `v${version}`;
+  const repo = 'GCWing/OpenBitFun';
+  const base = `https://github.com/${repo}/releases/download/${tag}`;
+  assert.equal(collect(release, version).status, 0);
+  assert.equal(generate(release, version).status, 0);
+  const manifest = JSON.parse(fs.readFileSync(release.out, 'utf8'));
+  const installers = fs.readdirSync(release.assets, { recursive: true })
+    .filter((file) => /(\.dmg|\.exe|-linux\.tar\.gz)(\.sig)?$/.test(file))
+    .map((file) => path.join(release.assets, file));
+  const updaters = fs.readdirSync(release.updater).map((file) => path.join(release.updater, file));
+  const cli = ['macos-arm64.tar.gz', 'macos-x64.tar.gz', 'windows-x64.zip', 'linux-x64.tar.gz', 'linux-arm64.tar.gz']
+    .map((file) => `OpenBitFun-CLI-${version}-${file}`);
+  const cliAssets = cli.flatMap((name) => {
+    const archive = path.join(release.temp, name);
+    writeSigned(archive, 'cli');
+    writeSigned(`${archive}.sha256`, 'checksum');
+    return [archive, `${archive}.sig`, `${archive}.sha256`, `${archive}.sha256.sig`];
+  });
+  const staged = path.join(release.temp, 'staged');
+  const result = run('scripts/stage-github-release-assets.mjs', [
+    '--out-dir', staged, ...updaters, ...installers, ...cliAssets, release.out,
+  ]);
+  assert.equal(result.status, 0, result.stderr);
+  const assets = fs.readdirSync(staged);
+  assert.doesNotMatch(assets.join('\n'), /nsh|relay/i);
+  for (const { url } of [...Object.values(manifest.platforms), ...Object.values(manifest.manual_installers)]) {
+    const name = path.basename(url);
+    assert.ok(assets.includes(name), name);
+    assert.ok(assets.includes(`${name}.sig`));
+  }
+  const options = { repo, tag, version, assets };
+  const changelog = '## What\'s Changed\n\n* User-provided text and contributor links';
+  const notes = releaseNotes({ ...options, body: changelog });
+  assert.equal(releaseNotes({ ...options, body: notes }), notes);
+  assert.ok(notes.indexOf('## Downloads') < notes.indexOf(changelog));
+  assert.doesNotMatch(notes, /nsh|relay|\.app\.tar\.gz|\.sha256|\.sig|\.json/);
+  assert.ok(notes.includes(`[Verify downloads](https://github.com/${repo}/blob/${tag}/docs/verify-downloads.md)`));
+  assert.match(notes, /Apple silicon .*arm64/);
+  assert.match(notes, /Intel/);
+  assert.match(notes, /OpenBitFun-Mobile\/releases/);
+  const downloads = [...notes.matchAll(/\]\((https:[^)]+\/releases\/download\/[^)]+)\)/g)].map((m) => m[1]);
+  const expected = [...Object.values(manifest.manual_installers).map(({ url }) => url), ...cli.map((file) => `${base}/${file}`)];
+  assert.deepEqual(downloads.sort(), expected.sort());
+  assert.throws(() => releaseNotes({ ...options, assets: assets.filter((name) => name !== cli[2]) }),
+    /Missing release download: .*windows-x64\.zip/);
+
+  const manual = `## Downloads\r\n\r\n**macOS**\r\n\r\n| Old | [old](${base}/old.dmg) |\r\n\r\n---\r\n${changelog}`;
+  assert.equal(releaseNotes({ ...options, body: manual }), notes);
+  const nightly = releaseNotes({ ...options, tag: 'nightly', body: 'Test build' });
+  assert.match(nightly, /\/releases\/download\/nightly\//);
+  assert.doesNotMatch(nightly, /\/releases\/download\/v/);
+});
+
+test('partial releases link available files and keep custom notes while platforms arrive', () => {
+  const options = { repo: 'example/OpenBitFun', version: '2.0.0', tag: 'v2.0.0', partial: true };
+  const assets = ['OpenBitFun-Desktop-2.0.0-windows-x64.exe', 'OpenBitFun-CLI-2.0.0-macos-arm64.tar.gz'];
+  const initial = '### Important\n\nKeep this.\n\n<!-- openbitfun-mobile-release -->\n[Mobile releases](https://example.test)';
+  const body = releaseNotes({ ...options, assets, body: initial });
+  assert.doesNotMatch(body, /Intel|linux|\.zip|\.dmg/);
+  assert.equal(body.match(/Mobile releases/g).length, 1);
+  assets.push('OpenBitFun-Desktop-2.0.0-macos-arm64.dmg');
+  const updated = releaseNotes({ ...options, assets, body });
+  assert.ok(updated.includes(initial));
+  assert.equal(updated.match(/## Downloads/g).length, 1);
+  assert.match(updated, /macos-arm64\.dmg/);
+});
+
+test('release staging rejects stray Relay assets and unrecognized private names', (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'openbitfun-unexpected-asset-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  for (const name of ['relay-image.json', 'openbitfun-relay-server-linux.tar.gz.sha256.sig', 'OpenBitFun-nsh_other.zip']) {
+    const source = path.join(temp, name);
+    fs.writeFileSync(source, 'unexpected');
+    const result = run('scripts/stage-github-release-assets.mjs', ['--out-dir', path.join(temp, 'upload'), source]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Unexpected public asset name/);
+  }
+});
+
 test('rejects duplicate GitHub release asset names before upload', () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'openbitfun-release-duplicates-'));
   const first = path.join(temp, 'macos-x64', 'OpenBitFun.app.tar.gz.sig');
@@ -323,18 +412,17 @@ test('rejects duplicate GitHub release asset names before upload', () => {
 });
 
 for (const version of ['1.0.0-beta', '1.0.0-beta.3']) {
-test(`${version} Linux CLI and Relay manifests keep signed assets on the versioned repository release`, (t) => {
+test(`${version} Linux CLI manifests keep signed assets on the versioned repository release`, (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'openbitfun-beta-linux-'));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const tag = `v${version}`;
   const assets = [];
-  for (const target of ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']) {
-    for (const name of [`openbitfun-cli-${version}-${target}.tar.gz`, `openbitfun-relay-server-${target}.tar.gz`]) {
-      for (const suffix of ['', '.sha256', '.sig', '.sha256.sig']) {
-        const filename = path.join(temp, name + suffix);
-        fs.writeFileSync(filename, `fixture ${name}${suffix}`);
-        assets.push(filename);
-      }
+  for (const target of ['linux-x64', 'linux-arm64']) {
+    const name = `OpenBitFun-CLI-${version}-${target}.tar.gz`;
+    for (const suffix of ['', '.sha256', '.sig', '.sha256.sig']) {
+      const filename = path.join(temp, name + suffix);
+      fs.writeFileSync(filename, `fixture ${name}${suffix}`);
+      assets.push(filename);
     }
   }
   const out = path.join(temp, 'linux-binaries-v1.json');
@@ -348,12 +436,12 @@ test(`${version} Linux CLI and Relay manifests keep signed assets on the version
   assert.equal(manifest.tag, tag);
   assert.deepEqual(Object.keys(manifest.platforms).sort(), ['linux-aarch64', 'linux-x86_64']);
   for (const platform of Object.values(manifest.platforms)) {
-    for (const artifact of [platform.cli, platform.relay]) {
-      assert.equal(artifact.url, `https://github.com/test-owner/OpenBitFun/releases/download/${tag}/${artifact.filename}`);
-      assert.equal(artifact.sha256Url, `${artifact.url}.sha256`);
-      assert.equal(artifact.sigUrl, `${artifact.url}.sig`);
-      assert.equal(artifact.sha256SigUrl, `${artifact.url}.sha256.sig`);
-    }
+    assert.equal(platform.relay, undefined);
+    const artifact = platform.cli;
+    assert.equal(artifact.url, `https://github.com/test-owner/OpenBitFun/releases/download/${tag}/${artifact.filename}`);
+    assert.equal(artifact.sha256Url, `${artifact.url}.sha256`);
+    assert.equal(artifact.sigUrl, `${artifact.url}.sig`);
+    assert.equal(artifact.sha256SigUrl, `${artifact.url}.sha256.sig`);
   }
   const staged = path.join(temp, 'staged');
   const staging = run('scripts/stage-github-release-assets.mjs', ['--out-dir', staged, ...assets, out]);
@@ -365,7 +453,7 @@ test(`${version} Linux CLI and Relay manifests keep signed assets on the version
     '--repo', 'test-owner/OpenBitFun', '--out', out,
   ]);
   assert.notEqual(missing.status, 0);
-  assert.match(missing.stderr, /Required Linux release asset was not found/);
+  assert.match(missing.stderr, /Required CLI release asset was not found/);
 });
 
 }

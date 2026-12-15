@@ -2,7 +2,7 @@ import { computed, Text, View, type TextProps } from "nsh";
 import { codeSnippetLocation, type CodeSnippetContext } from "../codeSnippetReference";
 import type { MermaidContext } from "../mermaidReference";
 import { tr } from "../i18n";
-import { promptReferenceParts, type PromptReference } from "../promptReferences";
+import { hasPotentialPromptReference, promptReferenceParts, type PromptReference } from "../promptReferences";
 import { parseSearchKey, searchHitColor, searchRegExp, splitSearchHits, type SearchSegment } from "../transcriptSearch";
 import type { PullRequestContext } from "../pullRequestReference";
 import { palette, radii, space, textStyle } from "../theme";
@@ -78,11 +78,6 @@ export function PromptReferenceCapsule(props: {
       </Text>
     </View>
   );
-}
-
-/** Fast pre-filter: every prompt reference token contains either `[$` or `"`. */
-function hasPotentialPromptReference(text: string): boolean {
-  return text.includes("[$") || text.includes('"');
 }
 
 /** Plain prose, with find-in-conversation hits (`searchKey`, `formatSearchKey`) marked in place. */

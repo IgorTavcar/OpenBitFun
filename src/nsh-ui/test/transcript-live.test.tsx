@@ -126,7 +126,7 @@ for (const name of ["RunCode", "ExecCommand"]) {
 }
 
 for (const commands of [1, 2]) {
-  test(`PTC command counts stay at ${commands} on transcript replacement`, async () => {
+  test(`PTC shows the program's purpose live and the command count (${commands}) in history`, async () => {
     const backend = createBackend();
     const turnId = "ptc-turn";
     const history: Record<string, unknown[]> = { "session-1": [] };
@@ -140,13 +140,18 @@ for (const commands of [1, 2]) {
 
     backend.setRunningTurn("session-1", turnId);
     await send("agentic://dialog-turn-started", { userInput: "Check the time" });
-    await tool("Started", "program", "RunCode", { code: `for (let i = 0; i < ${commands}; i++) await ExecCommand({cmd:'date'})` });
+    await tool("Started", "program", "RunCode", {
+      activity_label: "Checking the system clock",
+      code: `for (let i = 0; i < ${commands}; i++) await ExecCommand({cmd:'date'})`,
+    });
     await app.waitFor("label:explore-group-explore:tool:program");
+    await app.waitFor("Checking the system clock");
     expect(app.texts().join("")).not.toContain("1 command");
     for (let i = 1; i <= commands; i++) {
       const id = `program:nested:${i}`;
       await tool("Started", id, "ExecCommand", { cmd: "date" });
-      await app.waitUntil(() => app.texts().join("").includes(i === 1 ? "1 command" : "2 commands"));
+      expect(app.texts()).toContain("Checking the system clock");
+      expect(app.texts().join("")).not.toContain(`${i} command`);
       await tool("Completed", id, "ExecCommand");
       expect(app.texts().join("")).not.toContain(`${i + 1} commands`);
     }
@@ -192,7 +197,8 @@ test("a turn already running when the session opens is hydrated from the view", 
           sessionId: "session-1",
           turnId: "turn-run",
           roundId: "r1",
-          toolEvent: { event_type: "Started", tool_id: "t-run", tool_name: "ExecCommand", params: { cmd: "cargo test" } },
+          toolEvent: { event_type: "Started", tool_id: "t-run", tool_name: "ExecCommand",
+            params: { cmd: "cargo test", activity_label: "Verifying the build" } },
         },
       },
     ],
@@ -202,7 +208,8 @@ test("a turn already running when the session opens is hydrated from the view", 
   await app.waitFor("Half of the answer");
   expect(app.texts()).toContain("Is it still running?");
   await app.waitFor("label:explore-group-explore:tool:t-run");
-  expect(app.texts().join("")).toContain("1 command");
+  expect(app.texts()).toContain("Verifying the build");
+  expect(app.texts().join("")).not.toContain("1 command");
   await app.press("label:explore-group-explore:tool:t-run");
   await app.waitFor("cargo test");
   // The replay contains no original start times for this running group or tool.
@@ -598,6 +605,8 @@ test("each tool group and thinking step keeps its own elapsed time across disclo
   expect(captions()).toEqual(["12s"]);
   await read("r4", "Started");
   await app.waitFor("label:explore-group-explore:tool:r4");
+  expect(captions()).toEqual([]);
+  await app.press("label:explore-group-explore:tool:r4");
   expect(captions()).toEqual(["12s"]);
 });
 
@@ -652,7 +661,7 @@ test("live-to-settled handoff keeps unified cells, TurnJumpRail geometry, and an
     toolEvent: { event_type: "Started", tool_id: "tool-live-1", tool_name: "ExecCommand", params: { cmd: "cargo check" } },
   });
   await app.waitFor("label:explore-group-explore:tool:tool-live-1");
-  expect(app.texts()).toContain("Thinking…");
+  expect(app.texts()).toContain("Running a command…");
   expect(app.texts()).not.toContain("Running");
 
   await send("agentic://tool-event", {

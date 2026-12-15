@@ -25,7 +25,7 @@ test("desktop Appearance customizes, reorders, empties, and restores top pinned 
   await app.waitFor("id:sidebar-nav-pinned-builtin.task-board");
   expect(app.accessibility("sidebar-nav-reset")?.disabled).toBe(true);
 
-  // Pin Skills, move it above Task board, and unpin Home.
+  // Pin Skills, move it above Routines, and unpin Home.
   await app.press("sidebar-nav-add-builtin.skills");
   await app.waitFor("id:sidebar-nav-pinned-builtin.skills");
   await app.press("sidebar-nav-up-builtin.skills");
@@ -71,7 +71,7 @@ test("desktop Appearance customizes, reorders, empties, and restores top pinned 
   await app.press("id:global-search-item-command:overview");
   await app.waitFor("id:personal-overview");
 
-  // Restore defaults writes the default array and restores Home + Task board.
+  // Restore defaults writes the default array and restores Home + Routines.
   await app.press("id:workbench-scene-settings");
   await app.waitFor("sidebar-nav-reset");
   expect(app.accessibility("sidebar-nav-reset")?.disabled).toBe(false);
@@ -156,6 +156,35 @@ test("legacy 1.x sidebar storage migrates with Home prepended and retired entrie
   expect(app.layout("nav-spaces")!.y).toBeLessThan(app.layout("nav-skills")!.y);
 });
 
+test("scheduled task aliases collapse at their first position, with one editable pin", async () => {
+  const backend = createBackend();
+  const app = await open("./fixtures/windowsCaptionApp.tsx", {
+    ...DESKTOP, reducedMotion: true,
+    storage: {
+      [SIDEBAR_PINS_STORAGE_KEY]: JSON.stringify({
+        version: 2, pinnedIds: ["builtin.routines", "builtin.skills", "builtin.task-board", "builtin.todos"],
+      }),
+    },
+    host: { handlers: backend.handlers },
+  });
+  await app.waitFor("nav-task-board");
+  expect(app.layout("nav-task-board")!.y).toBeLessThan(app.layout("nav-skills")!.y);
+  expect(app.shows("nav-routines")).toBe(false);
+  await app.press("nav-task-board");
+  await app.waitFor("routines-toolbar");
+  expect(app.accessibility("nav-task-board")?.selected).toBe(true);
+  await app.press("Settings");
+  await app.press("nav-settings-page-appearance");
+  await app.waitFor("sidebar-nav-unpin-builtin.task-board");
+  expect(app.shows("sidebar-nav-add-builtin.routines")).toBe(false);
+  expect(app.shows("sidebar-nav-unpin-builtin.routines")).toBe(false);
+  await app.press("sidebar-nav-up-builtin.skills");
+  await app.waitUntil(() => {
+    const pins = JSON.parse(app.storage()[SIDEBAR_PINS_STORAGE_KEY] ?? "{}").pinnedIds;
+    return JSON.stringify(pins) === JSON.stringify(["builtin.skills", "builtin.task-board"]);
+  });
+});
+
 test("unknown future IDs survive edits and newer schema versions stay read-only until reset", async () => {
   const backend = createBackend();
   const futurePayload = JSON.stringify({
@@ -225,20 +254,20 @@ test("sidebar pinned items write to the entry device and refresh on account://se
   await app.press("settings-scope-chip");
   await app.press("settings-scope-device-dev-b");
   await app.press("nav-settings-page-appearance");
-  await app.waitFor("sidebar-nav-add-builtin.task-board");
-  await app.press("sidebar-nav-add-builtin.task-board");
+  await app.waitFor("sidebar-nav-unpin-builtin.task-board");
+  await app.press("sidebar-nav-unpin-builtin.task-board");
 
   const writes = () =>
     host.fleetCalls.filter(call => call.command === "set_config"
       && (call.args.request as { path?: string })?.path === "appearance.sidebar_pinned_items");
   await app.waitUntil(() => writes().length >= 1);
   expect(writes()[0]?.target).toBe("dev-a");
-  expect((writes()[0]?.args.request as { value?: unknown }).value).toEqual(["builtin.library", "builtin.task-board"]);
+  expect((writes()[0]?.args.request as { value?: unknown }).value).toEqual(["builtin.library"]);
 
   // Simulate another device syncing a new layout via account://settings-applied.
   await backend.handlers["openbitfun.invoke"]({
     action: "set_config",
-    request: { path: "appearance.sidebar_pinned_items", value: ["builtin.overview", "builtin.agents"] },
+    request: { path: "appearance.sidebar_pinned_items", value: ["builtin.overview", "builtin.routines", "builtin.agents", "builtin.task-board"] },
   });
   await app.host.send("openbitfun.obpFrames", [
     JSON.stringify({
@@ -256,6 +285,9 @@ test("sidebar pinned items write to the entry device and refresh on account://se
   await app.waitFor("id:sidebar-nav-pinned-builtin.overview");
   await app.waitFor("id:sidebar-nav-pinned-builtin.agents");
   expect(app.shows("id:sidebar-nav-pinned-builtin.library")).toBe(false);
+  expect(app.shows("id:sidebar-nav-pinned-builtin.routines")).toBe(false);
+  expect(app.shows("id:sidebar-nav-pinned-builtin.task-board")).toBe(true);
+  expect(app.layout("id:sidebar-nav-pinned-builtin.task-board")!.y).toBeLessThan(app.layout("id:sidebar-nav-pinned-builtin.agents")!.y);
 });
 
 test("phone compact Appearance omits the desktop left sidebar customization section", async () => {

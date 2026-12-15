@@ -9,6 +9,9 @@ const options = [
   { value: "gamma", label: "Gamma" },
   { value: "delta", label: "Delta", disabled: true },
 ];
+const catalog = Array.from({ length: 400 }, (_, i) => ({
+  label: `Entry ${i}`, value: `id-${i}`, disabled: i === 399, separator: i % 25 === 0,
+}));
 
 function App() {
   const choice = signal("alpha");
@@ -32,6 +35,9 @@ function App() {
         onChange={value => choice.set(value)}
       />
       <Input testID="after-select" style={{ height: 32 }} />
+      <SelectDropdown testID="catalog-select" options={catalog} value={choice()} onChange={choice.set} />
+      <SelectDropdown testID="catalog-filter" searchable searchPlaceholder="Find entry"
+        options={catalog} value={choice()} onChange={choice.set} />
       <Text>{`Saved: ${choice()}`}</Text>
     </View>
   );

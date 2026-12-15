@@ -15,7 +15,7 @@ import { MOTION_DURATION, paintTransition, pressTransition, Spinner, tactileActi
 import { FloatingNotice, type DropdownMenuItem } from "../ui/overlays";
 import { Button, focusRingStyle, InlineBanner } from "../ui/primitives";
 import { InsetGroup, MoreMenu, STUDIO_TOUCH_MIN, StudioEmpty, StudioSection } from "../ui/studio";
-import { LibraryInsetDivider, LibrarySectionCount, libraryTouchStyle } from "./LibraryChrome";
+import { LibraryInsetDivider, libraryTouchStyle } from "./LibraryChrome";
 import { SkillGroupEditor, type SkillGroupDraft } from "./SkillGroupEditor";
 
 function newGroupId(): string {
@@ -190,7 +190,7 @@ export function SkillGroupsView(props: { search: string }) {
     const items = computed(() => rows().filter(group => group.kind === kind));
     return (
       <If when={kind === "user" || items().length > 0}>
-        <StudioSection title={title} trailing={<LibrarySectionCount count={formatCount(items().length)} />}>
+        <StudioSection title={title} count={formatCount(items().length)}>
           <If
             when={items().length > 0}
             else={

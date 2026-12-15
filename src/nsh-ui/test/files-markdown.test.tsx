@@ -1180,6 +1180,40 @@ test("inline AI keeps the insert action visible while a narrow panel scrolls a l
   expect(backend.writes).toHaveLength(0);
 });
 
+test("Windows selection toolbar keeps formatting and Ask AI visible across viewport changes", async () => {
+  const backend = documentsBackend({ fontPreference: { uiSize: { level: "custom", customPx: 20 } } });
+  const app = await open("../App.tsx", { ...DESKTOP, platform: "windows", reducedMotion: true, host: { handlers: backend.handlers } });
+  await openFiles(app);
+  await app.press("README.md");
+  await app.waitFor("file-editor");
+  const selectLine = async () => {
+    await app.type("file-editor", "");
+    await app.keyboard.press("mod+end");
+    await app.keyboard.press("shift+home");
+    await app.waitFor("doc-ask-ai-selection");
+  };
+  await selectLine();
+  // Logical viewport sizes at 1080p and 1440p, plus a narrow split window.
+  for (const [width, height] of [[2048, 1152], [1707, 960], [1536, 864], [1280, 720], [1024, 576], [960, 540], [480, 640]]) {
+    await app.setViewport(width, height);
+    // The compact file scene mounts its own editor.
+    if (width === 480) await selectLine();
+    await app.waitFor("id:doc-selection-toolbar");
+    const bar = app.layout("id:doc-selection-toolbar")!;
+    expect(bar.x >= 0 && bar.x + bar.width <= width && bar.y >= 0 && bar.y + bar.height <= height).toBe(true);
+    for (const id of ["doc-format-bold", "doc-format-italic", "doc-format-strike", "doc-format-code", "doc-ask-ai-selection"]) {
+      const box = app.layout(id)!;
+      expect(box.clipped).toBe(false);
+      expect(box.width).toBeGreaterThanOrEqual(24);
+      expect(box.height).toBeGreaterThanOrEqual(24);
+      expect(box.x >= bar.x && box.x + box.width <= bar.x + bar.width).toBe(true);
+      expect(box.y >= bar.y && box.y + box.height <= bar.y + bar.height).toBe(true);
+    }
+  }
+  await app.press("doc-format-italic");
+  await app.waitFor("Unsaved changes");
+});
+
 test("inline AI rewrites its original selection after the editor caret moves", async () => {
   const backend = documentsBackend();
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });

@@ -62,7 +62,7 @@ export function WorkbenchTitleBar(props: {
   testID?: string;
 }) {
   return <TitleBar testID={props.testID} style={{
-    height: workbenchLayout.topBarHeight, flexShrink: 0,
+    minHeight: workbenchLayout.topBarHeight, flexShrink: 0,
     backgroundColor: props.fill ?? token("color.surface.chrome"),
     borderBottomWidth: workbenchLayout.chromeBorderWidth,
     borderColor: props.border ?? token("color.border.subtle"),

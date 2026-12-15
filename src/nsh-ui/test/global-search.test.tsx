@@ -67,6 +67,33 @@ test("the query can be cleared while a previous content search is still outstand
   expect(app.shows("Late result")).toBe(false);
 });
 
+test("legacy and current schedule terms share a single command and workbench tab", async () => {
+  const backend = createBackend();
+  const app = await open("../App.tsx", { width: 1280, height: 840, host: { handlers: backend.handlers } });
+  await app.press("nav-library");
+  await app.press("library-tab-skills");
+  await app.press("global-search-trigger");
+  // A catalog-only match ensures the lazy feature catalog is present for the assertions below.
+  await app.type("global-search-input", ">recurring task");
+  await app.waitFor("id:global-search-item-capability:feature.tasks-automation");
+  const command = "id:global-search-item-command:routines";
+  for (const query of ["任务看板", "定时任务", "task board", "cron", "routines"]) {
+    await app.clear("global-search-input");
+    await app.type("global-search-input", ">" + query);
+    await app.waitFor(command);
+    expect(app.shows("id:global-search-item-command:task-board")).toBe(false);
+    expect(app.shows("id:global-search-item-capability:feature.tasks-automation")).toBe(false);
+  }
+  await app.press(command);
+  await app.waitFor("routines-toolbar");
+  expect(app.accessibility("nav-task-board")?.selected).toBe(true);
+  expect(app.accessibility("nav-library")?.selected).toBe(false);
+  expect(app.shows("id:workbench-scene-task-board")).toBe(true);
+  expect(app.shows("id:workbench-library-routines")).toBe(false);
+  await app.press("nav-library");
+  await app.waitFor("skills-toolbar");
+});
+
 test("documented capabilities reveal destinations in the global search Actions scope", async () => {
   const backend = createBackend();
   const app = await open("../App.tsx", { width: 1200, height: 800, host: { handlers: backend.handlers } });

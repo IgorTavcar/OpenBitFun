@@ -383,7 +383,7 @@ function MobileNavigationBar(props: MobileNavigationBarProps) {
   const insets = safeAreaInsets();
   const bottom = () => props.safeAreaBottom ?? insets().bottom;
   return <Tabs orientation="horizontal" accessibilityLabel={props.label} style={[{
-    flexShrink: 0, flexDirection: "row", height: (props.height ?? space(12) + space(2)) + bottom(), paddingBottom: bottom(),
+    flexShrink: 0, flexDirection: "row", minHeight: (props.height ?? space(12) + space(2)) + bottom(), paddingBottom: bottom(),
     borderTopWidth: 1, borderColor: token("color.border.subtle"), backgroundColor: token("color.surface.chrome"),
   }, props.style]}>
     <Each of={props.tabs} key={item => item.id}>{item => {
@@ -401,7 +401,7 @@ function MobileNavigationBar(props: MobileNavigationBarProps) {
           <If when={count() > 0}>
             <View accessibilityLabel={`tab-count-${count()}`} style={{ position: "absolute", left: space(3), top: -space(1),
               borderRadius: sizeToken("radius.pill"), backgroundColor: props.badgeUnderlay, pointerEvents: "none" }}>
-              <View style={{ height: 18, minWidth: 18, paddingHorizontal: space(1) + 2, borderRadius: sizeToken("radius.pill"),
+              <View style={{ minHeight: 18, minWidth: 18, paddingHorizontal: space(1) + 2, borderRadius: sizeToken("radius.pill"),
                 alignItems: "center", justifyContent: "center", backgroundColor: token("color.status.warning.surface") }}>
                 <TextLabel tone="warning" style={[textRecipe("type.micro"), { numberOfLines: 1, fontVariant: ["tabular-nums"] }]}>
                   {count() > 99 ? "99+" : String(count())}
@@ -434,7 +434,7 @@ export function MobileLink(props: Parameters<typeof Link>[0] & { appearance?: "t
 export function MobilePageHeader(props: { title: string; subtitle?: string; centered?: boolean; leading?: JSX.Element;
   actions?: JSX.Element; style?: MobileStyle; label?: string; layout?: "page" | "bar"; height?: number; leadingWidth?: number }) {
   if (props.layout === "bar") return <View accessibilityLabel={props.label} style={[{
-    height: props.height ?? space(12) + space(2), flexShrink: 0, paddingHorizontal: space(2), flexDirection: "row",
+    minHeight: props.height ?? space(12) + space(2), flexShrink: 0, paddingHorizontal: space(2), flexDirection: "row",
     alignItems: "center", gap: space(1), backgroundColor: token("color.surface.scene"), borderBottomWidth: 1,
     borderColor: token("color.border.subtle"),
   }, props.style]}>

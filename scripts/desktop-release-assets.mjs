@@ -1,4 +1,4 @@
-// Names and platform keys of the native desktop release assets, shared by the
+// Private package names and platform keys used by signing, recovery and the
 // release manifest scripts (`collect-tauri-updater-assets.mjs`,
 // `generate-tauri-latest-json.mjs`) and their tests.
 //
@@ -16,6 +16,22 @@
 //   OpenBitFun-nsh_<version>_<x86_64|aarch64>-linux.tar.gz (+ .sig)
 //       Linux portable download and optionally the native in-app update.
 import { basename } from 'node:path';
+import { releaseFiles, releasePlatforms } from './release-assets.mjs';
+
+// Preserve the original filenames through notarization and recovery. Map the
+// signed bytes and their sidecars together at the GitHub upload boundary.
+export function publicDesktopAssetName(file) {
+  const name = basename(file);
+  const suffix = name.endsWith('.sig') ? '.sig' : '';
+  const asset = classifyDesktopReleaseAsset(name.replace(/\.sig$/, ''));
+  if (!['manual', 'windows-setup', 'native-updater'].includes(asset.kind)) return name;
+  const platform = releasePlatforms.find(({ key }) => key === asset.platform.replace(/-nsh$/, ''));
+  if (!platform || (asset.kind === 'manual' && platform.os === 'windows')) {
+    throw new Error(`Unsupported desktop release asset: ${name}`);
+  }
+  const files = releaseFiles(asset.version, platform);
+  return (asset.kind === 'native-updater' ? files.updater : files.installer) + suffix;
+}
 
 const NATIVE_UPDATER = /^OpenBitFun-nsh_(.+)_(aarch64|x86_64)\.app\.tar\.gz$/;
 const MAC_DMG = /^OpenBitFun_(.+)_(aarch64|x64)\.dmg$/;

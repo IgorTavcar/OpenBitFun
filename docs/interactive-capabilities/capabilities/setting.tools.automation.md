@@ -100,8 +100,8 @@ Customize one-click post-coding Quick actions (Commit, Create PR, or custom prom
   - Security first: keep Enable project hook files turned OFF when cloning unfamiliar repositories, as `.openbitfun/config/hooks.json` runs shell commands with your user account permissions.
 - 两个 Hooks 开关是层级关系：如果关闭了第一道“启用 Hooks”总开关，即使“启用项目 Hook 文件”处于勾选状态，项目级 Hooks 也不会执行。
   - The two gates are hierarchical: turning off the main Enable hooks switch disables project-level hooks as well.
-- 需要定期按时间表（如每天早上 9 点）自动跑任务而非响应会话事件？请使用主侧边栏的「任务看板」（而非设置页中的 Hooks）。
-  - Looking to run jobs on a clock (such as every weekday morning) rather than on turn lifecycle events? Open Task Board in the main sidebar rather than Hooks.
+- 需要每天早上 9 点等按时间触发的任务时，请打开「定时任务」。
+  - To run a job on a schedule, such as every weekday morning, open Routines.
 
 关联条目 / Related: `feature.tasks-automation`, `feature.ecosystem-compatibility`, `feature.git`, `setting.ai.permissions`
 

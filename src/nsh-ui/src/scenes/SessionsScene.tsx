@@ -508,6 +508,7 @@ import {
   palette,
   radii,
   space,
+  lineBoxHeight,
   textLineHeight,
   textSize,
   textStyle,
@@ -566,6 +567,7 @@ import {
   MorphSlot,
   REDUCED_MOTION_FADE_MS,
   SlidingRowHighlight,
+  createRowMetrics,
   SmoothDisclosure,
   enterMotion,
   inlineStateEnterMotion,
@@ -1036,7 +1038,7 @@ function PopoverKeycap(props: { label: string; elevated?: boolean }) {
   return (
     <View
       style={{
-        height: props.elevated ? 20 : 18,
+        minHeight: props.elevated ? 20 : 18,
         minWidth: props.elevated ? 22 : 20,
         paddingHorizontal: space.chip,
         borderRadius: radii.pill,
@@ -1688,7 +1690,7 @@ function DeviationChip(props: {
         <View
           accessibilityLabel={props.accessibilityLabel ?? "session-permission-deviation"}
           style={{
-            height: props.compact?.() ? 15 : 20,
+            minHeight: props.compact?.() ? 15 : 20,
             justifyContent: "center",
             paddingHorizontal: props.compact?.() ? space.xs : space.chip,
             borderRadius: props.compact?.() ? radii.xs : radii.sm,
@@ -1916,7 +1918,6 @@ function SessionHeaderBar(props: {
       }}
       style={{
         position: "relative",
-        height: barHeight(),
         minHeight: barHeight(),
         paddingLeft: leading()?.inset() ?? (showTabs() ? space.xs : isStacked() ? space.md : sessionsPadX()),
         paddingRight: captionInset() > 0 ? captionInset() + space.sm : space.md,
@@ -2339,7 +2340,7 @@ function ConversationHeader(props: { paneToRight: () => boolean; auxPaneHosted?:
           testID="session-header"
           style={{
             display: shortTypingViewport() ? "none" : "flex",
-            height: layout.phoneTopBarHeight,
+            minHeight: layout.phoneTopBarHeight,
             paddingHorizontal: space.sm,
             flexDirection: "row",
             alignItems: "center",
@@ -2693,7 +2694,7 @@ function UserBubble(props: {
   const parsed = computed(() => extractUserMessageFileTags(props.referenceDraft?.text ?? props.text));
   const displayText = computed(() => parsed().text);
   const long = computed(
-    () => displayText().split("\n").length > USER_MESSAGE_CLAMP_LINES || displayText().length > 900,
+    () => displayText().length > 900 || lineCountOf(displayText(), USER_MESSAGE_CLAMP_LINES + 1) > USER_MESSAGE_CLAMP_LINES,
   );
   const expanded = userMessageExpandedSignal(props.partKey);
   // Keep the hover targets next to a short prompt without reserving a
@@ -2746,7 +2747,7 @@ function UserBubble(props: {
                   alignItems: "center",
                   gap: space.xs,
                   maxWidth: 240,
-                  height: 26,
+                  minHeight: 26,
                   paddingHorizontal: space.sm,
                   borderRadius: radii.md,
                   borderCurve: "continuous",
@@ -5381,7 +5382,8 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
     }
   });
 
-  const activeSnapshot = (): TranscriptSnapshot => {
+  // The list, rail, header and empty state share the same snapshot during a flush.
+  const activeSnapshot = computed<TranscriptSnapshot>(() => {
     const frozen = frozenSnapshot();
     if (frozen) return frozen;
     const currentKey = props.sessionKey();
@@ -5408,11 +5410,12 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
       lastLive = snap;
     }
     return snap;
-  };
+  });
 
+  const railRows = computed(() => activeSnapshot().railRows);
   const turnRowsByKey = computed(() => {
     const map = new Map<string, TurnRow>();
-    for (const row of activeSnapshot().railRows) map.set(row.key, row);
+    for (const row of railRows()) map.set(row.key, row);
     return map;
   });
   const isTransitioning = () => stage() === "fading-out" || stage() === "waiting-load";
@@ -5523,7 +5526,7 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
                 if (!isTransitioning()) props.onViewableItemsChange(info.viewableItems);
               }}
               contentStyle={{
-                paddingHorizontal: props.paddingHorizontal ? props.paddingHorizontal() : paneColumnPadX(activeSnapshot().railRows.length >= 2),
+                paddingHorizontal: props.paddingHorizontal ? props.paddingHorizontal() : paneColumnPadX(railRows().length >= 2),
                 paddingTop: space.xl - TRANSCRIPT_TURN_GAP,
                 paddingBottom: shortTypingViewport() ? space.xs : space.x3l + space.md,
                 gap: 0,
@@ -5605,7 +5608,7 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
           <TranscriptSelectionToolbar selection={selection} onQuote={quote} onBtw={btw} />
           <If when={!props.hideRail?.()}>
             <TurnJumpRail
-              rows={() => activeSnapshot().railRows}
+              rows={railRows}
               previewOf={key => turnJumpPreviewFromRow(turnRowsByKey().get(key))}
               activeKey={props.activeRailKey}
               onJump={props.onJumpTurn}
@@ -6118,12 +6121,18 @@ function createComposerSlash(pane: ComposerSlashPane) {
     const text = pane.draft();
     const selection = caret();
     const end = selection?.text === text ? selection.end : text.length;
-    const match = /\s(\/[^\s/]*)$/.exec(text.slice(0, end));
-    if (!match) return null;
-    const token = match[1]!;
+    // A leading slash belongs to the command picker. Only inspect the
+    // candidate at the caret, without copying the rest of a pasted draft.
+    const start = text.lastIndexOf("/", end - 1);
+    if (start <= 0 || !/\s/.test(text[start - 1]!)) return null;
+    const token = text.slice(start, end);
+    if (/\s/.test(token)) return null;
+    const suffix = /[^\s/]*/y;
+    suffix.lastIndex = end;
+    suffix.test(text);
     return {
-      start: end - token.length,
-      end: end + /^[^\s/]*/.exec(text.slice(end))![0].length,
+      start,
+      end: suffix.lastIndex,
       query: token,
     };
   });
@@ -7136,7 +7145,7 @@ function ComposerPermissionShield(props: {
           width: props.showLabel ? undefined : boxSize(),
           paddingHorizontal: props.showLabel ? space.sm : undefined,
           gap: props.showLabel ? space.xs : undefined,
-          height: boxSize(),
+          minHeight: boxSize(),
           borderRadius: radii.pill,
           backgroundColor: pickerActive()
             ? props.embedded && !touch() ? palette().panelRaised : palette().surfaceSubtle
@@ -7183,12 +7192,7 @@ function PermissionModeSurface(props: { placement: Placement; align: "start" | "
     permissionModePlacement.set("top");
   });
   const hoveredKey = signal<string | null>(null);
-  const rowRects = signal<Record<string, { y: number; height: number }>>({});
-  const recordRowRect = (key: string, y: number, height: number) => {
-    const old = rowRects()[key];
-    if (old && old.y === y && old.height === height) return;
-    rowRects.update(current => ({ ...current, [key]: { y, height } }));
-  };
+  const rowRects = createRowMetrics();
   const targetSessionId = () => permissionModeTarget()?.sessionId ?? activeSessionId();
   const targetDevice = () => permissionModeTarget()?.deviceId ?? activeSessionDevice();
   const isPreCreatedBtw = () => Boolean(permissionModeTarget()?.btw) && !sideQuestionChildId();
@@ -7220,10 +7224,7 @@ function PermissionModeSurface(props: { placement: Placement; align: "start" | "
         style={{ position: "relative", gap: POPOVER_ROW_GAP }}
       >
         <SlidingRowHighlight
-          activeRect={() => {
-            const key = hoveredKey();
-            return key ? (rowRects()[key] ?? null) : null;
-          }}
+          activeRect={() => rowRects.rect(hoveredKey())}
           backgroundColor={listRowHoverBg}
           radius={radii.pill}
         />
@@ -7238,7 +7239,7 @@ function PermissionModeSurface(props: { placement: Placement; align: "start" | "
                 accessibilityDescription={detail()}
                 tooltip={<TooltipBubble shape="soft" text={detail()} placement={props.align === "end" ? "left" : "right"} />}
                 onMouseEnter={() => hoveredKey.set(key)}
-                onLayout={event => recordRowRect(key, event.bounds.origin.y, event.bounds.size.height)}
+                onLayout={event => rowRects.set(key, event.bounds.origin.y, event.bounds.size.height)}
                 onPress={() => {
                   const target = permissionModeTarget();
                   permissionModeTarget.set(null);
@@ -7489,7 +7490,7 @@ function ContextUsageRing(props: {
                 position: "relative",
                 width: expanded() ? undefined : boxSize(),
                 minWidth: boxSize(),
-                height: boxSize(),
+                minHeight: boxSize(),
                 paddingHorizontal: expanded() ? 3 : 0,
                 alignItems: "center",
                 justifyContent: "center",
@@ -7540,7 +7541,7 @@ function ContextUsageRing(props: {
                   style={{
                     position: "relative",
                     overflow: "hidden",
-                    height: 20,
+                    minHeight: 20,
                     minWidth: 42,
                     paddingHorizontal: space.sm,
                     alignItems: "center",
@@ -7968,7 +7969,7 @@ function ContextUsageSurface(props: { usage: NonNullable<ReturnType<typeof popov
           disabled={compactDisabled()}
           onPress={() => { if (!compactDisabled()) void triggerCompact(); }}
           style={{
-            height: compactLayout() ? layout.touchTarget : 32,
+            minHeight: compactLayout() ? layout.touchTarget : 32,
             width: "100%",
             paddingHorizontal: space.md,
             borderRadius: radii.pill,
@@ -8400,7 +8401,6 @@ function ComposerAttachmentStrip(props: {
                   flexDirection: "row",
                   alignItems: "center",
                   maxWidth: 164,
-                  height: 34,
                   minHeight: 34,
                   maxHeight: 34,
                   gap: space.xs,
@@ -8437,7 +8437,7 @@ function ComposerAttachmentStrip(props: {
                     else={
                       <View
                         style={{
-                          height: 22,
+                          minHeight: 22,
                           minWidth: 28,
                           paddingHorizontal: space.chip,
                           borderRadius: radii.pill,
@@ -8790,7 +8790,7 @@ function SessionComposer(props: SessionComposerProps) {
   const editorLineHeight = () => Math.round(editorFontSize() * 1.5);
   const compactSuggestionCap = () => collapseInline() && !props.draft() && Boolean(props.promptSuggestion?.());
   const editorMaxHeight = () =>
-    editorLineHeight() * (shortTypingViewport() ? 1 : compactSuggestionCap() ? 2 : CHAT_COMPOSER_MAX_LINES);
+    lineBoxHeight(editorLineHeight() * (shortTypingViewport() ? 1 : compactSuggestionCap() ? 2 : CHAT_COMPOSER_MAX_LINES));
   // Text, selections and undo history belong to this pane's draft owner.
   const editorOwner = computed(() =>
     JSON.stringify([
@@ -8982,7 +8982,7 @@ function SessionComposer(props: SessionComposerProps) {
                       disabled={isDisabled()}
                       fontSize={editorFontSize()}
                       lineHeight={editorLineHeight()}
-                      minHeight={editorLineHeight()}
+                      minHeight={lineBoxHeight(editorLineHeight())}
                       maxHeight={editorMaxHeight()}
                       autoFocus={props.autoFocus}
                       pickerOpen={pickerOpen}
@@ -9031,7 +9031,7 @@ function SessionComposer(props: SessionComposerProps) {
                 }}
               </Each>
               <If when={suggestionActive()}>
-                <View style={{ height: editorLineHeight(), justifyContent: "center", flexShrink: 0 }}>
+                <View style={{ height: lineBoxHeight(editorLineHeight()), justifyContent: "center", flexShrink: 0 }}>
                   <IconButton
                     icon="arrow-right"
                     shape="circle"
@@ -9053,7 +9053,7 @@ function SessionComposer(props: SessionComposerProps) {
                 <View
                   testID="composer-left-capsule"
                   style={{
-                    height: COMPOSER_CAPSULE_HEIGHT,
+                    minHeight: COMPOSER_CAPSULE_HEIGHT,
                     width: showAgentTrigger() ? undefined : COMPOSER_CAPSULE_HEIGHT,
                     paddingHorizontal: showAgentTrigger() ? space.xs : 0,
                     borderRadius: radii.pill,
@@ -9180,7 +9180,7 @@ function SessionComposer(props: SessionComposerProps) {
                       <View
                         testID="composer-right-capsule"
                         style={{
-                          height: COMPOSER_CAPSULE_HEIGHT,
+                          minHeight: COMPOSER_CAPSULE_HEIGHT,
                           paddingHorizontal: space.xs,
                           borderRadius: radii.pill,
                           backgroundColor: "transparent",
@@ -9217,7 +9217,7 @@ function SessionComposer(props: SessionComposerProps) {
                     <View
                       testID="composer-action-capsule"
                       style={{
-                        height: COMPOSER_CAPSULE_HEIGHT,
+                        minHeight: COMPOSER_CAPSULE_HEIGHT,
                         width: showPermissionTrigger() ? undefined : COMPOSER_CAPSULE_HEIGHT,
                         paddingHorizontal: showPermissionTrigger() ? space.xs : 0,
                         borderRadius: radii.pill,
@@ -9891,7 +9891,7 @@ function AgentPickerTrigger(props: {
         );
       }}
       style={{
-        height: props.embedded ? COMPOSER_INNER_CONTROL_SIZE : COMPOSER_CONTROL_HEIGHT,
+        minHeight: props.embedded ? COMPOSER_INNER_CONTROL_SIZE : COMPOSER_CONTROL_HEIGHT,
         minWidth: 0,
         flexShrink: 1,
         maxWidth: props.compact() ? 128 : 160,
@@ -10311,7 +10311,7 @@ function ModelReasoningCapsule(props: {
           }
         }}
         style={{
-          height: compactLayout() ? layout.touchTarget : props.embedded ? COMPOSER_INNER_CONTROL_SIZE : COMPOSER_CONTROL_HEIGHT,
+          minHeight: compactLayout() ? layout.touchTarget : props.embedded ? COMPOSER_INNER_CONTROL_SIZE : COMPOSER_CONTROL_HEIGHT,
           minWidth: 0,
           flexShrink: 1,
           maxWidth: props.compact() ? 184 : 340,
@@ -10485,7 +10485,7 @@ function MentionHitRow(props: {
           flexDirection: "row",
           alignItems: "center",
           gap: space.sm + 2,
-          height: compactLayout() ? layout.touchTarget : 36,
+          minHeight: compactLayout() ? layout.touchTarget : 36,
           paddingLeft: space.md,
           paddingRight: props.hit().directory ? space.xs : space.md,
           cursor: "pointer",
@@ -10704,7 +10704,7 @@ function MentionPopoverSurface(props: { placement: Placement }) {
                     if (inline()) mentionInputRef()?.focus();
                   }}
                   style={{
-                    height: compactLayout() ? layout.touchTarget : 26,
+                    minHeight: compactLayout() ? layout.touchTarget : 26,
                     paddingHorizontal: space.sm + 1,
                     borderRadius: radii.pill,
                     borderCurve: "continuous",
@@ -10874,7 +10874,7 @@ function MentionPopoverSurface(props: { placement: Placement }) {
             onPress={() => attachCurrentMentionDir(mentionInputRef())}
             style={{
               flexShrink: 0,
-              height: 24,
+              minHeight: 24,
               paddingHorizontal: space.sm + 1,
               borderRadius: radii.pill,
               borderCurve: "continuous",
@@ -11210,17 +11210,12 @@ function AgentSubmenuContent(props: {
   tooltipPlacement?: () => Placement;
 }) {
   const hoveredKey = signal<string | null>(null);
-  const rowRects = signal<Record<string, { y: number; height: number }>>({});
+  const rowRects = createRowMetrics();
   effect(() => {
     props.kind();
     hoveredKey.set(null);
-    rowRects.set({});
+    rowRects.clear();
   });
-  const recordRowRect = (key: string, y: number, height: number) => {
-    const old = rowRects()[key];
-    if (old && old.y === y && old.height === height) return;
-    rowRects.update(current => ({ ...current, [key]: { y, height } }));
-  };
   const choices = () => (props.kind() === "builtin" ? props.builtinChoices() : props.externalChoices());
   const isExternal = () => props.kind() === "external";
   const hasChoices = () => choices().length > 0;
@@ -11234,11 +11229,7 @@ function AgentSubmenuContent(props: {
             style={{ position: "relative", gap: POPOVER_ROW_GAP }}
           >
             <SlidingRowHighlight
-              activeRect={() => {
-                if (props.locked()) return null;
-                const key = hoveredKey();
-                return key ? (rowRects()[key] ?? null) : null;
-              }}
+              activeRect={() => props.locked() ? null : rowRects.rect(hoveredKey())}
               backgroundColor={listRowHoverBg}
               radius={radii.pill}
             />
@@ -11252,7 +11243,7 @@ function AgentSubmenuContent(props: {
                   onHandoff={props.onHandoff}
                   tooltipPlacement={tooltipSide()}
                   slidingHighlight
-                  onRowLayout={(y, height) => recordRowRect(choice().id, y, height)}
+                  onRowLayout={(y, height) => rowRects.set(choice().id, y, height)}
                   onHover={() => hoveredKey.set(props.locked() ? null : choice().id)}
                 />
               )}
@@ -11425,7 +11416,7 @@ function AcpHandoffPicker(props: { target: AgentPickerTarget; placement: Placeme
 
 function AgentPickerSurface(props: { placement: Placement }) {
   const hoveredKey = signal<string | null>(null);
-  const rowRects = signal<Record<string, { y: number; height: number }>>({});
+  const rowRects = createRowMetrics();
   const hoveredSubmenu = signal<AgentSubmenuKind | null>(null);
   const pinnedSubmenu = signal<AgentSubmenuKind | null>(null);
   const mobileSubmenu = signal<AgentSubmenuKind | null>(null);
@@ -11463,11 +11454,6 @@ function AgentPickerSurface(props: { placement: Placement }) {
     closePickers();
   });
 
-  const recordRowRect = (key: string, y: number, height: number) => {
-    const old = rowRects()[key];
-    if (old && old.y === y && old.height === height) return;
-    rowRects.update(current => ({ ...current, [key]: { y, height } }));
-  };
 
   const target = () => agentPickerTarget();
   const useAlternateCatalog = () => agentPickerUsesAlternateCatalog(target());
@@ -11575,7 +11561,7 @@ function AgentPickerSurface(props: { placement: Placement }) {
                       ? hovered
                       : null;
                     const key = allowedHover ?? (active ? submenuRowKey(active) : null);
-                    return key ? (rowRects()[key] ?? null) : null;
+                    return rowRects.rect(key);
                   }}
                   backgroundColor={listRowHoverBg}
                   radius={radii.pill}
@@ -11589,7 +11575,7 @@ function AgentPickerSurface(props: { placement: Placement }) {
                         locked={pickerLocked}
                         settingsDeviceId={settingsDeviceId}
                         slidingHighlight
-                        onRowLayout={(y, height) => recordRowRect(choice().id, y, height)}
+                        onRowLayout={(y, height) => rowRects.set(choice().id, y, height)}
                         onHover={() => {
                           hoveredKey.set(pickerLocked() ? null : choice().id);
                           closeSubmenu();
@@ -11619,7 +11605,7 @@ function AgentPickerSurface(props: { placement: Placement }) {
                       if (el) triggerRefs.set("builtin", el);
                       else triggerRefs.delete("builtin");
                     }}
-                    onRowLayout={(y, height) => recordRowRect(submenuRowKey("builtin"), y, height)}
+                    onRowLayout={(y, height) => rowRects.set(submenuRowKey("builtin"), y, height)}
                     onMouseEnter={() => hoverSubmenuTrigger("builtin")}
                     onMouseLeave={leaveSubmenuTrigger}
                     onPress={() => pressSubmenuTrigger("builtin")}
@@ -11636,7 +11622,7 @@ function AgentPickerSurface(props: { placement: Placement }) {
                       if (el) triggerRefs.set("external", el);
                       else triggerRefs.delete("external");
                     }}
-                    onRowLayout={(y, height) => recordRowRect(submenuRowKey("external"), y, height)}
+                    onRowLayout={(y, height) => rowRects.set(submenuRowKey("external"), y, height)}
                     onMouseEnter={() => hoverSubmenuTrigger("external")}
                     onMouseLeave={leaveSubmenuTrigger}
                     onPress={() => pressSubmenuTrigger("external")}
@@ -12354,7 +12340,7 @@ function ModelPickerSurface(props: {
           flexDirection: "row",
           alignItems: "center",
           gap: space.xs,
-          height: compactLayout() ? 44 : 40,
+          minHeight: compactLayout() ? 44 : 40,
           paddingLeft: space.md,
           paddingRight: space.sm,
           borderBottomWidth: 1,
@@ -12409,7 +12395,7 @@ function ModelPickerSurface(props: {
                 tooltip={resolveTooltip(tr("sessions.modelFilterProvider"))}
                 onPress={() => props.onFilterOpen(!props.filterOpen)}
                 style={{
-                  height: 24,
+                  minHeight: 24,
                   maxWidth: 112,
                   paddingHorizontal: space.sm + 1,
                   borderRadius: radii.pill,
@@ -12463,7 +12449,7 @@ function ModelPickerSurface(props: {
             accessibilityState={{ selected: !activeProvider() }}
             onPress={() => selectProvider(null)}
             style={{
-              height: 24,
+              minHeight: 24,
               paddingHorizontal: space.sm + 2,
               borderRadius: radii.pill,
               borderCurve: "continuous",
@@ -12498,7 +12484,7 @@ function ModelPickerSurface(props: {
                   accessibilityState={{ selected: selected() }}
                   onPress={() => selectProvider(item().id)}
                   style={{
-                    height: 24,
+                    minHeight: 24,
                     paddingHorizontal: space.sm + 2,
                     borderRadius: radii.pill,
                     borderCurve: "continuous",
@@ -12744,7 +12730,6 @@ function ModelPickerList(props: {
                           flexDirection: "row",
                           alignItems: "center",
                           gap: space.chip,
-                          height: 24,
                           minHeight: 24,
                           paddingHorizontal: MODEL_PICKER_ROW_PAD_X,
                           borderRadius: radii.sm,
@@ -13016,7 +13001,7 @@ function ModelParamRail(props: {
     frames.set({});
   });
   const activeFrame = () => (!wrap() && props.value ? frames()[props.value] : undefined);
-  const segHeight = () => (props.compact ? 30 : 26);
+  const segHeight = () => Math.max(props.compact ? 30 : 26, lineBoxHeight(textLineHeight(12, 1.3)));
   const trackRadius = () => (wrap() ? radii.md : radii.pill);
   const segRadius = () => (wrap() ? radii.sm : radii.pill);
 
@@ -13334,7 +13319,7 @@ function ModelConfigPanelContent(props: {
         <If when={loadingReasoning()}>
           <View
             style={{
-              height: props.compact ? 36 : 32,
+              minHeight: props.compact ? 36 : 32,
               paddingHorizontal: space.md,
               borderRadius: radii.pill,
               backgroundColor: palette().segmentedTrackBg,
@@ -13356,7 +13341,7 @@ function ModelConfigPanelContent(props: {
         <If when={!loadingReasoning() && choices().length === 0}>
           <View
             style={{
-              height: props.compact ? 36 : 32,
+              minHeight: props.compact ? 36 : 32,
               paddingHorizontal: space.md,
               borderRadius: radii.pill,
               backgroundColor: palette().segmentedTrackBg,
@@ -13502,7 +13487,7 @@ function ModelConfigPanelContent(props: {
           <View style={{ gap: space.xs }}>
             <View
               style={{
-                height: props.compact ? 36 : 32,
+                height: Math.max(props.compact ? 36 : 32, lineBoxHeight(textLineHeight(12, 1.3)) + space.hair),
                 paddingLeft: space.md,
                 paddingRight: 3,
                 borderRadius: radii.pill,
@@ -13890,8 +13875,8 @@ function QueuedPanel() {
                         <View
                           testID={`queued-item-index-${index() + 1}`}
                           style={{
-                            width: 16,
-                            height: 16,
+                            minWidth: space.lg,
+                            minHeight: space.lg,
                             borderRadius: radii.xs,
                             backgroundColor: palette().surfaceSubtle,
                             alignItems: "center",

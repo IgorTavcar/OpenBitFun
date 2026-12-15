@@ -233,12 +233,12 @@ export interface MentionTrigger {
  * the same shape the desktop's composer reads.
  */
 export function mentionTriggerAt(text: string, caret: number): MentionTrigger | null {
-  const limit = Math.max(0, Math.min(caret, text.length));
-  const before = text.slice(0, limit);
-  const match = /(^|\s)@([^\s@]*)$/.exec(before);
-  if (!match) return null;
-  const query = match[2] ?? "";
-  return { start: before.length - query.length - 1, end: before.length, query };
+  const end = Math.min(caret, text.length);
+  if (end <= 0) return null;
+  const start = text.lastIndexOf("@", end - 1);
+  if (start < 0 || (start > 0 && !/\s/.test(text[start - 1]!))) return null;
+  const query = text.slice(start + 1, end);
+  return /\s/.test(query) ? null : { start, end, query };
 }
 
 /**
@@ -249,15 +249,12 @@ export function syncInlineMention(text: string, caret: number, fromSelectionOnly
   const inOtherPane = owner !== target && mentionOpen();
   if (inOtherPane && fromSelectionOnly) return;
   if (inOtherPane || (mentionOpen() && !mentionOwnerCurrent())) closeMention();
-  // Selection reports while clicking a popover row keep the active token intact so the row press succeeds.
-  if (fromSelectionOnly && text === syncedText && mentionOpen() && mentionInline()) {
-    const triggerAtCaret = mentionTriggerAt(text, caret);
-    if (!triggerAtCaret) return;
-  }
   if (text === syncedText && caret === syncedCaret) return;
+  const trigger = mentionTriggerAt(text, caret);
+  // Selection reports while clicking a popover row keep the active token intact so the row press succeeds.
+  if (!trigger && fromSelectionOnly && text === syncedText && mentionOpen() && mentionInline()) return;
   syncedText = text;
   syncedCaret = caret;
-  const trigger = mentionTriggerAt(text, caret);
   if (!trigger) {
     inlineToken = null;
     if (mentionOpen() && mentionInline()) closeMention();

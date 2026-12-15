@@ -627,7 +627,7 @@ function MarketListingActions(props: Pick<MarketManageActions, "manageButtonRef"
           onPress={() => void toggleMarketFavorite()}
           style={{
             boxSizing: "border-box",
-            height: compactLayout() ? layout.touchTarget : 32,
+            minHeight: compactLayout() ? layout.touchTarget : 32,
             paddingHorizontal: space.md,
             borderRadius: radii.md,
             borderCurve: "continuous",

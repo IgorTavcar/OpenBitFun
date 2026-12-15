@@ -1,8 +1,9 @@
 // Scheduled agent routines (cron jobs) store and calendar projection.
 
 import { computed, signal } from "nsh";
+import { onAccountRecordsApplied } from "./accountRecordsStore";
 import { fleetActive, invokeCommand, invokeRawCommand, listenEvent } from "./bridge";
-import { formatMonthYear, formatTimestamp } from "./format";
+import { formatTime, formatTimestamp } from "./format";
 import { tr } from "./i18n";
 import { isCommandUnavailable } from "./hostCommands";
 import { currentDeviceScopeKey } from "./shared/deviceScope";
@@ -100,23 +101,6 @@ export interface CalendarCell {
   occurrenceCount: number;
 }
 
-const MONTH_NAMES = [
-  "January",
-  "February",
-  "March",
-  "April",
-  "May",
-  "June",
-  "July",
-  "August",
-  "September",
-  "October",
-  "November",
-  "December",
-] as const;
-
-export const WEEKDAY_HEADERS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] as const;
-
 export const routines = signal<CronJobRecord[]>([]);
 export const routinesBusy = signal(false);
 export const routinesError = signal("");
@@ -129,7 +113,8 @@ export const routineFormError = signal("");
 const initialNow = new Date();
 export const calendarYear = signal(initialNow.getFullYear());
 export const calendarMonth = signal(initialNow.getMonth());
-export const selectedCalendarDay = signal<string>(dateKeyOf(initialNow));
+/** With no date picked the agenda shows the next 24 hours. */
+export const selectedCalendarDay = signal("");
 
 function defaultAtIso(): string {
   const future = new Date(Date.now() + 3600_000);
@@ -278,14 +263,10 @@ export function dateKeyOf(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
-export function formatTimeHHMM(ms: number): string {
-  const date = new Date(ms);
-  if (Number.isNaN(date.getTime())) return "";
-  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-}
-
-export function formatMonthTitle(year: number, month: number): string {
-  return formatMonthYear(year, month);
+/** Calendar keys name local days. Parsing ISO date strings as UTC can shift the date. */
+export function calendarDate(dayKey: string): Date {
+  const [year, month, day] = dayKey.split("-").map(Number);
+  return new Date(year, month - 1, day);
 }
 
 export function formatScheduleSummary(schedule: CronSchedule): string {
@@ -355,11 +336,6 @@ interface HostPreviewResponse {
   jobs?: HostJobOccurrencePreview[];
 }
 
-/** Host run times per job id for the calendar month on screen. */
-export const monthOccurrences = signal<Record<string, number[]>>({});
-/** Host run times per job id for the next 24 hours. */
-export const dueOccurrences = signal<Record<string, number[]>>({});
-
 export type DraftPreviewState = "idle" | "loading" | "valid" | "invalid" | "unavailable";
 export interface DraftSchedulePreview {
   state: DraftPreviewState;
@@ -384,34 +360,65 @@ function occurrencesByJob(response: HostPreviewResponse | null | undefined): Rec
   return byJob;
 }
 
-function calendarWindow(): { startMs: number; endMs: number } {
-  const year = calendarYear();
-  const month = calendarMonth();
+type PreviewStatus = "loading" | "ready" | "partial" | "unavailable" | "failed";
+function occurrencePreview() {
   return {
-    startMs: new Date(year, month, 1, 0, 0, 0, 0).getTime(),
-    endMs: new Date(year, month + 1, 0, 23, 59, 59, 999).getTime(),
+    ticket: 0,
+    status: signal<PreviewStatus>("loading"),
+    byJob: signal<Record<string, number[]>>({}),
   };
 }
 
-// Paging the calendar must not restart or invalidate an in-flight 24-hour preview.
-const occurrenceTickets = { month: 0, due: 0 };
+// Paging the calendar must not invalidate an in-flight 24-hour preview.
+const previews = { month: occurrencePreview(), due: occurrencePreview(), day: occurrencePreview() };
+export const partialCalendar = computed(() => previews.month.status() === "partial");
+export const agendaStatus = computed(() => {
+  if (!selectedCalendarDay()) return previews.due.status();
+  return partialCalendar() ? previews.day.status() : previews.month.status();
+});
 
-async function refreshOccurrences(period: "month" | "due"): Promise<void> {
-  const ticket = ++occurrenceTickets[period];
-  const target = period === "month" ? monthOccurrences : dueOccurrences;
-  const now = Date.now();
-  const window = period === "month" ? calendarWindow() : { startMs: now, endMs: now + 24 * 60 * 60 * 1000 };
+function previewWindow(period: keyof typeof previews): { fromMs: number; toMs: number; count: number } {
+  if (period === "due") {
+    const fromMs = Date.now();
+    return { fromMs, toMs: fromMs + 24 * 60 * 60 * 1000, count: 4 };
+  }
+  if (period === "day") {
+    const start = calendarDate(selectedCalendarDay());
+    const end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1);
+    return { fromMs: start.getTime(), toMs: end.getTime() - 1, count: 96 };
+  }
+  const year = calendarYear();
+  const month = calendarMonth();
+  return {
+    fromMs: new Date(year, month, 1).getTime(),
+    toMs: new Date(year, month + 1, 1).getTime() - 1,
+    count: 96,
+  };
+}
+
+async function refreshOccurrences(period: keyof typeof previews): Promise<void> {
+  const preview = previews[period];
+  const ticket = ++preview.ticket;
+  preview.status.set("loading");
   try {
-    const response = await invokeCommand<HostPreviewResponse>("preview_cron_occurrences", {
-      fromMs: window.startMs,
-      toMs: window.endMs,
-      count: period === "month" ? 96 : 4,
-    });
-    if (ticket === occurrenceTickets[period]) target.set(occurrencesByJob(response));
+    const response = await invokeCommand<HostPreviewResponse>("preview_cron_occurrences", previewWindow(period));
+    if (ticket !== preview.ticket) return;
+    if (!Array.isArray(response?.jobs)) {
+      preview.byJob.set({});
+      preview.status.set("unavailable");
+      return;
+    }
+    preview.byJob.set(occurrencesByJob(response));
+    // Upcoming shows just the next run per job. A capped month, however, cannot
+    // answer whether a later day is empty. Ask the scheduler for that day only.
+    const partial = period !== "due" && response.jobs.some(job => job.truncated);
+    preview.status.set(partial ? "partial" : "ready");
+    if (period === "month" && partial && selectedCalendarDay()) void refreshOccurrences("day");
   } catch (error) {
-    if (ticket !== occurrenceTickets[period]) return;
+    if (ticket !== preview.ticket) return;
     console.warn(`Failed to preview routine runs: ${error instanceof Error ? error.message : String(error)}`);
-    target.set({});
+    preview.byJob.set({});
+    preview.status.set(isCommandUnavailable(error, "preview_cron_occurrences") ? "unavailable" : "failed");
   }
 }
 
@@ -516,7 +523,7 @@ export const filteredRoutines = computed<CronJobRecord[]>(() => {
 export const activeRoutineCount = computed(() => routines().filter(job => job.enabled).length);
 
 export const dueNext24Hours = computed<RoutineOccurrence[]>(() => {
-  const byJob = dueOccurrences();
+  const byJob = previews.due.byJob();
   const items: RoutineOccurrence[] = [];
   for (const job of routines()) {
     if (!job.enabled) continue;
@@ -526,14 +533,13 @@ export const dueNext24Hours = computed<RoutineOccurrence[]>(() => {
       job,
       atMs: nextAt,
       dayKey: dateKeyOf(new Date(nextAt)),
-      timeLabel: formatTimeHHMM(nextAt),
+      timeLabel: formatTime(nextAt),
     });
   }
   return items.sort((a, b) => a.atMs - b.atMs);
 });
 
-const monthOccurrencesByDay = computed<Record<string, RoutineOccurrence[]>>(() => {
-  const byJob = monthOccurrences();
+function occurrencesByDay(byJob: Record<string, number[]>): Record<string, RoutineOccurrence[]> {
   const byDay: Record<string, RoutineOccurrence[]> = {};
   for (const job of routines()) {
     if (!job.enabled) continue;
@@ -544,7 +550,7 @@ const monthOccurrencesByDay = computed<Record<string, RoutineOccurrence[]>>(() =
         job,
         atMs,
         dayKey,
-        timeLabel: formatTimeHHMM(atMs),
+        timeLabel: formatTime(atMs),
       });
       byDay[dayKey] = list;
     }
@@ -553,13 +559,21 @@ const monthOccurrencesByDay = computed<Record<string, RoutineOccurrence[]>>(() =
     byDay[key].sort((a, b) => a.atMs - b.atMs);
   }
   return byDay;
+}
+
+const monthOccurrencesByDay = computed(() => occurrencesByDay(previews.month.byJob()));
+export const selectedDayOccurrences = computed<RoutineOccurrence[]>(() => {
+  const day = selectedCalendarDay();
+  if (!day || agendaStatus() === "loading") return [];
+  const byDay = partialCalendar() ? occurrencesByDay(previews.day.byJob()) : monthOccurrencesByDay();
+  return byDay[day] ?? [];
 });
 
-function buildCalendarCells(mondayFirst: boolean): CalendarCell[] {
+export const calendarCells = computed<CalendarCell[]>(() => {
   const year = calendarYear();
   const month = calendarMonth();
   const firstOfMonth = new Date(year, month, 1);
-  const startOffset = (firstOfMonth.getDay() + (mondayFirst ? 6 : 0)) % 7;
+  const startOffset = (firstOfMonth.getDay() + 6) % 7;
   const gridStart = new Date(year, month, 1 - startOffset);
   const daysInMonth = new Date(year, month + 1, 0).getDate();
   const totalSlots = startOffset + daysInMonth > 35 ? 42 : 35;
@@ -577,17 +591,10 @@ function buildCalendarCells(mondayFirst: boolean): CalendarCell[] {
       inCurrentMonth: current.getMonth() === month,
       isToday: dayKey === todayKey,
       isSelected: dayKey === selectedKey,
-      occurrenceCount: (map[dayKey] ?? []).length,
+      occurrenceCount: dayKey === selectedKey ? selectedDayOccurrences().length : (map[dayKey] ?? []).length,
     });
   }
   return cells;
-}
-
-export const calendarCells = computed(() => buildCalendarCells(true));
-export const sundayCalendarCells = computed(() => buildCalendarCells(false));
-
-export const selectedDayOccurrences = computed<RoutineOccurrence[]>(() => {
-  return monthOccurrencesByDay()[selectedCalendarDay()] ?? [];
 });
 
 export function stepCalendarMonth(delta: number): void {
@@ -595,20 +602,19 @@ export function stepCalendarMonth(delta: number): void {
 }
 
 export function jumpCalendarToday(): void {
-  const today = new Date();
-  calendarYear.set(today.getFullYear());
-  calendarMonth.set(today.getMonth());
-  selectedCalendarDay.set(dateKeyOf(today));
-  void refreshRoutineOccurrences();
+  selectCalendarDay(dateKeyOf(new Date()));
 }
 
 export function selectCalendarDay(dayKey: string): void {
-  // The grid includes adjacent days, but the host only previews one calendar month.
-  const [year, month] = dayKey.split("-").map(Number);
+  // Clearing the selection brings upcoming runs back into view in the current month.
+  const target = dayKey ? calendarDate(dayKey) : new Date();
   selectedCalendarDay.set(dayKey);
-  if (calendarYear() === year && calendarMonth() === month - 1) return;
-  calendarYear.set(year);
-  calendarMonth.set(month - 1);
+  if (calendarYear() === target.getFullYear() && calendarMonth() === target.getMonth()) {
+    if (dayKey && partialCalendar()) void refreshOccurrences("day");
+    return;
+  }
+  calendarYear.set(target.getFullYear());
+  calendarMonth.set(target.getMonth());
   void refreshOccurrences("month");
 }
 
@@ -631,10 +637,19 @@ export function ensureCronHostReady(): void {
 }
 
 export function subscribeRoutinesChanged(reload = loadRoutines): () => void {
-  return listenEvent("cron://jobs-changed", (_payload, meta) => {
-    if (fleetActive() && meta.origin && meta.origin !== currentDeviceScopeKey()) return;
+  // Both events must refresh the open view's scope, including an assistant's workspace.
+  const refresh = (origin?: string) => {
+    if (fleetActive() && origin && origin !== currentDeviceScopeKey()) return;
     void reload();
+  };
+  const stopJobs = listenEvent("cron://jobs-changed", (_payload, meta) => refresh(meta.origin));
+  const stopRecords = onAccountRecordsApplied((collection, origin) => {
+    if (collection === "routines") refresh(origin);
   });
+  return () => {
+    stopJobs();
+    stopRecords();
+  };
 }
 
 export async function loadRoutines(workspaceId?: string): Promise<void> {
@@ -644,10 +659,15 @@ export async function loadRoutines(workspaceId?: string): Promise<void> {
   if (scope !== routinesScope) {
     routinesScope = scope;
     routines.set([]);
-    occurrenceTickets.month++;
-    occurrenceTickets.due++;
-    monthOccurrences.set({});
-    dueOccurrences.set({});
+    selectedCalendarDay.set("");
+    const today = new Date();
+    calendarYear.set(today.getFullYear());
+    calendarMonth.set(today.getMonth());
+    for (const preview of Object.values(previews)) {
+      preview.ticket++;
+      preview.status.set("loading");
+      preview.byJob.set({});
+    }
     closeRoutineEditor();
   }
   const isCurrent = () => ticket === routinesLoadTicket && scope === routineScopeKey();

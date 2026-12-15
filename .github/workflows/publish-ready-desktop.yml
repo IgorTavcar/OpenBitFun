@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       source_run_id:
-        description: Desktop Package run with successful Windows and both Linux jobs
+        description: Desktop Package run with successful Windows and Linux packages and all CLI jobs
         required: false
         type: string
       macos_run_id:
@@ -71,8 +71,9 @@ jobs:
             (.event == "workflow_dispatch" or .event == "release")' source-run.json
           git merge-base --is-ancestor "$(jq -r .head_sha source-run.json)" origin/main
           for job in 'Prepare' 'Package (windows-x64)' 'Package (linux-x64)' 'Package (linux-arm64)' \
-            'Linux CLI and Relay Server / Linux Binaries (linux-x64)' \
-            'Linux CLI and Relay Server / Linux Binaries (linux-arm64)' 'Publish Relay Server Image'; do
+            'Linux CLI / Linux Binaries (linux-x64)' 'Linux CLI / Linux Binaries (linux-arm64)' \
+            'macOS and Windows CLI / Build (macos-arm64)' 'macOS and Windows CLI / Build (macos-x64)' \
+            'macOS and Windows CLI / Build (windows-x64)'; do
             jq -e --arg job "$job" '.jobs | any(.name == $job and .conclusion == "success")' source-jobs.json
           done
           echo "RELEASE_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
@@ -87,10 +88,12 @@ jobs:
           done
           for platform in linux-x64 linux-arm64; do
             gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" \
-              --name "openbitfun-linux-${RELEASE_TAG}-${platform}" --dir linux-release-assets
+              --name "openbitfun-linux-${RELEASE_TAG}-${platform}" --dir cli-release-assets
           done
-          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" \
-            --name "openbitfun-relay-image-${RELEASE_TAG}" --dir relay-image-assets
+          for platform in windows-x64 macos-x64 macos-arm64; do
+            gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" \
+              --name "openbitfun-cli-${RELEASE_TAG}-${platform}" --dir cli-release-assets
+          done
 
       - name: Sign and stage available assets
         shell: bash
@@ -106,31 +109,24 @@ jobs:
           test "${#packages[@]}" -eq 3
           bash scripts/sign-release-assets.sh "${packages[@]}"
           node scripts/write-minisign-public-key.mjs --out release-assets/minisign.pub
-          node scripts/generate-linux-binaries-manifest.mjs --assets-dir linux-release-assets \
-            --version "$RELEASE_VERSION" --tag "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --out linux-release-assets/linux-binaries-v1.json
+          bash scripts/cli/prepare-release.sh cli-release-assets "$RELEASE_VERSION" "$RELEASE_TAG" "$GITHUB_REPOSITORY"
           signatures=()
           for package in "${packages[@]}"; do signatures+=("$package.sig"); done
           node scripts/stage-github-release-assets.mjs --out-dir release-upload-assets \
             "${packages[@]}" "${signatures[@]}" \
-            release-assets/minisign.pub linux-release-assets/*.tar.gz \
-            linux-release-assets/*.tar.gz.sha256 linux-release-assets/*.tar.gz.sig \
-            linux-release-assets/*.tar.gz.sha256.sig linux-release-assets/linux-binaries-v1.json \
-            relay-image-assets/relay-image.json relay-image-assets/relay-image.json.sig
+            release-assets/minisign.pub cli-release-assets/OpenBitFun-CLI-* \
+            cli-release-assets/linux-binaries-v1.json cli-release-assets/cli-binaries-v1.json cli-release-assets/SHA256SUMS
           # Verify existing producer signatures as well as the freshly signed files.
           for asset in release-upload-assets/*; do
             case "$asset" in
-              *.exe|*.tar.gz|*.sha256|*/relay-image.json)
+              *.exe|*.tar.gz|*.zip|*.sha256)
                 test -s "$asset.sig"
                 base64 -d < "$asset.sig" > verify.minisig
                 minisign -Vm "$asset" -p release-upload-assets/minisign.pub -x verify.minisig
                 ;;
             esac
           done
-          (cd linux-release-assets && sha256sum --check *.tar.gz.sha256)
-          jq -e --arg tag "$RELEASE_TAG" --arg version "$RELEASE_VERSION" \
-            '.tag == $tag and .version == $version and (.platforms | sort == ["linux/amd64", "linux/arm64"])' \
-            relay-image-assets/relay-image.json
+          (cd cli-release-assets && sha256sum --check SHA256SUMS)
 
       # This path intentionally publishes no updater pointer and never promotes
       # GitHub Latest. The full Desktop Package publisher retains that gate.
@@ -147,11 +143,6 @@ jobs:
               ;;
             404)
               cp "scripts/release-notes/$RELEASE_VERSION.md" release-notes.md
-              cat >> release-notes.md <<'EOF'
-
-          Windows x64 和 Linux x64 / ARM64 原生安装包已发布（手动下载）。macOS 安装包稍后补充。
-          自动更新将在所有平台产物验证完成后开放；目前可手动下载安装。
-          EOF
               gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
                 --draft --latest=false --title "OpenBitFun $RELEASE_VERSION" --notes-file release-notes.md
               ;;
@@ -169,7 +160,10 @@ jobs:
               gh release upload "$RELEASE_TAG" "$asset" --repo "$GITHUB_REPOSITORY"
             fi
           done
-          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest=false
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body,assets > release-state.json
+          node scripts/generate-release-downloads.mjs --release release-state.json --partial \
+            --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --version "$RELEASE_VERSION" --out release-notes.md
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --draft=false --prerelease=false --latest=false
           # Read every published asset back; API success alone is not publication evidence.
           for asset in release-upload-assets/*; do
             name="$(basename "$asset")"
@@ -254,7 +248,10 @@ jobs:
             --pattern minisign.pub --dir existing-key
           cmp release-assets/minisign.pub existing-key/minisign.pub
           # A retry must retain the original signature's trusted timestamp.
-          name="$(basename "${dmgs[0]}")"
+          name="$(node --input-type=module -e '
+            import { publicDesktopAssetName } from "./scripts/desktop-release-assets.mjs";
+            console.log(publicDesktopAssetName(process.argv[1]));
+          ' "${dmgs[0]}")"
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets > existing-assets.json
           if jq -e --arg name "$name.sig" '.assets | any(.name == $name)' existing-assets.json >/dev/null; then
             gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
@@ -298,3 +295,7 @@ jobs:
             gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir readback --clobber
             cmp "$asset" "readback/$name"
           done
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body,assets > release-state.json
+          node scripts/generate-release-downloads.mjs --release release-state.json --partial \
+            --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --version "$RELEASE_VERSION" --out release-notes.md
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md

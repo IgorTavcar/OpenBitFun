@@ -1,7 +1,7 @@
 import {
   Animated, View, cleanup, createAnimatedValue, effect, reduceMotion, signal, untracked,
   type Align, type AnimatedNode, type CompositeAnimation, type Easing as EasingType,
-  type Placement, type ViewRef, type ViewStyle,
+  type Placement, type Signal, type ViewRef, type ViewStyle,
 } from "nsh";
 import { sizeToken } from "./appearance";
 
@@ -201,6 +201,37 @@ export function popupMenuTransform(
  * highlight glides fluidly between rows instead of snapping row-by-row.
  */
 const ROW_SPRING_UNIT_PX = 200;
+
+/** A layout event only invalidates the highlight when its own row moves.
+ * Grouped rows report the wrapper and the press target in separate events. */
+export function createRowMetrics() {
+  type Metric = { wrapY: number; itemY: number; height: number };
+  const rows = new Map<string, Signal<Metric>>();
+  function entry(key: string) {
+    let metric = rows.get(key);
+    if (!metric) {
+      metric = signal({ wrapY: 0, itemY: 0, height: 0 });
+      rows.set(key, metric);
+    }
+    return metric;
+  }
+  function update(key: string, patch: Partial<Metric>) {
+    entry(key).update(prev => {
+      const next = { ...prev, ...patch };
+      return prev.wrapY === next.wrapY && prev.itemY === next.itemY && prev.height === next.height ? prev : next;
+    });
+  }
+  return {
+    update,
+    set: (key: string, y: number, height: number) => update(key, { itemY: y, height }),
+    clear: () => rows.clear(),
+    rect(key: string | null) {
+      if (key === null) return null;
+      const { wrapY, itemY, height } = entry(key)();
+      return height > 0 ? { y: wrapY + itemY, height } : null;
+    },
+  };
+}
 
 export function SlidingRowHighlight(props: {
   activeRect: () => { y: number; height: number } | null;

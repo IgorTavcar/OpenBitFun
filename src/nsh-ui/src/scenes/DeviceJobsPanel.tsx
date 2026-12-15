@@ -9,7 +9,7 @@
 // (`dispatchStore`, `dispatchObserver`); this file draws them in one sheet that
 // switches between the job list, the new-job form and one job's log.
 
-import { cleanup, Scroll, signal, Text, View } from "nsh";
+import { cleanup, List, Scroll, signal, Text, View } from "nsh";
 import { TextView } from "nsh/base";
 import {
   answerObservedPermission,
@@ -157,7 +157,7 @@ function JobRow(props: { job: DispatchJob; first: boolean }) {
             label={tr("deviceJobs.view")}
             variant="ghost"
             size={phone() ? "md" : "sm"}
-            style={phone() ? { height: layout.touchTarget, minHeight: layout.touchTarget } : undefined}
+            style={phone() ? { minHeight: layout.touchTarget } : undefined}
             accessibilityLabel={`dispatch-observe-${props.job.jobId}`}
             onPress={() => void openObservedJob(props.job)}
           />
@@ -166,7 +166,7 @@ function JobRow(props: { job: DispatchJob; first: boolean }) {
               label={tr("deviceJobs.stop")}
               variant="ghost"
               size={phone() ? "md" : "sm"}
-              style={phone() ? { height: layout.touchTarget, minHeight: layout.touchTarget } : undefined}
+              style={phone() ? { minHeight: layout.touchTarget } : undefined}
               accessibilityLabel={`dispatch-cancel-${props.job.jobId}`}
               onPress={() => void cancelDispatch(props.job.jobId)}
             />
@@ -189,9 +189,10 @@ function JobList() {
         else={<StudioEmpty icon="layers" message={tr("deviceJobs.empty")} />}
       >
         <InsetGroup accessibilityLabel="dispatch-jobs">
-          <Each of={dispatchJobs()} key={job => job.jobId}>
+          <List<DispatchJob> viewport="parent" each={dispatchJobs()} keyExtractor={job => job.jobId}
+            estimatedItemSize={layout.touchTarget}>
             {(job, index) => <JobRow job={job()} first={index() === 0} />}
-          </Each>
+          </List>
         </InsetGroup>
       </If>
     </View>
@@ -458,6 +459,16 @@ function observerMenuItems(): DropdownMenuItem[] {
   return items;
 }
 
+function ObservedEvents() {
+  return (
+    <List<DispatchRow> viewport="parent" each={observedRows()} keyExtractor={row => row.id}
+      estimatedItemSize={layout.touchTarget} contentStyle={{ gap: space.md }}
+      empty={<Text style={textStyle("caption")}>{tr("deviceJobs.noEvents")}</Text>}>
+      {row => <ObservedEventRow row={row()} />}
+    </List>
+  );
+}
+
 function JobLog() {
   const phone = () => compactLayout();
   return (
@@ -496,7 +507,7 @@ function JobLog() {
             label={tr("deviceJobs.syncResult")}
             variant="secondary"
             size={phone() ? "md" : "sm"}
-            style={phone() ? { height: layout.touchTarget, minHeight: layout.touchTarget } : undefined}
+            style={phone() ? { minHeight: layout.touchTarget } : undefined}
             accessibilityLabel="dispatch-observe-sync"
             onPress={() => void syncObservedResult()}
           />
@@ -536,7 +547,7 @@ function JobLog() {
                 label={tr("prompt.allowOnce")}
                 variant="primary"
                 size={phone() ? "md" : "sm"}
-                style={phone() ? { height: layout.touchTarget, minHeight: layout.touchTarget } : undefined}
+                style={phone() ? { minHeight: layout.touchTarget } : undefined}
                 accessibilityLabel={`dispatch-permission-once-${request().requestId}`}
                 onPress={() => void answerObservedPermission(request().requestId, "once")}
               />
@@ -544,7 +555,7 @@ function JobLog() {
                 label={tr("prompt.always")}
                 variant="secondary"
                 size={phone() ? "md" : "sm"}
-                style={phone() ? { height: layout.touchTarget, minHeight: layout.touchTarget } : undefined}
+                style={phone() ? { minHeight: layout.touchTarget } : undefined}
                 accessibilityLabel={`dispatch-permission-always-${request().requestId}`}
                 onPress={() => void answerObservedPermission(request().requestId, "always")}
               />
@@ -552,7 +563,7 @@ function JobLog() {
                 label={tr("prompt.deny")}
                 variant="ghost"
                 size={phone() ? "md" : "sm"}
-                style={phone() ? { height: layout.touchTarget, minHeight: layout.touchTarget } : undefined}
+                style={phone() ? { minHeight: layout.touchTarget } : undefined}
                 accessibilityLabel={`dispatch-permission-reject-${request().requestId}`}
                 onPress={() => void answerObservedPermission(request().requestId, "reject")}
               />
@@ -570,29 +581,12 @@ function JobLog() {
           paddingVertical: space.md,
         }}
       >
-        <If
-          when={phone()}
-          else={
-            <Scroll smoothWheel style={{ maxHeight: 320, minHeight: 0 }}>
-              <View style={{ gap: space.md }}>
-                <If when={observedRows().length === 0}>
-                  <Text style={textStyle("caption")}>{tr("deviceJobs.noEvents")}</Text>
-                </If>
-                <Each of={observedRows()} key={row => row.id}>
-                  {row => <ObservedEventRow row={row()} />}
-                </Each>
-              </View>
-            </Scroll>
-          }
-        >
-          <View style={{ gap: space.md }}>
-            <If when={observedRows().length === 0}>
-              <Text style={textStyle("caption")}>{tr("deviceJobs.noEvents")}</Text>
-            </If>
-            <Each of={observedRows()} key={row => row.id}>
-              {row => <ObservedEventRow row={row()} />}
-            </Each>
-          </View>
+        <If when={phone()} else={
+          <Scroll smoothWheel style={{ maxHeight: 320, minHeight: 0 }}>
+            <ObservedEvents />
+          </Scroll>
+        }>
+          <ObservedEvents />
         </If>
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
@@ -612,7 +606,7 @@ function JobLog() {
           variant="primary"
           size="sm"
           disabled={observedBusy() || !observedDraft().trim()}
-          style={phone() ? { height: layout.touchTarget, minHeight: layout.touchTarget } : undefined}
+          style={phone() ? { minHeight: layout.touchTarget } : undefined}
           accessibilityLabel="dispatch-observe-send"
           onPress={() => void sendToObservedJob()}
         />

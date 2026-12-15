@@ -1,4 +1,4 @@
-import { computed, Image, Text, context, type ImageProps, type JSX, type StyleProp, type TextStyle, type ViewStyle } from "nsh";
+import { computed, fontScale, Image, pixelRatio, Text, context, type ImageProps, type JSX, type StyleProp, type TextStyle, type ViewStyle } from "nsh";
 import { iconSource, type LibraryIconName } from "./iconArtwork";
 
 export interface UiAppearance {
@@ -50,6 +50,15 @@ export function sizeToken(name: string, appearance = useAppearance()): number {
 }
 
 export const space = (step: number) => sizeToken(`space.${step}`);
+
+/**
+ * For slots that need a numerical height (native editors, tab indicators).
+ * NSH applies the OS text multiplier to type, but not to layout dimensions.
+ * Round the slot out to a device pixel. Keep the text's lineHeight unscaled.
+ */
+export function lineBoxHeight(lineHeight: number, scale = fontScale(), density = pixelRatio()): number {
+  return Math.ceil(lineHeight * scale * density) / density;
+}
 
 export function textRecipe(role: string, leading = `${role}.lineHeight`): TextStyle {
   const { fontFamily, scaleText } = useAppearance();
