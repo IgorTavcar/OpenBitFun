@@ -478,3 +478,69 @@ test("live AgentSpawn card transitions from Spawning -> Running -> Done -> Faile
   });
   await app.waitFor("Failed");
 });
+
+for (const parentToolCallId of ["provider-42", "external-live-brand-worker"]) {
+  test(`ACP child failure settles the provider card through link ${parentToolCallId}`, async () => {
+    resetSubagentLinkStore();
+    const backend = createBackend();
+    const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+    await openSession(app, "NSH skeleton");
+    const turn = { sessionId: "session-1", turnId: "live-brand" };
+    await app.host.send("openbitfun.event", {
+      event: "agentic://dialog-turn-started", payload: { ...turn, userInput: "Start worker" },
+    });
+    await app.host.send("openbitfun.event", {
+      event: "agentic://tool-event",
+      payload: { ...turn, roundId: "round-1", toolEvent: {
+        event_type: "Started", tool_id: "provider-42", tool_name: "AgentSpawn",
+        params: { agent_id: "worker", agent_type: "acp:codex", prompt: "Ask Claude Code" },
+      } },
+    });
+    const card = "label:subagent-card-provider-42";
+    await app.waitFor(card);
+    await app.host.send("openbitfun.event", {
+      event: "agentic://subagent-session-linked",
+      payload: { sessionId: "child", parentSessionId: turn.sessionId, parentDialogTurnId: turn.turnId,
+        parentToolCallId, agentType: "acp:codex" },
+    });
+    const child = { sessionId: "child", turnId: "child-t" };
+    await app.host.send("openbitfun.event", {
+      event: "agentic://tool-event",
+      payload: { ...turn, roundId: "round-1", toolEvent: {
+        event_type: "Completed", tool_id: "provider-42", tool_name: "AgentSpawn",
+        result: { agent_id: "worker", bg_task_id: "worker_bg1", status: "started" },
+      } },
+    });
+    await app.host.send("openbitfun.event", { event: "agentic://dialog-turn-started", payload: child });
+    await app.waitFor(card + " >> text:Running");
+    await app.host.send("openbitfun.event", {
+      event: "agentic://dialog-turn-failed", payload: { ...child, error: "Rate limited" },
+    });
+    await app.waitFor(card + " >> text:Failed");
+  });
+}
+
+test("saved ACP cards resolve the same worker alias separately for each parent turn", async () => {
+  resetSubagentLinkStore();
+  const backend = createBackend();
+  const turns = ["first", "second"];
+  withTurns(backend, { "session-1": turns.map(turnId => ({
+    turnId, userMessage: { id: "u-" + turnId, content: "Ask the worker" },
+    modelRounds: [{ toolItems: [{
+      id: "provider-" + turnId, toolName: "AgentSpawn", status: "completed",
+      toolCall: { input: { arguments: { agent_id: "worker", agent_type: "acp:codex", prompt: "Check changes" } } },
+      toolResult: { result: { status: "started", agent_id: "worker" }, success: true },
+    }] }],
+  })) }, { "session-1": {
+    rootSessionId: "session-1",
+    entries: turns.map(turnId => ({
+      sessionId: "child-" + turnId, parentSessionId: "session-1", agentId: "worker",
+      parentToolCallId: `external-${turnId}-worker`, agentType: "acp:codex",
+      status: "completed", unreadCompletion: turnId === "first" ? "error" : "success",
+    })),
+  } });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  await app.waitFor("label:subagent-card-provider-first >> text:Failed");
+  expect(app.shows("label:subagent-card-provider-second >> text:Done")).toBe(true);
+});

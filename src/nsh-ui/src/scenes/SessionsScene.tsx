@@ -3830,6 +3830,7 @@ function TranscriptItemView(props: {
         {item => (
           <SubagentCardGrid
             calls={item().calls}
+            turnId={props.turnId ?? props.turn?.turnId}
             groupKey={`${prefix()}${item().key}`}
             sessionKey={props.sessionKey ?? null}
             pane={pane}

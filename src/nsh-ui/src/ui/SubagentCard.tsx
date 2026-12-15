@@ -24,6 +24,7 @@ import { acpClientLabelOnDevice } from "../agentModeStore";
 import { contentWidth } from "../contentWidthStore";
 import { formatDuration, type ToolCallView } from "../format";
 import { tr } from "../i18n";
+import { isAcpAgentType } from "../shared/acpIdentity";
 import {
   activeSessionDevice,
   activeSessionId,
@@ -132,6 +133,7 @@ function resolveSubagentCardModel(
   parentSessionKey: string | null,
   deviceId: string,
   live: boolean,
+  turnId?: string,
 ): ResolvedSubagentCardModel {
   const rawInput = toolInputRecord(call.input);
   const result = asRecord(call.result);
@@ -146,17 +148,24 @@ function resolveSubagentCardModel(
   const agentId = firstString(input, ["agent_id", "agentId"]) || firstString(result, ["agent_id", "agentId"]);
   const followupAgentId = isFollowup ? agentId : "";
 
-  const liveLink = linkedSubagentForTool(parentSessionKey, toolCallId);
+  const inputType = firstString(input, ["agent_type", "agentType", "subagent_type", "subagentType"]);
   const directSessionId =
     call.subagentSessionId?.trim() ||
     firstString(result, ["session_id", "sessionId", "subagent_session_id", "subagentSessionId"]) ||
     firstString(input, ["session_id", "sessionId"]);
+  // ACP providers assign their own tool id. The coordinator's MCP link is
+  // scoped to the parent turn, so a reused worker alias cannot match another turn.
+  const externalId = normalized === "agentspawn" && turnId && agentId && isAcpAgentType(inputType)
+    ? `external-${turnId}-${agentId}`
+    : undefined;
+  const liveLink = linkedSubagentForTool(parentSessionKey, toolCallId)
+    ?? (!directSessionId ? linkedSubagentForTool(parentSessionKey, externalId) : null);
   const lineage = lineageEntryForSubagent(
     parentSessionKey,
     toolCallId,
     liveLink?.childSessionId || directSessionId,
     followupAgentId,
-  );
+  ) ?? (!directSessionId && externalId ? lineageEntryForSubagent(parentSessionKey, externalId) : null);
   const linkedSessionId = liveLink?.childSessionId || lineage?.sessionId || directSessionId || "";
 
   const fallbackAlias =
@@ -166,7 +175,6 @@ function resolveSubagentCardModel(
     call.name;
   const identitySeed = linkedSessionId || fallbackAlias;
   const avatarId = resolveSubagentAvatarId(identitySeed);
-  const inputType = firstString(input, ["agent_type", "agentType", "subagent_type", "subagentType"]);
   const acp = resolveAcpSubagent(inputType, liveLink?.agentType, lineage?.subagentType, lineage?.agentType);
   const name = acp
     ? acp.name || acpClientLabelOnDevice(acp.clientId, deviceId)
@@ -326,6 +334,7 @@ function AcpSubagentIcon(props: { productId?: string; detail?: boolean }) {
 
 function SubagentCardItem(props: {
   call: () => ToolCallView;
+  turnId?: string;
   index: number;
   cardId: string;
   parentSessionKey: string | null;
@@ -341,7 +350,7 @@ function SubagentCardItem(props: {
   const cardWidth = signal(0);
 
   const model = computed(() =>
-    resolveSubagentCardModel(props.call(), props.parentSessionKey, props.deviceId, props.live),
+    resolveSubagentCardModel(props.call(), props.parentSessionKey, props.deviceId, props.live, props.turnId),
   );
 
   const initialSeed = untracked(() => model().identitySeed);
@@ -808,6 +817,7 @@ function SubagentDetailDrawer(props: {
  */
 export function SubagentCardGrid(props: {
   calls: readonly ToolCallView[];
+  turnId?: string;
   groupKey: string;
   sessionKey: string | null;
   pane?: 0 | 1;
@@ -896,7 +906,7 @@ export function SubagentCardGrid(props: {
   const inspectedModel = computed(() => {
     const entry = inspectedEntry();
     if (!entry) return null;
-    return resolveSubagentCardModel(entry.call, props.sessionKey, resolvedDeviceId(), Boolean(props.live));
+    return resolveSubagentCardModel(entry.call, props.sessionKey, resolvedDeviceId(), Boolean(props.live), props.turnId);
   });
 
   const handleLayout = (event: { bounds: Bounds }) => {
@@ -911,7 +921,7 @@ export function SubagentCardGrid(props: {
     if (!splitPaneOpen() || pane !== 0) return false;
     const secondary = secondarySessionId();
     if (!secondary) return false;
-    const model = resolveSubagentCardModel(call, props.sessionKey, resolvedDeviceId(), Boolean(props.live));
+    const model = resolveSubagentCardModel(call, props.sessionKey, resolvedDeviceId(), Boolean(props.live), props.turnId);
     return Boolean(model.linkedSessionId && model.linkedSessionId === secondary);
   };
 
@@ -942,6 +952,7 @@ export function SubagentCardGrid(props: {
                 <View style={{ flex: 1, flexBasis: 0, minWidth: 0 }}>
                   <SubagentCardItem
                     call={() => entry().call}
+                    turnId={props.turnId}
                     index={entry().index}
                     cardId={entry().cardId}
                     parentSessionKey={props.sessionKey}
