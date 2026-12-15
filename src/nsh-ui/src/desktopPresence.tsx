@@ -267,10 +267,10 @@ let petWindowKey = "";
 let lastPetBounds: { x: number; y: number; width: number; height: number } | null = null;
 let lastPetSize: { width: number; height: number } | null = null;
 
-function petWindowSize(bubbleCount: number): { width: number; height: number } {
+function petWindowSize(bubbles: readonly PetSessionBubble[]): { width: number; height: number } {
   const side = petHeight() + space.sm * 2;
-  if (bubbleCount <= 0) return { width: side, height: side };
-  const bubblesHeight = petBubbleViewportHeight(bubbleCount) + space.sm * 2;
+  if (bubbles.length === 0) return { width: side, height: side };
+  const bubblesHeight = petBubbleViewportHeight(bubbles) + space.sm * 2;
   return {
     width: PET_BUBBLE_MAX_WIDTH + PET_BUBBLE_GAP + side,
     height: Math.max(side, bubblesHeight),
@@ -319,13 +319,13 @@ function closePetWindow(): void {
 function reconcilePet(actions: DesktopPresenceActions): void {
   const pet = selectedPet();
   const show = companionEnabled() === true && pet !== null && !petHiddenForRun();
-  const bubbleCount = petSessionBubbles().length;
+  const bubbles = petSessionBubbles();
   if (!show || !pet) {
     closePetWindow();
     releasePetSheets();
     return;
   }
-  const size = petWindowSize(bubbleCount);
+  const size = petWindowSize(bubbles);
   const key = pet.spritesheetPath;
   if (petWindow && petWindowKey === key) {
     resizePetWindowAnchored(petWindow, size);

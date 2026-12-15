@@ -7,7 +7,7 @@
 // Everything it shows comes from `companionStore.ts`; colors come only from
 // the palette (the selection ring), the pet itself is its artwork.
 
-import { cleanup, effect, Image, platform, Scroll, signal, Text, untracked, View, type ScrollRef, type WheelEvent } from "nsh";
+import { cleanup, computed, effect, Image, platform, Scroll, signal, Text, untracked, View, type ScrollRef, type WheelEvent } from "nsh";
 import { Menu } from "nsh/desktop";
 import {
   companionBusy,
@@ -37,7 +37,7 @@ import {
   type PetSessionBubble,
 } from "../companionStore";
 import { tr } from "../i18n";
-import { compactLayout, palette, radii, space, textLineHeight, textSize, textStyle, touchSlop } from "../theme";
+import { compactLayout, palette, radii, space, textLineHeight, textStyle, touchSlop } from "../theme";
 import { StateMark, stateBorderColor, stateColor, stateWord, type MarkState } from "./fleet";
 import { Icon } from "./icons";
 import { pressTransition, tactileActiveStyle } from "./motion";
@@ -50,20 +50,30 @@ export const PET_BUBBLE_HEIGHT = space.x3l + space.xs;
 export const PET_BUBBLE_GAP = space.sm;
 export const PET_BUBBLE_LIST_GAP = space.chip;
 export const PET_BUBBLE_STRIDE = PET_BUBBLE_HEIGHT + PET_BUBBLE_LIST_GAP;
-export const PET_BUBBLE_VIEWPORT_MAX_HEIGHT =
-  MAX_PET_BUBBLES * PET_BUBBLE_HEIGHT +
-  Math.max(0, MAX_PET_BUBBLES - 1) * PET_BUBBLE_LIST_GAP;
+const PET_BUBBLE_BORDER = 1;
 
-/** Visible viewport height for `count` session bubbles, capped at `MAX_PET_BUBBLES` visible rows. */
-export function petBubbleViewportHeight(count: number): number {
-  const visible = Math.min(Math.max(0, count), MAX_PET_BUBBLES);
-  if (visible <= 0) return 0;
-  return visible * PET_BUBBLE_HEIGHT + (visible - 1) * PET_BUBBLE_LIST_GAP;
+const titleLineHeight = () => textLineHeight(12, 1.35);
+const promptLineHeight = () => textLineHeight(11, 1.35);
+
+function petBubbleHeight(bubble: PetSessionBubble): number {
+  if (bubble.state !== "needs_you") return PET_BUBBLE_HEIGHT;
+  return Math.max(titleLineHeight(), space.lg) + space.hair + promptLineHeight() + (space.chip + PET_BUBBLE_BORDER) * 2;
 }
 
-function petBubbleMaxScrollY(count: number): number {
-  if (count <= MAX_PET_BUBBLES) return 0;
-  return (count - MAX_PET_BUBBLES) * PET_BUBBLE_STRIDE;
+/** The highest-priority rows are first. Size both the viewport and native window to fit them. */
+export function petBubbleViewportHeight(bubbles: readonly PetSessionBubble[]): number {
+  const visible = Math.min(bubbles.length, MAX_PET_BUBBLES);
+  let height = Math.max(0, visible - 1) * PET_BUBBLE_LIST_GAP;
+  for (let i = 0; i < visible; i++) height += petBubbleHeight(bubbles[i]);
+  return height;
+}
+
+function petBubbleMaxScrollY(bubbles: readonly PetSessionBubble[]): number {
+  let overflow = 0;
+  for (let i = MAX_PET_BUBBLES; i < bubbles.length; i++) {
+    overflow += petBubbleHeight(bubbles[i]) + PET_BUBBLE_LIST_GAP;
+  }
+  return overflow;
 }
 
 /** Petdex cells are 192 × 208; a sheet whose size is unknown yet uses that shape. */
@@ -216,6 +226,13 @@ export interface PetWindowContentProps {
   onSettings: () => void;
 }
 
+function petPromptText(bubble: PetSessionBubble): string {
+  if (!bubble.prompt) return stateWord("needs_you");
+  const label = bubble.prompt.kind === "permission" ? tr("pet.bubble.permission") : tr("pet.bubble.question");
+  const detail = bubble.prompt.detail?.trim().replace(/\s+/g, " ");
+  return detail && detail !== bubble.title ? `${label} · ${detail}` : label;
+}
+
 function PetSessionBubbleCard(props: {
   bubble: PetSessionBubble;
   onOpenSession?: (bubble: PetSessionBubble) => void;
@@ -225,7 +242,7 @@ function PetSessionBubbleCard(props: {
   const openTarget = () => {
     if (props.onOpenSession) props.onOpenSession(b());
   };
-  const titleLineHeight = () => textLineHeight(12, 1.35);
+  const waiting = () => b().state === "needs_you";
   const isWindows = platform.os === "windows";
   return (
     <View
@@ -257,14 +274,14 @@ function PetSessionBubbleCard(props: {
       style={{
         boxSizing: "border-box",
         maxWidth: PET_BUBBLE_MAX_WIDTH,
-        height: PET_BUBBLE_HEIGHT,
+        height: petBubbleHeight(b()),
         flexShrink: 0,
         flexDirection: "row",
         alignItems: "stretch",
         borderRadius: radii.md,
         borderCurve: "continuous",
         overflow: "hidden",
-        borderWidth: 1,
+        borderWidth: PET_BUBBLE_BORDER,
         borderColor: stateBorderColor(b().state),
         backgroundColor: palette().popoverBg,
         opacity: 0.88,
@@ -280,9 +297,8 @@ function PetSessionBubbleCard(props: {
           flexShrink: 1,
           minWidth: 0,
           height: "100%",
-          flexDirection: "row",
-          alignItems: "center",
-          gap: space.xs,
+          justifyContent: "center",
+          gap: space.hair,
           paddingLeft: space.sm,
           paddingRight: space.xs,
           paddingVertical: space.chip,
@@ -290,25 +306,42 @@ function PetSessionBubbleCard(props: {
           ...pressTransition(120),
         }}
       >
-        <Text
-          testID={`pet-bubble-title-${targetId()}`}
-          style={{
-            ...textStyle("caption", { color: palette().text }),
-            fontSize: textSize(12),
-            fontWeight: "500",
-            lineHeight: titleLineHeight(),
-            flexShrink: 1,
-            minWidth: 0,
-            numberOfLines: 1,
-            textOverflow: "ellipsis",
-          }}
-        >
-          {b().title}
-        </Text>
-        <StateMark
-          testID={`pet-bubble-indicator-${targetId()}`}
-          state={b().state}
-        />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+          <Text
+            testID={`pet-bubble-title-${targetId()}`}
+            style={{
+              ...textStyle("caption", { color: palette().text }),
+              fontWeight: "500",
+              lineHeight: titleLineHeight(),
+              flexShrink: 1,
+              minWidth: 0,
+              flexGrow: 1,
+              numberOfLines: 1,
+              textOverflow: "ellipsis",
+            }}
+          >
+            {b().title}
+          </Text>
+          <StateMark
+            testID={`pet-bubble-indicator-${targetId()}`}
+            state={b().state}
+          />
+        </View>
+        <If when={waiting()}>
+          <Text
+            testID={`pet-bubble-prompt-${targetId()}`}
+            style={{
+              ...textStyle("micro", { color: stateColor("needs_you") }),
+              fontWeight: "500",
+              lineHeight: promptLineHeight(),
+              marginRight: space.xs,
+              numberOfLines: 1,
+              textOverflow: "ellipsis",
+            }}
+          >
+            {petPromptText(b())}
+          </Text>
+        </If>
       </View>
     </View>
   );
@@ -325,8 +358,9 @@ function PetSessionBubbleCard(props: {
  */
 export function PetWindowContent(props: PetWindowContentProps) {
   const bubbles = () => petSessionBubbles();
+  const maxScrollY = computed(() => petBubbleMaxScrollY(bubbles()));
   const isWindows = platform.os === "windows";
-  // Match one wheel notch to one bubble stride: Windows sends 3 lines per notch,
+  // Use a compact row as the wheel step. Windows sends 3 lines per notch,
   // macOS and Linux send 1 line per notch; precision trackpads bypass this.
   const wheelLineHeight = isWindows ? Math.round(PET_BUBBLE_STRIDE / 3) : PET_BUBBLE_STRIDE;
   const scrollRef = signal<ScrollRef | null>(null);
@@ -343,7 +377,7 @@ export function PetWindowContent(props: PetWindowContentProps) {
       untracked(() => scrollRef.set(null));
       return;
     }
-    const maxY = petBubbleMaxScrollY(count);
+    const maxY = maxScrollY();
     const currentY = untracked(() => scrollOffsetY());
     // Let NSH's ScrollContent clamping + `<Each>` resize-anchor `ScrollBy` pull the
     // viewport back to `maxY`; issuing a synchronous `scrollTo` in the same commit
@@ -361,7 +395,7 @@ export function PetWindowContent(props: PetWindowContentProps) {
     if (!node) return;
     const dy = event.delta.y;
     if (!Number.isFinite(dy) || dy === 0) return;
-    const maxY = petBubbleMaxScrollY(count);
+    const maxY = maxScrollY();
     const step = event.deltaMode === "lines" ? dy * wheelLineHeight : dy;
     const now = Date.now();
     const base = now - petWheelAt < 250 ? petWheelTargetY : scrollOffsetY();
@@ -401,7 +435,7 @@ export function PetWindowContent(props: PetWindowContentProps) {
           }}
           style={{
             width: PET_BUBBLE_MAX_WIDTH,
-            height: petBubbleViewportHeight(bubbles().length),
+            height: petBubbleViewportHeight(bubbles()),
             minHeight: 0,
             flexShrink: 0,
           }}

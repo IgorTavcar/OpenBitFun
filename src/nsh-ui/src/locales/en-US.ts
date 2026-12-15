@@ -4978,6 +4978,8 @@ export const enUSMessages = {
   "pet.character": "Character",
   "pet.characterBody": "Built-in characters and packs imported from petdex.dev.",
   "pet.import": "Import .zip…",
+  "pet.bubble.permission": "Awaiting approval",
+  "pet.bubble.question": "Awaiting answer",
   "pet.bubble.markRead": "Mark as read",
   "pet.bubble.markAllRead": "Mark all as read",
   // end wave22-p3 desktop presence

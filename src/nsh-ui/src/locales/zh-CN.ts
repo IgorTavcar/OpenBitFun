@@ -4977,6 +4977,8 @@ export const zhCNMessages: Record<MessageKey, string> = {
   "pet.character": "形象",
   "pet.characterBody": "内置形象和从 petdex.dev 导入的角色包。",
   "pet.import": "导入 .zip…",
+  "pet.bubble.permission": "等待授权",
+  "pet.bubble.question": "等待回答",
   "pet.bubble.markRead": "标记已读",
   "pet.bubble.markAllRead": "标记全部已读",
   // end wave22-p3 desktop presence

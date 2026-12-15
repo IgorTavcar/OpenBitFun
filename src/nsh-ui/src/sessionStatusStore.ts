@@ -33,8 +33,14 @@ import {
 
 export type SessionStatusKind = "running" | "approval" | "queued" | "unread" | "failed";
 
+export interface SessionPromptSummary {
+  kind: "permission" | "question";
+  detail?: string;
+}
+
 export interface SessionStatusMark {
   kind: SessionStatusKind;
+  prompt?: SessionPromptSummary;
   label: string;
 }
 
@@ -411,34 +417,37 @@ export function forgetSessionStatus(sessionId: string, deviceId?: string): void 
 let cachedApprovalPermsRef: ReturnType<typeof pendingPermissions> | null = null;
 let cachedApprovalQuestionsRef: ReturnType<typeof questionPrompts> | null = null;
 let cachedApprovalActive = false;
-let cachedApprovalKeys = new Set<string>();
+let cachedSessionPrompts = new Map<string, SessionPromptSummary>();
 
-function getApprovalSessionKeys(
+function getSessionPrompts(
   perms: ReturnType<typeof pendingPermissions>,
   questions: ReturnType<typeof questionPrompts>,
   active: boolean,
-): Set<string> {
+): ReadonlyMap<string, SessionPromptSummary> {
   if (
     perms === cachedApprovalPermsRef &&
     questions === cachedApprovalQuestionsRef &&
     active === cachedApprovalActive
   ) {
-    return cachedApprovalKeys;
+    return cachedSessionPrompts;
   }
-  const keys = new Set<string>();
+  const prompts = new Map<string, SessionPromptSummary>();
   for (const request of perms) {
     if (!request.sessionId) continue;
-    keys.add(`${active ? request.deviceId : ""}/${request.sessionId}`);
+    const key = sessionKey(request.sessionId, active ? request.deviceId : "");
+    if (!prompts.has(key)) prompts.set(key, { kind: "permission", detail: request.action });
   }
   for (const prompt of questions) {
     if (!prompt.sessionId) continue;
-    keys.add(`${active ? prompt.deviceId : ""}/${prompt.sessionId}`);
+    const key = sessionKey(prompt.sessionId, active ? prompt.deviceId : "");
+    const first = prompt.questions[0];
+    if (!prompts.has(key)) prompts.set(key, { kind: "question", detail: first?.question || first?.header });
   }
   cachedApprovalPermsRef = perms;
   cachedApprovalQuestionsRef = questions;
   cachedApprovalActive = active;
-  cachedApprovalKeys = keys;
-  return keys;
+  cachedSessionPrompts = prompts;
+  return prompts;
 }
 
 /** O(1) index of the active workspace's session rows by `"<deviceId>/<sessionId>"`, cached by array identity to avoid a module-init cycle with `state.ts`. */
@@ -481,14 +490,14 @@ type StatusOfSessionFn = (
  * Reads the underlying signals directly (rather than caching a lazily-created
  * `computed` that would bind to and be disposed with the first mounted scene,
  * or creating a top-level `computed` that would hit a module-init cycle with
- * `state.ts`). Heavy indexes (`approvalSessionKeys`, `fleetOwnerBySession`,
+ * `state.ts`). Heavy indexes (`getSessionPrompts`, `fleetOwnerBySession`,
  * `getSessionRowsByKey`) are already memoized in O(1).
  */
 export function statusOfSession(): StatusOfSessionFn {
   // Reading these subscribes the caller's reactive scope to any status change.
   const running = runningTurns();
   const active = fleetActive();
-  const approvals = getApprovalSessionKeys(pendingPermissions(), questionPrompts(), active);
+  const prompts = getSessionPrompts(pendingPermissions(), questionPrompts(), active);
   const queued = queuedCounts();
   const failed = failedAt();
   const acknowledged = acknowledgedAt();
@@ -508,7 +517,8 @@ export function statusOfSession(): StatusOfSessionFn {
           : (owners.get(sessionId) ?? ctx);
     const key = `${device}/${sessionId}`;
 
-    if (approvals.has(key)) return { kind: "approval", label: tr("chat.status.approval") };
+    const prompt = prompts.get(key);
+    if (prompt) return { kind: "approval", label: tr("chat.status.approval"), prompt };
     if (running[key] || (!active && running[sessionKey(sessionId, "")])) {
       return { kind: "running", label: tr("chat.status.running") };
     }

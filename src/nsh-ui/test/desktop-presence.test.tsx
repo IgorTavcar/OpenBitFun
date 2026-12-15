@@ -11,7 +11,6 @@ import {
   PET_BUBBLE_HEIGHT,
   PET_BUBBLE_MAX_WIDTH,
   PET_BUBBLE_STRIDE,
-  PET_BUBBLE_VIEWPORT_MAX_HEIGHT,
 } from "../src/ui/companion";
 import { stateBorderColorToken } from "../src/ui/fleet";
 import { createBackend, fleetDeviceRow, fleetObpHost, fleetSessionRow, type Backend } from "./support";
@@ -268,6 +267,49 @@ test("the pet window follows the fleet's attention and a press shows the main wi
   await app.waitUntil(() => posts.some(post => post.action === "showMain"));
 });
 
+test("pet bubbles show the pending action, keep the session target, and shrink after a reply", async () => {
+  const state = freshState(true);
+  const { host, posts } = presenceHost(state);
+  const source = { deviceId: "dev-b", workspaceId: "ws-b", sessionId: "checks" };
+  const approval = {
+    itemId: "p1", kind: "permission", source, title: "Run checks", detail: "Execute command",
+    prompt: { kind: "permission", toolName: "Bash" },
+  };
+  const question = {
+    itemId: "q1", kind: "question", source: { ...source, sessionId: "login" }, title: "Login",
+    detail: "Which provider\nshould we use for the login page?",
+  };
+  const other = { itemId: "p2", kind: "unknown", source: { ...source, sessionId: "other" }, title: "Other" };
+  state.attention = { revision: 1, groups: [{ id: "needs_you", items: [approval, question, other] }], badge: 3 };
+  const app = await open(PRESENCE, { ...DESKTOP, host: { handlers: host.handlers } });
+  await app.waitFor("text:Awaiting approval · Bash");
+  await app.waitFor("text:Awaiting answer · Which provider should we use for the login page?");
+  expect(app.shows("text:Run checks")).toBe(true);
+  expect(app.shows("text:Login")).toBe(true);
+  for (const id of ["login", "checks"]) {
+    expect(app.layout(`id:pet-bubble-${id}`)!.height).toBeGreaterThan(PET_BUBBLE_HEIGHT);
+    expect(app.layout(`id:pet-bubble-prompt-${id}`)!.clipped).toBe(false);
+    expect(app.layout(`id:pet-bubble-${id}`)!.width).toBeLessThanOrEqual(PET_BUBBLE_MAX_WIDTH);
+  }
+  await app.press("id:pet-bubble-checks");
+  await app.waitUntil(() => posts.some(post => post.action === "openSession"));
+  expect(posts.find(post => post.action === "openSession")?.target).toMatchObject(source);
+
+  // The third, untyped request still needs a full second line when scrolled into view.
+  expect(app.layout("id:pet-bubble-other")!.clipped).toBe(true);
+  await app.scroll("id:pet-session-bubbles", PET_BUBBLE_STRIDE * 2);
+  await app.waitUntil(() => app.layout("id:pet-bubble-other")?.clipped === false);
+  expect(app.shows("id:pet-bubble-other >> text:Needs you")).toBe(true);
+
+  const done = { itemId: "result", kind: "done", source, title: "Run checks", unread: true };
+  state.attention = { revision: 2, groups: [{ id: "needs_you", items: [question] }, { id: "done", items: [done] }], badge: 1 };
+  await app.host.send("openbitfun.obpFrames", [eventFrame("fleet://attention-changed", { revision: 2 })]);
+  await app.waitUntil(() => !app.shows("id:pet-bubble-prompt-checks"));
+  expect(app.layout("id:pet-bubble-checks")!.height).toBe(PET_BUBBLE_HEIGHT);
+  expect(app.layout("id:pet-bubble-checks")!.clipped).toBe(false);
+  expect(app.shows("id:pet-bubble-prompt-login")).toBe(true);
+});
+
 test("turning the pet off elsewhere closes its window", async () => {
   const state = freshState(true);
   const { host, posts } = presenceHost(state);
@@ -391,6 +433,26 @@ function nativeHost(state: PresenceState) {
     },
   };
 }
+
+test("local pet bubbles follow live permission and question events without fleet attention", async () => {
+  const wire = nativeHost(freshState(true));
+  const app = await open("./fixtures/nativeApp.tsx", { ...DESKTOP, host: { handlers: wire.handlers } });
+  await app.waitFor("id:pet-bubble-session-2");
+  const sessionId = "session-2";
+  await app.host.send("openbitfun.wireEvents", JSON.stringify([{
+    seq: 1, event: "permission://event",
+    payload: { event: "asked", request: { requestId: "p1", sessionId, action: "write_file" } },
+  }]));
+  await app.waitFor("text:Awaiting approval · write_file");
+  await app.host.send("openbitfun.wireEvents", JSON.stringify([
+    { seq: 2, event: "permission://event", payload: { event: "replied", requestId: "p1" } },
+    { seq: 3, event: "backend-event-toolawaitinguserinput", payload: {
+      session_id: sessionId, tool_id: "q1", questions: { questions: [{ question: "Which theme?" }] },
+    } },
+  ]));
+  await app.waitFor("text:Awaiting answer · Which theme?");
+  expect(app.shows("text:Awaiting approval · write_file")).toBe(false);
+});
 
 test("the native desktop announces the pet operations, answers them, and Settings › Pet writes this device's settings", async () => {
   const state = freshState(true);
@@ -544,7 +606,8 @@ test("the pet displays at most two session bubbles at once, scrolls to reveal mo
   // No visible scrollbar beside the bubbles even when > 2 sessions make the list scrollable.
   expect(app.shows("label:pet-session-bubbles-scrollbar")).toBe(false);
   // Viewport height is capped to 2 bubbles even when 5 sessions are eligible.
-  expect(listLayout!.height).toBe(PET_BUBBLE_VIEWPORT_MAX_HEIGHT);
+  const compactHeight = PET_BUBBLE_HEIGHT + PET_BUBBLE_STRIDE;
+  expect(listLayout!.height).toBe(compactHeight);
   expect(bubbleLayout!.clipped).toBe(false);
   expect(longBubbleLayout!.clipped).toBe(false);
   expect(thirdBubbleInitial!.clipped).toBe(true);
@@ -573,7 +636,7 @@ test("the pet displays at most two session bubbles at once, scrolls to reveal mo
   expect(hoveredCardStyle?.opacity).toBe(1);
   // Pet window stays compact (sized for at most 2 visible bubbles, not all 4).
   const petWinBounds = app.window("openbitfun-pet").state()?.bounds;
-  expect(petWinBounds?.size.height).toBeLessThanOrEqual(Math.max(petLayout!.height, PET_BUBBLE_VIEWPORT_MAX_HEIGHT) + 20);
+  expect(petWinBounds?.size.height).toBeLessThanOrEqual(Math.max(petLayout!.height, compactHeight) + 20);
 
   // Scrolling reveals the 3rd, 4th, and 5th sessions, which can be clicked to open.
   await app.scroll("id:pet-session-bubbles", PET_BUBBLE_STRIDE * 3);

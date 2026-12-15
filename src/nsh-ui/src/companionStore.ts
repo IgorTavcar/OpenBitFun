@@ -25,7 +25,7 @@ import { entryDeviceId, fleetActive, invokeCommand, windowShellId } from "./brid
 import { fleetDevices, fleetSessionRow, fleetTotals } from "./fleetStore";
 import { tr } from "./i18n";
 // `sessionStatusStore` must load before `notificationStore`/`state` (`permissionStore` ↔ `state` ↔ `sessionStatusStore` init order).
-import { acknowledgedAt, markSessionSeen, statusOfSession } from "./sessionStatusStore";
+import { acknowledgedAt, markSessionSeen, statusOfSession, type SessionPromptSummary } from "./sessionStatusStore";
 import { markSessionNotificationsRead } from "./notificationStore";
 import { deviceContext, isSessionArchived, runningTurns, sessionKey, sessionLastActivityMs, sessions } from "./state";
 import { isDeviceOnThisMachine } from "./shared/deviceScope";
@@ -367,8 +367,17 @@ export interface PetSessionBubble {
   conversationId?: string;
   title: string;
   state: PetBubbleState;
+  prompt?: SessionPromptSummary;
   /** Latest known activity timestamp (ms) used for ordering and read-state checks. */
   activityMs: number;
+}
+
+function attentionPrompt(item: AttentionEntry): SessionPromptSummary | undefined {
+  const kind = item.prompt?.kind ?? item.kind;
+  const detail = item.detail?.trim() || item.prompt?.title;
+  if (kind === "permission") return { kind: "permission", detail: item.prompt?.toolName?.trim() || detail };
+  if (kind === "question") return { kind: "question", detail };
+  return undefined;
 }
 
 /** Whether a pet session bubble represents an unread result that can be marked read. */
@@ -528,6 +537,7 @@ export const petSessionBubbles = computed<PetSessionBubble[]>(() => {
     byKey.set(next.key, {
       ...existing,
       ...next,
+      prompt: existing.prompt ?? next.prompt,
       state,
       title,
       workspaceId,
@@ -570,6 +580,7 @@ export const petSessionBubbles = computed<PetSessionBubble[]>(() => {
         sessionId,
         conversationId,
         title: item.title?.trim() || tr("allSessions.untitled"),
+        prompt: state === "needs_you" ? attentionPrompt(item) : undefined,
         state,
         activityMs,
       });
@@ -633,6 +644,7 @@ export const petSessionBubbles = computed<PetSessionBubble[]>(() => {
       workspaceId: row.workspaceId,
       sessionId: row.sessionId,
       title: row.sessionName?.trim() || tr("allSessions.untitled"),
+      prompt: mark?.prompt,
       state,
       activityMs,
     });
