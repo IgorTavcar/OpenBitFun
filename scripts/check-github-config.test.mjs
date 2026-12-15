@@ -234,7 +234,7 @@ test('partial Desktop publication requires successful trusted producers and leav
   writeFileSync(path.join(root, 'release-upload-assets/OpenBitFun-Desktop-1.0.6-macos-arm64.dmg'), 'verified dmg bytes');
   writeFileSync(path.join(root, 'release-upload-assets/OpenBitFun-Desktop-1.0.6-macos-arm64.dmg.sig'), 'original signature');
   writeFileSync(path.join(root, 'state.json'), JSON.stringify({ assets: [{ name: 'OpenBitFun-Desktop-1.0.6-macos-arm64.dmg.sig' }] }));
-  const reuseSignature = 'set -euo pipefail\ndmgs=("$FIXTURE/OpenBitFun_1.0.6_aarch64.dmg")\n' + macStage.slice(
+  const reuseSignature = 'set -euo pipefail\ntarget=aarch64-apple-darwin\ndmgs=("$FIXTURE/OpenBitFun_1.0.6_aarch64.dmg")\n' + macStage.slice(
     macStage.indexOf('name="$(node --input-type=module'), macStage.indexOf('bash scripts/sign-release-assets.sh'),
   );
   result = execute(reuseSignature, macEnv);
@@ -994,10 +994,14 @@ test('nightly validates generated inputs and projected lockfiles before packagin
   const upload = steps.find((step) => step.uses?.startsWith('actions/upload-artifact@'));
   const verifyOutputs = steps.find((step) => step.name === 'Verify package outputs');
   // Every producer emits the native package its publishing caller collects.
-  assert.match(verifyOutputs?.run ?? '', /OpenBitFun-nsh_\*-linux\.tar\.gz/);
-  assert.match(verifyOutputs?.run ?? '', /OpenBitFun-nsh_\*-windows-installer\.exe/);
-  assert.match(verifyOutputs?.run ?? '', /OpenBitFun-nsh_\*\.app\.tar\.gz/);
-  assert.match(verifyOutputs?.run ?? '', /dmg\/\*\.dmg/);
+  const current = 'OpenBitFun-Desktop-*-${{ matrix.platform }}';
+  for (const ext of ['.tar.gz', '.app.tar.gz', '.dmg']) {
+    assert.ok(verifyOutputs.run.includes(current + ext), ext);
+  }
+  assert.match(verifyOutputs.run, /OpenBitFun-Desktop-\*-windows-x64\.exe/);
+  for (const pattern of ['*-windows-x64.exe', '*-linux-*.tar.gz', '*-macos-*.app.tar.gz', '*-macos-*.app.tar.gz.sig']) {
+    assert.ok(upload.with.path.includes(`OpenBitFun-Desktop-${pattern}`), pattern);
+  }
   assert.doesNotMatch(verifyOutputs?.run ?? '', /AppImage|openbitfun-installer\.exe|\.deb|\.rpm/);
   assert.equal(buildUiSteps[nshIndex]?.run, 'node scripts/ci/install-nsh.mjs');
   assert.ok(steps.every((step) => !String(step.run ?? '').includes('src/web-ui')),
@@ -1779,7 +1783,10 @@ test('Desktop releases publish a verified Inno Setup installer without the old W
   assert.match(smoke.run, /Start-Process -FilePath \$installer/);
   assert.match(smoke.run, /sign-windows\.ps1 -VerifyOnly/);
   assert.match(smoke.run, /smoke\.mjs --app \(Join-Path \$location 'openbitfun-desktop\.exe'\)/);
-  assert.match(upload.with.path, /OpenBitFun-nsh_\*-windows-installer\.exe/);
+  assert.match(installer.run, /node scripts\/release-assets\.mjs \$env:RELEASE_VERSION x86_64-pc-windows-msvc installer/);
+  assert.match(installer.run, /"WINDOWS_INSTALLER=\$installer" >> \$env:GITHUB_ENV/);
+  assert.match(smoke.run, /\$installer = \$env:WINDOWS_INSTALLER/);
+  assert.match(upload.with.path, /OpenBitFun-Desktop-\*-windows-x64\.exe/);
 
   const recovery = jobs['sign-windows-installer'];
   assert.deepEqual(recovery.needs, ['prepare', 'package']);
@@ -1790,8 +1797,8 @@ test('Desktop releases publish a verified Inno Setup installer without the old W
 
   const release = jobs['upload-release-assets'].steps;
   assert.doesNotMatch(JSON.stringify([...steps, ...release]), /-windows\.zip|Compress-Archive/);
-  assert.match(release.find((entry) => entry.name === 'Sign installer packages').run, /OpenBitFun-nsh_\*-windows-installer\.exe/);
-  assert.match(release.find((entry) => entry.name === 'Stage release assets').run, /windows-installer\.exe[^\n]*\n[^\n]+windows-installer\.exe\.sig/);
+  assert.match(recovery.steps[2].run, /scripts\/release-assets\.mjs .* x86_64-pc-windows-msvc installer/);
+  assert.doesNotMatch(JSON.stringify([...steps, ...release]), /OpenBitFun-nsh_/);
 });
 
 test('Mac verification recovery requires the exact failed trusted producer and unexpired checkpoint', async () => {
@@ -1857,8 +1864,8 @@ test('Mac ticket repair repacks both distributions and fails closed on unrelated
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bundle = path.join(root, 'target/x86_64-apple-darwin/release/bundle');
   const app = path.join(bundle, 'macos/OpenBitFun.app');
-  const updater = path.join(bundle, 'macos/OpenBitFun-nsh_1.0.6_x86_64.app.tar.gz');
-  const dmg = path.join(bundle, 'dmg/OpenBitFun_1.0.6_x64.dmg');
+  const updater = path.join(bundle, 'macos/OpenBitFun-Desktop-1.0.6-macos-x64.app.tar.gz');
+  const dmg = path.join(bundle, 'dmg/OpenBitFun-Desktop-1.0.6-macos-x64.dmg');
   mkdirSync(path.join(root, 'bin'));
   mkdirSync(path.join(root, 'scripts'));
   mkdirSync(path.join(app, 'Contents'), { recursive: true });
@@ -2109,9 +2116,9 @@ test('Desktop finalization publishes the native bridge and the Windows Installer
   assert.match(step('Collect updater assets').run, /--required-platforms darwin-aarch64-nsh,darwin-x86_64-nsh/);
   assert.doesNotMatch(JSON.stringify(job.steps), /prepare-windows-installer-asset|release-manual-assets|windows-installer-dir/);
   const sign = step('Sign installer packages').run;
-  for (const pattern of ["'*.dmg'", "'OpenBitFun-nsh_*-windows-installer.exe'", "'OpenBitFun-nsh_*-linux.tar.gz'"]) {
-    assert.ok(sign.includes(pattern), pattern);
-  }
+  assert.match(sign, /node scripts\/desktop-release-assets\.mjs release-assets .+ > desktop-packages\.txt/);
+  assert.match(sign, /mapfile -t assets < desktop-packages\.txt/);
+  assert.match(sign, /bash scripts\/sign-release-assets\.sh "\$\{assets\[@\]\}"/);
   const generate = step('Generate updater manifest').run;
   assert.ok(generate.includes('--installer-assets-dir release-assets'));
   assert.ok(generate.includes('--required-manual-platforms "${REQUIRED_MANUAL_PLATFORMS}"'));
@@ -2119,9 +2126,9 @@ test('Desktop finalization publishes the native bridge and the Windows Installer
     .map((name) => job.steps.indexOf(step(name)));
   assert.deepEqual([...order].sort((a, b) => a - b), order);
   const stage = step('Stage release assets').run;
-  for (const pattern of ['release-assets/**/OpenBitFun-nsh_*-windows-installer.exe.sig', 'release-assets/**/OpenBitFun-nsh_*-linux.tar.gz.sig', 'release-assets/**/*.dmg.sig']) {
-    assert.ok(stage.includes(pattern), pattern);
-  }
+  assert.match(stage, /mapfile -t assets < desktop-packages\.txt/);
+  assert.ok(stage.includes('"${assets[@]}" "${assets[@]/%/.sig}"'));
+  assert.ok(stage.includes('release-updater-assets/*'));
   // The macOS package job leaves the canonical bundle layout verification,
   // recovery and publication read.
   const packageSteps = workflow.jobs.package.steps;
@@ -2136,7 +2143,7 @@ test('Desktop finalization publishes the native bridge and the Windows Installer
   assert.match(packageSteps[indexOf('Smoke-test the native app')].run, /^node tests\/e2e\/native\/smoke\.mjs --app /);
   assert.ok(indexOf('Install NSH CLI') < indexOf('Build desktop app'));
   const uploadPaths = packageSteps.find((entry) => entry.name === 'Upload bundles').with.path;
-  for (const pattern of ['target/*/release/bundle', 'target/desktop-nsh/OpenBitFun-nsh_*-windows-installer.exe', 'target/desktop-nsh/OpenBitFun-nsh_*-linux.tar.gz']) {
+  for (const pattern of ['target/*/release/bundle', 'target/desktop-nsh/OpenBitFun-Desktop-*-windows-x64.exe', 'target/desktop-nsh/OpenBitFun-Desktop-*-linux-*.tar.gz']) {
     assert.ok(uploadPaths.includes(pattern), pattern);
   }
   assert.doesNotMatch(JSON.stringify(packageSteps), /desktop-tauri-build|installer:build|makensis|AppImage/);

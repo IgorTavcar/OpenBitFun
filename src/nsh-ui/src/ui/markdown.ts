@@ -342,26 +342,21 @@ function buildMarkdownStyles(p: Palette, compact: boolean, base: number): TextVi
       marginTop: compact ? 2 : 4,
       marginBottom: compact ? 2 : 4,
     },
+    // NSH draws top/left on the grid and right/bottom on each cell.
+    // A second border or rounded clip on the scroll wrapper doubles those edges.
     table: {
-      borderRadius: 10,
-      borderCurve: "continuous",
-      borderWidth: 1,
-      borderColor: p.borderSubtle,
-      backgroundColor: p.surfaceTertiary,
       marginTop: compact ? 2 : 4,
       marginBottom: compact ? 2 : 4,
-      overflow: "hidden",
+    },
+    tableGrid: {
+      borderColor: p.borderSubtle,
+      backgroundColor: p.surfaceTertiary,
     },
     tableHead: {
       backgroundColor: p.surfaceSubtle,
     },
-    tableRow: {
-      borderBottomWidth: 1,
-      borderColor: p.borderSubtle,
-    },
     tableCell: {
-      paddingHorizontal: 12,
-      paddingVertical: 8,
+      borderColor: p.borderSubtle,
       fontSize: textSize(tableBase),
       lineHeight: textLineHeight(tableBase, 1.48),
       color: p.text,

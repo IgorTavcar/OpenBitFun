@@ -555,20 +555,20 @@ jobs:
 
           case "${{ matrix.platform }}" in
             linux-*)
-              require_one 'native Linux package' target/desktop-nsh/OpenBitFun-nsh_*-linux.tar.gz
+              require_one 'native Linux package' target/desktop-nsh/OpenBitFun-Desktop-*-${{ matrix.platform }}.tar.gz
               ;;
             macos-*)
               bundle="target/${PACKAGE_TARGET}/release/bundle"
               test -x "$bundle/macos/OpenBitFun.app/Contents/MacOS/OpenBitFun"
-              require_one 'macOS DMG' "$bundle"/dmg/*.dmg
-              require_one 'macOS updater archive' "$bundle"/macos/OpenBitFun-nsh_*.app.tar.gz
+              require_one 'macOS DMG' "$bundle"/dmg/OpenBitFun-Desktop-*-${{ matrix.platform }}.dmg
+              require_one 'macOS updater archive' "$bundle"/macos/OpenBitFun-Desktop-*-${{ matrix.platform }}.app.tar.gz
               require_one 'macOS CLI' OpenBitFun-CLI-*-${{ matrix.platform }}.tar.gz
               require_one 'macOS CLI checksum' OpenBitFun-CLI-*-${{ matrix.platform }}.tar.gz.sha256
               ;;
             windows-x64)
               require_one 'Windows CLI' OpenBitFun-CLI-*-windows-x64.zip
               require_one 'Windows CLI checksum' OpenBitFun-CLI-*-windows-x64.zip.sha256
-              require_one 'Windows Installer' target/desktop-nsh/OpenBitFun-nsh_*-windows-installer.exe
+              require_one 'Windows Installer' target/desktop-nsh/OpenBitFun-Desktop-*-windows-x64.exe
               ;;
             *)
               echo "Unsupported package platform: ${{ matrix.platform }}" >&2
@@ -585,10 +585,10 @@ jobs:
           retention-days: ${{ inputs.artifact_retention_days }}
           path: |
             target/*/release/bundle/dmg
-            target/*/release/bundle/macos/OpenBitFun-nsh_*.app.tar.gz
-            target/*/release/bundle/macos/OpenBitFun-nsh_*.app.tar.gz.sig
-            target/desktop-nsh/OpenBitFun-nsh_*-windows-installer.exe
-            target/desktop-nsh/OpenBitFun-nsh_*-linux.tar.gz
+            target/*/release/bundle/macos/OpenBitFun-Desktop-*-macos-*.app.tar.gz
+            target/*/release/bundle/macos/OpenBitFun-Desktop-*-macos-*.app.tar.gz.sig
+            target/desktop-nsh/OpenBitFun-Desktop-*-windows-x64.exe
+            target/desktop-nsh/OpenBitFun-Desktop-*-linux-*.tar.gz
             OpenBitFun-CLI-*.tar.gz
             OpenBitFun-CLI-*.tar.gz.sha256
             OpenBitFun-CLI-*.tar.gz.sig

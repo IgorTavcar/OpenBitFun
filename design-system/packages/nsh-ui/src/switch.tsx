@@ -63,7 +63,7 @@ export function Switch(props: SwitchProps) {
           transform: [{ translateX: checked() ? measure("thumbTravel") : 0 }],
           transitionProperty: motionReduced() ? "none" : "transform",
           transitionDuration: motionReduced() ? 0 : MOTION_DURATION.base,
-          transitionTimingFunction: "spring(520, 38)",
+          transitionTimingFunction: "linear",
         }, props.thumbStyle]} />
       </View>
       <If when={props.label ?? ""}>

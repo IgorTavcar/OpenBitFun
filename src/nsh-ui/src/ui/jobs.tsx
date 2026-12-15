@@ -54,7 +54,7 @@ import { ATTENTION_INDENT, PromptAttention, formatAge } from "./attention";
 import { DeviceBadge, StateLabel, StateMark, deviceException as fleetDeviceException, markState, type DeviceException, type MarkState } from "./fleet";
 import { OpenBitFunLogoMark } from "./studio";
 import { Icon } from "./icons";
-import { MOTION_DURATION, MOTION_EASE_STANDARD, drawerEnterMotion, enterMotion, paintTransition, pressTransition, tactileActiveStyle } from "./motion";
+import { MOTION_DURATION, MOTION_LINEAR, drawerEnterMotion, enterMotion, paintTransition, pressTransition, tactileActiveStyle } from "./motion";
 import { FloatingNotice, DropdownMenu, ModalDialog, pushToast, ToastHost, registerEscapeDismiss } from "./overlays";
 import { FieldInput, resolveTooltip, Button, IconButton, TextField, focusRingStyle } from "./primitives";
 
@@ -173,7 +173,7 @@ export function citedHighlightStyle(active: boolean): ViewStyle {
     backgroundColor: active ? palette().accentSoft : "transparent",
     transitionProperty: "background-color",
     transitionDuration: active ? 0 : CITATION_FADE_MS,
-    transitionTimingFunction: MOTION_EASE_STANDARD,
+    transitionTimingFunction: MOTION_LINEAR,
   };
 }
 

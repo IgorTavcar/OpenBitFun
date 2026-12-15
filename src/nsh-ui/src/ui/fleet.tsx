@@ -30,7 +30,7 @@ import { OpenBitFunLogoMark, openBitFunTabIconSvg } from "./studio";
 import {
   BrandSpinner,
   MOTION_DURATION,
-  MOTION_EASE_STANDARD,
+  MOTION_LINEAR,
   paintTransition,
   pressTransition,
   tactileActiveStyle,
@@ -251,7 +251,7 @@ export function StateLabel(props: StateLabelProps) {
           fontWeight: neutral() ? "400" : "500",
           transitionProperty: "color, opacity",
           transitionDuration: MOTION_DURATION.popover,
-          transitionTimingFunction: MOTION_EASE_STANDARD,
+          transitionTimingFunction: MOTION_LINEAR,
         }}
       >
         {stateWord(props.state, props.device)}

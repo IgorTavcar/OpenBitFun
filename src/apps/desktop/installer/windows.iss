@@ -20,7 +20,7 @@
   #define InstallDirName "OpenBitFun"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "OpenBitFun-nsh_2.0.0_x64-windows-installer"
+  #define OutputBaseFilename InstallDirName + "-Desktop-" + AppVersion + "-windows-x64"
 #endif
 #ifndef SourceDir
   #error "SourceDir must be passed via /DSourceDir=..."

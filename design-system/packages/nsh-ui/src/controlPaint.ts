@@ -6,7 +6,7 @@ export function controlPaintTransition(): ViewStyle {
   return {
     transitionProperty: "background-color, border-color, color",
     transitionDuration: sizeToken("motion.duration.fast"),
-    transitionTimingFunction: token("motion.easing.standard") as ViewStyle["transitionTimingFunction"],
+    transitionTimingFunction: "linear",
   };
 }
 

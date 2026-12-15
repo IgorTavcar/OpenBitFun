@@ -103,9 +103,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends minisign
           # This partial release offers manual downloads until the complete
           # release can publish the updater feed.
-          mapfile -t packages < <(find release-assets -type f \( \
-            -name "OpenBitFun-nsh_${RELEASE_VERSION}_*-windows-installer.exe" -o \
-            -name "OpenBitFun-nsh_${RELEASE_VERSION}_*-linux.tar.gz" \) | sort)
+          node scripts/desktop-release-assets.mjs release-assets "$RELEASE_VERSION" > desktop-packages.txt
+          mapfile -t packages < desktop-packages.txt
           test "${#packages[@]}" -eq 3
           bash scripts/sign-release-assets.sh "${packages[@]}"
           node scripts/write-minisign-public-key.mjs --out release-assets/minisign.pub
@@ -236,12 +235,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends minisign
           case "$MACOS_PLATFORM" in
-            macos-arm64) updater_platform=darwin-aarch64-nsh; dmg_arch=aarch64 ;;
-            macos-x64) updater_platform=darwin-x86_64-nsh; dmg_arch=x64 ;;
+            macos-arm64) updater_platform=darwin-aarch64-nsh; target=aarch64-apple-darwin ;;
+            macos-x64) updater_platform=darwin-x86_64-nsh; target=x86_64-apple-darwin ;;
           esac
           mapfile -t dmgs < <(find release-assets -type f -name '*.dmg')
           test "${#dmgs[@]}" -eq 1
-          test "$(basename "${dmgs[0]}")" = "OpenBitFun_${RELEASE_VERSION}_${dmg_arch}.dmg"
           node scripts/write-minisign-public-key.mjs --out release-assets/minisign.pub
           # Keep the existing release trust root; never replace it in this path.
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
@@ -252,6 +250,7 @@ jobs:
             import { publicDesktopAssetName } from "./scripts/desktop-release-assets.mjs";
             console.log(publicDesktopAssetName(process.argv[1]));
           ' "${dmgs[0]}")"
+          test "$name" = "$(node scripts/release-assets.mjs "$RELEASE_VERSION" "$target" installer)"
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets > existing-assets.json
           if jq -e --arg name "$name.sig" '.assets | any(.name == $name)' existing-assets.json >/dev/null; then
             gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \

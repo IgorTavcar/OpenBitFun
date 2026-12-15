@@ -54,13 +54,12 @@ tracked in the [workload report](../docs/performance/06-workload-residency-basel
 
 ## NSH 0.9.0 platform animation settings
 
-OpenBitFun plays its authored transitions on every platform. NSH also controls
-native navigation, layout and widget animations below the shared UI. The
-platform patches remove system motion queries there. Android samples keyframes
-on the display clock so the system animator duration scale cannot change their
-timing. The mobile app’s tracked Android `classes.dex` is regenerated from
-these sources by the Android packaging command. Linux enables GTK animations
-for the application.
+NSH supplies the platform animation engine and reports the system motion
+preference to the shared UI. This keeps native navigation, layout, widgets
+and UI transitions in sync with accessibility settings. Android uses the
+stock NSH Java runtime with Android's own animators. When upgrading NSH,
+refresh the tracked Android `classes.dex` from the matching release component.
+The Android patch only changes Rust keyboard handling.
 
 The desktop, mobile and web build scripts use `scripts/nsh-motion-runtime.mjs`
 to stage patched copies under `target/nsh-runtime`. The Rust crate archives
@@ -122,6 +121,15 @@ so both axes get partial coverage without red and blue edges on opaque
 backgrounds. It enables grid fitting when DirectWrite reports the default
 and respects explicit grid-fit settings and disabled font smoothing.
 
+For weights of 600 and above at up to 21 device pixels per em (14 DIPs at
+150%), the renderer uses the monitor's contrast settings without imposing
+the extra contrast floor used for thin strokes. This leaves more room
+between dense strokes. Both settings are cached together per monitor.
+The renderer switches at run boundaries and restores the original settings
+before painting the next view. On a single-line, single-style label it
+aligns the start to a device pixel, preserving fractional glyph spacing.
+Selectable text, inline objects and rotated or scaled labels keep their positions.
+
 DirectWrite advances describe layout widths. Italic bearings and fallback
 faces can paint outside them. The patch reserves paint space at the text
 view's edges and includes it in repaint and motion-cache bounds. The layout,
@@ -135,28 +143,30 @@ On Windows, run the patched crate's
 `baseline_snap_aligns_device_rows_across_fractional_offsets` tests. The
 latter checks for colored edges and baseline shifts at 100%, 125%, 150%
 and 200%, and for merged strokes at 14 device pixels per em.
+`small_bold_uses_physical_em_size` and `bold_contrast_tracks_monitor_settings`
+check weight and size thresholds, monitor parameters and cache invalidation.
 `text_ink_matches_padded_reference_across_display_scales` compares tight
-italic and mixed-script labels to a padded reference from 100% through
-225% in 25% steps. `ink_outset_preserves_overflow_on_each_axis` checks
+italic, semibold and mixed-script labels to a padded reference from 100%
+through 225% in 25% steps. It also checks fractional horizontal offsets and
+restoration of normal contrast. `ink_outset_preserves_overflow_on_each_axis` checks
 deliberately undersized frames. To build these tests, put the staged crate under
 `crates/nsh-platform-windows` in a scratch directory and copy
 `examples/gallery/fonts/Pacifico-Regular.ttf` from the NSH revision in
 `.cargo_vcs_info.json` to the same relative path at the scratch root.
 
-## NSH 0.9.0 smooth wheel scrolling and jitter reduction
+## NSH 0.9.0 scrolling and display timing
 
-The desktop runners share the wheel curve in `nsh-core`. Windows and Linux
-accumulate notches in the core. The macOS adapter manages its own wheel state.
-Both paths check the incoming direction before adding a notch to the target.
-Otherwise, a short reversal during a burst can leave the target far ahead
-of the visible content and the view keeps moving in the old direction.
+Ordinary `Scroll` and `List` views share the same wheel handling on both axes.
+`nsh_core::scroll::wheel_line_height` keeps the distance independent of viewport
+size. The defaults account for the input units on each platform. AppKit uses
+40 points per line, Windows uses 33 points per system scroll line and GTK
+uses 53 points per notch. Precision gestures pass through in points.
 
-- `patches/nsh-0.9.0/core.patch` spreads a discrete step over 125–142 ms.
-  Linear Bézier time and an initial slope of 1.2 keep each 60 Hz frame
-  within 20% of an isolated step, including accelerated notches. Repeated
-  steps extend the target at the current speed. Reversals discard queued
-  travel and start from the displayed offset. The frame loop lands on the
-  exact target even when the glide ends before the wheel idle timeout.
+- `patches/nsh-0.9.0/core.patch` uses a linear 100 ms interval for discrete
+  wheel steps and animated scroll commands. Each new step extends the target
+  from the interpolated position. A reversal discards queued travel and
+  starts from the displayed offset. The display clock determines progress,
+  so a single step takes 12 frame intervals at 120 Hz and six at 60 Hz.
   The same patch makes nested scroll views respect ancestor viewports
   when scheduling native mounts. A horizontal Markdown table can be as
   tall as every row combined, even when its enclosing list shows only a
@@ -164,7 +174,15 @@ of the visible content and the view keeps moving in the old direction.
   share the existing offscreen budget. Visible rows and those within the
   next scroll step stay eligible immediately, including after a reversal.
   Layout, scroll extents and the content available for selection stay intact.
-- `patches/nsh-0.9.0/windows.patch` snaps non-zoomed scroll translations to
+- `patches/nsh-0.9.0/windows.patch` uses the Windows compositor clock
+  when available. Before the first swap chain, the host opts into the
+  actual DXGI refresh cadence. Each active ticker requests a higher
+  dynamic refresh rate and releases the request on pause, loss of
+  composition or shutdown. Systems without the required APIs keep NSH's
+  `DwmFlush` path. The OS chooses the actual rate. The optional FPS
+  monitor samples the refresh period on each report so its frame budget
+  can follow display changes.
+  The patch also snaps non-zoomed scroll translations to
   device pixels in `src/view.rs` and `src/render.rs` (matching macOS and Linux
   so Direct2D geometry and DirectWrite grid-fitted glyph baselines move in
   lockstep), paints invalid surfaces directly on `Surface::tick()` (preventing
@@ -178,18 +196,22 @@ of the visible content and the view keeps moving in the old direction.
   macOS and Windows by routing display-clock frames through
   `Animator::tick_frame` (first-frame stall compensation) while keeping hidden
   deadline timers on `Animator::tick`.
-- `patches/nsh-0.9.0/macos.patch` uses the same curve and reversal check for
+- `patches/nsh-0.9.0/macos.patch` uses the shared timing and reversal check for
   notches outside paging, snapping and zooming views. Trackpad and Magic
   Mouse precise-delta gestures keep their native path. It also avoids calling
   `NSScreen.visibleFrame` for every list update. This query can block the
   main thread for several milliseconds. Each root keeps its last popup area
   until the window or display changes, a panel uses the area, or the root
   loses its screen.
-- `patches/nsh-0.9.0/web.patch` keeps the browser in charge of ordinary
-  scrolling. NSH uses the same cubic for redirected notches and keyboard
-  glides in `scrollSmoothly`. Pixel deltas take over directly. Frame time
-  stays monotonic even when a frame timestamp precedes the input event.
-  After a stall, the glide advances by at most two 60 Hz frames per tick.
+- The macOS and iOS display links request a minimum of 120 Hz during
+  animation, bounded by the screen maximum and any explicit lower rate.
+  The OS schedules actual frames. Idle windows can still sleep.
+- The browser handles ordinary wheel and trackpad gestures directly.
+  `patches/nsh-0.9.0/web.patch` uses the same linear interval for
+  redirected wheel steps, keyboard scrolling and animated commands.
+  These skip the animation when the user requests reduced motion.
+  Multiple redirected events can share one frame callback. After a
+  stall, the next frame reflects elapsed time.
 
 Run the wheel and nested scrolling tests against the staged core and the
 web runtimes. The `scroll_compat` target only needs the files in the published

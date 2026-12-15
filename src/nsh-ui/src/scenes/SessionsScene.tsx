@@ -122,7 +122,6 @@ import { transcriptPlanArtifact } from "../planToolArtifact";
 import { TurnJumpRail, type TurnJumpPreviewData } from "../ui/TurnJumpRail";
 import { PlanArtifactCard, type PlanArtifactOwner } from "../ui/PlanArtifactCard";
 import {
-  CONVERSATION_WHEEL_LINE_HEIGHT,
   createTranscriptScrollController,
   type TranscriptScrollController,
   type TranscriptScrollSnapshot,
@@ -565,8 +564,7 @@ import {
   BrandSpinner,
   ElapsedDurationText,
   MOTION_DURATION,
-  MOTION_EASE_DRAWER_BEZIER,
-  MOTION_EASE_STANDARD_BEZIER,
+  MOTION_LINEAR,
   MorphSlot,
   REDUCED_MOTION_FADE_MS,
   SlidingRowHighlight,
@@ -4481,7 +4479,6 @@ function ConversationWelcome(props: {
   const width = signal(0);
   return <Scroll
     smoothWheel
-    wheelLineHeight={CONVERSATION_WHEEL_LINE_HEIGHT}
     onLayout={event => width.set(event.bounds.size.width)}
     style={{ flex: 1, minHeight: 0 }}
     contentStyle={{ flexGrow: 1, paddingTop: space.xl, paddingBottom: space.x3l }}
@@ -4515,7 +4512,7 @@ function DesktopWelcome() {
   </View>;
 }
 
-/** Subtle elevated floating circular scroll-to-bottom control with symmetrical spring presence. */
+/** Subtle elevated floating circular scroll-to-bottom control with a linear fade. */
 function LatestPill(props: { visible: () => boolean; onPress?: () => void; accessibilityLabel?: string }) {
   const initialVisible = untracked(props.visible);
   const mounted = signal(initialVisible);
@@ -4536,26 +4533,18 @@ function LatestPill(props: { visible: () => boolean; onPress?: () => void; acces
       return;
     }
 
-    if (show) {
-      mounted.set(true);
-      activeAnim = motionReduced()
-        ? Animated.timing(progress, { toValue: 1, duration: REDUCED_MOTION_FADE_MS, easing: MOTION_EASE_STANDARD_BEZIER })
-        : Animated.spring(progress, { toValue: 1, stiffness: 860, damping: 56, mass: 1 });
-      void activeAnim.start(() => {
-        if (seq === ticket) activeAnim = null;
-      });
-    } else if (untracked(mounted)) {
-      activeAnim = Animated.timing(progress, {
-        toValue: 0,
-        duration: motionReduced() ? REDUCED_MOTION_FADE_MS : MOTION_DURATION.fast,
-        easing: MOTION_EASE_STANDARD_BEZIER,
-      });
-      void activeAnim.start(({ finished }) => {
-        if (seq !== ticket) return;
-        activeAnim = null;
-        if (finished && !untracked(props.visible)) mounted.set(false);
-      });
-    }
+    if (show) mounted.set(true);
+    else if (!untracked(mounted)) return;
+    activeAnim = Animated.timing(progress, {
+      toValue: show ? 1 : 0,
+      duration: motionReduced() ? REDUCED_MOTION_FADE_MS : MOTION_DURATION.fast,
+      easing: MOTION_LINEAR,
+    });
+    void activeAnim.start(({ finished }) => {
+      if (seq !== ticket) return;
+      activeAnim = null;
+      if (finished && !show && !untracked(props.visible)) mounted.set(false);
+    });
   });
   cleanup(() => {
     seq += 1;
@@ -5210,7 +5199,7 @@ interface SessionTranscriptListProps {
   onDismissSendNotice: () => void;
 }
 
-type TranscriptStage = "settled" | "fading-out" | "waiting-load" | "loading-shown";
+type TranscriptStage = "settled" | "waiting-load" | "loading-shown";
 
 interface TranscriptSnapshot {
   key: string;
@@ -5228,9 +5217,8 @@ const FOLDED_STEP_REVEAL_ROOM = 96;
 /**
  * Single virtualized transcript list shared by Primary, Secondary Split, and BTW panes.
  * Guarantees identical scroll geometry, unified live/settled cells, non-text
- * folding, jump rail, latest pill, notice/error banners, and a calm two-phase
- * cross-dissolve (outgoing fades out -> incoming fades in, with a short grace
- * window that prevents flashing a loading placeholder on fast/cached switches).
+ * folding, jump rail, latest pill and notices. Delay the loading placeholder
+ * only, so a cached session can replace the current one in the same commit.
  */
 function SessionTranscriptList(props: SessionTranscriptListProps) {
   const composer = props.isBtw ? btwSlash.pane : (props.pane === 1 ? secondarySlash : primarySlash).pane;
@@ -5259,205 +5247,70 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
   const initialKey = untracked(props.sessionKey);
   const initialLoading = untracked(props.isLoadingEmpty);
   const displayedKey = signal(initialKey);
-  const frozenSnapshot = signal<TranscriptSnapshot | null>(null);
   const stage = signal<TranscriptStage>(
     initialLoading ? (isHeadlessMotionSync() ? "loading-shown" : "waiting-load") : "settled",
   );
   const stageOpacity = createAnimatedValue(initialLoading && !isHeadlessMotionSync() ? 0 : 1);
 
   let lastLive: TranscriptSnapshot | null = null;
-  let mountedListEl: ListRef | undefined;
   let stageViewEl: ViewRef | undefined;
   let stageHeight = 0;
-  let activeFade: CompositeAnimation | null = null;
-  let fadeSeq = 0;
-  let fadeInRaf: number | null = null;
   let graceTimer: ReturnType<typeof setTimeout> | null = null;
-  let switchStartedAt = Date.now();
-
-  const fadeOutMs = () =>
-    motionReduced()
-      ? 75
-      : motionDuration(MOTION_DURATION.sessionFadeOutMobile, {
-          desktopMs: MOTION_DURATION.sessionFadeOutDesktop,
-        });
-  const fadeInMs = () =>
-    motionReduced()
-      ? 100
-      : motionDuration(MOTION_DURATION.sessionFadeInMobile, {
-          desktopMs: MOTION_DURATION.sessionFadeInDesktop,
-        });
-  const loadingFadeOutMs = () => (motionReduced() ? 70 : 95);
 
   const cancelGrace = () => {
-    if (graceTimer !== null) {
-      clearTimeout(graceTimer);
-      graceTimer = null;
+    if (graceTimer !== null) clearTimeout(graceTimer);
+    graceTimer = null;
+  };
+  const showStage = (next: "settled" | "loading-shown") => {
+    stage.set(next);
+    if (isHeadlessMotionSync() || motionReduced()) {
+      stageOpacity.set(1);
+      return;
     }
-  };
-  const cancelFadeInRaf = () => {
-    if (fadeInRaf !== null) {
-      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(fadeInRaf);
-      fadeInRaf = null;
-    }
-  };
-  const stopFade = () => {
-    fadeSeq += 1;
-    cancelFadeInRaf();
-    activeFade?.stop();
-    activeFade = null;
-  };
-  const fadeTo = (
-    toValue: number,
-    duration: number,
-    easing: [number, number, number, number],
-    onDone?: () => void,
-  ) => {
-    stopFade();
-    const mySeq = fadeSeq;
-    activeFade = Animated.timing(stageOpacity, { toValue, duration, easing });
-    void activeFade.start(({ finished }) => {
-      if (fadeSeq !== mySeq) return;
-      activeFade = null;
-      if (finished) onDone?.();
+    // One short fade for both cached and newly loaded transcripts.
+    stageOpacity.set(0.85);
+    void stageOpacity.timing(1, {
+      duration: motionDuration(MOTION_DURATION.sessionFadeInMobile, {
+        desktopMs: MOTION_DURATION.sessionFadeInDesktop,
+      }),
+      easing: MOTION_LINEAR,
     });
   };
-  const startFadeIn = () => {
-    stopFade();
-    const mySeq = fadeSeq;
-    const run = () => {
-      fadeInRaf = null;
-      if (fadeSeq !== mySeq) return;
-      fadeTo(1, fadeInMs(), MOTION_EASE_DRAWER_BEZIER);
-    };
-    if (typeof requestAnimationFrame === "function") {
-      fadeInRaf = requestAnimationFrame(run);
-    } else {
-      run();
+
+  effect(() => {
+    const key = props.sessionKey();
+    const switched = key !== untracked(displayedKey);
+    if (switched) {
+      cancelGrace();
+      props.onCommitSession?.(key);
+      lastLive = null;
+      displayedKey.set(key);
     }
-  };
-  const scheduleGrace = (targetKey: string) => {
-    cancelGrace();
-    const remaining = Math.max(0, MOTION_DURATION.sessionLoadingGrace - (Date.now() - switchStartedAt));
+    const loading = props.isLoadingEmpty();
+    const current = untracked(stage);
+    if (isHeadlessMotionSync()) {
+      stage.set(loading ? "loading-shown" : "settled");
+      return;
+    }
+    if (!loading) {
+      cancelGrace();
+      if (switched || current !== "settled") showStage("settled");
+      return;
+    }
+    if (!switched && (graceTimer !== null || current === "loading-shown")) return;
+    stage.set("waiting-load");
     graceTimer = setTimeout(() => {
       graceTimer = null;
-      if (
-        untracked(displayedKey) === targetKey &&
-        untracked(stage) === "waiting-load" &&
-        untracked(props.isLoadingEmpty)
-      ) {
-        stage.set("loading-shown");
-        stageOpacity.set(0);
-        startFadeIn();
-      }
-    }, remaining);
-  };
-  const commitTarget = (targetKey: string) => {
-    cancelGrace();
-    stopFade();
-    props.onCommitSession?.(targetKey);
-    lastLive = null;
-    const loading = untracked(props.isLoadingEmpty);
-    batch(() => {
-      frozenSnapshot.set(null);
-      displayedKey.set(targetKey);
-      if (isHeadlessMotionSync()) {
-        stage.set(loading ? "loading-shown" : "settled");
-      } else {
-        stage.set(loading ? "waiting-load" : "settled");
-      }
-    });
-    if (isHeadlessMotionSync()) {
-      stageOpacity.set(1);
-      return;
-    }
-    if (loading) {
-      stageOpacity.set(0);
-      scheduleGrace(targetKey);
-    } else if (motionReduced()) {
-      stageOpacity.set(1);
-    } else {
-      // Immediately readable & interactive at t = 0 with a crisp micro-settle,
-      // eliminating the 285-360ms fade-to-blank dead latency on cached session switches.
-      stageOpacity.set(0.9);
-      fadeTo(1, 85, MOTION_EASE_DRAWER_BEZIER);
-    }
-  };
-
-  if (initialLoading && !isHeadlessMotionSync()) {
-    scheduleGrace(initialKey);
-  }
-
-  // Track session switches: commit immediately with zero dead lockout so cached
-  // sessions respond on the very next display frame.
-  effect(() => {
-    const nextKey = props.sessionKey();
-    const shownKey = untracked(displayedKey);
-    if (nextKey === shownKey) return;
-
-    switchStartedAt = Date.now();
-    cancelGrace();
-    commitTarget(nextKey);
-  });
-
-  // Track loading completion for the currently displayed session.
-  effect(() => {
-    const loading = props.isLoadingEmpty();
-    const nextKey = props.sessionKey();
-    const shownKey = untracked(displayedKey);
-    const currentStage = untracked(stage);
-    if (nextKey !== shownKey) return;
-
-    if (isHeadlessMotionSync()) {
-      if (loading && currentStage !== "loading-shown") stage.set("loading-shown");
-      else if (!loading && currentStage !== "settled") stage.set("settled");
-      return;
-    }
-
-    if (!loading) {
-      if (currentStage === "waiting-load") {
-        cancelGrace();
-        stage.set("settled");
-        stageOpacity.set(0);
-        startFadeIn();
-      } else if (currentStage === "loading-shown") {
-        const staysWelcome = Boolean(untracked(() => props.empty?.())) && Boolean(props.emptyView);
-        if (staysWelcome) {
-          stage.set("settled");
-        } else {
-          stopFade();
-          batch(() => {
-            frozenSnapshot.set(null);
-            stage.set("settled");
-          });
-          if (motionReduced()) {
-            stageOpacity.set(1);
-          } else {
-            stageOpacity.set(0.85);
-            fadeTo(1, 120, MOTION_EASE_DRAWER_BEZIER);
-          }
-        }
-      }
-      return;
-    }
-
-    // Re-entered loading on the same session while settled & empty.
-    if (currentStage === "settled") {
-      switchStartedAt = Date.now();
-      stage.set("waiting-load");
-      stageOpacity.set(0);
-      scheduleGrace(shownKey);
-    }
+      if (untracked(displayedKey) === key && untracked(props.isLoadingEmpty)) showStage("loading-shown");
+    }, MOTION_DURATION.sessionLoadingGrace);
   });
 
   // The list, rail, header and empty state share the same snapshot during a flush.
   const activeSnapshot = computed<TranscriptSnapshot>(() => {
-    const frozen = frozenSnapshot();
-    if (frozen) return frozen;
     const currentKey = props.sessionKey();
     const shownKey = displayedKey();
     // During the synchronous flush right after selectSession(B), hold A's last live
-    // snapshot until the switch effect freezes it so `<List>` never empties for 1 frame.
+    // snapshot until the new key is committed.
     if (!isHeadlessMotionSync() && currentKey !== shownKey && lastLive && lastLive.key === shownKey) {
       return lastLive;
     }
@@ -5486,7 +5339,7 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
     for (const row of railRows()) map.set(row.key, row);
     return map;
   });
-  const isTransitioning = () => stage() === "fading-out" || stage() === "waiting-load";
+  const isTransitioning = () => stage() === "waiting-load";
   props.scrollController.setStartReachHandler(() => {
     if (isTransitioning() || !props.hasEarlier() || props.loadingEarlier()) return;
     props.onLoadEarlier();
@@ -5494,7 +5347,7 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
   cleanup(() => {
     props.scrollController.setStartReachHandler(null);
     cancelGrace();
-    stopFade();
+    void stageOpacity.stop();
   });
   // The list inserts a folded group's steps where the group sits and keeps the rows under the
   // click where they were, so opening a group near the bottom edge puts its steps below the
@@ -5550,7 +5403,6 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
           <View style={{ flex: 1, minHeight: 0 }}>
             <List<TranscriptBlockRow>
               ref={el => {
-                mountedListEl = el;
                 if (!untracked(isTransitioning)) {
                   props.scrollController.attach(el);
                   props.onListRef(el);
@@ -5558,7 +5410,6 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
               }}
               smoothWheel
               keyboardDismissMode={compactLayout() ? "on-drag" : undefined}
-              wheelLineHeight={CONVERSATION_WHEEL_LINE_HEIGHT}
               scrollEventThrottle={8}
               viewabilityConfig={{ minimumViewTime: 80 }}
               style={{ flex: 1, minHeight: 0 }}
@@ -7495,7 +7346,7 @@ function ContextUsageRing(props: {
   const boxSize = () => props.embedded ? COMPOSER_INNER_CONTROL_SIZE : COMPOSER_CONTROL_HEIGHT;
   const animatePillMorph = () => {
     if (!props.embedded || isHeadlessMotionSync() || motionReduced()) return;
-    buttonRef?.animateLayout({ type: "spring", stiffness: 520, damping: 44 });
+    buttonRef?.animateLayout({ type: "linear", duration: MOTION_DURATION.fast });
   };
   return (
     <If when={usageForPane()}>
@@ -13050,7 +12901,7 @@ interface ModelParamRailOption {
   accessibilityLabel: string;
 }
 
-/** Compact single-row spring-sliding segmented track for reasoning & context parameters. */
+/** Compact single-row segmented track for reasoning & context parameters. */
 function ModelParamRail(props: {
   options: ReadonlyArray<ModelParamRailOption>;
   value: string;
@@ -13120,7 +12971,7 @@ function ModelParamRail(props: {
               onPress={() => {
                 if (props.disabled) return;
                 if (activeFrame() && opt().value !== props.value && !isHeadlessMotionSync() && !motionReduced()) {
-                  thumbRef()?.animateLayout({ type: "spring", stiffness: 520, damping: 44 });
+                  thumbRef()?.animateLayout({ type: "linear", duration: MOTION_DURATION.fast });
                 }
                 props.onSelect(opt().value);
               }}

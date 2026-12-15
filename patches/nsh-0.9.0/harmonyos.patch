@@ -111,63 +111,6 @@
 +      }))
    }
  }
---- a/arkts/src/main/ets/core/NshHost.ets
-+++ b/arkts/src/main/ets/core/NshHost.ets
-@@ -583,5 +583,4 @@
-   private lifecycleCallbackId?: number;
-   private screenReaderHandler?: (enabled: boolean) => void;
--  private reduceMotionHandler?: (enabled: boolean) => void;
-   private foldStatusHandler?: (status: display.FoldStatus) => void;
- 
-@@ -745,11 +744,4 @@
-       screenReader = accessibility.isScreenReaderOpenSync();
-     } catch {}
--
--    let reduceMotion: boolean | undefined = undefined;
--    if (deviceInfo.sdkApiVersion >= 23) {
--      try {
--        reduceMotion = accessibility.isAnimationReduceEnabledSync();
--      } catch {}
--    }
- 
-     const config = abilityContext.config;
-@@ -794,5 +786,5 @@
-         lifecycle,
-         screenReader,
--        reduceMotion,
-+        reduceMotion: false,
-       },
-       windowId,
-@@ -1082,10 +1074,4 @@
-       this.screenReaderHandler = undefined;
-     }
--    if (deviceInfo.sdkApiVersion >= 23 && this.reduceMotionHandler !== undefined) {
--      try {
--        accessibility.offAnimationReduceStateChange(this.reduceMotionHandler);
--      } catch {}
--      this.reduceMotionHandler = undefined;
--    }
- 
-     try {
-@@ -1154,17 +1140,4 @@
-     } catch {}
- 
--    if (deviceInfo.sdkApiVersion >= 23) {
--      const rmHandler = (enabled: boolean): void => {
--        if (!this.closed) {
--          try {
--            this.mod.nshUpdateAccessibility(this.sessionId, undefined, enabled);
--          } catch {}
--        }
--      };
--      try {
--        accessibility.onAnimationReduceStateChange(rmHandler);
--        this.reduceMotionHandler = rmHandler;
--      } catch {}
--    }
-   }
- 
-   private syncWindowMetrics(): void {
 --- a/src/input/keyboard.rs
 +++ b/src/input/keyboard.rs
 @@ -249,7 +249,7 @@
@@ -212,13 +155,13 @@
              nsh_core::EventKind::KeyDown
 --- a/arkts/src/main/ets/core/NshHost.ets
 +++ b/arkts/src/main/ets/core/NshHost.ets
-@@ -1240,4 +1213,5 @@
+@@ -1240,4 +1240,5 @@
          }
          if (command.kind === "video-fullscreen") {
 +          this.abilityContext.eventHub.emit("nsh.videoFullscreen", command.enabled === true);
            await this.mainWindow.setSpecificSystemBarEnabled(
              "status",
-@@ -1255,4 +1229,5 @@
+@@ -1255,4 +1256,5 @@
            );
            await this.mainWindow.setWindowSystemBarProperties({
 +            navigationBarContentColor: command.lightContent ? "#FFFFFFFF" : "#FF000000",

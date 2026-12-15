@@ -1,11 +1,6 @@
 // Motion, layout transition, and spinner primitives backed by NSH's native
 // LayoutAnimation, createMotion, ShaderTransition, and Canvas animations.
-// Follows Emil Kowalski & Apple Fluid Interfaces craft discipline:
-// - GPU-composited transitions (`transform`, `opacity`) and color-only paint fades (never `box-shadow`).
-// - Strong custom ease-out curves (`cubic-bezier(0.23, 1, 0.32, 1)`) — never `ease-in` on UI.
-// - Subtle tactile press feedback (`scale(0.97)`).
-// - Origin-aware popovers reveal all options together.
-// - Instant primary scene switching (100+/day navigation never blocks behind ShaderTransition).
+// Use native linear timing for paint, layout and transforms.
 
 import {
   Animated,
@@ -29,9 +24,7 @@ import {
   type Align,
   type AnimatedNode,
   type CompositeAnimation,
-  type Easing as EasingType,
   type JSX,
-  type LayoutAnimationConfig,
   type Motion,
   type MotionName,
   type MotionSpec,
@@ -40,10 +33,11 @@ import {
   type TextStyle,
   type ViewRef,
   type ViewStyle,
+  type WheelEvent,
 } from "nsh";
 import {
   MOTION_DURATION as sharedMotionDuration,
-  MOTION_EASE_DRAWER_BEZIER, MOTION_EASE_STANDARD, MOTION_EASE_STANDARD_BEZIER, REDUCED_MOTION_FADE_MS, motionReduced,
+  MOTION_LINEAR, REDUCED_MOTION_FADE_MS, motionReduced,
 } from "../../../../design-system/packages/nsh-ui/src/motion";
 import { SelectionCapsule as SharedSelectionCapsule, type CapsuleFrame, type SelectionCapsuleProps } from "../../../../design-system/packages/nsh-ui/src/selectionCapsule";
 import { createSheetMotion as createSharedSheetMotion, type SheetMotionOptions as SharedSheetMotionOptions } from "../../../../design-system/packages/nsh-ui/src/sheetMotion";
@@ -54,43 +48,18 @@ import { formatDuration } from "../format";
 import { compactLayout, isLightAppearance, palette, radii, space } from "../theme";
 
 export {
-  MOTION_EASE_DRAWER, MOTION_EASE_DRAWER_BEZIER, MOTION_EASE_EXIT, MOTION_EASE_SMOOTH,
-  MOTION_EASE_SMOOTH_BEZIER, MOTION_EASE_STANDARD, MOTION_EASE_STANDARD_BEZIER, REDUCED_MOTION_FADE_MS,
+  MOTION_LINEAR, REDUCED_MOTION_FADE_MS,
   createPopupFade, createRowMetrics, motionReduced, paintTransition, popoverOrigin,
   popupMenuTransform, pressTransition, SlidingRowHighlight, tactileActiveStyle, type PaintTransitionStyle,
 } from "../../../../design-system/packages/nsh-ui/src/motion";
 
 export const MOTION_DURATION = {
   ...sharedMotionDuration,
-  /** Session transcript dissolve-out before mounting the next session (ms). */
-  sessionFadeOutDesktop: 110,
-  sessionFadeOutMobile: 140,
   /** Session transcript dissolve-in once the next session is ready (ms). */
   sessionFadeInDesktop: 165,
   sessionFadeInMobile: 210,
   /** Grace window before surfacing a loading placeholder on slow/remote session loads (ms). */
   sessionLoadingGrace: 280,
-} as const;
-
-/** Critically damped default UI spring (Apple damping ratio ~1.0, no bounce). */
-export const MOTION_SPRING_DEFAULT = {
-  stiffness: 320,
-  damping: 36,
-  mass: 1,
-} as const;
-
-/** Snappy critically damped UI spring for compact controls. */
-export const MOTION_SPRING_SNAPPY = {
-  stiffness: 420,
-  damping: 41,
-  mass: 1,
-} as const;
-
-/** Critically damped spring for accordion / thinking / tool-card height disclosures (~250ms settle, zero overshoot). */
-export const MOTION_SPRING_DISCLOSURE = {
-  stiffness: 360,
-  damping: 34,
-  mass: 1,
 } as const;
 
 /**
@@ -107,18 +76,18 @@ export function isHeadlessMotionSync(): boolean {
   );
 }
 
-/**
- * Platform-calibrated duration (ms): phone/compact layouts receive full spatial
- * travel timing while desktop runs at ~2/3 and keyboard-triggered actions trim
- * further. Collapses to `REDUCED_MOTION_FADE_MS` when Reduce Motion is active.
- */
-export function motionDuration(
-  mobileMs: number,
-  opts?: { desktopMs?: number; trigger?: "pointer" | "keyboard" },
-): number {
+/** Use an explicit duration for each form factor. */
+export function motionDuration(mobileMs: number, opts?: { desktopMs: number }): number {
   if (motionReduced()) return REDUCED_MOTION_FADE_MS;
-  const base = compactLayout() ? mobileMs : (opts?.desktopMs ?? Math.round((mobileMs * 2) / 3));
-  return opts?.trigger === "keyboard" && !compactLayout() ? Math.round(base * 0.72) : base;
+  return compactLayout() ? mobileMs : opts?.desktopMs ?? mobileMs;
+}
+
+/** Only for wheel events forwarded to another view. NSH handles events over
+ * Scroll and List directly. Match nsh_core::scroll::wheel_line_height. */
+export function wheelDeltaPoints(event: Pick<WheelEvent, "delta" | "deltaMode">): number {
+  if (event.deltaMode === "points") return event.delta.y;
+  const line = platform.os === "windows" ? 33 : platform.os === "linux" ? 53 : 40;
+  return event.delta.y * line;
 }
 
 /** Shared screen-coordinate rectangle returned by `measureViewRect`. */
@@ -154,43 +123,18 @@ function reducedOpacitySpec(
   return {
     keyframes: { opacity: [from, to] },
     duration,
-    easing: MOTION_EASE_STANDARD_BEZIER,
+    easing: MOTION_LINEAR,
     ignoreReduceMotion: true,
   };
 }
 
-export type LayoutPresetName = "easeInEaseOut" | "spring" | "linear";
-
-const LAYOUT_EASE_OUT_CONFIG: LayoutAnimationConfig = {
-  duration: 180,
-  create: { type: "easeOut", property: "opacity", duration: 140 },
-  update: { type: "easeOut", duration: 180 },
-  delete: { type: "easeOut", property: "opacity", duration: 120 },
-};
-
-const LAYOUT_SPRING_CONFIG: LayoutAnimationConfig = {
-  duration: 200,
-  create: { type: "easeOut", property: "opacity", duration: 140 },
-  update: { type: "spring", springDamping: 1.0 },
-  delete: { type: "easeOut", property: "opacity", duration: 120 },
-};
-
-/** Runs a snappy native layout transition for the next tree commit (no-op under Reduce Motion). */
-export function animateLayout(
-  onEnd?: () => void,
-  preset: LayoutPresetName = "easeInEaseOut",
-): void {
+/** Run the next layout commit on the same linear clock as paint transitions. */
+export function animateLayout(onEnd?: () => void): void {
   if (motionReduced()) {
     onEnd?.();
     return;
   }
-  const config =
-    preset === "spring"
-      ? LAYOUT_SPRING_CONFIG
-      : preset === "linear"
-        ? LayoutAnimation.create(160, "linear", "opacity")
-        : LAYOUT_EASE_OUT_CONFIG;
-  LayoutAnimation.configureNext(config, onEnd);
+  LayoutAnimation.configureNext(LayoutAnimation.create(160, "linear", "opacity"), onEnd);
 }
 
 export type EnterMotionKind = Extract<
@@ -202,67 +146,23 @@ function buildEnterSpec(
   kind: EnterMotionKind,
   duration: number,
   delay: number,
-  easing: EasingType = MOTION_EASE_STANDARD_BEZIER,
 ): MotionSpec {
+  const keyframes: MotionSpec["keyframes"] = { opacity: [0, 1] };
   switch (kind) {
-    case "zoomIn":
-      return {
-        keyframes: { opacity: [0, 1], scale: [0.96, 1] },
-        duration,
-        delay,
-        easing,
-      };
+    case "zoomIn": keyframes.scale = [0.96, 1]; break;
     case "popIn":
-      return {
-        keyframes: { opacity: [0, 1], scale: [0.95, 1], translateY: [4, 0] },
-        duration,
-        delay,
-        easing,
-      };
-    case "fadeInDown":
-      return {
-        keyframes: { opacity: [0, 1], translateY: [-5, 0], scale: [0.97, 1] },
-        duration,
-        delay,
-        easing,
-      };
-    case "fadeInUp":
-      return {
-        keyframes: { opacity: [0, 1], translateY: [6, 0] },
-        duration,
-        delay,
-        easing,
-      };
-    case "fadeInLeft":
-      return {
-        keyframes: { opacity: [0, 1], translateX: [-6, 0] },
-        duration,
-        delay,
-        easing,
-      };
-    case "fadeInRight":
-      return {
-        keyframes: { opacity: [0, 1], translateX: [6, 0] },
-        duration,
-        delay,
-        easing,
-      };
-    case "fadeIn":
-    default:
-      return {
-        keyframes: { opacity: [0, 1] },
-        duration,
-        delay,
-        easing,
-      };
+      keyframes.scale = [0.95, 1];
+      keyframes.translateY = [4, 0];
+      break;
+    case "fadeInDown": keyframes.translateY = [-5, 0]; break;
+    case "fadeInUp": keyframes.translateY = [6, 0]; break;
+    case "fadeInLeft": keyframes.translateX = [-6, 0]; break;
+    case "fadeInRight": keyframes.translateX = [6, 0]; break;
   }
+  return { keyframes, duration, delay, easing: MOTION_LINEAR };
 }
 
-/**
- * Creates a crisp Emil-tuned entrance motion handle (`scale: 0.96→1`, `4–6px`
- * nudge, strong `cubic-bezier(0.23, 1, 0.32, 1)` ease-out). Collapses to a
- * calm 150ms opacity fade when Reduce Motion is enabled.
- */
+/** Reduced motion limits the entrance to opacity. */
 export function enterMotion(
   kind: EnterMotionKind = "fadeIn",
   duration: number = MOTION_DURATION.fast,
@@ -327,7 +227,7 @@ export function dockedPaneEnterSpec(edge: "left" | "right" | "bottom"): MotionSp
   return {
     keyframes,
     duration: motionDuration(340, { desktopMs: 260 }),
-    easing: MOTION_EASE_DRAWER_BEZIER,
+    easing: MOTION_LINEAR,
   };
 }
 
@@ -349,7 +249,7 @@ export function modalEnterMotion(): Motion {
     enter: {
       keyframes: { opacity: [0, 1], scale: [0.96, 1], translateY: [6, 0] },
       duration: motionDuration(360, { desktopMs: MOTION_DURATION.sheetInDesktop }),
-      easing: MOTION_EASE_DRAWER_BEZIER,
+      easing: MOTION_LINEAR,
     },
   });
 }
@@ -369,7 +269,7 @@ export function drawerEnterMotion(edge: "left" | "right" | "bottom" = "left"): M
     enter: {
       keyframes,
       duration: motionDuration(MOTION_DURATION.sheetInMobile, { desktopMs: MOTION_DURATION.drawerIn }),
-      easing: MOTION_EASE_DRAWER_BEZIER,
+      easing: MOTION_LINEAR,
     },
   });
 }
@@ -399,57 +299,8 @@ export function popoverEnterMotion(
     enter: {
       keyframes,
       duration,
-      easing: MOTION_EASE_STANDARD_BEZIER,
+      easing: MOTION_LINEAR,
     },
-  });
-}
-
-/** Decelerating non-uniform delay steps (ms) so group entrances feel organic and stay <= 280ms. */
-const NON_UNIFORM_STAGGER_DELAYS: ReadonlyArray<number> = [0, 34, 62, 84, 100];
-
-function computeNonUniformDelay(index: number, maxIndex: number, stepMs: number): number {
-  const cap = Math.max(0, Math.min(maxIndex, NON_UNIFORM_STAGGER_DELAYS.length - 1));
-  const clamped = Math.max(0, Math.min(index, cap));
-  const base = NON_UNIFORM_STAGGER_DELAYS[clamped] ?? 100;
-  const ratio = stepMs > 0 ? Math.min(1.15, stepMs / 34) : 1;
-  return Math.min(100, Math.round(base * ratio));
-}
-
-/**
- * Non-uniform staggered entrance for rare / first-run welcome moments (e.g.
- * `WelcomeStudio`). Shrinking delay gaps (`0, 34, 62, 84, 100ms`) with 180ms
- * duration keep total group entrance under 280ms. Collapses delays under Reduce Motion.
- */
-export function nonUniformStaggerMotion(
-  index: number,
-  maxIndex = 4,
-  kind: EnterMotionKind = "fadeInUp",
-): Motion {
-  if (motionReduced()) {
-    return createMotion({ enter: reducedOpacitySpec(0, 1, REDUCED_MOTION_FADE_MS) });
-  }
-  const delay = computeNonUniformDelay(index, maxIndex, 34);
-  return createMotion({
-    enter: buildEnterSpec(kind, 180, delay),
-  });
-}
-
-/**
- * Backwards-compatible staggered entrance upgraded to non-uniform decelerating
- * delays (capped at <= 100ms delay + 180ms duration = <= 280ms total).
- */
-export function staggerEnterMotion(
-  index: number,
-  maxIndex = 4,
-  kind: EnterMotionKind = "fadeInUp",
-  stepMs = 34,
-): Motion {
-  if (motionReduced()) {
-    return createMotion({ enter: reducedOpacitySpec(0, 1, REDUCED_MOTION_FADE_MS) });
-  }
-  const delay = computeNonUniformDelay(index, maxIndex, stepMs);
-  return createMotion({
-    enter: buildEnterSpec(kind, 180, delay),
   });
 }
 
@@ -556,41 +407,8 @@ const MATRIX_CELL_RING_STEP: ReadonlyArray<number> = [
   7, -1, 3,
   6, 5, 4,
 ];
-const MATRIX_SAMPLES = 16;
-const MATRIX_INPUT_RANGE: number[] = Array.from({ length: MATRIX_SAMPLES + 1 }, (_, i) => i / MATRIX_SAMPLES);
-
-function matrixCellWaveRanges(ringStep: number): { opacity: number[]; scale: number[] } {
-  const opacity: number[] = [];
-  const scale: number[] = [];
-  if (ringStep < 0) {
-    // Center anchor cell: soft breathing heartbeat twice per orbit.
-    for (let i = 0; i <= MATRIX_SAMPLES; i += 1) {
-      const t = i / MATRIX_SAMPLES;
-      const wave = 0.5 - 0.5 * Math.cos(t * Math.PI * 4);
-      opacity.push(Number((0.76 + 0.24 * wave).toFixed(3)));
-      scale.push(Number((0.92 + 0.08 * wave).toFixed(3)));
-    }
-    return { opacity, scale };
-  }
-  const peak = ringStep / 8;
-  for (let i = 0; i <= MATRIX_SAMPLES; i += 1) {
-    const t = i / MATRIX_SAMPLES;
-    // Directional clockwise wake: sharp leading edge, soft trailing tail.
-    let delta = t - peak;
-    if (delta < 0) delta += 1;
-    // Leading head sits right at delta=0, trailing glow fades over delta in [0, 0.52].
-    const trail = delta <= 0.52
-      ? Math.pow(Math.cos((delta / 0.52) * (Math.PI / 2)), 1.6)
-      : delta >= 0.9
-        ? Math.pow(Math.cos(((1 - delta) / 0.1) * (Math.PI / 2)), 2)
-        : 0;
-    opacity.push(Number((0.22 + 0.78 * trail).toFixed(3)));
-    scale.push(Number((0.74 + 0.32 * trail).toFixed(3)));
-  }
-  return { opacity, scale };
-}
-
-const MATRIX_WAVE_TABLES = MATRIX_CELL_RING_STEP.map(matrixCellWaveRanges);
+// Each tick advances one cell around the perimeter. The center stays still.
+const MATRIX_INPUT_RANGE = Array.from({ length: 9 }, (_, i) => i / 8);
 
 /**
  * OpenBitFun brand loading indicator (`bars` 3-bar equalizer pulse or `matrix` 3×3
@@ -629,9 +447,9 @@ export function BrandSpinner(props: BrandSpinnerProps) {
     }
   });
 
-  const cellNodes = MATRIX_WAVE_TABLES.map(table => ({
-    opacity: phase.interpolate({ inputRange: MATRIX_INPUT_RANGE, outputRange: table.opacity }),
-    scale: phase.interpolate({ inputRange: MATRIX_INPUT_RANGE, outputRange: table.scale }),
+  const cellOpacity = MATRIX_CELL_RING_STEP.map(step => step < 0 ? 1 : phase.interpolate({
+    inputRange: MATRIX_INPUT_RANGE,
+    outputRange: MATRIX_INPUT_RANGE.map((_, i) => 1 - Math.min((i - step + 8) % 8, 4) * 0.19),
   }));
 
   return (
@@ -662,7 +480,7 @@ export function BrandSpinner(props: BrandSpinnerProps) {
                   animationName: lifecycle() === "background" || motionReduced() ? "none" : "pulse",
                   animationDuration: MOTION_DURATION.loop,
                   animationDelay: idx() * 140,
-                  animationTimingFunction: "ease-in-out",
+                  animationTimingFunction: "linear",
                   animationIterationCount: "infinite",
                 }}
               />
@@ -686,7 +504,6 @@ export function BrandSpinner(props: BrandSpinnerProps) {
         <Each of={[0, 1, 2, 3, 4, 5, 6, 7, 8]} key={cell => cell}>
           {cell => {
             const index = untracked(cell);
-            const node = cellNodes[index]!;
             return (
               <View
                 style={{
@@ -694,8 +511,7 @@ export function BrandSpinner(props: BrandSpinnerProps) {
                   height: "100%",
                   borderRadius: Math.max(1, Math.round((props.size ?? 16) * 0.12)),
                   backgroundColor: props.color ?? palette().accent,
-                  opacity: shouldRunMatrix() ? node.opacity : index === 4 ? 1 : 0.62,
-                  scale: shouldRunMatrix() ? node.scale : 1,
+                  opacity: shouldRunMatrix() ? cellOpacity[index] : index === 4 ? 1 : 0.62,
                 }}
               />
             );
@@ -735,12 +551,12 @@ export function ActiveFlowText(props: {
           Animated.timing(pulse, {
             toValue: 1,
             duration: 920,
-            easing: Easing.inOut(Easing.sin),
+            easing: Easing.linear,
           }),
           Animated.timing(pulse, {
             toValue: 0,
             duration: 920,
-            easing: Easing.inOut(Easing.sin),
+            easing: Easing.linear,
           }),
         ]),
       );
@@ -832,8 +648,8 @@ export function GlintFlowText(props: {
 
   const resolvedText = computed(() => (typeof props.text === "function" ? props.text() : props.text));
   const breathOpacity = sweep.interpolate({
-    inputRange: [0, 0.45, 0.55, 1],
-    outputRange: [0.56, 1, 1, 0.56],
+    inputRange: [0, 0.5, 1],
+    outputRange: [0.56, 1, 0.56],
   });
 
   return (
@@ -968,7 +784,7 @@ export function liveBlockEnterMotion(opts?: {
       keyframes: { opacity: [0, 1], translateY: [travel, 0] },
       duration,
       delay,
-      easing: MOTION_EASE_STANDARD_BEZIER,
+      easing: MOTION_LINEAR,
     },
   });
 }
@@ -983,7 +799,7 @@ export function inlineStateEnterMotion(delay = 0): Motion {
       keyframes: { opacity: [0, 1], scale: [0.94, 1] },
       duration: MOTION_DURATION.popover,
       delay,
-      easing: MOTION_EASE_STANDARD_BEZIER,
+      easing: MOTION_LINEAR,
     },
   });
 }
@@ -1026,7 +842,7 @@ export function MorphSlot(props: {
     void motion.play({
       keyframes,
       duration,
-      easing: MOTION_EASE_STANDARD_BEZIER,
+      easing: MOTION_LINEAR,
     });
   });
 
@@ -1037,14 +853,7 @@ export function MorphSlot(props: {
   );
 }
 
-/**
- * Spring-animated height disclosure backed by NSH's native `<Collapsible reveal>`.
- * Lazily mounts `content` only on the first open so collapsed transcript cards
- * never build heavy diff/markdown trees or fire detail loads ahead of time, while
- * keeping content mounted across smooth spring collapses on desktop/mobile/web.
- * Inner content fades in cleanly once the height reveal opens (~40% progress)
- * and dissolves rapidly on collapse so no stray border peeks out.
- */
+/** Mount heavy body content only after the first open. NSH retains its state. */
 export function SmoothDisclosure(props: {
   open: () => boolean;
   style?: StyleProp<ViewStyle>;
@@ -1054,46 +863,13 @@ export function SmoothDisclosure(props: {
   content: () => JSX.Element;
 }) {
   const openedOnce = signal(untracked(() => props.open()));
-  const contentMotion = createMotion();
-  let wasOpen = untracked(() => props.open());
-
+  const contentMotion = enterMotion("fadeIn");
   effect(() => {
-    const isOpen = props.open();
-    if (isOpen && !untracked(openedOnce)) {
-      openedOnce.set(true);
-    }
-    if (isOpen !== wasOpen) {
-      wasOpen = isOpen;
-      if (!isHeadlessMotionSync()) {
-        if (motionReduced()) {
-          void contentMotion.play(reducedOpacitySpec(isOpen ? 0 : 1, isOpen ? 1 : 0, REDUCED_MOTION_FADE_MS));
-        } else if (isOpen) {
-          void contentMotion.play({
-            keyframes: { opacity: [0, 1], translateY: [-8, 0] },
-            delay: 30,
-            duration: 200,
-            easing: MOTION_EASE_DRAWER_BEZIER,
-          });
-        } else {
-          // Dissolve inner content & rail slightly faster than the height spring
-          // settles so no stray vertical border peeks out at the end of collapse.
-          void contentMotion.play({
-            keyframes: { opacity: [1, 0] },
-            duration: 130,
-            easing: MOTION_EASE_STANDARD_BEZIER,
-          });
-        }
-      }
-    }
+    if (props.open()) openedOnce.set(true);
   });
-
-  const shouldReveal = () => !isHeadlessMotionSync() && !motionReduced();
-
   return (
     <Collapsible
       open={props.open()}
-      reveal={shouldReveal()}
-      revealSpring={MOTION_SPRING_DISCLOSURE}
       style={props.style}
       content={
         <If when={openedOnce()}>
@@ -1117,7 +893,7 @@ export function SmoothDisclosure(props: {
 }
 
 /**
- * GPU-composited chevron rotation (`0deg → 90deg` on `cubic-bezier(0.23, 1, 0.32, 1)`).
+ * GPU-composited chevron rotation (`0deg → 90deg`).
  * Replaces abrupt `chevron-right` / `chevron-down` icon swaps on collapsible rows.
  */
 export function rotatingChevronStyle(expanded: boolean): ViewStyle {
@@ -1125,7 +901,7 @@ export function rotatingChevronStyle(expanded: boolean): ViewStyle {
     transform: [{ rotate: expanded ? "90deg" : "0deg" }],
     transitionProperty: motionReduced() ? "none" : "transform",
     transitionDuration: motionReduced() ? 0 : MOTION_DURATION.fast,
-    transitionTimingFunction: MOTION_EASE_STANDARD,
+    transitionTimingFunction: MOTION_LINEAR,
   };
 }
 
@@ -1142,7 +918,7 @@ export function subtleCrossfadeMotion(): Motion {
     enter: {
       keyframes: { opacity: [0.86, 1] },
       duration: 110,
-      easing: MOTION_EASE_STANDARD_BEZIER,
+      easing: MOTION_LINEAR,
     },
   });
 }
@@ -1179,7 +955,7 @@ export function SmoothSwap(props: {
                     translateX: [dir * travel, 0],
                   },
                   duration: motionDuration(360, { desktopMs: 185 }),
-                  easing: MOTION_EASE_DRAWER_BEZIER,
+                  easing: MOTION_LINEAR,
                 },
               })
             : subtleCrossfadeMotion();
@@ -1232,7 +1008,7 @@ export function ActivityFlowText(props: {
   let displayedKind = first.kind;
   const outgoing = signal("");
   const progress = createAnimatedValue(1);
-  const fadeOut = progress.interpolate({ inputRange: [0, 0.65], outputRange: [1, 0] });
+  const fadeOut = progress.interpolate({ inputRange: [0, 1], outputRange: [1, 0] });
   const riseOut = progress.interpolate({ inputRange: [0, 1], outputRange: [0, -space.xs] });
   const riseIn = progress.interpolate({ inputRange: [0, 1], outputRange: [space.xs, 0] });
   let readableUntil = initial ? Date.now() + ACTIVITY_READ_MS : 0;
@@ -1253,7 +1029,7 @@ export function ActivityFlowText(props: {
     progress.set(0);
     outgoing.set(previous);
     current.set(next);
-    void progress.timing(1, { duration: MOTION_DURATION.contentSwap, easing: "easeInOut" })
+    void progress.timing(1, { duration: MOTION_DURATION.contentSwap, easing: "linear" })
       .then(({ finished }) => {
         if (finished && !disposed) outgoing.set("");
       });

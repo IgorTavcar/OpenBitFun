@@ -408,6 +408,7 @@ export function PillTabs(props: {
           cursor: "pointer", userSelect: "none",
           transitionProperty: "background-color, transform",
           transitionDuration: 140,
+          transitionTimingFunction: "linear",
         }}
         activeStyle={{ transform: [{ scale: 0.97 }] }}
         focusVisibleStyle={focusPaint()}
@@ -672,7 +673,7 @@ export function SplitHandle(props: SplitHandleProps) {
               ? { left: 0, right: 0, height: 1 }
               : { top: 0, bottom: 0, width: 1 }),
             backgroundColor: dragging() ? activeColor() : hovered() ? hoverColor() : seamColor(),
-            transitionProperty: "background-color", transitionDuration: duration(),
+            transitionProperty: "background-color", transitionDuration: duration(), transitionTimingFunction: "linear",
           }}
         />
       </If>
@@ -688,7 +689,7 @@ export function SplitHandle(props: SplitHandleProps) {
           backgroundColor: dragging() ? activeColor() : hoverColor(),
           transitionProperty: "opacity, transform, background-color",
           transitionDuration: duration(),
-          transitionTimingFunction: token("motion.easing.standard") as ViewStyle["transitionTimingFunction"],
+          transitionTimingFunction: "linear",
         }}
       />
     </View>

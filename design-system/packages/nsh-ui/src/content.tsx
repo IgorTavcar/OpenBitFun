@@ -283,8 +283,8 @@ export function RollingText(props: { text: string; transitionKey?: string | numb
     if (reduceMotion()) return;
     offset.set(16);
     fade.set(0);
-    void offset.timing(0, { duration: 210, easing: "easeOut" });
-    void fade.timing(1, { duration: 210, easing: "easeOut" });
+    void offset.timing(0, { duration: 210, easing: "linear" });
+    void fade.timing(1, { duration: 210, easing: "linear" });
   });
   effect(() => {
     if (moving()) {

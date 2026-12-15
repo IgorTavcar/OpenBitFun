@@ -1,45 +1,3 @@
---- a/src/surface.rs
-+++ b/src/surface.rs
-@@ -595,7 +595,7 @@ impl RootView {
-             // The body text style is 17pt at the default size.
-             font_scale: (body / 17.0) as f32,
-             rtl: preferred_language_rtl(),
--            reduce_motion: objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled(),
-+            reduce_motion: false,
-             pixel_ratio: scale as f32,
-             screen_reader: objc2_ui_kit::UIAccessibilityIsVoiceOverRunning(),
-             os: nsh_engine::Os::Ios,
-@@ -925,7 +925,6 @@ impl RootView {
-         // SAFETY: immutable UIKit constants.
-         let settings_names = unsafe {
-             [
--                objc2_ui_kit::UIAccessibilityReduceMotionStatusDidChangeNotification,
-                 objc2_ui_kit::UIAccessibilityVoiceOverStatusDidChangeNotification,
-             ]
-         };
---- a/src/interaction.rs
-+++ b/src/interaction.rs
-@@ -298,8 +298,7 @@ impl TextColors {
-         style: &ViewStyle,
-     ) {
-         let recolor = if style.transition.is_some() && view.window().is_some() {
--            let reduce_motion = objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled();
--            transition::recolor(old, text, style, reduce_motion)
-+            transition::recolor(old, text, style, false)
-         } else {
-             transition::Recolor::default()
-         };
---- a/src/mount.rs
-+++ b/src/mount.rs
-@@ -7557,7 +7557,7 @@ fn compact_top(split: &crate::split::SplitHost) -> Option<NodeId> {
- }
- 
- pub(crate) fn reduce_motion() -> bool {
--    objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled()
-+    false
- }
- 
- #[cfg(test)]
 --- a/src/keymap.rs
 +++ b/src/keymap.rs
 @@ -149,7 +149,15 @@
@@ -59,3 +17,23 @@
          target.input_with(nsh_core::platform::InputModality::Keyboard);
      }
  }
+--- a/src/animation.rs
++++ b/src/animation.rs
+@@ -137,7 +137,7 @@
+
+ /// The frame rates to ask for to run at `rate` Hz (`None`: the screen's
+ /// highest): `rate` within the screen's as the preferred and the highest,
+-/// and at least 80 Hz below it on a faster screen or the rate itself on a
++/// and at least 120 Hz on a faster screen or the rate itself on a
+ /// slower one, so a request of 30 Hz is honored.
+ pub(crate) fn rate_range(rate: Option<f32>) -> CAFrameRateRange {
+     // The main screen: the links are made before the surface is in a
+@@ -148,7 +148,7 @@
+         .max(1) as f32;
+     let preferred = rate.map_or(max, |rate| rate.clamp(1.0, max));
+     CAFrameRateRange {
+-        minimum: preferred.min(80.0),
++        minimum: preferred.min(120.0),
+         maximum: preferred,
+         preferred,
+     }

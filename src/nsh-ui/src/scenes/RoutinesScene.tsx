@@ -99,7 +99,7 @@ import { StateMark, stateColor, type MarkState } from "../ui/fleet";
 import {
   isHeadlessMotionSync,
   MOTION_DURATION,
-  MOTION_EASE_STANDARD_BEZIER,
+  MOTION_LINEAR,
   motionReduced,
   paintTransition,
   pressTransition,
@@ -656,7 +656,7 @@ function CalendarGrid() {
     void gridMotion.play({
       keyframes: { opacity: [0.86, 1] },
       duration: MOTION_DURATION.fast,
-      easing: MOTION_EASE_STANDARD_BEZIER,
+      easing: MOTION_LINEAR,
     });
   });
   return (

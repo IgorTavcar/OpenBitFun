@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Packages the native NSH desktop app for Windows:
 //   - `target/desktop-nsh/windows/<Name>/`
-//   - `target/desktop-nsh/<Name>-nsh_<version>_<arch>-windows-installer.exe`
+//   - `target/desktop-nsh/<Name>-Desktop-<version>-windows-<arch>.exe`
 // (`OpenBitFun` for the default product).
 //
 // Layout (what `nsh-windows-app` and the backend look for; see
@@ -25,6 +25,7 @@
 
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { desktopArchitecture } from "./release-assets.mjs";
 import {
   backendResources,
   buildAll,
@@ -32,7 +33,9 @@ import {
   copyResources,
   copyUiBundle,
   dshProfileResource,
+  packageTargetTriple,
   parseArgs,
+  preserveLegacyPackages,
   productIcon,
   requireFiles,
   resolvePackageProduct,
@@ -91,10 +94,10 @@ copyResources(
   app,
 );
 
-const arch = (options.target ?? process.arch).includes("aarch64") || process.arch === "arm64" ? "arm64" : "x64";
 writePackageInfo(app, { ...options, identity, version: pkg.version, inBundle: true, executable });
 console.log(`packaged ${app}`);
 if (buildInstaller) {
+  const arch = desktopArchitecture(packageTargetTriple(options.target));
   const installer = buildWindowsInstaller({
     sourceDir: app,
     outputDir: outDir,
@@ -107,6 +110,8 @@ if (buildInstaller) {
     run,
   });
   if (!installer.built) throw new Error(`Cannot build Windows installer: ${installer.reason}`);
+  requireFiles([installer.outputPath]);
+  preserveLegacyPackages(outDir, { appName, version: pkg.version, os: "windows", arch });
   console.log(`installer ${installer.outputPath}`);
 }
 if (!options.skipBuild) {

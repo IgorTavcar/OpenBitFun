@@ -7,10 +7,10 @@
 #       Developer ID signed (hardened runtime, timestamp), notarized and stapled
 #       when Apple signing is configured; otherwise the packaging script's ad hoc
 #       signature (artifact-only builds).
-#   target/<target>/release/bundle/dmg/OpenBitFun_<version>_<aarch64|x64>.dmg
+#   target/<target>/release/bundle/dmg/OpenBitFun-Desktop-<version>-macos-<arch>.dmg
 #       manual installer (app + /Applications link); signed when configured.
 #       `scripts/ci/verify-macos-signing.sh` notarizes and staples it.
-#   target/<target>/release/bundle/macos/OpenBitFun-nsh_<version>_<aarch64|x86_64>.app.tar.gz (+ .sig)
+#   target/<target>/release/bundle/macos/OpenBitFun-Desktop-<version>-macos-<arch>.app.tar.gz (+ .sig)
 #       in-app update package of the native updater (`darwin-<arch>-nsh`) and,
 #       through the `Contents/MacOS/openbitfun-desktop` link, of installed Tauri
 #       builds (`darwin-<arch>`). Signed with the release minisign key
@@ -31,8 +31,8 @@ set -euo pipefail
 target="${1:?usage: package-native-macos-release.sh <target-triple> <version>}"
 version="${2:?usage: package-native-macos-release.sh <target-triple> <version>}"
 case "${target}" in
-  aarch64-apple-darwin) arch=aarch64; dmg_arch=aarch64; lipo_arch=arm64 ;;
-  x86_64-apple-darwin) arch=x86_64; dmg_arch=x64; lipo_arch=x86_64 ;;
+  aarch64-apple-darwin) lipo_arch=arm64 ;;
+  x86_64-apple-darwin) lipo_arch=x86_64 ;;
   *) echo "Unsupported macOS target: ${target}" >&2; exit 1 ;;
 esac
 
@@ -43,8 +43,9 @@ source_app="${OPENBITFUN_NATIVE_APP:-target/desktop-nsh/OpenBitFun.app}"
 bundle="target/${target}/release/bundle"
 app="${bundle}/macos/OpenBitFun.app"
 runner="${app}/Contents/MacOS/OpenBitFun"
-dmg="${bundle}/dmg/OpenBitFun_${version}_${dmg_arch}.dmg"
-archive="${bundle}/macos/OpenBitFun-nsh_${version}_${arch}.app.tar.gz"
+names="${script_dir}/../release-assets.mjs"
+dmg="${bundle}/dmg/$(node "$names" "$version" "$target" installer)"
+archive="${bundle}/macos/$(node "$names" "$version" "$target" updater)"
 signing="${OPENBITFUN_APPLE_SIGNING_CONFIGURED:-false}"
 
 test -d "${source_app}" || { echo "Packaged app not found: ${source_app} (run pnpm run desktop-nsh:package:mac)" >&2; exit 1; }

@@ -3,10 +3,9 @@
 // one flat directory for the release manifest (`generate-tauri-latest-json.mjs`).
 //
 // The desktop ships only as the native NSH app. Its in-app update package is the
-// macOS archive `OpenBitFun-nsh_<version>_<arch>.app.tar.gz` plus its minisign
-// `.sig` (`scripts/ci/package-native-macos-release.sh`). Windows and Linux have no
-// in-place updater yet: their native packages are manual downloads, never
-// updater artifacts. A Tauri updater artifact (AppImage, deb, rpm, NSIS setup,
+// macOS archive `OpenBitFun-Desktop-<version>-macos-<arch>.app.tar.gz` plus its minisign
+// `.sig` (`scripts/ci/package-native-macos-release.sh`). Windows and Linux
+// are collected as installers. A Tauri updater artifact (AppImage, deb, rpm, NSIS setup,
 // Tauri `.app.tar.gz`) in the inputs fails the collection: a native release must
 // not publish a Tauri package under a newer version (the old app would reinstall
 // it in a loop). Each archive must hold one `OpenBitFun.app` that both updaters
@@ -20,7 +19,7 @@ import { basename, join } from 'path';
 import {
   classifyDesktopReleaseAsset,
   missingUpdaterArchiveEntries,
-  nativeUpdaterArchiveName,
+  publicDesktopAssetName,
 } from './desktop-release-assets.mjs';
 
 const args = parseArgs(process.argv.slice(2));
@@ -67,7 +66,7 @@ for (const file of walkFiles(assetsDir)) {
     fail(`Duplicate updater artifact for ${platform}: ${file} conflicts with ${collected[platform].source}`);
   }
 
-  const outputPath = join(outDir, nativeUpdaterArchiveName(version, asset.arch));
+  const outputPath = join(outDir, publicDesktopAssetName(file));
   copyFileSync(file, outputPath);
   // Copied byte for byte: the minisign signature covers the archive bytes,
   // not its name.

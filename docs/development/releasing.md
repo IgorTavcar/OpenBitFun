@@ -47,12 +47,12 @@ publication.
 
 ## GitHub downloads
 
-Stable, beta and nightly releases use `OpenBitFun-<Desktop|CLI>-<version>-<os>-<arch>`
-with the extensions below. The release version omits the leading `v` and any
-build metadata. `scripts/release-assets.mjs` maps the build targets to public
-names. CLI packages use those names before creating their checksums. Desktop
-signing and notarization keep their internal filenames until staging, where
-the archive and its detached signature receive matching public names.
+Local packaging and stable, beta and nightly releases use
+`OpenBitFun-<Desktop|CLI>-<version>-<os>-<arch>` with the extensions below.
+The release version omits the leading `v` and any build metadata.
+`scripts/release-assets.mjs` maps the build target to a filename before
+packaging. Signing, notarization, upload and download links keep that name.
+Recovery also accepts artifacts produced under the older names.
 
 | Platform | Desktop app | CLI | Desktop update |
 |---|---|---|---|

@@ -3,7 +3,7 @@
 //
 // Design:
 // 1. Native scroll physics stay in charge: smooth wheel/trackpad scrolling and
-//    momentum belong to the native `<List smoothWheel>` / `<Scroll smoothWheel>`.
+//    momentum belong to the native `<List>` / `<Scroll>`.
 //    This controller never runs a JS per-frame `scrollToOffset` chase loop.
 // 2. Single owner of bottom-following: keep `maintainVisibleContentPosition={{}}`
 //    for prepend anchoring only; when `following()` is true and content grows,
@@ -24,18 +24,8 @@
 //    `following()` is true.
 // 6. Coarse signals only & constant work per scroll frame.
 
-import { platform, signal, type Point, type ScrollEvent, type Signal, type WheelEvent } from "nsh";
+import { signal, type Point, type ScrollEvent, type Signal, type WheelEvent } from "nsh";
 import { isHeadlessMotionSync, motionReduced } from "./ui/motion";
-
-/**
- * Points one mouse-wheel line scrolls a conversation (`wheelLineHeight`), set to
- * what Chromium-based browsers and editors scroll so a notch moves the reader as
- * far as it does there: 100 per notch on Windows (three lines), 40 per AppKit line
- * on macOS (whose own acceleration still applies), 53 per notch on Linux. The
- * platform defaults (16, 10, a notch's length) move a 25.5pt-leading reply only
- * one to two lines per notch. Touchpads report points and never use it.
- */
-export const CONVERSATION_WHEEL_LINE_HEIGHT = platform.os === "windows" ? 33 : platform.os === "macos" ? 40 : platform.os === "linux" ? 53 : 0;
 
 /** Matches `<List loadMoreAtStartThreshold={0.5}>` so scroll-geometry detection aligns with NSH. */
 export const START_LOAD_THRESHOLD_RATIO = 0.5;

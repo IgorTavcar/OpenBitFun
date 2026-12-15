@@ -40,7 +40,7 @@ import { tr } from "../i18n";
 import { compactLayout, lineBoxHeight, palette, radii, space, textLineHeight, textStyle, touchSlop } from "../theme";
 import { StateMark, stateBorderColor, stateColor, stateWord, type MarkState } from "./fleet";
 import { Icon } from "./icons";
-import { pressTransition, tactileActiveStyle } from "./motion";
+import { motionReduced, pressTransition, tactileActiveStyle, wheelDeltaPoints } from "./motion";
 import { focusRingStyle, SkeletonBlock, TooltipBubble } from "./primitives";
 import { MoreMenu } from "./studio";
 
@@ -362,50 +362,21 @@ export function PetWindowContent(props: PetWindowContentProps) {
   const bubbles = () => petSessionBubbles();
   const maxScrollY = computed(() => petBubbleMaxScrollY(bubbles()));
   const isWindows = platform.os === "windows";
-  // Use a compact row as the wheel step. Windows sends 3 lines per notch,
-  // macOS and Linux send 1 line per notch; precision trackpads bypass this.
-  const wheelLineHeight = isWindows ? Math.round(PET_BUBBLE_STRIDE / 3) : PET_BUBBLE_STRIDE;
-  const scrollRef = signal<ScrollRef | null>(null);
-  const scrollOffsetY = signal(0);
-  let petWheelTargetY = 0;
-  let petWheelAt = 0;
-
-  effect(() => {
-    const count = bubbles().length;
-    if (count === 0) {
-      scrollOffsetY.set(0);
-      petWheelTargetY = 0;
-      petWheelAt = 0;
-      untracked(() => scrollRef.set(null));
-      return;
-    }
-    const maxY = maxScrollY();
-    const currentY = untracked(() => scrollOffsetY());
-    // Let NSH's ScrollContent clamping + `<Each>` resize-anchor `ScrollBy` pull the
-    // viewport back to `maxY`; issuing a synchronous `scrollTo` in the same commit
-    // puts `ScrollBy` after `Command::ScrollTo` in NSH v0.9.0 and double-shifts the list.
-    if (currentY > maxY) {
-      scrollOffsetY.set(maxY);
-      petWheelTargetY = maxY;
-    }
-  });
-
+  // A wheel over the sprite targets its sibling scroll view. Let NSH handle
+  // all input over the list itself, including precision gestures and inertia.
+  let scrollRef: ScrollRef | null = null;
+  let displayedY = 0;
+  let destination: number | undefined;
   const handlePetWheel = (event: WheelEvent) => {
-    const count = bubbles().length;
-    if (count <= MAX_PET_BUBBLES) return;
-    const node = scrollRef();
-    if (!node) return;
-    const dy = event.delta.y;
-    if (!Number.isFinite(dy) || dy === 0) return;
-    const maxY = maxScrollY();
-    const step = event.deltaMode === "lines" ? dy * wheelLineHeight : dy;
-    const now = Date.now();
-    const base = now - petWheelAt < 250 ? petWheelTargetY : scrollOffsetY();
-    const nextY = Math.max(0, Math.min(maxY, base + step));
-    petWheelTargetY = nextY;
-    petWheelAt = now;
-    scrollOffsetY.set(nextY);
-    node.scrollTo({ y: nextY, animated: event.deltaMode === "lines" });
+    if (!scrollRef || !maxScrollY()) return;
+    const step = wheelDeltaPoints(event);
+    if (!Number.isFinite(step) || !step) return;
+    const animated = event.deltaMode === "lines" && !motionReduced();
+    const base = animated && destination !== undefined && (destination - displayedY) * step > 0
+      ? destination : displayedY;
+    destination = Math.max(0, Math.min(maxScrollY(), base + step));
+    if (!animated) displayedY = destination;
+    scrollRef.scrollTo({ y: destination, animated });
   };
 
   return (
@@ -423,18 +394,18 @@ export function PetWindowContent(props: PetWindowContentProps) {
     >
       <If when={bubbles().length > 0}>
         <Scroll
-          ref={node => scrollRef.set(node)}
+          ref={node => {
+            scrollRef = node;
+            displayedY = 0;
+            destination = undefined;
+          }}
           testID="pet-session-bubbles"
           accessibilityLabel="pet-session-bubbles"
           smoothWheel
-          wheelLineHeight={wheelLineHeight}
           scrollbar={false}
-          scrollEventThrottle={16}
           scrollable={bubbles().length > MAX_PET_BUBBLES}
-          onScroll={event => {
-            const next = Math.round(event.offset.y);
-            if (next !== untracked(scrollOffsetY)) scrollOffsetY.set(next);
-          }}
+          onScroll={event => { displayedY = event.offset.y; }}
+          onScrollEnd={() => { destination = undefined; }}
           style={{
             width: PET_BUBBLE_MAX_WIDTH,
             height: petBubbleViewportHeight(bubbles()),
@@ -465,9 +436,7 @@ export function PetWindowContent(props: PetWindowContentProps) {
         hitSlop={touchSlop(props.height)}
         onPress={() => props.onOpen()}
         onWheel={handlePetWheel}
-        onMouseLeave={() => {
-          petWheelAt = 0;
-        }}
+        onMouseLeave={() => { destination = undefined; }}
         onContextMenu={event =>
           void Menu.popup(
             [

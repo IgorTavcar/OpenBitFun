@@ -1,7 +1,7 @@
 import { batch, cleanup, effect, lifecycle, signal, untracked, type Bounds, type ViewStyle } from "nsh";
 import type { TextViewDocument, TextViewInline } from "nsh/base";
 import { LARGE_MARKDOWN_CHARS } from "../format";
-import { measureVisualUnits, snapGraphemeEnd } from "../streamPacer";
+import { measureVisualUnits, snapGraphemeEnd } from "./answerUnits";
 import { textLineHeight, typeScale } from "../theme";
 import { isHeadlessMotionSync, motionReduced } from "../ui/motion";
 
@@ -12,8 +12,9 @@ const LINE_MS = 96;
 const CATCH_UP_MS = 600;
 const LINE_FADE = 1.65;
 const GLYPH_MS = 128;
-const GLYPH_PAINT_MS = 32;
-const LINE_PAINT_MS = 64;
+// Batch source changes to avoid parsing long Markdown on every display tick.
+// Opacity and line masks still advance on every frame.
+const MARKDOWN_BATCH_MS = 64;
 
 /** About a dozen CJK characters arriving faster than a word at a time.
  * The gap between entry and exit keeps uneven network packets in one mode. */
@@ -23,7 +24,7 @@ export function answerTempo(load: number, elapsed: number, units: number, fast: 
 }
 
 function fade(color: string, fraction: number): string {
-  const opacity = 1 - (1 - Math.max(0, Math.min(1, fraction))) ** 2;
+  const opacity = Math.max(0, Math.min(1, fraction));
   return `color-mix(in srgb, ${color} ${Math.round(opacity * 100)}%, transparent)`;
 }
 
@@ -122,16 +123,15 @@ export function createAnswerReveal(
     text.set(target);
   }
 
-  function paint() {
+  function paint(now: number) {
     frame = undefined;
-    batch(advance);
+    batch(() => advance(now));
   }
 
-  function advance() {
-    const now = Date.now();
+  function advance(now: number) {
     const previous = untracked(text);
     const hadMask = !!lines;
-    const publish = target !== previous && now - lastPaint >= (tempo.fast ? LINE_PAINT_MS : GLYPH_PAINT_MS);
+    const publish = target !== previous && (!(tempo.fast || lines) || now - lastPaint >= MARKDOWN_BATCH_MS);
     if (publish) {
       if (tempo.fast || lines) {
         lines ??= { origin: height, step: textLineHeight(typeScale.prose, 1.6), phase: 0, time: now, period: LINE_MS };
@@ -156,11 +156,8 @@ export function createAnswerReveal(
       }
     }
     if (ink.length || untracked(tail)) {
-      const last = untracked(tail);
-      if (!ink.length || !last || now - last.now >= GLYPH_PAINT_MS || publish) {
-        ink = ink.filter(glyph => now - glyph.at < GLYPH_MS);
-        tail.set(ink.length ? { ink: ink.slice(), now } : undefined);
-      }
+      ink = ink.filter(glyph => now - glyph.at < GLYPH_MS);
+      tail.set(ink.length ? { ink: ink.slice(), now } : undefined);
     }
     // Removing the cap can reveal the final part of a burst in one layout.
     // Keep the observer live until that layout has actually been delivered.
@@ -217,7 +214,7 @@ export function createAnswerReveal(
       return;
     }
     if (next === previous) return;
-    const now = Date.now();
+    const now = performance.now();
     tempo = answerTempo(tempo.load, now - lastInput, measureVisualUnits(next, previous.length), tempo.fast);
     lastInput = now;
     if (entering) {
@@ -226,7 +223,7 @@ export function createAnswerReveal(
       text.set("");
       lastPaint = now;
     }
-    if (frame === undefined) paint();
+    if (frame === undefined) frame = requestAnimationFrame(paint);
   });
   return { text, style, tail, pending, onLayout, onVisibleLayout };
 }

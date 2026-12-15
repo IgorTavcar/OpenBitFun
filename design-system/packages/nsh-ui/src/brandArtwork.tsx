@@ -13,7 +13,6 @@ type Track = readonly { offset: number; pose: NumericPose }[];
 const partNames = ["body", "lever", "face", "eyes"] as const;
 const neutral: NumericPose = { x: 0, y: 0, angle: 0, sx: 1, sy: 1, opacity: 1 };
 const actorAtRest: NumericActorPose = { body: neutral, lever: neutral, face: neutral, eyes: neutral };
-const curve = [0.4, 0, 0.2, 1] as [number, number, number, number];
 const fullTurn = Math.PI * 2;
 const paths = new Map<string, Path2D>();
 
@@ -133,13 +132,9 @@ function trackPose(track: Track, clock: AnimatedNode): Pose {
   const inputRange = track.map(frame => frame.offset);
   const channel = (key: keyof Pose) => {
     const outputRange = track.map(frame => frame.pose[key]);
-    return outputRange.every(value => value === outputRange[0]) ? outputRange[0] : clock.interpolate({ easing: curve, inputRange, outputRange });
+    return outputRange.every(value => value === outputRange[0]) ? outputRange[0] : clock.interpolate({ easing: "linear", inputRange, outputRange });
   };
   return { x: channel("x"), y: channel("y"), angle: channel("angle"), sx: channel("sx"), sy: channel("sy"), opacity: channel("opacity") };
-}
-
-function cubic(t: number, a: number, b: number) {
-  return 3 * a * t * (1 - t) ** 2 + 3 * b * t ** 2 * (1 - t) + t ** 3;
 }
 
 function trackSnapshot(track: Track, position: number): NumericPose {
@@ -147,15 +142,7 @@ function trackSnapshot(track: Track, position: number): NumericPose {
   const to = track.find(frame => frame.offset > position);
   if (!to) return from.pose;
   const x = (position - from.offset) / (to.offset - from.offset);
-  let min = 0;
-  let max = 1;
-  for (let step = 0; step < 15; step++) {
-    const mid = (min + max) / 2;
-    if (cubic(mid, curve[0], curve[2]) < x) min = mid;
-    else max = mid;
-  }
-  const y = cubic((min + max) / 2, curve[1], curve[3]);
-  const channel = (key: keyof Pose) => from.pose[key] + (to.pose[key] - from.pose[key]) * y;
+  const channel = (key: keyof Pose) => from.pose[key] + (to.pose[key] - from.pose[key]) * x;
   return { x: channel("x"), y: channel("y"), angle: channel("angle"), sx: channel("sx"), sy: channel("sy"), opacity: channel("opacity") };
 }
 
@@ -591,7 +578,7 @@ export function OutlineMark(props: { size: number; ink: string; active?: boolean
   effect(() => {
     scale.set(1);
     if (props.active && !reduceMotion() && lifecycle() !== "background") {
-      void scale.keyframes([0.99, 1, 0.99], { duration: 3200, easing: "easeInOut", iterations: "infinite" });
+      void scale.keyframes([0.99, 1, 0.99], { duration: 3200, easing: "linear", iterations: "infinite" });
     }
   });
   cleanup(() => { void scale.stop(); });
@@ -661,7 +648,7 @@ export function OpenBitFunLogoMark(props: { size?: number; color: string; access
 
 function AnimatedContourMark(props: { size: number; ink: string; active?: boolean; variant: "counter-rotate" | "construction" }) {
   const clock = createAnimatedValue(0);
-  const angle = clock.interpolate({ inputRange: [0, 0.42, 1], outputRange: [0, Math.PI / 3, Math.PI / 3], easing: "easeInOut" });
+  const angle = clock.interpolate({ inputRange: [0, 0.42, 1], outputRange: [0, Math.PI / 3, Math.PI / 3], easing: "linear" });
   const reveal = clock.interpolate({ inputRange: [0, 0.328, 0.625, 0.953, 1], outputRange: [1, 0, 0, -1, 1] });
   const solid = clock.interpolate({ inputRange: [0, 0.328, 0.4375, 0.516, 0.625, 1], outputRange: [0, 0, 1, 1, 0, 0] });
   const trace = clock.interpolate({ inputRange: [0, 0.025, 0.328, 0.4375, 0.516, 0.625, 0.929, 0.953, 1], outputRange: [0, 1, 1, 0, 0, 1, 1, 0, 0] });

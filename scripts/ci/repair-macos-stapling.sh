@@ -10,8 +10,8 @@ test -n "${OPENBITFUN_SIGNING_PUBKEY:-}"
 bundle="target/$target/release/bundle"
 app="$bundle/macos/OpenBitFun.app"
 shopt -s nullglob
-# The native updater archive (scripts/ci/package-native-macos-release.sh).
-updaters=("$bundle/macos/"OpenBitFun-nsh_*.app.tar.gz)
+# Existing verification runs may still carry the old archive name.
+updaters=("$bundle/macos/"OpenBitFun-Desktop-*-macos-*.app.tar.gz "$bundle/macos/"OpenBitFun-nsh_*.app.tar.gz)
 test "${#updaters[@]}" -eq 1
 updater="${updaters[0]}"
 updater_name="$(basename "$updater")"

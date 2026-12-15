@@ -23,6 +23,20 @@ test("the line mask grows one line at a time and only shades new rows even deep 
   expect(deep.maskImage!.length).toBeLessThan(400);
 });
 
+test("glyph opacity is linear on each display tick", () => {
+  const document: TextViewDocument = { blocks: [
+    { type: "paragraph", content: [{ type: "text", text: "新" }] },
+  ] };
+  for (const hz of [60, 90, 120, 144]) {
+    for (let frame = 1; frame < hz * 0.128; frame++) {
+      const now = frame * 1000 / hz;
+      const block = fadeAnswerTail(document, "新", { now, ink: [{ start: 0, at: 0 }] }, "currentColor").blocks[0];
+      if (block?.type !== "paragraph" || block.content[0]?.type !== "textStyle") throw new Error("Missing ink");
+      expect(block.content[0].color).toContain(Math.round(100 * now / 128) + "%");
+    }
+  }
+});
+
 test("a slow tail fades only new text and keeps joined glyphs and link targets intact", () => {
   const link = { type: "link" as const, url: "https://example.com", content: [{ type: "text" as const, text: "来源" }] };
   const prefix = "[来源](https://example.com) 之前";

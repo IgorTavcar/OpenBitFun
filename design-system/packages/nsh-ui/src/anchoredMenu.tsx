@@ -6,7 +6,7 @@ import { focusPaint, lineBoxHeight, sizeToken, space, token, useAppearance, type
 import { Icon, type LibraryIconName } from "./icon";
 import { MenuConfirmItem, MenuItem, MenuList, MenuSection, MenuSeparator } from "./menu";
 import {
-  MOTION_DURATION, MOTION_EASE_DRAWER_BEZIER, SlidingRowHighlight, createRowMetrics,
+  MOTION_DURATION, SlidingRowHighlight, createRowMetrics,
   popoverOrigin, popupMenuTransform, pressTransition, tactileActiveStyle,
 } from "./motion";
 import { registerEscapeDismiss } from "./overlayStack";
@@ -601,11 +601,9 @@ export function DropdownMenu(props: DropdownMenuProps) {
           when={props.open && props.anchor != null ? props.items : null}
           enterDuration={props.compactItemHeight ? MOTION_DURATION.menuInMobile : MOTION_DURATION.menuIn}
           exitDuration={MOTION_DURATION.menuOut}
-          easing={MOTION_EASE_DRAWER_BEZIER}
           onExitComplete={props.onExitComplete}
         >
           {items => <PopupOverlay
-            opaqueSurface
             anchor={props.anchor ?? null}
             placement={props.placement ?? "bottom"}
             align={props.align ?? "start"}

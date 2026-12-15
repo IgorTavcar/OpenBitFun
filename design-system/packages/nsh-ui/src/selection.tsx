@@ -137,7 +137,7 @@ export function StatusDot(props: { color?: string; size?: number; pulse?: boolea
     borderRadius: sizeToken("radius.pill"), borderWidth: variant() === "solid" ? 0 : 1.5,
     borderColor: color(), backgroundColor: variant() === "solid" ? color() : "transparent", flexDirection: "row",
     animationName: props.pulse ? "pulse" : "none", animationDuration: 1600,
-    animationTimingFunction: "ease-in-out", animationIterationCount: props.pulse ? "infinite" : 1,
+    animationTimingFunction: "linear", animationIterationCount: props.pulse ? "infinite" : 1,
   }}>
     <If when={variant() === "half"}><View style={{ width: "50%", height: "100%", backgroundColor: color() }} /></If>
   </View>;

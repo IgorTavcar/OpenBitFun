@@ -1,6 +1,53 @@
 --- a/src/scroll.rs
 +++ b/src/scroll.rs
-@@ -1505,20 +1505,23 @@
+@@ -409,22 +409,19 @@
+     Points((offset.0 - start.0).clamp(travel.min(0.0), travel.max(0.0)))
+ }
+
+-/// Cubic ease out of `t` (0 to 1).
+-pub fn ease_out(t: f64) -> f32 {
+-    let t = t.clamp(0.0, 1.0);
+-    (1.0 - (1.0 - t).powi(3)) as f32
+-}
+-
+-/// How long (ms) an eased move of `distance` that starts at `velocity`
+-/// (points per ms, in its direction) takes: ease out starts at 3 ×
+-/// distance / duration, which then matches the release.
++/// Progress for a timed scroll or zoom on the display clock.
++pub fn linear_progress(t: f64) -> f32 {
++    t.clamp(0.0, 1.0) as f32
++}
++
++/// Duration in ms for a linear snap at the release speed (points per ms).
+ pub fn snap_duration(distance: Points, velocity: f32) -> f64 {
+     let (distance, v) = (distance.0, velocity);
+     if distance.abs() < 0.5 {
+         return 0.0;
+     }
+     if v * distance > 0.0 {
+-        (3.0 * distance.abs() / v.abs()).clamp(180.0, 600.0) as f64
++        (distance.abs() / v.abs()).clamp(180.0, 600.0) as f64
+     } else {
+         ANIMATION
+     }
+@@ -1477,7 +1474,7 @@
+             end,
+         } => {
+             let t = (now - start) / duration;
+-            moved_to(host, from.lerp(to, ease_out(t)));
++            moved_to(host, from.lerp(to, linear_progress(t)));
+             if t >= 1.0 {
+                 set_phase(host, Phase::Idle);
+                 if momentum {
+@@ -1498,27 +1495,30 @@
+             duration,
+         } => {
+             let t = (now - start) / duration;
+-            let k = ease_out(t);
++            let k = linear_progress(t);
+             zoom_at(host, from + (to - from) * k, from_c.lerp(to_c, k), at);
+             if t >= 1.0 {
+                 set_phase(host, Phase::Idle);
              }
          }
          Phase::Wheel {
@@ -28,7 +75,16 @@
              // A mouse wheel came to rest (a glide where it was going):
              // snapping views move on to the next snap point in the wheel's
              // direction, and a view pulled past an edge bounces back.
-@@ -2186,11 +2189,8 @@
+@@ -1812,7 +1812,7 @@
+     };
+     interrupt(host);
+     if animated {
+-        animate_to(host, target, ANIMATION, false, true);
++        animate_to(host, target, wheel_glide::DURATION, false, true);
+     } else {
+         moved_to(host, target);
+     }
+@@ -2186,11 +2186,8 @@
      wheel_by(host, delta, false);
  }
 
@@ -38,11 +94,84 @@
 -/// speed it has, so a run of notches is one motion. It settles as
 -/// [`wheel`] does.
 +/// Glide a discrete notch by `delta` ([`wheel_glide`]). Same-direction
-+/// notches keep the current speed. The view settles as [`wheel`] does.
++/// notches extend the destination. The view settles as [`wheel`] does.
  #[doc(hidden)]
  pub fn wheel_smooth(host: &impl ScrollHost, delta: Point<Points>) {
      wheel_by(host, delta, true);
-@@ -2234,7 +2234,7 @@
+@@ -2206,27 +2203,64 @@
+     .unwrap_or(false)
+ }
+
+-/// A notch's `delta` (points the platform gave it, `line` points a line
+-/// along each axis) in the view's own lines (`wheelLineHeight`), when it
+-/// sets them.
++/// Use the same line distance everywhere, independent of the size of the
++/// scroll view. Windows reports several lines per notch, AppKit reports
++/// accelerated lines and GTK supplies a viewport-dependent notch length.
++#[doc(hidden)]
++pub fn wheel_line_height(configured: Points) -> f32 {
++    if configured.0 > 0.0 {
++        configured.0
++    } else if cfg!(target_os = "windows") {
++        33.0
++    } else if cfg!(target_os = "linux") {
++        53.0
++    } else {
++        40.0
++    }
++}
++
++/// Normalize mouse wheel lines only. Precision gestures are already in points.
+ #[doc(hidden)]
+ pub fn wheel_line(
+     host: &impl ScrollHost,
+     delta: Point<Points>,
+     line: Point<Points>,
+ ) -> Point<Points> {
+-    let height = host
+-        .scroll(|s, _| s.behavior.wheel_line_height)
+-        .unwrap_or(Points::ZERO)
+-        .0;
++    let height = wheel_line_height(
++        host.scroll(|s, _| s.behavior.wheel_line_height)
++            .unwrap_or(Points::ZERO),
++    );
+     let axis = |d: Points, line: Points| {
+-        if height > 0.0 && line.0 > 0.0 {
++        if line.0 > 0.0 {
+             Points(d.0 * height / line.0)
+         } else {
+             d
+         }
+     };
+     point(axis(delta.x, line.x), axis(delta.y, line.y))
++}
++
++/// Apply the same discrete/precise distinction to every desktop scroll view.
++/// Precision wheel fractions stay direct even when a view sets smoothWheel.
++#[doc(hidden)]
++pub fn wheel_notch(
++    host: &impl ScrollHost,
++    delta: Point<Points>,
++    line: Point<Points>,
++    reduce_motion: bool,
++) -> Option<(f32, f32)> {
++    let whole = |d: Points, unit: Points| unit.0 > 0.0 && d.0.abs() >= unit.0 * 0.999;
++    let d = wheel_line(host, delta, line);
++    if !reduce_motion
++        && (whole(delta.x, line.x) || whole(delta.y, line.y))
++        && host
++            .scroll(|s, _| !s.zooms() && !s.behavior.snaps() && !s.behavior.paging)
++            .unwrap_or(false)
++    {
++        wheel_smooth(host, d);
++        return None;
++    }
++    Some((d.x.0, d.y.0))
+ }
+
+ fn wheel_by(host: &impl ScrollHost, delta: Point<Points>, smooth: bool) {
+@@ -2234,7 +2268,7 @@
      if !enabled(host) {
          return;
      }
@@ -51,7 +180,7 @@
          Phase::Wheel {
              gesture,
              total,
-@@ -2262,12 +2262,10 @@
+@@ -2262,12 +2296,10 @@
              Offset::new(dy, 0.0)
          };
          let pos = s.pos();
@@ -61,16 +190,71 @@
 -            Some((raw, _)) if smooth => raw,
 -            _ => pos,
 -        };
-+        // Only same-direction notches inherit the target and velocity.
++        // Only same-direction notches inherit the target.
 +        last = last
 +            .filter(|&(raw, _)| smooth && !wheel_glide::reverses(pos.into(), raw.into(), d.into()));
 +        let from = last.map_or(pos, |(raw, _)| raw);
          // Past an edge (the refresh space) wheels only move back.
          let one =
              |p: f32, d: f32, min: f32, max: f32| (p + d).clamp(min.min(p), max.max(min).max(p));
-@@ -3601,6 +3599,30 @@
+@@ -2779,10 +2811,11 @@
+         let p = Points;
+         assert_eq!(snap_duration(p(0.2), 1.0), 0.0);
+         assert_eq!(snap_duration(p(100.0), -1.0), ANIMATION);
+-        assert_eq!(snap_duration(p(300.0), 1.0), 600.0);
+-        assert_eq!(snap_duration(p(300.0), 3.0), 300.0);
+-        assert_eq!(ease_out(1.0), 1.0);
+-        assert_eq!(ease_out(2.0), 1.0);
++        assert_eq!(snap_duration(p(300.0), 1.0), 300.0);
++        assert_eq!(snap_duration(p(300.0), 3.0), 180.0);
++        assert_eq!(linear_progress(0.5), 0.5);
++        assert_eq!(linear_progress(1.0), 1.0);
++        assert_eq!(linear_progress(2.0), 1.0);
      }
- 
+
+     #[test]
+@@ -3180,7 +3213,7 @@
+         assert!(center.y.0 > 20.0, "center stays in viewport: {center:?}");
+         assert_eq!(progress, Percentage(1.0));
+         assert!(
+-            near_end_opacity > 0.0 && near_end_opacity < 0.1,
++            (near_end_opacity - 1.0 / 6.0).abs() < 0.0001,
+             "{near_end_opacity}"
+         );
+         host.tick(ANIMATION + ANIMATION);
+@@ -3534,7 +3567,7 @@
+         let host = TestHost::new(scroll_state((300.0, 10_000.0), false));
+         let notch = |dy: f32| wheel_step(&host, pt(0.0, dy));
+         notch(48.0);
+-        // It eases there instead of jumping.
++        // Sixty milliseconds through a 100 ms step.
+         assert_eq!(host.state.borrow().y.0, 0.0);
+         assert_eq!(host.state.borrow().goal(), 48.0);
+         // A notch during the glide adds to its goal.
+@@ -3564,17 +3597,17 @@
+     }
+
+     #[test]
+-    fn smooth_wheel_notches_glide_on_chromiums_curve() {
++    fn smooth_wheel_notches_are_linear() {
+         let mut smooth = scroll_state((300.0, 10_000.0), false);
+         smooth.behavior.smooth_wheel = true;
+         let host = TestHost::new(smooth);
+         assert!(smooth_wheel(&host));
+         wheel_smooth(&host, pt(0.0, 40.0));
+-        // It eases there instead of jumping.
++        // Sixty milliseconds through a 100 ms step.
+         assert_eq!(host.state.borrow().y.0, 0.0);
+         frame(&host, 60.0);
+         let y = host.state.borrow().y.0;
+-        assert!(y > 0.0 && y < 40.0, "{y}");
++        assert_eq!(y, 24.0);
+         // A notch during the glide goes on from where the last pointed.
+         wheel_smooth(&host, pt(0.0, 40.0));
+         assert!(matches!(
+@@ -3601,13 +3634,69 @@
+     }
+
      #[test]
 +    fn smooth_wheel_arrives_at_glide_end_without_waiting_for_idle() {
 +        let mut smooth = scroll_state((300.0, 10_000.0), false);
@@ -96,12 +280,53 @@
 +    }
 +
 +    #[test]
++    fn notch_distance_and_precision_are_independent_of_the_view() {
++        let step = wheel_line_height(Points::ZERO);
++        for smooth in [true, false] {
++            for line in [10.0, 50.0] {
++                let mut state = scroll_state((300.0, 10_000.0), false);
++                state.behavior.smooth_wheel = smooth;
++                let host = TestHost::new(state);
++                let notch = pt(0.0, line);
++                assert_eq!(
++                    wheel_notch(&host, pt(0.0, line / 4.0), notch, false),
++                    Some((0.0, step / 4.0))
++                );
++                assert_eq!(wheel_notch(&host, notch, notch, true), Some((0.0, step)));
++                assert_eq!(wheel_notch(&host, notch, notch, false), None);
++                frame(&host, 50.0);
++                assert_eq!(host.state.borrow().y.0, step / 2.0);
++                frame(&host, 100.0);
++                assert_eq!(host.state.borrow().y.0, step);
++            }
++        }
++    }
++
++    #[test]
      fn wheel_line_height_rescales_a_notch() {
          let mut lines = scroll_state((300.0, 10_000.0), false);
          let host = TestHost::new(lines.clone());
+-        // The platform's own line by default.
++        // An identical notch in differently-sized views travels the same distance.
++        let step = wheel_line_height(Points::ZERO);
++        assert_eq!(
++            wheel_line(&host, pt(10.0, 50.0), pt(10.0, 50.0)),
++            pt(step, step)
++        );
++        assert_eq!(
++            wheel_line(&host, pt(50.0, 100.0), pt(50.0, 100.0)),
++            pt(step, step)
++        );
+         assert_eq!(
+             wheel_line(&host, pt(0.0, 30.0), pt(10.0, 10.0)),
+-            pt(0.0, 30.0)
++            pt(0.0, 3.0 * step)
+         );
+         lines.behavior.wheel_line_height = Points(40.0);
+         let host = TestHost::new(lines);
 --- a/src/scroll/wheel_glide.rs
 +++ b/src/scroll/wheel_glide.rs
-@@ -1,11 +1,7 @@
+@@ -1,318 +1,63 @@
 -//! A mouse wheel's smooth scroll, as Chromium animates one
 -//! (`cc/animation/scroll_offset_animation_curve.cc`, `ScrollType::kMouseWheel`):
 -//! each step eases in and out (`cubic-bezier(0.42, 0, 0.58, 1)`) to its
@@ -110,102 +335,230 @@
 -//! where the glide is, at the speed it has there, so a run of steps flows
 -//! into one motion instead of restarting each time. Without it every step
 -//! landed at once, a jump per event. Times are ms, offsets points.
-+//! A discrete wheel step takes 133–146 ms. Same-direction steps extend
-+//! the target at the glide's current speed. Reversing cancels the distance
-+//! still queued and starts from the last displayed offset.
-+//! Times are ms, offsets points.
- //!
- //! `smoothWheel` glides a scroll view's notches with it on every desktop:
- //! the shared scroll views (Linux, Windows, GPUI: [`super::wheel_smooth`])
-@@ -63,17 +59,19 @@
-     }
+-//!
+-//! `smoothWheel` glides a scroll view's notches with it on every desktop:
+-//! the shared scroll views (Linux, Windows, GPUI: [`super::wheel_smooth`])
+-//! and macOS's own.
++//! Linear motion for discrete wheel steps. All times use the host frame clock in ms.
++//! High-resolution gestures go directly to the platform scroll view.
+
+ use crate::geometry::{Point, Points, point};
+
+-/// An offset or a change of one (points).
++/// Keep this duration in sync with the web player.
++pub const DURATION: f64 = 100.0;
++
+ #[derive(Debug, Default, Clone, Copy, PartialEq)]
+-struct Offset {
+-    x: f32,
+-    y: f32,
++pub struct Glide {
++    initial: Point<Points>,
++    end: f64,
  }
- 
+
+-impl Offset {
+-    fn lerp(self, to: Self, k: f32) -> Self {
+-        Self {
+-            x: self.x + (to.x - self.x) * k,
+-            y: self.y + (to.y - self.y) * k,
+-        }
+-    }
+-}
+-
+-impl std::ops::Add for Offset {
+-    type Output = Self;
+-
+-    fn add(self, o: Self) -> Self {
+-        Self {
+-            x: self.x + o.x,
+-            y: self.y + o.y,
+-        }
+-    }
+-}
+-
+-impl std::ops::Sub for Offset {
+-    type Output = Self;
+-
+-    fn sub(self, o: Self) -> Self {
+-        Self {
+-            x: self.x - o.x,
+-            y: self.y - o.y,
+-        }
+-    }
+-}
+-
+-impl From<Point<Points>> for Offset {
+-    fn from(p: Point<Points>) -> Self {
+-        Self { x: p.x.0, y: p.y.0 }
+-    }
+-}
+-
+-impl From<Offset> for Point<Points> {
+-    fn from(o: Offset) -> Self {
+-        point(Points(o.x), Points(o.y))
+-    }
+-}
+-
 -/// One 60 Hz frame (ms): Chromium counts its durations in them.
-+/// One 60 Hz frame (ms): durations scale with step size in 60 Hz frames.
- const FRAME: f64 = 1000.0 / 60.0;
+-const FRAME: f64 = 1000.0 / 60.0;
 -/// Chromium's `kInverseDelta*`: steps up to 120 points take 12 frames,
 -/// from 480 points 6, linearly between.
-+/// Give longer steps more frames. Even accelerated steps settle within
-+/// the 150 ms idle window. Keep the Web player's glide in sync.
- const RAMP_START: f64 = 120.0;
- const RAMP_END: f64 = 480.0;
+-const RAMP_START: f64 = 120.0;
+-const RAMP_END: f64 = 480.0;
 -const MIN_FRAMES: f64 = 6.0;
 -const MAX_FRAMES: f64 = 12.0;
 -/// The ease-in-out curve's control points (`kEaseInOutControlPoints`).
 -const X1: f64 = 0.42;
 -const X2: f64 = 0.58;
-+const MIN_FRAMES: f64 = 8.0;
-+const MAX_FRAMES: f64 = 8.75;
-+/// Linear time (x(t) = t). Start at 40% of the mean speed so even the
-+/// first display frame moves, then accelerate and settle at zero speed.
-+const X1: f64 = 1.0 / 3.0;
-+const Y1_INITIAL: f64 = 0.4 / 3.0;
-+const X2: f64 = 2.0 / 3.0;
- const Y2: f64 = 1.0;
- /// Chromium's `kEpsilon` (points, and seconds for durations).
- const EPSILON: f64 = 0.01;
-@@ -90,8 +88,7 @@
-     retarget: f64,
-     /// When it ends, from `start`.
-     total: f64,
+-const Y2: f64 = 1.0;
+-/// Chromium's `kEpsilon` (points, and seconds for durations).
+-const EPSILON: f64 = 0.01;
+-
+-/// The glide in flight. `target` is kept by the caller (the wheel phase's
+-/// `raw`), so a shift of the content moves it with the rest.
+-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+-pub struct Glide {
+-    /// Where the current segment starts.
+-    initial: Offset,
+-    /// The curve's time origin (ms, the frames' clock).
+-    start: f64,
+-    /// When the current segment began, from `start`.
+-    retarget: f64,
+-    /// When it ends, from `start`.
+-    total: f64,
 -    /// The segment's first control point's y: 0, or what carries the
 -    /// previous segment's speed on.
-+    /// Initial control point or one carrying the previous segment's speed.
-     y1: f64,
- }
-
-@@ -107,24 +104,28 @@
+-    y1: f64,
+-}
+-
+-/// The larger component, with its sign (`MaximumDimension`).
+-fn major(d: Offset) -> f64 {
+-    if d.x.abs() > d.y.abs() {
+-        d.x as f64
+-    } else {
+-        d.y as f64
+-    }
+-}
+-
 -/// How long a segment of `delta` takes, less what it is late by
 -/// (`EaseInOutSegmentDuration`, `kInverseDelta`).
-+/// How long a segment of `delta` takes, less what it is late by.
- fn segment(delta: Offset, late: f64) -> f64 {
+-fn segment(delta: Offset, late: f64) -> f64 {
 -    let slope = (MIN_FRAMES - MAX_FRAMES) / (RAMP_END - RAMP_START);
 -    let offset = MAX_FRAMES - RAMP_START * slope;
 -    let frames = (offset + major(delta).abs() * slope).clamp(MIN_FRAMES, MAX_FRAMES);
-+    let progress = (major(delta).abs() - RAMP_START) / (RAMP_END - RAMP_START);
-+    let frames = MIN_FRAMES + (MAX_FRAMES - MIN_FRAMES) * progress.clamp(0.0, 1.0);
-+    // Sample against the display clock, independent of the refresh rate.
-     (frames * FRAME - late).max(0.0)
- }
- 
-+/// Test the incoming step before accumulating it or clamping to an edge.
-+/// Even a small reversal must cancel *all* outstanding travel. The last
-+/// displayed position can be a frame behind the interpolated position.
+-    (frames * FRAME - late).max(0.0)
++/// Reversing cancels the remaining distance, starting at the displayed position.
 +pub fn reverses(shown: Point<Points>, target: Point<Points>, step: Point<Points>) -> bool {
 +    (target.x.0 - shown.x.0) * step.x.0 < 0.0 || (target.y.0 - shown.y.0) * step.y.0 < 0.0
-+}
-+
+ }
+
  impl Glide {
 -    /// A glide from `initial` to `target` starting `now`: one frame in
 -    /// already, as Chromium starts it (`animation_start_offset`), so the
 -    /// first frame drawn has moved.
-+    /// A glide from `initial` to `target` starting `now`.
      pub fn new(initial: Point<Points>, target: Point<Points>, now: f64) -> Self {
-         let (initial, target) = (Offset::from(initial), Offset::from(target));
+-        let (initial, target) = (Offset::from(initial), Offset::from(target));
          Self {
              initial,
 -            start: now - FRAME,
-+            start: now,
-             retarget: 0.0,
-             total: segment(target - initial, 0.0),
+-            retarget: 0.0,
+-            total: segment(target - initial, 0.0),
 -            y1: 0.0,
-+            y1: Y1_INITIAL,
++            end: if initial == target {
++                now
++            } else {
++                now + DURATION
++            },
          }
      }
- 
-@@ -196,26 +198,36 @@
+
+-    /// When it arrives (ms, the frames' clock).
+     pub fn end(&self) -> f64 {
+-        self.start + self.total
++        self.end
+     }
+
+-    /// Moved with the content by `d` (`ApplyAdjustment`).
++    /// The caller shifts the destination along with the content.
+     pub fn shifted(self, d: Point<Points>) -> Self {
+         Self {
+-            initial: self.initial + d.into(),
++            initial: point(self.initial.x + d.x, self.initial.y + d.y),
+             ..self
          }
-         let old_duration = self.total - self.retarget;
-         if old_duration <= 0.0 {
--            self.total = segment(delta, late);
-+            self.initial = here;
-+            self.retarget = t;
-+            self.total = t + segment(delta, late);
-+            self.y1 = Y1_INITIAL;
+     }
+
+-    fn curve(&self) -> Bezier {
+-        Bezier::new(X1, self.y1, X2, Y2)
++    pub fn value(&self, target: Point<Points>, now: f64) -> Point<Points> {
++        if now >= self.end {
++            return target;
++        }
++        let t = (1.0 - (self.end - now) / DURATION).clamp(0.0, 1.0) as f32;
++        let axis = |a: Points, b: Points| Points(a.0 + (b.0 - a.0) * t);
++        point(
++            axis(self.initial.x, target.x),
++            axis(self.initial.y, target.y),
++        )
+     }
+
+-    /// Where it is at `now` on its way to `target` (`GetValue`).
+-    pub fn value(&self, target: Point<Points>, now: f64) -> Point<Points> {
+-        self.at(target.into(), now).into()
+-    }
+-
+-    fn at(&self, target: Offset, now: f64) -> Offset {
+-        let duration = self.total - self.retarget;
+-        let t = now - self.start - self.retarget;
+-        if duration <= 0.0 || t >= duration {
+-            return target;
+-        }
+-        if t <= 0.0 {
+-            return self.initial;
+-        }
+-        let p = self.curve().solve(t / duration);
+-        self.initial.lerp(target, p as f32)
+-    }
+-
+-    /// Its speed at curve time `t` (points per second, `CalculateVelocity`).
+-    fn velocity(&self, target: Offset, t: f64) -> f64 {
+-        let duration = self.total - self.retarget;
+-        if duration <= 0.0 {
+-            return 0.0;
+-        }
+-        let slope = self.curve().velocity((t - self.retarget) / duration);
+-        slope * (major(target - self.initial) / (duration / 1000.0))
+-    }
+-
+-    /// A step during the glide moved its target from `old` to `new` at
+-    /// `now` (`UpdateTarget`).
+     pub fn retargeted(self, old: Point<Points>, new: Point<Points>, now: f64) -> Self {
+-        self.moved_on(old.into(), new.into(), now)
+-    }
+-
+-    fn moved_on(mut self, old: Offset, new: Offset, now: f64) -> Self {
+-        let mut t = now - self.start;
+-        let late = (self.retarget - t).max(0.0);
+-        t = t.max(self.retarget);
+-        if major(old - new).abs() < EPSILON {
++        if new == old {
              return self;
          }
-         let velocity = self.velocity(old, t);
+-        let here = self.at(old, self.start + t);
+-        let delta = new - here;
+-        if major(delta).abs() < EPSILON {
+-            self.initial = here;
+-            self.retarget = t;
+-            self.total = t;
+-            return self;
+-        }
+-        let old_duration = self.total - self.retarget;
+-        if old_duration <= 0.0 {
+-            self.total = segment(delta, late);
+-            return self;
+-        }
+-        let velocity = self.velocity(old, t);
 -        // The speed it has bounds the new segment's length (less "rubber
 -        // band" when a fast glide gets a short step)
 -        let bound = if velocity.abs() < EPSILON {
@@ -214,101 +567,176 @@
 -            let b = major(delta) / velocity * 2.5 * 1000.0;
 -            if b < 0.0 { f64::INFINITY } else { b }
 -        };
-+        // Reversing direction (or starting from rest) drops prior inertia and
-+        // eases out immediately toward the new target without drifting backward.
-+        if velocity.abs() < EPSILON || velocity * major(delta) <= 0.0 {
-+            let duration = segment(delta, late);
-+            self.y1 = Y1_INITIAL;
-+            self.initial = here;
-+            self.retarget = t;
-+            self.total = t + duration;
-+            return self;
-+        }
-+        // Bound the new segment's length so `X1 * slope <= 1.0`, preserving
-+        // incoming velocity exactly while guaranteeing a monotonic curve with
-+        // zero overshoot.
-+        let bound = major(delta) / velocity * (1.0 / X1) * 1000.0;
-         let duration = segment(delta, late).min(bound);
-         if duration / 1000.0 < EPSILON {
-+            self.initial = here;
-+            self.retarget = t;
-             self.total = t;
-             return self;
-         }
+-        let duration = segment(delta, late).min(bound);
+-        if duration / 1000.0 < EPSILON {
+-            self.total = t;
+-            return self;
+-        }
 -        // The new segment starts at the speed the old one had there
 -        let slope = (velocity * (duration / 1000.0) / major(delta)).clamp(-1000.0, 1000.0);
 -        self.y1 = X1 * slope;
-+        let slope = velocity * (duration / 1000.0) / major(delta);
-+        self.y1 = (X1 * slope).clamp(0.0, 1.0);
-         self.initial = here;
-         self.retarget = t;
-         self.total = t + duration;
-@@ -327,18 +339,20 @@
+-        self.initial = here;
+-        self.retarget = t;
+-        self.total = t + duration;
+-        self
+-    }
+-}
+-
+-/// A cubic Bézier timing function from (0, 0) to (1, 1) (`gfx::CubicBezier`).
+-struct Bezier {
+-    ax: f64,
+-    bx: f64,
+-    cx: f64,
+-    ay: f64,
+-    by: f64,
+-    cy: f64,
+-}
+-
+-impl Bezier {
+-    fn new(x1: f64, y1: f64, x2: f64, y2: f64) -> Self {
+-        let cx = 3.0 * x1;
+-        let bx = 3.0 * (x2 - x1) - cx;
+-        let cy = 3.0 * y1;
+-        let by = 3.0 * (y2 - y1) - cy;
+-        Self {
+-            ax: 1.0 - cx - bx,
+-            bx,
+-            cx,
+-            ay: 1.0 - cy - by,
+-            by,
+-            cy,
+-        }
+-    }
+-
+-    fn x(&self, t: f64) -> f64 {
+-        ((self.ax * t + self.bx) * t + self.cx) * t
+-    }
+-
+-    fn y(&self, t: f64) -> f64 {
+-        ((self.ay * t + self.by) * t + self.cy) * t
+-    }
+-
+-    fn dx(&self, t: f64) -> f64 {
+-        (3.0 * self.ax * t + 2.0 * self.bx) * t + self.cx
+-    }
+-
+-    fn dy(&self, t: f64) -> f64 {
+-        (3.0 * self.ay * t + 2.0 * self.by) * t + self.cy
+-    }
+-
+-    /// The curve's parameter where its x is `x`: Newton, then bisection.
+-    fn t_for(&self, x: f64) -> f64 {
+-        let mut t = x;
+-        for _ in 0..8 {
+-            let err = self.x(t) - x;
+-            if err.abs() < 1e-7 {
+-                return t;
+-            }
+-            let d = self.dx(t);
+-            if d.abs() < 1e-6 {
+-                break;
+-            }
+-            t -= err / d;
+-        }
+-        let (mut lo, mut hi) = (0.0, 1.0);
+-        t = x;
+-        while lo < hi {
+-            let v = self.x(t);
+-            if (v - x).abs() < 1e-7 {
+-                return t;
+-            }
+-            if x > v {
+-                lo = t
+-            } else {
+-                hi = t
+-            }
+-            t = (hi - lo) / 2.0 + lo;
+-            if hi - lo < 1e-9 {
+-                break;
+-            }
+-        }
+-        t
+-    }
+-
+-    /// Progress at time fraction `x`.
+-    fn solve(&self, x: f64) -> f64 {
+-        self.y(self.t_for(x.clamp(0.0, 1.0)))
+-    }
+-
+-    /// The curve's slope (progress per time fraction) at `x`.
+-    fn velocity(&self, x: f64) -> f64 {
+-        let t = self.t_for(x.clamp(0.0, 1.0));
+-        let dx = self.dx(t);
+-        if dx.abs() < 1e-9 {
+-            0.0
+-        } else {
+-            self.dy(t) / dx
+-        }
++        Self::new(self.value(old, now), new, now)
+     }
+ }
+
+@@ -320,38 +65,34 @@
+ mod tests {
+     use super::*;
+
+-    fn y(v: f32) -> Offset {
+-        Offset { x: 0.0, y: v }
++    fn p(x: f32, y: f32) -> Point<Points> {
++        point(Points(x), Points(y))
+     }
+
      #[test]
-     fn durations_follow_the_step() {
-         let d = |v: f32| segment(y(v), 0.0);
+-    fn durations_follow_the_step() {
+-        let d = |v: f32| segment(y(v), 0.0);
 -        assert!((d(40.0) - 200.0).abs() < 0.01);
 -        assert!((d(300.0) - 150.0).abs() < 0.01);
 -        assert!((d(1000.0) - 100.0).abs() < 0.01);
-+        assert!((d(40.0) - MIN_FRAMES * FRAME).abs() < 0.01);
-+        assert!((d(300.0) - (MIN_FRAMES + MAX_FRAMES) * 0.5 * FRAME).abs() < 0.01);
-+        assert!((d(1000.0) - MAX_FRAMES * FRAME).abs() < 0.01);
++    fn wheel_steps_are_linear_on_both_axes_and_follow_the_display_clock() {
++        let to = p(360.0, -120.0);
++        let glide = Glide::new(p(0.0, 0.0), to, 250.0);
++        assert_eq!(glide.value(to, 248.0), p(0.0, 0.0));
++        for frame in 0..=12 {
++            let at = 250.0 + frame as f64 * 1000.0 / 120.0;
++            let step = frame as f32;
++            assert_eq!(glide.value(to, at), p(30.0 * step, -10.0 * step));
++        }
++        assert_eq!(glide.value(to, 500.0), to);
      }
- 
+
      #[test]
-     fn eases_in_and_out_and_arrives() {
-         let to = y(100.0);
-         let g = Glide::new(Offset::default().into(), to.into(), 0.0);
+-    fn eases_in_and_out_and_arrives() {
+-        let to = y(100.0);
+-        let g = Glide::new(Offset::default().into(), to.into(), 0.0);
 -        assert_eq!(g.at(to, -FRAME), Offset::default());
-+        assert_eq!(g.at(to, 0.0), Offset::default());
-+        let first_frame = g.at(to, FRAME).y;
-+        assert!((5.0..10.0).contains(&first_frame), "{first_frame}");
-         let mid = g.at(to, g.start + g.total / 2.0).y;
+-        let mid = g.at(to, g.start + g.total / 2.0).y;
 -        assert!((mid - 50.0).abs() < 0.5);
-+        assert!((mid - 55.0).abs() < 0.5, "{mid}");
-         assert_eq!(g.at(to, g.end()), to);
+-        assert_eq!(g.at(to, g.end()), to);
+-    }
+-
+-    #[test]
+-    fn a_step_mid_glide_keeps_its_speed() {
+-        let (a, b) = (y(100.0), y(200.0));
+-        let g = Glide::new(Offset::default().into(), a.into(), 0.0);
+-        let now = g.start + g.total / 2.0;
+-        let before = g.velocity(a, now - g.start);
+-        let h = g.moved_on(a, b, now);
+-        assert!((h.at(b, now).y - g.at(a, now).y).abs() < 0.01);
+-        let after = h.velocity(b, now - h.start);
+-        assert!((after - before).abs() / before < 0.02, "{before} {after}");
+-        assert_eq!(h.at(b, h.end()), b);
++    fn retargeting_and_list_adjustments_preserve_the_current_position() {
++        let old = p(100.0, 200.0);
++        let next = p(200.0, 400.0);
++        let g = Glide::new(p(0.0, 0.0), old, 0.0);
++        assert_eq!(g.retargeted(old, old, 20.0), g);
++        let g = g.retargeted(old, next, 50.0);
++        assert_eq!(g.value(next, 50.0), p(50.0, 100.0));
++        let g = g.shifted(p(-25.0, 50.0));
++        let moved = p(175.0, 450.0);
++        assert_eq!(g.value(moved, 100.0), p(100.0, 300.0));
++        assert_eq!(g.value(moved, 150.0), moved);
      }
- 
-@@ -354,4 +368,40 @@
-         assert!((after - before).abs() / before < 0.02, "{before} {after}");
-         assert_eq!(h.at(b, h.end()), b);
-     }
-+
-+    #[test]
-+    fn fast_retarget_never_overshoots_target() {
-+        let g = Glide::new(Offset::default().into(), y(400.0).into(), 0.0);
-+        let h = g.moved_on(y(400.0), y(448.0), 32.0);
-+        let mut prev = h.at(y(448.0), 32.0).y;
-+        for step in 1..=20 {
-+            let t = 32.0 + step as f64 * (h.end() - 32.0) / 20.0;
-+            let cur = h.at(y(448.0), t).y;
-+            assert!(cur >= prev - 1e-4, "went backward: {prev} -> {cur}");
-+            assert!(cur <= 448.0 + 1e-4, "overshot target: {cur}");
-+            prev = cur;
-+        }
-+        assert_eq!(h.at(y(448.0), h.end()), y(448.0));
-+    }
-+
-+    #[test]
-+    fn direction_reversal_never_drifts_backward() {
-+        let g = Glide::new(Offset::default().into(), y(200.0).into(), 0.0);
-+        let now = g.end() / 2.0;
-+        let h = g.moved_on(y(200.0), y(100.0), now);
-+        let start = h.at(y(100.0), now).y;
-+        assert!(start > 100.0);
-+        let mut prev = start;
-+        for step in 1..=20 {
-+            let t = now + step as f64 * (h.end() - now) / 20.0;
-+            let cur = h.at(y(100.0), t).y;
-+            assert!(
-+                cur <= prev + 1e-4,
-+                "drifted forward on reversal: {prev} -> {cur}"
-+            );
-+            assert!(cur >= 100.0 - 1e-4, "overshot reversal target: {cur}");
-+            prev = cur;
-+        }
-+        assert_eq!(h.at(y(100.0), h.end()), y(100.0));
-+    }
  }
 --- a/src/core/cull.rs
 +++ b/src/core/cull.rs
@@ -359,7 +787,7 @@
              } else if n.kind == Kind::Scroll {
 --- a/tests/scroll_compat.rs
 +++ b/tests/scroll_compat.rs
-@@ -82,3 +82,178 @@
+@@ -82,3 +82,180 @@
      assert!(!scroll::frame(&host, 1200.0));
      assert_eq!(host.state.borrow().live.alpha, 0.0);
  }
@@ -390,6 +818,8 @@
 +                scroll::frame(&host, now);
 +                let y = host.state.borrow().y.0;
 +                assert!(y > 0.0 && y >= prev && y <= distance);
++                let expected = distance * (now / 100.0).min(1.0) as f32;
++                assert!((y - expected).abs() < 0.001, "{hz} Hz at {now}: {y}");
 +                // At 60 Hz no frame should jump by more than a fifth of the step.
 +                assert!(
 +                    (y - prev) / distance <= 0.2 * 60.0 / hz as f32,

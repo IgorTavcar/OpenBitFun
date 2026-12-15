@@ -47,7 +47,6 @@ import {
   palette,
   radii,
   space,
-  springs,
   surfaceFocusColor,
   surfaceWorkingColor,
   textLineHeight,
@@ -65,7 +64,7 @@ import {
 import { BotCharacter, Icon, type IconName } from "./icons";
 import {
   MOTION_DURATION,
-  MOTION_EASE_STANDARD,
+  MOTION_LINEAR,
   Spinner,
   isHeadlessMotionSync,
   motionReduced,
@@ -561,7 +560,7 @@ export function ToggleSwitch(props: ToggleSwitchProps) {
       thumbStyle={{
         transitionProperty: motionReduced() ? "none" : "transform",
         transitionDuration: motionReduced() ? 0 : MOTION_DURATION.base,
-        transitionTimingFunction: springs.toggle,
+        transitionTimingFunction: MOTION_LINEAR,
       }}
       labelStyle={textStyle("label")}
       focusVisibleStyle={focusRingStyle()}

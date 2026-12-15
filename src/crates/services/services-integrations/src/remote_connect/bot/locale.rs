@@ -370,7 +370,7 @@ const STRINGS_ZH: BotStrings = BotStrings {
     verbose_status_on: "开",
     verbose_status_off: "关",
     stream_auto_mode_notice: "现已默认在任务过程中自动分段发送完整纯文字消息，无需手动切换详细/简洁模式。",
-    weixin_stream_continue_prompt: "已发送 8 条过程消息，任务仍在进行中。\n如需继续接收后续过程消息，请回复 1（不回复将暂停过程消息，不影响最终结果送达）。",
+    weixin_stream_continue_prompt: "已发送 8 条过程消息，任务仍在进行中。\n如需继续接收后续过程消息，请回复 1。",
 
     session_created_prefix: "已创建新会话：",
     session_workspace_label: "工作区：",
@@ -564,7 +564,7 @@ const STRINGS_ZH_TW: BotStrings = BotStrings {
     verbose_status_on: "開",
     verbose_status_off: "關",
     stream_auto_mode_notice: "現已預設在任務過程中自動分段傳送完整純文字訊息，無需手動切換詳細/簡潔模式。",
-    weixin_stream_continue_prompt: "已傳送 8 則過程訊息，任務仍在進行中。\n如需繼續接收後續過程訊息，請回覆 1（不回覆將暫停過程訊息，不影響最終結果送達）。",
+    weixin_stream_continue_prompt: "已傳送 8 則過程訊息，任務仍在進行中。\n如需繼續接收後續過程訊息，請回覆 1。",
 
     session_created_prefix: "已創建新會話：",
     session_workspace_label: "工作區：",
@@ -759,7 +759,7 @@ Open Remote Connect in OpenBitFun Desktop and send the 6-digit pairing code here
     verbose_status_on: "on",
     verbose_status_off: "off",
     stream_auto_mode_notice: "Completed plain-text updates are now streamed automatically during tasks; verbose/concise switching is no longer needed.",
-    weixin_stream_continue_prompt: "Sent 8 progress messages while the task is still running.\nReply 1 to keep receiving progress messages (if you don't reply, progress updates pause and the final result will still be delivered).",
+    weixin_stream_continue_prompt: "Sent 8 progress messages while the task is still running.\nReply 1 to keep receiving progress messages.",
 
     session_created_prefix: "New session created: ",
     session_workspace_label: "Workspace: ",

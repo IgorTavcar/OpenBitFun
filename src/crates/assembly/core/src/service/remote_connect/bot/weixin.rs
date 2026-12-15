@@ -294,6 +294,19 @@ impl WeixinActiveStream {
             .clear_awaiting_continue_reply();
     }
 
+    fn budget_for_send(
+        &self,
+        bot: &WeixinBot,
+        peer_id: &str,
+    ) -> std::sync::MutexGuard<'_, weixin_provider::WeixinStreamBudget> {
+        let mut budget = self
+            .budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        budget.observe_peer_outbound(bot.peer_outbound_count(peer_id));
+        budget
+    }
+
     async fn emit_message(&self, bot: &WeixinBot, peer_id: &str, epoch: u64, msg: BotTurnMessage) {
         let _guard = self.send_lock.lock().await;
         if !bot.runtime_fence.is_lifecycle_current()
@@ -304,19 +317,14 @@ impl WeixinActiveStream {
         }
         match msg {
             BotTurnMessage::TextSegment(text) => {
-                let action = self
-                    .budget
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .on_live_segment(&text);
+                let action = self.budget_for_send(bot, peer_id).on_live_segment(&text);
                 self.execute_action(bot, peer_id, epoch, action).await;
             }
             BotTurnMessage::SystemNotice(text) => {
-                let allowed = self
-                    .budget
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .try_consume_system_notice();
+                let allowed = text.len() <= weixin_provider::MAX_TEXT_CHUNK
+                    && self
+                        .budget_for_send(bot, peer_id)
+                        .try_consume_system_notice();
                 if allowed {
                     if let Err(err) = bot.send_text(peer_id, &text).await {
                         warn!("weixin: send system notice to peer {peer_id} failed: {err}");
@@ -349,7 +357,9 @@ impl WeixinActiveStream {
                 return;
             }
         }
-        if action.send_continue_prompt {
+        if action.send_continue_prompt
+            && bot.peer_outbound_count(peer_id) <= weixin_provider::WEIXIN_LIVE_SEGMENT_MSG_LIMIT
+        {
             if !bot.runtime_fence.is_lifecycle_current()
                 || bot.runtime_fence.identity_epoch() != epoch
                 || !super::chat_is_paired(&bot.chat_states, peer_id).await
@@ -783,14 +793,13 @@ impl WeixinBot {
                     self.stop_typing_handle(&turn_id).await;
                     return Ok(false);
                 };
-                let final_reply = match self.take_stream_gate(&peer_id, &turn_id).await {
-                    Some(gate) => gate.finish(&display_text).await,
-                    None => display_text.trim().to_string(),
-                };
+                let gate = self.get_or_create_stream_gate(&peer_id, &turn_id).await;
+                let final_reply = gate.finish(&display_text).await;
                 if !self.runtime_fence.is_lifecycle_current()
                     || self.runtime_fence.identity_epoch() != epoch
                     || !super::chat_is_paired(&self.chat_states, peer_id.as_str()).await
                 {
+                    self.unregister_stream_gate(&peer_id, &turn_id).await;
                     self.stop_typing_handle(&turn_id).await;
                     return Ok(false);
                 }
@@ -818,6 +827,7 @@ impl WeixinBot {
                 if !final_reply.is_empty() {
                     self.deliver_final_reply(&peer_id, &final_reply).await;
                 }
+                self.unregister_stream_gate(&peer_id, &turn_id).await;
                 self.notify_files_ready(
                     &peer_id,
                     &session_id,
@@ -896,7 +906,10 @@ impl WeixinBot {
             if !super::chat_is_paired(&self.chat_states, peer_id).await {
                 return Ok(());
             }
-            self.send_text(peer_id, &text).await
+            let remaining = weixin_provider::WEIXIN_REPLY_WINDOW
+                .saturating_sub(self.peer_outbound_count(peer_id));
+            self.send_text_with_budget(peer_id, &text, Some(remaining))
+                .await
         })
         .await;
     }
@@ -1013,9 +1026,27 @@ impl WeixinBot {
     }
 
     pub async fn send_text(&self, peer_id: &str, text: &str) -> Result<()> {
+        self.send_text_with_budget(peer_id, text, None).await
+    }
+
+    async fn send_text_with_budget(
+        &self,
+        peer_id: &str,
+        text: &str,
+        remaining_replies: Option<usize>,
+    ) -> Result<()> {
+        use openbitfun_services_integrations::remote_connect::bot::delivery::UndeliveredText;
+
         let token = self.context_token_for_peer(peer_id).await?;
-        if let Err(err) = self.api.send_text_chunks(peer_id, &token, text).await {
-            if WeixinProviderClient::is_context_token_error(&err) {
+        let outcome = self
+            .api
+            .send_text_with_budget(peer_id, &token, text, remaining_replies)
+            .await;
+        if let Err(err) = &outcome {
+            if let Some(partial) = err.downcast_ref::<UndeliveredText>() {
+                self.record_peer_outbound(peer_id, partial.delivered_chunks);
+            }
+            if WeixinProviderClient::is_context_token_error(err) {
                 let mut tokens = self.context_tokens.write().await;
                 if tokens
                     .get(peer_id)
@@ -1032,9 +1063,8 @@ impl WeixinBot {
                     );
                 }
             }
-            return Err(err);
         }
-        self.record_peer_outbound(peer_id, weixin_provider::weixin_reply_count(text));
+        self.record_peer_outbound(peer_id, outcome?);
         Ok(())
     }
 
@@ -1277,6 +1307,13 @@ impl WeixinBot {
             || !self.pending_binding_is_current(peer_id, &pending).await
         {
             self.confirm_pending_sent(peer_id, &pending).await;
+            return;
+        }
+        // A scheduled push must not spend the last reply while the foreground
+        // turn is paused or uploading its answer. Leave it for the worker.
+        if self.peer_outbound_count(peer_id) >= weixin_provider::WEIXIN_LIVE_SEGMENT_MSG_LIMIT
+            && self.active_stream_gates.read().await.contains_key(peer_id)
+        {
             return;
         }
         if let Err(err) = self.send_text(peer_id, &merged).await {
@@ -2164,12 +2201,12 @@ impl WeixinBot {
                 )
                 .await;
                 let remaining_reply = stream_gate.finish(&turn_result.display_text).await;
-                bot.unregister_stream_gate(&peer, &stream_gate.turn_id)
-                    .await;
                 if !bot.runtime_fence.is_lifecycle_current()
                     || bot.runtime_fence.identity_epoch() != output_identity_epoch
                     || !super::chat_is_paired(&bot.chat_states, peer.as_str()).await
                 {
+                    bot.unregister_stream_gate(&peer, &stream_gate.turn_id)
+                        .await;
                     if let Some(typing) = typing_for_turn {
                         typing.stop().await;
                     }
@@ -2191,6 +2228,8 @@ impl WeixinBot {
                 if !remaining_reply.is_empty() {
                     bot.deliver_final_reply(&peer, &remaining_reply).await;
                 }
+                bot.unregister_stream_gate(&peer, &stream_gate.turn_id)
+                    .await;
                 bot.notify_files_ready(
                     &peer,
                     &output_session_id,
@@ -3440,6 +3479,7 @@ mod tests {
         // 6. No reply after 8 messages -> stays quiet until finish(), then
         // delivers all plain-text output produced since the pause together with
         // the final text in one message.
+        bot.on_peer_inbound_message(OWNER).await;
         let stream2 = Arc::new(WeixinActiveStream::new("turn-wx-2".into(), 0));
         bot.register_stream_gate(OWNER, stream2.clone()).await;
         for idx in 1..=8 {
@@ -3534,6 +3574,98 @@ mod tests {
             replies_to(&mut requests, OWNER),
             vec!["Step 9\n\nStep 10\n\nStep 11\n\nStep 12 final".to_string()]
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scheduled_push_shares_the_window_but_cannot_spend_the_last_reply() {
+        let (base, mut requests, server) = mock_provider(vec![]).await;
+        let bot = test_bot(base).await;
+        let epoch = bot.runtime_fence.identity_epoch();
+        let stream = Arc::new(WeixinActiveStream::new("foreground".into(), 0));
+        bot.register_stream_gate("peer", stream.clone()).await;
+
+        bot.notify_session_output("session", "First push").await;
+        bot.flush_pending_outbound().await;
+        for i in 1..=8 {
+            stream
+                .emit_message(
+                    &bot,
+                    "peer",
+                    epoch,
+                    BotTurnMessage::TextSegment(format!("Step {i}")),
+                )
+                .await;
+        }
+        let sent = replies_to(&mut requests, "peer");
+        assert_eq!(sent.len(), 9);
+        assert_eq!(sent[0], "First push");
+        assert_eq!(sent[7], "Step 7");
+        assert!(stream.is_awaiting_continue_reply());
+
+        bot.notify_session_output("session", "Next push").await;
+        let answer = stream.finish("All done").await;
+        bot.flush_pending_outbound().await;
+        assert!(replies_to(&mut requests, "peer").is_empty());
+        bot.deliver_final_reply("peer", &answer).await;
+        bot.unregister_stream_gate("peer", "foreground").await;
+        assert_eq!(replies_to(&mut requests, "peer"), ["Step 8\n\nAll done"]);
+
+        bot.on_peer_inbound_message("peer").await;
+        bot.flush_pending_outbound().await;
+        assert_eq!(replies_to(&mut requests, "peer"), ["Next push"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn no_continue_reply_leaves_the_last_weixin_message_for_the_answer() {
+        use openbitfun_product_domains::fleet::BotChannelDeliveryPayload;
+
+        let mut responses = vec!["{}"; 10];
+        // Any extra chunk and the subsequent undelivered notice would be refused.
+        responses.extend([r#"{"ret":-1,"errmsg":"reply quota exhausted"}"#; 2]);
+        let (base, mut requests, server) = mock_outbound(responses, None).await;
+        let bot = connected_bot(base).await;
+        let turn_id = "no-continue".to_string();
+        for idx in 1..=9 {
+            let text = if idx == 9 {
+                "进度".repeat(weixin_provider::MAX_TEXT_CHUNK / 6)
+            } else {
+                format!("Step {idx}")
+            };
+            assert!(bot
+                .handle_channel_delivery(
+                    Some(OWNER),
+                    BotChannelDeliveryPayload::ProcessSegment {
+                        turn_id: turn_id.clone(),
+                        text,
+                    }
+                )
+                .await
+                .unwrap());
+        }
+        assert_eq!(replies_to(&mut requests, OWNER).len(), 9);
+
+        let answer = "任务完成";
+        assert!(bot
+            .handle_channel_delivery(
+                Some(OWNER),
+                BotChannelDeliveryPayload::FinalResult {
+                    turn_id,
+                    session_id: "session".into(),
+                    source_device_id: "peer-device".into(),
+                    display_text: answer.into(),
+                    full_text: answer.into(),
+                    completed_tool_ids: vec![],
+                }
+            )
+            .await
+            .unwrap());
+        let replies = replies_to(&mut requests, OWNER);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0], answer);
+        assert!(bot.held_replies.is_empty(&OWNER.to_string()));
+        assert_eq!(bot.peer_outbound_count(OWNER), 10);
         server.abort();
     }
 
