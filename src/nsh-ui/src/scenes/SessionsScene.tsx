@@ -5412,7 +5412,7 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
               }}
               smoothWheel
               keyboardDismissMode={compactLayout() ? "on-drag" : undefined}
-              scrollEventThrottle={8}
+              scrollEventThrottle={0}
               viewabilityConfig={{ minimumViewTime: 80 }}
               style={{ flex: 1, minHeight: 0 }}
               each={activeSnapshot().rows}
