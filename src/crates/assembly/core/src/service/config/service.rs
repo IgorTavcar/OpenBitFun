@@ -833,10 +833,8 @@ impl ConfigService {
 
     /// Deletes an AI model configuration.
     pub async fn delete_ai_model(&self, model_id: &str) -> OpenBitFunResult<()> {
-        self.update_config("ai.models", |models: &mut Vec<AIModelConfig>| {
-            let original_len = models.len();
-            models.retain(|m| m.id != model_id);
-            if models.len() == original_len {
+        self.update_config("ai.models", |models: &mut Vec<serde_json::Value>| {
+            if !super::settings_mutations::remove_ai_model_by_id(models, model_id) {
                 return Err(OpenBitFunError::config(format!(
                     "AI model '{}' not found",
                     model_id
@@ -1718,6 +1716,40 @@ mod tests {
         assert!(models
             .iter()
             .any(|m| m.id == "second" && m.api_key == "second-fixture-key"));
+    }
+
+    #[tokio::test]
+    async fn deleting_a_fallback_persists_the_remaining_route_after_restart() {
+        use openbitfun_config_contracts::channel_routing::{channel_members, ModelChannelRouting};
+
+        let name = "delete-model-channel";
+        let (service, dir) = test_service(name).await;
+        let mut primary = runtime_model("main", "main-key");
+        primary.channel_routing = Some(ModelChannelRouting {
+            fallback_model_ids: vec!["remove".into(), "keep".into()],
+            manual_channel: Some("remove".into()),
+            ..Default::default()
+        });
+        let models = vec![
+            primary,
+            runtime_model("remove", "removed-key"),
+            runtime_model("keep", "kept-key"),
+        ];
+        service.set_config("ai.models", models).await.unwrap();
+
+        service.delete_ai_model("remove").await.unwrap();
+        let restarted = restart_test_service(&dir, name).await;
+        let models = restarted.get_ai_models().await.unwrap();
+        let members = channel_members(&models[0], &models).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].api_key, "main-key");
+        assert_eq!(members[1].id, "keep");
+        assert_eq!(members[1].api_key, "kept-key");
+        assert_eq!(
+            models[0].channel_routing.as_ref().unwrap().manual_channel,
+            None
+        );
     }
 
     #[tokio::test]
