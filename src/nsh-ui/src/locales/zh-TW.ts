@@ -2824,7 +2824,6 @@ export const zhTWMessages: Record<MessageKey, string> = {
   "sessions.forkNoTurn": "目前對話尚無可分岔的紀錄",
   "chat.activity.command": "正在執行命令…",
   "chat.activity.code": "正在執行程式碼…",
-  "chat.activity.preparing": "正在準備下一步…",
   "chat.activity.reviewing": "正在分析結果…",
   "chat.tool.exec.done": "已執行",
   "chat.tool.exec.running": "正在執行",

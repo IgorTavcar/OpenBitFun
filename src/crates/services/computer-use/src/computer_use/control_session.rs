@@ -175,6 +175,7 @@ fn projected(r: &Resource) -> ControlSnapshot {
         [
             "window-capture",
             "window-target-v1",
+            "window-frame-feedback-v1",
             "activate-app-v1",
             "show-window-v1",
             "app-zoom-v1",
@@ -191,6 +192,7 @@ fn projected(r: &Resource) -> ControlSnapshot {
         [
             "window-capture",
             "window-target-v1",
+            "window-frame-feedback-v1",
             "activate-app-v1",
             "show-window-v1",
             "app-zoom-v1",
@@ -639,28 +641,55 @@ pub struct ControlPreview {
     pub target_revision: u64,
 }
 
+/// JPEG made from this capture only. A visual decision can consume it directly
+/// without encoding the full-sized frame again or reading the UI preview cache.
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+pub(super) struct WindowJpeg {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+pub(super) fn encode_window_preview(bytes: &[u8], width: u32, height: u32) -> Option<WindowJpeg> {
+    use image::buffer::ConvertBuffer;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    // Borrow native pixels. Avoid copying the whole window before downsizing
+    // and never enlarge a small window just to send it back to the model.
+    let source = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, bytes)?;
+    let scale = (1280.0 / f64::from(width)).min(800.0 / f64::from(height));
+    let rgb: image::RgbImage = if scale < 1.0 {
+        let fit = |n| ((f64::from(n) * scale).round() as u32).max(1);
+        image::imageops::thumbnail(&source, fit(width), fit(height)).convert()
+    } else {
+        source.convert()
+    };
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75)
+        .encode_image(&rgb)
+        .ok()?;
+    Some(WindowJpeg {
+        bytes: jpeg,
+        width: rgb.width(),
+        height: rgb.height(),
+    })
+}
+
 /// Capture callers pass the identity saved before native work, never retag a
 /// late frame with snapshot() after a new task has acquired the device.
-pub(crate) fn publish_rgba(
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(super) fn publish_rgba(
     scope: &ObservationScope,
     bytes: &[u8],
     width: u32,
     height: u32,
     bounds: [f64; 4],
-) {
-    let Some(image) = image::RgbaImage::from_raw(width, height, bytes.to_vec()) else {
-        return;
-    };
-    let image = image::DynamicImage::ImageRgba8(image)
-        .thumbnail(1280, 800)
-        .to_rgb8();
-    let mut jpeg = Vec::new();
-    if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75)
-        .encode_image(&image)
-        .is_ok()
-    {
-        publish_jpeg(scope, &jpeg, [image.width(), image.height()], bounds);
-    }
+) -> Option<WindowJpeg> {
+    let jpeg = encode_window_preview(bytes, width, height)?;
+    publish_jpeg(scope, &jpeg.bytes, [jpeg.width, jpeg.height], bounds);
+    Some(jpeg)
 }
 pub(crate) fn publish_jpeg(
     scope: &ObservationScope,

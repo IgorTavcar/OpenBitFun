@@ -4,6 +4,7 @@
 //! desktop/system domains. ControlHub may still share the common error envelope
 //! types, but it no longer owns these Computer Use behaviors.
 
+use super::computer_use_program::{self, Feedback};
 use crate::agentic::tools::computer_use_host::{
     AppSelector, AppStateReadOptions, AppWaitPredicate, ClickTarget, ComputerUseHostRef,
     InteractiveClickParams, InteractiveScrollParams, InteractiveTypeTextParams,
@@ -1083,7 +1084,15 @@ impl ComputerUseActions {
         // An omitted selector follows the window bound by the control session;
         // the host resolves the empty selector to that binding. Without one it
         // stays an error, so the human's frontmost app is never chosen.
-        let bound_target = host.control_snapshot().target.is_some();
+        let control = host.control_snapshot();
+        let frame_only = params.get("feedback").and_then(Value::as_str) == Some("frame");
+        if frame_only
+            && (text_only || !computer_use_program::frame_available(host.as_ref(), &control))
+        {
+            return Err(coded_tool_error(ErrorCode::NotAvailable,
+                "[FRAME_FEEDBACK_UNAVAILABLE] Observe a bound window with a vision-capable model and window-frame-feedback-v1 host. No input was sent."));
+        }
+        let bound_target = control.target.is_some();
         let parse_selector = |params: &Value| -> OpenBitFunResult<AppSelector> {
             if bound_target && params.get("app").is_none_or(Value::is_null) {
                 return Ok(AppSelector::default());
@@ -1223,6 +1232,38 @@ impl ComputerUseActions {
                 Ok(vec![result_with_optional_screenshot(
                     data,
                     Some(summary),
+                    Some(&shot),
+                )])
+            }
+            "get_app_state" if frame_only => {
+                let app = parse_selector(params)?;
+                let cancelled = || {
+                    context
+                        .and_then(ToolUseContext::cancellation_token)
+                        .is_some_and(|token| token.is_cancelled())
+                };
+                if cancelled() {
+                    return Err(OpenBitFunError::tool(
+                        "[CONTROL_CANCELLED] No window frame was requested.",
+                    ));
+                }
+                let shot = host.capture_window_frame().await?;
+                if cancelled()
+                    || !computer_use_program::same_active_control(
+                        &control,
+                        &host.control_snapshot(),
+                    )
+                {
+                    return Err(OpenBitFunError::tool("[CONTROL_STALE] Discarded a window frame after cancellation or target change."));
+                }
+                let data = json!({
+                    "action":action, "target_app":app, "feedback":"frame", "window":control.target,
+                    "screenshot_meta":screenshot_meta_json(&shot),
+                    "verification":"Window pixels only. Use full get_app_state before choosing AX nodes."
+                });
+                Ok(vec![result_with_optional_screenshot(
+                    data,
+                    None,
                     Some(&shot),
                 )])
             }
@@ -1376,12 +1417,16 @@ impl ComputerUseActions {
                         )));
                     }
                 }
-                let result = super::computer_use_program::execute_with_options(
+                let result = computer_use_program::execute_with_options(
                     host.as_ref(),
                     app,
                     steps,
                     context,
-                    read_opts,
+                    if frame_only {
+                        Feedback::Frame
+                    } else {
+                        Feedback::Full(read_opts)
+                    },
                 )
                 .await;
                 let mut data = result.receipt;
@@ -1408,7 +1453,15 @@ impl ComputerUseActions {
                         .cloned()
                         .unwrap_or(Value::Null);
                 }
-                if let Some(snapshot) = result.snapshot.as_ref() {
+                if let Some(shot) = result.frame.as_ref() {
+                    data["screenshot_meta"] = screenshot_meta_json(shot);
+                    data["window"] = json!(control.target);
+                    Ok(vec![result_with_optional_screenshot(
+                        data,
+                        None,
+                        Some(shot),
+                    )])
+                } else if let Some(snapshot) = result.snapshot.as_ref() {
                     data["app_state"] = snap_state_json(snapshot);
                     Ok(vec![snap_result(data, None, snapshot)])
                 } else {

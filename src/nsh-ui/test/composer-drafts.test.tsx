@@ -46,7 +46,9 @@ test("a late send refusal restores its original draft once, without replacing ne
     }
     return invoke(data);
   };
-  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  // Both sends deliberately stay pending while we interact. Use the test clock
+  // so each intermediate gesture doesn't wait for the host to go idle in real time.
+  const app = await open("../App.tsx", { ...DESKTOP, clock: {}, host: { handlers: backend.handlers } });
   await openSession(app, "NSH skeleton");
   await app.type("composer", "Original text");
   await app.paste("composer", { uris: ["file:///tmp/original.txt"] });

@@ -2824,7 +2824,6 @@ export const zhCNMessages: Record<MessageKey, string> = {
   "sessions.forkNoTurn": "当前对话暂无可分叉的记录",
   "chat.activity.command": "正在执行命令…",
   "chat.activity.code": "正在运行代码…",
-  "chat.activity.preparing": "正在准备下一步…",
   "chat.activity.reviewing": "正在分析结果…",
   "chat.tool.exec.done": "已运行",
   "chat.tool.exec.running": "正在运行",

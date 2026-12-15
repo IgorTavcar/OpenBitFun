@@ -13,6 +13,8 @@ export interface LiveToolItem {
   planParameters?: string;
   /** Bounded partial JSON argument stream kept while `ParamsPartial` fragments arrive. */
   partialParams?: string;
+  /** Keep a closed caption across queueing and the handoff to execution. */
+  streamedActivityLabel?: string;
   /** True while tool arguments are still streaming (`EarlyDetected` / `ParamsPartial`). */
   streamingParams?: boolean;
   detail: string;
@@ -45,9 +47,7 @@ export function liveToolToCallView(tool: LiveToolItem): ToolCallView {
     detail: tool.progressMessage || tool.detail,
     ...(tool.input !== undefined ? { input: tool.input } : {}),
     ...(tool.streamingParams ? { streamingParams: true } : {}),
-    ...(tool.streamingParams && tool.partialParams
-      ? { pendingActivityLabel: leadingActivityLabel(tool.partialParams) }
-      : {}),
+    ...(tool.streamedActivityLabel ? { streamedActivityLabel: tool.streamedActivityLabel } : {}),
     ...(tool.planParameters ? { planParameters: tool.planParameters } : {}),
     status: tool.status,
     ...(tool.error ? { error: tool.error } : {}),
@@ -308,6 +308,7 @@ export function applyToolEvent<T extends LiveRoundMeta>(
         status: nextStatus,
         detail: nextDetail,
         partialParams,
+        streamedActivityLabel: existing.streamedActivityLabel ?? (partialParams ? leadingActivityLabel(partialParams) : undefined),
         streamingParams,
         ...(partialInput !== undefined ? { input: partialInput } : {}),
         planParameters,

@@ -3,7 +3,17 @@ use super::PointerMap;
 use openbitfun_agent_tools::computer_use_host::ComputerUseLastMutationKind;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use openbitfun_agent_tools::computer_use_host::VisualMark;
+use std::time::Instant;
 use tool_runtime::computer_use::ComputerUseOptimizer;
+
+/// Independent of the click/Enter guard. Trusting an OCR move or text write
+/// must never re-arm a command interrupted by human input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForegroundObservation {
+    Unobserved,
+    Observed(Instant),
+    Interrupted,
+}
 
 /// Freshness for foreground input only. A click consumes the pointer position,
 /// but can establish keyboard focus in the observed window.
@@ -30,6 +40,7 @@ impl InputReadiness {
 pub(super) struct ComputerUseSessionMutableState {
     pub(super) observations: crate::computer_use::observation_cache::ObservationCache<PointerMap>,
     pub(super) input_readiness: InputReadiness,
+    pub(super) foreground_observation: ForegroundObservation,
     /// A foreground move and press are separate calls. Reject an intervening
     /// change of physical cursor position or window geometry, even within one HWND.
     #[cfg(target_os = "windows")]
@@ -95,6 +106,7 @@ impl ComputerUseSessionMutableState {
     }
     fn clear_derived_state(&mut self) {
         self.input_readiness = InputReadiness::NeedsObservation;
+        self.foreground_observation = ForegroundObservation::Unobserved;
         self.pending_verify_screenshot = false;
         self.last_mutation_kind = None;
         self.optimizer.clear_history();
@@ -116,6 +128,7 @@ impl ComputerUseSessionMutableState {
         Self {
             observations: Default::default(),
             input_readiness: InputReadiness::NeedsObservation,
+            foreground_observation: ForegroundObservation::Unobserved,
             #[cfg(target_os = "windows")]
             moved_to: None,
             pending_verify_screenshot: false,
@@ -132,9 +145,26 @@ impl ComputerUseSessionMutableState {
         }
     }
 
-    /// Called after a successful screenshot capture.
-    pub(super) fn transition_after_screenshot(&mut self, id: String, map: PointerMap) {
+    pub(super) fn interrupt_foreground_input(&mut self) {
+        self.foreground_observation = ForegroundObservation::Interrupted;
+        self.input_readiness = InputReadiness::NeedsObservation;
+        self.observations.clear_images();
+        #[cfg(target_os = "windows")]
+        {
+            self.moved_to = None;
+        }
+    }
+
+    /// Use the start of the read, so a human event during capture or encoding
+    /// cannot be mistaken for one that preceded the returned observation.
+    pub(super) fn transition_after_screenshot(
+        &mut self,
+        id: String,
+        map: PointerMap,
+        observed_at: Instant,
+    ) {
         self.observations.record_image(id, map);
+        self.foreground_observation = ForegroundObservation::Observed(observed_at);
         #[cfg(target_os = "windows")]
         {
             self.moved_to = None;

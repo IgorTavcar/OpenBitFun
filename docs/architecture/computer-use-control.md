@@ -391,19 +391,80 @@ Windows clicks have no implicit per-step settle sleep; explicit `wait_ms_after`
 is preserved. A program takes its final observation through the capture provider
 instead of multiplying a fixed delay by its step count.
 
-Before that final observation the host waits once for the bound window to stop
-repainting (`settle_after_input`). The decision is the portable
-`app_input_settle_decision` in the tool contract: settled after 250 ms without a
-content change once a change was seen, or after 400 ms when nothing changed;
-`still_changing` at 2 s. macOS counts complete ScreenCaptureKit frames presented
+By default the host waits once for the bound window to stop
+repainting (`settle_after_input`). The portable `app_input_settle_decision`
+normally waits for 250 ms of quiet after a repaint. A fully submitted program
+consisting only of `app_type_text`, `app_set_value` or `app_select_text` uses
+100 ms of quiet after a repaint. Both policies allow 400 ms for the first change
+and report `still_changing` at 2 s. A quiet field can still have pending search
+results. Check the requested content before concluding the task is complete.
+macOS counts complete ScreenCaptureKit frames presented
 after the input barrier, Windows counts WGC frame arrivals (keeping the newest as
 the retained frame), and Linux compares portal sample digests. Accessibility-only
 observation has no frame stream and reports `unavailable`. The receipt's
 `settle` field (`stable`, `still_changing`, `unavailable`, `skipped`,
 `interrupted`) tells the model whether the observation shows a settled result.
 Settling never retries input, never fails a delivered step, and is interrupted
-by Stop, cancellation and rebinding like any other wait. `activate_app` settles
-the same way before its observation.
+by Stop, cancellation and rebinding like any other wait. `activate_app` uses the
+normal policy before its observation.
+
+In this default path, window discovery and the bound-window read run concurrently
+after settling.
+On macOS and Windows the AX or UIA worker can run while the capture provider
+reads the window. AX-only reads skip image retrieval. The host publishes pointer
+geometry only after both reads succeed under the original observation scope.
+The executor checks control again after discovery. Cancellation or a changed
+target discards the observation and window titles together while preserving
+step receipts. A wait-only program skips window discovery.
+
+The program receipt measures preparation, dispatch, settling and the two final
+reads separately. `observation_elapsed_ms` and `window_discovery_elapsed_ms`
+overlap. Use `elapsed_ms` for total program time and the tool call ID in debug
+logs to correlate the phases with the control generation and target revision.
+
+Vision models on macOS and Windows hosts advertising `window-frame-feedback-v1`
+can request `feedback: "frame"` on `get_app_state`, `app_batch` and single app
+inputs. Use this for reversible visual decisions within one window. The executor
+skips both window inventories and the AX/UIA read. An observation reads the
+prepared window directly. After input the executor waits for the first repaint
+signal with a 100 ms budget and no quiet interval, then requests one window
+image under the usual native capture and control checks. The budget covers only
+the signal wait. Capture, encoding and model latency are separate. For example,
+at a simulated 67 ms frame interval, a click followed by one repaint permits
+capture at 67 ms with frame feedback or 317 ms with normal settling. Continuous
+repaints at that interval reach the normal 2 s limit. These are policy decisions
+on synthetic timestamps. No particular application frame rate is guaranteed.
+
+The window-only host method `capture_window_frame` reuses the JPEG generated for
+the preview from this very capture, after popup composition. It never reads
+an earlier preview from the control session. That image fits within 1280 × 800
+without upscaling. Its own pointer map projects image pixels onto the native
+window bounds, including non-zero and negative origins. For fine detail, use a
+full observation or zoom on the relevant region.
+
+To isolate the image-processing cost on a local machine, run the opt-in
+comparison on a synthetic 1920 × 1080 window. It interleaves both paths,
+discards the first pair and reports the median of eleven samples per path
+plus the size of each JPEG sent to the model. It does not open a window,
+send input, call a model or measure OS capture, preview publication or IPC.
+
+```sh
+cargo test --locked -p openbitfun-computer-use --lib \
+  --config 'profile.test.package.image.opt-level=3' \
+  --config 'profile.test.package.openbitfun-computer-use.opt-level=3' \
+  compare_window_image_encoding -- --ignored --nocapture --test-threads=1
+```
+
+The input receipt reports `frame_wait.signal` and `frame_wait.waited_ms` in
+place of `settle`. A repaint can show an intermediate state. A timeout or a
+reused frame cannot establish delivery. Inspect the returned pixels, use their
+`screenshot_meta.screenshot_id` for the next visual target and observe again
+when uncertain. Failed preparation never reads the previous window. A missing
+image after input preserves partial step receipts without replaying any step.
+Use `feedback: "full"` (the default) for fresh node identities, detection of
+new windows after input and consequential results. Older hosts and text-only
+models keep the existing schema. Frame requests require image output and are
+incompatible with zoom and state diffs.
 
 A program request without a top-level `steps` array, or with fields of another
 action shape, fails before any input with `INVALID_PARAMS` naming the unknown
@@ -707,6 +768,27 @@ validates foreground ownership again after pressing any modifiers. A second
 Enter needs fresh evidence. The tool exposes `interaction_state.enter_ready`.
 If a click may already have submitted a form, check the result before sending
 any more input. Failed or interrupted chords release pressed modifiers.
+
+On macOS and Windows the execution host compares OS input idle time with the
+start of the latest observation before global pointer and keyboard operations.
+Activity that predates the observation can finish its normal quiet period.
+Detected human input after the observation invalidates pending foreground
+input even if the user has already paused. The host returns `[USER_ACTIVE]`,
+clears cached coordinates and revokes the one-shot Enter. A fresh observation
+can inform a new decision. When a provider returns retained pixels, the input
+check accounts for the reported frame age, including in zoom and OCR reads.
+This check also applies before moving to a target
+and before pressing it. Button release remains available for gesture cleanup.
+The idle signal is best effort, with a short allowance for synthetic input.
+When OS idle time is unavailable, including on Linux portal sessions, existing
+target and permission checks still apply.
+
+Foreground pointer moves on macOS and the legacy Linux X11 route use absolute
+deadlines at 8 ms intervals, with the last point scheduled within 48 ms.
+Expired intermediate points can be skipped. The exact destination remains
+required. On macOS Quartz motion runs on a worker carrying the active control
+token so the trajectory never sleeps on the AppKit thread. Explicit drag
+durations, button holds and requested waits retain their own timing.
 
 Background actions capture desktop witnesses before and after submission.
 macOS checks foreground identity plus its activation epoch, the physical pointer

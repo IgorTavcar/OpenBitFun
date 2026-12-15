@@ -88,6 +88,7 @@ pub(super) fn activation_epoch() -> u64 {
 
 pub(super) struct CaptureFrame {
     pub rgba: Vec<u8>,
+    pub preview: Option<super::control_session::WindowJpeg>,
     pub width: u32,
     pub height: u32,
     pub window_id: u32,
@@ -229,6 +230,7 @@ impl CaptureSession {
         unsafe { obf_capture_free(bytes.cast()) };
         Ok(CaptureFrame {
             rgba,
+            preview: None,
             width,
             height,
             window_id,
@@ -362,7 +364,7 @@ pub(super) fn capture_frame(pid: i32, window_id: Option<u32>) -> Result<CaptureF
     let mut frame = frame.map_err(StreamError::describe)?;
     composite_overlays(pid, &mut frame);
     super::control_session::validate_observation_scope(&frame.scope)?;
-    super::control_session::publish_rgba(
+    frame.preview = super::control_session::publish_rgba(
         &frame.scope,
         &frame.rgba,
         frame.width,
@@ -460,6 +462,7 @@ pub(super) fn detail_frame(pid: i32, window_id: u32) -> Result<CaptureFrame, Str
     unsafe { obf_capture_free(bytes.cast()) };
     let mut frame = CaptureFrame {
         rgba,
+        preview: None,
         width,
         height,
         window_id,
