@@ -212,16 +212,27 @@ all 12 scenes:
      like `Monochrome` (dark `#1c1c1f` `NavPanel` paired with `#ffffff`
      `SceneSurface`) legible across active rows. Every `fontSize` scales via
      `textSize(base)`.
-   - `src/ui/motion.tsx` provides `animateLayout`, `enterMotion`, `Spinner`, and
-     `<SceneTransition>` (`<ShaderTransition>` with `fallback="fade"`).
-   - NSH owns wheel motion for both axes of ordinary `Scroll` and `List`
-     views. The native `wheel_glide` in `patches/nsh-0.9.0/core.patch` and
-     the player in `patches/nsh-0.9.0/web.patch` share the same timing and
-     cubic curve. Successive steps carry their speed forward. A reversal
-     starts at the displayed position. Fine or diagonal pixel gestures stay
-     direct through inertia on the web, and touch drags keep platform physics.
-     Verify both paths with the patched core's `scroll_compat` tests and
+   - `src/ui/motion.tsx` and the shared NSH design system use linear timing
+     for transitions and follow the system's reduced motion preference.
+     Active macOS and iOS display links request at least 120 Hz where the
+     screen and configured frame rate allow it. Windows uses the compositor
+     clock and requests a dynamic refresh boost while the ticker runs on
+     supported systems. GTK uses the frame clock. Android uses the NSH
+     runtime's system animators. The OS controls the actual refresh rate.
+   - NSH owns wheel motion on both axes of ordinary `Scroll` and `List`
+     views. The native `wheel_glide` uses a linear 100 ms interval for
+     discrete steps. A reversal starts at the displayed position. Precision
+     gestures and touch drags keep platform physics. Web uses browser
+     scrolling for ordinary gestures. Redirected wheel steps and animated
+     scroll commands use the shared timing. The companion uses `wheelDeltaPoints` only when
+     forwarding wheel input from the pet to its sibling view. Verify both
+     paths with the patched core's scroll tests, `scroll_compat` and
      `node --test scripts/nsh-motion-runtime.test.mjs`.
+   - `src/agentEvents.ts` coalesces incoming text updates by display frame.
+     Only the mounted reply in `src/transcript/answerReveal.ts` paces the
+     line or character fade. Markdown tables use the native grid's top and
+     left borders and each cell's right and bottom borders. The scroll
+     wrapper in `src/ui/markdown.ts` adds only spacing.
    - `src/ui/overlays.tsx` provides centered `ModalDialog` (`ModalHeader`,
      bounded `ModalBody` `<Scroll>` `maxHeight: 540`, `ModalFooter` inside a
      full-bleed `<Overlay>`), anchored `DropdownMenu`, `ContextMenuOverlay`,
@@ -600,8 +611,8 @@ generated `.d.ts` contracts. Check every item below in the same change:
    - Read the upstream NSH release notes and inspect the unpacked platform crate
      sources **before** rebasing. Drop any patch or workaround that upstream
      has already shipped instead of carrying dead patches forward.
-   - Rebase remaining product-policy patches (forced `reduce_motion = false`,
-     desktop `OPENBITFUN_NSH_DEV_SERVER` exit code `75`) into
+   - Rebase remaining product-policy patches (such as the desktop
+     `OPENBITFUN_NSH_DEV_SERVER` exit code `75`) into
      `patches/nsh-<version>/`, delete the previous `patches/nsh-<old>/`
      directory, and update the upstream crate SHA-256 `checksum` map in
      `scripts/nsh-motion-runtime.mjs`.

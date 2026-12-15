@@ -305,7 +305,7 @@ export function FlowDisclosureRow(props: Pick<ViewProps, "style" | "hoverStyle" 
     onPress={props.onPress} onMouseEnter={props.onMouseEnter} onMouseLeave={props.onMouseLeave} onFocus={props.onFocus} onBlur={props.onBlur}
     style={[{ flexDirection: "row", alignItems: "center", minWidth: 0, borderRadius: sizeToken("radius.sm"),
       gap: flowSize("rowIconGap"), cursor: props.onPress ? "pointer" : "default", userSelect: "none",
-      transitionProperty: "background-color, transform", transitionDuration: reduceMotion() ? 0 : 120 }, props.style]}
+      transitionProperty: "background-color, transform", transitionDuration: reduceMotion() ? 0 : 120, transitionTimingFunction: "linear" }, props.style]}
     hoverStyle={props.hoverStyle ?? (props.onPress ? { backgroundColor: token("color.surface.subtle") } : undefined)}
     activeStyle={props.activeStyle} focusVisibleStyle={props.focusVisibleStyle ?? (props.onPress ? focusPaint(-1) : undefined)}>
     {props.children}

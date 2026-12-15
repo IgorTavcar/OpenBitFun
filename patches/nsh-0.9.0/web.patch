@@ -1,99 +1,44 @@
 --- a/nsh.js
 +++ b/nsh.js
-@@ -301,7 +301,6 @@ const KEYFRAMES = `
- @keyframes nsh-spinner { to { transform: rotate(360deg); } }
- /* Reduced motion: style transitions and keyframes do not run, as on the
-    native backends; nor does the drawn scroll bar's fade (showBar). */
--.nsh-reduce .nsh-v, .nsh-reduce .nsh-bar > div { transition: none !important; animation: none !important; }
- /* Touches pan only scroll views (the page neither scrolls, zooms nor
-    refreshes under the app, and pans and presses get no pointercancel);
-    overflow is clipped, never hidden, so that the browser cannot scroll a
-@@ -2802,8 +2801,6 @@ class Player {
-   /** Follows what the page's environment depends on. */
-   installEnvironment() {
-     const changed = () => this.environmentChanged();
--    this.reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
--    this.reducedMotion.addEventListener("change", changed);
-     // The pixel ratio changes with the page's zoom and the screen: a query
-     // for the current one says when it no longer holds.
-     const resolution = () => {
-@@ -2901,7 +2898,7 @@ class Player {
-       languages: [...new Set([locale, ...languages.filter(Boolean)])],
-       regional: regional(locale),
-       rtl: dir === "rtl" || dir === "ltr" ? dir === "rtl" : rightToLeft(locale),
--      reduceMotion: this.reducedMotion.matches,
-+      reduceMotion: false,
-       fontScale: Math.round(fontSize / 16 * 100) / 100,
-       pixelRatio: devicePixelRatio || 1,
-       safeArea: this.safeArea(),
-@@ -4405,11 +4402,10 @@ class Player {
-   // Layout animations (`LayoutAnimation`): frames move, new views appear
-   // and removed ones disappear with Web Animations, which run over the
-   // views' own (inline and class) styles without replacing them, as the
--  // Linux backend does (`transition.rs`). Not for navigation's views, nor
--  // with reduced motion.
-+  // Linux backend does (`transition.rs`). Navigation's views have their own transitions.
- 
-   op_la([, create, update, del]) {
--    this.layoutAnimation = this.reduceMotion() ? null : { create, update, delete: del };
-+    this.layoutAnimation = { create, update, delete: del };
-   }
- 
-   /** Views whose frames, appearing and disappearing belong to navigation. */
-@@ -4864,14 +4860,11 @@ class Player {
-    * alone its `sample_from`, and `nsh.progress` how much of the upper side
-    * shows: 0 to 1, or 1 to 0 when `reverse`. The views are where they end
-    * at once under it. Calls `done` when it ends; false where it cannot run
--   * (`shaderDraws`, or a first frame the browser refuses) and when the
--   * user asks for less motion: the page's or the dialog's own motion runs
--   * then. One that still runs over `host` ends first (its `done` runs), so
-+   * (`shaderDraws`, or a first frame the browser refuses) so the page's or the dialog's own motion runs then. One that still runs over `host` ends first (its `done` runs), so
-    * the new one starts from where it ends.
-    */
-   shaderNav(host, upper, nav, reverse, done) {
-     this.endNavShader(host);
--    if (this.reduceMotion()) return false;
-     const r = host.getBoundingClientRect();
-     if (!r.width || !r.height || !this.shaderDraws(nav.layer)) return false;
-     const o = document.createElement("div");
-@@ -7406,7 +7399,7 @@ class Player {
-   screenMotion(screen) {
-     const animation = screen?._screen?.animation ?? "default";
-     if (animation === "none") return null;
--    if (animation === "fade" || this.reduceMotion()) return { duration: FADE_MS, fade: true };
-+    if (animation === "fade") return { duration: FADE_MS, fade: true };
-     return { duration: SLIDE_MS, fade: false };
-   }
- 
-@@ -8395,10 +8388,9 @@ class Player {
-   }
- 
-   /** The motion modal `el` comes and goes with: `"slide"`, `"fade"` or
--   * `"none"` (slides fade when the user asked for less motion). */
-+   * `"none"`. */
-   modalMotion(el) {
--    const animation = el._modal?.animation ?? "slide";
--    return animation === "slide" && this.reducedMotion?.matches ? "fade" : animation;
-+    return el._modal?.animation ?? "slide";
-   }
- 
-   /** Modal `el` out of sight, as it starts and ends: below the root's
-@@ -10621,12 +10613,6 @@ class Player {
-   updateRootClasses() {
-     this.root.classList.toggle("nsh-dark", this.shownDark);
-     this.root.classList.toggle("nsh-desktop", this.desktopUI);
--    this.root.classList.toggle("nsh-reduce", this.reduceMotion());
--  }
--
--  /** The user asked for less motion (`Environment::reduce_motion`). */
--  reduceMotion() {
--    return !!this.reducedMotion?.matches;
-   }
- 
-   /**
---- a/nsh.js
-+++ b/nsh.js
-@@ -10829,7 +10829,14 @@
+@@ -189,11 +189,11 @@
+ const BAR_HOLD = 700;
+ /** How long (ms) an animated scroll command of the core's takes here, the
+  * length its own animation runs for on the other platforms (`nsh-core`'s
+- * `scroll::ANIMATION`, eased out cubically): the browser's
++ * `scroll::wheel_glide::DURATION`, linear): the browser's
+  * `behavior: "smooth"` takes about a second over a long distance, and
+  * starts over every time a command retargets it, which a list does as it
+  * measures the rows the scroll passes. */
+-const SCROLL_MS = 300;
++const SCROLL_MS = 100;
+ /** The browser's momentum or a snap moves (the test agent's `animating`)
+  * while its scroll events come at most this far apart, for this long at
+  * most: browsers without `scrollend` never end it. */
+@@ -3695,7 +3695,9 @@
+
+   op_t([, id, cx, cy, , , runs, styles, selectable, selection, color, backgrounds, links, copies, label]) {
+     const el = this.view(id);
+-    if (!el) return;
++    // A native field already draws its placeholder, text and selection.
++    // A second layer of text runs can escape the field's bounds.
++    if (!el || el._field) return;
+     // What its attachments copy as (`copyText`): `[offset, text, run,
+     // before]`, by where the copy puts them among the runs.
+     el._copyTexts = copies?.length ? copies : null;
+@@ -6912,6 +6914,12 @@
+     let restoreSelection = null;
+     if (!field || field.tagName !== tag) {
+       const old = field;
++      // The initial text mount can precede the field in the same batch.
++      if (!old && el._textLabel != null) {
++        this.replaceRuns(el, 0, 0, [], []);
++        el._copyTexts = null;
++        el._textLabel = null;
++      }
+       const value = old ? old.value : "";
+       const known = old ? old._known : "";
+       const count = old ? old._count : 0;
+@@ -10829,7 +10837,14 @@
      // the core shows the focus by it (`focus-visible:`), as the browser
      // decides `:focus-visible`. Only a change crosses to the engine.
      root.addEventListener("pointerdown", () => this.inputWith(1), true);
@@ -109,127 +54,150 @@
      root.addEventListener("pointerdown", (e) => this.pointerDown(e));
      // A responder that blocks native scrolling (`setResponder`, a
      // `TouchClaim`'s `block_native`) keeps its touches: the browser would
---- a/nsh.js
-+++ b/nsh.js
-@@ -3693,6 +3693,8 @@ class Player {
-   op_t([, id, cx, cy, , , runs, styles, selectable, selection, color, backgrounds, links, copies, label]) {
-     const el = this.view(id);
--    if (!el) return;
-+    // A native field already draws its placeholder, text and selection.
-+    // A second layer of text runs can escape the field's bounds.
-+    if (!el || el._field) return;
-     // What its attachments copy as (`copyText`): `[offset, text, run,
-     // before]`, by where the copy puts them among the runs.
-     el._copyTexts = copies?.length ? copies : null;
-@@ -6908,6 +6910,12 @@ class Player {
-     let restoreSelection = null;
-     if (!field || field.tagName !== tag) {
-       const old = field;
-+      // The initial text mount can precede the field in the same batch.
-+      if (!old && el._textLabel != null) {
-+        this.replaceRuns(el, 0, 0, [], []);
-+        el._copyTexts = null;
-+        el._textLabel = null;
-+      }
-       const value = old ? old.value : "";
-       const known = old ? old._known : "";
-       const count = old ? old._count : 0;
---- a/nsh.js
-+++ b/nsh.js
-@@ -11773,7 +11773,13 @@
-       }
+@@ -11813,7 +11828,6 @@
+     if (a) {
+       cancelAnimationFrame(a.frame);
+       clearTimeout(a.timer);
+-      clearTimeout(a.watch);
+       el._glide = null;
+       this.drive(el, -1);
      }
-     lock.t = now;
--    if (lock.native) {
-+    // Chromium and Safari report notches in pixels too. Keep an entire
-+    // fine or diagonal gesture direct, including large inertial deltas.
-+    // Use the same glide on both axes and on redirected wheel steps.
-+    const pixels = e.deltaMode === 0;
-+    if (pixels && ((dx && dy) || Math.max(Math.abs(dx), Math.abs(dy)) < 40)) lock.direct = true;
-+    const smooth = e.cancelable !== false && (!pixels || (!lock.direct && !lock.el._layer));
-+    if (lock.native && !smooth) {
-       this.wheelNatively(lock.el);
-       return;
-     }
-@@ -11789,9 +11795,5 @@
-       }
-       return;
-     }
--    // Wheel notches glide; touchpads move with the fingers.
--    // Pixel-mode input may already contain touchpad inertia, including large
--    // deltas. Its magnitude cannot distinguish a notch from a finger.
--    const smooth = e.deltaMode !== 0;
-     this.scrollSmoothly(el, el._horizontal ? d : 0, el._horizontal ? 0 : d, smooth);
-   }
-@@ -11902,13 +11904,27 @@
-       a = el._glide = { x: el.scrollLeft, y: el.scrollTop, frame: 0, timer: 0, last: 0 };
+@@ -11897,18 +11911,31 @@
+   /** Moves `el` by (`dx`, `dy`), gliding there when `smooth`; once it
+    * settles (no more input for 200 ms), `onScrollEnd`. */
+   scrollSmoothly(el, dx, dy, smooth) {
++    smooth = smooth && !this.reduceMotion();
+     let a = el._glide;
+     if (!a) {
+-      a = el._glide = { x: el.scrollLeft, y: el.scrollTop, frame: 0, timer: 0, last: 0 };
++      a = el._glide = { x: el.scrollLeft, y: el.scrollTop, frame: 0, timer: 0, start: 0 };
        this.drive(el, 1);
      }
 -    // Direct input takes over where the glide is displayed, not where it
 -    // was going. Keep fractional direct deltas between browser roundings.
 -    if (!smooth && a.frame) {
 -      [a.x, a.y] = a.at ?? [el.scrollLeft, el.scrollTop];
--    }
--    a.x = Math.min(Math.max(a.x + dx, 0), el.scrollWidth - el.clientWidth);
--    a.y = Math.min(Math.max(a.y + dy, 0), el.scrollHeight - el.clientHeight);
++    const remainingAt = now => Math.min(1, Math.max(0, 1 - (now - a.start) / SCROLL_MS));
 +    // Direct input and reversals take over at the last displayed offset.
 +    const reverse = a.frame && ((a.x - a.at[0]) * dx < 0 || (a.y - a.at[1]) * dy < 0);
 +    if (a.frame && (!smooth || reverse)) [a.x, a.y] = a.at;
 +    const x = Math.min(Math.max(a.x + dx, 0), el.scrollWidth - el.clientWidth);
 +    const y = Math.min(Math.max(a.y + dy, 0), el.scrollHeight - el.clientHeight);
 +    if (smooth && (!a.frame || reverse || x !== a.x || y !== a.y)) {
-+      if (!a.frame) {
-+        a.at = [el.scrollLeft, el.scrollTop];
-+        a.last = performance.now();
-+      }
-+      // Keep distances relative to the target so op_sb can shift a live list.
-+      a.dx = x - a.at[0];
-+      a.dy = y - a.at[1];
-+      a.distance = Math.max(Math.abs(a.dx), Math.abs(a.dy));
-+      a.duration = (8 + 0.75 * Math.min(1, Math.max(0, (a.distance - 120) / 360))) * 1000 / 60;
-+      a.elapsed = 0;
-+      if (!a.frame || reverse) a.speed = 0;
-+      a.slope = a.speed && a.distance ? Math.min(3, a.speed * a.duration / a.distance) : 0.4;
-+    }
++      // Keep the origin relative to the destination so list re-anchoring
++      // moves both together. Multiple inputs share one frame callback.
++      if (!a.frame) a.at = [el.scrollLeft, el.scrollTop];
++      const now = performance.now();
++      // Account for elapsed motion even if the next input beats the frame.
++      const pending = a.frame && !reverse ? remainingAt(now) : 0;
++      a.dx = x - (pending ? a.x - a.dx * pending : a.at[0]);
++      a.dy = y - (pending ? a.y - a.dy * pending : a.at[1]);
++      a.start = now;
+     }
+-    a.x = Math.min(Math.max(a.x + dx, 0), el.scrollWidth - el.clientWidth);
+-    a.y = Math.min(Math.max(a.y + dy, 0), el.scrollHeight - el.clientHeight);
 +    a.x = x;
 +    a.y = y;
      const settle = () => {
        if (a.frame || a.timer) return;
        el._glide = null;
-@@ -11921,16 +11937,18 @@
+@@ -11921,16 +11948,12 @@
        el.scrollLeft = a.x;
        el.scrollTop = a.y;
      } else if (!a.frame) {
 -      a.last = performance.now();
 -      // Where the glide is: browsers round the offsets they are given.
 -      a.at = [el.scrollLeft, el.scrollTop];
-       const step = (now) => {
+-      const step = (now) => {
 -        const k = 1 - Math.pow(0.75, (now - a.last) / 16.7);
 -        a.last = now;
 -        const x = a.at[0] + (a.x - a.at[0]) * k;
 -        const y = a.at[1] + (a.y - a.at[1]) * k;
 -        const done = Math.abs(a.x - x) < 0.5 && Math.abs(a.y - y) < 0.5;
 -        a.at = done ? [a.x, a.y] : [x, y];
-+        a.elapsed += Math.max(0, Math.min(now - a.last, 1000 / 30)); // Catch up by at most two 60 Hz frames.
-+        a.last = Math.max(a.last, now);
-+        // Same cubic as wheel_glide. Changing the target preserves speed
-+        // and uses the existing frame clock even when input outruns rAF.
-+        const t = Math.min(1, a.elapsed / a.duration);
-+        const u = 1 - t;
-+        const remaining = u * u * (1 + (2 - a.slope) * t);
-+        a.speed = a.distance * u * (a.slope + 3 * (2 - a.slope) * t) / a.duration;
-+        const done = remaining * a.distance < 0.5;
-+        a.at[0] = done ? a.x : a.x - a.dx * remaining;
-+        a.at[1] = done ? a.y : a.y - a.dy * remaining;
++      const step = (now) => {
++        // Same 100 ms linear step as wheel_glide, driven by display time.
++        const remaining = remainingAt(now);
++        const done = remaining === 0;
++        a.at[0] = a.x - a.dx * remaining;
++        a.at[1] = a.y - a.dy * remaining;
          el.scrollLeft = a.at[0];
          el.scrollTop = a.at[1];
          a.frame = done ? 0 : requestAnimationFrame(step);
-@@ -12052,7 +12070,7 @@
- 
+@@ -11938,27 +11961,18 @@
+       };
+       a.frame = requestAnimationFrame(step);
+     }
+-    // Its frames stopped (a hidden tab): it is where it was going, and
+-    // ends there.
+-    const watch = () => {
+-      if (!a.frame || el._glide !== a) return;
+-      if (performance.now() - a.last < 200) {
+-        a.watch = setTimeout(watch, 200);
+-        return;
+-      }
+-      cancelAnimationFrame(a.frame);
+-      a.frame = 0;
+-      a.at = [a.x, a.y];
+-      el.scrollLeft = a.x;
+-      el.scrollTop = a.y;
+-      settle();
+-    };
++    // A hidden tab may stop delivering frames. Settle once at wheel idle.
+     clearTimeout(a.timer);
+     a.timer = setTimeout(() => {
++      if (el._glide !== a) return;
+       a.timer = 0;
+-      clearTimeout(a.watch);
+-      if (a.frame) watch();
+-      else settle();
++      if (a.frame) {
++        cancelAnimationFrame(a.frame);
++        a.frame = 0;
++        el.scrollLeft = a.x;
++        el.scrollTop = a.y;
++      }
++      settle();
+     }, 200);
+   }
+
+@@ -11987,7 +12001,6 @@
+     if (!a) return false;
+     cancelAnimationFrame(a.frame);
+     clearTimeout(a.timer);
+-    clearTimeout(a.watch);
+     el._glide = null;
+     this.drive(el, -1);
+     return true;
+@@ -12010,7 +12023,7 @@
+     // A command takes over the view's pan momentum, as the native
+     // backends interrupt theirs.
+     this.stopPanGlide(el);
+-    if (!animated) {
++    if (!animated || this.reduceMotion()) {
+       this.endScrollAnimation(el, false);
+       this.stopGlide(el, x, y);
+       el.scrollTo({ left: x, top: y, behavior: "instant" });
+@@ -12022,7 +12035,7 @@
+     this.animateScroll(el, x, y);
+   }
+
+-  /** Moves `el` to (`x`, `y`) over `SCROLL_MS`, eased out cubically, as
++  /** Moves `el` to (`x`, `y`) over `SCROLL_MS`, linearly, as
+    * the core animates a scroll of its own on the other platforms. A
+    * command that retargets one in flight carries on from where it is, as
+    * the core's `animate_to` does. */
+@@ -12052,10 +12065,9 @@
+
    /** One frame of `el`'s scroll animation (`animateScroll`). */
    stepScroll(el, a, now) {
 -    const t = Math.min((now - a.start) / SCROLL_MS, 1);
+-    const k = 1 - (1 - t) ** 3;
+-    el.scrollLeft = a.fromX + (a.x - a.fromX) * k;
+-    el.scrollTop = a.fromY + (a.y - a.fromY) * k;
 +    const t = Math.min(Math.max((now - a.start) / SCROLL_MS, 0), 1);
-     const k = 1 - (1 - t) ** 3;
-     el.scrollLeft = a.fromX + (a.x - a.fromX) * k;
-     el.scrollTop = a.fromY + (a.y - a.fromY) * k;
++    el.scrollLeft = a.fromX + (a.x - a.fromX) * t;
++    el.scrollTop = a.fromY + (a.y - a.fromY) * t;
+     if (t < 1) {
+       a.frame = requestAnimationFrame(a.step);
+       return;

@@ -34,6 +34,7 @@ function PopupRow(props: RowProps & { role: "menuitem" | "option" }) {
       backgroundColor: props.highlighted && !props.disabled ? hover() : "transparent",
       cursor: props.disabled ? "not-allowed" : "pointer", userSelect: "none",
       transitionProperty: "background-color, transform", transitionDuration: sizeToken("motion.duration.fast"),
+      transitionTimingFunction: "linear",
     }, props.style]}
     disabledStyle={{ opacity: 0.45 }}
     hoverStyle={props.hoverable === false ? undefined : (props.hoverStyle ?? { backgroundColor: props.disabled ? "transparent" : hover() })}

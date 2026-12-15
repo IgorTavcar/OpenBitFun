@@ -15,7 +15,7 @@ import { Scroll, Text, View, cleanup, computed, openUrl, signal, untracked, type
 import { TextView } from "nsh/base";
 import { contentWidth } from "../contentWidthStore";
 import { lineCountOf } from "../format";
-import { CONVERSATION_WHEEL_LINE_HEIGHT, createTranscriptScrollController } from "../transcriptScroll";
+import { createTranscriptScrollController } from "../transcriptScroll";
 import { FLEET_ENTRY_LOST, fleetErrorKind } from "../fleetTypes";
 import { localizeHostError, tr } from "../i18n";
 import {
@@ -639,7 +639,6 @@ function Thread(props: { height: number }) {
       <View style={{ flex: 1, minHeight: 0, position: "relative" }}>
         <Scroll
           smoothWheel
-          wheelLineHeight={CONVERSATION_WHEEL_LINE_HEIGHT}
           ref={el => {
             scrollRef = el;
             threadScroll.attach(el);

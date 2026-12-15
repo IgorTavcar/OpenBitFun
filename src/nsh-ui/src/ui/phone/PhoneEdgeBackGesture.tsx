@@ -1,15 +1,13 @@
 import { Animated, cleanup, createAnimatedValue, PanResponder, platform, View, type CompositeAnimation, type JSX } from "nsh";
 import { popSettingsCompactSubpage } from "../../settingsNav";
 import { activeScene, auxPaneOpen, canGoBack, goBackScene, navigateScene } from "../../state";
-import { isHeadlessMotionSync, motionReduced } from "../motion";
+import { isHeadlessMotionSync, MOTION_DURATION, motionReduced } from "../motion";
 
 const touchEdgePlatform = () => platform.os === "ios" || platform.os === "android";
 const EDGE_BACK_SPAN_PX = 320;
 
 export function PhoneEdgeBackGesture(props: { enabled: boolean; children?: JSX.Element }): JSX.Element {
   const canSwipeBack = () => auxPaneOpen() || canGoBack() || activeScene() === "settings" || activeScene() === "sessions";
-  // Normalized 0..1 progress mapped to 0..320px so spring velocity units match
-  // and NSH's 0.001 rest threshold lands cleanly at 0.32px instead of spinning 800ms.
   const dragProgress = createAnimatedValue(0);
   let activeAnim: CompositeAnimation | null = null;
   let committing = false;
@@ -33,18 +31,14 @@ export function PhoneEdgeBackGesture(props: { enabled: boolean; children?: JSX.E
     if (canGoBack()) goBackScene();
   };
 
-  const springBack = (vx = 0) => {
+  const cancelBack = () => {
     stopAnim();
     if (motionReduced() || isHeadlessMotionSync()) {
       dragProgress.set(0);
       return;
     }
-    activeAnim = Animated.spring(dragProgress, {
-      toValue: 0,
-      stiffness: 640,
-      damping: 46,
-      mass: 1,
-      velocity: Math.max(-8, Math.min(8, vx / EDGE_BACK_SPAN_PX)),
+    activeAnim = Animated.timing(dragProgress, {
+      toValue: 0, duration: MOTION_DURATION.fast, easing: "linear",
     });
     void activeAnim.start(() => { activeAnim = null; });
   };
@@ -60,7 +54,7 @@ export function PhoneEdgeBackGesture(props: { enabled: boolean; children?: JSX.E
     },
     onPanResponderMove: (_event, state) => {
       if (motionReduced()) return;
-      const clamped = Math.max(0, Math.min(EDGE_BACK_SPAN_PX, state.dx * 0.92));
+      const clamped = Math.max(0, Math.min(EDGE_BACK_SPAN_PX, state.dx));
       dragProgress.set(clamped / EDGE_BACK_SPAN_PX);
     },
     onPanResponderRelease: (_event, state) => {
@@ -74,12 +68,8 @@ export function PhoneEdgeBackGesture(props: { enabled: boolean; children?: JSX.E
           return;
         }
         committing = true;
-        activeAnim = Animated.spring(dragProgress, {
-          toValue: 1,
-          stiffness: 760,
-          damping: 52,
-          mass: 1,
-          velocity: Math.max(0, Math.min(12, state.vx / EDGE_BACK_SPAN_PX)),
+        activeAnim = Animated.timing(dragProgress, {
+          toValue: 1, duration: MOTION_DURATION.fast, easing: "linear",
         });
         void activeAnim.start(() => {
           activeAnim = null;
@@ -89,10 +79,10 @@ export function PhoneEdgeBackGesture(props: { enabled: boolean; children?: JSX.E
         });
         return;
       }
-      springBack(state.vx);
+      cancelBack();
     },
     onPanResponderTerminate: () => {
-      if (!committing) springBack();
+      if (!committing) cancelBack();
     },
   });
 

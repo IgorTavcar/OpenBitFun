@@ -14,8 +14,7 @@ import { elevationShadow, palette, radii, space, textLineHeight, textSize, textS
 import { Icon } from "./icons";
 import {
   MOTION_DURATION,
-  MOTION_EASE_DRAWER_BEZIER,
-  MOTION_EASE_STANDARD_BEZIER,
+  MOTION_LINEAR,
   REDUCED_MOTION_FADE_MS,
   isHeadlessMotionSync,
   measureViewRect,
@@ -622,14 +621,13 @@ function ImageLightboxView(props: {
     },
     onPanResponderMove: (_event, state) => {
       if (!dragging) return;
-      props.dragY.set(state.dy / LIGHTBOX_DRAG_UNIT_PX);
+      props.dragY.set(state.dy);
     },
     onPanResponderRelease: (_event, state) => {
       dragging = false;
       const projected = Math.abs(state.dy + state.vy * 0.16);
       const dismiss = Math.abs(state.dy) > 110 || Math.abs(state.vy) > 520 || (Math.abs(state.dy) > 36 && projected > 160);
       if (dismiss) {
-        lightboxDismissVelocity = state.vy / LIGHTBOX_DRAG_UNIT_PX;
         lightboxDismissDirection = state.dy !== 0 ? Math.sign(state.dy) : Math.sign(state.vy || 1);
         closeImageLightbox();
         return;
@@ -639,12 +637,8 @@ function ImageLightboxView(props: {
         return;
       }
       dragAnim?.stop();
-      dragAnim = Animated.spring(props.dragY, {
-        toValue: 0,
-        stiffness: 620,
-        damping: 46,
-        mass: 1,
-        velocity: state.vy / LIGHTBOX_DRAG_UNIT_PX,
+      dragAnim = Animated.timing(props.dragY, {
+        toValue: 0, duration: MOTION_DURATION.fast, easing: MOTION_LINEAR,
       });
       void dragAnim.start();
     },
@@ -656,7 +650,7 @@ function ImageLightboxView(props: {
   });
 
   const dragScale = props.dragY.interpolate({
-    inputRange: [-3.2, 0, 3.2],
+    inputRange: [-320, 0, 320],
     outputRange: [0.82, 1, 0.82],
     extrapolate: "clamp",
   });
@@ -669,16 +663,9 @@ function ImageLightboxView(props: {
     const flipScale = props.progress.interpolate({ inputRange: [0, 1], outputRange: [scale, 1] });
     return [
       { translateX: flipX },
-      { translateY: Animated.add(flipY, props.dragY.mul(LIGHTBOX_DRAG_UNIT_PX)) },
+      { translateY: Animated.add(flipY, props.dragY) },
       { scale: Animated.multiply(flipScale, dragScale) },
     ];
-  };
-
-  const surfaceOpacity = () => {
-    if (motionReduced()) {
-      return props.progress.interpolate({ inputRange: [0, 1], outputRange: [0, 1], extrapolate: "clamp" });
-    }
-    return props.progress.interpolate({ inputRange: [0, 0.28, 1], outputRange: [0, 1, 1], extrapolate: "clamp" });
   };
 
   return (
@@ -693,7 +680,7 @@ function ImageLightboxView(props: {
         height: "100%",
         flexDirection: "column",
         backgroundColor: props.image.fileName ? palette().canvas : undefined,
-        opacity: surfaceOpacity(),
+        opacity: props.progress,
         transform: surfaceTransform(),
         pointerEvents: props.open() ? "auto" : "none",
       }}
@@ -712,8 +699,6 @@ function ImageLightboxView(props: {
   );
 }
 
-const LIGHTBOX_DRAG_UNIT_PX = 100;
-let lightboxDismissVelocity = 0;
 let lightboxDismissDirection = 0;
 
 export function ImageLightboxHost() {
@@ -730,32 +715,22 @@ export function ImageLightboxHost() {
   effect(() => {
     const img = lightboxImage();
     if (img) {
-      lightboxDismissVelocity = 0;
       lightboxDismissDirection = 0;
       heldImage.set(img);
       present.set(true);
       dragY.set(0);
       activeAnim?.stop();
-      activeAnim = motionReduced()
-        ? Animated.timing(progress, {
-            toValue: 1,
-            duration: REDUCED_MOTION_FADE_MS,
-            easing: MOTION_EASE_STANDARD_BEZIER,
-          })
-        : Animated.spring(progress, {
-            toValue: 1,
-            stiffness: 620,
-            damping: 46,
-            mass: 1,
-          });
+      activeAnim = Animated.timing(progress, {
+        toValue: 1,
+        duration: motionDuration(MOTION_DURATION.lightboxMobile, { desktopMs: MOTION_DURATION.lightboxDesktop }),
+        easing: MOTION_LINEAR,
+      });
       void activeAnim.start();
       return;
     }
 
     if (!untracked(present)) return;
-    const dismissVelocity = lightboxDismissVelocity;
     const dismissDirection = lightboxDismissDirection;
-    lightboxDismissVelocity = 0;
     lightboxDismissDirection = 0;
     if (isHeadlessMotionSync()) {
       activeAnim?.stop();
@@ -767,44 +742,12 @@ export function ImageLightboxHost() {
     }
 
     activeAnim?.stop();
-    if (motionReduced()) {
-      activeAnim = Animated.timing(progress, {
-        toValue: 0,
-        duration: REDUCED_MOTION_FADE_MS,
-        easing: MOTION_EASE_STANDARD_BEZIER,
-      });
-    } else if (dismissDirection !== 0) {
-      // Carry the swipe-to-dismiss momentum smoothly along the finger's travel
-      // direction instead of snapping dragY back toward the center.
-      activeAnim = Animated.parallel([
-        Animated.spring(progress, {
-          toValue: 0,
-          stiffness: 760,
-          damping: 52,
-          mass: 1,
-        }),
-        Animated.spring(dragY, {
-          toValue: dismissDirection * (320 / LIGHTBOX_DRAG_UNIT_PX),
-          stiffness: 640,
-          damping: 47,
-          mass: 1,
-          velocity: dismissVelocity,
-        }),
-      ]);
-    } else {
-      activeAnim = Animated.parallel([
-        Animated.timing(progress, {
-          toValue: 0,
-          duration: MOTION_DURATION.sheetOutDesktop,
-          easing: MOTION_EASE_DRAWER_BEZIER,
-        }),
-        Animated.timing(dragY, {
-          toValue: 0,
-          duration: MOTION_DURATION.sheetOutDesktop,
-          easing: MOTION_EASE_DRAWER_BEZIER,
-        }),
-      ]);
-    }
+    const duration = motionReduced() ? REDUCED_MOTION_FADE_MS : MOTION_DURATION.lightboxOut;
+    const timing = { duration, easing: MOTION_LINEAR };
+    activeAnim = Animated.parallel([
+      Animated.timing(progress, { ...timing, toValue: 0 }),
+      Animated.timing(dragY, { ...timing, toValue: dismissDirection * 320 }),
+    ]);
     void activeAnim.start(({ finished }) => {
       if (finished && !lightboxImage()) {
         present.set(false);
@@ -815,14 +758,11 @@ export function ImageLightboxHost() {
   });
 
   const dragBackdropFactor = dragY.interpolate({
-    inputRange: [-3.2, 0, 3.2],
+    inputRange: [-320, 0, 320],
     outputRange: [0.2, 1, 0.2],
     extrapolate: "clamp",
   });
-  const backdropOpacity = Animated.multiply(
-    progress.interpolate({ inputRange: [0, 1], outputRange: [0, 1], extrapolate: "clamp" }),
-    dragBackdropFactor,
-  );
+  const backdropOpacity = Animated.multiply(progress, dragBackdropFactor);
 
   return (
     <If when={present() ? heldImage() : null}>

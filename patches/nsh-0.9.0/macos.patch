@@ -1,14 +1,3 @@
---- a/src/system.rs
-+++ b/src/system.rs
-@@ -552,7 +552,7 @@ fn update(surface: &Surface) -> Lifecycle {
-     env.locale = current_locale();
-     env.locale_settings = locale_settings(env.locale);
-     env.font_scale = 1.0;
--    env.reduce_motion = workspace.accessibilityDisplayShouldReduceMotion();
-+    env.reduce_motion = false;
-     env.screen_reader = workspace.isVoiceOverEnabled();
-     env.rtl = preferred_language_rtl();
-     env.pixel_ratio =
 --- a/src/app.rs
 +++ b/src/app.rs
 @@ -1500,6 +1500,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
@@ -308,15 +297,46 @@
          return false;
 --- a/src/scroll.rs
 +++ b/src/scroll.rs
-@@ -63,7 +63,7 @@
+@@ -61,9 +61,9 @@
+     Command, EventKind, EventPayload, Points, ScrollBehavior, Size, StickyCell, ViewKind,
+     geometry::point,
      scroll::{
-         ease_out, indicator_alpha, indicator_hold_left, indicator_span_within, projected, rate,
-         reveal_focus_delta, snap_duration, sticky_shift, thumb_place, thumb_scroll,
+-        ease_out, indicator_alpha, indicator_hold_left, indicator_span_within, projected, rate,
+-        reveal_focus_delta, snap_duration, sticky_shift, thumb_place, thumb_scroll,
 -        wheel_glide::Glide,
++        indicator_alpha, indicator_hold_left, indicator_span_within, linear_progress, projected,
++        rate, reveal_focus_delta, snap_duration, sticky_shift, thumb_place, thumb_scroll,
 +        wheel_glide::{self, Glide},
      },
  };
  use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
+@@ -1848,7 +1848,7 @@
+             end,
+         } => {
+             let t = (now - start) / duration;
+-            moved_to(surface, view, from.lerp(to, ease_out(t)));
++            moved_to(surface, view, from.lerp(to, linear_progress(t)));
+             if t >= 1.0 {
+                 set_phase(view, Phase::Idle);
+                 if momentum {
+@@ -1906,7 +1906,7 @@
+             duration,
+         } => {
+             let t = (now - start) / duration;
+-            let k = ease_out(t);
++            let k = linear_progress(t);
+             zoom_at(
+                 surface,
+                 view,
+@@ -2799,7 +2799,7 @@
+     };
+     interrupt(surface, view);
+     if animated {
+-        animate_to(surface, view, target, ANIMATION, false, true);
++        animate_to(surface, view, target, wheel_glide::DURATION, false, true);
+     } else {
+         moved_to(surface, view, target);
+     }
 @@ -3206,9 +3206,8 @@
 
  /// A wheel or trackpad scroll by `(dx, dy)` points (positive: the content
@@ -338,7 +358,7 @@
          Phase::Wheel {
              gesture,
              total,
-@@ -3241,7 +3240,6 @@
+@@ -3241,15 +3240,13 @@
          let b = &s.behavior;
          let smooth = notched
              && !gesture
@@ -346,7 +366,18 @@
              && !b.zooms()
              && !b.snaps()
              && !b.paging
-@@ -3276,10 +3274,13 @@
+             && !surface.environment.get().reduce_motion;
+-        // A notch's lines are the view's own (`wheelLineHeight`), not
+-        // AppKit's 10 points.
+-        let k = if notched && b.wheel_line_height.0 > 0.0 {
+-            b.wheel_line_height.0 / crate::input::WHEEL_LINE
++        // Only discrete lines need conversion. Trackpad deltas are in points.
++        let k = if notched {
++            nsh_core::scroll::wheel_line_height(b.wheel_line_height) / crate::input::WHEEL_LINE
+         } else {
+             1.0
+         };
+@@ -3276,10 +3273,13 @@
              );
              (Offset::new(x, y), total, Offset::new(rx, ry), false)
          } else {
@@ -354,7 +385,7 @@
 -            // pointed, not from where its glide has got to. Past an edge
 -            // (the refresh space) wheels only move back.
 -            let from = if smooth { prev } else { pos(s) };
-+            // Reversing drops both the pending target and its velocity.
++            // Reversing discards the pending distance.
 +            let from = if smooth && !wheel_glide::reverses(pos(s).into(), prev.into(), d.into()) {
 +                prev
 +            } else {
@@ -561,3 +592,46 @@
 +        }
          if runs("window") {
              window_entry(mtm);
+--- a/src/surface.rs
++++ b/src/surface.rs
+@@ -1654,16 +1654,13 @@
+     }
+ }
+
+-/// The frame rates a display link asks for to run at `rate` Hz (`None`:
+-/// the screen's highest) on a screen of `max` Hz: `rate` within the
+-/// screen's as the preferred and the highest, and at least 80 Hz below
+-/// it on a faster screen (else the link may settle on 60) or the rate
+-/// itself on a slower one, so a request of 30 Hz is honored.
++/// Request at least 120 Hz while active on a high-refresh screen, bounded by
++/// the screen maximum and any explicit animation cap. Idle links still pause.
+ fn frame_rate_range(rate: Option<f32>, max: f32) -> objc2_quartz_core::CAFrameRateRange {
+     let max = max.max(1.0);
+     let preferred = rate.map_or(max, |rate| rate.clamp(1.0, max));
+     objc2_quartz_core::CAFrameRateRange {
+-        minimum: preferred.min(80.0),
++        minimum: preferred.min(120.0),
+         maximum: preferred,
+         preferred,
+     }
+@@ -1817,14 +1814,15 @@
+
+     #[test]
+     fn frame_rate_ranges_ask_for_the_rate_within_the_screens() {
+-        // Nothing asked for: the screen's highest, at least 80 Hz.
+-        assert_eq!(range(None, 120.0), [80.0, 120.0, 120.0]);
++        // Nothing asked for: the screen's highest, at least 120 Hz.
++        assert_eq!(range(None, 144.0), [120.0, 144.0, 144.0]);
++        assert_eq!(range(None, 120.0), [120.0, 120.0, 120.0]);
+         assert_eq!(range(None, 60.0), [60.0, 60.0, 60.0]);
+-        // A rate below the screen's: that rate, not forced up to 80.
++        // A rate below the screen's: that rate, not forced up to 120.
+         assert_eq!(range(Some(30.0), 120.0), [30.0, 30.0, 30.0]);
+-        assert_eq!(range(Some(100.0), 120.0), [80.0, 100.0, 100.0]);
++        assert_eq!(range(Some(100.0), 120.0), [100.0, 100.0, 100.0]);
+         // Above the screen's: the screen's.
+-        assert_eq!(range(Some(240.0), 120.0), [80.0, 120.0, 120.0]);
++        assert_eq!(range(Some(240.0), 120.0), [120.0, 120.0, 120.0]);
+         assert_eq!(range(Some(90.0), 60.0), [60.0, 60.0, 60.0]);
+         // Every range is one the display link takes.
+         for rate in [None, Some(0.5), Some(24.0), Some(48.0), Some(144.0)] {

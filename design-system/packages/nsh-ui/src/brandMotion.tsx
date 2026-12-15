@@ -10,8 +10,8 @@ export function FlowMark(props: { size: number; ink: string; active?: boolean })
   const strands = contours.map((_, index) => {
     const time = wave.add(index * FLOW_STRAND_STAGGER_MS / FLOW_STRAND_CYCLE_MS).mod(1);
     const base = strandOpacity(index);
-    return { width: time.interpolate({ inputRange: [0, 0.5, 1], outputRange: [STRAND_REST_WIDTH, STRAND_LIT_WIDTH, STRAND_REST_WIDTH], easing: "easeInOut" }),
-      opacity: time.interpolate({ inputRange: [0, 0.5, 1], outputRange: [base, Math.min(1, base * STRAND_LIGHT_PEAK), base], easing: "easeInOut" }) };
+    return { width: time.interpolate({ inputRange: [0, 0.5, 1], outputRange: [STRAND_REST_WIDTH, STRAND_LIT_WIDTH, STRAND_REST_WIDTH], easing: "linear" }),
+      opacity: time.interpolate({ inputRange: [0, 0.5, 1], outputRange: [base, Math.min(1, base * STRAND_LIGHT_PEAK), base], easing: "linear" }) };
   });
   effect(() => {
     sweep.set(0);
@@ -122,9 +122,9 @@ export function VoiceParticleMark(props: { size: number; ink: string; active?: b
   const layers = Array.from({ length: 12 }, (_, index) => {
     const amount = shift.add(index / 12).mod(1);
     return {
-      x: amount.interpolate({ inputRange: [0, 0.25, 0.5, 0.75, 1], outputRange: [0, 3, 0, -3, 0], easing: "easeInOut" }),
-      y: amount.interpolate({ inputRange: [0, 0.25, 0.5, 0.75, 1], outputRange: [2, 0, -2, 0, 2], easing: "easeInOut" }),
-      opacity: amount.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0.66, 0.92, 0.66], easing: "easeInOut" }),
+      x: amount.interpolate({ inputRange: [0, 0.25, 0.5, 0.75, 1], outputRange: [0, 3, 0, -3, 0], easing: "linear" }),
+      y: amount.interpolate({ inputRange: [0, 0.25, 0.5, 0.75, 1], outputRange: [2, 0, -2, 0, 2], easing: "linear" }),
+      opacity: amount.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0.66, 0.92, 0.66], easing: "linear" }),
     };
   });
   effect(() => {
@@ -136,7 +136,7 @@ export function VoiceParticleMark(props: { size: number; ink: string; active?: b
   effect(() => {
     const amount = Math.max(0, Math.min(1, props.formation ?? 1));
     if (reduceMotion()) formation.set(amount);
-    else void formation.timing(amount, { duration: 300, easing: "easeInOut" });
+    else void formation.timing(amount, { duration: 300, easing: "linear" });
   });
   effect(() => {
     if (!props.active || !props.readAudio || reduceMotion() || lifecycle() === "background") { voice.set(0); return; }

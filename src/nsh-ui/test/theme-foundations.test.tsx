@@ -18,7 +18,6 @@ import {
   radii,
   roleSize,
   space,
-  springs,
   textLineHeight,
   textStyle,
   textTracking,
@@ -26,6 +25,7 @@ import {
   type Palette,
   type TextRole,
 } from "../src/theme";
+import { paintTransition, pressTransition, wheelDeltaPoints } from "../src/ui/motion";
 import { DEFAULT_TOAST_DURATION_MS } from "../src/ui/overlays";
 
 function channel(value: number): number {
@@ -151,12 +151,17 @@ test("spacing, radii and control heights are on their scales", () => {
   expect(layout.conversationWidth).toBe(900);
 });
 
-test("motion springs are NSH spring strings and the pulse replaces ping", () => {
-  for (const value of Object.values(springs)) {
-    expect(/^spring\(\d+, \d+\)$/.test(value)).toBe(true);
-  }
-  expect(springs.snappy).toBe("spring(420, 41)");
-  expect(springs.toggle).toBe("spring(520, 36)");
+test("forwarded wheel input preserves fractional points and reversals", () => {
+  const delta = { x: 0, y: -2.25 };
+  expect(wheelDeltaPoints({ delta, deltaMode: "points" })).toBe(-2.25);
+  const line = wheelDeltaPoints({ delta: { x: 0, y: 1 }, deltaMode: "lines" });
+  expect(line).toBeGreaterThan(0);
+  expect(wheelDeltaPoints({ delta, deltaMode: "lines" })).toBe(-2.25 * line);
+});
+
+test("shared control transitions advance linearly and keep the pulse duration", () => {
+  expect(paintTransition().transitionTimingFunction).toBe("linear");
+  expect(pressTransition().transitionTimingFunction).toBe("linear");
   expect(motionTiming.pulse).toBe(1600);
 });
 
@@ -208,6 +213,21 @@ test("the other presets keep the accents they had", () => {
     if (preset.id === "openbitfun-dark" || preset.id === "openbitfun-light") continue;
     expect([preset.id, preset.palette.switchOn]).toEqual([preset.id, "#059cb0"]);
     expect(preset.palette.accent).not.toBe("#3fb6c4");
+  }
+});
+
+test("Markdown grids own each edge once without a rounded wrapper or duplicate row lines", () => {
+  for (const options of [undefined, { compact: true }, { baseFontSize: 18 }]) {
+    const styles = createMarkdownStyles(options);
+    const frame = styles.table as Record<string, unknown>;
+    const grid = styles.tableGrid as Record<string, unknown>;
+    const cell = styles.tableCell as Record<string, unknown>;
+    expect(frame.borderWidth).toBeUndefined();
+    expect(frame.borderRadius).toBeUndefined();
+    expect(frame.overflow).toBeUndefined();
+    expect(styles.tableRow).toBeUndefined();
+    expect(grid.borderColor).toBeDefined();
+    expect(cell.borderColor).toBe(grid.borderColor);
   }
 });
 

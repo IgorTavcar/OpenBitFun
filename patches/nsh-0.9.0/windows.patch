@@ -1,40 +1,3 @@
---- a/src/system.rs
-+++ b/src/system.rs
-@@ -123,7 +123,7 @@ use windows::{
-             Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW},
-             WindowsAndMessaging::{
-                 GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
--                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETSCREENREADER,
-+                IsWindowVisible, PostMessageW, SPI_GETSCREENREADER,
-                 SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                 SystemParametersInfoW, WM_CLOSE,
-             },
-@@ -176,7 +176,6 @@ thread_local! {
- struct Settings {
-     dark: bool,
-     font_scale: f32,
--    reduce_motion: bool,
-     rtl: bool,
-     screen_reader: bool,
-     locale: Locale,
-@@ -290,8 +289,6 @@ fn settings() -> Settings {
-             w!("Software\\Microsoft\\Accessibility"),
-             w!("TextScaleFactor"),
-         )),
--        // Animation effects off is Windows' reduce motion.
--        reduce_motion: spi_bool(SPI_GETCLIENTAREAANIMATION) == Some(false),
-         rtl: ui_language_rtl(),
-         screen_reader: spi_bool(SPI_GETSCREENREADER) == Some(true),
-         locale,
-@@ -490,7 +487,7 @@ fn update(surface: &Surface, settings: Settings) {
-     env.locale_settings = settings.locale_settings;
-     env.locale_settings.time_zone = time_zone();
-     env.font_scale = settings.font_scale;
--    env.reduce_motion = settings.reduce_motion;
-+    env.reduce_motion = false;
-     env.rtl = settings.rtl;
-     env.screen_reader = settings.screen_reader;
-     if !surface.hwnd().is_invalid() {
 --- a/src/app.rs
 +++ b/src/app.rs
 @@ -858,6 +858,10 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
@@ -164,7 +127,41 @@
              out
          };
          match policy {
-@@ -3161,11 +3188,11 @@
+@@ -3102,11 +3129,20 @@
+ /// backgrounds while preserving any higher value set in ClearType Tuner.
+ const MIN_TEXT_GAMMA: f32 = 2.0;
+
+-/// Minimum enhanced contrast for DirectWrite text rendering (ClearType and
+-/// grayscale). Windows' uncalibrated default (`0.5` ClearType) washes out stem
+-/// weight; `1.0` matches Chrome without over-bolding light-mode text while
+-/// preserving any higher value set in ClearType Tuner.
++/// Extra contrast helps thin strokes but can fill the gaps between thick
++/// ones. For small bold text use the monitor's contrast without this floor.
+ const MIN_TEXT_CONTRAST: f32 = 1.0;
++
++// The 14 DIP UI font at 150%. Use the actual em in device pixels so a
++// larger accessibility font or moving the window to another screen works.
++fn small_bold(weight: u16, device_em: f32) -> bool {
++    weight >= 600 && device_em <= 21.0
++}
++
++struct MonitorParams {
++    normal: IDWriteRenderingParams,
++    small_bold: Option<IDWriteRenderingParams>,
++}
+
+ thread_local! {
+     /// Cached DirectWrite rendering params per monitor handle (`HMONITOR` as
+@@ -3114,7 +3150,7 @@
+     /// references release on the UI thread exit rather than inside
+     /// `ExitProcess`, and cleared on `WM_SETTINGCHANGE`, `WM_DISPLAYCHANGE`,
+     /// and device loss.
+-    static RENDERING_PARAMS: RefCell<FxHashMap<isize, IDWriteRenderingParams>> =
++    static RENDERING_PARAMS: RefCell<FxHashMap<isize, MonitorParams>> =
+         RefCell::new(FxHashMap::default());
+     /// Bumped whenever [`invalidate_rendering_params`] clears the cache so
+     /// command-list caches (such as canvas recordings) know to re-record.
+@@ -3161,11 +3197,11 @@
  /// default params when `hwnd` is invalid).
  ///
  /// Starts from the monitor's ClearType Tuner settings (preserving gamma,
@@ -176,13 +173,57 @@
  /// (`DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC`) so curves and CJK strokes are
 -/// antialiased on both axes at 1x and 1.5x DPI, and applies minimum gamma and
 -/// contrast floors matching Chromium/Skia.
-+/// antialiased on both axes, with minimum gamma and contrast floors.
++/// antialiased on both axes. Only small bold runs skip the contrast floor.
  ///
  /// Text is grayscale-antialiased (ClearType level `0`, flat pixel geometry),
  /// as Windows 11's own title bars and WinUI text: subpixel ClearType leaves
-@@ -3210,9 +3237,13 @@
-             .map_or(enhanced_contrast, |p1| p1.GetGrayscaleEnhancedContrast())
-             .max(MIN_TEXT_CONTRAST);
+@@ -3181,17 +3217,29 @@
+         unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+     };
+     let key = monitor.0 as isize;
+-    if let Some(cached) = RENDERING_PARAMS.with_borrow(|m| m.get(&key).cloned()) {
++    if let Some(cached) = RENDERING_PARAMS.with_borrow(|m| m.get(&key).map(|p| p.normal.clone())) {
+         return Some(cached);
+     }
+     let params = build_rendering_params(monitor)?;
++    let normal = params.normal.clone();
+     RENDERING_PARAMS.with_borrow_mut(|m| {
+-        m.insert(key, params.clone());
++        m.insert(key, params);
+     });
+-    Some(params)
+-}
+-
+-fn build_rendering_params(monitor: HMONITOR) -> Option<IDWriteRenderingParams> {
++    Some(normal)
++}
++
++/// Resolve once per draw pass. A custom context outside the monitor cache
++/// retains its own settings, including offscreen contexts.
++pub(crate) fn small_bold_params(normal: &IDWriteRenderingParams) -> Option<IDWriteRenderingParams> {
++    RENDERING_PARAMS.with_borrow(|m| {
++        m.values()
++            .find(|p| p.normal.as_raw() == normal.as_raw())?
++            .small_bold
++            .clone()
++    })
++}
++
++fn build_rendering_params(monitor: HMONITOR) -> Option<MonitorParams> {
+     let factory = crate::gfx::dwrite();
+     // SAFETY: COM calls on the live free-threaded DirectWrite factory.
+     unsafe {
+@@ -3204,33 +3252,47 @@
+         }
+         .ok()?;
+         let gamma = base.GetGamma().max(MIN_TEXT_GAMMA);
+-        let enhanced_contrast = base.GetEnhancedContrast().max(MIN_TEXT_CONTRAST);
++        let enhanced_contrast = base.GetEnhancedContrast();
+         let grayscale_contrast = base
+             .cast::<IDWriteRenderingParams1>()
+-            .map_or(enhanced_contrast, |p1| p1.GetGrayscaleEnhancedContrast())
+-            .max(MIN_TEXT_CONTRAST);
++            .map_or(enhanced_contrast, |p1| p1.GetGrayscaleEnhancedContrast());
          let base_mode = base.GetRenderingMode();
 -        let grid_fit_mode = base
 +        let grid_fit_mode = match base
@@ -196,7 +237,119 @@
          let rendering_mode =
              if base_mode == DWRITE_RENDERING_MODE_ALIASED || !font_smoothing_enabled() {
                  DWRITE_RENDERING_MODE_ALIASED
-@@ -3622,6 +3653,39 @@
+             } else {
+                 DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
+             };
+-        let custom = factory
+-            .CreateCustomRenderingParams(
+-                gamma,
+-                enhanced_contrast,
+-                grayscale_contrast,
+-                0.0,
+-                DWRITE_PIXEL_GEOMETRY_FLAT,
+-                rendering_mode,
+-                grid_fit_mode,
+-            )
+-            .ok()?;
+-        Some(custom.into())
++        let create = |floor: f32| {
++            factory
++                .CreateCustomRenderingParams(
++                    gamma,
++                    enhanced_contrast.max(floor),
++                    grayscale_contrast.max(floor),
++                    0.0,
++                    DWRITE_PIXEL_GEOMETRY_FLAT,
++                    rendering_mode,
++                    grid_fit_mode,
++                )
++                .ok()
++                .map(IDWriteRenderingParams::from)
++        };
++        let normal = create(MIN_TEXT_CONTRAST)?;
++        let small_bold = if rendering_mode != DWRITE_RENDERING_MODE_ALIASED
++            && (enhanced_contrast < MIN_TEXT_CONTRAST || grayscale_contrast < MIN_TEXT_CONTRAST)
++        {
++            create(0.0)
++        } else {
++            None
++        };
++        Some(MonitorParams { normal, small_bold })
+     }
+ }
+
+@@ -3403,6 +3465,7 @@
+         ox: f32,
+         oy: f32,
+         over: Option<Color>,
++        contrast: Option<(&IDWriteRenderingParams, &IDWriteRenderingParams)>,
+     ) {
+         let default = ResolvedTextStyle::default();
+         let style = |index: u32| {
+@@ -3410,11 +3473,46 @@
+                 .get(span_at(&text.spans, index))
+                 .map_or(&default, |s| &s.style)
+         };
++        // Snap the start of a simple label as one unit. Preserve kerning,
++        // fractional advances and the relative positions of fallback runs.
++        let t = &self.transform;
++        let ox = if let ([span], [line]) = (&text.spans[..], &layout.lines[..])
++            && small_bold(span.style.font_weight, span.style.font_size.0 * self.scale)
++            && layout.inline.is_empty()
++            && !text.is_selectable()
++            && !text.has_backgrounds()
++            && t.M11 == 1.0
++            && t.M22 == 1.0
++            && t.M12 == 0.0
++            && t.M21 == 0.0
++        {
++            let start = (ox + line.info.x.0 + t.M31) * self.scale;
++            ox + (start.round() - start) / self.scale
++        } else {
++            ox
++        };
++        // Only switch on weight boundaries. Restore the original context
++        // before color glyphs and before the next view draws.
++        let mut active = false;
++        let mut set_bold = |bold| {
++            if let Some((normal, small)) = contrast
++                && active != bold
++            {
++                // SAFETY: both settings belong to this live drawing pass.
++                unsafe {
++                    self.dc
++                        .SetTextRenderingParams(if bold { small } else { normal })
++                };
++                active = bold;
++            }
++        };
++        let pixels = self.scale * (t.M21 * t.M21 + t.M22 * t.M22).sqrt();
+         for run in &layout.runs {
+             let baseline = self.snap_y(oy + run.baseline);
+             let rtl = run.rtl();
+             let n = run.glyphs.len();
+             if let (Some(layers), None) = (&run.layers, over) {
++                set_bold(false);
+                 let s = style(run.indices.first().copied().unwrap_or(0));
+                 let draw_layers = |s: &ResolvedTextStyle| {
+                     for l in layers.iter() {
+@@ -3488,6 +3586,7 @@
+                     i = j;
+                     continue;
+                 }
++                set_bold(small_bold(s.font_weight, run.font.size * pixels));
+                 self.glyphs(
+                     &run.font.face.0,
+                     run.font.size,
+@@ -3505,6 +3604,7 @@
+                 i = j;
+             }
+         }
++        set_bold(false);
+     }
+
+     /// Draws the underline / strikethrough of `width` points of text at
+@@ -3622,6 +3722,39 @@
      base.with_alpha(0.3)
  }
 
@@ -236,7 +389,39 @@
  /// Draws a text view's text.
  pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
      let Some(drawn) = &state.text else { return };
-@@ -4814,6 +4878,26 @@
+@@ -3675,6 +3808,7 @@
+                 ox + shadow.offset_x.0,
+                 oy + shadow.offset_y.0,
+                 Some(shadow.color),
++                None,
+             );
+         } else {
+             draw_shadow(cx, &res, drawn, layout, shadow);
+@@ -3686,7 +3820,14 @@
+         .anim
+         .color
+         .or_else(|| state.live.as_ref()?.text_color());
+-    painter.paint(&drawn.text, layout, ox, oy, color);
++    painter.paint(
++        &drawn.text,
++        layout,
++        ox,
++        oy,
++        color,
++        cx.text_params.as_ref().zip(cx.small_bold_params.as_ref()),
++    );
+ }
+
+ /// Draws a blurred text shadow from a cached glyph recording through
+@@ -3729,6 +3870,7 @@
+                     drawn.content.origin.x.0,
+                     drawn.content.origin.y.0,
+                     Some(Color::BLACK),
++                    None,
+                 );
+                 let ended = res.recorder.EndDraw(None, None);
+                 res.recorder.SetTarget(None);
+@@ -4814,6 +4956,26 @@
      }
 
      #[test]
@@ -263,7 +448,64 @@
      fn line_heights() {
          let engine = engine();
          let t = text(&[(
-@@ -5683,6 +5767,19 @@
+@@ -5670,6 +5832,56 @@
+     }
+
+     #[test]
++    fn small_bold_uses_physical_em_size() {
++        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
++            assert!(!small_bold(400, 13.0 * scale));
++            assert!(!small_bold(500, 13.0 * scale));
++            assert_eq!(small_bold(600, 13.0 * scale), scale <= 1.5);
++            assert_eq!(small_bold(700, 14.0 * scale), scale <= 1.5);
++        }
++        assert!(small_bold(600, 10.0 * 2.0));
++        assert!(!small_bold(700, 22.0));
++    }
++
++    #[test]
++    fn bold_contrast_tracks_monitor_settings() {
++        let normal = rendering_params(HWND::default()).unwrap();
++        let bold = small_bold_params(&normal);
++        // SAFETY: read the live default monitor and cached rendering params.
++        unsafe {
++            let base = crate::gfx::dwrite().CreateRenderingParams().unwrap();
++            let gray = |p: &IDWriteRenderingParams| {
++                p.cast::<IDWriteRenderingParams1>()
++                    .unwrap()
++                    .GetGrayscaleEnhancedContrast()
++            };
++            if normal.GetRenderingMode() == DWRITE_RENDERING_MODE_ALIASED {
++                assert!(bold.is_none());
++            } else {
++                let effective = bold.as_ref().unwrap_or(&normal);
++                assert_eq!(gray(effective), gray(&base));
++                assert_eq!(effective.GetEnhancedContrast(), base.GetEnhancedContrast());
++                assert_eq!(effective.GetGamma(), normal.GetGamma());
++                assert_eq!(effective.GetClearTypeLevel(), 0.0);
++                assert_eq!(effective.GetRenderingMode(), normal.GetRenderingMode());
++                assert_eq!(effective.GetPixelGeometry(), normal.GetPixelGeometry());
++                assert_eq!(
++                    effective
++                        .cast::<IDWriteRenderingParams2>()
++                        .unwrap()
++                        .GetGridFitMode(),
++                    normal
++                        .cast::<IDWriteRenderingParams2>()
++                        .unwrap()
++                        .GetGridFitMode()
++                );
++            }
++        }
++        invalidate_rendering_params();
++        assert!(small_bold_params(&normal).is_none());
++    }
++
++    #[test]
+     fn rendering_params_use_grayscale_symmetric_antialiasing_and_floors() {
+         let factory = crate::gfx::dwrite();
+         // SAFETY: COM calls on the live DirectWrite factory.
+@@ -5683,6 +5895,19 @@
              assert!(p1.GetGrayscaleEnhancedContrast() >= MIN_TEXT_CONTRAST);
              assert_eq!(params.GetPixelGeometry(), DWRITE_PIXEL_GEOMETRY_FLAT);
              assert_eq!(params.GetClearTypeLevel(), 0.0);
@@ -283,7 +525,7 @@
              let expected_mode = if base.GetRenderingMode() == DWRITE_RENDERING_MODE_ALIASED
                  || !font_smoothing_enabled()
              {
-@@ -5764,15 +5861,23 @@
+@@ -5764,15 +5989,23 @@
          };
          assert_eq!(rotated.snap_y(12.345), 12.345);
 
@@ -313,16 +555,27 @@
              let h_px = (40.0 * scale).round() as u32;
              let render_at = |m32: f32| -> Vec<u8> {
                  let props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
-@@ -5864,8 +5969,27 @@
+@@ -5825,7 +6058,7 @@
+                         scale,
+                         px: 1.0 / scale,
+                     };
+-                    painter.paint(&t, l, 0.0, 0.0, None);
++                    painter.paint(&t, l, 0.0, 0.0, None, None);
+                     gfx.dc.EndDraw(None, None).unwrap();
+                     gfx.dc.SetTarget(None);
+                     let read = gfx
+@@ -5864,8 +6097,29 @@
              };
              // Choose an exact integer device baseline and perturb by ±0.2 device
              // pixels: both must snap to the same device row and yield identical pixels.
 -            let exact_m32 = (20.0f32 / scale) - baseline;
 +            let exact_m32 = (20.0 * scale).round() / scale - baseline;
              let a = render_at(exact_m32);
-+            assert!(a.chunks_exact(4).any(|p| p[0] < 245), "no ink at {scale}x");
++            let pixels = a.as_chunks::<4>().0;
++            assert!(pixels.iter().any(|p| p[0] < 245), "no ink at {scale}x");
 +            assert!(
-+                a.chunks_exact(4)
++                pixels
++                    .iter()
 +                    .all(|p| p[0].abs_diff(p[1]) <= 1 && p[1].abs_diff(p[2]) <= 1),
 +                "colored text fringe at {scale}x"
 +            );
@@ -389,7 +642,25 @@
  //! 3. the children (clipped to the rounded bounds when the view clips),
  //! 4. the hosted items ([`crate::view::Native`]) and the scroll indicator,
  //! 5. the border ([`crate::decor::draw_border`]),
-@@ -1477,9 +1477,10 @@
+@@ -145,6 +145,7 @@
+     pub(crate) dc: &'a ID2D1DeviceContext,
+     /// The context's DirectWrite settings, shared by command-list recordings.
+     pub(crate) text_params: Option<IDWriteRenderingParams>,
++    pub(crate) small_bold_params: Option<IDWriteRenderingParams>,
+     /// The world transform of the view being drawn (its coordinates to
+     /// the target's DIPs).
+     pub(crate) transform: Mat4,
+@@ -281,6 +282,9 @@
+         Ok(DrawCx {
+             gfx,
+             dc,
++            small_bold_params: text_params
++                .as_ref()
++                .and_then(crate::text::small_bold_params),
+             text_params,
+             transform: Mat4::new(),
+             scale,
+@@ -1477,9 +1481,10 @@
          // The children are clipped even when nothing of the view draws.
          cx.push_clip_rounded(crate::geom::rect(0.0, 0.0, w, h), state.radii());
      } else if content {
@@ -403,7 +674,7 @@
      }
      if content {
          crate::text::draw(cx, &state);
-@@ -1554,6 +1555,7 @@
+@@ -1554,6 +1559,7 @@
  /// Draws the children of `view` (drawn at `world`); each leaves itself
  /// out when it is out of sight ([`draw_view`]).
  fn draw_children(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
@@ -411,7 +682,7 @@
      view.with_children(|children| {
          for child in children {
              let place = {
-@@ -1567,7 +1569,11 @@
+@@ -1567,7 +1573,11 @@
                      child.forget_painted();
                      continue;
                  }
@@ -424,7 +695,7 @@
              };
              draw_view(cx, child, world, place);
          }
-@@ -1938,8 +1944,9 @@
+@@ -1938,8 +1948,9 @@
          .borrow()
          .as_ref()
          .is_some_and(|b| b.has_backdrops());
@@ -435,7 +706,7 @@
          .map(|rects| merged(pixel_rects(&rects, scale, size)));
      // All of it outside the window (an animation scrolled away): the window
      // already shows this frame, and drawing it whole would cost every frame.
-@@ -1976,6 +1983,25 @@
+@@ -1976,6 +1987,25 @@
          areas.as_deref(),
          None,
      );
@@ -461,7 +732,7 @@
      let painted = started.map(|s| s.elapsed());
      match drawn {
          Ok(drawn) => {
-@@ -5409,6 +5435,88 @@
+@@ -5409,6 +5439,129 @@
          unsafe { gfx.dc.CreateBitmap(size, None, 0, &props) }.unwrap()
      }
 
@@ -470,16 +741,26 @@
 +        use nsh_core::{AttributedText, ResolvedTextStyle, TextEngine, TextSpan};
 +        let Ok(gfx) = gfx::get() else { return };
 +        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
-+        for (label, italic) in [("I", true), ("f", true), ("简體 Ágj", false)] {
++        for (label, italic, weight) in [
++            ("I", true, 400),
++            ("f", true, 400),
++            ("简體 Ágj", false, 400),
++            ("build-offline", false, 600),
++            ("新会话", false, 600),
++            ("同步 Sync", false, 700),
++        ] {
++            let white = Color::rgba(255, 255, 255, 255);
++            let dark = weight == 700;
 +            let text = std::sync::Arc::new(AttributedText {
 +                text: label.into(),
 +                spans: vec![TextSpan {
 +                    start: 0,
 +                    end: label.encode_utf16().count() as u32,
 +                    style: ResolvedTextStyle {
-+                        font_size: Points(17.0),
++                        font_size: Points(if weight >= 600 { 13.0 } else { 17.0 }),
++                        font_weight: weight,
 +                        italic,
-+                        color: Color::BLACK,
++                        color: if dark { white } else { Color::BLACK },
 +                        ..Default::default()
 +                    },
 +                }],
@@ -490,11 +771,11 @@
 +            let layout = engine.layout(&prepared, measured);
 +            for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.25] {
 +                let size = ((160.0 * scale) as u32, (64.0 * scale) as u32);
-+                let render = |pad: f32, clip: bool| {
++                let render = |pad: f32, clip: bool, offset: f32| {
 +                    let surface = Surface::new(Default::default());
 +                    surface.resized(size, scale);
 +                    surface.root.state_mut().style.background_color =
-+                        Color::rgba(255, 255, 255, 255);
++                        if dark { Color::BLACK } else { white };
 +                    let tv = view(
 +                        Some(&surface.root),
 +                        2,
@@ -511,7 +792,12 @@
 +                        &tv,
 +                        &text,
 +                        &layout,
-+                        rect(pad, pad, measured.width.0, measured.height.0),
++                        rect(
++                            pad + offset / scale,
++                            pad,
++                            measured.width.0,
++                            measured.height.0,
++                        ),
 +                    );
 +                    let s = tv.state();
 +                    let (x, y) = crate::text::ink_outset(&s);
@@ -525,6 +811,13 @@
 +                    drop(s);
 +                    let into = opaque_target_at(&gfx, size, scale);
 +                    draw_into(&surface, &gfx, &into, scale, false, None, None, None).unwrap();
++                    // SAFETY: the live drawing context must have restored normal
++                    // contrast before painting a sibling on the same monitor.
++                    let after = unsafe { gfx.dc.GetTextRenderingParams() }.unwrap();
++                    assert_eq!(
++                        after,
++                        crate::text::rendering_params(surface.hwnd()).unwrap()
++                    );
 +                    let pixels = read_opaque(&gfx, &into, size);
 +                    if !clip {
 +                        tv.state_mut().frame.size.width = measured.width / 2.0;
@@ -534,15 +827,34 @@
 +                    }
 +                    pixels
 +                };
-+                let reference = render(12.0, true);
-+                assert!(reference.chunks_exact(4).any(|p| p[0] < 240));
-+                let actual = render(0.0, false);
++                let reference = render(12.0, true, 0.0);
++                let pixels = reference.as_chunks::<4>().0;
++                assert!(
++                    pixels
++                        .iter()
++                        .any(|p| if dark { p[0] > 15 } else { p[0] < 240 })
++                );
++                assert!(
++                    pixels
++                        .iter()
++                        .all(|p| p[0].abs_diff(p[1]) <= 1 && p[1].abs_diff(p[2]) <= 1),
++                    "colored fringe on {label:?} at {scale}x"
++                );
++                let actual = render(0.0, false, 0.0);
 +                let differences = actual
 +                    .iter()
 +                    .zip(&reference)
 +                    .filter(|(a, b)| a != b)
 +                    .count();
 +                assert_eq!(differences, 0, "clipped {label:?} at {scale}x");
++                if weight >= 600 && scale <= 1.5 {
++                    for offset in [-0.35, 0.35] {
++                        assert!(
++                            actual == render(0.0, false, offset),
++                            "fractional shift changed {label:?} at {scale}x"
++                        );
++                    }
++                }
 +            }
 +        }
 +    }
@@ -587,36 +899,38 @@
                  t.ticked();
 --- a/src/scroll.rs
 +++ b/src/scroll.rs
-@@ -566,9 +566,10 @@
+@@ -565,10 +565,7 @@
+     shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
  }
- 
- /// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
+
+-/// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
 -/// each axis: in the view's own lines (`wheelLineHeight`), and gliding on
 -/// a `smoothWheel` view unless the system reduces motion. `None` once it
 -/// glides, else the notch for the platform's own wheel to take.
-+/// each axis: in the view's own lines (`wheelLineHeight`), gliding on a
-+/// `smoothWheel` view or on discrete whole-notch steps unless the system
-+/// reduces motion (matching Linux). `None` once it glides, else the notch
-+/// for the platform's own wheel to take.
++/// Native wheel lines use the shared distance and precision policy.
  pub(crate) fn wheel_notch(
      surface: &Rc<Surface>,
      view: &NshView,
-@@ -578,7 +579,14 @@
+@@ -576,13 +573,12 @@
+     dy: f32,
+     line: Point<Points>,
  ) -> Option<(f32, f32)> {
-     let host = Host::new(surface, view);
-     let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
+-    let host = Host::new(surface, view);
+-    let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
 -    if !surface.environment.get().reduce_motion && shared::smooth_wheel(&host) {
-+    let discrete = (line.x.0 > 0.0 && dx.abs() >= line.x.0 * 0.999)
-+        || (line.y.0 > 0.0 && dy.abs() >= line.y.0 * 0.999);
-+    let can_glide = host
-+        .scroll(|s, _| !s.zooms() && !s.behavior.snaps() && !s.behavior.paging)
-+        .unwrap_or(false);
-+    if !surface.environment.get().reduce_motion
-+        && (shared::smooth_wheel(&host) || (discrete && can_glide))
-+    {
-         shared::wheel_smooth(&host, d);
-         return None;
-     }
+-        shared::wheel_smooth(&host, d);
+-        return None;
+-    }
+-    Some((d.x.0, d.y.0))
++    shared::wheel_notch(
++        &Host::new(surface, view),
++        point(Points(dx), Points(dy)),
++        line,
++        surface.environment.get().reduce_motion,
++    )
+ }
+
+ /// A mouse wheel's notch, `(dx, dy)` points: an animated scroll, which
 --- a/src/decor.rs
 +++ b/src/decor.rs
 @@ -129,10 +129,10 @@
@@ -633,3 +947,186 @@
      let outline = state.style.outline;
      if outline.is_visible() {
          o = o.max((outline.offset + outline.width).0);
+--- a/src/gfx.rs
++++ b/src/gfx.rs
+@@ -178,6 +178,8 @@
+
+ impl Gfx {
+     fn new() -> Result<Gfx> {
++        // DXGI refresh virtualization must be configured before the first swap chain.
++        let _ = crate::window::display_clock();
+         let d3d = create_d3d(D3D_DRIVER_TYPE_HARDWARE).or_else(|err| {
+             log::warn!("no hardware Direct3D device ({err}); drawing with WARP");
+             create_d3d(D3D_DRIVER_TYPE_WARP)
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -8,7 +8,7 @@
+ //!   worker threads run closures on a UI thread with [`UiThread::invoke`]
+ //!   (each UI thread has a message-only dispatcher window of its own).
+ //! - [`Ticker`] paces animation frames: a thread waits for the compositor's
+-//!   next frame (`DwmFlush`) and posts [`WM_NSH_TICK`], one at a time;
++//!   next frame and posts [`WM_NSH_TICK`], one at a time;
+ //!   while nothing composes it posts none.
+ //! - Mouse, touch and pen input becomes [`crate::input::PointerEvent`]s
+ //!   (with capture while a button is down, and double-click counting),
+@@ -2855,8 +2855,48 @@
+             SetCursor(Some(c));
+         }
+     }
++}
++
++// Resolve the Win11 compositor clock once, before any swap chain is created.
++// Older versions retain NSH's DwmFlush path. Both DLLs are linked by NSH.
++type BoostClock = unsafe extern "system" fn(windows::core::BOOL) -> windows::core::HRESULT;
++type WaitClock =
++    unsafe extern "system" fn(u32, *const windows::Win32::Foundation::HANDLE, u32) -> u32;
++
++pub(crate) fn display_clock() -> Option<(BoostClock, WaitClock)> {
++    static CLOCK: std::sync::OnceLock<Option<(BoostClock, WaitClock)>> = std::sync::OnceLock::new();
++    use windows::Win32::System::LibraryLoader::GetProcAddress;
++    use windows::core::s;
++    type Disable = unsafe extern "system" fn() -> windows::core::HRESULT;
++    // SAFETY: these imports live for the process lifetime. Types match dxgi1_6.h and dcomp.h.
++    *CLOCK.get_or_init(|| unsafe {
++        let dxgi = GetModuleHandleW(w!("dxgi.dll")).ok()?;
++        let dcomp = GetModuleHandleW(w!("dcomp.dll")).ok()?;
++        let disable = GetProcAddress(dxgi, s!("DXGIDisableVBlankVirtualization"))?;
++        let boost = GetProcAddress(dcomp, s!("DCompositionBoostCompositorClock"))?;
++        let wait = GetProcAddress(dcomp, s!("DCompositionWaitForCompositorClock"))?;
++        // DRR can otherwise expose only 60 Hz even while the panel runs at 120 Hz.
++        if std::mem::transmute::<_, Disable>(disable)().is_err() {
++            return None;
++        }
++        Some((
++            std::mem::transmute::<_, BoostClock>(boost),
++            std::mem::transmute::<_, WaitClock>(wait),
++        ))
++    })
+ }
+
++// Each active ticker balances its own request on pause, error or shutdown.
++struct RefreshRequest(Option<BoostClock>);
++impl Drop for RefreshRequest {
++    fn drop(&mut self) {
++        // SAFETY: one release per successful request on this thread.
++        if let Some(boost) = self.0 {
++            let _ = unsafe { boost(false.into()) };
++        }
++    }
++}
++
+ struct TickerShared {
+     hwnd: isize,
+     /// Frames are wanted.
+@@ -2868,9 +2908,9 @@
+ }
+
+ /// Paces animation frames to the compositor: while running, a thread waits
+-/// for each composition (`DwmFlush`) and posts [`WM_NSH_TICK`] unless the
+-/// last one is still in the queue. While nothing composes (`DwmFlush`
+-/// fails: a locked or remote session) no frames are shown, so none are
++/// for each composition and posts [`WM_NSH_TICK`] unless the
++/// last one is still in the queue. While nothing composes (a locked
++/// or remote session) no frames are shown, so none are
+ /// ticked: the thread asks again every [`COMPOSITION_RETRY`], and the
+ /// surface keeps the times its animations end with a timer meanwhile
+ /// (`Surface::keep_deadline`), which pauses the ticker once nothing is
+@@ -2896,21 +2936,36 @@
+         let thread = std::thread::Builder::new()
+             .name("nsh-ticker".into())
+             .spawn(move || {
++                let clock = display_clock();
++                let mut request = None;
+                 while !s.quit.load(Ordering::Acquire) {
+                     if !s.running.load(Ordering::Acquire) {
++                        request = None;
+                         std::thread::park();
+                         continue;
+                     }
+-                    // SAFETY: plain call; fails when nothing composes (a
+-                    // locked or remote session).
+-                    if unsafe { DwmFlush() }.is_err() {
+-                        // No ticks at a rate of its own: that would be a
+-                        // second clock beside the compositor's. Dropping
+-                        // the ticker wakes it at once.
++                    // SAFETY: the system owns the only frame clock. Wait without extra
++                    // handles and bound the wait so stopping the ticker can always join.
++                    let ready = unsafe {
++                        if let Some((boost, wait)) = clock {
++                            request.get_or_insert_with(|| {
++                                RefreshRequest(boost(true.into()).is_ok().then_some(boost))
++                            });
++                            wait(0, std::ptr::null(), COMPOSITION_RETRY.as_millis() as u32) == 0
++                        } else {
++                            DwmFlush().is_ok()
++                        }
++                    };
++                    if !ready {
++                        request = None;
+                         std::thread::park_timeout(COMPOSITION_RETRY);
+                         continue;
+                     }
+-                    if !s.pending.swap(true, Ordering::AcqRel) {
++                    // The surface may have paused while waiting for the compositor.
++                    if s.running.load(Ordering::Acquire)
++                        && !s.quit.load(Ordering::Acquire)
++                        && !s.pending.swap(true, Ordering::AcqRel)
++                    {
+                         // SAFETY: posting is thread-safe.
+                         let posted = unsafe {
+                             PostMessageW(
+--- a/src/fps.rs
++++ b/src/fps.rs
+@@ -117,8 +117,18 @@
+             self.phases.borrow_mut().tick.push(cost);
+         }
+         let now = Instant::now();
+-        self.monitor.vsync(now, refresh_period());
+-        if now.duration_since(self.logged.get()) < PERIOD {
++        // Refresh the budget once per report. DRR and monitor changes can
++        // invalidate the startup rate. Zero keeps PerfMonitor's last rate.
++        let report = now.duration_since(self.logged.get()) >= PERIOD;
++        self.monitor.vsync(
++            now,
++            if report {
++                refresh_period()
++            } else {
++                Duration::ZERO
++            },
++        );
++        if !report {
+             return;
+         }
+         self.logged.set(now);
+@@ -144,29 +154,19 @@
+
+ /// The compositor's refresh period (zero when it is not known).
+ fn refresh_period() -> Duration {
+-    thread_local! {
+-        static PERIOD: Cell<Option<Duration>> = const { Cell::new(None) };
+-    }
+-    if let Some(period) = PERIOD.get() {
+-        return period;
+-    }
+     let mut info = DWM_TIMING_INFO {
+         cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+         ..Default::default()
+     };
+     // SAFETY: a plain query into a buffer of the size `cbSize` names.
+-    let period = unsafe { DwmGetCompositionTimingInfo(Default::default(), &mut info) }
++    unsafe { DwmGetCompositionTimingInfo(Default::default(), &mut info) }
+         .ok()
+         .filter(|_| info.rateRefresh.uiNumerator > 0 && info.rateRefresh.uiDenominator > 0)
+         .map_or(Duration::ZERO, |_| {
+             Duration::from_secs_f64(
+                 f64::from(info.rateRefresh.uiDenominator) / f64::from(info.rateRefresh.uiNumerator),
+             )
+-        });
+-    if !period.is_zero() {
+-        PERIOD.set(Some(period));
+-    }
+-    period
++        })
+ }
+
+ /// One second's line (see the module documentation).

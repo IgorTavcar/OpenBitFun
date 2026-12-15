@@ -63,7 +63,7 @@ import { Icon } from "./icons";
 import {
   GlintFlowText,
   MOTION_DURATION,
-  MOTION_EASE_STANDARD,
+  MOTION_LINEAR,
   isHeadlessMotionSync,
   liveBlockEnterMotion,
   motionReduced,
@@ -481,7 +481,7 @@ function SubagentCardItem(props: {
                 opacity: showOpenArrow() ? 0 : 1,
                 transitionProperty: motionReduced() ? "none" : "opacity",
                 transitionDuration: motionReduced() ? 0 : 130,
-                transitionTimingFunction: MOTION_EASE_STANDARD,
+                transitionTimingFunction: MOTION_LINEAR,
               }}
             >
               <If when={model().state === "waiting"}>
@@ -537,7 +537,7 @@ function SubagentCardItem(props: {
                 opacity: showOpenArrow() ? 1 : 0,
                 transitionProperty: motionReduced() ? "none" : "opacity",
                 transitionDuration: motionReduced() ? 0 : 130,
-                transitionTimingFunction: MOTION_EASE_STANDARD,
+                transitionTimingFunction: MOTION_LINEAR,
               }}
             >
               <Icon name="arrow-up-right" size={13} color={palette().textSecondary} />

@@ -25,7 +25,7 @@ function readMotion() {
   return {
     durations: [...new Set(durations.filter(value => parseFloat(value) > 0))].sort(),
     reducedClass: !!document.querySelector('.nsh-reduce'),
-    queries: window.motionQueries,
+    mounted: durations.length > 0,
   };
 }
 
@@ -33,36 +33,29 @@ const browser = await launchChrome();
 try {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const page = await browser.newPage();
-  await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `
-    window.motionQueries = [];
-    const matchMedia = window.matchMedia.bind(window);
-    window.matchMedia = query => {
-      if (query.includes('prefers-reduced-motion')) window.motionQueries.push(query);
-      return matchMedia(query);
-    };
-  ` });
   const setMotion = value => page.send('Emulation.setEmulatedMedia', {
     features: [{ name: 'prefers-reduced-motion', value }],
   });
-  let reference;
-  for (const initial of ['no-preference', 'reduce']) {
-    await setMotion(initial);
-    await page.goto(`http://127.0.0.1:${server.address().port}`);
+  async function verify(value, phase) {
+    const reduced = value === 'reduce';
     const deadline = Date.now() + 15_000;
     let snapshot;
     do {
       snapshot = await page.evaluate(readMotion);
-      if (snapshot.durations.length) break;
+      if (snapshot.mounted && snapshot.reducedClass === reduced && Boolean(snapshot.durations.length) !== reduced) return;
       await setTimeout(50);
     } while (Date.now() < deadline);
-    assert.ok(snapshot.durations.length, `Expected mounted NSH views with active transitions under ${initial}`);
-    reference ??= { durations: snapshot.durations, reducedClass: false, queries: [] };
-    assert.deepEqual(snapshot, reference, `Startup with ${initial}`);
-    await setMotion(initial === 'reduce' ? 'no-preference' : 'reduce');
-    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
-    assert.deepEqual(await page.evaluate(readMotion), reference, `Live change from ${initial}`);
+    assert.fail(`Expected ${value} at ${phase}, got ${JSON.stringify(snapshot)}`);
   }
-  console.log(`Motion preference queries: 0. Transition durations at startup and after live changes: ${reference.durations.join(', ')}`);
+  for (const initial of ['no-preference', 'reduce']) {
+    await setMotion(initial);
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await verify(initial, 'startup');
+    const next = initial === 'reduce' ? 'no-preference' : 'reduce';
+    await setMotion(next);
+    await verify(next, 'live change');
+  }
+  console.log('NSH follows the browser motion preference at startup and after live changes.');
 } finally {
   server.close();
   await browser.close();

@@ -30,7 +30,7 @@ import { readQuestions, type QuestionAnswers, type QuestionDraft, type QuestionV
 import { compactLayout, controlHeight, fontMono, layout, palette, radii, space, textLineHeight, textSize, textStyle } from "../theme";
 import { DeviceBadge, StateMark, deviceException, type DeviceException, type MarkState } from "./fleet";
 import { Icon } from "./icons";
-import { MOTION_DURATION, MOTION_EASE_STANDARD, paintTransition, pressTransition, tactileActiveStyle } from "./motion";
+import { MOTION_DURATION, MOTION_LINEAR, paintTransition, pressTransition, tactileActiveStyle } from "./motion";
 import { AskUser } from "./AskUser";
 import { Button, focusRingStyle } from "./primitives";
 
@@ -124,7 +124,7 @@ function MonoWell(props: { text: string; muted?: boolean }) {
           userSelect: "text",
           transitionProperty: "color",
           transitionDuration: MOTION_DURATION.popover,
-          transitionTimingFunction: MOTION_EASE_STANDARD,
+          transitionTimingFunction: MOTION_LINEAR,
         }}
       >
         {props.text}
@@ -246,7 +246,7 @@ export function AttentionItem(props: AttentionItemProps) {
                 userSelect: "text",
                 transitionProperty: "color",
                 transitionDuration: MOTION_DURATION.popover,
-                transitionTimingFunction: MOTION_EASE_STANDARD,
+                transitionTimingFunction: MOTION_LINEAR,
               }}
             >
               {request()}

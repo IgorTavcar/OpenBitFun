@@ -3,7 +3,7 @@ import { space } from "./appearance";
 import { Button } from "./controls";
 import { OverlayLayer, type AlertTone } from "./feedback";
 import type { LibraryIconName } from "./icon";
-import { MOTION_DURATION, MOTION_EASE_STANDARD_BEZIER, REDUCED_MOTION_FADE_MS, motionReduced } from "./motion";
+import { MOTION_DURATION, MOTION_LINEAR, REDUCED_MOTION_FADE_MS, motionReduced } from "./motion";
 import { usePopupOpen } from "./popupPresence";
 import { ToastSurface } from "./toastSurface";
 
@@ -225,7 +225,7 @@ function ToastCard(props: ToastHostProps & { entry: InternalToastEntry }) {
       ? {
           keyframes: { opacity: [0, 1] },
           duration: REDUCED_MOTION_FADE_MS,
-          easing: MOTION_EASE_STANDARD_BEZIER,
+          easing: MOTION_LINEAR,
           ignoreReduceMotion: true,
         }
       : {
@@ -235,7 +235,7 @@ function ToastCard(props: ToastHostProps & { entry: InternalToastEntry }) {
             scale: [0.97, 1],
           },
           duration: MOTION_DURATION.toast,
-          easing: MOTION_EASE_STANDARD_BEZIER,
+          easing: MOTION_LINEAR,
         },
   });
 
@@ -249,7 +249,7 @@ function ToastCard(props: ToastHostProps & { entry: InternalToastEntry }) {
           ? {
               keyframes: { opacity: [1, 0] },
               duration: REDUCED_MOTION_FADE_MS,
-              easing: MOTION_EASE_STANDARD_BEZIER,
+              easing: MOTION_LINEAR,
               ignoreReduceMotion: true,
             }
           : {
@@ -259,7 +259,7 @@ function ToastCard(props: ToastHostProps & { entry: InternalToastEntry }) {
                 scale: [1, 0.97],
               },
               duration: TOAST_EXIT_MS,
-              easing: MOTION_EASE_STANDARD_BEZIER,
+              easing: MOTION_LINEAR,
             },
       ).finally(() => {
         removeToastNow(entryId);

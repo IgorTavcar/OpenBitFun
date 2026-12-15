@@ -10,7 +10,7 @@ import { useFieldSurface } from "./formLayout";
 import { Icon, type LibraryIconName } from "./icon";
 import { ListboxEmpty, ListboxGroup, ListboxOption, MenuSeparator } from "./menu";
 import {
-  MOTION_DURATION, MOTION_EASE_DRAWER_BEZIER, MOTION_EASE_STANDARD, SlidingRowHighlight, createRowMetrics,
+  MOTION_DURATION, MOTION_LINEAR, SlidingRowHighlight, createRowMetrics,
   motionReduced, paintTransition, popoverOrigin, popupMenuTransform, pressTransition, tactileActiveStyle,
 } from "./motion";
 import { registerEscapeDismiss } from "./overlayStack";
@@ -536,7 +536,7 @@ export function SelectDropdown<T extends string = string>(props: SelectDropdownP
             transform: [{ rotate: open() ? "180deg" : "0deg" }],
             transitionProperty: motionReduced() ? "none" : "transform",
             transitionDuration: motionReduced() ? 0 : MOTION_DURATION.fast,
-            transitionTimingFunction: MOTION_EASE_STANDARD,
+            transitionTimingFunction: MOTION_LINEAR,
           }}
         >
           <Icon
@@ -551,10 +551,8 @@ export function SelectDropdown<T extends string = string>(props: SelectDropdownP
         when={open() && anchorRef() !== null}
         enterDuration={props.compactItemHeight ? MOTION_DURATION.menuInMobile : MOTION_DURATION.menuIn}
         exitDuration={MOTION_DURATION.menuOut}
-        easing={MOTION_EASE_DRAWER_BEZIER}
       >
         <PopupOverlay
-          opaqueSurface
           anchor={anchorRef()}
           placement={props.placement ?? "bottom"}
           align={props.align ?? "start"}

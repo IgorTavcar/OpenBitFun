@@ -1,7 +1,7 @@
 import { Text, View, effect, signal, type Align, type JSX, type Placement } from "nsh";
 import { Tooltip } from "nsh/base";
 import { sizeToken, token, useAppearance, type UiAppearance } from "./appearance";
-import { createPopupFade, MOTION_DURATION, MOTION_EASE_STANDARD } from "./motion";
+import { createPopupFade, MOTION_DURATION, MOTION_LINEAR } from "./motion";
 import { keyHintTokenGap, splitKeyHintTokens } from "./selection";
 
 // --- Styled Tooltip Bubble (`nsh/base` <Tooltip>) ---
@@ -96,7 +96,7 @@ export function TooltipBubble(props: TooltipBubbleProps) {
       onClose={markTooltipClosed}
       disabled={props.compact}
       endingStyle={{ opacity: 0 }}
-      style={{ transitionProperty: "opacity", transitionDuration: MOTION_DURATION.fast, transitionTimingFunction: MOTION_EASE_STANDARD }}
+      style={{ transitionProperty: "opacity", transitionDuration: MOTION_DURATION.fast, transitionTimingFunction: MOTION_LINEAR }}
     >
       <View
         style={{

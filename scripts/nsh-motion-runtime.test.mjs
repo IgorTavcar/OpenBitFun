@@ -71,7 +71,10 @@ test('.gitattributes pins patch files and patches/ assets to LF', () => {
     'patches/nsh-0.9.0/web.patch',
     'patches/nsh-0.9.0/macos.patch',
     'patches/nsh-0.9.0/windows.patch',
-    'patches/nsh-0.9.0/FrameAnimator.java',
+    'patches/nsh-0.9.0/android.patch',
+    'patches/nsh-0.9.0/ios.patch',
+    'patches/nsh-0.9.0/linux.patch',
+    'patches/nsh-0.9.0/harmonyos.patch',
     'patches/@xterm__xterm@6.1.0-beta.141.patch',
   ];
   const output = execFileSync('git', ['check-attr', 'text', 'eol', '--', ...checked], {
@@ -201,7 +204,7 @@ function scrollPlayer(t, development = false) {
     frames.delete(key);
     callback(timestamp);
   };
-  return { player, frame, frames };
+  return { player, frame, frames, advanceInput: ms => { now += ms; } };
 }
 
 test('NSH web scrollSmoothly and stepScroll stay monotonic when rAF timestamp precedes performance.now()', t => {
@@ -272,85 +275,122 @@ test('NSH web glides redirected notches, reverses from the visible offset and le
   assert.equal(el.scrollLeft, beforePixel - 2.5);
   assert.equal(frames.size, 0);
 
-  // A fresh vertical notch has the same curve on its own axis.
+  // The browser handles ordinary axes, including a large first touchpad delta.
   player.wheelLock = null;
   el._horizontal = false;
   el.scrollHeight = 2000;
-  assert.equal(wheel(3), true);
-  frame(1236);
-  assert.ok(el.scrollTop > 0 && el.scrollTop < 12);
+  assert.equal(wheel(3), false);
+  assert.equal(frames.size, 0);
 });
 
-test('NSH web interpolates ordinary wheel steps on both axes and keeps precise gestures native', t => {
+test('NSH web leaves ordinary wheels, trackpads and Shift+wheel on the browser compositor', t => {
+  const runtime = scrollPlayer(t);
+  if (!runtime) return;
+  const { player, frames } = runtime;
+  const el = {
+    isConnected: true, scrollLeft: 250, scrollTop: 1200,
+    scrollWidth: 3000, clientWidth: 600, scrollHeight: 8000, clientHeight: 600,
+  };
+  player.scrollChain = () => [el];
+  for (const [horizontal, overrides] of [
+    [false, {}], [false, { deltaY: 3, deltaMode: 1 }], [false, { deltaY: -2.5 }],
+    [false, { deltaY: -720 }], [false, { deltaX: 30 }], [false, { cancelable: false }],
+    [true, { deltaX: 100, deltaY: 0 }], [true, { shiftKey: true }],
+  ]) {
+    el._horizontal = horizontal;
+    player.wheelLock = null;
+    el._wheelAt = null;
+    player.wheel({ deltaMode: 0, deltaX: 0, deltaY: 100, ...overrides,
+      preventDefault() { assert.fail('ordinary scroll intercepted'); } });
+    assert.ok(el._wheelAt, 'browser owns scroll completion');
+    assert.equal(frames.size, 0);
+    assert.equal(el.scrollLeft, 250);
+    assert.equal(el.scrollTop, 1200);
+  }
+});
+
+test('NSH web interpolates redirected wheel steps on the display clock', t => {
   const runtime = scrollPlayer(t);
   if (!runtime) return;
   const { player, frame, frames } = runtime;
-  const el = {
-    isConnected: true,
-    scrollLeft: 0, scrollTop: 1200, scrollWidth: 600, clientWidth: 600, scrollHeight: 8000, clientHeight: 600,
-  };
-  player.scrollChain = () => [el];
-  const wheel = (deltaY, overrides = {}) => {
-    let prevented = false;
-    player.wheel({ deltaMode: 0, deltaX: 0, deltaY, ...overrides, preventDefault() { prevented = true; } });
-    return prevented;
-  };
+  const el = { scrollLeft: 0, scrollTop: 1200, scrollWidth: 600, clientWidth: 600, scrollHeight: 8000, clientHeight: 600 };
   let time = 1000;
   for (const [dy, hz] of [[-100, 60], [180, 90], [-360, 120], [720, 144]]) {
     const start = el.scrollTop;
-    assert.equal(wheel(dy), true);
+    player.scrollSmoothly(el, 0, dy, true);
     const steps = [];
     while (frames.size && steps.length < Math.ceil(0.15 * hz)) {
       const before = el.scrollTop;
       frame(time += 1000 / hz);
       steps.push((el.scrollTop - before) / dy);
     }
-    const middle = steps[Math.floor(steps.length / 2)];
-    assert.ok(steps.length >= Math.floor(0.125 * hz), `too few frames at ${hz} Hz`);
-    assert.ok(steps.every(d => d > 0 && d <= 0.2 * 60 / hz));
-    assert.ok(steps[0] < middle && steps.at(-1) < middle);
+    const stride = 10 / hz;
+    let progress = 0;
+    for (const [i, step] of steps.entries()) {
+      progress += step;
+      const expected = Math.min(1, stride * (i + 1));
+      assert.ok(Math.abs(progress - expected) < 1e-8, `${hz} Hz, frame ${i + 1}: ${progress}`);
+    }
+    assert.ok(steps.length >= Math.ceil(hz / 10));
     assert.equal(el.scrollTop, start + dy);
     assert.equal(frames.size, 0);
   }
-  wheel(3, { deltaMode: 1 });
-  frame(time += 16);
-  const at = el.scrollTop;
-  wheel(-100);
-  frame(time += 16);
-  assert.ok(el.scrollTop < at);
-  assert.equal(wheel(-2.5), false);
-  assert.equal(frames.size, 0);
-  assert.equal(wheel(-105), false, 'an accelerating touchpad stays direct');
-  for (const overrides of [{ cancelable: false }, { deltaX: 1 }, { shiftKey: true }]) {
-    player.wheelLock = null;
-    assert.equal(wheel(100, overrides), false);
-    assert.equal(frames.size, 0);
-  }
-  player.wheelLock = null;
-  el._horizontal = true;
-  el.scrollWidth = 2000;
-  assert.equal(wheel(0, { deltaX: 100 }), true);
-  frame(time += 16);
-  assert.ok(el.scrollLeft > 0 && el.scrollLeft < 10);
-  assert.equal(wheel(0, { deltaX: 2 }), false);
-  assert.equal(frames.size, 0);
-  player.wheelLock = null;
-  assert.equal(wheel(100, { shiftKey: true }), true);
-  assert.equal(frames.size, 1);
 });
 
-test('NSH web spreads a stalled frame across the remaining wheel glide', t => {
+test('reduced motion skips redirected wheel and command animation, including a change mid-scroll', t => {
+  const runtime = scrollPlayer(t);
+  if (!runtime) return;
+  const { player, frame, frames } = runtime;
+  const el = {
+    _applied: 0, scrollLeft: 0, scrollTop: 0, scrollWidth: 800, clientWidth: 300,
+    scrollHeight: 800, clientHeight: 300,
+    scrollTo({ left, top }) { this.scrollLeft = left; this.scrollTop = top; },
+  };
+  player.scrollSmoothly(el, 0, 100, true);
+  frame(1020);
+  const displayed = el.scrollTop;
+  player.reducedMotion = { matches: true };
+  player.scrollSmoothly(el, 0, 50, true);
+  assert.equal(frames.size, 0);
+  assert.equal(el.scrollTop, displayed + 50);
+  player.scrollCommand(el, 30, 200, true);
+  assert.equal(el.scrollTop, 200);
+  assert.equal(el.scrollLeft, 30);
+  assert.equal(frames.size, 0);
+});
+
+test('successive notches before vsync preserve elapsed travel and a single frame callback', t => {
+  const runtime = scrollPlayer(t);
+  if (!runtime) return;
+  const { player, frame, frames, advanceInput } = runtime;
+  const el = { scrollLeft: 0, scrollTop: 0, scrollWidth: 200, clientWidth: 200, scrollHeight: 2000, clientHeight: 400 };
+  player.scrollSmoothly(el, 0, 100, true);
+  advanceInput(8);
+  player.scrollSmoothly(el, 0, 100, true);
+  frame(1008);
+  assert.equal(el.scrollTop, 8);
+  frame(1058);
+  assert.equal(el.scrollTop, 104);
+  frame(1108);
+  assert.equal(el.scrollTop, 200);
+  assert.equal(frames.size, 0);
+  player.animateScroll(el, 0, 100);
+  frame(1158);
+  assert.equal(el.scrollTop, 150);
+  frame(1208);
+  assert.equal(el.scrollTop, 100);
+  assert.equal(frames.size, 0);
+});
+
+test('NSH web uses elapsed time without adding catch-up frames after a stall', t => {
   const runtime = scrollPlayer(t);
   if (!runtime) return;
   const { player, frame, frames } = runtime;
   const el = { scrollLeft: 0, scrollTop: 0, scrollWidth: 200, clientWidth: 200, scrollHeight: 2000, clientHeight: 400 };
   player.scrollSmoothly(el, 0, 480, true);
   frame(1016);
-  const before = el.scrollTop;
+  assert.ok(Math.abs(el.scrollTop - 76.8) < 1e-6);
   frame(1100);
-  // At most two ordinary frames, including at peak speed on an accelerated notch.
-  assert.ok(el.scrollTop > before && el.scrollTop - before <= 480 * 0.36);
-  for (let i = 1; i <= 6 && frames.size; i++) frame(1100 + i * 16);
   assert.equal(el.scrollTop, 480);
   assert.equal(frames.size, 0);
 });

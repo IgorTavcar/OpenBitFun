@@ -1,42 +1,3 @@
---- a/src/system.rs
-+++ b/src/system.rs
-@@ -187,7 +187,6 @@ window.nsh-window.nsh-transparent.csd, window.nsh-window.nsh-transparent.solid-c
- struct Appearance {
-     dark: bool,
-     font_scale: f32,
--    reduce_motion: bool,
-     rtl: bool,
-     screen_reader: bool,
- }
-@@ -381,8 +380,8 @@ fn install() {
-     sync_composited(&display);
-     display.connect_composited_notify(sync_composited);
-     let settings = gtk::Settings::for_display(&display);
-+    settings.set_gtk_enable_animations(true);
-     settings.connect_gtk_xft_dpi_notify(|_| system_changed());
--    settings.connect_gtk_enable_animations_notify(|_| system_changed());
- }
- 
- /// Schedules the asynchronous D-Bus and GSettings live-change watchers once
-@@ -449,9 +448,6 @@ fn appearance() -> Appearance {
-         font_scale: settings
-             .as_ref()
-             .map_or(1.0, |s| font_scale(s.gtk_xft_dpi())),
--        reduce_motion: settings
--            .as_ref()
--            .is_some_and(|s| !s.is_gtk_enable_animations()),
-         rtl: gtk::Widget::default_direction() == gtk::TextDirection::Rtl,
-         screen_reader,
-     }
-@@ -578,7 +574,7 @@ fn build_environment(surface: &Surface, appearance: Appearance) -> Environment {
-     env.locale = LOCALE.with(|l| *l);
-     env.locale_settings = locale_settings();
-     env.font_scale = appearance.font_scale;
--    env.reduce_motion = appearance.reduce_motion;
-+    env.reduce_motion = false;
-     env.rtl = appearance.rtl;
-     env.screen_reader = appearance.screen_reader;
-     env.pixel_ratio = crate::window::primary(surface)
 --- a/src/app.rs
 +++ b/src/app.rs
 @@ -867,6 +867,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
@@ -256,3 +217,90 @@
              self.write_animations();
          }
          let callbacks = std::mem::take(&mut *self.frame_callbacks.borrow_mut());
+--- a/src/scroll.rs
++++ b/src/scroll.rs
+@@ -483,12 +483,7 @@
+     shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
+ }
+
+-/// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
+-/// each axis: in the view's own lines (`wheelLineHeight`), gliding on a
+-/// `smoothWheel` view or on discrete whole-notch steps unless the system
+-/// reduces motion (while fractional high-resolution deltas stay direct).
+-/// `None` once it glides, else the notch for the platform's own wheel to
+-/// take.
++/// Native wheel lines use the shared distance and precision policy.
+ pub(crate) fn wheel_notch(
+     surface: &Rc<Surface>,
+     view: &NshView,
+@@ -496,20 +491,12 @@
+     dy: f32,
+     line: Point<Points>,
+ ) -> Option<(f32, f32)> {
+-    let host = Host::new(surface, view);
+-    let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
+-    let discrete = (line.x.0 > 0.0 && dx.abs() >= line.x.0 * 0.999)
+-        || (line.y.0 > 0.0 && dy.abs() >= line.y.0 * 0.999);
+-    let can_glide = host
+-        .scroll(|s, _| !s.zooms() && !s.behavior.snaps() && !s.behavior.paging)
+-        .unwrap_or(false);
+-    if !surface.environment.get().reduce_motion
+-        && (shared::smooth_wheel(&host) || (discrete && can_glide))
+-    {
+-        shared::wheel_smooth(&host, d);
+-        return None;
+-    }
+-    Some((d.x.0, d.y.0))
++    shared::wheel_notch(
++        &Host::new(surface, view),
++        point(Points(dx), Points(dy)),
++        line,
++        surface.environment.get().reduce_motion,
++    )
+ }
+
+ /// The touchpad gesture ended with velocity `(vx, vy)` points per second
+@@ -793,19 +780,21 @@
+             // Whole discrete notch glides by default when reduce_motion is off.
+             assert_eq!(wheel_notch(&surface, &scroll, 0.0, 50.0, line), None);
+
+-            // Fractional hi-res wheel step (1/8 notch) stays direct unless smoothWheel is set.
++            // Fractional wheel steps stay direct, with or without smoothWheel.
+             assert_eq!(
+                 wheel_notch(&surface, &scroll, 0.0, 6.25, line),
+-                Some((0.0, 6.25))
++                Some((0.0, 53.0 / 8.0))
+             );
+
+-            // Explicit smoothWheel glides fractional steps too.
+             let smooth = ScrollBehavior {
+                 smooth_wheel: true,
+                 ..Default::default()
+             };
+             behavior(&surface, &scroll, &smooth);
+-            assert_eq!(wheel_notch(&surface, &scroll, 0.0, 6.25, line), None);
++            assert_eq!(
++                wheel_notch(&surface, &scroll, 0.0, 6.25, line),
++                Some((0.0, 53.0 / 8.0))
++            );
+
+             // Paging disables smooth gliding so notches snap directly.
+             let paging = ScrollBehavior {
+@@ -815,7 +804,7 @@
+             behavior(&surface, &scroll, &paging);
+             assert_eq!(
+                 wheel_notch(&surface, &scroll, 0.0, 50.0, line),
+-                Some((0.0, 50.0))
++                Some((0.0, 53.0))
+             );
+
+             // reduce_motion disables gliding on discrete notches too.
+@@ -825,7 +814,7 @@
+             surface.environment.set(env);
+             assert_eq!(
+                 wheel_notch(&surface, &scroll, 0.0, 50.0, line),
+-                Some((0.0, 50.0))
++                Some((0.0, 53.0))
+             );
+         });
+     }

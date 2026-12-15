@@ -72,9 +72,9 @@ export function SegmentedControl<T extends string>(props: {
     return !pills() && !props.wrap && value !== undefined ? frames()[value] : undefined;
   };
   let lastAnimatedSelection = untracked(selection);
-  const triggerThumbSpring = () => {
+  const moveThumb = () => {
     if (untracked(frame) && !reduceMotion()) {
-      pointer()?.animateLayout({ type: "spring", stiffness: 520, damping: 44 });
+      pointer()?.animateLayout({ type: "linear", duration: MOTION_DURATION.fast });
     }
   };
   // Animate controlled external `props.value` updates as smoothly as pointer presses.
@@ -82,13 +82,13 @@ export function SegmentedControl<T extends string>(props: {
     const next = selection();
     if (next !== lastAnimatedSelection) {
       lastAnimatedSelection = next;
-      triggerThumbSpring();
+      moveThumb();
     }
   });
   const select = (value: T) => {
     if (value === selection()) return;
     lastAnimatedSelection = value;
-    triggerThumbSpring();
+    moveThumb();
     if (props.value === undefined) internal.set(value);
     props.onValueChange?.(value);
   };

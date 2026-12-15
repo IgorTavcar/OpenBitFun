@@ -18,7 +18,7 @@ import { cardFrameStyle } from "../../../../design-system/packages/nsh-ui/src/su
 import type { IconName } from "./icons";
 import {
   MOTION_DURATION,
-  MOTION_EASE_STANDARD_BEZIER,
+  MOTION_LINEAR,
   REDUCED_MOTION_FADE_MS,
   isHeadlessMotionSync,
   motionDuration,
@@ -99,7 +99,7 @@ export function GlobalSearchPanel(props: {
       duration: motionReduced() ? REDUCED_MOTION_FADE_MS
         : opening ? motionDuration(MOTION_DURATION.base, { desktopMs: MOTION_DURATION.menuIn })
         : MOTION_DURATION.menuOut,
-      easing: MOTION_EASE_STANDARD_BEZIER,
+      easing: MOTION_LINEAR,
     });
     activeAnim = animation;
     void animation.start(({ finished }) => {

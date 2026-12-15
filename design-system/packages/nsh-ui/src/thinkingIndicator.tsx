@@ -20,11 +20,11 @@ export function ThinkingIndicator(props: { active?: boolean; size?: number | key
     void time.keyframes([0, 1], { duration: 2200, iterations: "infinite", easing: "linear" });
     cleanup(() => { void time.stop(); });
   });
-  const drawLength = time.interpolate({ inputRange: [0, 0.02, 0.43, 0.62, 0.95, 1], outputRange: [length, length, 0, 0, length, length], easing: "easeInOut" });
+  const drawLength = time.interpolate({ inputRange: [0, 0.02, 0.43, 0.62, 0.95, 1], outputRange: [length, length, 0, 0, length, length], easing: "linear" });
   const opacity = time.interpolate({ inputRange: [0, 0.02, 0.62, 0.95, 1], outputRange: [0, 1, 1, 0, 0] });
   const nodeOpacity = nodeLevels.map(level => time.interpolate({
     inputRange: [form[level], form[level] + (level === 0 ? 0.12 : 0.15), dissolve[level], dissolve[level] + 0.16],
-    outputRange: [0, 1, 1, 0], extrapolate: "clamp", easing: "easeInOut",
+    outputRange: [0, 1, 1, 0], extrapolate: "clamp", easing: "linear",
   }));
   const size = () => typeof props.size === "number" ? props.size : sizeToken(`control.icon.${frames[props.size ?? "sm"]}`);
   return <Canvas role={props.label ? "image" : undefined} accessibilityLabel={props.label} accessibilityElementsHidden={!props.label}

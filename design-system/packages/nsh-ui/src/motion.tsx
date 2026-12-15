@@ -1,33 +1,12 @@
 import {
   Animated, View, cleanup, createAnimatedValue, effect, reduceMotion, signal, untracked,
-  type Align, type AnimatedNode, type CompositeAnimation, type Easing as EasingType,
+  type Align, type AnimatedNode, type CompositeAnimation,
   type Placement, type Signal, type ViewRef, type ViewStyle,
 } from "nsh";
 import { sizeToken } from "./appearance";
 
-/** Standard strong ease-out cubic-bezier tuple for NSH `createMotion` / `Animated`. */
-export const MOTION_EASE_STANDARD_BEZIER: [number, number, number, number] = [0.23, 1, 0.32, 1];
-
-/** A gentler first frame keeps the selected tab legible during reversals. */
-export const MOTION_EASE_SELECTION_BEZIER: [number, number, number, number] = [0.25, 0.58, 0.34, 1];
-
-/** Smooth symmetrical cubic-bezier tuple for on-screen moves & morphs. */
-export const MOTION_EASE_SMOOTH_BEZIER: [number, number, number, number] = [0.77, 0, 0.175, 1];
-
-/** iOS-style drawer / sheet deceleration tuple. */
-export const MOTION_EASE_DRAWER_BEZIER: [number, number, number, number] = [0.32, 0.72, 0, 1];
-
-/** Standard decelerating ease-out curve (`--ease-standard`). */
-export const MOTION_EASE_STANDARD = "cubic-bezier(0.23, 1, 0.32, 1)" as const;
-
-/** Smooth symmetrical curve for folds, accordions, and on-screen morphs (`--ease-smooth`). */
-export const MOTION_EASE_SMOOTH = "cubic-bezier(0.77, 0, 0.175, 1)" as const;
-
-/** iOS-like sheet / drawer deceleration curve (`--ease-drawer`). */
-export const MOTION_EASE_DRAWER = "cubic-bezier(0.32, 0.72, 0, 1)" as const;
-
-/** Crisp decelerating exit curve (never `ease-in`; pairs with shorter exit durations). */
-export const MOTION_EASE_EXIT = "cubic-bezier(0.23, 1, 0.32, 1)" as const;
+/** Layout, native animations and paint transitions use the same time scale. */
+export const MOTION_LINEAR = "linear" as const;
 
 /** Duration (ms) for calm opacity-only transitions under OS Reduce Motion. */
 export const REDUCED_MOTION_FADE_MS = 150;
@@ -79,12 +58,11 @@ export type PaintTransitionStyle = Pick<
  */
 export function paintTransition(
   ms: number = MOTION_DURATION.fast,
-  easing: ViewStyle["transitionTimingFunction"] = MOTION_EASE_STANDARD,
 ): PaintTransitionStyle {
   return {
     transitionProperty: "background-color, border-color, color, opacity",
     transitionDuration: Math.max(0, ms),
-    transitionTimingFunction: easing,
+    transitionTimingFunction: MOTION_LINEAR,
   };
 }
 
@@ -95,15 +73,14 @@ export function paintTransition(
  */
 export function pressTransition(
   ms: number = MOTION_DURATION.fast,
-  easing: ViewStyle["transitionTimingFunction"] = MOTION_EASE_STANDARD,
 ): PaintTransitionStyle {
   if (motionReduced()) {
-    return paintTransition(Math.min(ms, REDUCED_MOTION_FADE_MS), easing);
+    return paintTransition(Math.min(ms, REDUCED_MOTION_FADE_MS));
   }
   return {
     transitionProperty: "transform, background-color, border-color, color, opacity",
     transitionDuration: Math.max(0, ms),
-    transitionTimingFunction: easing,
+    transitionTimingFunction: MOTION_LINEAR,
   };
 }
 
@@ -121,7 +98,6 @@ export function createPopupFade(
   isOpen: () => boolean,
   enterDuration: number | (() => number) = MOTION_DURATION.base,
   exitDuration: number | (() => number) = MOTION_DURATION.fast,
-  easing: EasingType = MOTION_EASE_STANDARD_BEZIER,
 ) {
   const present = signal(false);
   // Closed row menus should not allocate a native animation node until first use.
@@ -134,24 +110,11 @@ export function createPopupFade(
     const reduced = motionReduced();
     const enterMs = typeof enterDuration === "function" ? enterDuration() : enterDuration;
     const exitMs = typeof exitDuration === "function" ? exitDuration() : exitDuration;
-    const fade = reduced
-      ? Animated.timing(fadeValue(), {
-          toValue: opening ? 1 : 0,
-          duration: REDUCED_MOTION_FADE_MS,
-          easing: MOTION_EASE_STANDARD_BEZIER,
-        })
-      : !opening || enterMs === 0 || exitMs === 0
-        ? Animated.timing(fadeValue(), {
-            toValue: opening ? 1 : 0,
-            duration: opening ? enterMs : exitMs,
-            easing,
-          })
-        : Animated.spring(fadeValue(), {
-            toValue: 1,
-            stiffness: 1600,
-            damping: 76,
-            mass: 1,
-          });
+    const fade = Animated.timing(fadeValue(), {
+      toValue: opening ? 1 : 0,
+      duration: reduced ? REDUCED_MOTION_FADE_MS : opening ? enterMs : exitMs,
+      easing: MOTION_LINEAR,
+    });
     void fade.start(({ finished }) => {
       if (finished && !opening && !isOpen()) present.set(false);
     });
@@ -194,13 +157,6 @@ export function popupMenuTransform(
     { scale },
   ];
 }
-
-/**
- * Shared gliding row highlight pill behind menu / select items.
- * Tracks hover and keyboard focus via GPU `translateY` (`ease-out`) so the
- * highlight glides fluidly between rows instead of snapping row-by-row.
- */
-const ROW_SPRING_UNIT_PX = 200;
 
 /** A layout event only invalidates the highlight when its own row moves.
  * Grouped rows report the wrapper and the press target in separate events. */
@@ -266,7 +222,7 @@ export function SlidingRowHighlight(props: {
         activeFade = Animated.timing(pillOpacity, {
           toValue: 0,
           duration: 80,
-          easing: MOTION_EASE_STANDARD_BEZIER,
+          easing: MOTION_LINEAR,
         });
         void activeFade.start();
       }
@@ -276,7 +232,7 @@ export function SlidingRowHighlight(props: {
     if (!hadVisible || instant) {
       activeMove?.stop();
       activeFade?.stop();
-      pillY.set(rect.y / ROW_SPRING_UNIT_PX);
+      pillY.set(rect.y);
       pillHeight.set(rect.height);
       pillOpacity.set(1);
       hadVisible = true;
@@ -284,20 +240,15 @@ export function SlidingRowHighlight(props: {
     }
 
     activeMove?.stop();
-    activeMove = Animated.spring(pillY, {
-      toValue: rect.y / ROW_SPRING_UNIT_PX,
-      stiffness: 2000,
-      damping: 86,
-      mass: 1,
+    activeMove = Animated.timing(pillY, {
+      toValue: rect.y,
+      duration: MOTION_DURATION.fast,
+      easing: MOTION_LINEAR,
     });
     void activeMove.start();
 
     if (untracked(pillHeight) !== rect.height) {
-      pillRef()?.animateLayout({
-        type: "spring",
-        stiffness: 2000,
-        damping: 86,
-      });
+      pillRef()?.animateLayout({ type: "linear", duration: MOTION_DURATION.fast });
       pillHeight.set(rect.height);
     }
 
@@ -320,7 +271,7 @@ export function SlidingRowHighlight(props: {
         borderCurve: "continuous",
         backgroundColor: props.backgroundColor(),
         opacity: pillOpacity,
-        transform: [{ translateY: pillY.mul(ROW_SPRING_UNIT_PX) }],
+        transform: [{ translateY: pillY }],
         pointerEvents: "none",
         ...paintTransition(115),
       }}
