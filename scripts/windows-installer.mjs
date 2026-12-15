@@ -3,7 +3,7 @@
 // desktop directory (`target/desktop-nsh/windows/<Name>/`).
 
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -65,8 +65,12 @@ export function buildIsccArgs({
   const baseName = windowsInstallerBaseName({ appName: installDirName, version, arch });
   const isArm64 = arch === "arm64";
   const archToken = isArm64 ? "arm64" : "x64compatible";
+  // Match the updater's UTF-16LE PowerShell invocation. The program is
+  // embedded in Setup, with install paths passed separately as data.
+  const cleanup = readFileSync(join(dirname(INNO_SCRIPT_PATH), "prune-web-bundle.ps1"), "utf8");
 
   const defines = [
+    "PruneWebBundle=" + Buffer.from(cleanup, "utf16le").toString("base64"),
     `AppName=${displayName}`,
     `AppVersion=${version}`,
     `AppPublisher=${publisher}`,

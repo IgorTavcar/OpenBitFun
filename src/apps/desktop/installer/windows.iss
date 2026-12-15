@@ -81,6 +81,24 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename:
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
+var
+  PreviousBundleSaved: Boolean;
+
+procedure PruneWebBundle;
+var
+  Paths: TArrayOfString;
+  ResultCode: Integer;
+begin
+  SetArrayLength(Paths, 1);
+  Paths[0] := ExpandConstant('{app}\nsh-web');
+  if not SaveStringsToUTF8File(ExpandConstant('{tmp}\web-root.txt'), Paths, False) then Exit;
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -EncodedCommand {#PruneWebBundle}',
+    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)
+    or (ResultCode <> 0) then
+    Log('Could not prune the previous web bundle. Existing files were retained where possible.');
+end;
+
 #if AppId == "com.openbitfun.desktop"
 procedure NotifyLegacyInstallation;
 var
@@ -118,6 +136,11 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssInstall then
+    PreviousBundleSaved := FileExists(ExpandConstant('{app}\openbitfun-package.json')) and
+      FileCopy(ExpandConstant('{app}\nsh-web\ui-bundle.json'),
+        ExpandConstant('{tmp}\previous-ui-bundle.json'), True);
+  if (CurStep = ssPostInstall) and PreviousBundleSaved then PruneWebBundle;
 #if AppId == "com.openbitfun.desktop"
   if CurStep = ssPostInstall then NotifyLegacyInstallation;
 #endif
