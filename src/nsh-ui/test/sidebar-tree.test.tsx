@@ -112,6 +112,7 @@ test("a peer update stays in the sidebar, including while the CLI reconnects", a
   await showDevices(app);
   await app.waitFor("id:sidebar-session-session-5");
 
+  await app.waitFor("text:Update");
   await app.press("id:sidebar-device-update-dev-b");
   await app.waitUntil(() => host.calls.some(call => call.command === "fleet_update_peer"));
   expect(host.calls.find(call => call.command === "fleet_update_peer")?.args).toMatchObject({
@@ -130,7 +131,8 @@ test("a peer update stays in the sidebar, including while the CLI reconnects", a
     })]);
   };
   await publish("online", { phase: "downloading", version, percent: 42 });
-  await app.waitFor("text:Downloading 42%");
+  await app.waitFor("id:sidebar-device-update-progress-dev-b");
+  await app.waitFor("text:42%");
   await publish("offline", { phase: "restarting", version });
   await app.waitFor("text:Restarting");
   expect(app.shows("id:sidebar-device-row-dev-b")).toBe(true);

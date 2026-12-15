@@ -60,10 +60,11 @@ import { compactLayout, componentChromeAppearance, layout, palette, radii, space
 import { formatCompactRelativeTime, formatPercent, formatRelativeTime } from "../format";
 import { StateMark, deviceException, deviceGlyphIcon, stateColor, type MarkState } from "./fleet";
 import { Icon, type IconName } from "./icons";
-import { MOTION_DURATION, SmoothDisclosure, Spinner, animateLayout, paintTransition, rotatingChevronStyle } from "./motion";
+import { MOTION_DURATION, SmoothDisclosure, animateLayout, paintTransition, rotatingChevronStyle } from "./motion";
 import { ContextMenuOverlay, DropdownMenu, pushToast, type DropdownMenuItem } from "./overlays";
 import { createContextMenuTrigger } from "./touchInteraction";
 import { Badge, Button, IconButton, TooltipBubble } from "./primitives";
+import { UpdateAction, UpdateProgress } from "./UpdateCapsule";
 import { externalSessionSourceLabel } from "../externalSession";
 import { sessionMenuItems } from "./sessionActions";
 import { AssistantAvatar, assistantAvatarPreset, DEFAULT_ASSISTANT_AVATAR } from "./studio";
@@ -841,12 +842,17 @@ function DeviceUpdateControl(props: { node: DeviceTreeNode }) {
   const sending = signal(false);
   const phase = () => update()?.phase;
   const restarting = () => phase() === "restarting";
+  const downloading = () => phase() === "downloading" || sending();
+  const fraction = () => {
+    const percent = update()?.percent;
+    return percent == null ? null : percent / 100;
+  };
   const status = () => {
     if (restarting()) return tr("tree.peerUpdate.restarting");
-    const percent = update()?.percent;
-    return percent == null
+    const progress = formatPercent(fraction());
+    return !progress
       ? tr("tree.peerUpdate.downloading")
-      : tr("tree.peerUpdate.progress", { progress: formatPercent(percent / 100) });
+      : tr("tree.peerUpdate.progress", { progress });
   };
   const start = async () => {
     const offered = update();
@@ -862,27 +868,17 @@ function DeviceUpdateControl(props: { node: DeviceTreeNode }) {
   };
   return (
     <>
-      <If when={phase() === "available" || phase() === "failed"}>
-        <IconButton
-          icon="download"
-          size="xs"
-          shape="circle"
-          variant="primary"
-          surface="chrome"
-          loading={sending()}
+      <If when={!sending() && (phase() === "available" || phase() === "failed")}>
+        <UpdateAction
           accessibilityLabel={tr("tree.peerUpdate.start", { device: props.node.name, version: update()?.version ?? "" })}
-          tooltip={phase() === "failed"
-            ? tr("tree.peerUpdate.failed")
-            : tr("tree.peerUpdate.start", { device: props.node.name, version: update()?.version ?? "" })}
+          tooltip={phase() === "failed" ? "Retry update" : undefined}
           testID={`sidebar-device-update-${props.node.deviceId}`}
           onPress={() => void start()}
         />
       </If>
-      <If when={phase() === "downloading" || restarting()}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
-          <Spinner size={space.sm} color={palette().chromeTextMuted} />
-          <Text style={textStyle("micro", { color: palette().chromeTextMuted })}>{status()}</Text>
-        </View>
+      <If when={downloading() || restarting()}>
+        <UpdateProgress fraction={fraction()} restarting={restarting()} accessibilityLabel={status()}
+          testID={`sidebar-device-update-progress-${props.node.deviceId}`} />
       </If>
     </>
   );
