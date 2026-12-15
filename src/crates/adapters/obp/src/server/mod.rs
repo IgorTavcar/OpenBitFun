@@ -375,7 +375,10 @@ impl ObpServer {
         backend: Arc<dyn ObpBackend>,
         options: ObpServerOptions,
     ) -> std::io::Result<Arc<Self>> {
-        let store = store::ObpStore::open(options.state_dir.clone())?;
+        let store = store::ObpStore::open(
+            options.state_dir.clone(),
+            matches!(backend.host_kind(), PeerHostKind::Desktop),
+        )?;
         let ui_bundle = options.ui_bundle.clone().unwrap_or_else(|| {
             Arc::new(match &options.web_root {
                 Some(root) => UiBundleSource::directory(root.clone()),
@@ -400,7 +403,7 @@ impl ObpServer {
         }))
     }
 
-    /// The per-launch owner token (also in `<state_dir>/owner-token`).
+    /// The per-launch owner token, independent of other running listeners.
     pub fn owner_token(&self) -> String {
         lock(&self.store).owner_token().to_string()
     }
