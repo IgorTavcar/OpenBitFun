@@ -267,6 +267,11 @@ any of them can be the entry, there is no home device, and the user never picks 
   `fleet_models {deviceId?}` (the account-wide model catalog, below), `fleet_subscribe {follow}`, `fleet_events`
   (the native desktop's long poll for peer origins) and `fleet_ui_bundle`. Owner verbs on the device network:
   `fleet_digest`, `fleet_replay`.
+- **Peer updates.** After a local update check succeeds, the desktop entry asks online peers
+  advertising `fleet_peer_update_check_v1` to refresh their own update offer. The sidebar device menu also
+  invokes `fleet_check_peer_update {deviceId}` for one device. The entry sends the same-account owner verb
+  `fleet_check_update` to that peer. The peer uses its own feed, platform and installation type, then
+  publishes the offer through its fleet digest. Checking availability starts no download or restart.
 - **Account-wide model catalog** (`product_domains::fleet::models`, `openbitfun_core::service::fleet::models`).
   Every runtime device publishes its configured chat models in its digest (`models`: id, display name,
   provider, capabilities, context window, which one is its primary; never endpoints or keys); a digest from an

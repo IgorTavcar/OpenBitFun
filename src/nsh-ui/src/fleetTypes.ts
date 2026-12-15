@@ -94,6 +94,7 @@ export interface FleetActionGate {
 
 export interface FleetDeviceActions {
   createWorkspace: FleetActionGate;
+  checkUpdate?: FleetActionGate;
 }
 
 export interface FleetSession {

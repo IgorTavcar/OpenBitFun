@@ -352,6 +352,8 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("fleet_bot_set_verbose",                                      Agnostic,    FleetEntry,       FLEET_LAYER_ONLY),
     op("fleet_bots",                                                 Agnostic,    FleetEntry,       FLEET_LAYER_ONLY),
     op("fleet_call",                                                 Agnostic,    FleetEntry,       FLEET_LAYER_ONLY),
+    op("fleet_check_peer_update",                                     Agnostic,    FleetEntry,       FLEET_LAYER_ONLY),
+    host_invoke_only("fleet_check_update",                            Agnostic,    OperatorOnly,     REFUSED),
     // The device page (`fleet_device_detail`): an index projection of the
     // serving runtime host, with the cloud agent's queued jobs.
     op("fleet_device_detail",                                        Agnostic,    FleetEntry,       FLEET_LAYER_ONLY),

@@ -271,6 +271,8 @@ pub struct FleetActionGate {
 pub struct FleetDeviceActions {
     #[serde(deserialize_with = "null_default")]
     pub create_workspace: FleetActionGate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_update: Option<FleetActionGate>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -412,6 +414,21 @@ pub struct FleetPeerUpdateRequest {
 
 pub const FLEET_UPDATE_PEER: &str = "fleet_update_peer";
 pub const FLEET_APPLY_UPDATE: &str = "fleet_apply_update";
+pub const FLEET_CHECK_PEER_UPDATE: &str = "fleet_check_peer_update";
+pub const FLEET_CHECK_UPDATE: &str = "fleet_check_update";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FleetPeerUpdateCheckRequest {
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetPeerUpdateCheckResponse {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -922,6 +939,7 @@ mod tests {
                         allowed: true,
                         reason: None,
                     },
+                    ..Default::default()
                 },
                 workspaces: vec![FleetWorkspace {
                     device_id: "d1".into(),

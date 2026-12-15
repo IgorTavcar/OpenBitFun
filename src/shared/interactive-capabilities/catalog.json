@@ -513,6 +513,7 @@
       "ui_bundle_manifest"
     ],
     "fleetLayer": [
+      "fleet_check_peer_update",
       "fleet_update_peer",
       "fleet_subscribe",
       "fleet_ui_bundle",

@@ -22,7 +22,10 @@ mod dispatch_generated;
 mod events;
 pub mod ffi;
 mod native_commands;
-pub(crate) use native_commands::{publish_peer_update, start_automatic_updates, start_peer_update};
+pub(crate) use native_commands::{
+    check_peer_update, publish_peer_update, refresh_peers_after_local_check,
+    start_automatic_updates, start_peer_update,
+};
 pub mod ws;
 
 use std::future::Future;

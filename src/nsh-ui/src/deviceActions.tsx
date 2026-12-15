@@ -9,7 +9,7 @@ import { Clipboard, signal, Text, View, type JSX } from "nsh";
 import { entryDeviceId, fleetActive, invokeCommand } from "./bridge";
 import { fleetDeviceById } from "./fleetStore";
 import { isCommandUnavailable } from "./hostCommands";
-import { tr } from "./i18n";
+import { localizeHostError, tr } from "./i18n";
 import { removeAccountDevice, saveDeviceAlias } from "./accountDevicesStore";
 import { controllerPort } from "./controller/controllerPort";
 import type { DeviceTreeNode } from "./deviceTree";
@@ -33,6 +33,7 @@ const renameDraft = signal("");
 const updateTarget = signal<{ deviceId: string; name: string; reason?: string } | null>(null);
 const updateDetail = signal<DeviceUpdate | null>(null);
 const detailUnsupportedEntries = new Set<string>();
+const checkingDeviceUpdates = signal<ReadonlySet<string>>(new Set());
 
 /** Opens the shared device rename dialog for `deviceId` (mounted by `DeviceActionDialogs`). */
 export function openRenameDevice(deviceId: string, name: string): void {
@@ -92,6 +93,29 @@ async function openUpdate(node: DeviceTreeNode): Promise<void> {
   }
 }
 
+async function checkDeviceUpdate(deviceId: string): Promise<void> {
+  if (checkingDeviceUpdates().has(deviceId)) return;
+  checkingDeviceUpdates.update(ids => new Set([...ids, deviceId]));
+  try {
+    const result = await invokeCommand<{ currentVersion: string; latestVersion: string | null }>(
+      "fleet_check_peer_update", { deviceId },
+    );
+    if (result.latestVersion) {
+      pushToast(tr("shell.updates.available", { version: result.latestVersion }), "info");
+    } else {
+      pushToast(tr("shell.updates.upToDate", { version: result.currentVersion }), "success");
+    }
+  } catch (error) {
+    pushToast(tr("shell.updates.failed", { error: localizeHostError(error) }), "error");
+  } finally {
+    checkingDeviceUpdates.update(ids => {
+      const remaining = new Set(ids);
+      remaining.delete(deviceId);
+      return remaining;
+    });
+  }
+}
+
 /** The device row's ⋯ menu. */
 export function deviceMenuItems(node: DeviceTreeNode): DropdownMenuItem[] {
   const id = node.deviceId || "local";
@@ -105,6 +129,20 @@ export function deviceMenuItems(node: DeviceTreeNode): DropdownMenuItem[] {
       icon: "download",
       accessibilityLabel: `device-update-${id}`,
       onSelect: () => void openUpdate(node),
+    });
+  }
+  const checkUpdate = fleetDeviceById(node.deviceId)?.actions?.checkUpdate;
+  if (checkUpdate) {
+    const checking = checkingDeviceUpdates().has(node.deviceId);
+    items.push({
+      id: `device-check-update-${id}`,
+      accessibilityLabel: `device-check-update-${id}`,
+      label: tr(checking ? "shell.updates.checking" : "shell.updates.check"),
+      icon: "refresh",
+      disabled: checking || !checkUpdate.allowed,
+      hint: checkUpdate.reason === "device_offline" ? tr("state.offline")
+        : checkUpdate.reason === "device_update_required" ? tr("device.updateNeeded") : undefined,
+      onSelect: () => void checkDeviceUpdate(node.deviceId),
     });
   }
   items.push(

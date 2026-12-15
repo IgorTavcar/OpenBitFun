@@ -103,6 +103,8 @@ const CLOUD_AGENT_FORBIDDEN_COMMANDS: &[&str] = &[
     "import_config",
     "reset_config",
     openbitfun_product_domains::fleet::FLEET_APPLY_UPDATE,
+    openbitfun_product_domains::fleet::FLEET_CHECK_PEER_UPDATE,
+    openbitfun_product_domains::fleet::FLEET_CHECK_UPDATE,
     openbitfun_product_domains::fleet::FLEET_UPDATE_PEER,
 ];
 
@@ -433,7 +435,9 @@ mod tests {
 
     #[test]
     fn peer_update_requires_account_device_authority() {
-        use openbitfun_product_domains::fleet::{FLEET_APPLY_UPDATE, FLEET_UPDATE_PEER};
+        use openbitfun_product_domains::fleet::{
+            FLEET_APPLY_UPDATE, FLEET_CHECK_PEER_UPDATE, FLEET_CHECK_UPDATE, FLEET_UPDATE_PEER,
+        };
 
         let account = Scope::AccountDevice {
             device_id: "peer".into(),
@@ -444,8 +448,14 @@ mod tests {
         let cloud = Scope::CloudAgent {
             device_id: "agent".into(),
         };
-        for command in [FLEET_APPLY_UPDATE, FLEET_UPDATE_PEER] {
-            let serves_owner_verb = |name: &str| name == FLEET_APPLY_UPDATE;
+        for command in [
+            FLEET_APPLY_UPDATE,
+            FLEET_CHECK_PEER_UPDATE,
+            FLEET_CHECK_UPDATE,
+            FLEET_UPDATE_PEER,
+        ] {
+            let serves_owner_verb =
+                |name: &str| matches!(name, FLEET_APPLY_UPDATE | FLEET_CHECK_UPDATE);
             assert!(check_command(&account, command, &serves_owner_verb).is_ok());
             assert!(check_command(&paired, command, &serves_owner_verb).is_err());
             assert!(check_command(&cloud, command, &serves_owner_verb).is_err());

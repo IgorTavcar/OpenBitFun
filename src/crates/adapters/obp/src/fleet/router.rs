@@ -35,6 +35,9 @@ pub trait FleetBackend: Send + Sync + 'static {
     fn start_peer_update(&self, _version: String) -> FleetFuture<'_, Result<(), String>> {
         Box::pin(async { Err("Peer updates are not supported by this host".to_string()) })
     }
+    fn check_peer_update(&self) -> FleetFuture<'_, Result<FleetPeerUpdateCheckResponse, String>> {
+        Box::pin(async { Err("Peer update checks are not supported by this host".to_string()) })
+    }
 
     /// Run a registry command on this host, exactly as a plain `call`.
     fn dispatch_local(

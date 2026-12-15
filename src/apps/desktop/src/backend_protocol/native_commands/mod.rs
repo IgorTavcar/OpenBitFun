@@ -38,7 +38,10 @@ pub(super) use pet::{
 pub(super) use update::{
     check_for_updates, download_update, get_pending_update, install_pending_update,
 };
-pub(crate) use update::{publish_peer_update, start_automatic_updates, start_peer_update};
+pub(crate) use update::{
+    check_peer_update, publish_peer_update, refresh_peers_after_local_check,
+    start_automatic_updates, start_peer_update,
+};
 
 /// Reads `args[key]` (Tauri's camelCase argument key) into `T`.
 fn arg<T: for<'de> Deserialize<'de>>(args: &Value, key: &str, command: &str) -> Result<T, String> {

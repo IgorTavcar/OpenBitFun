@@ -206,6 +206,16 @@ pub async fn fleet_update_peer(
         .await
 }
 
+/// Refresh the update offer of another device in the connected account.
+// @backend-command
+pub async fn fleet_check_peer_update(
+    request: openbitfun_product_domains::fleet::FleetPeerUpdateCheckRequest,
+) -> Result<openbitfun_product_domains::fleet::FleetPeerUpdateCheckResponse, String> {
+    super::require("fleet_check_peer_update")?
+        .check_peer_update(request)
+        .await
+}
+
 pub(crate) struct DesktopFleetControlHost;
 
 #[async_trait::async_trait]

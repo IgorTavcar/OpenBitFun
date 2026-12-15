@@ -208,6 +208,15 @@ impl FleetBackend for CliFleetBackend {
         ))
     }
 
+    fn check_peer_update(
+        &self,
+    ) -> FleetFuture<
+        '_,
+        Result<openbitfun_product_domains::fleet::FleetPeerUpdateCheckResponse, String>,
+    > {
+        Box::pin(crate::self_update::check_peer_update(&self.digest))
+    }
+
     fn dispatch_local(
         &self,
         command: String,

@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use openbitfun_core::service::fleet::FleetDigestProducer;
-use openbitfun_product_domains::fleet::FleetPeerUpdatePhase;
+use openbitfun_product_domains::fleet::{FleetPeerUpdateCheckResponse, FleetPeerUpdatePhase};
 use openbitfun_services_core::process_manager::create_command;
 use reqwest::Client;
 use serde::Deserialize;
@@ -400,11 +400,13 @@ pub(crate) fn start_peer_update_checks(digest: &Arc<FleetDigestProducer>) {
             let Some(digest) = digest.upgrade() else {
                 return;
             };
-            match check_peer_update().await {
-                Ok(version) => {
-                    digest.offer_peer_update(version).await;
-                    delay = AUTO_CHECK_INTERVAL;
-                }
+            let Some(platform) = peer_platform() else {
+                digest.offer_peer_update(None).await;
+                delay = AUTO_CHECK_INTERVAL;
+                continue;
+            };
+            match discover_peer_update(&digest, platform).await {
+                Ok(_) => delay = AUTO_CHECK_INTERVAL,
                 Err(error) => {
                     tracing::warn!("CLI peer update discovery failed: {error:#}");
                     delay = Duration::from_secs(30 * 60);
@@ -414,14 +416,26 @@ pub(crate) fn start_peer_update_checks(digest: &Arc<FleetDigestProducer>) {
     });
 }
 
-async fn check_peer_update() -> Result<Option<String>> {
-    let Some(platform) = peer_platform() else {
-        return Ok(None);
-    };
+pub(crate) async fn check_peer_update(
+    digest: &FleetDigestProducer,
+) -> Result<FleetPeerUpdateCheckResponse, String> {
+    let platform = peer_platform()
+        .ok_or_else(|| "This CLI installation cannot update and restart remotely".to_string())?;
+    discover_peer_update(digest, platform)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+async fn discover_peer_update(
+    digest: &FleetDigestProducer,
+    platform: PlatformSpec,
+) -> Result<FleetPeerUpdateCheckResponse> {
+    static CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _check = CHECK.lock().await;
     let (manifests, errors) = fetch_manifests(&build_client()?, platform).await;
     anyhow::ensure!(!manifests.is_empty(), "{}", errors.join("; "));
     let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
-    Ok(manifests
+    let latest_version = manifests
         .into_iter()
         .filter_map(|(_, manifest)| {
             let asset = platform_asset(&manifest, platform).ok()?;
@@ -430,7 +444,12 @@ async fn check_peer_update() -> Result<Option<String>> {
             (version > current).then_some(version)
         })
         .max()
-        .map(|version| version.to_string()))
+        .map(|version| version.to_string());
+    digest.offer_peer_update(latest_version.clone()).await;
+    Ok(FleetPeerUpdateCheckResponse {
+        current_version: current.to_string(),
+        latest_version,
+    })
 }
 
 fn peer_platform() -> Option<PlatformSpec> {

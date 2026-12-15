@@ -512,6 +512,17 @@ impl FleetBackend for DesktopFleetBackend {
         ))
     }
 
+    fn check_peer_update(
+        &self,
+    ) -> FleetFuture<
+        '_,
+        Result<openbitfun_product_domains::fleet::FleetPeerUpdateCheckResponse, String>,
+    > {
+        Box::pin(crate::backend_protocol::check_peer_update(
+            self.service.host(),
+        ))
+    }
+
     fn dispatch_local(
         &self,
         command: String,
@@ -628,6 +639,7 @@ pub fn start(device_id: String, authority: Arc<dyn MeshAuthority>, link: Arc<Lin
     // any UI that received an early event while `LOCAL` was active immediately
     // reloads from `CURRENT`.
     host.index().announce_current();
+    crate::backend_protocol::refresh_peers_after_local_check(&host);
     // Sessions here may run other devices' models (`fleet_models`).
     openbitfun_core::service::fleet::models::install_peers(Arc::new(models::DesktopModelPeers));
     models::schedule_sync();

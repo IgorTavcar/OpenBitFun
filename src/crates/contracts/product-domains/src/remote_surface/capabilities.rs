@@ -69,6 +69,8 @@ pub enum PeerHostCapability {
     /// Per-channel Fleet-routable IM bot lifecycle (`bot_channel_*`), live
     /// `FleetDigest::bots` publishing, and E2E peer handoff.
     FleetBotsV1,
+    /// The host can refresh its own update offer on a peer's request.
+    FleetPeerUpdateCheckV1,
     /// ProductControl definitions that need a host-native provider run here.
     ProductControlNativeV1,
     /// ProductControl definitions that need a live presentation surface run here.
@@ -168,6 +170,7 @@ impl PeerHostCapability {
         Self::ProductControlV1,
         Self::RemoteConnectControlV1,
         Self::FleetBotsV1,
+        Self::FleetPeerUpdateCheckV1,
         Self::ProductControlNativeV1,
         Self::ProductControlPresentationV1,
         Self::CancelTool,
@@ -233,6 +236,7 @@ impl PeerHostCapability {
             Self::ProductControlV1 => "product_control_v1",
             Self::RemoteConnectControlV1 => "remote_connect_control_v1",
             Self::FleetBotsV1 => "fleet_bots_v1",
+            Self::FleetPeerUpdateCheckV1 => "fleet_peer_update_check_v1",
             Self::ProductControlNativeV1 => "product_control_native_v1",
             Self::ProductControlPresentationV1 => "product_control_presentation_v1",
             Self::CancelTool => "cancel_tool",
@@ -305,6 +309,7 @@ const DESKTOP_CAPABILITIES: &[PeerHostCapability] = &[
     PeerHostCapability::ProductControlV1,
     PeerHostCapability::RemoteConnectControlV1,
     PeerHostCapability::FleetBotsV1,
+    PeerHostCapability::FleetPeerUpdateCheckV1,
     PeerHostCapability::ProductControlNativeV1,
     PeerHostCapability::ProductControlPresentationV1,
     PeerHostCapability::CancelTool,
@@ -363,6 +368,7 @@ const CLI_CAPABILITIES: &[PeerHostCapability] = &[
     PeerHostCapability::ProductControlV1,
     PeerHostCapability::RemoteConnectControlV1,
     PeerHostCapability::FleetBotsV1,
+    PeerHostCapability::FleetPeerUpdateCheckV1,
     PeerHostCapability::CancelTool,
     PeerHostCapability::ToolCatalog,
     PeerHostCapability::WholeSessionCopyV1,

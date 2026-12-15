@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use openbitfun_core::service::fleet::FleetDigestProducer;
-use openbitfun_product_domains::fleet::FleetPeerUpdatePhase;
+use openbitfun_product_domains::fleet::{FleetPeerUpdateCheckResponse, FleetPeerUpdatePhase};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -83,7 +83,7 @@ async fn check_automatic_update(host: &NativeHost) -> Result<bool, String> {
     if !enabled {
         return Ok(false);
     }
-    discover_update().await?;
+    discover_controller_update().await?;
     let _ = host.emit("update://availability", Value::Null);
     Ok(true)
 }
@@ -263,6 +263,8 @@ struct CheckResponse {
     latest_version: Option<String>,
     release_notes: Option<String>,
     release_date: Option<String>,
+    #[serde(skip)]
+    package_unavailable: bool,
 }
 
 fn check_response(release: Option<&Release>) -> CheckResponse {
@@ -273,6 +275,7 @@ fn check_response(release: Option<&Release>) -> CheckResponse {
             latest_version: Some(release.version.to_string()),
             release_notes: release.notes.clone(),
             release_date: release.date.clone(),
+            package_unavailable: false,
         },
         _ => CheckResponse {
             update_available: false,
@@ -280,11 +283,49 @@ fn check_response(release: Option<&Release>) -> CheckResponse {
             latest_version: None,
             release_notes: None,
             release_date: None,
+            package_unavailable: release.is_some(),
         },
     }
 }
 
 static AVAILABLE_UPDATE: std::sync::Mutex<Option<CheckResponse>> = std::sync::Mutex::new(None);
+static CONTROLLER_CHECKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn refresh_peers_after_local_check(host: &Arc<openbitfun_obp::fleet::host::FleetHost>) {
+    if CONTROLLER_CHECKED.load(std::sync::atomic::Ordering::Relaxed) {
+        host.refresh_peer_updates();
+    }
+}
+
+async fn discover_controller_update() -> Result<CheckResponse, String> {
+    let response = discover_update().await?;
+    CONTROLLER_CHECKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(host) = crate::fleet::current() {
+        host.refresh_peer_updates();
+    }
+    Ok(response)
+}
+
+pub(crate) async fn check_peer_update(
+    host: &NativeHost,
+) -> Result<FleetPeerUpdateCheckResponse, String> {
+    if !local_update_supported() {
+        return Err(UNSUPPORTED_IN_PLACE_UPDATE.to_string());
+    }
+    if release_pubkey().is_none() {
+        return Err(NO_RELEASE_KEY.to_string());
+    }
+    let response = discover_update().await?;
+    let _ = host.emit("update://availability", Value::Null);
+    if response.package_unavailable {
+        return Err("The newer release has no in-app update package for this installation".into());
+    }
+    Ok(FleetPeerUpdateCheckResponse {
+        current_version: response.current_version,
+        latest_version: response.latest_version,
+    })
+}
 
 pub(crate) async fn publish_peer_update(digest: &FleetDigestProducer) {
     let version = AVAILABLE_UPDATE
@@ -410,7 +451,7 @@ pub(in crate::backend_protocol) fn check_for_updates(
         if release_pubkey().is_none() {
             return Err(NO_RELEASE_KEY.to_string());
         }
-        serde_json::to_value(discover_update().await?).map_err(|error| error.to_string())
+        serde_json::to_value(discover_controller_update().await?).map_err(|error| error.to_string())
     })
 }
 

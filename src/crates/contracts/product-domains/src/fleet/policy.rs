@@ -319,10 +319,41 @@ pub fn project_device(facts: &FleetDeviceFacts, partition: Option<&FleetDigest>)
             }),
         actions: FleetDeviceActions {
             create_workspace: create_workspace_gate(facts),
+            check_update: peer_update_check_gate(facts),
         },
         workspaces,
         sessions_truncated,
     }
+}
+
+/// A peer's own channel and installation determine the result of a check.
+pub fn peer_update_check_gate(facts: &FleetDeviceFacts) -> Option<FleetActionGate> {
+    use crate::remote_surface::PeerHostCapability;
+
+    if facts.is_client_device
+        || facts
+            .route
+            .as_ref()
+            .is_some_and(|route| route.kind == FleetRouteKind::Local)
+        || !matches!(facts.host_kind, FleetHostKind::Desktop | FleetHostKind::Cli)
+    {
+        return None;
+    }
+    let reason = if facts.state != FleetDeviceState::Online {
+        Some("device_offline")
+    } else if !facts
+        .host_capabilities
+        .iter()
+        .any(|capability| capability == PeerHostCapability::FleetPeerUpdateCheckV1.key())
+    {
+        Some("device_update_required")
+    } else {
+        None
+    };
+    Some(FleetActionGate {
+        allowed: reason.is_none(),
+        reason: reason.map(str::to_string),
+    })
 }
 
 /// Totals over projected devices.

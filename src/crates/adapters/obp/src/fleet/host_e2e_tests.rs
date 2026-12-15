@@ -215,6 +215,18 @@ impl FleetBackend for FakeOwner {
         })
     }
 
+    fn check_peer_update(&self) -> FleetFuture<'_, Result<FleetPeerUpdateCheckResponse, String>> {
+        Box::pin(async move {
+            self.backend
+                .hub
+                .publish("test://peer-update-checked", json!({}));
+            Ok(FleetPeerUpdateCheckResponse {
+                current_version: "2.0.0-beta.11".into(),
+                latest_version: Some("2.0.0-beta.12".into()),
+            })
+        })
+    }
+
     fn dispatch_local(
         &self,
         command: String,
@@ -431,6 +443,45 @@ async fn navigator_until(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fleet_check_update_probes_a_peer_after_it_comes_online_and_from_the_menu() {
+    let ports: Ports = Arc::default();
+    let a = host("check-a", "check-b", &ports).await;
+    a.fleet.refresh_peer_updates();
+    let b = host("check-b", "check-a", &ports).await;
+    let mut checked = b.hub.subscribe(Some(0));
+    let wait_for_check = |batch: crate::events::EventBatch| {
+        batch
+            .events
+            .iter()
+            .any(|event| event.event == "test://peer-update-checked")
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !wait_for_check(checked.next_batch(256).await) {}
+    })
+    .await
+    .expect("controller's check reached the peer that connected afterward");
+    let client = connect(
+        "check-client",
+        &a,
+        Some(json!({ "protocol": 1, "cursor": {} })),
+    )
+    .await;
+    let response = client
+        .call(
+            FLEET_CHECK_PEER_UPDATE,
+            json!({ "request": { "deviceId": "check-b" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response["latestVersion"], "2.0.0-beta.12");
+    assert_eq!(response["currentVersion"], "2.0.0-beta.11");
+    a.fleet.shutdown();
+    a.server.shutdown();
+    b.fleet.shutdown();
+    b.server.shutdown();
 }
 
 async fn read_until(
