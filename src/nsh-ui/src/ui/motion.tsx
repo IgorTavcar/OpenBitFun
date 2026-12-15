@@ -1203,25 +1203,53 @@ fn shade(uv: vec2f) -> vec4f {
   return vec4f(ink.rgb, ink.a * (0.72 + 0.28 * wave));
 }`;
 
+// Give a meaningful caption time to be read. Queue transitions and short-lived
+// returns to older parallel calls need to persist before replacing it.
+const ACTIVITY_READ_MS = 1400;
+const ACTIVITY_SETTLE_MS = 180;
+const ACTIVITY_TRANSIENT_MS = 1000;
+const ACTIVITY_INITIAL_GRACE_MS = 450;
+
+export interface ActivityCaption {
+  text: string;
+  /** A resumed goal is still running after a newer sibling finished.
+   * A continuation is the last known goal during an inter-round gap. */
+  kind: "active" | "resumed" | "continuation" | "fallback";
+}
+
 /** One stable line. Coalesce bursts into the latest caption, never a backlog. */
-export function ActivityFlowText(props: { text: () => string; style: StyleProp<TextStyle> }) {
-  const current = signal(untracked(props.text));
+export function ActivityFlowText(props: {
+  caption: () => ActivityCaption;
+  style: StyleProp<TextStyle>;
+}) {
+  const instant = computed(() => isHeadlessMotionSync() || lifecycle() === "background");
+  const animated = computed(() => !instant() && !motionReduced());
+  // The matrix spinner is visible immediately. Give the first streamed phrase
+  // a chance to arrive before mounting a generic label for a fraction of a second.
+  const first = untracked(props.caption);
+  const initial = !untracked(instant) && first.kind === "fallback" ? "" : first.text;
+  const current = signal(initial);
+  let displayedKind = first.kind;
   const outgoing = signal("");
   const progress = createAnimatedValue(1);
   const fadeOut = progress.interpolate({ inputRange: [0, 0.65], outputRange: [1, 0] });
   const riseOut = progress.interpolate({ inputRange: [0, 1], outputRange: [0, -space.xs] });
   const riseIn = progress.interpolate({ inputRange: [0, 1], outputRange: [space.xs, 0] });
-  const animated = computed(() => !isHeadlessMotionSync() && lifecycle() !== "background" && !motionReduced());
-  let lastChange = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let readableUntil = initial ? Date.now() + ACTIVITY_READ_MS : 0;
+  let pending: { caption: ActivityCaption; timer: ReturnType<typeof setTimeout> } | undefined;
   let disposed = false;
 
-  function swap() {
-    timer = undefined;
-    const next = untracked(props.text);
+  function swap({ text: next, kind }: ActivityCaption) {
+    pending = undefined;
     const previous = untracked(current);
-    if (next === previous) return;
-    lastChange = Date.now();
+    displayedKind = kind;
+    readableUntil = kind === "fallback" ? 0 : Date.now() + ACTIVITY_READ_MS;
+    if (!untracked(animated)) {
+      progress.set(1);
+      outgoing.set("");
+      current.set(next);
+      return;
+    }
     progress.set(0);
     outgoing.set(previous);
     current.set(next);
@@ -1232,24 +1260,30 @@ export function ActivityFlowText(props: { text: () => string; style: StyleProp<T
   }
 
   effect(() => {
-    const next = props.text();
-    if (timer !== undefined) clearTimeout(timer);
-    timer = undefined;
-    if (!animated()) {
-      progress.set(1);
-      outgoing.set("");
-      current.set(next);
-      return;
-    }
-    if (next === untracked(current)) return;
-    // Fast tool batches can produce multiple phases within a single frame.
-    const delay = lastChange + 600 - Date.now();
-    if (delay > 0) timer = setTimeout(swap, delay);
-    else swap();
+    const next = props.caption();
+    const immediate = instant();
+    // Further argument fragments or output for the same task must not reset
+    // the timer. Only a different candidate can replace a pending change.
+    if (!immediate && pending?.caption.text === next.text && pending.caption.kind === next.kind) return;
+    const continuingPending = pending?.caption.text === next.text;
+    if (pending) clearTimeout(pending.timer);
+    pending = undefined;
+    const previous = untracked(current);
+    if (next.text === previous) return;
+    // When the remaining task finishes, don't replay the already completed
+    // sibling just because it was listed last in the batch.
+    if (next.kind === "continuation" && displayedKind === "resumed" && !continuingPending) return;
+    const transient = next.kind === "fallback" || next.kind === "resumed";
+    const settle = transient ? ACTIVITY_TRANSIENT_MS : ACTIVITY_SETTLE_MS;
+    const delay = previous
+      ? Math.max(settle, readableUntil - Date.now())
+      : next.kind === "fallback" ? ACTIVITY_INITIAL_GRACE_MS : 0;
+    if (immediate || delay <= 0) swap(next);
+    else pending = { caption: next, timer: setTimeout(() => swap(next), delay) };
   });
   cleanup(() => {
     disposed = true;
-    if (timer !== undefined) clearTimeout(timer);
+    if (pending) clearTimeout(pending.timer);
     void progress.stop();
   });
 

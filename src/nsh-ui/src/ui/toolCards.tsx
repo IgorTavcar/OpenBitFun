@@ -62,12 +62,13 @@ import {
   stripVisualizeDirectives,
 } from "./markdown";
 import {
+  type ActivityCaption,
   ActiveFlowText,
+  ActivityFlowText,
   BrandSpinner,
   ElapsedDurationText,
   MOTION_DURATION,
   MorphSlot,
-  ActivityFlowText,
   SmoothDisclosure,
   pressTransition,
   rotatingChevronStyle,
@@ -1966,17 +1967,11 @@ function activityLine(value: string): string {
 
 function agentActivity(call: ToolCallView): string {
   if (call.name.startsWith("mcp__")) return "";
-  const label = call.pendingActivityLabel ?? inputRecord(call).activity_label;
+  const label = inputRecord(call).activity_label ?? call.streamedActivityLabel;
   return typeof label === "string" ? activityLine(label) : "";
 }
 
 function toolActivity(call: ToolCallView): string {
-  const status = stateLabel("running", call);
-  if (status) return status;
-  const label = agentActivity(call);
-  if (label) return label;
-  if (call.streamingParams) return tr("chat.activity.preparing");
-
   const kind = toolKindOf(call);
   const input = inputRecord(call);
   const verb = toolTitleOf(call, "running", kind);
@@ -2056,20 +2051,6 @@ function FoldedActivityCard(props: ExploreGroupProps) {
     const first = resolvedItems()[0];
     return first?.kind === "tool" ? first.call.startedAt : first?.startedAt;
   });
-  const activeTool = computed(() => {
-    const items = resolvedItems();
-    let queued: ToolCallView | undefined;
-    for (let i = items.length - 1; i >= 0; i--) {
-      const item = items[i]!;
-      if (item.kind !== "tool" || props.stateOf(item.call) !== "running") continue;
-      if (item.call.status === "queued" || item.call.status === "waiting") {
-        queued ??= item.call;
-        continue;
-      }
-      return item.call;
-    }
-    return queued;
-  });
   const hasLiveThinking = computed(() =>
     resolvedItems().some(item => item.kind === "thinking" && Boolean(item.live)),
   );
@@ -2077,23 +2058,47 @@ function FoldedActivityCard(props: ExploreGroupProps) {
     resolvedItems().some(item => item.kind === "tool" && props.stateOf(item.call) === "confirmation"),
   );
   const running = computed(() =>
-    !waitingApproval() && Boolean(activeTool() || hasLiveThinking() || props.awaitingNext),
+    !waitingApproval() && (props.awaitingNext || hasLiveThinking() ||
+      resolvedItems().some(item => item.kind === "tool" && props.stateOf(item.call) === "running")),
   );
-  const activity = computed(() => {
-    const call = activeTool();
-    if (call) {
-      // RunCode's nested dispatches share the outer program's stated purpose.
-      const parent = call.ptcParentId && props.calls?.find(item => item.id === call.ptcParentId);
-      return (parent && agentActivity(parent)) || toolActivity(call);
+  function goalOf(call: ToolCallView): string {
+    // RunCode's nested dispatches share the outer program's stated purpose.
+    const parent = call.ptcParentId && props.calls?.find(item => item.id === call.ptcParentId);
+    return (parent && agentActivity(parent)) || agentActivity(call);
+  }
+  const activity = computed<ActivityCaption>(() => {
+    const items = resolvedItems();
+    let pending: ToolCallView | undefined;
+    let finished: ToolCallView | undefined;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i]!;
+      if (item.kind !== "tool") continue;
+      const call = item.call;
+      if (props.stateOf(call) !== "running") {
+        finished ??= call;
+        continue;
+      }
+      // A caption belongs to the task, including while it queues. A partial
+      // call with no caption yet must not displace the preceding activity.
+      const goal = goalOf(call);
+      if (!goal && (call.streamingParams || call.status === "queued" || call.status === "waiting")) {
+        pending ??= call;
+        continue;
+      }
+      // A parallel sibling may finish first. Give the older call time to
+      // settle before showing it again, but still report a long-running one.
+      if (goal) return { text: goal, kind: finished ? "resumed" : "active" };
+      return { text: toolActivity(call), kind: finished ? "fallback" : "active" };
     }
-    // Keep the task the agent named while it works through the result. Never
-    // keep a fallback like "Reading foo.ts" once the read has actually ended.
-    const last = props.calls?.at(-1);
-    if (last && props.stateOf(last) === "completed") {
-      const goal = agentActivity(last);
-      if (goal) return goal;
+    if (finished && props.stateOf(finished) === "completed") {
+      const goal = goalOf(finished);
+      if (goal) return { text: goal, kind: "continuation" };
     }
-    return tr(hasLiveThinking() || !last ? "state.thinking" : "chat.activity.reviewing");
+    if (finished) {
+      return { text: tr(hasLiveThinking() ? "state.thinking" : "chat.activity.reviewing"), kind: "fallback" };
+    }
+    const status = pending && stateLabel("running", pending);
+    return { text: status || tr("state.thinking"), kind: "fallback" };
   });
 
   const counts = computed(() => activityCounts(resolvedItems()));
@@ -2284,7 +2289,7 @@ function FoldedActivityCard(props: ExploreGroupProps) {
           >
             <If when={running()} else={settledLabels()}>
               <ActivityFlowText
-                text={activity}
+                caption={activity}
                 style={{
                   fontSize: textSize(13),
                   lineHeight: textLineHeight(13, 18 / 13),

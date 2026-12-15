@@ -4335,13 +4335,21 @@ test("live actions replace the mixed counters and only use complete, top-level c
   await send("Started", "read-1", "Read", { file_path: "/repo/a.ts" });
   await app.waitFor(`${group} >> text:Reading a.ts`);
   const before = app.layout(group);
-  await send("Started", "grep-1", "Grep", { pattern: "foo", activity_label: "Finding callers" });
+  await send("EarlyDetected", "grep-1", "Grep");
+  await send("ParamsPartial", "grep-1", "Grep", '{"activity_label":"Finding');
+  expect(app.texts()).toContain("Reading a.ts");
+  await send("ParamsPartial", "grep-1", "Grep", ' callers", "pattern": "foo"}');
   await app.waitFor(`${group} >> text:Finding callers`);
+  for (const event of ["Queued", "Waiting", "Started"]) {
+    await send(event, "grep-1", "Grep");
+    expect(app.texts()).toContain("Finding callers");
+  }
   await send("Completed", "grep-1", "Grep");
   await app.waitFor(`${group} >> text:Reading a.ts`);
   await send("Completed", "read-1", "Read");
+  const beforePartial = app.texts();
   await send("ParamsPartial", "exec-1", "ExecCommand", '{"activity_label":"Checking');
-  await app.waitFor(`${group} >> text:Preparing the next step…`);
+  expect(app.texts()).toEqual(beforePartial);
   expect(app.texts()).not.toContain("Checking");
   await send("ParamsPartial", "exec-1", "ExecCommand", '  the\\nlogin flow", "cmd": "secret');
   await app.waitFor(`${group} >> text:Checking the login flow`);
@@ -4355,13 +4363,81 @@ test("live actions replace the mixed counters and only use complete, top-level c
   expect(app.layout(group)?.y).toBe(before?.y);
 
   await send("ParamsPartial", "write-1", "Write", '{"nested":{"activity_label":"Not a caption"}');
-  await app.waitFor(`${group} >> text:Preparing the next step…`);
+  expect(app.texts()).toContain("Checking the login flow");
   expect(app.texts().join("")).not.toContain("Not a caption");
   await send("ConfirmationNeeded", "write-1", "Write", { file_path: "/repo/b.ts" });
   await app.waitFor(`${group} >> text:Awaiting approval`);
   await send("Completed", "exec-1", "ExecCommand");
   await app.waitFor(`${group} >> text:Awaiting approval`);
   expect(app.texts()).not.toContain("Checking the login flow");
+});
+
+test("live captions skip transient updates and short returns to an older parallel command", async () => {
+  const sessionId = "session-activity-timing";
+  const backend = createBackend({
+    sessions: [{ sessionId, sessionName: "Timed activity", messageCount: 0, workspaceId: "workspace-1" }],
+  });
+  // The web host exercises the real caption timers, including with reduced motion.
+  const app = await open("../App.tsx", {
+    ...DESKTOP, platform: "web", reducedMotion: true, clock: {}, host: { handlers: backend.handlers },
+  });
+  await openSession(app, "Timed activity");
+  const turn = { sessionId, turnId: "turn-timing", roundId: "r1" };
+  backend.setRunningTurn(sessionId, turn.turnId);
+  await app.host.send("openbitfun.event", {
+    event: "agentic://dialog-turn-started", payload: { ...turn, userInput: "Summarize today's commits" },
+  });
+  const send = (event_type: string, tool_id: string, params?: unknown) =>
+    app.host.send("openbitfun.event", {
+      event: "agentic://tool-event",
+      payload: { ...turn, toolEvent: { event_type, tool_id, tool_name: "ExecCommand", params } },
+    });
+  const clock = app.clock!;
+  await send("EarlyDetected", "a");
+  await app.waitFor("label:explore-group-explore:tool:a");
+  clock.pause();
+  await clock.fastForward(150);
+  expect(app.texts()).not.toContain("Thinking…");
+  const first = "Reviewing today's commits";
+  const second = "Checking the branch";
+  await send("Started", "a", { activity_label: first });
+  expect(app.texts()).toContain(first);
+  await clock.fastForward(500);
+  await send("ParamsPartial", "b", '{"activity_label":"Checking the branch",');
+  await clock.fastForward(500);
+  expect(app.texts()).toContain(first);
+  await send("Queued", "b");
+  await clock.fastForward(600);
+  expect(app.texts()).toContain(second);
+  await send("Started", "b", { activity_label: second });
+  await clock.fastForward(1600);
+  await send("Completed", "b");
+  await clock.fastForward(700);
+  expect(app.texts()).toContain(second);
+  await send("Completed", "a");
+  await send("EarlyDetected", "c");
+  await clock.fastForward(1500);
+  expect(app.texts()).toContain(second);
+  await send("Started", "c", { activity_label: "Comparing file changes" });
+  await clock.fastForward(80);
+  await send("Started", "d", { activity_label: "Checking pull requests" });
+  expect(app.texts()).not.toContain("Comparing file changes");
+  await clock.fastForward(300);
+  expect(app.texts()).toContain("Checking pull requests");
+  await send("Completed", "d");
+  await clock.fastForward(1800);
+  // When a parallel task really does continue, its activity becomes relevant again.
+  expect(app.texts()).toContain("Comparing file changes");
+  await send("Completed", "c");
+  await clock.fastForward(2000);
+  expect(app.texts()).toContain("Comparing file changes");
+  expect(app.texts()).not.toContain("Checking pull requests");
+  await send("Started", "e", { activity_label: "Do not replay after approval" });
+  await send("ConfirmationNeeded", "e");
+  await clock.fastForward(2000);
+  expect(app.texts()).toContain("Awaiting approval");
+  expect(app.texts()).not.toContain("Do not replay after approval");
+  clock.resume();
 });
 
 test("remote activity stays in its own pane and fast updates settle on the latest goal", async () => {
