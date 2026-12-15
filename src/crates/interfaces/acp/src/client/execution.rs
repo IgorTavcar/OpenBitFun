@@ -37,7 +37,9 @@ fn attach_cursor(payload: &mut Value, cursor: AcpEventCursor) {
     payload["__openbitfunRuntimeEventCursor"] = cursor.cursor.into();
 }
 
-struct SubmissionReceipt {
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SubmissionReceipt {
     steered_turn: Option<String>,
     client: String,
     input_hash: [u8; 32],
@@ -122,6 +124,11 @@ pub(super) fn hash_receipt_text(value: &str) -> [u8; 32] {
     out
 }
 
+pub(super) struct SteeringCheckpoint {
+    pub path: std::path::PathBuf,
+    pub receipts: [(String, SubmissionReceipt); 2],
+}
+
 impl SubmissionReceipt {
     fn new(client: &str, input: &str, original_input: &str) -> Self {
         Self {
@@ -152,6 +159,7 @@ pub struct AcpExecutionSnapshot {
 }
 
 struct Execution {
+    storage: Option<std::path::PathBuf>,
     transcript: Option<DialogTurnData>,
     awaiting_history: bool,
     prompt_submitted: bool,
@@ -165,6 +173,23 @@ struct Execution {
     // remote session handle. Explicit session release drops both. A frontend
     // reload/retry must not submit an accepted prompt a second time.
     receipts: HashMap<String, SubmissionReceipt>,
+}
+
+impl Execution {
+    fn idle() -> Self {
+        Self {
+            storage: None,
+            transcript: None,
+            awaiting_history: false,
+            prompt_submitted: false,
+            steering_target: None,
+            turn_id: String::new(),
+            running: false,
+            cancelling: false,
+            pending_cancel: tokio::sync::watch::channel(false).0,
+            receipts: HashMap::new(),
+        }
+    }
 }
 
 struct State {
@@ -225,7 +250,7 @@ impl AcpExecutions {
         client: &str,
         input: &str,
         original_input: &str,
-        transcript: Option<(DialogTurnData, bool)>,
+        transcript: Option<(DialogTurnData, bool, std::path::PathBuf)>,
     ) -> Result<Option<Value>, String> {
         let fingerprint = SubmissionReceipt::new(client, input, original_input);
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -236,17 +261,7 @@ impl AcpExecutions {
         let execution = state
             .sessions
             .entry(session.into())
-            .or_insert_with(|| Execution {
-                transcript: None,
-                awaiting_history: false,
-                prompt_submitted: false,
-                steering_target: None,
-                turn_id: String::new(),
-                running: false,
-                cancelling: false,
-                pending_cancel: tokio::sync::watch::channel(false).0,
-                receipts: HashMap::new(),
-            });
+            .or_insert_with(Execution::idle);
         if let Some(accepted) = execution.receipts.get(turn) {
             return accepted
                 .matches(client, input, original_input)
@@ -255,8 +270,12 @@ impl AcpExecutions {
         if execution.running {
             return Err("ACP session is still executing its previous turn".into());
         }
-        execution.awaiting_history = transcript.as_ref().is_some_and(|(_, pending)| *pending);
-        let transcript = transcript.map(|(data, _)| data);
+        let (transcript, pending, storage) = match transcript {
+            Some((data, pending, path)) => (Some(data), pending, Some(path)),
+            None => (None, false, None),
+        };
+        execution.awaiting_history = pending;
+        execution.storage = storage;
         let turn_index = transcript
             .as_ref()
             .filter(|_| !execution.awaiting_history)
@@ -403,6 +422,22 @@ impl AcpExecutions {
         })
     }
 
+    pub(super) fn restore_receipts(
+        &self,
+        session: &str,
+        receipts: HashMap<String, SubmissionReceipt>,
+    ) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !receipts.is_empty() {
+            state
+                .sessions
+                .entry(session.into())
+                .or_insert_with(Execution::idle)
+                .receipts
+                .extend(receipts);
+        }
+    }
+
     pub(super) fn prior_steer(&self, session: &str, id: &str) -> Option<String> {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state
@@ -421,7 +456,13 @@ impl AcpExecutions {
         id: &str,
         content: &str,
         display: &str,
-    ) -> Result<openbitfun_events::AgenticFrontendEvent, String> {
+    ) -> Result<
+        (
+            openbitfun_events::AgenticFrontendEvent,
+            Option<SteeringCheckpoint>,
+        ),
+        String,
+    > {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let journal = state
             .journal
@@ -456,7 +497,16 @@ impl AcpExecutions {
         if let Some(cursor) = cursor {
             attach_cursor(&mut projected.payload, cursor);
         }
-        Ok(projected)
+        // Snapshot both fingerprints before releasing the table. The displayed
+        // transcript now includes the follow-up and cannot validate the parent.
+        let checkpoint = e.storage.as_ref().map(|path| SteeringCheckpoint {
+            path: path.clone(),
+            receipts: [
+                (turn.into(), e.receipts[turn].clone()),
+                (id.into(), e.receipts[id].clone()),
+            ],
+        });
+        Ok((projected, checkpoint))
     }
 
     pub(super) fn is_cancelling(&self, session: &str) -> bool {

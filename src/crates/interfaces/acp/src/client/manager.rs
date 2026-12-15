@@ -409,12 +409,20 @@ impl AcpClientService {
             self.recover_dialog_turn(path, session, &*journal)
                 .await
                 .map_err(|e| e.to_string())?;
+            // The first request after a restart may itself be a retry, including
+            // a steering id which never had an independent turn file.
+            if self
+                .executions
+                .already_admitted(session, turn, client, input, original_input)?
+            {
+                return Ok(None);
+            }
             if self.executions.is_running(session) {
                 return self
                     .executions
                     .admit(session, turn, client, input, original_input, None);
             }
-            let Some(data) = self
+            let Some((data, pending)) = self
                 .session_persistence
                 .prepare_dialog_turn(path, session, turn, client, input, original_input, metadata)
                 .await
@@ -422,7 +430,7 @@ impl AcpClientService {
             else {
                 return Ok(None);
             };
-            Some(data)
+            Some((data, pending, path.to_owned()))
         } else {
             None
         };
@@ -509,6 +517,17 @@ impl AcpClientService {
         let Some(record) = store.load_session_metadata(path, session).await? else {
             return Ok(());
         };
+        let cold = !self.executions.has_session(session);
+        if cold {
+            if let Some(receipts) = record
+                .custom_metadata
+                .as_ref()
+                .and_then(|m| m.get(super::session_persistence::STEERING_RECEIPTS_KEY))
+            {
+                self.executions
+                    .restore_receipts(session, serde_json::from_value(receipts.clone())?);
+            }
+        }
         if let Some(pending) = record
             .custom_metadata
             .as_ref()
@@ -561,7 +580,7 @@ impl AcpClientService {
         }
         if last.status != TurnStatus::InProgress {
             // A previous host may have exited between the history commit and the journal acknowledgement.
-            if !self.executions.has_session(session) {
+            if cold {
                 journal.checkpoint_saved(session);
             }
             return Ok(());

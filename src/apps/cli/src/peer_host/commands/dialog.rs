@@ -1067,6 +1067,11 @@ pub(crate) async fn submit_user_message(
             }
         });
         super::acp::start_acp_dialog_turn(state, &acp_request).await?;
+        if let Some(parent) = crate::get_acp_client_service()
+            .and_then(|service| service.steering_turn_id(&session_id, &turn_id))
+        {
+            return Ok(json!({"outcome":"steered","turnId":parent,"steeringId":turn_id}));
+        }
         return Ok(json!({
             "outcome": "started",
             "turnId": turn_id,

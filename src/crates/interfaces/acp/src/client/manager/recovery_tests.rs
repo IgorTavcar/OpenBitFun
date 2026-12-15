@@ -320,6 +320,124 @@ async fn live_steer_targets_the_running_prompt_once_and_stop_still_works() -> Op
 }
 
 #[tokio::test]
+async fn restart_recovers_steering_and_original_submission_receipts() -> OpenBitFunResult<()> {
+    use openbitfun_core::service::config::types::ChatInputSendDuringTurn::Immediate;
+    let mut session = TestSession::new().await?;
+    session.save_history(json!({})).await?;
+    let mut agent = session.connect(None).await;
+    session
+        .admit_with("turn", "expanded original", "original")
+        .await?;
+    let service = &session.service;
+    let (stream, ()) = tokio::join!(
+        session.stream("turn", "expanded original", None, |_| Ok(())),
+        async {
+            agent
+                .reply("session/new", json!({"result":{"sessionId":"remote"}}))
+                .await;
+            let prompt = agent.request().await;
+            assert_eq!(prompt["method"], "session/prompt");
+            service
+                .clients
+                .get(&session_client_connection_id("opencode", CHAT))
+                .unwrap()
+                .supports_steering
+                .store(true, Ordering::Release);
+            let (result, _) = tokio::join!(
+                service.steer_if_running(
+                    CHAT,
+                    "opencode",
+                    "s",
+                    "expanded follow-up",
+                    Some("follow-up"),
+                    Some(Immediate),
+                    false
+                ),
+                agent.reply(
+                    "_session/steering",
+                    json!({"result":{"outcome":"injected"}})
+                )
+            );
+            assert_eq!(result.unwrap().unwrap().0, "turn");
+            agent.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"remote","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer"}}}})).await;
+            agent
+                .send(json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}}))
+                .await;
+        }
+    );
+    stream?;
+    let mut payload = json!({"sessionId":CHAT,"turnId":"turn"});
+    service
+        .finish_dialog_turn(
+            CHAT,
+            Some(session.root.path()),
+            "agentic://dialog-turn-completed",
+            &mut payload,
+        )
+        .await?;
+    let stored = session
+        .storage
+        .load_dialog_turn(session.root.path(), CHAT, 0)
+        .await?
+        .unwrap();
+    assert_eq!(stored.user_message.content, "original\n\nfollow-up");
+    assert_eq!(
+        stored.user_message.metadata.unwrap()["acpSteeringIds"],
+        json!(["s"])
+    );
+
+    // The first request on a cold host goes through admission because there
+    // is no running execution yet. It must never allocate a new dialog turn.
+    session.restart()?;
+    assert!(session
+        .admit_with("s", "expanded follow-up", "follow-up")
+        .await?
+        .is_none());
+    assert_eq!(
+        session.service.steering_turn_id(CHAT, "s").as_deref(),
+        Some("turn")
+    );
+    assert_eq!(session.service.running_turn_id(CHAT), None);
+    assert!(session.admit("s", "different").await.is_err());
+
+    session.restart()?;
+    assert!(session
+        .admit_with("turn", "expanded original", "original")
+        .await?
+        .is_none());
+    assert!(session
+        .admit_with("turn", "changed", "original")
+        .await
+        .is_err());
+    assert!(session
+        .admit_with("turn", "expanded original", "changed")
+        .await
+        .is_err());
+    let (parent, event) = session
+        .service
+        .steer_if_running(
+            CHAT,
+            "opencode",
+            "s",
+            "expanded follow-up",
+            Some("follow-up"),
+            Some(Immediate),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent, "turn");
+    assert!(event.is_none());
+    assert!(session
+        .storage
+        .load_dialog_turn(session.root.path(), CHAT, 1)
+        .await?
+        .is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn delegation_credentials_are_fresh_on_new_resume_and_load() -> OpenBitFunResult<()> {
     use agent_client_protocol::schema::McpCapabilities;
 

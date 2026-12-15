@@ -21,6 +21,12 @@ struct SteeringResponse {
 }
 
 impl AcpClientService {
+    /// Cold-start admission may have restored this id after the initial live
+    /// steering check. Return the same outcome without publishing another event.
+    pub fn steering_turn_id(&self, session: &str, id: &str) -> Option<String> {
+        self.executions.prior_steer(session, id)
+    }
+
     /// None leaves idle sends and retries of ordinary prompts with normal admission.
     /// A replayed steer returns its original turn without publishing twice.
     pub async fn steer_if_running(
@@ -39,7 +45,7 @@ impl AcpClientService {
         let gate = self.turn_gate(session);
         let _write = gate.lock().await;
         let display = display.filter(|s| !s.trim().is_empty()).unwrap_or(text);
-        if let Some(turn) = self.executions.prior_steer(session, id) {
+        if let Some(turn) = self.steering_turn_id(session, id) {
             self.executions
                 .already_admitted(session, id, client, text, display)?;
             return Ok(Some((turn, None)));
@@ -95,9 +101,13 @@ impl AcpClientService {
         if response.outcome != "injected" {
             return Err("The ACP agent did not inject the message. Wait until the turn ends before sending again.".into());
         }
-        let projected = self
+        let (projected, checkpoint) = self
             .executions
             .record_steer(session, &turn, id, text, display)?;
+        if let Some(checkpoint) = checkpoint {
+            self.session_persistence.save_steering_receipts(session, checkpoint).await
+                .map_err(|error| format!("The ACP agent accepted the follow-up but its receipt could not be saved. Do not resend it. {error}"))?;
+        }
         Ok(Some((turn, Some(projected))))
     }
 }

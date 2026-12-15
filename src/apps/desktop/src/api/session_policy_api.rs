@@ -228,6 +228,7 @@ pub async fn submit_user_message(
             );
         }
         let turn_id = trimmed(request.turn_id).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let display_text = trimmed(request.display_text);
         if let Some(service) = app_state.acp_client_service.as_ref() {
             let has_context = !request.attachments.is_empty()
                 || request
@@ -240,7 +241,7 @@ pub async fn submit_user_message(
                     &client_id,
                     &turn_id,
                     &request.text,
-                    request.display_text.as_deref(),
+                    display_text.as_deref(),
                     request.send_during_turn,
                     has_context,
                 )
@@ -269,10 +270,10 @@ pub async fn submit_user_message(
             app_state.inner(),
             app_handle,
             crate::api::acp_client_api::StartAcpDialogTurnRequest {
-                session_id,
+                session_id: session_id.clone(),
                 client_id,
                 user_input: request.text,
-                original_user_input: trimmed(request.display_text),
+                original_user_input: display_text,
                 image_contexts,
                 user_message_metadata: request.user_message_metadata,
                 turn_id: turn_id.clone(),
@@ -284,11 +285,19 @@ pub async fn submit_user_message(
             },
         )
         .await?;
+        let parent = app_state
+            .acp_client_service
+            .as_ref()
+            .and_then(|service| service.steering_turn_id(&session_id, &turn_id));
         return Ok(SubmitUserMessageResponse {
-            outcome: "started",
-            turn_id,
+            outcome: if parent.is_some() {
+                "steered"
+            } else {
+                "started"
+            },
+            steering_id: parent.as_ref().map(|_| turn_id.clone()),
+            turn_id: parent.unwrap_or(turn_id),
             queue_item_id: None,
-            steering_id: None,
             forked_session_id: None,
             error: None,
         });

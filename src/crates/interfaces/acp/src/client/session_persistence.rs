@@ -23,6 +23,7 @@ pub(super) const CUSTOM_METADATA_PROVIDER_KEY: &str = SESSION_PROVIDER_METADATA_
 pub(super) const CUSTOM_METADATA_PROVIDER_VALUE: &str = SESSION_PROVIDER_ACP;
 pub(super) const CUSTOM_METADATA_CLIENT_ID_KEY: &str = "acpClientId";
 pub(super) const CUSTOM_METADATA_REMOTE_SESSION_ID_KEY: &str = "acpRemoteSessionId";
+pub(super) const STEERING_RECEIPTS_KEY: &str = "acpSteeringReceipts";
 const RESTORE_REQUIRED_KEY: &str = "acpRestoreRequired";
 pub(super) const PENDING_TURN_KEY: &str = "acpPendingTurn";
 const REPAIR_ATTEMPT_KEY: &str = "acpHistoryRepairAttempt";
@@ -309,6 +310,27 @@ impl AcpSessionPersistence {
         self.manager
             .delete_session(session_storage_path, openbitfun_session_id)
             .await
+    }
+
+    /// Only host-acknowledged submissions enter this session-scoped index.
+    /// Store fingerprints rather than a second copy of prompts or handoff context.
+    pub(super) async fn save_steering_receipts(
+        &self,
+        session: &str,
+        checkpoint: super::execution::SteeringCheckpoint,
+    ) -> OpenBitFunResult<()> {
+        self.update_binding(&checkpoint.path, session, true, |metadata| {
+            let receipts = custom_fields(metadata)
+                .entry(STEERING_RECEIPTS_KEY)
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| OpenBitFunError::validation("Invalid ACP steering receipt index"))?;
+            for (id, receipt) in checkpoint.receipts {
+                receipts.insert(id, serde_json::to_value(receipt)?);
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub(super) async fn prepare_dialog_turn(
