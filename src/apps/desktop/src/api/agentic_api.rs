@@ -5,7 +5,7 @@ use crate::host::State;
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -50,9 +50,8 @@ use openbitfun_core::agentic::tools::implementations::exec_command::{
     ReadBackgroundCommandOutputRequest as CoreReadBackgroundCommandOutputRequest,
     ReadBackgroundCommandOutputResponse,
 };
-use openbitfun_core::service::config::project_permission_store::{
-    deserialize_project_permission_config, project_permission_file_path,
-    project_permission_file_path_for_remote, ProjectPermissionConfig,
+pub use openbitfun_core::service::config::project_rules::{
+    self, ProjectPermissionRulesResponse, SaveProjectPermissionRulesRequest,
 };
 use openbitfun_core::service::session::{
     DialogTurnData, SessionContextUsage, SessionMemoryMode, SessionMetadata, SessionRelationship,
@@ -67,8 +66,9 @@ use openbitfun_core_types::{
     SessionExecutionTarget, SessionExecutionTargetKind, SessionExecutionTargetRequest,
     WorktreeError, WorktreeErrorCode,
 };
-use openbitfun_product_domains::tool_permissions::PermissionRule;
 use openbitfun_runtime_ports::{PermissionMode, PortErrorKind, SessionTurnWindowRequest};
+#[cfg(test)]
+use project_rules::validate_project_permission_rules;
 
 const SESSION_VIEW_TOOL_RESULT_TOTAL_CHAR_BUDGET: usize = 512 * 1024;
 const SESSION_VIEW_TOOL_RESULT_STRING_CHAR_LIMIT: usize = 16 * 1024;
@@ -1246,27 +1246,6 @@ pub struct PermissionAuditPage {
     pub total: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectPermissionRulesResponse {
-    pub rules: Vec<PermissionRule>,
-    pub revision: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveProjectPermissionRulesRequest {
-    pub workspace_id: String,
-    pub rules: Vec<PermissionRule>,
-    pub revision: String,
-}
-
-#[derive(Debug, Clone)]
-struct ProjectPermissionConfigTarget {
-    path: String,
-    remote_connection_id: Option<String>,
-}
-
 async fn permission_project_id_for_workspace(
     state: &AppState,
     workspace_id: &str,
@@ -1289,133 +1268,6 @@ async fn permission_project_id_for_workspace(
     .map_err(|error| error.to_string())
 }
 
-async fn project_permission_config_target_for_workspace(
-    state: &AppState,
-    workspace_id: &str,
-) -> Result<ProjectPermissionConfigTarget, String> {
-    let workspace = state
-        .workspace_service
-        .get_workspace(workspace_id)
-        .await
-        .ok_or_else(|| format!("Workspace not found: {workspace_id}"))?;
-
-    if workspace.workspace_kind == WorkspaceKind::Remote {
-        let remote_connection_id = workspace
-            .metadata
-            .get("connectionId")
-            .and_then(|value| value.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "Remote workspace is missing a connection ID: {}",
-                    workspace.id
-                )
-            })?
-            .to_string();
-        return Ok(ProjectPermissionConfigTarget {
-            path: project_permission_file_path_for_remote(&workspace.root_path.to_string_lossy()),
-            remote_connection_id: Some(remote_connection_id),
-        });
-    }
-
-    Ok(ProjectPermissionConfigTarget {
-        path: project_permission_file_path(&workspace.root_path)
-            .to_string_lossy()
-            .to_string(),
-        remote_connection_id: None,
-    })
-}
-
-async fn read_project_permission_config_content(
-    state: &AppState,
-    target: &ProjectPermissionConfigTarget,
-) -> Result<Option<String>, String> {
-    let Some(connection_id) = target.remote_connection_id.as_deref() else {
-        return match tokio::fs::read_to_string(&target.path).await {
-            Ok(content) => Ok(Some(content)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(format!(
-                "Failed to read project permission rules '{}': {error}",
-                target.path
-            )),
-        };
-    };
-
-    let remote_fs = state
-        .get_remote_file_service_async()
-        .await
-        .map_err(|error| format!("Remote file service is not available: {error}"))?;
-    let exists = remote_fs
-        .exists(connection_id, &target.path)
-        .await
-        .map_err(|error| format!("Failed to check remote project permission rules: {error}"))?;
-    if !exists {
-        return Ok(None);
-    }
-    let bytes = remote_fs
-        .read_file(connection_id, &target.path)
-        .await
-        .map_err(|error| format!("Failed to read remote project permission rules: {error}"))?;
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|error| format!("Project permission rules are not valid UTF-8: {error}"))
-}
-
-async fn write_project_permission_config_content(
-    state: &AppState,
-    target: &ProjectPermissionConfigTarget,
-    content: &str,
-) -> Result<(), String> {
-    let Some(connection_id) = target.remote_connection_id.as_deref() else {
-        let parent = Path::new(&target.path).parent().ok_or_else(|| {
-            format!(
-                "Project permission rules path has no parent directory: {}",
-                target.path
-            )
-        })?;
-        tokio::fs::create_dir_all(parent).await.map_err(|error| {
-            format!(
-                "Failed to create project permission rules directory '{}': {error}",
-                parent.display()
-            )
-        })?;
-        return tokio::fs::write(&target.path, content)
-            .await
-            .map_err(|error| {
-                format!(
-                    "Failed to write project permission rules '{}': {error}",
-                    target.path
-                )
-            });
-    };
-
-    let remote_fs = state
-        .get_remote_file_service_async()
-        .await
-        .map_err(|error| format!("Remote file service is not available: {error}"))?;
-    let parent = target
-        .path
-        .rsplit_once('/')
-        .map(|(parent, _)| parent)
-        .ok_or_else(|| {
-            format!(
-                "Remote project permission rules path has no parent directory: {}",
-                target.path
-            )
-        })?;
-    remote_fs
-        .create_dir_all(connection_id, parent)
-        .await
-        .map_err(|error| {
-            format!("Failed to create remote project permission rules directory: {error}")
-        })?;
-    remote_fs
-        .write_file(connection_id, &target.path, content.as_bytes())
-        .await
-        .map_err(|error| format!("Failed to write remote project permission rules: {error}"))
-}
-
 fn project_permission_rules_revision(content: Option<&str>) -> String {
     let mut hasher = Sha1::new();
     match content {
@@ -1428,35 +1280,17 @@ fn project_permission_rules_revision(content: Option<&str>) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn validate_project_permission_rules(rules: &[PermissionRule]) -> Result<(), String> {
-    if rules
-        .iter()
-        .any(|rule| rule.action.trim().is_empty() || rule.resource.trim().is_empty())
-    {
-        return Err("Project permission rule action and resource must be non-empty".to_string());
-    }
-    Ok(())
-}
-
 // @backend-command
 pub async fn get_project_permission_rules(
     state: State<'_, AppState>,
     request: PermissionProjectRequest,
 ) -> Result<ProjectPermissionRulesResponse, String> {
-    let target =
-        project_permission_config_target_for_workspace(&state, &request.workspace_id).await?;
-    let content = read_project_permission_config_content(&state, &target).await?;
-    let rules = content
-        .as_deref()
-        .map(deserialize_project_permission_config)
-        .transpose()
-        .map_err(|error| error.to_string())?
-        .unwrap_or_default()
-        .rules;
-    Ok(ProjectPermissionRulesResponse {
-        rules,
-        revision: project_permission_rules_revision(content.as_deref()),
-    })
+    project_rules::get_project_permission_rules(
+        &state.workspace_service,
+        project_permission_rules_revision,
+        &request.workspace_id,
+    )
+    .await
 }
 
 // @backend-command
@@ -1464,31 +1298,12 @@ pub async fn save_project_permission_rules(
     state: State<'_, AppState>,
     request: SaveProjectPermissionRulesRequest,
 ) -> Result<ProjectPermissionRulesResponse, String> {
-    validate_project_permission_rules(&request.rules)?;
-
-    let target =
-        project_permission_config_target_for_workspace(&state, &request.workspace_id).await?;
-    let current_content = read_project_permission_config_content(&state, &target).await?;
-    let current_revision = project_permission_rules_revision(current_content.as_deref());
-    if request.revision != current_revision {
-        return Err(
-            "Project permission rules changed outside OpenBitFun. Reload before saving."
-                .to_string(),
-        );
-    }
-
-    let content = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&ProjectPermissionConfig {
-            rules: request.rules.clone(),
-        })
-        .map_err(|error| format!("Failed to serialize project permission rules: {error}"))?
-    );
-    write_project_permission_config_content(&state, &target, &content).await?;
-    Ok(ProjectPermissionRulesResponse {
-        rules: request.rules,
-        revision: project_permission_rules_revision(Some(&content)),
-    })
+    project_rules::save_project_permission_rules(
+        &state.workspace_service,
+        project_permission_rules_revision,
+        request,
+    )
+    .await
 }
 
 // @backend-command

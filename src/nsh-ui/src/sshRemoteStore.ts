@@ -2324,9 +2324,8 @@ export async function openRemoteWorkspace(
         remotePath: normalizedPath,
       }, route);
     } catch (remoteErr) {
-      // A CLI peer implements `open_remote_workspace` (`HANDLED`) without
-      // `remote_open_workspace` (`CLI_NOT_IMPLEMENTED`); only fall through when
-      // `open_remote_workspace` already registered the record.
+      // Older CLI hosts could register the workspace without exposing the
+      // separate activation command. Only tolerate that gap after registration.
       if (!openedRecord || !isCommandUnavailable(remoteErr, "remote_open_workspace", legacyMissingCommand)) {
         throw remoteErr;
       }

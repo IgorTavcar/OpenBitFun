@@ -53,7 +53,7 @@ struct BtwAskStreamRequest {
     initial_model_target: Option<openbitfun_runtime_ports::AgentSessionModelTargetSelection>,
 }
 
-fn side_questions() -> &'static Arc<SideQuestionRuntime> {
+pub(super) fn side_questions() -> &'static Arc<SideQuestionRuntime> {
     static RUNTIME: OnceLock<Arc<SideQuestionRuntime>> = OnceLock::new();
     RUNTIME.get_or_init(|| Arc::new(SideQuestionRuntime::new()))
 }

@@ -1,7 +1,7 @@
 //! Shared Peer Host service handles and bounded Peer-owned turn state.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -893,6 +893,14 @@ fn prune_idle_tree(inner: &mut PeerTurnTrackerInner, key: &PeerTurnKey) {
     remove_tracked_turns(inner, &tree);
 }
 
+/// Per-host counters shared by every connection and retained across controller reconnects.
+#[derive(Default)]
+pub(crate) struct PeerStatistics {
+    pub(crate) sessions_created: AtomicU64,
+    pub(crate) messages_processed: AtomicU64,
+    pub(crate) tools_executed: AtomicU64,
+}
+
 #[derive(Clone)]
 pub(crate) struct PeerHostState {
     pub(crate) agent_runtime: AgentRuntime,
@@ -909,6 +917,7 @@ pub(crate) struct PeerHostState {
     pub(crate) active_searches: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub(crate) token_usage_service: Arc<TokenUsageService>,
     pub(crate) start_time: Instant,
+    pub(crate) statistics: Arc<PeerStatistics>,
 }
 
 impl PeerHostState {

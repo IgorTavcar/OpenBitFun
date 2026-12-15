@@ -14,6 +14,8 @@ pub mod model_pool_store;
 pub mod model_projection;
 pub mod normalization;
 pub mod project_permission_store;
+#[cfg(all(feature = "ssh-remote", feature = "agent-runtime"))]
+pub mod project_rules;
 pub mod providers;
 pub mod service;
 pub mod types;

@@ -14,3 +14,10 @@ pub use openbitfun_services_integrations::git::compound;
 #[cfg(feature = "file-watch")]
 pub use openbitfun_services_integrations::git::status_watch;
 pub use openbitfun_services_integrations::git::trust;
+
+#[cfg(all(
+    feature = "file-watch",
+    feature = "ssh-remote",
+    feature = "agent-runtime"
+))]
+pub mod operations;

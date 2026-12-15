@@ -27,6 +27,8 @@ pub(crate) mod persistence;
 pub mod provider;
 #[cfg(feature = "workspace-runtime")]
 pub mod service;
+#[cfg(feature = "workspace-runtime")]
+pub mod terminal_target;
 pub(crate) mod types;
 #[cfg(feature = "git")]
 pub mod worktree_topology;

@@ -412,6 +412,13 @@ accepting remote control, or `openbitfun daemon remote-control on` to allow it
 again. The setting is shared with Desktop and persists across restarts. An
 offline device can still control online devices on the same account.
 
+From a controller, select this device before creating an SSH connection.
+The daemon tests and saves the profile, reads the private key and opens the
+workspace on this device. For example, `~/.ssh/id_ed25519` refers to the
+daemon user's home. Forwarded ports listen on the daemon host. If a running
+host reports that `ssh_connect` is unsupported, upgrade and restart the CLI
+on that host, then reconnect the controller.
+
 Linux uses a systemd user service and macOS uses a LaunchAgent. Windows does not
 currently install an auto-start service; use `openbitfun daemon run` under a
 supervisor instead. Run `openbitfun daemon --help` for lifecycle commands and

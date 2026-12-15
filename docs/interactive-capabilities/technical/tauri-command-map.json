@@ -4841,7 +4841,7 @@
       "visibility": "documented",
       "rustPath": "git_add_files",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_add_files( state: State<'_, AppState>, mut request: GitAddFilesRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_add_files( state: State<'_, AppState>, request: GitAddFilesRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -4857,7 +4857,7 @@
       "visibility": "documented",
       "rustPath": "git_add_worktree",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_add_worktree( state: State<'_, AppState>, mut request: GitAddWorktreeRequest, ) -> Result<openbitfun_core::service::git::GitWorktreeInfo, String>",
+      "signature": "fn git_add_worktree( state: State<'_, AppState>, request: GitAddWorktreeRequest, ) -> Result<openbitfun_core::service::git::GitWorktreeInfo, String>",
       "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
@@ -4873,7 +4873,7 @@
       "visibility": "documented",
       "rustPath": "git_checkout_branch",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_checkout_branch( state: State<'_, AppState>, mut request: GitCheckoutBranchRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_checkout_branch( state: State<'_, AppState>, request: GitCheckoutBranchRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -4889,7 +4889,7 @@
       "visibility": "documented",
       "rustPath": "git_cherry_pick",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_cherry_pick( state: State<'_, AppState>, mut request: GitCherryPickRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_cherry_pick( state: State<'_, AppState>, request: GitCherryPickRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -4905,7 +4905,7 @@
       "visibility": "documented",
       "rustPath": "git_cherry_pick_abort",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_cherry_pick_abort( state: State<'_, AppState>, mut request: GitRepositoryRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_cherry_pick_abort( state: State<'_, AppState>, request: GitRepositoryRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -4921,7 +4921,7 @@
       "visibility": "documented",
       "rustPath": "git_cherry_pick_continue",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_cherry_pick_continue( state: State<'_, AppState>, mut request: GitRepositoryRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_cherry_pick_continue( state: State<'_, AppState>, request: GitRepositoryRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -4937,7 +4937,7 @@
       "visibility": "documented",
       "rustPath": "git_commit",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_commit( state: State<'_, AppState>, mut request: GitCommitRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_commit( state: State<'_, AppState>, request: GitCommitRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -4953,7 +4953,7 @@
       "visibility": "documented",
       "rustPath": "git_commit_and_checkout",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_commit_and_checkout( state: State<'_, AppState>, mut request: GitCommitAndCheckoutRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_commit_and_checkout( state: State<'_, AppState>, request: GitCommitAndCheckoutRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -4969,7 +4969,7 @@
       "visibility": "documented",
       "rustPath": "git_create_branch",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_create_branch( state: State<'_, AppState>, mut request: GitCreateBranchRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_create_branch( state: State<'_, AppState>, request: GitCreateBranchRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -4985,7 +4985,7 @@
       "visibility": "documented",
       "rustPath": "git_delete_branch",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_delete_branch( state: State<'_, AppState>, mut request: GitDeleteBranchRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_delete_branch( state: State<'_, AppState>, request: GitDeleteBranchRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5001,7 +5001,7 @@
       "visibility": "documented",
       "rustPath": "git_discard_files",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_discard_files( state: State<'_, AppState>, mut request: GitDiscardFilesRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_discard_files( state: State<'_, AppState>, request: GitDiscardFilesRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5017,7 +5017,7 @@
       "visibility": "documented",
       "rustPath": "git_get_branches",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_get_branches( state: State<'_, AppState>, mut request: GitBranchesRequest, ) -> Result<Vec<GitBranch>, String>",
+      "signature": "fn git_get_branches( state: State<'_, AppState>, request: GitWorkspaceBranchesRequest, ) -> Result<Vec<GitBranch>, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5033,7 +5033,7 @@
       "visibility": "documented",
       "rustPath": "git_get_changed_files",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_get_changed_files( state: State<'_, AppState>, mut request: GitChangedFilesRequest, ) -> Result<Vec<GitChangedFile>, String>",
+      "signature": "fn git_get_changed_files( state: State<'_, AppState>, request: GitChangedFilesRequest, ) -> Result<Vec<GitChangedFile>, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5049,7 +5049,7 @@
       "visibility": "documented",
       "rustPath": "git_get_commits",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_get_commits( state: State<'_, AppState>, mut request: GitCommitsRequest, ) -> Result<Vec<GitCommit>, String>",
+      "signature": "fn git_get_commits( state: State<'_, AppState>, request: GitCommitsRequest, ) -> Result<Vec<GitCommit>, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5065,7 +5065,7 @@
       "visibility": "documented",
       "rustPath": "git_get_diff",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_get_diff( state: State<'_, AppState>, mut request: GitDiffRequest, ) -> Result<String, String>",
+      "signature": "fn git_get_diff( state: State<'_, AppState>, request: GitDiffRequest, ) -> Result<String, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5081,7 +5081,7 @@
       "visibility": "documented",
       "rustPath": "git_get_enhanced_branches",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_get_enhanced_branches( state: State<'_, AppState>, mut request: GitBranchesRequest, ) -> Result<Vec<GitBranch>, String>",
+      "signature": "fn git_get_enhanced_branches( state: State<'_, AppState>, request: GitWorkspaceBranchesRequest, ) -> Result<Vec<GitBranch>, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5097,7 +5097,7 @@
       "visibility": "documented",
       "rustPath": "git_get_file_content",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_get_file_content( state: State<'_, AppState>, mut request: GitGetFileContentRequest, ) -> Result<String, String>",
+      "signature": "fn git_get_file_content( state: State<'_, AppState>, request: GitGetFileContentRequest, ) -> Result<String, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5113,7 +5113,7 @@
       "visibility": "documented",
       "rustPath": "git_get_graph",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_get_graph( _state: State<'_, AppState>, repository_path: Option<String>, mut workspace_id: Option<String>, max_count: Option<usize>, branch_name: Option<String>, ) -> Result<openbitfun_core::service::git::GitGraph, String>",
+      "signature": "fn git_get_graph( state: State<'_, AppState>, repository_path: Option<String>, workspace_id: Option<String>, max_count: Option<usize>, branch_name: Option<String>, ) -> Result<openbitfun_core::service::git::GitGraph, String>",
       "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
@@ -5131,7 +5131,7 @@
       "visibility": "documented",
       "rustPath": "git_get_repository",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_get_repository( state: State<'_, AppState>, mut request: GitRepositoryRequest, ) -> Result<GitRepository, String>",
+      "signature": "fn git_get_repository( state: State<'_, AppState>, request: GitRepositoryRequest, ) -> Result<GitRepository, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5147,7 +5147,7 @@
       "visibility": "documented",
       "rustPath": "git_get_repository_basic",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_get_repository_basic( state: State<'_, AppState>, startup_trace: State<'_, DesktopStartupTrace>, mut request: GitRepositoryRequest, ) -> Result<GitRepository, String>",
+      "signature": "fn git_get_repository_basic( state: State<'_, AppState>, startup_trace: State<'_, DesktopStartupTrace>, request: GitRepositoryRequest, ) -> Result<GitRepository, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5163,7 +5163,7 @@
       "visibility": "documented",
       "rustPath": "git_get_repository_trust",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_get_repository_trust( state: State<'_, AppState>, mut request: GitRepositoryRequest, ) -> Result<GitTrustReport, String>",
+      "signature": "fn git_get_repository_trust( state: State<'_, AppState>, request: GitRepositoryRequest, ) -> Result<GitTrustReport, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5181,7 +5181,7 @@
       "visibility": "documented",
       "rustPath": "git_get_status",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_get_status( state: State<'_, AppState>, mut request: GitRepositoryRequest, ) -> Result<GitStatus, String>",
+      "signature": "fn git_get_status( state: State<'_, AppState>, request: GitRepositoryRequest, ) -> Result<GitStatus, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5213,7 +5213,7 @@
       "visibility": "documented",
       "rustPath": "git_is_repository",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_is_repository( state: State<'_, AppState>, startup_trace: State<'_, DesktopStartupTrace>, mut request: GitRepositoryRequest, ) -> Result<bool, String>",
+      "signature": "fn git_is_repository( state: State<'_, AppState>, startup_trace: State<'_, DesktopStartupTrace>, request: GitRepositoryRequest, ) -> Result<bool, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5231,7 +5231,7 @@
       "visibility": "documented",
       "rustPath": "git_list_worktrees",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_list_worktrees( state: State<'_, AppState>, mut request: GitRepositoryRequest, ) -> Result<Vec<openbitfun_core::service::git::GitWorktreeInfo>, String>",
+      "signature": "fn git_list_worktrees( state: State<'_, AppState>, request: GitRepositoryRequest, ) -> Result<Vec<openbitfun_core::service::git::GitWorktreeInfo>, String>",
       "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
@@ -5247,7 +5247,7 @@
       "visibility": "documented",
       "rustPath": "git_pull",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_pull( state: State<'_, AppState>, mut request: GitPullRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_pull( state: State<'_, AppState>, request: GitPullRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5263,7 +5263,7 @@
       "visibility": "documented",
       "rustPath": "git_push",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_push( state: State<'_, AppState>, mut request: GitPushRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_push( state: State<'_, AppState>, request: GitPushRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5281,7 +5281,7 @@
       "visibility": "documented",
       "rustPath": "git_remove_worktree",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_remove_worktree( state: State<'_, AppState>, mut request: GitRemoveWorktreeRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_remove_worktree( state: State<'_, AppState>, request: GitRemoveWorktreeRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
@@ -5297,7 +5297,7 @@
       "visibility": "documented",
       "rustPath": "git_reset_files",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_reset_files( state: State<'_, AppState>, mut request: GitResetFilesRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_reset_files( state: State<'_, AppState>, request: GitResetFilesRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5313,7 +5313,7 @@
       "visibility": "documented",
       "rustPath": "git_reset_to_commit",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_reset_to_commit( state: State<'_, AppState>, mut request: GitResetToCommitRequest, ) -> Result<GitOperationResult, String>",
+      "signature": "fn git_reset_to_commit( state: State<'_, AppState>, request: GitResetToCommitRequest, ) -> Result<GitOperationResult, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5329,7 +5329,7 @@
       "visibility": "documented",
       "rustPath": "git_resolve_revision",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_resolve_revision( state: State<'_, AppState>, mut request: GitResolveRevisionRequest, ) -> Result<String, String>",
+      "signature": "fn git_resolve_revision( state: State<'_, AppState>, request: GitResolveRevisionRequest, ) -> Result<String, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5345,7 +5345,7 @@
       "visibility": "documented",
       "rustPath": "git_trust_repository",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_trust_repository( state: State<'_, AppState>, mut request: GitRepositoryRequest, ) -> Result<GitTrustOutcome, String>",
+      "signature": "fn git_trust_repository( state: State<'_, AppState>, request: GitRepositoryRequest, ) -> Result<GitTrustOutcome, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5361,7 +5361,7 @@
       "visibility": "documented",
       "rustPath": "git_unwatch_status",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_unwatch_status(mut request: GitWatchStatusRequest) -> Result<bool, String>",
+      "signature": "fn git_unwatch_status(request: GitWatchStatusRequest) -> Result<bool, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -5377,7 +5377,7 @@
       "visibility": "documented",
       "rustPath": "git_watch_status",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_watch_status( state: State<'_, AppState>, mut request: GitWatchStatusRequest, ) -> Result<GitStatusWatchSnapshot, String>",
+      "signature": "fn git_watch_status( state: State<'_, AppState>, request: GitWatchStatusRequest, ) -> Result<GitStatusWatchSnapshot, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
@@ -10284,7 +10284,7 @@
       "visibility": "documented",
       "rustPath": "api::ssh_api::ssh_connect",
       "sourceFile": "src/apps/desktop/src/api/ssh_api.rs",
-      "signature": "fn ssh_connect( app: HostHandle, state: State<'_, AppState>, mut config: SSHConnectionConfig, ) -> Result<SSHConnectionResult, String>",
+      "signature": "fn ssh_connect( app: HostHandle, state: State<'_, AppState>, config: SSHConnectionConfig, ) -> Result<SSHConnectionResult, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {

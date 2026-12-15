@@ -77,6 +77,31 @@ pub(crate) async fn get_runtime_capabilities() -> Result<Value, String> {
     serde_json::to_value(manager.get_capabilities()).map_err(|error| error.to_string())
 }
 
+pub(super) fn statistics(state: &PeerHostState) -> Value {
+    use std::sync::atomic::Ordering::Relaxed;
+    json!({
+        "sessions_created": state.statistics.sessions_created.load(Relaxed),
+        "messages_processed": state.statistics.messages_processed.load(Relaxed),
+        "tools_executed": state.statistics.tools_executed.load(Relaxed),
+        "uptime_seconds": state.start_time.elapsed().as_secs(),
+    })
+}
+
+pub(super) async fn app_state(state: &PeerHostState) -> Result<Value, String> {
+    let mut response = statistics(state);
+    let health = get_health_status(state).await?;
+    response["status"] = json!(if health["status"] == "healthy" {
+        "Running"
+    } else {
+        "Error"
+    });
+    response["message"] = health["message"].clone();
+    response["services"] = health["services"].clone();
+    let registry = openbitfun_core::agentic::tools::registry::get_global_tool_registry();
+    response["tool_count"] = json!(registry.read().await.get_all_tools().len());
+    Ok(response)
+}
+
 pub(crate) async fn get_health_status(state: &PeerHostState) -> Result<Value, String> {
     let mut services = std::collections::HashMap::new();
     services.insert(

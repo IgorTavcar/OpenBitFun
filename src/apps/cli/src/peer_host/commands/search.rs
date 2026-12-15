@@ -3,9 +3,19 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use openbitfun_core::infrastructure::{FileSearchOutcome, FileSearchResult, SearchMatchType};
+use openbitfun_core::infrastructure::{
+    BatchedFileSearchProgressSink, FileSearchOutcome, FileSearchProgressSink,
+};
 use openbitfun_core::service::filesystem::FileSearchOptions;
+use openbitfun_core::service::remote_ssh::{
+    search_remote_file_names, workspace_state::ensure_saved_connection_services,
+    RemoteFileNameSearch,
+};
 use openbitfun_core::service::search::{
+    progress::{
+        count_search_result_groups, group_search_results, serialize_search_result_groups,
+        serialize_search_results,
+    },
     remote_workspace_search_service_for_workspace, search_remote_workspace_contents,
     workspace_search_feature_enabled, ContentSearchOutputMode, ContentSearchRequest,
     ContentSearchResult, RemoteContentSearch, WorkspaceSearchBackend, WorkspaceSearchRepoPhase,
@@ -61,50 +71,6 @@ struct SearchFilesRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SearchFilenamesRequest {
-    #[serde(default)]
-    workspace_id: Option<String>,
-    #[serde(default)]
-    root_path: String,
-    pattern: String,
-    #[serde(default)]
-    remote_connection_id: Option<String>,
-    #[serde(default)]
-    search_id: Option<String>,
-    #[serde(default)]
-    case_sensitive: bool,
-    #[serde(default)]
-    use_regex: bool,
-    #[serde(default)]
-    whole_word: bool,
-    #[serde(default)]
-    max_results: Option<usize>,
-    #[serde(default = "default_include_directories")]
-    include_directories: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SearchFileContentsRequest {
-    #[serde(default)]
-    workspace_id: Option<String>,
-    #[serde(default)]
-    root_path: String,
-    pattern: String,
-    #[serde(default)]
-    search_id: Option<String>,
-    #[serde(default)]
-    case_sensitive: bool,
-    #[serde(default)]
-    use_regex: bool,
-    #[serde(default)]
-    whole_word: bool,
-    #[serde(default)]
-    max_results: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct CancelSearchRequest {
     search_id: String,
 }
@@ -142,27 +108,6 @@ struct SearchCommandResponse {
     search_metadata: Option<SearchMetadataResponse>,
 }
 
-fn serialize_search_result(result: &FileSearchResult) -> Value {
-    json!({
-        "path": result.path,
-        "name": result.name,
-        "isDirectory": result.is_directory,
-        "matchType": match result.match_type {
-            SearchMatchType::FileName => "fileName",
-            SearchMatchType::Content => "content",
-        },
-        "lineNumber": result.line_number,
-        "matchedContent": result.matched_content,
-        "previewBefore": result.preview_before,
-        "previewInside": result.preview_inside,
-        "previewAfter": result.preview_after,
-    })
-}
-
-fn serialize_search_results(results: Vec<FileSearchResult>) -> Vec<Value> {
-    results.iter().map(serialize_search_result).collect()
-}
-
 fn serialize_search_response(
     outcome: FileSearchOutcome,
     limit: usize,
@@ -191,35 +136,40 @@ fn search_metadata_from_content_result(result: &ContentSearchResult) -> SearchMe
     }
 }
 
-fn register_search(state: &PeerHostState, search_id: Option<&str>) -> Option<Arc<AtomicBool>> {
-    let id = search_id.map(str::trim).filter(|id| !id.is_empty())?;
-    let flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut searches) = state.active_searches.lock() {
-        searches.insert(id.to_string(), flag.clone());
-    }
-    Some(flag)
+type ActiveSearches = Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>;
+
+// A replacement request with the same id must stay cancellable after the old task exits.
+struct SearchRegistration {
+    searches: ActiveSearches,
+    id: String,
+    flag: Arc<AtomicBool>,
 }
 
-fn unregister_search(state: &PeerHostState, search_id: Option<&str>) {
-    let Some(id) = search_id.map(str::trim).filter(|id| !id.is_empty()) else {
-        return;
-    };
-    if let Ok(mut searches) = state.active_searches.lock() {
-        searches.remove(id);
+impl SearchRegistration {
+    fn new(active: &ActiveSearches, id: String) -> Self {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut searches = active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = searches.insert(id.to_string(), flag.clone()) {
+            previous.store(true, Ordering::Relaxed);
+        }
+        Self {
+            searches: active.clone(),
+            id,
+            flag,
+        }
     }
 }
 
-fn require_local_search_workspace(
-    workspace: WorkspaceInfo,
-    command: &str,
-) -> Result<WorkspaceInfo, String> {
-    if workspace.workspace_kind == WorkspaceKind::Remote {
-        return Err(format!(
-            "{command} cannot search remote workspace path '{}': CLI peer search only serves local workspaces; local filesystem fallback was not attempted",
-            workspace.root_path.to_string_lossy()
-        ));
+impl Drop for SearchRegistration {
+    fn drop(&mut self) {
+        let mut searches = self.searches.lock().unwrap_or_else(|e| e.into_inner());
+        if searches
+            .get(&self.id)
+            .is_some_and(|f| Arc::ptr_eq(f, &self.flag))
+        {
+            searches.remove(&self.id);
+        }
     }
-    Ok(workspace)
 }
 
 async fn resolve_search_workspace_in(
@@ -243,23 +193,6 @@ async fn resolve_search_workspace_in(
             })?
     };
     Ok(workspace)
-}
-
-async fn resolve_local_search_workspace(
-    state: &PeerHostState,
-    command: &str,
-    workspace_id: Option<&str>,
-    legacy_root: &str,
-    legacy_connection: Option<&str>,
-) -> Result<WorkspaceInfo, String> {
-    let workspace = resolve_search_workspace_in(
-        &state.workspace_service,
-        workspace_id,
-        legacy_root,
-        legacy_connection,
-    )
-    .await?;
-    require_local_search_workspace(workspace, command)
 }
 
 fn repo_status_error_message(error: impl std::fmt::Display) -> String {
@@ -331,207 +264,247 @@ async fn try_workspace_content_search(
     }
 }
 
-pub(crate) async fn search_files(state: &PeerHostState, args: &Value) -> Result<Value, String> {
-    let request: SearchFilesRequest = serde_json::from_value(request_value(args).clone())
-        .map_err(|error| format!("Invalid search_files request: {error}"))?;
-    let workspace = resolve_local_search_workspace(
-        state,
-        "search_files",
-        request.workspace_id.as_deref(),
-        &request.root_path,
-        request.remote_connection_id.as_deref(),
-    )
-    .await?;
-    let root_path = workspace.root_path.to_string_lossy().into_owned();
-    let search_id = request.search_id.clone();
-    let cancel_flag = register_search(state, search_id.as_deref());
-    let max_results = resolve_search_limit(
-        request.max_results,
-        if request.search_content {
-            DEFAULT_CONTENT_SEARCH_RESULTS
-        } else {
-            DEFAULT_FILENAME_SEARCH_RESULTS
-        },
-    );
-    let options = FileSearchOptions {
-        include_content: request.search_content,
-        case_sensitive: request.case_sensitive,
-        use_regex: request.use_regex,
-        whole_word: request.whole_word,
-        max_results: Some(max_results),
-        file_extensions: None,
-        include_directories: request.include_directories,
-    };
+struct Search {
+    request: SearchFilesRequest,
+    root: String,
+    connection_id: Option<String>,
+    registration: SearchRegistration,
+    limit: usize,
+}
 
-    let result = if request.search_content {
-        let filename_outcome = state
-            .filesystem_service
-            .search_file_names(
-                &root_path,
-                &request.pattern,
-                FileSearchOptions {
-                    include_content: false,
-                    include_directories: request.include_directories,
-                    ..options.clone()
-                },
-                cancel_flag.clone(),
-            )
-            .await
-            .map_err(|error| error.to_string());
-        match filename_outcome {
-            Ok(outcome) => {
-                let mut results = outcome.results;
-                if results.len() >= max_results {
-                    Ok(results)
-                } else {
-                    let remaining = max_results - results.len();
-                    let content_result = match try_workspace_content_search(
-                        state,
-                        &root_path,
-                        &request.pattern,
-                        request.case_sensitive,
-                        request.use_regex,
-                        request.whole_word,
-                        remaining,
+type SearchResult = (FileSearchOutcome, Option<SearchMetadataResponse>);
+type Progress = Option<Arc<dyn FileSearchProgressSink>>;
+
+impl Search {
+    async fn prepare(
+        state: &PeerHostState,
+        args: &Value,
+        content: Option<bool>,
+    ) -> Result<Self, String> {
+        let request = SearchFilesRequest::deserialize(request_value(args))
+            .map_err(|e| format!("Invalid search request: {e}"))?;
+        let workspace = resolve_search_workspace_in(
+            &state.workspace_service,
+            request.workspace_id.as_deref(),
+            &request.root_path,
+            request.remote_connection_id.as_deref(),
+        )
+        .await?;
+        let connection_id = workspace.filesystem_connection_id()?.map(str::to_owned);
+        let root = workspace.root_path.to_string_lossy().into_owned();
+        let limit = resolve_search_limit(
+            request.max_results,
+            if content.unwrap_or(request.search_content) {
+                DEFAULT_CONTENT_SEARCH_RESULTS
+            } else {
+                DEFAULT_FILENAME_SEARCH_RESULTS
+            },
+        );
+        let id = request
+            .search_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let registration = SearchRegistration::new(&state.active_searches, id);
+        Ok(Self {
+            request,
+            root,
+            connection_id,
+            registration,
+            limit,
+        })
+    }
+
+    async fn run(
+        &self,
+        state: &PeerHostState,
+        content: bool,
+        limit: usize,
+        sink: Progress,
+    ) -> Result<SearchResult, String> {
+        let req = &self.request;
+        let cancel_flag = Some(self.registration.flag.clone());
+        let options = FileSearchOptions {
+            include_content: content,
+            case_sensitive: req.case_sensitive,
+            use_regex: req.use_regex,
+            whole_word: req.whole_word,
+            max_results: Some(limit),
+            file_extensions: None,
+            include_directories: !content && req.include_directories,
+        };
+        if !content {
+            let outcome = if let Some(id) = &self.connection_id {
+                let services = ensure_saved_connection_services().await?;
+                let workspace = services
+                    .lookup_scoped_connection(&self.root, id)
+                    .await
+                    .ok_or("Remote search workspace is disconnected")?;
+                let remote_fs = services
+                    .get_file_service()
+                    .await
+                    .ok_or("Remote file service is unavailable")?;
+                search_remote_file_names(RemoteFileNameSearch {
+                    remote_fs,
+                    workspace,
+                    root_path: self.root.clone(),
+                    pattern: req.pattern.clone(),
+                    case_sensitive: req.case_sensitive,
+                    use_regex: req.use_regex,
+                    whole_word: req.whole_word,
+                    include_directories: req.include_directories,
+                    limit,
+                    cancel_flag,
+                    progress_sink: sink,
+                })
+                .await?
+            } else {
+                state
+                    .filesystem_service
+                    .search_file_names_with_progress(
+                        &self.root,
+                        &req.pattern,
+                        options,
+                        cancel_flag,
+                        sink,
                     )
                     .await
-                    {
-                        Some(res) => res.map(|r| r.outcome.results),
-                        None => state
-                            .filesystem_service
-                            .search_file_contents(
-                                &root_path,
-                                &request.pattern,
-                                FileSearchOptions {
-                                    include_content: true,
-                                    include_directories: false,
-                                    max_results: Some(remaining),
-                                    ..options
-                                },
-                                cancel_flag,
-                            )
-                            .await
-                            .map(|o| o.results)
-                            .map_err(|error| error.to_string()),
-                    };
-                    content_result.map(|mut more| {
-                        results.append(&mut more);
-                        results
-                    })
-                }
-            }
-            Err(error) => Err(error),
+                    .map_err(|e| e.to_string())?
+            };
+            return Ok((outcome, None));
         }
-    } else {
-        state
-            .filesystem_service
-            .search_file_names(&root_path, &request.pattern, options, cancel_flag)
-            .await
-            .map(|outcome| outcome.results)
-            .map_err(|error| format!("Failed to search filenames: {error}"))
-    };
-    unregister_search(state, search_id.as_deref());
-    result.map(|results| json!(serialize_search_results(results)))
-}
-
-pub(crate) async fn search_filenames(state: &PeerHostState, args: &Value) -> Result<Value, String> {
-    let request: SearchFilenamesRequest = serde_json::from_value(request_value(args).clone())
-        .map_err(|error| format!("Invalid search_filenames request: {error}"))?;
-    let workspace = resolve_local_search_workspace(
-        state,
-        "search_filenames",
-        request.workspace_id.as_deref(),
-        &request.root_path,
-        request.remote_connection_id.as_deref(),
-    )
-    .await?;
-    let root_path = workspace.root_path.to_string_lossy().into_owned();
-    let search_id = request.search_id.clone();
-    let cancel_flag = register_search(state, search_id.as_deref());
-    let limit = resolve_search_limit(request.max_results, DEFAULT_FILENAME_SEARCH_RESULTS);
-    let options = FileSearchOptions {
-        include_content: false,
-        case_sensitive: request.case_sensitive,
-        use_regex: request.use_regex,
-        whole_word: request.whole_word,
-        max_results: Some(limit),
-        file_extensions: None,
-        include_directories: request.include_directories,
-    };
-    let result = state
-        .filesystem_service
-        .search_file_names(&root_path, &request.pattern, options, cancel_flag)
+        let (outcome, metadata) = if let Some(id) = &self.connection_id {
+            let result = search_remote_workspace_contents(RemoteContentSearch {
+                connection_id: id.clone(),
+                root_path: self.root.clone(),
+                pattern: req.pattern.clone(),
+                case_sensitive: req.case_sensitive,
+                use_regex: req.use_regex,
+                whole_word: req.whole_word,
+                limit,
+                cancel_flag,
+            })
+            .await?;
+            (result, None)
+        } else if let Some(result) = try_workspace_content_search(
+            state,
+            &self.root,
+            &req.pattern,
+            req.case_sensitive,
+            req.use_regex,
+            req.whole_word,
+            limit,
+        )
         .await
-        .map_err(|error| format!("Failed to search filenames: {error}"));
-    unregister_search(state, search_id.as_deref());
-    result.map(|outcome| serialize_search_response(outcome, limit, None))
+        {
+            let result = result?;
+            let metadata = search_metadata_from_content_result(&result);
+            (result.outcome, Some(metadata))
+        } else {
+            return state
+                .filesystem_service
+                .search_file_contents_with_progress(
+                    &self.root,
+                    &req.pattern,
+                    options,
+                    cancel_flag,
+                    sink,
+                )
+                .await
+                .map(|outcome| (outcome, None))
+                .map_err(|e| e.to_string());
+        };
+        if let Some(sink) = sink {
+            for group in group_search_results(outcome.results.clone()) {
+                if self.registration.flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                sink.report(group);
+            }
+            sink.flush();
+        }
+        Ok((outcome, metadata))
+    }
 }
 
-pub(crate) async fn search_file_contents(
+pub(crate) async fn search_files(state: &PeerHostState, args: &Value) -> Result<Value, String> {
+    let search = Search::prepare(state, args, None).await?;
+    let mut results = search
+        .run(state, false, search.limit, None)
+        .await?
+        .0
+        .results;
+    if search.request.search_content
+        && results.len() < search.limit
+        && !search.registration.flag.load(Ordering::Relaxed)
+    {
+        let remaining = search.limit - results.len();
+        results.extend(search.run(state, true, remaining, None).await?.0.results);
+    }
+    Ok(json!(serialize_search_results(results)))
+}
+
+pub(crate) async fn search(
     state: &PeerHostState,
     args: &Value,
+    content: bool,
 ) -> Result<Value, String> {
-    let request: SearchFileContentsRequest = serde_json::from_value(request_value(args).clone())
-        .map_err(|error| format!("Invalid search_file_contents request: {error}"))?;
-    let workspace = resolve_search_workspace_in(
-        &state.workspace_service,
-        request.workspace_id.as_deref(),
-        &request.root_path,
-        None,
-    )
-    .await?;
-    let root_path = workspace.root_path.to_string_lossy().into_owned();
-    let search_id = request.search_id.clone();
-    let limit = resolve_search_limit(request.max_results, DEFAULT_CONTENT_SEARCH_RESULTS);
-    let cancel_flag = register_search(state, search_id.as_deref());
-    if let Some(connection_id) = workspace.filesystem_connection_id()? {
-        let result = search_remote_workspace_contents(RemoteContentSearch {
-            connection_id: connection_id.to_owned(),
-            root_path,
-            pattern: request.pattern,
-            case_sensitive: request.case_sensitive,
-            use_regex: request.use_regex,
-            whole_word: request.whole_word,
-            limit,
-            cancel_flag,
-        })
-        .await;
-        unregister_search(state, search_id.as_deref());
-        return result.map(|outcome| serialize_search_response(outcome, limit, None));
-    }
-    let options = FileSearchOptions {
-        include_content: true,
-        case_sensitive: request.case_sensitive,
-        use_regex: request.use_regex,
-        whole_word: request.whole_word,
-        max_results: Some(limit),
-        file_extensions: None,
-        include_directories: false,
-    };
-    let result = match try_workspace_content_search(
-        state,
-        &root_path,
-        &request.pattern,
-        request.case_sensitive,
-        request.use_regex,
-        request.whole_word,
-        limit,
-    )
-    .await
-    {
-        Some(res) => res.map(|r| {
-            let meta = search_metadata_from_content_result(&r);
-            (r.outcome, Some(meta))
-        }),
-        None => state
-            .filesystem_service
-            .search_file_contents(&root_path, &request.pattern, options, cancel_flag)
-            .await
-            .map(|outcome| (outcome, None))
-            .map_err(|error| format!("Failed to search file contents: {error}")),
-    };
-    unregister_search(state, search_id.as_deref());
-    result.map(|(outcome, meta)| serialize_search_response(outcome, limit, meta))
+    let search = Search::prepare(state, args, Some(content)).await?;
+    let (outcome, meta) = search.run(state, content, search.limit, None).await?;
+    Ok(serialize_search_response(outcome, search.limit, meta))
+}
+
+pub(super) async fn start_stream(
+    command: &str,
+    args: &Value,
+    state: &PeerHostState,
+) -> Result<Value, String> {
+    use crate::peer_host::fanout::publish_host_event;
+    let content = command == "start_search_file_contents_stream";
+    let kind = if content { "content" } else { "filenames" };
+    let search = Search::prepare(state, args, Some(content)).await?;
+    let id = search.registration.id.clone();
+    let limit = search.limit;
+    let response = json!({"searchId":id, "limit":limit});
+    let progress_id = id.clone();
+    let flag = search.registration.flag.clone();
+    let sink = Arc::new(BatchedFileSearchProgressSink::new(
+        32,
+        std::time::Duration::from_millis(40),
+        move |results| {
+            if !flag.load(Ordering::Relaxed) {
+                publish_host_event(
+                    "file-search://progress",
+                    &json!({
+                        "searchId":progress_id,"searchKind":kind,"results":serialize_search_result_groups(results),
+                    }),
+                );
+            }
+        },
+    ));
+    let state = state.clone();
+    tokio::spawn(async move {
+        let result = search.run(&state, content, limit, Some(sink)).await;
+        if search.registration.flag.load(Ordering::Relaxed) {
+            return;
+        }
+        match result {
+            Ok((outcome, meta)) => {
+                let mut event = json!({"searchId":id,"searchKind":kind,"limit":limit,"truncated":outcome.truncated,"totalResults":count_search_result_groups(&outcome.results)});
+                if let Some(meta) = meta {
+                    event["searchMetadata"] = json!(meta);
+                }
+                publish_host_event("file-search://complete", &event);
+            }
+            Err(error) => publish_host_event(
+                "file-search://error",
+                &json!({"searchId":id,"searchKind":kind,"error":error}),
+            ),
+        }
+    });
+    Ok(response)
 }
 
 pub(crate) fn cancel_search(state: &PeerHostState, args: &Value) -> Result<Value, String> {
@@ -655,16 +628,27 @@ mod tests {
     use super::*;
     use openbitfun_core::service::workspace::WorkspaceInfoRuntimeExt;
 
+    #[test]
+    fn a_replaced_search_cannot_unregister_the_new_request() {
+        let active = ActiveSearches::default();
+        let old = SearchRegistration::new(&active, "search".into());
+        let new = SearchRegistration::new(&active, "search".into());
+        assert!(old.flag.load(Ordering::Relaxed));
+        drop(old);
+        assert!(Arc::ptr_eq(&active.lock().unwrap()["search"], &new.flag));
+        drop(new);
+        assert!(active.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
-    async fn local_search_workspace_refuses_remote_workspace_without_fallback() {
+    async fn remote_search_refuses_missing_connection_without_local_fallback() {
         let temp = tempfile::tempdir().unwrap();
         let mut remote =
             WorkspaceInfo::new_without_worktree(temp.path().to_path_buf(), Default::default())
                 .await
                 .unwrap();
         remote.workspace_kind = WorkspaceKind::Remote;
-        let err = require_local_search_workspace(remote, "search_files").unwrap_err();
-        assert!(err.contains("local filesystem fallback was not attempted"));
+        assert!(remote.filesystem_connection_id().is_err());
     }
 
     #[tokio::test]

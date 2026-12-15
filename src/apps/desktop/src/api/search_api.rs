@@ -1,8 +1,6 @@
 use crate::api::app_state::AppState;
 use crate::host::State;
-use openbitfun_core::infrastructure::{
-    FileSearchOutcome, FileSearchResult, FileSearchResultGroup, SearchMatchType,
-};
+use openbitfun_core::infrastructure::FileSearchOutcome;
 use openbitfun_core::service::search::{
     remote_workspace_search_service_for_workspace, search_remote_workspace_contents,
     workspace_search_feature_enabled, ContentSearchRequest, ContentSearchResult,
@@ -275,37 +273,6 @@ pub(crate) async fn search_content_request_via_workspace_search(
         .await?
         .search_content(request)
         .await
-}
-
-pub(crate) fn group_search_results(results: Vec<FileSearchResult>) -> Vec<FileSearchResultGroup> {
-    let mut grouped = Vec::<FileSearchResultGroup>::new();
-    let mut positions = std::collections::HashMap::<String, usize>::new();
-
-    for result in results {
-        let path = result.path.clone();
-        let position = if let Some(position) = positions.get(&path).copied() {
-            position
-        } else {
-            let position = grouped.len();
-            positions.insert(path.clone(), position);
-            grouped.push(FileSearchResultGroup {
-                path,
-                name: result.name.clone(),
-                is_directory: result.is_directory,
-                file_name_match: None,
-                content_matches: Vec::new(),
-            });
-            position
-        };
-        let group = &mut grouped[position];
-
-        match result.match_type {
-            SearchMatchType::FileName => group.file_name_match = Some(result),
-            SearchMatchType::Content => group.content_matches.push(result),
-        }
-    }
-
-    grouped
 }
 
 pub(crate) fn search_metadata_from_content_result(

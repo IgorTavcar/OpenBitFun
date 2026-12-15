@@ -101,12 +101,7 @@ impl Default for TerminalState {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostTerminalWorkspaceTarget {
-    pub root_path: String,
-    pub connection_id: Option<String>,
-}
+pub use openbitfun_core::service::workspace::terminal_target::{self, HostTerminalWorkspaceTarget};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -475,24 +470,13 @@ fn resolve_terminal_workspace_target(
     root_path: &Path,
     connection_id: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(expected) = &request.host_workspace_target {
-        if expected.root_path != root_path.to_string_lossy()
-            || expected.connection_id.as_deref() != connection_id
-        {
-            return Err("Terminal owner workspace changed".into());
-        }
-        request.connection_id = Some(String::new());
-        if connection_id.is_some() {
-            // The workspace's directory is on SSH. Use the host shell's default directory.
-            request.working_directory = None;
-            return Ok(());
-        }
-    } else {
-        request.connection_id = Some(connection_id.unwrap_or_default().to_owned());
-    }
-    request
-        .working_directory
-        .get_or_insert_with(|| root_path.to_string_lossy().into_owned());
+    let connection = terminal_target::resolve(
+        request.host_workspace_target.as_ref(),
+        root_path,
+        connection_id,
+        &mut request.working_directory,
+    )?;
+    request.connection_id = Some(connection.unwrap_or_default());
     Ok(())
 }
 

@@ -1133,6 +1133,25 @@ mod tests {
                 .map(|capability| capability.key())
                 .collect();
         assert_eq!(advertised, expected);
+        assert!(advertised.contains(&"ssh_port_scoped_identity_v1"));
+        assert!(advertised.contains(&"host_terminal_workspace_v1"));
+
+        // The fixture doesn't start a runtime. Even here an invalid SSH call
+        // must pass the host policy and fail at runtime/request validation.
+        let invalid = connection.call("ssh_connect", json!({})).await.unwrap_err();
+        assert_ne!(
+            invalid
+                .data
+                .as_ref()
+                .and_then(|v| v.get("kind"))
+                .and_then(serde_json::Value::as_str),
+            Some("unsupported")
+        );
+        assert!(
+            !is_unsupported_refusal(&invalid.message),
+            "{}",
+            invalid.message
+        );
 
         // A registry command the CLI host does not run: the registry's own
         // refusal, typed `unsupported`.

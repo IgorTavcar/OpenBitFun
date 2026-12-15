@@ -17,12 +17,11 @@
 use std::sync::Arc;
 
 use openbitfun_core::service::remote_connect::account_records::{
-    self, mcp, routines, skills, AccountRecordPort, LocalCollection, RecordPortProvider,
-    RecordsObserver, RefusedItem, RECORDS_APPLIED_EVENT, SKILLS_COLLECTION,
+    self, AccountRecordPort, LocalCollection, RecordPortProvider, RecordsObserver,
+    RECORDS_APPLIED_EVENT,
 };
 use openbitfun_obp::fleet::account_port::ReplicaRecordPort;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Deserialize;
 use tokio::sync::watch;
 
 use crate::api::app_state::AppState;
@@ -111,28 +110,7 @@ pub(crate) fn start(app: HostHandle) {
 #[serde(rename_all = "camelCase")]
 pub struct AccountRecordsOverviewRequest {}
 
-/// An account entry that needs a secret on this device.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NeedsSecret {
-    pub id: String,
-    /// What is missing here (env or header names, `password`, `key`, `token`).
-    pub missing: Vec<String>,
-}
-
-#[derive(Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountRecordsOverview {
-    /// A replica is attached (signed in, device network on).
-    pub attached: bool,
-    /// The account's routines that run on another device.
-    pub routines_elsewhere: Vec<Value>,
-    pub mcp_needs_secrets: Vec<NeedsSecret>,
-    pub ssh_needs_secrets: Vec<NeedsSecret>,
-    pub skill_markets_need_token: Vec<String>,
-    /// Items kept on this device because they hold a secret or exceed a budget.
-    pub refused: Vec<RefusedItem>,
-}
+pub use account_records::overview::AccountRecordsOverview;
 
 /// What this device's lists need from the account records: which routines
 /// run elsewhere and which entries still need a secret here.
@@ -141,46 +119,13 @@ pub async fn device_records_overview(
     state: State<'_, AppState>,
     _request: AccountRecordsOverviewRequest,
 ) -> Result<AccountRecordsOverview, String> {
-    let Some(port) = current_port() else {
-        return Ok(AccountRecordsOverview::default());
-    };
-    let mut overview = AccountRecordsOverview {
-        attached: true,
-        routines_elsewhere: routines::account_routines_elsewhere(port.as_ref()),
-        refused: account_records::engine()
-            .map(|engine| engine.status().refused)
-            .unwrap_or_default(),
-        ..AccountRecordsOverview::default()
-    };
-    match mcp::servers_needing_secrets(port.as_ref(), Arc::clone(&state.config_service)).await {
-        Ok(servers) => {
-            overview.mcp_needs_secrets = servers
-                .into_iter()
-                .map(|(id, missing)| NeedsSecret { id, missing })
-                .collect()
-        }
-        Err(error) => log::debug!("MCP secret needs not read: {error:#}"),
-    }
-    if let Ok(manager) = state.get_ssh_manager_async().await {
-        overview.ssh_needs_secrets =
-            super::account_records_ssh::profiles_needing_secrets(port.as_ref(), &manager).await;
-    }
-    let market: Vec<openbitfun_core::service::config::types::SkillMarketSource> = state
-        .config_service
-        .get_config::<Value>(Some("app.skill_market.sources"))
-        .await
-        .ok()
-        .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default();
-    if let Some(record) = port
-        .records(SKILLS_COLLECTION)
-        .into_iter()
-        .find(|record| record.id == "settings:market")
-        .and_then(|record| record.value)
-    {
-        overview.skill_markets_need_token = skills::market_sources_needing_token(&record, &market);
-    }
-    Ok(overview)
+    let ssh = state.get_ssh_manager_async().await.ok();
+    account_records::overview::device_records_overview(
+        DesktopRecordPorts.port(),
+        &state.config_service,
+        ssh.as_ref(),
+    )
+    .await
 }
 
 #[cfg(test)]

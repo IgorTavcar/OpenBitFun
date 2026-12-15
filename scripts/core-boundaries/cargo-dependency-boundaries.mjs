@@ -1575,6 +1575,9 @@ export function findProductEntrypointCoreFeatureViolations(
       'ptc-runtime',
       'opencode-plugin-host',
       'ssh-remote',
+      // Peer commands for configured skill sources and Git message generation.
+      'skill-market',
+      'function-agents',
       // Outbound controller for `openbitfun dispatch outbound`.
       'dispatch-store',
     ]],
@@ -1644,6 +1647,8 @@ export function findProductEntrypointCoreFeatureViolations(
       'plugin-runtime',
       'ptc-runtime',
       'product-search',
+      'function-agents',
+      'skill-market',
       'opencode-plugin-host',
       'remote-connect',
       'dispatch-store',

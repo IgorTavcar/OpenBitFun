@@ -10,6 +10,7 @@
 //! - `config`: MCP configuration management
 
 pub mod adapter;
+pub mod apps;
 pub mod auth;
 pub mod config;
 pub mod control;

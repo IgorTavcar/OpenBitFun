@@ -41,6 +41,7 @@ pub mod memories;
 pub(crate) mod permission_policy;
 
 // Ephemeral side-question module (used by desktop /btw overlay)
+pub mod editor_ai;
 pub mod side_question;
 
 // Session goal mode (/goal command)
@@ -53,6 +54,8 @@ pub mod system;
 // Agents module
 pub mod agents;
 pub mod workspace;
+#[cfg(feature = "ssh-remote")]
+pub mod workspace_latex;
 
 mod util;
 

@@ -3125,6 +3125,11 @@ impl SSHConnectionManager {
                 self.password_vault.remove(&config.id).await?;
             }
             (SSHAuthMethod::Password { password }, false) => {
+                if password.is_empty() {
+                    super::connection::check_password_target(self, config)
+                        .await
+                        .map_err(anyhow::Error::msg)?;
+                }
                 if password.is_empty() && self.password_vault.load(&config.id).await?.is_none() {
                     anyhow::bail!(
                         "Cannot save password SSH connection without a password or stored vault entry"

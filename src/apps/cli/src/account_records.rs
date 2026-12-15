@@ -36,6 +36,21 @@ impl RecordPortProvider for CliRecordPorts {
     }
 }
 
+pub(crate) async fn overview(
+    config: &Arc<ConfigService>,
+) -> Result<account_records::overview::AccountRecordsOverview, String> {
+    let port = CliRecordPorts.port();
+    let ssh = if port.is_some() {
+        openbitfun_core::service::remote_ssh::workspace_state::ensure_saved_connection_services()
+            .await?
+            .get_ssh_manager()
+            .await
+    } else {
+        None
+    };
+    account_records::overview::device_records_overview(port, config, ssh.as_ref()).await
+}
+
 /// Starts the binder for this process (once); a failure is logged.
 pub(crate) fn start(config: Arc<ConfigService>) {
     let collections = account_records::core_collections(Arc::clone(&config));

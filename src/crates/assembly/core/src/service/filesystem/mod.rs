@@ -10,6 +10,10 @@ pub mod factory;
 #[cfg(feature = "remote-connect")]
 pub mod html_preview;
 pub mod listing;
+#[cfg(feature = "remote-connect")]
+pub mod local_copy;
+#[cfg(all(feature = "agent-runtime", feature = "ssh-remote"))]
+pub mod merge;
 #[cfg(feature = "ssh-remote")]
 pub mod path_operations;
 pub mod service;

@@ -51,16 +51,7 @@ pub struct AppStatistics {
     pub uptime_seconds: u64,
 }
 
-/// Remote workspace information
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteWorkspace {
-    pub connection_id: String,
-    pub connection_name: String,
-    pub remote_path: String,
-    #[serde(default)]
-    pub ssh_host: String,
-}
+pub use openbitfun_core::service::remote_ssh::RemoteWorkspace;
 
 pub struct AppState {
     pub ai_client: Arc<RwLock<Option<AIClient>>>,
@@ -292,12 +283,7 @@ impl AppState {
                     log::info!("Loaded {} persisted remote workspace(s)", workspaces.len());
                     // Use the first one for the legacy single-workspace field
                     let first = &workspaces[0];
-                    let app_workspace = RemoteWorkspace {
-                        connection_id: first.connection_id.clone(),
-                        remote_path: first.remote_path.clone(),
-                        connection_name: first.connection_name.clone(),
-                        ssh_host: first.ssh_host.clone(),
-                    };
+                    let app_workspace = first.clone();
                     *remote_workspace_clone.write().await = Some(app_workspace);
                 }
             }
@@ -457,58 +443,18 @@ impl AppState {
         &self,
         workspace: RemoteWorkspace,
     ) -> Result<(), SSHServiceError> {
-        // Update local state
-        *self.remote_workspace.write().await = Some(workspace.clone());
-
-        // Persist to SSHConnectionManager for restoration on restart
-        if let Ok(manager) = self.get_ssh_manager_async().await {
-            let core_workspace = openbitfun_core::service::remote_ssh::RemoteWorkspace {
-                connection_id: workspace.connection_id.clone(),
-                remote_path: workspace.remote_path.clone(),
-                connection_name: workspace.connection_name.clone(),
-                ssh_host: workspace.ssh_host.clone(),
-            };
-            if let Err(e) = manager.set_remote_workspace(core_workspace).await {
-                log::warn!("Failed to persist remote workspace: {}", e);
-            }
-        }
-
-        // Register in the global workspace registry
-        let state_manager = init_remote_workspace_manager();
-
-        // Ensure shared services are set (idempotent if already set)
         let manager = self.get_ssh_manager_async().await?;
-        let fs = self.get_remote_file_service_async().await?;
-        let terminal = self.get_remote_terminal_manager_async().await?;
-
-        state_manager.set_ssh_manager(manager.clone()).await;
-        state_manager.set_file_service(fs.clone()).await;
-        state_manager.set_terminal_manager(terminal.clone()).await;
-
-        // Register this workspace (does not overwrite other workspaces)
-        log::info!(
-            "register_remote_workspace: connection_id={}, remote_path={}, connection_name={}",
-            workspace.connection_id,
-            workspace.remote_path,
-            workspace.connection_name
-        );
-        state_manager
-            .register_remote_workspace(
-                workspace.remote_path.clone(),
-                workspace.connection_id.clone(),
-                workspace.connection_name.clone(),
-                workspace.ssh_host.clone(),
-            )
-            .await;
-        state_manager
-            .set_active_connection_hint(Some(workspace.connection_id.clone()))
-            .await;
-        log::info!(
-            "Remote workspace registered: {} on {}",
-            workspace.remote_path,
-            workspace.connection_name
-        );
+        self.remote_host().register(&manager, workspace).await;
         Ok(())
+    }
+
+    pub(super) fn remote_host(
+        &self,
+    ) -> openbitfun_core::service::remote_ssh::host::RemoteWorkspaceHost {
+        openbitfun_core::service::remote_ssh::host::RemoteWorkspaceHost::new(
+            init_remote_workspace_manager(),
+            self.remote_workspace.clone(),
+        )
     }
 
     /// Get current remote workspace
@@ -518,48 +464,8 @@ impl AppState {
 
     /// Remove one remote workspace from persistence + registry (`connection_id` + `remote_path`).
     pub async fn unregister_remote_workspace_entry(&self, connection_id: &str, remote_path: &str) {
-        let rp = openbitfun_core::service::remote_ssh::normalize_remote_workspace_path(remote_path);
-        if let Ok(manager) = self.get_ssh_manager_async().await {
-            if let Err(e) = manager.remove_remote_workspace(connection_id, &rp).await {
-                log::warn!("Failed to remove persisted remote workspace: {}", e);
-            }
-        }
-        if let Some(state_manager) =
-            openbitfun_core::service::remote_ssh::get_remote_workspace_manager()
-        {
-            state_manager
-                .unregister_remote_workspace(connection_id, &rp)
-                .await;
-        }
-        let mut slot = self.remote_workspace.write().await;
-        let clear_slot = slot
-            .as_ref()
-            .map(|w| {
-                w.connection_id == connection_id
-                    && openbitfun_core::service::remote_ssh::normalize_remote_workspace_path(
-                        &w.remote_path,
-                    ) == rp
-            })
-            .unwrap_or(false);
-        if clear_slot {
-            *slot = None;
-            if let Some(m) = openbitfun_core::service::remote_ssh::get_remote_workspace_manager() {
-                m.set_active_connection_hint(None).await;
-            }
-        }
-        log::info!(
-            "Remote workspace entry removed: connection_id={}, remote_path={}",
-            connection_id,
-            rp
-        );
-    }
-
-    /// Clear current remote pointer and remove its persisted/registry entry (legacy SSH "close").
-    pub async fn clear_remote_workspace(&self) {
-        let snap = { self.remote_workspace.read().await.clone() };
-        if let Some(w) = snap {
-            self.unregister_remote_workspace_entry(&w.connection_id, &w.remote_path)
-                .await;
+        if let Err(error) = self.remote_host().remove(connection_id, remote_path).await {
+            log::warn!("Failed to remove remote workspace: {error}");
         }
     }
 

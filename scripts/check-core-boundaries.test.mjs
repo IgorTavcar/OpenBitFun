@@ -653,7 +653,14 @@ test('Core feature-free dependencies stay attached to their exact runtime owners
     ]),
   );
 
-  assert.deepEqual(ownersByDependency.get('base64'), new Set(['agent-runtime', 'dispatch-store']));
+  assert.deepEqual(
+    ownersByDependency.get('base64'),
+    new Set(['agent-runtime', 'dispatch-store', 'ssh-remote']),
+  );
+  assert.deepEqual(
+    ownersByDependency.get('reqwest'),
+    new Set(['mcp-runtime', 'skill-market', 'tools-miniapp']),
+  );
   assert.deepEqual(ownersByDependency.get('futures'), new Set(['agent-runtime']));
   assert.deepEqual(ownersByDependency.get('regex'), new Set(['agent-runtime']));
   assert.deepEqual(
@@ -1914,6 +1921,8 @@ const CLI_REVIEWED_CORE_FEATURES = [
   'plugin-runtime',
   'ptc-runtime',
   'opencode-plugin-host',
+  'skill-market',
+  'function-agents',
   'dispatch-store',
 ];
 

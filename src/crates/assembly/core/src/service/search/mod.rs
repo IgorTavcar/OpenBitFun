@@ -1,3 +1,4 @@
+pub mod progress;
 #[cfg(feature = "ssh-remote")]
 mod remote;
 mod remote_content;

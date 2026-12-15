@@ -216,6 +216,10 @@ fn handle_agentic_event(state: &PeerHostState, event: AgenticEvent) -> Result<()
     }
 
     if matches!(&event, AgenticEvent::DialogTurnStarted { .. }) {
+        state
+            .statistics
+            .messages_processed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(turn) = event_turn.as_ref() {
             // Only a Peer-registered root enters `started`. A Turn this host
             // started on its own has no Peer ownership to record, and that is
@@ -257,6 +261,10 @@ fn handle_agentic_event(state: &PeerHostState, event: AgenticEvent) -> Result<()
         ..
     } = &event
     {
+        state
+            .statistics
+            .tools_executed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tool_name, params) = effective_tool_invocation(&identity.tool_name, params);
         debug_assert_eq!(identity.effective_name(), tool_name);
         if matches!(tool_name, "AgentSpawn" | "AgentFork")

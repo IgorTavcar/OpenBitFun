@@ -18,3 +18,5 @@ pub use common::{AgentError, AgentErrorType, AgentResult, Language};
 pub use git_func_agent::{
     CommitFormat, CommitMessage, CommitMessageOptions, CommitType, GitFunctionAgent,
 };
+
+pub mod commit_message;

@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 use openbitfun_agent_runtime::sdk::{PermissionGrantKey, PermissionReply};
 use openbitfun_core::agentic::workspace::WorkspaceBinding;
+use openbitfun_core::service::config::project_rules;
 use openbitfun_core::service::workspace::WorkspaceKind;
 
 use crate::peer_host::args::{get_string, request_value};
@@ -383,61 +384,18 @@ fn project_permission_rules_revision(content: Option<&str>) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn local_project_permission_path_for(
-    workspace: &openbitfun_core::service::workspace::WorkspaceInfo,
-) -> Result<std::path::PathBuf, String> {
-    if workspace.workspace_kind == WorkspaceKind::Remote {
-        return Err(format!(
-            "CLI peer project permission rules do not support remote workspaces: {}",
-            workspace.id
-        ));
-    }
-    Ok(
-        openbitfun_core::service::config::project_permission_store::project_permission_file_path(
-            &workspace.root_path,
-        ),
-    )
-}
-
-async fn local_project_permission_path(
-    workspace_service: &openbitfun_core::service::workspace::WorkspaceService,
-    workspace_id: &str,
-) -> Result<std::path::PathBuf, String> {
-    let workspace = workspace_service
-        .get_workspace(workspace_id)
-        .await
-        .ok_or_else(|| format!("Workspace not found: {workspace_id}"))?;
-    local_project_permission_path_for(&workspace)
-}
-
 async fn get_project_permission_rules_in(
     workspace_service: &openbitfun_core::service::workspace::WorkspaceService,
     args: &Value,
 ) -> Result<Value, String> {
-    let request = request_value(args);
-    let workspace_id = get_string(request, "workspaceId")?;
-    let path = local_project_permission_path(workspace_service, &workspace_id).await?;
-    let content = match tokio::fs::read_to_string(&path).await {
-        Ok(content) => Some(content),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(format!(
-                "Failed to read project permission rules '{}': {error}",
-                path.display()
-            ))
-        }
-    };
-    let rules = content
-        .as_deref()
-        .map(openbitfun_core::service::config::project_permission_store::deserialize_project_permission_config)
-        .transpose()
-        .map_err(|error| error.to_string())?
-        .unwrap_or_default()
-        .rules;
-    Ok(json!({
-        "rules": rules,
-        "revision": project_permission_rules_revision(content.as_deref()),
-    }))
+    let id = get_string(request_value(args), "workspaceId")?;
+    let response = project_rules::get_project_permission_rules(
+        workspace_service,
+        project_permission_rules_revision,
+        &id,
+    )
+    .await?;
+    serde_json::to_value(response).map_err(|e| e.to_string())
 }
 
 pub(crate) async fn get_project_permission_rules(
@@ -451,68 +409,15 @@ async fn save_project_permission_rules_in(
     workspace_service: &openbitfun_core::service::workspace::WorkspaceService,
     args: &Value,
 ) -> Result<Value, String> {
-    use openbitfun_core::service::config::project_permission_store::ProjectPermissionConfig;
-    use openbitfun_product_domains::tool_permissions::PermissionRule;
-
-    let request = request_value(args);
-    let workspace_id = get_string(request, "workspaceId")?;
-    let expected_revision = get_string(request, "revision")?;
-    let rules: Vec<PermissionRule> = serde_json::from_value(
-        request
-            .get("rules")
-            .cloned()
-            .ok_or_else(|| "Missing 'rules' field".to_string())?,
+    let request = serde_json::from_value(request_value(args).clone())
+        .map_err(|e| format!("Invalid project permission rules: {e}"))?;
+    let response = project_rules::save_project_permission_rules(
+        workspace_service,
+        project_permission_rules_revision,
+        request,
     )
-    .map_err(|error| format!("Invalid project permission rules: {error}"))?;
-    if rules
-        .iter()
-        .any(|rule| rule.action.trim().is_empty() || rule.resource.trim().is_empty())
-    {
-        return Err("Project permission rule action and resource must be non-empty".to_string());
-    }
-    let path = local_project_permission_path(workspace_service, &workspace_id).await?;
-    let current_content = match tokio::fs::read_to_string(&path).await {
-        Ok(content) => Some(content),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(format!(
-                "Failed to read project permission rules '{}': {error}",
-                path.display()
-            ))
-        }
-    };
-    let current_revision = project_permission_rules_revision(current_content.as_deref());
-    if expected_revision != current_revision {
-        return Err(
-            "Project permission rules changed outside OpenBitFun. Reload before saving."
-                .to_string(),
-        );
-    }
-    let content = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&ProjectPermissionConfig {
-            rules: rules.clone(),
-        })
-        .map_err(|error| format!("Failed to serialize project permission rules: {error}"))?
-    );
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|error| {
-            format!(
-                "Failed to create project permission rules directory '{}': {error}",
-                parent.display()
-            )
-        })?;
-    }
-    tokio::fs::write(&path, &content).await.map_err(|error| {
-        format!(
-            "Failed to write project permission rules '{}': {error}",
-            path.display()
-        )
-    })?;
-    Ok(json!({
-        "rules": rules,
-        "revision": project_permission_rules_revision(Some(&content)),
-    }))
+    .await?;
+    serde_json::to_value(response).map_err(|e| e.to_string())
 }
 
 pub(crate) async fn save_project_permission_rules(
@@ -592,7 +497,7 @@ mod project_permission_tests {
     }
 
     #[tokio::test]
-    async fn project_permission_rules_refuse_remote_workspace_loudly() {
+    async fn project_permission_rules_require_a_remote_connection() {
         let temp = tempfile::tempdir().unwrap();
         let mut workspace =
             openbitfun_core::service::workspace::WorkspaceInfo::new_without_worktree(
@@ -602,7 +507,10 @@ mod project_permission_tests {
             .await
             .unwrap();
         workspace.workspace_kind = WorkspaceKind::Remote;
-        let err = local_project_permission_path_for(&workspace).unwrap_err();
-        assert!(err.contains("do not support remote workspaces"));
+        assert!(project_rules::ProjectPermissionConfigTarget::resolve(&workspace).is_err());
+        workspace
+            .metadata
+            .insert("connectionId".to_string(), json!("ssh-a"));
+        assert!(project_rules::ProjectPermissionConfigTarget::resolve(&workspace).is_ok());
     }
 }
