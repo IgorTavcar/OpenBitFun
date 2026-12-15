@@ -37,6 +37,8 @@ mod genui_card;
 mod miniapp_launch;
 #[cfg(all(test, any(target_os = "macos", windows, target_os = "linux")))]
 mod terminal_scaling_tests;
+#[cfg(windows)]
+mod windows_instance;
 
 // The SDK test runner enables more features than the desktop binary. Exercise
 // the actual engine used for whiteboard revisions, snapshots and review paths.
@@ -133,8 +135,21 @@ mod platform {
 
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn main() -> ExitCode {
-    if miniapp_launch::handle_cli_launch() {
+    #[cfg(windows)]
+    windows_instance::wait_for_restart();
+    let launch = miniapp_launch::prepare_cli_launch();
+    #[cfg(unix)]
+    if launch.is_some_and(|record| record.forward()) {
         return ExitCode::SUCCESS;
+    }
+    #[cfg(windows)]
+    match windows_instance::claim(launch.as_ref()) {
+        Ok(true) => {}
+        Ok(false) => return ExitCode::SUCCESS,
+        Err(error) => {
+            nsh_platform_windows::fatal_error(&error.to_string());
+            return ExitCode::FAILURE;
+        }
     }
     let backend = match backend_library::BackendLibrary::load() {
         Ok(backend) => Some(backend),

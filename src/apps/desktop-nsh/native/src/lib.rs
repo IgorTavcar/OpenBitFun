@@ -107,6 +107,14 @@ pub fn set_native_cards_available(available: bool) {
     NATIVE_CARDS.store(available, Ordering::Release);
 }
 
+// Preserve a wakeup that arrives while the first window is still starting.
+static REOPEN: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+#[cfg(windows)]
+pub fn request_reopen() {
+    REOPEN.notify_one();
+}
+
 /// The local UI's event cursor (`nextEvents()` without an explicit cursor).
 static UI_EVENT_CURSOR: AtomicU64 = AtomicU64::new(0);
 
@@ -223,6 +231,24 @@ impl Backend {
         let (bridge, _) = ready_bridge().await?;
         bridge.log(&level, &message);
         Ok(())
+    }
+
+    /// The Windows runner receives local relaunches independently of OBP.
+    pub fn on_reopen(listener: Callback<()>, cx: CallCx<'_>) -> Stop {
+        let active = std::rc::Rc::new(std::cell::Cell::new(true));
+        let listening = active.clone();
+        cx.start(async move {
+            while listening.get() {
+                REOPEN.notified().await;
+                if listening.get() {
+                    listener.post(());
+                }
+            }
+        });
+        Stop::new(move || {
+            active.set(false);
+            REOPEN.notify_waiters();
+        })
     }
 
     /// Whether this host shows NativeUI cards (the `openbitfun.genui-card`

@@ -40,9 +40,13 @@ test("a late send refusal restores its original draft once, without replacing ne
   const backend = createBackend();
   const invoke = backend.handlers["openbitfun.invoke"];
   const respond: Array<(reply: unknown) => void> = [];
+  let onSubmit!: () => void;
   backend.handlers["openbitfun.invoke"] = data => {
     if ((data as { action?: string }).action === "submit_user_message") {
-      return new Promise(resolve => respond.push(resolve));
+      return new Promise(resolve => {
+        respond.push(resolve);
+        onSubmit();
+      });
     }
     return invoke(data);
   };
@@ -51,25 +55,35 @@ test("a late send refusal restores its original draft once, without replacing ne
   await app.type("composer", "Original text");
   await app.paste("composer", { uris: ["file:///tmp/original.txt"] });
   await app.waitFor("file-attachment-original.txt");
-  const firstSend = app.press("Send");
-  await app.waitUntil(() => respond.length === 1 && composerValue(app) === "");
+  const refuseFirstSend = await sendAndWaitForClear(1);
   await openSession(app, "Terminal migration");
   await app.type("composer", "Other session draft");
-  respond[0]!({ ok: false, error: "The original runtime refused the message." });
-  await firstSend;
+  await refuseFirstSend("The original runtime refused the message.");
   expect(composerValue(app)).toBe("Other session draft");
   expect(app.shows("file-attachment-original.txt")).toBe(false);
   await openSession(app, "NSH skeleton");
   expect(composerValue(app)).toBe("Original text");
   await app.waitFor("file-attachment-original.txt");
 
-  const retry = app.press("Send");
-  await app.waitUntil(() => respond.length === 2 && composerValue(app) === "");
+  const refuseRetry = await sendAndWaitForClear(2);
   await app.type("composer", "Newer draft after the retry");
-  respond[1]!({ ok: false, error: "The retry was refused." });
-  await retry;
+  await refuseRetry("The retry was refused.");
   expect(composerValue(app)).toBe("Newer draft after the retry");
   expect(app.shows("file-attachment-original.txt")).toBe(false);
+
+  async function sendAndWaitForClear(expectedSubmits: number) {
+    // Let press handle the pending submit. A concurrent waitUntil can pick it
+    // up and block on the reply that the test sends only after the wait.
+    const submitted = new Promise<void>(resolve => { onSubmit = resolve; });
+    const press = app.press("Send");
+    await Promise.race([submitted, press]);
+    expect(respond).toHaveLength(expectedSubmits);
+    await app.waitUntil(() => composerValue(app) === "");
+    return (error: string) => {
+      respond[expectedSubmits - 1]!({ ok: false, error });
+      return press;
+    };
+  }
 });
 
 test("a delayed long paste stays with its fleet device and workspace when split sessions share an id", async () => {

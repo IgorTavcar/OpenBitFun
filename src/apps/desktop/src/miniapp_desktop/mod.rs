@@ -1032,6 +1032,11 @@ async fn dispatch(app: &HostHandle, method: &str, params: Value) -> Result<Value
         return Ok(Value::Null);
     }
     if method == "openLaunch" {
+        // A second Windows launcher can arrive between IPC publication and
+        // shell attachment. Only opt-in clients know to retry this reply.
+        if params["checkShell"] == true && !app.native().shell().attached() {
+            return Ok(json!({"shellStarting": true}));
+        }
         let _guard = host.launches.lock().await;
         let launch_id = string(&params, "launchId")?;
         uuid::Uuid::parse_str(&launch_id).map_err(|_| "Invalid MiniApp launch identity")?;

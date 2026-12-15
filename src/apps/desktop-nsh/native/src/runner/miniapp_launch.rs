@@ -20,7 +20,7 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct LaunchRecord {
+pub(super) struct LaunchRecord {
     launch_id: String,
     data_dir: PathBuf,
     #[serde(default)]
@@ -128,55 +128,61 @@ fn call_running_host(endpoint: &Endpoint, launch_id: &str) -> Result<Value, Stri
     )
 }
 
-#[cfg(windows)]
-fn call_running_host(endpoint: &Endpoint, launch_id: &str) -> Result<Value, String> {
-    let mut stream = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&endpoint.address)
-        .map_err(|e| e.to_string())?;
-    send_ipc_frame(
-        &mut stream,
-        endpoint,
-        "openLaunch",
-        json!({ "launchId": launch_id }),
-    )
+impl LaunchRecord {
+    fn endpoint(&self) -> Option<Endpoint> {
+        let path = endpoint_path(&self.data_dir, self.host_channel.as_deref());
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn forward(&self) -> bool {
+        self.endpoint()
+            .is_some_and(|endpoint| call_running_host(&endpoint, &self.launch_id).is_ok())
+    }
+
+    /// Retry only before the host has accepted the launch. A rejected or
+    /// interrupted request must not be replayed as a second window.
+    #[cfg(windows)]
+    pub(super) fn forward(&self) -> std::io::Result<bool> {
+        let Some(endpoint) = self.endpoint() else {
+            return Ok(false);
+        };
+        let Ok(mut stream) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&endpoint.address)
+        else {
+            return Ok(false);
+        };
+        let reply = send_ipc_frame(
+            &mut stream,
+            &endpoint,
+            "openLaunch",
+            json!({ "launchId": self.launch_id, "checkShell": true }),
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(reply["shellStarting"] != true)
+    }
 }
 
-/// Inspects process CLI args for `--miniapp-launch <launch.json>`.
-///
-/// Returns `true` when the launch was forwarded to an already-running desktop
-/// host and this helper process should exit immediately with success.
-pub(crate) fn handle_cli_launch() -> bool {
-    let Some(record_path) = parse_launch_arg(std::env::args_os()) else {
-        return false;
-    };
+/// Resolve the launch profile before the Windows runner claims its slot.
+pub(super) fn prepare_cli_launch() -> Option<LaunchRecord> {
+    let record_path = parse_launch_arg(std::env::args_os())?;
     let Ok(bytes) = std::fs::read(&record_path) else {
         eprintln!(
             "openbitfun-nsh: failed to read MiniApp launch record at {}",
             record_path.display()
         );
-        return false;
+        return None;
     };
     let Ok(record) = serde_json::from_slice::<LaunchRecord>(&bytes) else {
         eprintln!(
             "openbitfun-nsh: invalid MiniApp launch record at {}",
             record_path.display()
         );
-        return false;
+        return None;
     };
 
-    let host_json = endpoint_path(&record.data_dir, record.host_channel.as_deref());
-    if let Ok(endpoint_bytes) = std::fs::read(&host_json) {
-        if let Ok(endpoint) = serde_json::from_slice::<Endpoint>(&endpoint_bytes) {
-            if call_running_host(&endpoint, &record.launch_id).is_ok() {
-                return true;
-            }
-        }
-    }
-
-    // No live host answered: configure this cold-starting process to use the
-    // launch record's profile and open the MiniApp window once the shell attaches.
     // SAFETY: called single-threaded at the start of `main()` before spawning threads.
     unsafe {
         std::env::set_var("OPENBITFUN_PENDING_MINIAPP_LAUNCH", &record_path);
@@ -194,7 +200,7 @@ pub(crate) fn handle_cli_launch() -> bool {
             }
         }
     }
-    false
+    Some(record)
 }
 
 #[cfg(test)]

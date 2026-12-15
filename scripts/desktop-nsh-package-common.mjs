@@ -667,6 +667,8 @@ export function writePackageInfo(packageDir, { profile, target, identity, versio
     version,
     productId: identity.productId,
     bundleId: identity.bundleId,
+    // The Windows runner identifies the profile before loading the backend.
+    ...(executable?.endsWith(".exe") && { dataNamespace: identity.dataNamespace }),
     displayName: identity.displayName,
     executable,
     assemblyDigest: identity.assemblyDigest,

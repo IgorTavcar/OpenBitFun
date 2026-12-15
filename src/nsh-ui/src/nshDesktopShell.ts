@@ -16,6 +16,7 @@ import { layout, macWindowControlsInset, macWindowTitleBarHeight } from "./theme
 import type { FileDialogOptions, ShellActions, WindowChromeSink, WindowShell } from "./windowShell";
 
 export interface NshDesktopShellDeps {
+  onReopen?: (listener: () => void) => () => void;
   /**
    * The folder picker. NSH has a file picker but no folder picker, so the
    * native host supplies one; without it the picker is refused with a reason.
@@ -401,6 +402,7 @@ export function createNshDesktopShell(deps: NshDesktopShellDeps = {}): WindowShe
       // on Windows/Linux) dispatches `reopen` instead of showing a hidden window
       // implicitly; restore and focus the main window (or active compact chat).
       const stopReopen = Application.on("reopen", handleReopen);
+      const stopRunnerReopen = os === "windows" ? deps.onReopen?.(handleReopen) : undefined;
       // The secondary windows belong to the application. Its main UI can
       // remount while they are still open, including when it is hidden.
       const stopQuit = Application.on("quit", () => {
@@ -426,6 +428,7 @@ export function createNshDesktopShell(deps: NshDesktopShellDeps = {}): WindowShe
         });
       });
       return () => {
+        stopRunnerReopen?.();
         stopReopen();
         stopQuit();
         stopPresence();
