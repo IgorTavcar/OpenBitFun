@@ -1,4 +1,4 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open, test, type App } from "nsh/test";
 import { clearComposer, composerValue, openSession } from "./support";
 
 test("soft wrapping digits and punctuation keeps both composer lines visible", async () => {
@@ -127,6 +127,45 @@ test("skill selection and deletion keep the same keyboard target", async () => {
   }
   await app.keyboard.press("escape");
   await app.waitFor("slash-command-compact", { state: "gone" });
+});
+
+async function dismissSlashPickerOutside(app: App) {
+  await app.waitFor("slash-command-compact");
+  // Click outside without changing the active session or its draft.
+  await app.press("label:sidebar-workspace-toggle-workspace-2");
+  await app.waitFor("id:slash-command-list", { state: "gone" });
+  expect(composerValue(app)).toBe("/");
+}
+
+test("outside dismissal keeps the draft but retyping the same slash reopens the picker", async () => {
+  const app = await open("./fixtures/composerApp.tsx", { width: 1440, height: 900, platform: "macos" });
+  await openSession(app, "NSH skeleton");
+  await app.type("composer", "/");
+  await dismissSlashPickerOutside(app);
+  await clearComposer(app);
+  await app.keyboard.press("/");
+  await app.waitFor("slash-command-compact");
+  await app.keyboard.press("down");
+  expect(app.accessibility("slash-command-prune")?.selected).toBe(true);
+});
+
+test("outside dismissal does not follow identical slash drafts across sessions", async () => {
+  const app = await open("./fixtures/composerApp.tsx", { width: 1440, height: 900, platform: "macos" });
+  await openSession(app, "NSH skeleton");
+  await app.type("composer", "/");
+  await dismissSlashPickerOutside(app);
+  await openSession(app, "Terminal migration");
+  await app.type("composer", "/");
+  await dismissSlashPickerOutside(app);
+  await openSession(app, "NSH skeleton");
+  await dismissSlashPickerOutside(app);
+
+  await app.keyboard.press("mod+w");
+  await app.waitFor("Port the terminal.");
+  await openSession(app, "NSH skeleton");
+  await clearComposer(app);
+  await app.keyboard.press("/");
+  await app.waitFor("slash-command-compact");
 });
 
 test("switching sessions isolates undo and closing a split releases the editor keyboard", async () => {
