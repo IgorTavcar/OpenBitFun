@@ -136,7 +136,32 @@
        const count = old ? old._count : 0;
 --- a/nsh.js
 +++ b/nsh.js
-@@ -11902,13 +11903,27 @@
+@@ -11773,7 +11773,13 @@
+       }
+     }
+     lock.t = now;
+-    if (lock.native) {
++    // Chromium and Safari report notches in pixels too. Keep an entire
++    // fine or diagonal gesture direct, including large inertial deltas.
++    // Use the same glide on both axes and on redirected wheel steps.
++    const pixels = e.deltaMode === 0;
++    if (pixels && ((dx && dy) || Math.max(Math.abs(dx), Math.abs(dy)) < 40)) lock.direct = true;
++    const smooth = e.cancelable !== false && (!pixels || (!lock.direct && !lock.el._layer));
++    if (lock.native && !smooth) {
+       this.wheelNatively(lock.el);
+       return;
+     }
+@@ -11789,9 +11795,5 @@
+       }
+       return;
+     }
+-    // Wheel notches glide; touchpads move with the fingers.
+-    // Pixel-mode input may already contain touchpad inertia, including large
+-    // deltas. Its magnitude cannot distinguish a notch from a finger.
+-    const smooth = e.deltaMode !== 0;
+     this.scrollSmoothly(el, el._horizontal ? d : 0, el._horizontal ? 0 : d, smooth);
+   }
+@@ -11902,13 +11904,27 @@
        a = el._glide = { x: el.scrollLeft, y: el.scrollTop, frame: 0, timer: 0, last: 0 };
        this.drive(el, 1);
      }
@@ -161,17 +186,17 @@
 +      a.dx = x - a.at[0];
 +      a.dy = y - a.at[1];
 +      a.distance = Math.max(Math.abs(a.dx), Math.abs(a.dy));
-+      a.duration = (8.5 - Math.min(1, Math.max(0, (a.distance - 120) / 360))) * 1000 / 60;
++      a.duration = (8 + 0.75 * Math.min(1, Math.max(0, (a.distance - 120) / 360))) * 1000 / 60;
 +      a.elapsed = 0;
 +      if (!a.frame || reverse) a.speed = 0;
-+      a.slope = a.speed && a.distance ? Math.min(3, a.speed * a.duration / a.distance) : 1.2;
++      a.slope = a.speed && a.distance ? Math.min(3, a.speed * a.duration / a.distance) : 0.4;
 +    }
 +    a.x = x;
 +    a.y = y;
      const settle = () => {
        if (a.frame || a.timer) return;
        el._glide = null;
-@@ -11921,16 +11936,18 @@
+@@ -11921,16 +11937,18 @@
        el.scrollLeft = a.x;
        el.scrollTop = a.y;
      } else if (!a.frame) {
@@ -199,7 +224,7 @@
          el.scrollLeft = a.at[0];
          el.scrollTop = a.at[1];
          a.frame = done ? 0 : requestAnimationFrame(step);
-@@ -12052,7 +12069,7 @@
+@@ -12052,7 +12070,7 @@
  
    /** One frame of `el`'s scroll animation (`animateScroll`). */
    stepScroll(el, a, now) {

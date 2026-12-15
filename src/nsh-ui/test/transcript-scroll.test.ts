@@ -225,7 +225,7 @@ test("drag gestures pause chasing and never fight the user", () => {
   expect(h.ctrl.following()).toBe(false);
 });
 
-test("tail growth coalesces into a single rAF scrollToEnd and cancels immediately on upward wheel", () => {
+test("line wraps coalesce into one native glide and cancel immediately on upward wheel", () => {
   const h = createHarness();
   h.ctrl.handleScroll(scrollEvent(600, 1200, 600));
   h.calls.length = 0;
@@ -239,7 +239,7 @@ test("tail growth coalesces into a single rAF scrollToEnd and cancels immediatel
 
   h.flushFrame();
   expect(h.calls.length).toBe(1);
-  expect(h.calls[0]).toEqual({ kind: "end", animated: false });
+  expect(h.calls[0]).toEqual({ kind: "offset", offset: 644, animated: true });
   expect(h.pendingFrameCount()).toBe(0);
 
   // Interrupting a queued follow rAF with upward wheel cancels it cleanly.
@@ -251,6 +251,24 @@ test("tail growth coalesces into a single rAF scrollToEnd and cancels immediatel
   expect(h.pendingFrameCount()).toBe(0);
   h.flushFrame();
   expect(h.calls.length).toBe(0);
+});
+
+test("new measurements retarget a glide without chasing its frames or animating a page replacement", () => {
+  const h = createHarness();
+  h.ctrl.handleScroll(scrollEvent(600, 1200));
+  h.ctrl.handleTailResize(24);
+  h.ctrl.handleScroll(scrollEvent(600, 1224));
+  h.flushFrame();
+  expect(h.calls).toEqual([{ kind: "offset", offset: 624, animated: true }]);
+  h.ctrl.handleScroll(scrollEvent(612, 1224));
+  expect(h.pendingFrameCount()).toBe(0);
+  h.ctrl.handleScroll(scrollEvent(617, 1248));
+  h.flushFrame();
+  expect(h.calls[1]).toEqual({ kind: "offset", offset: 648, animated: true });
+  h.ctrl.handleTailResize(610);
+  h.flushFrame();
+  expect(h.calls[2]).toEqual({ kind: "end", animated: false });
+  expect(h.ctrl.following()).toBe(true);
 });
 
 test("farFromEnd updates coarsely at threshold and isScrolling settles after scroll activity", () => {

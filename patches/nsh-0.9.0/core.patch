@@ -110,7 +110,7 @@
 -//! where the glide is, at the speed it has there, so a run of steps flows
 -//! into one motion instead of restarting each time. Without it every step
 -//! landed at once, a jump per event. Times are ms, offsets points.
-+//! A discrete wheel step takes 125–142 ms. Same-direction steps extend
++//! A discrete wheel step takes 133–146 ms. Same-direction steps extend
 +//! the target at the glide's current speed. Reversing cancels the distance
 +//! still queued and starts from the last displayed offset.
 +//! Times are ms, offsets points.
@@ -126,8 +126,8 @@
  const FRAME: f64 = 1000.0 / 60.0;
 -/// Chromium's `kInverseDelta*`: steps up to 120 points take 12 frames,
 -/// from 480 points 6, linearly between.
-+/// Keep even accelerated steps on screen for at least 7.5 frames. A
-+/// smaller step gets one more frame, still within the 150 ms idle window.
++/// Give longer steps more frames. Even accelerated steps settle within
++/// the 150 ms idle window. Keep the Web player's glide in sync.
  const RAMP_START: f64 = 120.0;
  const RAMP_END: f64 = 480.0;
 -const MIN_FRAMES: f64 = 6.0;
@@ -135,12 +135,12 @@
 -/// The ease-in-out curve's control points (`kEaseInOutControlPoints`).
 -const X1: f64 = 0.42;
 -const X2: f64 = 0.58;
-+const MIN_FRAMES: f64 = 7.5;
-+const MAX_FRAMES: f64 = 8.5;
-+/// Linear time (x(t) = t) and initial slope 1.2. The first frame moves
-+/// immediately, but peak speed is only 1.35 times the mean for a new step.
++const MIN_FRAMES: f64 = 8.0;
++const MAX_FRAMES: f64 = 8.75;
++/// Linear time (x(t) = t). Start at 40% of the mean speed so even the
++/// first display frame moves, then accelerate and settle at zero speed.
 +const X1: f64 = 1.0 / 3.0;
-+const Y1_INITIAL: f64 = 0.4;
++const Y1_INITIAL: f64 = 0.4 / 3.0;
 +const X2: f64 = 2.0 / 3.0;
  const Y2: f64 = 1.0;
  /// Chromium's `kEpsilon` (points, and seconds for durations).
@@ -155,7 +155,17 @@
      y1: f64,
  }
 
-@@ -113,18 +110,23 @@
+@@ -107,24 +104,28 @@
+-/// How long a segment of `delta` takes, less what it is late by
+-/// (`EaseInOutSegmentDuration`, `kInverseDelta`).
++/// How long a segment of `delta` takes, less what it is late by.
+ fn segment(delta: Offset, late: f64) -> f64 {
+-    let slope = (MIN_FRAMES - MAX_FRAMES) / (RAMP_END - RAMP_START);
+-    let offset = MAX_FRAMES - RAMP_START * slope;
+-    let frames = (offset + major(delta).abs() * slope).clamp(MIN_FRAMES, MAX_FRAMES);
++    let progress = (major(delta).abs() - RAMP_START) / (RAMP_END - RAMP_START);
++    let frames = MIN_FRAMES + (MAX_FRAMES - MIN_FRAMES) * progress.clamp(0.0, 1.0);
++    // Sample against the display clock, independent of the refresh rate.
      (frames * FRAME - late).max(0.0)
  }
  
@@ -240,23 +250,22 @@
 -        assert!((d(40.0) - 200.0).abs() < 0.01);
 -        assert!((d(300.0) - 150.0).abs() < 0.01);
 -        assert!((d(1000.0) - 100.0).abs() < 0.01);
-+        assert!((d(40.0) - MAX_FRAMES * FRAME).abs() < 0.01);
++        assert!((d(40.0) - MIN_FRAMES * FRAME).abs() < 0.01);
 +        assert!((d(300.0) - (MIN_FRAMES + MAX_FRAMES) * 0.5 * FRAME).abs() < 0.01);
-+        assert!((d(1000.0) - MIN_FRAMES * FRAME).abs() < 0.01);
++        assert!((d(1000.0) - MAX_FRAMES * FRAME).abs() < 0.01);
      }
  
      #[test]
--    fn eases_in_and_out_and_arrives() {
-+    fn eases_out_and_arrives() {
+     fn eases_in_and_out_and_arrives() {
          let to = y(100.0);
          let g = Glide::new(Offset::default().into(), to.into(), 0.0);
 -        assert_eq!(g.at(to, -FRAME), Offset::default());
 +        assert_eq!(g.at(to, 0.0), Offset::default());
 +        let first_frame = g.at(to, FRAME).y;
-+        assert!((10.0..20.0).contains(&first_frame), "{first_frame}");
++        assert!((5.0..10.0).contains(&first_frame), "{first_frame}");
          let mid = g.at(to, g.start + g.total / 2.0).y;
 -        assert!((mid - 50.0).abs() < 0.5);
-+        assert!((55.0..70.0).contains(&mid), "{mid}");
++        assert!((mid - 55.0).abs() < 0.5, "{mid}");
          assert_eq!(g.at(to, g.end()), to);
      }
  
