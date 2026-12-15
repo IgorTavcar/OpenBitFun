@@ -1230,6 +1230,13 @@ export function removeSessionFromEvent(sessionId: string, device: string): void 
     sessionTotal.update(total => Math.max(0, total - 1));
   }
   const key = sessionKey(sessionId, owner);
+  // A closed split can still have a BTW pane pointing at this cached parent.
+  workspaceSessionSummaryCacheFor(backendConnection()).update(current => {
+    if (!current[key]) return current;
+    const next = { ...current };
+    delete next[key];
+    return next;
+  });
   forgetRecentTails(key);
   if (activeSessionKey() === key) {
     setActiveSession(null);

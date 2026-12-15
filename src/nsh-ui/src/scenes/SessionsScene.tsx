@@ -448,6 +448,7 @@ import {
   sessionIdOfKey,
   sessionKey,
   sessionSplitRatio,
+  sessionSummaryOnDevice,
   sessionTurns,
   sessions,
   setSessionSplitRatio,
@@ -3901,13 +3902,14 @@ function TurnWaitingIndicator(props: {
   );
 }
 
-/** Cheap O(items) check so TurnFooter never strips/joins markdown on mount. */
-function turnHasAssistantText(turn: unknown): boolean {
+/** Avoid joining the full answer on mount. BTW needs visible text for insertion. */
+function turnHasAssistantText(turn: unknown, visibleOnly = false): boolean {
   if (!turn || typeof turn !== "object") return false;
   const view = turn as { items?: ReadonlyArray<{ kind?: string; text?: string }> };
   if (Array.isArray(view.items)) {
     for (const item of view.items) {
-      if (item?.kind === "text" && typeof item.text === "string" && item.text.trim().length > 0) {
+      if (item?.kind === "text" && typeof item.text === "string" &&
+          (visibleOnly ? stripVisualizeDirectives(item.text) : item.text).trim().length > 0) {
         return true;
       }
     }
@@ -3916,14 +3918,72 @@ function turnHasAssistantText(turn: unknown): boolean {
   return turnAnswerText(turn).length > 0;
 }
 
-/** The answer text of one persisted turn, for its footer's copy button. */
+/** Keep leading indentation when quoting a code block. */
 function turnAnswerText(turn: unknown): string {
   return turnParts(turn)
     .filter(part => part.role === "assistant")
     .map(part => stripVisualizeDirectives(part.text))
     .filter(Boolean)
     .join("\n\n")
-    .trim();
+    .trimEnd();
+}
+
+function insertBtwExchange(turnId: string, answer: string): boolean {
+  const entry = sideQuestionHistory().find(item => item.turnId === turnId);
+  if (!entry || entry.state !== "done" || !answer || sideQuestionClosing()) return false;
+  const { parentSessionId, deviceId, workspaceId } = entry;
+  const key = sessionKey(parentSessionId, deviceId);
+  // BTW occupies the second pane, including when it was launched from a split.
+  // Reopen that parent before focusing, never append to the other visible chat.
+  if (activeSessionKey() !== key) {
+    const parent = sessionSummaryOnDevice(parentSessionId, deviceId);
+    if (!isSessionArchived(parent) && (parent || fleetSessionRow(deviceId, parentSessionId))) {
+      selectSession(parentSessionId, deviceId, workspaceId);
+    }
+    if (activeSessionKey() !== key) {
+      pushToast(tr("btw.parentUnavailable"), "warning");
+      return false;
+    }
+  }
+  const quote = [
+    `**${tr("btw.quoteTitle")}**`,
+    ...(entry.question ? [`**${tr("btw.quoteQuestion")}**`, entry.question] : []),
+    `**${tr("btw.quoteAnswer")}**`,
+    answer,
+  ].join("\n\n");
+  captureSessionDraft(key).update(draft => ({ ...draft, text: appendTranscriptQuote(draft.text, quote) }));
+  // On phones the side question is a modal. Keep keyboard focus inside it.
+  if (!compactLayout()) {
+    focusPane(0);
+    queueMicrotask(() => {
+      if (activeSessionKey() === key) composerInputRef?.focus();
+    });
+  }
+  return true;
+}
+
+function BtwInsertButton(props: { turn: unknown; turnId: string }) {
+  const insertedId = signal("");
+  const inserted = () => insertedId() === props.turnId;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(timer));
+  return (
+    <IconButton
+      icon={inserted() ? "check" : "corner-down-left"}
+      boxSize={messageActionSize()}
+      iconSize={flowMetadata.metadataIconSize}
+      testID={`btw-insert-${props.turnId}`}
+      accessibilityLabel={tr(inserted() ? "btw.inserted" : "btw.insert")}
+      tooltip={tr(inserted() ? "btw.inserted" : "btw.insert")}
+      onPress={() => {
+        const id = props.turnId;
+        if (inserted() || !insertBtwExchange(id, turnAnswerText(props.turn))) return;
+        insertedId.set(id);
+        clearTimeout(timer);
+        timer = setTimeout(() => insertedId.set(""), 1500);
+      }}
+    />
+  );
 }
 
 function turnTokenLabel(turn: unknown): string {
@@ -4010,13 +4070,13 @@ function TurnFooter(props: {
   turn: unknown;
   preferences: TurnFooterReader;
   visible?: boolean;
-  allowFork?: boolean;
+  btw?: boolean;
   pane: 0 | 1;
 }) {
   const secondary = props.pane === 1;
   const session = secondary ? secondarySessionKey : activeSessionKey;
   const running = secondary ? secondaryRunningTurnId : runningTurnId;
-  const hasAnswer = computed(() => turnHasAssistantText(props.turn));
+  const hasAnswer = computed(() => turnHasAssistantText(props.turn, props.btw));
   const turnId = computed(() => turnKeyOf(props.turn));
   const meta = computed(() => turnMetadataLabel(props.turn, props.preferences()));
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -4039,7 +4099,7 @@ function TurnFooter(props: {
           accessibilityLabel={`copy-answer-${turnId()}`}
           tooltip={tr("chat.copyAnswer")}
           onPress={() => {
-            const text = turnAnswerText(props.turn);
+            const text = turnAnswerText(props.turn).trimStart();
             if (!text) return;
             const id = turnId();
             void Clipboard.writeText(text).then(() => {
@@ -4053,7 +4113,10 @@ function TurnFooter(props: {
           }}
         />
       </If>
-      <If when={props.allowFork !== false && !running() && !isSubagentSession(session()) ? turnId() : ""}>
+      <If when={props.btw && hasAnswer() && (props.turn as TranscriptTurnView).status === "done"}>
+        <BtwInsertButton turn={props.turn} turnId={turnId()} />
+      </If>
+      <If when={!props.btw && !running() && !isSubagentSession(session()) ? turnId() : ""}>
         {id => (
           <IconButton
             icon="git-branch"
@@ -5054,7 +5117,7 @@ function TranscriptBlockCell(props: {
                     pane={props.pane ?? 0}
                     turn={r().turn}
                     visible={hoveredSignal() === r().turnKey || compactLayout()}
-                    allowFork={!r().ephemeral && !props.ephemeral}
+                    btw={r().ephemeral || props.ephemeral}
                   />
                 </>
               }

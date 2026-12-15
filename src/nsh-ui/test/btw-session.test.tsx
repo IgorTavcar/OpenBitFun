@@ -1,11 +1,11 @@
 import { expect, open, test } from "nsh/test";
 import type { SessionTranscriptView, TranscriptTurnView } from "../src/api";
-import { createBackend, openSession } from "./support";
+import { composerValue, createBackend, openSession } from "./support";
 
 const DESKTOP = { width: 1440, height: 900, platform: "macos" as const };
 
-function btwBackend() {
-  const backend = createBackend();
+function btwBackend(options: { hostQueue?: boolean } = {}) {
+  const backend = createBackend(options);
   const requests: Record<string, unknown>[] = [];
   const reads: Record<string, unknown>[] = [];
   let view: Partial<SessionTranscriptView> = {};
@@ -70,6 +70,7 @@ test("BTW shares thinking, tools, streamed answers and hover footer without pers
   await send("text-chunk", { text: "Final answer." });
   await app.waitFor("Final answer.");
   expect(app.shows(`copy-answer-${turnId}`)).toBe(false);
+  expect(app.shows(`id:btw-insert-${turnId}`)).toBe(false);
   await send("dialog-turn-completed", {});
   await app.waitFor(`copy-answer-${turnId}`);
   await app.waitUntil(() => fixture.reads.length > 0);
@@ -95,9 +96,120 @@ test("BTW shares thinking, tools, streamed answers and hover footer without pers
   expect(fixture.requests[1]?.childSessionId).toBe(request.childSessionId);
   await send("text-chunk", { text: "Late old answer" });
   expect(app.texts().join("\n")).not.toContain("Late old answer");
+  // Quoting an earlier answer includes its own question while the next question runs.
+  await app.hover(`btw-turn-${request.requestId}`);
+  await app.press(`id:btw-insert-${turnId}`);
+  expect(composerValue(app)).toBe(
+    "> **Side conversation transcript**\n> \n> **Question**\n> \n> Inspect the router\n> \n> **Answer**\n> \n> Before tool.\n> \n> Final answer.\n\n",
+  );
+  expect(app.shows("side-question-stop")).toBe(true);
   await app.press("side-question-close");
   await app.press("side-question-close-confirm");
   await app.waitFor("id:side-question-pane", { state: "gone" });
+});
+
+test("BTW appends a quote once, preserves both drafts and keeps a running parent in control", async () => {
+  const fixture = btwBackend({ hostQueue: true });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: fixture.backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  await app.type("composer", "/btw Show code");
+  await app.press("Send");
+  await app.waitUntil(() => fixture.requests.length === 1);
+  const req = fixture.requests[0]!;
+  const turnId = `btw-turn-${req.requestId}`;
+  const insert = `id:btw-insert-${turnId}`;
+  const payload = { sessionId: req.childSessionId, turnId, roundId: "r1" };
+  fixture.backend.setRunningTurn(String(req.sessionId), "parent-running");
+  await app.host.send("openbitfun.event", { event: "agentic://dialog-turn-started",
+    payload: { sessionId: req.sessionId, turnId: "parent-running" } });
+  await app.waitFor("label:Stop");
+  await app.type("composer", "Original");
+  await app.paste("composer", { uris: ["file:///tmp/first.png", "file:///tmp/first.txt"] });
+  await app.waitFor("file-attachment-first.txt");
+  await app.type("side-question-input", "Follow up");
+  await app.host.send("openbitfun.event", { event: "agentic://text-chunk",
+    payload: { ...payload, text: "    let a = 1;\n    use(a);" } });
+  await app.host.send("openbitfun.event", { event: "agentic://dialog-turn-completed", payload });
+  await app.waitFor(insert);
+  await app.hover(`btw-turn-${req.requestId}`);
+  await app.press(insert);
+  const quoted = "Original\n\n> **Side conversation transcript**\n> \n> **Question**\n> \n> Show code\n> \n> **Answer**\n> \n>     let a = 1;\n>     use(a);\n\n";
+  expect(composerValue(app)).toBe(quoted);
+  expect(app.accessibility(insert)?.label).toBe("Added to the main draft");
+  expect(app.accessibility("primary-pane-focus")?.selected).toBe(true);
+  await app.keyboard.press("x");
+  expect(composerValue(app)).toBe(quoted + "x");
+  await app.press(insert);
+  expect(composerValue(app)).toBe(quoted + "x");
+  expect(composerValue(app, "side-question-input")).toBe("Follow up");
+  expect(app.shows("file-attachment-first.txt")).toBe(true);
+  expect(app.shows("attachment-preview-attachment-drop-1")).toBe(true);
+  expect(fixture.backend.actions()).not.toContain("stop_dialog_turn");
+  expect(fixture.backend.actions()).not.toContain("submit_user_message");
+  await app.press("label:Send");
+  expect(fixture.backend.userMessages[0]).toMatchObject({ sessionId: req.sessionId, outcome: "queued" });
+  await app.waitFor("label:Stop");
+});
+
+async function openAnsweredBtw() {
+  const fixture = btwBackend();
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: fixture.backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  await app.type("composer", "/btw Check");
+  await app.press("Send");
+  await app.waitUntil(() => fixture.requests.length === 1);
+  const req = fixture.requests[0]!;
+  const turnId = `btw-turn-${req.requestId}`;
+  const payload = { sessionId: req.childSessionId, turnId, roundId: "r1" };
+  await app.host.send("openbitfun.event", { event: "agentic://text-chunk", payload: { ...payload, text: "Answer" } });
+  await app.host.send("openbitfun.event", { event: "agentic://dialog-turn-completed", payload });
+  await app.waitFor(`id:btw-insert-${turnId}`);
+  return { app, req, turnId };
+}
+
+test("BTW on a narrow screen keeps the sheet open and the quote in the parent draft", async () => {
+  const { app, turnId } = await openAnsweredBtw();
+  await app.setViewport(390, 844);
+  await app.waitFor("side-question-compact-sheet");
+  await app.press(`id:btw-insert-${turnId}`);
+  expect(app.shows("side-question-compact-sheet")).toBe(true);
+  await app.setViewport(DESKTOP.width, DESKTOP.height);
+  await app.waitFor("id:primary-session-pane");
+  expect(composerValue(app)).toBe("> **Side conversation transcript**\n> \n> **Question**\n> \n> Check\n> \n> **Answer**\n> \n> Answer\n\n");
+});
+
+test("BTW never falls back to another session when its parent is deleted", async () => {
+  const { app, req, turnId } = await openAnsweredBtw();
+  await app.press("primary-pane-focus");
+  await openSession(app, "Terminal migration");
+  await app.type("composer", "Other draft");
+  await app.host.send("openbitfun.event", { event: "agentic://session-deleted", payload: { sessionId: req.sessionId } });
+  await app.hover(`btw-turn-${req.requestId}`);
+  await app.press(`id:btw-insert-${turnId}`);
+  await app.waitFor("The original conversation is unavailable. Copy the answer instead.");
+  expect(composerValue(app)).toBe("Other draft");
+});
+
+test("BTW hides insertion for failed, cancelled and empty replies", async () => {
+  const fixture = btwBackend();
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: fixture.backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  await app.type("composer", "/btw");
+  await app.press("Send");
+  for (const status of ["failed", "cancelled", "completed"]) {
+    const index = fixture.requests.length;
+    await app.type("side-question-input", "Question " + status);
+    await app.press("side-question-ask");
+    await app.waitUntil(() => fixture.requests.length === index + 1);
+    const req = fixture.requests[index]!;
+    const turnId = `btw-turn-${req.requestId}`;
+    const payload = { sessionId: req.childSessionId, turnId, roundId: "r1" };
+    if (status !== "completed") await app.host.send("openbitfun.event", { event: "agentic://text-chunk",
+      payload: { ...payload, text: "Partial answer" } });
+    await app.host.send("openbitfun.event", { event: `agentic://dialog-turn-${status}`, payload });
+    await app.waitFor(`turn-footer-${turnId}`);
+    expect(app.shows(`id:btw-insert-${turnId}`)).toBe(false);
+  }
 });
 
 test("saving a BTW conversation opens the persisted session in the same pane with its draft", async () => {

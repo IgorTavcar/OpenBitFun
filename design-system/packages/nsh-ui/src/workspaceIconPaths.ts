@@ -63,6 +63,7 @@ export const workspaceIconPaths = {
   "arrow-up": ["m5 12 7-7 7 7","M12 19V5"],
   "arrow-down": ["M12 5v14","m19 12-7 7-7-7"],
   "arrow-left": ["m12 19-7-7 7-7","M19 12H5"],
+  "corner-down-left": ["m9 10-5 5 5 5","M20 4v7a4 4 0 0 1-4 4H4"],
   "arrow-right": ["M5 12h14","m12 5 7 7-7 7"],
   "arrow-left-right": ["M8 3 4 7l4 4","M4 7h16","m16 21 4-4-4-4","M20 17H4"],
   "mic": ["M12 19v3","M19 10v2a7 7 0 0 1-14 0v-2","M12 2h0a3 3 0 0 1 3 3v7a3 3 0 0 1 -3 3h0a3 3 0 0 1 -3 -3v-7a3 3 0 0 1 3 -3Z"],

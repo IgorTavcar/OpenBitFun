@@ -107,4 +107,22 @@ test("a Markdown excerpt in a fleet split follows its session into the side ques
   expect(request()).toMatchObject({ target: "peer", args: { request: {
     sessionId: "session-2", workspaceId: "ws-b", workspacePath: "/srv/project", question: quoted + "Why?",
   } } });
+
+  // Opening BTW replaced the secondary pane. Return to its owner, not the local chat on the left.
+  const req = request()!.args.request as { childSessionId: string; requestId: string };
+  const turnId = `btw-turn-${req.requestId}`;
+  const payload = { sessionId: req.childSessionId, turnId, roundId: "r1" };
+  await app.host.send("openbitfun.obpFrames", ["text-chunk", "dialog-turn-completed"].map((event, index) =>
+    JSON.stringify({ jsonrpc: "2.0", method: "event", params: {
+      seq: index + 1, origin: "peer", event: `agentic://${event}`, payload: { ...payload, text: "Peer answer" },
+    } })));
+  await app.waitFor(`id:btw-insert-${turnId}`);
+  await app.hover(`btw-turn-${req.requestId}`);
+  await app.press(`id:btw-insert-${turnId}`);
+  expect(composerValue(app)).toBe(appendTranscriptQuote(quoted,
+    `**Side conversation transcript**\n\n**Question**\n\n${quoted}Why?\n\n**Answer**\n\nPeer answer`));
+  expect(app.shows("side-question-input")).toBe(true);
+  await app.press("label:Entry chat");
+  expect(composerValue(app)).toBe("Local draft");
+  expect(host.fleetCalls.some(call => call.command === "submit_user_message")).toBe(false);
 });
