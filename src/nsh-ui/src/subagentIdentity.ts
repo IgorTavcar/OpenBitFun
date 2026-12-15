@@ -4,6 +4,26 @@
 
 import { characterIds, type CharacterId } from "../../../design-system/packages/nsh-ui/src/brandArtwork";
 import { tr } from "./i18n";
+import { acpClientIdOf } from "./shared/acpIdentity";
+
+const ACP_SUBAGENT_BRANDS = new Map([
+  ["codex", "Codex"],
+  ["claude-code", "Claude Code"],
+  ["opencode", "OpenCode"],
+  ["antigravity", "Antigravity"],
+]);
+
+/** Only explicit child types identify a product. Agent aliases are user-defined. */
+export function resolveAcpSubagent(...types: (string | null | undefined)[]) {
+  for (const type of types) {
+    const clientId = acpClientIdOf(type);
+    if (!clientId) continue;
+    const productId = clientId.toLowerCase();
+    const name = ACP_SUBAGENT_BRANDS.get(productId);
+    return { clientId, productId: name ? productId : undefined, name };
+  }
+  return undefined;
+}
 
 export const SUBAGENT_AVATAR_CATALOG_VERSION = "subagent-identity-v1";
 const SUBAGENT_NAMES_VERSION = "subagent-names-v1";

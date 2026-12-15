@@ -332,6 +332,7 @@ impl ConversationCoordinator {
         let ceiling = PermissionRuntimeCeiling::try_new(facts.ceiling)
             .map_err(|e| OpenBitFunError::validation(e.to_string()))?;
         let request = HiddenSubagentExecutionRequest {
+            external_executor: None,
             requested_agent_id: None,
             target_session_id: Some(session.session_id.clone()),
             dialog_turn_id: Some(turn.turn_id.clone()),

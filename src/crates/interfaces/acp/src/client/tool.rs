@@ -18,6 +18,7 @@ use super::config::AcpClientConfig;
 use super::manager::AcpClientService;
 
 pub(super) struct AcpAgentTool {
+    delegates: bool,
     client_id: String,
     service: Arc<AcpClientService>,
     definition: AcpExternalAgentToolDefinition,
@@ -26,11 +27,13 @@ pub(super) struct AcpAgentTool {
 impl AcpAgentTool {
     pub(super) fn new(
         client_id: String,
-        config: AcpClientConfig,
+        config: &AcpClientConfig,
         service: Arc<AcpClientService>,
+        delegates: bool,
     ) -> Self {
-        let definition = acp_external_agent_definition_for_config(&client_id, &config);
+        let definition = acp_external_agent_definition_for_config(&client_id, config);
         Self {
+            delegates,
             client_id,
             service,
             definition,
@@ -159,41 +162,52 @@ impl Tool for AcpAgentTool {
             .get("timeout_seconds")
             .and_then(|value| value.as_u64());
 
-        let cancel_workspace_path = workspace_path.clone();
-        let cancel_session_id = openbitfun_session_id.clone();
-        let wait_cancelled = async {
-            match context.cancellation_token() {
-                Some(token) => token.cancelled().await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let response = tokio::select! {
-            result = self.service.prompt_agent(
-                &self.client_id,
-                prompt,
-                workspace_path,
-                None,
-                openbitfun_session_id,
-                None,
-                timeout_seconds,
-            ) => result?,
-            _ = wait_cancelled => {
-                let _ = self
-                    .service
-                    .cancel_agent_session(
-                        &self.client_id,
-                        cancel_workspace_path,
-                        cancel_session_id.clone(),
-                        None,
-                    )
-                    .await;
-                let _ = self
-                    .service
-                    .cancel_openbitfun_session(&cancel_session_id)
-                    .await;
-                return Err(OpenBitFunError::Cancelled(
-                    "ACP tool execution cancelled".to_string(),
+        let response = if self.delegates {
+            if workspace_path.as_deref().map(std::path::Path::new) != context.workspace_root() {
+                return Err(OpenBitFunError::tool(
+                    "Delegating ACP tasks inherit the current workspace".to_string(),
                 ));
+            }
+            self.service
+                .run_delegating_tool(context, &self.client_id, prompt, timeout_seconds)
+                .await?
+        } else {
+            let cancel_workspace_path = workspace_path.clone();
+            let cancel_session_id = openbitfun_session_id.clone();
+            let wait_cancelled = async {
+                match context.cancellation_token() {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                result = self.service.prompt_agent(
+                    &self.client_id,
+                    prompt,
+                    workspace_path,
+                    None,
+                    openbitfun_session_id,
+                    None,
+                    timeout_seconds,
+                ) => result?,
+                _ = wait_cancelled => {
+                    let _ = self
+                        .service
+                        .cancel_agent_session(
+                            &self.client_id,
+                            cancel_workspace_path,
+                            cancel_session_id.clone(),
+                            None,
+                        )
+                        .await;
+                    let _ = self
+                        .service
+                        .cancel_openbitfun_session(&cancel_session_id)
+                        .await;
+                    return Err(OpenBitFunError::Cancelled(
+                        "ACP tool execution cancelled".to_string(),
+                    ));
+                }
             }
         };
 
@@ -232,6 +246,7 @@ mod tests {
                 enabled: true,
                 description: Some("Implements complex code changes".to_string()),
                 best_for: Some("Cross-file refactors".to_string()),
+                ..Default::default()
             },
             permission_mode: AcpClientPermissionMode::Ask,
         };

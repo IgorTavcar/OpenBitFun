@@ -37,7 +37,10 @@ fn attach_cursor(payload: &mut Value, cursor: AcpEventCursor) {
     payload["__openbitfunRuntimeEventCursor"] = cursor.cursor.into();
 }
 
-struct SubmissionReceipt {
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SubmissionReceipt {
+    steered_turn: Option<String>,
     client: String,
     input_hash: [u8; 32],
     original_input_hash: [u8; 32],
@@ -121,10 +124,16 @@ pub(super) fn hash_receipt_text(value: &str) -> [u8; 32] {
     out
 }
 
+pub(super) struct SteeringCheckpoint {
+    pub path: std::path::PathBuf,
+    pub receipts: [(String, SubmissionReceipt); 2],
+}
+
 impl SubmissionReceipt {
     fn new(client: &str, input: &str, original_input: &str) -> Self {
         Self {
             client: client.into(),
+            steered_turn: None,
             input_hash: hash_receipt_text(input),
             original_input_hash: hash_receipt_text(original_input),
         }
@@ -150,9 +159,11 @@ pub struct AcpExecutionSnapshot {
 }
 
 struct Execution {
+    storage: Option<std::path::PathBuf>,
     transcript: Option<DialogTurnData>,
     awaiting_history: bool,
     prompt_submitted: bool,
+    steering_target: Option<String>,
     turn_id: String,
     running: bool,
     cancelling: bool,
@@ -162,6 +173,23 @@ struct Execution {
     // remote session handle. Explicit session release drops both. A frontend
     // reload/retry must not submit an accepted prompt a second time.
     receipts: HashMap<String, SubmissionReceipt>,
+}
+
+impl Execution {
+    fn idle() -> Self {
+        Self {
+            storage: None,
+            transcript: None,
+            awaiting_history: false,
+            prompt_submitted: false,
+            steering_target: None,
+            turn_id: String::new(),
+            running: false,
+            cancelling: false,
+            pending_cancel: tokio::sync::watch::channel(false).0,
+            receipts: HashMap::new(),
+        }
+    }
 }
 
 struct State {
@@ -222,7 +250,7 @@ impl AcpExecutions {
         client: &str,
         input: &str,
         original_input: &str,
-        transcript: Option<(DialogTurnData, bool)>,
+        transcript: Option<(DialogTurnData, bool, std::path::PathBuf)>,
     ) -> Result<Option<Value>, String> {
         let fingerprint = SubmissionReceipt::new(client, input, original_input);
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -233,16 +261,7 @@ impl AcpExecutions {
         let execution = state
             .sessions
             .entry(session.into())
-            .or_insert_with(|| Execution {
-                transcript: None,
-                awaiting_history: false,
-                prompt_submitted: false,
-                turn_id: String::new(),
-                running: false,
-                cancelling: false,
-                pending_cancel: tokio::sync::watch::channel(false).0,
-                receipts: HashMap::new(),
-            });
+            .or_insert_with(Execution::idle);
         if let Some(accepted) = execution.receipts.get(turn) {
             return accepted
                 .matches(client, input, original_input)
@@ -251,8 +270,12 @@ impl AcpExecutions {
         if execution.running {
             return Err("ACP session is still executing its previous turn".into());
         }
-        execution.awaiting_history = transcript.as_ref().is_some_and(|(_, pending)| *pending);
-        let transcript = transcript.map(|(data, _)| data);
+        let (transcript, pending, storage) = match transcript {
+            Some((data, pending, path)) => (Some(data), pending, Some(path)),
+            None => (None, false, None),
+        };
+        execution.awaiting_history = pending;
+        execution.storage = storage;
         let turn_index = transcript
             .as_ref()
             .filter(|_| !execution.awaiting_history)
@@ -273,6 +296,7 @@ impl AcpExecutions {
         });
         execution.transcript = transcript;
         execution.prompt_submitted = false;
+        execution.steering_target = None;
         execution.turn_id = turn.into();
         execution.running = true;
         execution.cancelling = false;
@@ -373,6 +397,116 @@ impl AcpExecutions {
             execution.receipts[&execution.turn_id].client.clone(),
             execution.turn_id.clone(),
         ))
+    }
+
+    pub(super) fn set_steering_target(&self, session: &str, turn: &str, remote: &str) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = state
+            .sessions
+            .get_mut(session)
+            .filter(|e| e.running && e.turn_id == turn)
+        {
+            e.steering_target = Some(remote.into());
+        }
+    }
+
+    pub(super) fn steering_target(&self, session: &str, turn: &str) -> Result<String, String> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let e = state
+            .sessions
+            .get(session)
+            .filter(|e| e.running && e.turn_id == turn && !e.cancelling)
+            .ok_or("The ACP turn is stopping or has already ended.")?;
+        e.steering_target.clone().ok_or_else(|| {
+            "The ACP agent is still starting. Wait for it to begin before steering.".into()
+        })
+    }
+
+    pub(super) fn restore_receipts(
+        &self,
+        session: &str,
+        receipts: HashMap<String, SubmissionReceipt>,
+    ) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !receipts.is_empty() {
+            state
+                .sessions
+                .entry(session.into())
+                .or_insert_with(Execution::idle)
+                .receipts
+                .extend(receipts);
+        }
+    }
+
+    pub(super) fn prior_steer(&self, session: &str, id: &str) -> Option<String> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .sessions
+            .get(session)?
+            .receipts
+            .get(id)?
+            .steered_turn
+            .clone()
+    }
+
+    pub(super) fn record_steer(
+        &self,
+        session: &str,
+        turn: &str,
+        id: &str,
+        content: &str,
+        display: &str,
+    ) -> Result<
+        (
+            openbitfun_events::AgenticFrontendEvent,
+            Option<SteeringCheckpoint>,
+        ),
+        String,
+    > {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let journal = state
+            .journal
+            .clone()
+            .ok_or("ACP execution journal unavailable")?;
+        let e = state
+            .sessions
+            .get_mut(session)
+            .filter(|e| e.running && e.turn_id == turn)
+            .ok_or("The steered ACP turn has been released.")?;
+        let mut receipt = SubmissionReceipt::new(&e.receipts[turn].client, content, display);
+        receipt.steered_turn = Some(turn.into());
+        e.receipts.insert(id.into(), receipt);
+        let event = AgenticEvent::UserSteeringInjected {
+            session_id: session.into(),
+            turn_id: turn.into(),
+            steering_id: id.into(),
+            round_index: e
+                .transcript
+                .as_ref()
+                .and_then(|d| d.model_rounds.last())
+                .map_or(0, |r| r.round_index),
+            content: content.into(),
+            display_content: display.into(),
+        };
+        let cursor = journal.record(&event);
+        if let Some(data) = e.transcript.as_mut() {
+            super::transcript::apply_event(data, &event, super::transcript::now_ms());
+        }
+        let mut projected = openbitfun_events::project_agentic_frontend_event(event)
+            .ok_or("Missing steering projection")?;
+        if let Some(cursor) = cursor {
+            attach_cursor(&mut projected.payload, cursor);
+        }
+        // Snapshot both fingerprints before releasing the table. The displayed
+        // transcript now includes the follow-up and cannot validate the parent.
+        let checkpoint = e.storage.as_ref().map(|path| SteeringCheckpoint {
+            path: path.clone(),
+            receipts: [
+                (turn.into(), e.receipts[turn].clone()),
+                (id.into(), e.receipts[id].clone()),
+            ],
+        });
+        Ok((projected, checkpoint))
     }
 
     pub(super) fn is_cancelling(&self, session: &str) -> bool {

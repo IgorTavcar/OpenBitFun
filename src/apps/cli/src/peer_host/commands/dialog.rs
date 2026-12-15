@@ -990,6 +990,13 @@ pub(crate) async fn submit_user_message(
         );
     }
 
+    let send_during_turn = request
+        .get("sendDuringTurn")
+        .or_else(|| request.get("send_during_turn"))
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value::<ChatInputSendDuringTurn>(value.clone()))
+        .transpose()
+        .map_err(|error| format!("Invalid sendDuringTurn: {error}"))?;
     if let Some(client_id) = resolved_acp_client_id {
         let workspace_id = workspace_id.or(recovered_workspace);
         if workspace_id.is_none() && workspace_path.is_none() {
@@ -1021,6 +1028,29 @@ pub(crate) async fn submit_user_message(
             .get("userMessageMetadata")
             .filter(|value| !value.is_null())
             .cloned();
+        if let Some(service) = crate::get_acp_client_service() {
+            let has_context = image_contexts.as_ref().is_some_and(|v| !v.is_empty())
+                || user_message_metadata
+                    .as_ref()
+                    .is_some_and(|m| m.get("acpHandoff").is_some());
+            if let Some((running, event)) = service
+                .steer_if_running(
+                    &session_id,
+                    &client_id,
+                    &turn_id,
+                    &text,
+                    display_text.as_deref(),
+                    send_during_turn,
+                    has_context,
+                )
+                .await?
+            {
+                if let Some(event) = event {
+                    crate::obp_host::publish_event(&event.event_name, &event.payload);
+                }
+                return Ok(json!({"outcome":"steered","turnId":running,"steeringId":turn_id}));
+            }
+        }
         let acp_request = json!({
             "request": {
                 "sessionId": session_id,
@@ -1037,6 +1067,11 @@ pub(crate) async fn submit_user_message(
             }
         });
         super::acp::start_acp_dialog_turn(state, &acp_request).await?;
+        if let Some(parent) = crate::get_acp_client_service()
+            .and_then(|service| service.steering_turn_id(&session_id, &turn_id))
+        {
+            return Ok(json!({"outcome":"steered","turnId":parent,"steeringId":turn_id}));
+        }
         return Ok(json!({
             "outcome": "started",
             "turnId": turn_id,
@@ -1062,13 +1097,6 @@ pub(crate) async fn submit_user_message(
     } else {
         peer_image_attachments(request)?
     };
-    let send_during_turn = request
-        .get("sendDuringTurn")
-        .or_else(|| request.get("send_during_turn"))
-        .filter(|value| !value.is_null())
-        .map(|value| serde_json::from_value::<ChatInputSendDuringTurn>(value.clone()))
-        .transpose()
-        .map_err(|error| format!("Invalid sendDuringTurn: {error}"))?;
     let metadata = peer_dialog_metadata(request)?;
 
     let dialog_request = AgentDialogTurnRequest {

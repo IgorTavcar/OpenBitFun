@@ -234,6 +234,268 @@ impl TestSession {
 }
 
 #[tokio::test]
+async fn live_steer_targets_the_running_prompt_once_and_stop_still_works() -> OpenBitFunResult<()> {
+    use openbitfun_core::service::config::types::ChatInputSendDuringTurn::{Immediate, Queue};
+    let session = TestSession::new().await?;
+    session.save_history(json!({})).await?;
+    let mut agent = session.connect(None).await;
+    session.admit("turn", "original").await?;
+    let service = &session.service;
+    let steer = |id, policy| {
+        service.steer_if_running(CHAT, "opencode", id, "follow-up", None, Some(policy), false)
+    };
+    let (stream, ()) = tokio::join!(
+        session.stream("turn", "original", None, |_| Ok(())),
+        async {
+            agent
+                .reply("session/new", json!({"result":{"sessionId":"remote"}}))
+                .await;
+            let prompt = agent.request().await;
+            assert_eq!(prompt["method"], "session/prompt");
+            assert!(steer("s", Immediate)
+                .await
+                .unwrap_err()
+                .contains("does not support"));
+            service
+                .clients
+                .get(&session_client_connection_id("opencode", CHAT))
+                .unwrap()
+                .supports_steering
+                .store(true, Ordering::Release);
+            assert!(steer("s", Queue)
+                .await
+                .unwrap_err()
+                .contains("cannot queue"));
+            let (result, params) = tokio::join!(
+                steer("s", Immediate),
+                agent.reply(
+                    "_session/steering",
+                    json!({"result":{"outcome":"injected"}})
+                )
+            );
+            assert_eq!(params["sessionId"], "remote");
+            assert_eq!(params["prompt"][0]["text"], "follow-up");
+            assert_eq!(
+                params["_meta"]["steering"]["idleBehavior"],
+                "promptRequired"
+            );
+            let (target, event) = result.unwrap().unwrap();
+            assert_eq!(target, "turn");
+            assert_eq!(
+                event.unwrap().event_name,
+                "agentic://user-steering-injected"
+            );
+            assert!(steer("s", Immediate).await.unwrap().unwrap().1.is_none());
+            let (late, _) = tokio::join!(
+                steer("late", Immediate),
+                agent.reply(
+                    "_session/steering",
+                    json!({"result":{"outcome":"promptRequired"}})
+                )
+            );
+            assert!(late.is_err());
+            assert!(service.cancel_openbitfun_session(CHAT).await.unwrap());
+            assert_eq!(agent.request().await["method"], "session/cancel");
+            assert!(steer("after-stop", Immediate).await.is_err());
+            agent
+                .send(
+                    json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"cancelled"}}),
+                )
+                .await;
+        }
+    );
+    stream?;
+    let mut payload = json!({"sessionId":CHAT,"turnId":"turn"});
+    service
+        .finish_dialog_turn(
+            CHAT,
+            Some(session.root.path()),
+            "agentic://dialog-turn-cancelled",
+            &mut payload,
+        )
+        .await?;
+    assert_eq!(service.running_turn_id(CHAT), None);
+    assert!(steer("s", Immediate).await.unwrap().unwrap().1.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_recovers_steering_and_original_submission_receipts() -> OpenBitFunResult<()> {
+    use openbitfun_core::service::config::types::ChatInputSendDuringTurn::Immediate;
+    let mut session = TestSession::new().await?;
+    session.save_history(json!({})).await?;
+    let mut agent = session.connect(None).await;
+    session
+        .admit_with("turn", "expanded original", "original")
+        .await?;
+    let service = &session.service;
+    let (stream, ()) = tokio::join!(
+        session.stream("turn", "expanded original", None, |_| Ok(())),
+        async {
+            agent
+                .reply("session/new", json!({"result":{"sessionId":"remote"}}))
+                .await;
+            let prompt = agent.request().await;
+            assert_eq!(prompt["method"], "session/prompt");
+            service
+                .clients
+                .get(&session_client_connection_id("opencode", CHAT))
+                .unwrap()
+                .supports_steering
+                .store(true, Ordering::Release);
+            let (result, _) = tokio::join!(
+                service.steer_if_running(
+                    CHAT,
+                    "opencode",
+                    "s",
+                    "expanded follow-up",
+                    Some("follow-up"),
+                    Some(Immediate),
+                    false
+                ),
+                agent.reply(
+                    "_session/steering",
+                    json!({"result":{"outcome":"injected"}})
+                )
+            );
+            assert_eq!(result.unwrap().unwrap().0, "turn");
+            agent.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"remote","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer"}}}})).await;
+            agent
+                .send(json!({"jsonrpc":"2.0","id":prompt["id"],"result":{"stopReason":"end_turn"}}))
+                .await;
+        }
+    );
+    stream?;
+    let mut payload = json!({"sessionId":CHAT,"turnId":"turn"});
+    service
+        .finish_dialog_turn(
+            CHAT,
+            Some(session.root.path()),
+            "agentic://dialog-turn-completed",
+            &mut payload,
+        )
+        .await?;
+    let stored = session
+        .storage
+        .load_dialog_turn(session.root.path(), CHAT, 0)
+        .await?
+        .unwrap();
+    assert_eq!(stored.user_message.content, "original\n\nfollow-up");
+    assert_eq!(
+        stored.user_message.metadata.unwrap()["acpSteeringIds"],
+        json!(["s"])
+    );
+
+    // The first request on a cold host goes through admission because there
+    // is no running execution yet. It must never allocate a new dialog turn.
+    session.restart()?;
+    assert!(session
+        .admit_with("s", "expanded follow-up", "follow-up")
+        .await?
+        .is_none());
+    assert_eq!(
+        session.service.steering_turn_id(CHAT, "s").as_deref(),
+        Some("turn")
+    );
+    assert_eq!(session.service.running_turn_id(CHAT), None);
+    assert!(session.admit("s", "different").await.is_err());
+
+    session.restart()?;
+    assert!(session
+        .admit_with("turn", "expanded original", "original")
+        .await?
+        .is_none());
+    assert!(session
+        .admit_with("turn", "changed", "original")
+        .await
+        .is_err());
+    assert!(session
+        .admit_with("turn", "expanded original", "changed")
+        .await
+        .is_err());
+    let (parent, event) = session
+        .service
+        .steer_if_running(
+            CHAT,
+            "opencode",
+            "s",
+            "expanded follow-up",
+            Some("follow-up"),
+            Some(Immediate),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent, "turn");
+    assert!(event.is_none());
+    assert!(session
+        .storage
+        .load_dialog_turn(session.root.path(), CHAT, 1)
+        .await?
+        .is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn delegation_credentials_are_fresh_on_new_resume_and_load() -> OpenBitFunResult<()> {
+    use agent_client_protocol::schema::McpCapabilities;
+
+    let mut keys = std::collections::HashSet::new();
+    for (method, history) in [
+        ("session/new", json!({})),
+        ("session/resume", json!({"acpRemoteSessionId":"original"})),
+        (
+            "session/load",
+            json!({"acpRemoteSessionId":"original","acpRestoreRequired":true}),
+        ),
+    ] {
+        let session = TestSession::new().await?;
+        session.save_history(history).await?;
+        let path = session.root.path();
+        let capabilities = AgentCapabilities::new()
+            .mcp_capabilities(McpCapabilities::new().http(true))
+            .load_session(true)
+            .session_capabilities(
+                SessionCapabilities::new().resume(SessionResumeCapabilities::new()),
+            );
+        let mut agent = session.connect(Some(capabilities)).await;
+        session
+            .service
+            .config_service
+            .set_config(
+                CONFIG_PATH,
+                json!({"acpClients":{
+                    "opencode":{"command":"opencode"}, "worker":{"command":"worker"}
+                }}),
+            )
+            .await?;
+        let (options, params) = tokio::join!(
+            session.service.get_session_options(
+                "opencode",
+                Some(path.display().to_string()),
+                None,
+                Some(path.into()),
+                CHAT.into()
+            ),
+            agent.reply(method, json!({"result":{"sessionId":"original"}})),
+        );
+        options?;
+        let servers = params["mcpServers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        let server = &servers[0];
+        assert_eq!(server["name"], "openbitfun");
+        assert!(server["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:"));
+        let key = server["headers"][0]["value"].as_str().unwrap();
+        assert!(!key.is_empty() && keys.insert(key.to_owned()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn model_config_selection_refreshes_dependent_options() -> OpenBitFunResult<()> {
     let session = TestSession::new().await?;
     let mut config_options = json!([

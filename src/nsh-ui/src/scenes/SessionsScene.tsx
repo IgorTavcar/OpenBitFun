@@ -434,6 +434,7 @@ import {
   renameSession,
   resumePrimaryAutoBackfill,
   runningTurnId,
+  runningTurns,
   secondarySessionDevice,
   secondarySessionId,
   secondarySessionKey,
@@ -3827,6 +3828,7 @@ function TranscriptItemView(props: {
         {item => (
           <SubagentCardGrid
             calls={item().calls}
+            turnId={props.turnId ?? props.turn?.turnId}
             groupKey={`${prefix()}${item().key}`}
             sessionKey={props.sessionKey ?? null}
             pane={pane}
@@ -8625,6 +8627,7 @@ interface SessionComposerProps {
   references?: () => readonly SessionReferenceCandidate[];
   onRemoveReference?: (key: string) => void;
   onSubmit: () => void;
+  onSteer?: () => void;
   onStop: () => void;
   onFocusPane?: () => void;
   onFocusChange?: (focused: boolean) => void;
@@ -8675,6 +8678,11 @@ function SessionComposer(props: SessionComposerProps) {
   const handoff = (props.pane === 1 ? secondaryComposerDraft : primaryComposerDraft).acpHandoff;
   const handoffBusy = () => props.pane !== "btw" && messagePaneHasWork(props.pane);
   const showInlineAgent = () => props.pane !== "btw" && isAcpAgentType(agentTypeOf(props.sessionId(), props.deviceId?.()));
+  const acpRunning = () => showInlineAgent() && props.running() && Boolean(props.onSteer);
+  const submit = () => {
+    if (acpRunning()) props.onSteer?.();
+    else props.onSubmit();
+  };
   const paneWidth = signal(0);
   const localDrag = props.dragActive ?? signal(false);
   const localComposing = signal(false);
@@ -8695,6 +8703,7 @@ function SessionComposer(props: SessionComposerProps) {
   const policyDevice = () => props.deviceId?.() || fleetDeviceContext();
   const placeholder = () => {
     if (props.pane === "btw" || !props.running() || isDisabled()) return props.placeholder();
+    if (acpRunning()) return tr("session.placeholderRunning");
     const policy = midTurnSendPolicy(policyDevice());
     if (props.references?.().length || policy === "queue") return tr("sessions.composerQueuePlaceholder");
     return tr(policy === "immediate" ? "session.placeholderRunning" : "session.placeholder");
@@ -8795,6 +8804,16 @@ function SessionComposer(props: SessionComposerProps) {
   const showAgentTrigger = () => (!collapseInline() || showInlineAgent()) && props.showAgentPicker !== false;
   const canSend = () => props.canSend() && (props.pane === "btw" || !handoff()
     || (handoff()?.status === "ready" && !handoffBusy()));
+  // ACP follow-ups are explicit live steering. Keep Stop independently
+  // reachable while the user is typing, including in a narrow split pane.
+  const canSubmit = () => !acpRunning() && canSend();
+  const steerAction = () => (
+    <If when={acpRunning() && canSend()}>
+      <Button label={tr("sessions.steer")} size="sm" variant="secondary"
+        testID={props.pane === 1 ? "secondary-acp-steer" : "acp-steer"}
+        disabled={isDisabled()} onPress={submit} />
+    </If>
+  );
   const showModelTrigger = () => props.showModelPicker !== false;
   const showPermissionTrigger = () =>
     Boolean(props.showPermissionShield) &&
@@ -8939,7 +8958,7 @@ function SessionComposer(props: SessionComposerProps) {
                           props.inputRef?.(undefined);
                         }
                       }}
-                      onSubmit={props.onSubmit}
+                      onSubmit={submit}
                       onPickerKey={props.onKeyPress}
                       onPaste={event => {
                         if (!isDisabled()) props.onPaste?.(event, insertTextAtSelection);
@@ -9136,7 +9155,7 @@ function SessionComposer(props: SessionComposerProps) {
                       testID="composer-action-capsule"
                       style={{
                         minHeight: COMPOSER_CAPSULE_HEIGHT,
-                        width: showPermissionTrigger() ? undefined : COMPOSER_CAPSULE_HEIGHT,
+                        width: showPermissionTrigger() || (acpRunning() && canSend()) ? undefined : COMPOSER_CAPSULE_HEIGHT,
                         paddingHorizontal: showPermissionTrigger() ? space.xs : 0,
                         borderRadius: radii.pill,
                         backgroundColor: "transparent",
@@ -9148,9 +9167,10 @@ function SessionComposer(props: SessionComposerProps) {
                       }}
                     >
                       {permissionTrigger(true)}
+                      {steerAction()}
                       <ComposerSubmitAction
                         running={props.running}
-                        canSend={canSend}
+                        canSend={canSubmit}
                         willQueue={() => props.pane !== "btw" && props.running()
                           && (Boolean(props.references?.().length) || midTurnSendPolicy(policyDevice()) === "queue")}
                         disabled={props.disabled}
@@ -9181,9 +9201,10 @@ function SessionComposer(props: SessionComposerProps) {
                 </If>
                 {contextTrigger(false)}
                 {permissionTrigger(false)}
+                {steerAction()}
                 <ComposerSubmitAction
                   running={props.running}
-                  canSend={canSend}
+                  canSend={canSubmit}
                   willQueue={() => props.pane !== "btw" && props.running()
                     && (Boolean(props.references?.().length) || midTurnSendPolicy(policyDevice()) === "queue")}
                   disabled={props.disabled}
@@ -9511,7 +9532,7 @@ function ComposerDock() {
               || tr(!compactLayout() && showTranscriptWelcome() ? "welcome.assistant.placeholder" : "session.placeholder")
       }
       disabled={() => composerDisabled() || creating()}
-      running={() => Boolean(runningTurnId())}
+      running={() => Boolean(runningTurnId() || runningTurns()[activeSessionKey() ?? ""])}
       canSend={hasPayload}
       compact={sessionsCompact}
       images={imageAttachments}
@@ -9522,6 +9543,7 @@ function ComposerDock() {
       onRemoveImage={id => removeAttachment(id)}
       onRemoveFile={id => removeFileAttachment(id)}
       onSubmit={() => void (followed() ? sendComposerTurn(composerText()) : primarySlash.submit())}
+      onSteer={() => void primarySlash.submit("immediate")}
       onStop={() => void stopRunningTurn()}
       onFocusPane={() => {
         if (anyRightSplitOpen()) focusPane(0);
@@ -14742,6 +14764,7 @@ function SecondaryComposerDock() {
       onRemoveImage={id => removeSecondaryImageAttachment(id)}
       onRemoveFile={id => removeSecondaryFileAttachment(id)}
       onSubmit={() => void (followed() ? sendSecondaryTurn(secondaryComposerText()) : secondarySlash.submit())}
+      onSteer={() => void secondarySlash.submit("immediate")}
       onStop={() => void stopSecondaryTurn()}
       onFocusPane={() => focusPane(1)}
       onPaste={(event, insertText) => void handleSecondaryPaste(event, insertText)}

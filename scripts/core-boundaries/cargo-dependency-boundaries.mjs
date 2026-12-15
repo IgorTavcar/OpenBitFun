@@ -574,6 +574,7 @@ const THIRD_PARTY_CAPABILITY_PROFILES = new Map([
   ['axum', {
     label: 'Axum',
     packages: new Map([
+      ['openbitfun-acp', dependencyProfile(['json'], { optional: true })],
       ['openbitfun-ai-adapters', dependencyProfile(['json'], { kind: 'dev' })],
       ['obf-agent-providers', dependencyProfile(['json'], { kind: 'dev' })],
       ['openbitfun-core', dependencyProfile(['json'], { optional: true })],

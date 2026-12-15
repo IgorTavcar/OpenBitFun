@@ -20,9 +20,11 @@ import {
   SubagentCharacterCanvas,
   type SubagentCharacterState,
 } from "../../../../design-system/packages/nsh-ui/src/brandArtwork";
+import { acpClientLabelOnDevice } from "../agentModeStore";
 import { contentWidth } from "../contentWidthStore";
 import { formatDuration, type ToolCallView } from "../format";
 import { tr } from "../i18n";
+import { isAcpAgentType } from "../shared/acpIdentity";
 import {
   activeSessionDevice,
   activeSessionId,
@@ -36,6 +38,7 @@ import {
 } from "../state";
 import {
   resolveSubagentAvatarId,
+  resolveAcpSubagent,
   resolveSubagentName,
   resolveSubagentPhaseOffset,
 } from "../subagentIdentity";
@@ -60,6 +63,7 @@ import { detailedToolCall, loadToolDetail } from "../toolDetailStore";
 import { normalizeToolName, toolInputRecord } from "../toolPresentation";
 import { stateBorderColor, stateColor } from "./fleet";
 import { Icon } from "./icons";
+import { ProductBrandIcon } from "./ProductBrandIcon";
 import {
   GlintFlowText,
   MOTION_DURATION,
@@ -113,6 +117,7 @@ interface ResolvedSubagentCardModel {
   followupAgentId: string;
   identitySeed: string;
   avatarId: ReturnType<typeof resolveSubagentAvatarId>;
+  acp: ReturnType<typeof resolveAcpSubagent>;
   name: string;
   role: string;
   model: string;
@@ -128,27 +133,39 @@ function resolveSubagentCardModel(
   parentSessionKey: string | null,
   deviceId: string,
   live: boolean,
+  turnId?: string,
 ): ResolvedSubagentCardModel {
-  const input = toolInputRecord(call.input);
+  const rawInput = toolInputRecord(call.input);
   const result = asRecord(call.result);
   const toolCallId = call.id?.trim() || "";
   const normalized = normalizeToolName(call.name);
   const isFollowup = normalized === "agentsendinput";
   const isBackgroundCall = normalized === "agentspawn" || normalized === "agentfork" || isFollowup;
+  // Codex keeps the MCP envelope in both live calls and saved turns.
+  const input = isBackgroundCall && rawInput.arguments
+    ? { ...rawInput, ...toolInputRecord(rawInput.arguments) }
+    : rawInput;
   const agentId = firstString(input, ["agent_id", "agentId"]) || firstString(result, ["agent_id", "agentId"]);
   const followupAgentId = isFollowup ? agentId : "";
 
-  const liveLink = linkedSubagentForTool(parentSessionKey, toolCallId);
+  const inputType = firstString(input, ["agent_type", "agentType", "subagent_type", "subagentType"]);
   const directSessionId =
     call.subagentSessionId?.trim() ||
     firstString(result, ["session_id", "sessionId", "subagent_session_id", "subagentSessionId"]) ||
     firstString(input, ["session_id", "sessionId"]);
+  // ACP providers assign their own tool id. The coordinator's MCP link is
+  // scoped to the parent turn, so a reused worker alias cannot match another turn.
+  const externalId = normalized === "agentspawn" && turnId && agentId && isAcpAgentType(inputType)
+    ? `external-${turnId}-${agentId}`
+    : undefined;
+  const liveLink = linkedSubagentForTool(parentSessionKey, toolCallId)
+    ?? (!directSessionId ? linkedSubagentForTool(parentSessionKey, externalId) : null);
   const lineage = lineageEntryForSubagent(
     parentSessionKey,
     toolCallId,
     liveLink?.childSessionId || directSessionId,
     followupAgentId,
-  );
+  ) ?? (!directSessionId && externalId ? lineageEntryForSubagent(parentSessionKey, externalId) : null);
   const linkedSessionId = liveLink?.childSessionId || lineage?.sessionId || directSessionId || "";
 
   const fallbackAlias =
@@ -158,18 +175,24 @@ function resolveSubagentCardModel(
     call.name;
   const identitySeed = linkedSessionId || fallbackAlias;
   const avatarId = resolveSubagentAvatarId(identitySeed);
-  const name = liveLink?.focusedReviewDisplayLabel?.trim() || resolveSubagentName(identitySeed);
-
-  const role =
-    lineage?.subagentType?.trim() ||
-    lineage?.agentType?.trim() ||
-    liveLink?.agentType?.trim() ||
-    firstString(input, ["agent_type", "agentType", "subagent_type", "subagentType"]) ||
-    (normalized === "agentfork" ? "Fork" : "") ||
-    firstString(input, ["description"]) ||
-    (isFollowup ? firstString(input, ["prompt"]) : "") ||
-    call.detail?.trim() ||
-    tr("subagent.unknownAgent");
+  const acp = resolveAcpSubagent(inputType, liveLink?.agentType, lineage?.subagentType, lineage?.agentType);
+  const name = acp
+    ? acp.name || acpClientLabelOnDevice(acp.clientId, deviceId)
+    : liveLink?.focusedReviewDisplayLabel?.trim() || resolveSubagentName(identitySeed);
+  const inputPrompt = typeof input.prompt === "string" ? input.prompt : "";
+  const description = firstString(input, ["description"]);
+  const prompt = inputPrompt.trim() || description;
+  const role = acp
+    ? (description || prompt || "ACP").split("\n", 1)[0].trim()
+    : lineage?.subagentType?.trim() ||
+      lineage?.agentType?.trim() ||
+      liveLink?.agentType?.trim() ||
+      inputType ||
+      (normalized === "agentfork" ? "Fork" : "") ||
+      description ||
+      (isFollowup ? prompt : "") ||
+      call.detail?.trim() ||
+      tr("subagent.unknownAgent");
 
   const model =
     call.subagentModelDisplayName?.trim() ||
@@ -177,9 +200,6 @@ function resolveSubagentCardModel(
     liveLink?.modelId?.trim() ||
     firstString(input, ["model_id", "modelId", "model"]) ||
     "";
-
-  const inputPrompt = typeof input.prompt === "string" ? input.prompt : "";
-  const prompt = inputPrompt.trim() || firstString(input, ["description"]);
 
   const rawStatus = (call.status ?? "").trim().toLowerCase();
   const toolState = persistedToolState(call);
@@ -238,6 +258,7 @@ function resolveSubagentCardModel(
     followupAgentId,
     identitySeed,
     avatarId,
+    acp,
     name,
     role,
     model,
@@ -294,8 +315,26 @@ function SelectablePrompt(props: { text: string }) {
   );
 }
 
+function AcpSubagentIcon(props: { productId?: string; detail?: boolean }) {
+  const size = props.detail ? 22 : 34;
+  const prefix = props.detail ? "subagent-detail" : "subagent";
+  return (
+    <If when={props.productId} else={
+      <View testID={`${prefix}-acp-terminal`} style={{
+        width: size, height: size, borderRadius: props.detail ? radii.sm : radii.md,
+        backgroundColor: palette().surfaceSubtle, alignItems: "center", justifyContent: "center",
+      }}>
+        <Icon name="terminal" size={props.detail ? 15 : 22} color={palette().textSecondary} />
+      </View>
+    }>
+      {id => <ProductBrandIcon productId={id()} size={props.detail ? 22 : 30} testID={`${prefix}-logo-${id()}`} />}
+    </If>
+  );
+}
+
 function SubagentCardItem(props: {
   call: () => ToolCallView;
+  turnId?: string;
   index: number;
   cardId: string;
   parentSessionKey: string | null;
@@ -311,7 +350,7 @@ function SubagentCardItem(props: {
   const cardWidth = signal(0);
 
   const model = computed(() =>
-    resolveSubagentCardModel(props.call(), props.parentSessionKey, props.deviceId, props.live),
+    resolveSubagentCardModel(props.call(), props.parentSessionKey, props.deviceId, props.live, props.turnId),
   );
 
   const initialSeed = untracked(() => model().identitySeed);
@@ -424,17 +463,21 @@ function SubagentCardItem(props: {
           overflow: "visible",
         }}
       >
-        <SubagentCharacterCanvas
-          id={() => model().avatarId}
-          size={40}
-          state={() => model().state}
-          phaseOffset={phaseOffset}
-          hovered={hovered}
-          pressed={pressed}
-          nodSeq={nodSeq}
-          suppressMotion={suppressCharMotion}
-          overflowPad={6}
-        />
+        <If when={model().acp} else={
+          <SubagentCharacterCanvas
+            id={() => model().avatarId}
+            size={40}
+            state={() => model().state}
+            phaseOffset={phaseOffset}
+            hovered={hovered}
+            pressed={pressed}
+            nodSeq={nodSeq}
+            suppressMotion={suppressCharMotion}
+            overflowPad={6}
+          />
+        }>
+          {acp => <AcpSubagentIcon productId={acp().productId} />}
+        </If>
       </View>
 
       <View style={{ flex: 1, flexBasis: 0, minWidth: 0, gap: space.hair + 1 }}>
@@ -662,7 +705,9 @@ function SubagentDetailDrawer(props: {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
-          <CharacterArt id={props.model().avatarId} size={22} />
+          <If when={props.model().acp} else={<CharacterArt id={props.model().avatarId} size={22} />}>
+            {acp => <AcpSubagentIcon productId={acp().productId} detail />}
+          </If>
           <Text
             style={{
               ...textStyle("label", { color: palette().text }),
@@ -681,7 +726,7 @@ function SubagentDetailDrawer(props: {
               textOverflow: "ellipsis",
             }}
           >
-            {[props.model().role, props.model().model].filter(Boolean).join(" · ")}
+            {[props.model().acp ? "ACP" : props.model().role, props.model().model].filter(Boolean).join(" · ")}
           </Text>
         </View>
 
@@ -772,6 +817,7 @@ function SubagentDetailDrawer(props: {
  */
 export function SubagentCardGrid(props: {
   calls: readonly ToolCallView[];
+  turnId?: string;
   groupKey: string;
   sessionKey: string | null;
   pane?: 0 | 1;
@@ -860,7 +906,7 @@ export function SubagentCardGrid(props: {
   const inspectedModel = computed(() => {
     const entry = inspectedEntry();
     if (!entry) return null;
-    return resolveSubagentCardModel(entry.call, props.sessionKey, resolvedDeviceId(), Boolean(props.live));
+    return resolveSubagentCardModel(entry.call, props.sessionKey, resolvedDeviceId(), Boolean(props.live), props.turnId);
   });
 
   const handleLayout = (event: { bounds: Bounds }) => {
@@ -875,7 +921,7 @@ export function SubagentCardGrid(props: {
     if (!splitPaneOpen() || pane !== 0) return false;
     const secondary = secondarySessionId();
     if (!secondary) return false;
-    const model = resolveSubagentCardModel(call, props.sessionKey, resolvedDeviceId(), Boolean(props.live));
+    const model = resolveSubagentCardModel(call, props.sessionKey, resolvedDeviceId(), Boolean(props.live), props.turnId);
     return Boolean(model.linkedSessionId && model.linkedSessionId === secondary);
   };
 
@@ -906,6 +952,7 @@ export function SubagentCardGrid(props: {
                 <View style={{ flex: 1, flexBasis: 0, minWidth: 0 }}>
                   <SubagentCardItem
                     call={() => entry().call}
+                    turnId={props.turnId}
                     index={entry().index}
                     cardId={entry().cardId}
                     parentSessionKey={props.sessionKey}

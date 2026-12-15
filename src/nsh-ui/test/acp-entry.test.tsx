@@ -473,6 +473,41 @@ async function pickRecipient(app: Awaited<ReturnType<typeof open>>, clientId: st
   await app.waitFor("text:Share 2 turns");
 }
 
+test("running ACP keeps Stop beside Steer and submits to the same conversation", async () => {
+  const { backend, handlers, submitted } = handoffHost();
+  const invoke = handlers["openbitfun.invoke"]!;
+  handlers["openbitfun.invoke"] = args => {
+    if (args.action === "submit_user_message") {
+      submitted.push(args.request as Record<string, unknown>);
+      return { ok: true, value: { outcome: "steered", turnId: "live", steeringId: "followup" }, transport: "dev" };
+    }
+    return invoke(args);
+  };
+  const app = await open(APP, { ...DESKTOP, host: { handlers } });
+  await openSession(app, "Build a menu");
+  await app.waitFor("Model for claude-code");
+  backend.setRunningTurn("acp-work", "live");
+  await app.host.send("openbitfun.event", {
+    event: "agentic://dialog-turn-started",
+    payload: { sessionId: "acp-work", turnId: "live", agentType: "acp:claude-code", userInput: "check" },
+  });
+  await app.waitFor("label:Stop");
+  await app.type("composer", "Check the docs too");
+  await app.waitFor("id:acp-steer");
+  expect(app.shows("label:Stop")).toBe(true);
+  await app.press("id:acp-steer");
+  await app.waitUntil(() => submitted.length === 1);
+  expect(submitted[0]).toMatchObject({
+    sessionId: "acp-work", agentType: "acp:claude-code", sendDuringTurn: "immediate", text: "Check the docs too",
+  });
+  await app.type("composer", "unsent text");
+  await app.press("label:Stop");
+  await app.waitUntil(() => backend.actions().includes("stop_dialog_turn"));
+  expect(backend.calls.find(call => call.action === "stop_dialog_turn")?.request)
+    .toMatchObject({ sessionId: "acp-work", dialogTurnId: "live" });
+  expect(app.value("composer")).toBe("unsent text");
+});
+
 test("choose another ACP inline, preview selected text and submit only IDs without rebinding the session", async () => {
   const { handlers, backend, seen, submitted } = handoffHost();
   const app = await open(APP, { ...DESKTOP, host: { handlers } });
