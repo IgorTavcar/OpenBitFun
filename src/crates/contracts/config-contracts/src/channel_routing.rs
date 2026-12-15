@@ -2,6 +2,7 @@
 //! model configurations; credentials and protocol options are never copied.
 use crate::AIModelConfig;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashSet;
 
 // Resolve output reservation exactly as conversion::AIConfig does. Both
@@ -39,6 +40,26 @@ impl Default for ModelChannelRouting {
             fallback_model_ids: Vec::new(),
             manual_channel: None,
         }
+    }
+}
+
+/// Edit only known fields, keeping the explicit route and any extension
+/// fields even when the last fallback is removed.
+pub(crate) fn remove_deleted_channel(route: &mut Value, id: &str) {
+    let Some(route) = route.as_object_mut() else {
+        return;
+    };
+    if route.get("version").is_some_and(|version| version != 1) {
+        return;
+    }
+    if let Some(ids) = route
+        .get_mut("fallback_model_ids")
+        .and_then(Value::as_array_mut)
+    {
+        ids.retain(|member| member.as_str() != Some(id));
+    }
+    if route.get("manual_channel").and_then(Value::as_str) == Some(id) {
+        route.remove("manual_channel");
     }
 }
 

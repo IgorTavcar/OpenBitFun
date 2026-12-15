@@ -498,20 +498,34 @@ fn apply_model_request(
     Ok(clamped)
 }
 
-/// Removes one model. Default-model slots and task selections that name it are
-/// repaired by the host's model reconciliation after the write.
+/// Removes one model and its channel references. The host reconciles default
+/// slots and task selections when committing the updated list.
 pub fn delete_ai_model(current: &Value, id: &str) -> Result<Value, String> {
     let id = id.trim();
     if id.is_empty() {
         return Err("A model id is required".to_string());
     }
     let mut models = models_array(current)?;
-    let before = models.len();
-    models.retain(|entry| entry.get("id").and_then(Value::as_str) != Some(id));
-    if models.len() == before {
+    if !remove_ai_model_by_id(&mut models, id) {
         return Err(format!("Model '{id}' is not stored; reload"));
     }
     Ok(Value::Array(models))
+}
+
+/// Remove an exact ID before route validation. If the model is already
+/// missing, leave the list untouched and report that nothing was deleted.
+pub fn remove_ai_model_by_id(models: &mut Vec<Value>, id: &str) -> bool {
+    let before = models.len();
+    models.retain(|entry| entry.get("id").and_then(Value::as_str) != Some(id));
+    if models.len() == before {
+        return false;
+    }
+    for model in models {
+        if let Some(route) = model.get_mut("channel_routing") {
+            crate::channel_routing::remove_deleted_channel(route, id);
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1526,6 +1540,46 @@ mod tests {
             json!([{ "id": "b" }])
         );
         assert!(delete_ai_model(&stored, "c").is_err());
+    }
+
+    #[test]
+    fn delete_ai_model_removes_only_its_channel_references() {
+        let stored = json!([
+            {"id": "main", "channel_routing": {
+                "fallback_model_ids": ["first", "removed", "last"], "manual_channel": "last"
+            }},
+            {"id": "other", "channel_routing": {
+                "version": 1, "fallback_model_ids": ["removed"], "manual_channel": "removed",
+                "future_option": true
+            }},
+            {"id": "first"}, {"id": "removed"}, {"id": "last"}
+        ]);
+        let remaining = delete_ai_model(&stored, "removed").unwrap();
+        assert_eq!(
+            remaining,
+            json!([
+                {"id": "main", "channel_routing": {
+                    "fallback_model_ids": ["first", "last"], "manual_channel": "last"
+                }},
+                {"id": "other", "channel_routing": {
+                    "version": 1, "fallback_model_ids": [], "future_option": true
+                }},
+                {"id": "first"}, {"id": "last"}
+            ])
+        );
+    }
+
+    #[test]
+    fn delete_ai_model_preserves_unknown_routes_and_unrelated_missing_references() {
+        let stored = json!([
+            {"id": "future", "channel_routing": {
+                "version": 2, "fallback_model_ids": ["removed"], "manual_channel": "removed"
+            }},
+            {"id": "invalid", "channel_routing": {"fallback_model_ids": ["missing"]}},
+            {"id": "removed"}
+        ]);
+        let remaining = delete_ai_model(&stored, "removed").unwrap();
+        assert_eq!(remaining, json!([stored[0], stored[1]]));
     }
 
     #[test]
