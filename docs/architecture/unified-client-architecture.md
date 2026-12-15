@@ -645,8 +645,9 @@ retired one adds its registry reason.
 - **Updater.** The native app keeps OpenBitFun's own channel instead of NSH's package updater: same
   `latest-v1.json` manifests and mirror, same minisign release key (`TAURI_UPDATER_PUBKEY`, compiled into the
   backend as `OPENBITFUN_NATIVE_UPDATER_PUBKEY`), same staged `pending.json` semantics and event
-  (`openbitfun-update-progress`, now owner-only). Release artifact: `OpenBitFun-nsh_<version>_<arch>.app.tar.gz`
-  plus its `.sig` (`pnpm run desktop-nsh:package:mac -- --updater-archive`), listed as
+  (`openbitfun-update-progress`, now owner-only). The macOS release includes
+  `OpenBitFun-Desktop-<version>-macos-<arch>.app.tar.gz` plus its `.sig`
+  (`pnpm run desktop-nsh:package:mac -- --updater-archive`), listed as
   `platforms["darwin-<arch>-nsh"] = { url, signature }` (native updater) and `platforms["darwin-<arch>"]` (the
   bridge: an installed Tauri build installs the same signed archive through its `Contents/MacOS/openbitfun-desktop`
   link and restarts into the native runner; same identifier and key). Only an archive with

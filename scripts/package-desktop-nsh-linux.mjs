@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Packages the native NSH desktop app for Linux: `target/desktop-nsh/linux/<Name>/`
-// and `target/desktop-nsh/<Name>-nsh_<version>_<arch>-linux.tar.gz` (`OpenBitFun` for
+// and `target/desktop-nsh/<Name>-Desktop-<version>-linux-<arch>.tar.gz` (`OpenBitFun` for
 // the default product).
 //
 // Layout (what `nsh-linux-app` and the backend look for; see
@@ -21,6 +21,7 @@
 
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { desktopPackageFiles } from "./release-assets.mjs";
 import {
   backendResources,
   buildAll,
@@ -28,7 +29,9 @@ import {
   copyResources,
   copyUiBundle,
   dshProfileResource,
+  packageTargetTriple,
   parseArgs,
+  preserveLegacyPackages,
   productIcon,
   requireFiles,
   resolvePackageProduct,
@@ -98,11 +101,12 @@ profile ${identity.productId}-nsh /opt/${identity.productId}/openbitfun-nsh flag
 }
 `);
 
-const arch = (options.target ?? process.arch).includes("aarch64") || process.arch === "arm64" ? "aarch64" : "x86_64";
+const artifact = { appName, version: pkg.version, os: "linux", arch: packageTargetTriple(options.target) };
 writePackageInfo(app, { ...options, identity, version: pkg.version, inBundle: true, executable: "openbitfun-nsh" });
-const archive = join(outDir, `${appName}-nsh_${pkg.version}_${arch}-linux.tar.gz`);
+const archive = join(outDir, desktopPackageFiles(artifact).installer);
 rmSync(archive, { force: true });
 run("tar", ["-czf", archive, "-C", join(outDir, "linux"), appName]);
+preserveLegacyPackages(outDir, artifact);
 console.log(`packaged ${app}\narchive ${archive}`);
 if (!options.skipBuild) {
   runDesktopTargetGc({ profile: options.profileDir, target: options.target, productEnv });

@@ -789,7 +789,11 @@ jobs:
           if (!result.built) throw new Error(`Cannot build Windows installer: ${result.reason}`);
           '@ | node --input-type=module -
           if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed to build the Windows installer.' }
-          $installer = "target/desktop-nsh/OpenBitFun-nsh_${env:RELEASE_VERSION}_x64-windows-installer.exe"
+          $name = node scripts/release-assets.mjs $env:RELEASE_VERSION x86_64-pc-windows-msvc installer
+          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve the Windows installer filename.' }
+          $installer = Join-Path 'target/desktop-nsh' $name
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw "Missing installer: $installer" }
+          "WINDOWS_INSTALLER=$installer" >> $env:GITHUB_ENV
           if ($env:WINDOWS_CERTIFICATE_THUMBPRINT) {
             & ./scripts/ci/sign-windows.ps1 -Path (Resolve-Path -LiteralPath $installer)
           }
@@ -798,11 +802,9 @@ jobs:
         if: runner.os == 'Windows' && steps.windows-signing.outputs.enabled == 'true'
         shell: pwsh
         timeout-minutes: 8
-        env:
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $installer = "target/desktop-nsh/OpenBitFun-nsh_${env:RELEASE_VERSION}_x64-windows-installer.exe"
+          $installer = $env:WINDOWS_INSTALLER
           $location = Join-Path $env:RUNNER_TEMP 'OpenBitFun installer smoke'
           $setup = Start-Process -FilePath $installer -Wait -PassThru -ArgumentList @(
             '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=`"$location`""
@@ -880,8 +882,8 @@ jobs:
           if-no-files-found: error
           path: |
             target/*/release/bundle
-            target/desktop-nsh/OpenBitFun-nsh_*-windows-installer.exe
-            target/desktop-nsh/OpenBitFun-nsh_*-linux.tar.gz
+            target/desktop-nsh/OpenBitFun-Desktop-*-windows-x64.exe
+            target/desktop-nsh/OpenBitFun-Desktop-*-linux-*.tar.gz
 
   sign-windows-installer:
     name: Sign Windows Installer Recovery Asset
@@ -891,7 +893,7 @@ jobs:
     permissions:
       contents: read
     env:
-      INSTALLER: OpenBitFun-nsh_${{ needs.prepare.outputs.version }}_x64-windows-installer.exe
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v5
 
@@ -908,6 +910,7 @@ jobs:
           OPENBITFUN_SIGNING_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
           set -euo pipefail
+          INSTALLER="$(node scripts/release-assets.mjs "$RELEASE_VERSION" x86_64-pc-windows-msvc installer)"
           mapfile -t matches < <(find windows-bundle -type f -name "$INSTALLER")
           [[ "${#matches[@]}" -eq 1 ]]
           node scripts/stage-github-release-assets.mjs --out-dir windows-installer "${matches[0]}"
@@ -1136,15 +1139,12 @@ jobs:
           OPENBITFUN_SIGNING_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
           set -euo pipefail
-          mapfile -t assets < <(
-            find release-assets -type f -not -path '*.app/*' \
-              \( -name '*.dmg' \
-                 -o -name 'OpenBitFun-nsh_*-windows-installer.exe' \
-                 -o -name 'OpenBitFun-nsh_*-linux.tar.gz' \) | sort
-          )
-          if [[ "${#assets[@]}" -eq 0 ]]; then
-            echo "No installer packages found to sign."
-            exit 0
+          node scripts/desktop-release-assets.mjs release-assets "${{ needs.prepare.outputs.version }}" > desktop-packages.txt
+          mapfile -t assets < desktop-packages.txt
+          if [[ "${#assets[@]}" -ne 5 ]]; then
+            echo "Expected 5 desktop packages, found ${#assets[@]}." >&2
+            cat desktop-packages.txt >&2
+            exit 1
           fi
           bash scripts/sign-release-assets.sh "${assets[@]}"
 
@@ -1183,18 +1183,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          shopt -s globstar
-          # The macOS updater archives are staged once, from the canonical
-          # release-updater-assets directory; the raw bundle copies stay out.
-          node scripts/stage-github-release-assets.mjs \
-            --out-dir release-upload-assets \
+          mapfile -t assets < desktop-packages.txt
+          node scripts/stage-github-release-assets.mjs --out-dir release-upload-assets \
             release-updater-assets/* \
-            release-assets/**/*.dmg \
-            release-assets/**/*.dmg.sig \
-            release-assets/**/OpenBitFun-nsh_*-windows-installer.exe \
-            release-assets/**/OpenBitFun-nsh_*-windows-installer.exe.sig \
-            release-assets/**/OpenBitFun-nsh_*-linux.tar.gz \
-            release-assets/**/OpenBitFun-nsh_*-linux.tar.gz.sig \
+            "${assets[@]}" "${assets[@]/%/.sig}" \
             release-assets/minisign.pub \
             cli-release-assets/OpenBitFun-CLI-* \
             cli-release-assets/linux-binaries-v1.json \

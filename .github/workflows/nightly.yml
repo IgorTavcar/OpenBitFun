@@ -150,15 +150,12 @@ jobs:
           OPENBITFUN_SIGNING_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
           set -euo pipefail
-          mapfile -t assets < <(
-            find release-assets -type f -not -path '*.app/*' \
-              \( -name '*.dmg' -o -name 'OpenBitFun-nsh_*.app.tar.gz' \
-                 -o -name 'OpenBitFun-nsh_*-windows-installer.exe' \
-                 -o -name 'OpenBitFun-nsh_*-linux.tar.gz' \) | sort
-          )
-          if [[ "${#assets[@]}" -eq 0 ]]; then
-            echo "No installer packages found to sign."
-            exit 0
+          node scripts/desktop-release-assets.mjs release-assets "${NIGHTLY_VERSION%%+*}" --include-updaters > desktop-packages.txt
+          mapfile -t assets < desktop-packages.txt
+          if [[ "${#assets[@]}" -ne 7 ]]; then
+            echo "Expected 7 desktop packages, found ${#assets[@]}." >&2
+            cat desktop-packages.txt >&2
+            exit 1
           fi
           bash scripts/sign-release-assets.sh "${assets[@]}"
 
@@ -171,12 +168,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          shopt -s globstar
+          mapfile -t assets < desktop-packages.txt
           node scripts/stage-github-release-assets.mjs --out-dir release-upload-assets \
-            release-assets/**/*.dmg release-assets/**/*.dmg.sig \
-            release-assets/**/OpenBitFun-nsh_*.app.tar.gz release-assets/**/OpenBitFun-nsh_*.app.tar.gz.sig \
-            release-assets/**/OpenBitFun-nsh_*-windows-installer.exe release-assets/**/OpenBitFun-nsh_*-windows-installer.exe.sig \
-            release-assets/**/OpenBitFun-nsh_*-linux.tar.gz release-assets/**/OpenBitFun-nsh_*-linux.tar.gz.sig \
+            "${assets[@]}" "${assets[@]/%/.sig}" \
             release-assets/minisign.pub cli-release-assets/OpenBitFun-CLI-* \
             cli-release-assets/linux-binaries-v1.json cli-release-assets/cli-binaries-v1.json cli-release-assets/SHA256SUMS
           cat > release-notes.md <<EOF

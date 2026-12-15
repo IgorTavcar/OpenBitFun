@@ -88,7 +88,8 @@ layout/checkpoint probe. Logs contain normal test output; never log credentials.
 - `package-native-macos-release.sh` turns `target/desktop-nsh/OpenBitFun.app`
   into `target/<target>/release/bundle/{macos,dmg}`: Developer ID signing,
   notarization and stapling when configured, the DMG, and the signed updater
-  archive `OpenBitFun-nsh_<version>_<arch>.app.tar.gz`. `verify-macos-signing.sh`
+  archive `OpenBitFun-Desktop-<version>-macos-<arch>.app.tar.gz`. Both use the
+  same `scripts/release-assets.mjs` names as local builds. `verify-macos-signing.sh`
   and `repair-macos-stapling.sh` read that layout. Release builds require the
   `Contents/MacOS/openbitfun-desktop` link through which installed Tauri builds
   update (`OPENBITFUN_REQUIRE_LEGACY_BRIDGE=true`).

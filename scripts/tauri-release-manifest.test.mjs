@@ -8,8 +8,6 @@ import { releaseNotes } from './generate-release-downloads.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 
-const ARCHES = [['aarch64', 'aarch64', 'x64'], ['x86_64', 'x64', 'x64']];
-
 function writeSigned(file, body) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, body);
@@ -48,14 +46,14 @@ function nativeRelease(t, version = '1.2.3') {
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   // Laid out as the release job downloads the per-platform bundle artifacts.
   const assets = path.join(temp, 'release-assets');
-  for (const [arch, dmgArch] of ARCHES) {
-    const bundle = path.join(assets, `macos-${dmgArch === 'x64' ? 'x64' : 'arm64'}`, 'bundle');
-    writeUpdaterArchive(path.join(bundle, 'macos', `OpenBitFun-nsh_${version}_${arch}.app.tar.gz`));
-    writeSigned(path.join(bundle, 'dmg', `OpenBitFun_${version}_${dmgArch}.dmg`), `dmg ${arch}`);
+  const stem = `OpenBitFun-Desktop-${version}`;
+  for (const arch of ['arm64', 'x64']) {
+    const bundle = path.join(assets, `macos-${arch}`, 'bundle');
+    writeUpdaterArchive(path.join(bundle, 'macos', `${stem}-macos-${arch}.app.tar.gz`));
+    writeSigned(path.join(bundle, 'dmg', `${stem}-macos-${arch}.dmg`), `dmg ${arch}`);
+    writeSigned(path.join(assets, `linux-${arch}`, `${stem}-linux-${arch}.tar.gz`), `linux ${arch}`);
   }
-  writeSigned(path.join(assets, 'windows-x64', `OpenBitFun-nsh_${version}_x64-windows-installer.exe`), 'windows installer');
-  writeSigned(path.join(assets, 'linux-x64', `OpenBitFun-nsh_${version}_x86_64-linux.tar.gz`), 'linux x64');
-  writeSigned(path.join(assets, 'linux-arm64', `OpenBitFun-nsh_${version}_aarch64-linux.tar.gz`), 'linux arm64');
+  writeSigned(path.join(assets, 'windows-x64', `${stem}-windows-x64.exe`), 'windows installer');
   return { temp, assets, updater: path.join(temp, 'release-updater-assets'), out: path.join(temp, 'latest-v1.json') };
 }
 
@@ -96,10 +94,10 @@ test('native release manifest bridges installed Tauri builds to the native macOS
   const collected = collect(release);
   assert.equal(collected.status, 0, collected.stderr);
   assert.deepEqual(fs.readdirSync(release.updater).sort(), [
-    'OpenBitFun-nsh_1.2.3_aarch64.app.tar.gz',
-    'OpenBitFun-nsh_1.2.3_aarch64.app.tar.gz.sig',
-    'OpenBitFun-nsh_1.2.3_x86_64.app.tar.gz',
-    'OpenBitFun-nsh_1.2.3_x86_64.app.tar.gz.sig',
+    'OpenBitFun-Desktop-1.2.3-macos-arm64.app.tar.gz',
+    'OpenBitFun-Desktop-1.2.3-macos-arm64.app.tar.gz.sig',
+    'OpenBitFun-Desktop-1.2.3-macos-x64.app.tar.gz',
+    'OpenBitFun-Desktop-1.2.3-macos-x64.app.tar.gz.sig',
   ]);
   const generated = generate(release);
   assert.equal(generated.status, 0, generated.stderr);
@@ -113,7 +111,7 @@ test('native release manifest bridges installed Tauri builds to the native macOS
     assert.equal(native.url,
       `https://github.com/GCWing/OpenBitFun/releases/download/v1.2.3/OpenBitFun-Desktop-1.2.3-macos-${arch === 'aarch64' ? 'arm64' : 'x64'}.app.tar.gz`);
     // Signatures are copied byte for byte: they cover the archive bytes.
-    assert.equal(native.signature, `signature of OpenBitFun-nsh_1.2.3_${arch}.app.tar.gz`);
+    assert.equal(native.signature, `signature of ${path.basename(native.url)}`);
     assert.deepEqual(manifest.platforms[`darwin-${arch}`], native, 'the Tauri key carries the same archive');
   }
   assert.deepEqual(Object.keys(manifest.manual_installers), [
@@ -130,6 +128,36 @@ test('native release manifest bridges installed Tauri builds to the native macOS
 
   const verified = verify(release.out);
   assert.equal(verified.status, 0, verified.stderr);
+});
+
+test('recovered bundles keep their signatures while old ZIPs and local backups stay out', (t) => {
+  const release = nativeRelease(t);
+  for (const [platform, filename, legacy] of [
+    ['macos-arm64/bundle/macos', 'macos-arm64.app.tar.gz', 'OpenBitFun-nsh_1.2.3_aarch64.app.tar.gz'],
+    ['macos-arm64/bundle/dmg', 'macos-arm64.dmg', 'OpenBitFun_1.2.3_aarch64.dmg'],
+    ['windows-x64', 'windows-x64.exe', 'OpenBitFun-nsh_1.2.3_x64-windows-installer.exe'],
+    ['linux-x64', 'linux-x64.tar.gz', 'OpenBitFun-nsh_1.2.3_x86_64-linux.tar.gz'],
+  ]) {
+    const dir = path.join(release.assets, platform);
+    fs.renameSync(path.join(dir, `OpenBitFun-Desktop-1.2.3-${filename}`), path.join(dir, legacy));
+    fs.unlinkSync(path.join(dir, `OpenBitFun-Desktop-1.2.3-${filename}.sig`));
+    fs.writeFileSync(path.join(dir, `${legacy}.sig`), `original signature for ${legacy}`);
+  }
+  writeSigned(path.join(release.assets, 'OpenBitFun-nsh_1.2.3_x64-windows.zip'), 'retired ZIP');
+  writeSigned(path.join(release.assets, 'previous-packages-fixture', 'OpenBitFun_1.2.3_x64.dmg'), 'backup');
+  const selected = run('scripts/desktop-release-assets.mjs', [release.assets, '1.2.3']);
+  assert.equal(selected.status, 0, selected.stderr);
+  assert.equal(selected.stdout.trim().split('\n').length, 5);
+  assert.doesNotMatch(selected.stdout, /previous-packages-|\.zip|\.app\.tar\.gz/);
+  assert.equal(collect(release).status, 0);
+  assert.equal(generate(release).status, 0);
+  assert.equal(verify(release.out).status, 0);
+  const manifest = JSON.parse(fs.readFileSync(release.out, 'utf8'));
+  assert.equal(manifest.platforms['darwin-aarch64'].signature,
+    'original signature for OpenBitFun-nsh_1.2.3_aarch64.app.tar.gz');
+  for (const entry of [...Object.values(manifest.platforms), ...Object.values(manifest.manual_installers)]) {
+    assert.match(entry.url, /\/OpenBitFun-Desktop-1\.2\.3-/);
+  }
 });
 
 test('Stable rejects Windows and Linux updater keys and a diverging bridge', (t) => {
@@ -166,12 +194,7 @@ test('requested native keys use the signed Windows Installer and Linux archives'
   for (const platform of targets) {
     const update = manifest.platforms[`${platform}-nsh`];
     assert.equal(update.url, manifest.manual_installers[platform].url);
-    const privateName = {
-      'windows-x86_64': `OpenBitFun-nsh_${version}_x64-windows-installer.exe`,
-      'linux-x86_64': `OpenBitFun-nsh_${version}_x86_64-linux.tar.gz`,
-      'linux-aarch64': `OpenBitFun-nsh_${version}_aarch64-linux.tar.gz`,
-    }[platform];
-    assert.equal(update.signature, `signature of ${privateName}`);
+    assert.equal(update.signature, `signature of ${path.basename(update.url)}`);
     assert.doesNotMatch(update.url, /nsh/);
     assert.equal(manifest.platforms[platform], undefined);
   }
@@ -186,7 +209,7 @@ test('a Windows-only feed ignores old ZIP assets and keeps the setup field for i
   const version = '2.0.0';
   const release = nativeRelease(t, version);
   fs.mkdirSync(release.updater);
-  const installer = `OpenBitFun-nsh_${version}_x64-windows-installer.exe`;
+  const installer = `OpenBitFun-Desktop-${version}-windows-x64.exe`;
   const installerFile = path.join(release.assets, 'windows-x64', installer);
   writeSigned(path.join(release.assets, 'windows-x64', `OpenBitFun-nsh_${version}_x64-windows.zip`), 'old ZIP');
   const platform = 'windows-x86_64-nsh';
@@ -220,7 +243,7 @@ test('a Windows-only feed ignores old ZIP assets and keeps the setup field for i
 
 test('native updater collection rejects archives either updater would refuse', (t) => {
   const release = nativeRelease(t);
-  const archive = path.join(release.assets, 'macos-x64', 'bundle', 'macos', 'OpenBitFun-nsh_1.2.3_x86_64.app.tar.gz');
+  const archive = path.join(release.assets, 'macos-x64', 'bundle', 'macos', 'OpenBitFun-Desktop-1.2.3-macos-x64.app.tar.gz');
   writeUpdaterArchive(archive, { legacyLink: false });
   let result = collect(release);
   assert.notEqual(result.status, 0);
@@ -254,7 +277,7 @@ test('native updater collection rejects archives either updater would refuse', (
 test('every manual download must be present and signed', (t) => {
   const release = nativeRelease(t);
   assert.equal(collect(release).status, 0);
-  const installer = path.join(release.assets, 'windows-x64', 'OpenBitFun-nsh_1.2.3_x64-windows-installer.exe');
+  const installer = path.join(release.assets, 'windows-x64', 'OpenBitFun-Desktop-1.2.3-windows-x64.exe');
   fs.unlinkSync(`${installer}.sig`);
   let result = generate(release);
   assert.notEqual(result.status, 0);
@@ -316,9 +339,14 @@ test('the download table and the updater point to the same signed, staged releas
   assert.equal(collect(release, version).status, 0);
   assert.equal(generate(release, version).status, 0);
   const manifest = JSON.parse(fs.readFileSync(release.out, 'utf8'));
-  const installers = fs.readdirSync(release.assets, { recursive: true })
-    .filter((file) => /(\.dmg|\.exe|-linux\.tar\.gz)(\.sig)?$/.test(file))
-    .map((file) => path.join(release.assets, file));
+  const selected = run('scripts/desktop-release-assets.mjs', [release.assets, version]);
+  assert.equal(selected.status, 0, selected.stderr);
+  const packages = selected.stdout.trim().split('\n');
+  assert.equal(packages.length, 5);
+  const installers = packages.flatMap((file) => [file, `${file}.sig`]);
+  const nightlyFiles = run('scripts/desktop-release-assets.mjs', [release.assets, version, '--include-updaters']);
+  assert.equal(nightlyFiles.status, 0, nightlyFiles.stderr);
+  assert.equal(nightlyFiles.stdout.trim().split('\n').length, 7);
   const updaters = fs.readdirSync(release.updater).map((file) => path.join(release.updater, file));
   const cli = ['macos-arm64.tar.gz', 'macos-x64.tar.gz', 'windows-x64.zip', 'linux-x64.tar.gz', 'linux-arm64.tar.gz']
     .map((file) => `OpenBitFun-CLI-${version}-${file}`);

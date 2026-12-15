@@ -1,25 +1,11 @@
-// Private package names and platform keys used by signing, recovery and the
-// release manifest scripts (`collect-tauri-updater-assets.mjs`,
-// `generate-tauri-latest-json.mjs`) and their tests.
-//
-// The desktop ships only as the native NSH app:
-//   OpenBitFun-nsh_<version>_<aarch64|x86_64>.app.tar.gz (+ .sig)
-//       macOS in-app update package. Listed in `latest-v1.json` twice:
-//       `darwin-<arch>-nsh` for the native updater and `darwin-<arch>` for an
-//       installed Tauri build, whose macOS installer accepts any gzip tar with
-//       one `*.app` holding `Contents/MacOS/openbitfun-desktop` (the native
-//       bundle carries that name as a link to its runner) and `Info.plist`.
-//   OpenBitFun_<version>_<aarch64|x64>.dmg (+ .sig)
-//       macOS manual installer (`manual_installers["darwin-<arch>"]`).
-//   OpenBitFun-nsh_<version>_<x64|arm64>-windows-installer.exe (+ .sig)
-//       Windows installer and in-app update.
-//   OpenBitFun-nsh_<version>_<x86_64|aarch64>-linux.tar.gz (+ .sig)
-//       Linux portable download and optionally the native in-app update.
-import { basename } from 'node:path';
+// Desktop packages keep their local filenames through signing and publication.
+// Recovery can also read older bundles and map their files and signatures to
+// today's release names. Updater platform keys stay compatible with installed apps.
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { releaseFiles, releasePlatforms } from './release-assets.mjs';
 
-// Preserve the original filenames through notarization and recovery. Map the
-// signed bytes and their sidecars together at the GitHub upload boundary.
 export function publicDesktopAssetName(file) {
   const name = basename(file);
   const suffix = name.endsWith('.sig') ? '.sig' : '';
@@ -33,6 +19,8 @@ export function publicDesktopAssetName(file) {
   return (asset.kind === 'native-updater' ? files.updater : files.installer) + suffix;
 }
 
+const CURRENT = /^OpenBitFun-Desktop-([0-9][A-Za-z0-9.-]*)-((?:macos|linux|windows)-(?:arm64|x64))\./;
+// Inputs from runs started before local and release filenames were unified.
 const NATIVE_UPDATER = /^OpenBitFun-nsh_(.+)_(aarch64|x86_64)\.app\.tar\.gz$/;
 const MAC_DMG = /^OpenBitFun_(.+)_(aarch64|x64)\.dmg$/;
 const WINDOWS_ZIP = /^OpenBitFun-nsh_(.+)_(x64|arm64)-windows\.zip$/;
@@ -41,10 +29,6 @@ const LINUX_TAR = /^OpenBitFun-nsh_(.+)_(x86_64|aarch64)-linux\.tar\.gz$/;
 
 /** The macOS architectures whose `darwin-<arch>` key bridges installed Tauri builds. */
 export const BRIDGED_MAC_ARCHES = ['aarch64', 'x86_64'];
-
-export function nativeUpdaterArchiveName(version, arch) {
-  return `OpenBitFun-nsh_${version}_${arch}.app.tar.gz`;
-}
 
 export function nativeUpdaterPlatform(arch) {
   return `darwin-${arch}-nsh`;
@@ -65,10 +49,26 @@ export function legacyBridgePlatform(arch) {
  */
 export function classifyDesktopReleaseAsset(file) {
   const normalized = String(file).replace(/\\/g, '/');
-  // Files inside an app bundle are payload, not release assets.
-  if (/\.app\//.test(normalized)) return { kind: 'other' };
+  // Skip app contents and backups kept by local rebuilds.
+  if (/\.app\/|(?:^|\/)previous-packages-[^/]+\//.test(normalized)) return { kind: 'other' };
   const name = basename(normalized);
   if (name.endsWith('.sig') || name.endsWith('.minisig')) return { kind: 'other' };
+
+  const current = CURRENT.exec(name);
+  if (current) {
+    const [, version, targetName] = current;
+    const platform = releasePlatforms.find((item) => item.name === targetName);
+    if (platform) {
+      const files = releaseFiles(version, platform);
+      if (name === files.installer) {
+        return { kind: platform.os === 'windows' ? 'windows-setup' : 'manual', version, platform: platform.key };
+      }
+      if (name === files.updater) {
+        const arch = platform.target.split('-')[0];
+        return { kind: 'native-updater', version, arch, platform: nativeUpdaterPlatform(arch) };
+      }
+    }
+  }
 
   let match = NATIVE_UPDATER.exec(name);
   if (match) {
@@ -139,4 +139,22 @@ export function missingUpdaterArchiveEntries(entries) {
   ]
     .filter((entry) => !present.has(`${app}/${entry}`))
     .map((entry) => `missing ${app}/${entry}`);
+}
+
+// Give signing and staging the same exact list, including recovered artifacts
+// from older producers. Ignore the retired Windows ZIP and files inside apps.
+if (existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [, , dir, version, mode] = process.argv;
+  if (!dir || !version || (mode && mode !== '--include-updaters')) {
+    throw new Error('Usage: desktop-release-assets.mjs <dir> <version> [--include-updaters]');
+  }
+  for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const file = join(entry.parentPath, entry.name);
+    const asset = classifyDesktopReleaseAsset(file);
+    if (asset.version !== version) continue;
+    if (asset.kind === 'manual' && asset.platform.startsWith('windows-')) continue;
+    if (asset.kind === 'native-updater' && !mode) continue;
+    console.log(file);
+  }
 }

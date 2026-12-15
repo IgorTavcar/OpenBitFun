@@ -519,7 +519,7 @@ to belong to an AT-SPI application selected by PID. A running session cannot
 silently rebind its stream within the same generation.
 Applications must expose accessibility information for semantic control.
 
-The native Linux package is a tarball (`OpenBitFun-nsh_<version>_<arch>-linux.tar.gz`)
+The native Linux package is a tarball (`OpenBitFun-Desktop-<version>-linux-<arch>.tar.gz`)
 that declares no system dependencies. For it, or a directly launched development
 binary on Ubuntu, install:
 
@@ -548,13 +548,29 @@ real desktop and asks you to select its dedicated fixture window in the system
 picker. These fixtures require Node.js 22/24, Rust, `python3-gi` and GTK 3; the
 portal fixture also needs the runtime packages listed above.
 
-## macOS packaging
+## Desktop packages
 
-Run `pnpm run desktop:build` to produce `OpenBitFun.app` and
-`OpenBitFun_<version>_<arch>.dmg` together in `target/desktop-nsh/`.
-The disk image uses `aarch64` for Apple Silicon and `x64` for Intel.
-Open it and drag the app onto Applications to install. To repackage existing
-release build outputs, run `pnpm run desktop:build -- --skip-build`.
+`pnpm run desktop:build` writes the package for the current operating system to
+`target/desktop-nsh/`. Local and GitHub downloads use the same names.
+
+| System | Package |
+| --- | --- |
+| Windows | `OpenBitFun-Desktop-<version>-windows-x64.exe` |
+| macOS | `OpenBitFun-Desktop-<version>-macos-<arch>.dmg` |
+| Linux | `OpenBitFun-Desktop-<version>-linux-<arch>.tar.gz` |
+
+Use `arm64` for Apple silicon and ARM64 Linux, or `x64` for Intel Macs and
+x86-64 Linux. To repackage existing release binaries, run
+`pnpm run desktop:build -- --skip-build`. After a successful build, the
+packager moves files with the old names for the same product, version and
+target into a `previous-packages-<id>/` subdirectory, including old Windows
+desktop ZIPs. Windows builds require Inno Setup 6 to create the installer.
+
+### macOS packaging
+
+Open the DMG and drag `OpenBitFun.app` onto Applications to install.
+Pass `--updater-archive` to also create
+`OpenBitFun-Desktop-<version>-macos-<arch>.app.tar.gz` for the updater.
 
 ## macOS application icon builds
 
@@ -670,10 +686,9 @@ If installation fails, the pending update remains available to retry. Use
 
 On macOS the update replaces the application bundle in place (asking for an
 administrator password when the bundle's folder is not writable) and restarts.
-On Windows and Linux, extract the full portable package into a user-writable
-directory to enable in-place updates when the feed offers a native update for
-the platform. The app stages and verifies the archive before offering a restart.
-Linux requires a filesystem that supports atomic directory exchange.
+On Windows, install the EXE once to switch from an older portable ZIP to the
+installer update path. On Linux, download the tarball and extract the full
+package into a user-writable directory.
 
 Installed builds of the earlier Tauri-based desktop update into the native app on
 macOS through their usual update flow: the release lists the native package under
@@ -773,11 +788,10 @@ Certum/the reseller about regaining access; do not assume the Desktop login can
 export it. Replacing the provisioning seed also requires updating the CI secret
 and potentially reactivating the mobile app.
 
-The workflow packages the native app (`pnpm run desktop-nsh:package:windows`),
-opens the SimplySign session, signs the runner executable, the backend DLL and the
-MiniApp shell, and rebuilds the release zip from the signed files. Subsequent
-release staging copies/renames those bytes and generates the manual-download
-signatures.
+The workflow packages the native app, opens the SimplySign session and signs
+the runner executable and backend DLL. Inno Setup builds the EXE from these
+files. The workflow signs and tests the installer and adds its detached
+signature for publication.
 
 Verification requires Windows Authenticode trust, the configured signer and a
 timestamp. Any failure blocks artifact upload. A publication run requires all

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -16,6 +16,7 @@ import {
   nativeUiStampPath,
   parseArgs,
   planNativeUiBuild,
+  preserveLegacyPackages,
   productIcon,
   resolvePackageProduct,
   root,
@@ -27,6 +28,7 @@ import {
   writeWebBundleManifest,
 } from './desktop-nsh-package-common.mjs';
 import { desktopDevServerArgs } from './desktop-nsh-dev.mjs';
+import { desktopPackageFiles, releaseFiles, releasePlatforms } from './release-assets.mjs';
 import { bundleIdOf, readUiBundleManifest } from './write-ui-bundle-manifest.mjs';
 
 const ACME = join(root, 'products', 'fixtures', 'acme', 'product.jsonc');
@@ -59,6 +61,40 @@ test('package arguments carry the product definition and keep the build options'
   assert.equal(defaults.profile, 'release');
   assert.equal(defaults.productConfig, undefined);
   assert.equal(parseArgs(['--profile', 'dev']).profileDir, 'debug');
+});
+
+test('local desktop packages match every public target, independently of host architecture', () => {
+  const version = '2.0.0-beta.6';
+  for (const platform of releasePlatforms) {
+    const { os, target, name } = platform;
+    const local = desktopPackageFiles({ appName: 'OpenBitFun', version, os, arch: target });
+    const ext = { windows: 'exe', macos: 'dmg', linux: 'tar.gz' }[os];
+    assert.equal(local.installer, `OpenBitFun-Desktop-${version}-${name}.${ext}`);
+    assert.equal(local.updater, os === 'macos' ? `OpenBitFun-Desktop-${version}-${name}.app.tar.gz` : undefined);
+    const published = releaseFiles(version, platform);
+    assert.equal(published.installer, local.installer);
+    assert.equal(published.updater, local.updater);
+  }
+  assert.throws(() => desktopPackageFiles({ version, os: 'linux', arch: 'unknown' }), /Unsupported desktop architecture/);
+});
+
+test('rebuilding preserves the old Windows installer and ZIPs without mixing versions or products', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'openbitfun-legacy-packages-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const artifact = { appName: 'OpenBitFun', version: '2.0.0', os: 'windows', arch: 'x86_64-pc-windows-msvc' };
+  const previous = ['.zip', '-installer.exe', '-installer.zip', '-installer.exe.sig']
+    .map(suffix => `OpenBitFun-nsh_2.0.0_x64-windows${suffix}`);
+  const retained = [
+    desktopPackageFiles(artifact).installer, 'OpenBitFun-nsh_2.0.1_x64-windows-installer.exe',
+    'OpenBitFun-nsh_2.0.0_arm64-windows-installer.exe', 'Acme-nsh_2.0.0_x64-windows.zip', 'notes.txt',
+  ];
+  for (const file of [...previous, ...retained]) writeFileSync(join(dir, file), file);
+  preserveLegacyPackages(dir, artifact);
+  preserveLegacyPackages(dir, artifact);
+  const backups = readdirSync(dir).filter(name => name.startsWith('previous-packages-'));
+  assert.equal(backups.length, 1);
+  assert.deepEqual(readdirSync(dir).sort(), [...retained, ...backups].sort());
+  for (const file of previous) assert.equal(readFileSync(join(dir, backups[0], file), 'utf8'), file);
 });
 
 test('only a custom product changes the backend build', () => {

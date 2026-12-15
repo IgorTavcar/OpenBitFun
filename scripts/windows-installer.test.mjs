@@ -10,14 +10,18 @@ import {
 } from "./windows-installer.mjs";
 import { classifyDesktopReleaseAsset } from "./desktop-release-assets.mjs";
 
-test("windowsInstallerFilename matches NSH Windows naming and never collides with Tauri setup rule", () => {
+test("Windows builds use the published installer filename from Inno Setup onward", () => {
   const name = windowsInstallerFilename({
     appName: "OpenBitFun",
     version: "2.0.0",
     arch: "x64",
   });
-  assert.equal(name, "OpenBitFun-nsh_2.0.0_x64-windows-installer.exe");
-  assert.notEqual(classifyDesktopReleaseAsset(name).kind, "tauri-updater");
+  assert.equal(name, "OpenBitFun-Desktop-2.0.0-windows-x64.exe");
+  assert.deepEqual(classifyDesktopReleaseAsset(name), {
+    kind: "windows-setup", platform: "windows-x86_64", version: "2.0.0",
+  });
+  assert.equal(windowsInstallerFilename({ appName: "Acme", version: "2.0.0-beta.6", arch: "arm64" }),
+    "Acme-Desktop-2.0.0-beta.6-windows-arm64.exe");
 });
 
 test("Inno Setup script exists and buildIsccArgs passes expected defines", () => {
@@ -28,6 +32,7 @@ test("Inno Setup script exists and buildIsccArgs passes expected defines", () =>
     /\[Run\][\s\S]*Flags:[^\r\n]*\bpostinstall\b[^\r\n]*\brunasoriginaluser\b/,
     "postinstall launch must explicitly request runasoriginaluser",
   );
+  assert.doesNotMatch(script, /OutputBaseFilename.*-nsh/i);
   const args = buildIsccArgs({
     sourceDir: "target/desktop-nsh/windows/OpenBitFun",
     outputDir: "target/desktop-nsh",
@@ -44,7 +49,7 @@ test("Inno Setup script exists and buildIsccArgs passes expected defines", () =>
   assert.ok(args.includes("/DAppVersion=2.0.0"));
   assert.ok(args.includes("/DAppId=com.openbitfun.desktop"));
   assert.ok(args.includes("/DAppExeName=openbitfun-desktop.exe"));
-  assert.ok(args.includes("/DOutputBaseFilename=OpenBitFun-nsh_2.0.0_x64-windows-installer"));
+  assert.ok(args.includes("/DOutputBaseFilename=OpenBitFun-Desktop-2.0.0-windows-x64"));
   assert.ok(args.includes("/DArchAllowed=x64compatible"));
   assert.equal(args.at(-1), INNO_SCRIPT_PATH);
 });

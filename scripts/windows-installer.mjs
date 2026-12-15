@@ -6,17 +6,18 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { desktopPackageFiles } from "./release-assets.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const INNO_SCRIPT_PATH = join(root, "src/apps/desktop/installer/windows.iss");
 
 export function windowsInstallerBaseName({ appName, version, arch }) {
-  return `${appName}-nsh_${version}_${arch}-windows-installer`;
+  return windowsInstallerFilename({ appName, version, arch }).slice(0, -4);
 }
 
 export function windowsInstallerFilename({ appName, version, arch }) {
-  return `${windowsInstallerBaseName({ appName, version, arch })}.exe`;
+  return desktopPackageFiles({ appName, version, os: "windows", arch }).installer;
 }
 
 /**
