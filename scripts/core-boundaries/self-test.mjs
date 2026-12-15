@@ -599,6 +599,7 @@ export function runManifestParserSelfTest({
       'client',
       [
         'openbitfun-agent-tools/acp-bridge',
+        'dep:axum',
         'dep:futures',
         'dep:serde',
         // The bundled DeepSeek Harness profile the ACP client materializes:
