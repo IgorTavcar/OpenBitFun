@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_
 pub(super) struct WindowCapture {
     pub frame_info: openbitfun_agent_tools::computer_use_host::CaptureFrameInfo,
     pub rgba: Vec<u8>,
+    pub preview: Option<super::control_session::WindowJpeg>,
     pub origin_x: i32,
     pub origin_y: i32,
     pub width: u32,
@@ -93,10 +94,11 @@ pub(super) fn screenshot_window_capture(hwnd: HWND) -> OpenBitFunResult<WindowCa
             "[CAPTURE_GEOMETRY_CHANGED] The bound window moved or resized during capture",
         ));
     }
-    super::control_session::publish_rgba(&scope, &rgba, width, height, bounds);
+    let preview = super::control_session::publish_rgba(&scope, &rgba, width, height, bounds);
     Ok(WindowCapture {
         frame_info,
         rgba,
+        preview,
         origin_x: bounds[0] as i32,
         origin_y: bounds[1] as i32,
         width,

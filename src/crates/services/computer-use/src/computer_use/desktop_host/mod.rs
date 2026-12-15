@@ -1015,6 +1015,7 @@ impl ComputerUseHost for NativeComputerUseHost {
     async fn activate_app(&self, _app: AppSelector) -> OpenBitFunResult<()> {
         crate::computer_use::input_gap::wait_for_quiet_period(
             crate::computer_use::input_gap::InputGapKind::Activate,
+            None,
         )
         .await
         .map_err(OpenBitFunError::tool)?;
@@ -1364,6 +1365,12 @@ impl ComputerUseHost for NativeComputerUseHost {
         params: ComputerUseScreenshotParams,
     ) -> OpenBitFunResult<ComputerScreenshot> {
         self.screenshot_display_impl(params).await
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    async fn capture_window_frame(&self) -> OpenBitFunResult<ComputerScreenshot> {
+        self.capture_bound_target(screenshot::WindowRead::Frame)
+            .await
     }
 
     async fn screenshot_peek_full_display(&self) -> OpenBitFunResult<ComputerScreenshot> {

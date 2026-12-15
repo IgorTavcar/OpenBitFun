@@ -177,6 +177,15 @@ pub trait ComputerUseHost: Send + Sync + std::fmt::Debug {
         params: ComputerUseScreenshotParams,
     ) -> OpenBitFunResult<ComputerScreenshot>;
 
+    /// One compact observation of the prepared window (window-frame-feedback-v1).
+    /// Retain its exact coordinate map. Never substitute a display capture or
+    /// a preview cached before the current request.
+    async fn capture_window_frame(&self) -> OpenBitFunResult<ComputerScreenshot> {
+        Err(OpenBitFunError::tool(
+            "[FRAME_FEEDBACK_UNAVAILABLE] The host cannot capture a bound window frame",
+        ))
+    }
+
     /// Full-screen capture for **UI / human verification only**. Must **not** replace
     /// `last_pointer_map`, navigation focus, or `last_screenshot_refinement` (unlike [`screenshot_display`](Self::screenshot_display)).
     /// Desktop overrides with a side-effect-free capture; default delegates to a plain full-frame `screenshot_display` (may still advance navigation on naive embedders — override on desktop).

@@ -242,12 +242,12 @@ impl ComputerUseTool {
         format!(
             "Desktop application control on {}. {} For OpenBitFun settings and product operations (including MCP configuration), use OpenBitFunControl discovery and its supported operations first; opening settings is not configuration success. For OpenBitFun MiniApps, prefer MiniAppBrowser when available (its bridge/DOM/input controls; missing semantic actions alone do not justify desktop fallback). Ordinary web pages use ControlHub when available. \
 This session receives text observations only. Use get_app_state (pass show_diff=true on repeat reads to inspect incremental AX diffs) or describe_screen and read AX/OCR facts. Do not call screenshot, use view_image to estimate click coordinates or guess unseen pixels. \
-Begin each new user GUI task with start_control once (background by default); keep that session through verification. Use list_apps for application identity and list_windows for window titles and exact {{pid,window_id}} selection. After a missing/wrong window, inspect list_windows across processes (query matches application names, bundle ids and titles) before concluding the task is unavailable; app input results list opened_windows that appeared in any process. Reuse the selector or omit app to follow the bound window. \
+Begin each new user GUI task with start_control once (background by default); keep that session through verification. Use list_apps for application identity and list_windows for window titles and exact {{pid,window_id}} selection. After a missing/wrong window, inspect list_windows across processes (query matches application names, bundle ids and titles) before concluding the task is unavailable; full app input results list opened_windows that appeared in any process. Reuse the selector or omit app to follow the bound window. \
 Use app_batch by default for supported app_click, app_hover, app_type_text, app_set_value, app_select_text, app_perform_action and app_scroll steps. Focus and exact Unicode text fit in one app_type_text step. Batch known search input with an observed submit button or fill several observed fields. \
 One batch returns ordered receipts and one final observation. End it when new information is needed; reuse the result without a duplicate read or routine delay. \
 Use fresh observed node_idx/ocr_text targets and echo observation_id for node/index input when available. Read capability, OCR, truncation and external_activity_notice notes; report missing evidence instead of inventing it. \
 Verify the intended content, not digest changes. Never replay completed steps after partial failure; check delivery before retrying a submission. \
-Prefer background mode (app_* actions first; show_window on show-window-v1 hosts restores a minimized/hidden window without stealing focus). For the user's requested GUI task, switch with start_control(mode=foreground) when background delivery is unsupported or verified ineffective, unless the user required background-only/no-disruption. Use activate_app on activate-app-v1 hosts and its fresh observation before global input; Linux uses the consented portal surface. If [USER_ACTIVE] is returned, wait briefly and re-observe before retrying foreground input. Never replay uncertain input. Respect Stop, cancellation and permission denial; stop_control releases the session when finished. \
+Prefer background mode (app_* actions first; show_window on show-window-v1 hosts restores a minimized/hidden window without stealing focus). For the user's requested GUI task, switch with start_control(mode=foreground) when background delivery is unsupported or verified ineffective, unless the user required background-only/no-disruption. Use activate_app on activate-app-v1 hosts and its fresh observation before global input; Linux uses the consented portal surface. On [USER_ACTIVE], yield to the user, discard pending input and observe the window again. Check focus and prior delivery before deciding what remains. Never replay uncertain input. Respect Stop, cancellation and permission denial; stop_control releases the session when finished. \
 Use clipboard_get to read plain text from the runtime host clipboard (optional max_output_bytes, default 65536), and clipboard_set with text to replace it; an empty string clears it. Clipboard actions do not activate or paste into an application and are unavailable during window-only sharing. \
 Use ExecCommand for genuine shell work, never ad hoc GUI capture, clipboard or input workarounds. Prefer available ControlHub browser actions for web content. Before an irreversible submission verify its target, content and user authorization, then verify the result.",
             os, keys
@@ -776,7 +776,7 @@ Use ExecCommand for genuine shell work, never ad hoc GUI capture, clipboard or i
         properties["focus"]["description"] =
             json!("Text: focus and type together. Scroll: anchor only, never click. Omit to preserve current app focus.");
         properties["action"]["description"] = json!(if vision {
-            "Observe known target, then app_batch for decided inputs and one final observation. Start each new user GUI task once with start_control (background by default). When background delivery is unavailable or verified ineffective for the requested GUI task, use start_control(mode=foreground) unless the user required background-only/no-disruption. activate_app, click, key_chord, type_text, scroll, mouse_move and drag need a foreground session; app_* actions do not. On activate-app-v1 hosts activate_app selects the exact window, restoring it when minimized or hidden, and returns its new observation before global input; Linux uses the consented portal surface. wait with app or a bound window returns its observation. Never replay uncertain input; click uses the current pointer."
+            "Observe known target, then app_batch for decided inputs and one final observation. For new tasks use start_control once (background default), or begin with get_app_state for a known app if the schema offers feedback and the host is idle. When background delivery is unavailable or verified ineffective for the requested GUI task, use start_control(mode=foreground) unless the user required background-only/no-disruption. activate_app, click, key_chord, type_text, scroll, mouse_move and drag need a foreground session; app_* actions do not. On activate-app-v1 hosts activate_app selects the exact window, restoring it when minimized or hidden, and returns its new observation before global input; Linux uses the consented portal surface. wait with app or a bound window returns its observation. Never replay uncertain input; click uses the current pointer."
         } else {
             "Observe known target, then app_batch for decided inputs and one final observation. Start each new user GUI task once with start_control (background by default). When background delivery is unavailable or verified ineffective for the requested GUI task, use start_control(mode=foreground) unless the user required background-only/no-disruption. activate_app, click, key_chord, type_text and scroll need a foreground session; app_* actions do not. On activate-app-v1 hosts activate_app selects the exact window, restoring it when minimized or hidden, and returns its new observation before global input; Linux uses the consented portal surface. wait with app or a bound window returns its observation. Never replay uncertain input; click uses the current pointer."
         });
@@ -894,6 +894,13 @@ Use ExecCommand for genuine shell work, never ad hoc GUI capture, clipboard or i
         schema
     }
 
+    fn frame_feedback_schema() -> Value {
+        json!({
+            "type":"string", "enum":["full","frame"],
+            "description":"For get_app_state or app inputs including app_batch. Prefer frame for rapid visual steps within one window. Returns an early window image without AX or window discovery. Use full (default) for nodes, new windows and final verification."
+        })
+    }
+
     /// Preserve the legacy parser for older callers, but do not teach the
     /// model to submit a batch that the executing host cannot deliver.
     fn schema_for_host(&self, vision: bool, context: Option<&ToolUseContext>) -> Value {
@@ -924,6 +931,13 @@ Use ExecCommand for genuine shell work, never ad hoc GUI capture, clipboard or i
                 json!({"action":"app_click", "target":{"kind":"node_idx","idx":7}});
         }
         if let Some(caps) = capabilities.as_ref() {
+            if vision
+                && caps
+                    .iter()
+                    .any(|cap| cap == super::computer_use_program::FRAME_FEEDBACK)
+            {
+                schema["properties"]["feedback"] = Self::frame_feedback_schema();
+            }
             if !caps.iter().any(|cap| cap == "show-window-v1") {
                 if let Some(actions) = schema["properties"]["action"]["enum"].as_array_mut() {
                     actions.retain(|action| action != "show_window");
@@ -1813,12 +1827,12 @@ impl Tool for ComputerUseTool {
         let keys = Self::key_chord_os_hint();
         Ok(format!(
             "Desktop application control on {}. {} For OpenBitFun settings and product operations (including MCP configuration), use OpenBitFunControl discovery and its supported operations first; opening settings is not configuration success. For OpenBitFun MiniApps, prefer MiniAppBrowser when available (its bridge/DOM/input controls; missing semantic actions alone do not justify desktop fallback). Ordinary web pages use ControlHub when available. \
-Observe a known app with get_app_state (pass show_diff=true on repeat reads for compact incremental AX diffs). Use list_apps for application identity and list_windows for exact window titles and {{pid,window_id}}. A helper with no window or a screenshot of the wrong window calls for window discovery (list_windows query matches application names, bundle ids and titles across processes), not a conclusion that the task is closed; app input results list opened_windows that appeared in any process. On app-zoom-v1 hosts, get_app_state zoom re-captures an unclear region of a screenshot at higher detail. Begin each new user GUI task with start_control once (background by default); keep that session through verification. Reuse the selector or omit app to keep the bound window. \
+Observe a known app with get_app_state (pass show_diff=true on repeat reads for compact incremental AX diffs). Use list_apps for application identity and list_windows for exact window titles and {{pid,window_id}}. A helper with no window or a screenshot of the wrong window calls for window discovery (list_windows query matches application names, bundle ids and titles across processes), not a conclusion that the task is closed; full app input results list opened_windows that appeared in any process. On app-zoom-v1 hosts, get_app_state zoom re-captures an unclear region of a screenshot at higher detail. On hosts offering feedback, get_app_state with a known app can start idle background control directly. Otherwise use start_control once per new task. Use feedback=frame for rapid reversible visual steps in the bound window. Omit feedback for AX, new windows or final checks. \
 Use app_batch by default for supported app_click, app_hover, app_type_text, app_set_value, app_select_text, app_perform_action, app_scroll and app_drag steps. Focus and Unicode input fit in one app_type_text step. Batch known search input with an observed submit button or fill several observed fields. End the batch when new information is needed. \
 One batch returns ordered receipts and one final observation. Use that result for the next decision, without a duplicate screenshot or routine delay; finish when the requested outcome is verified. \
 Set include_image=false when AX text is enough for the next decision; keep the default true for visual, canvas or image-coordinate work. Read tree_text, observation_id, screenshot_id, geometry, truncation, external_activity_notice and errors. Inspect the attached pixels directly. Never ask view_image to estimate click coordinates. Use observed image_xy with its exact screenshot_id or window-relative rel_xy (0..999); echo observation_id for node/index input when available. AX/OCR are optional precision aids for visible graphical controls. \
 A submitted event or changed digest does not prove completion. Verify intended content; never replay completed steps after partial failure, and check delivery before retrying a submission. \
-Prefer background mode (app_* semantic/directed actions first; show_window on show-window-v1 hosts restores a minimized/hidden window without stealing focus). For the user's requested GUI task, switch with start_control(mode=foreground) when background delivery is unsupported or verified ineffective, unless the user required background-only/no-disruption. Use activate_app on activate-app-v1 hosts and its fresh observation before global input; Linux uses the consented portal surface. If [USER_ACTIVE] is returned, wait briefly and re-observe before retrying foreground input. Never replay uncertain input. Respect Stop, cancellation and permission denial; stop_control releases the session when finished. \
+Prefer background mode (app_* semantic/directed actions first; show_window on show-window-v1 hosts restores a minimized/hidden window without stealing focus). For the user's requested GUI task, switch with start_control(mode=foreground) when background delivery is unsupported or verified ineffective, unless the user required background-only/no-disruption. Use activate_app on activate-app-v1 hosts and its fresh observation before global input; Linux uses the consented portal surface. On [USER_ACTIVE], yield to the user, discard pending input and observe the window again. Check focus and prior delivery before deciding what remains. Never replay uncertain input. Respect Stop, cancellation and permission denial; stop_control releases the session when finished. \
 Capabilities describe available routes, not support for every control. Use supported recovery or report the limitation. Text-only models use describe_screen/get_app_state and AX/OCR targets. Use clipboard_get to read plain text from the runtime host clipboard (optional max_output_bytes, default 65536), and clipboard_set with text to replace it; an empty string clears it. Clipboard actions do not activate or paste into an application and are unavailable during window-only sharing. \
 Use ExecCommand for genuine shell work, never ad hoc GUI capture, clipboard or input workarounds. Prefer available ControlHub browser actions for web content. Before an irreversible submission verify its target, content and user authorization, then verify the result.",
             os, keys,
@@ -1847,6 +1861,7 @@ Use ExecCommand for genuine shell work, never ad hoc GUI capture, clipboard or i
 
     fn input_schema(&self) -> Value {
         let properties = Self::merge_with_shared_properties(json!({
+            "feedback": Self::frame_feedback_schema(),
             "action": {
                 "type": "string",
                 "enum": ["start_control", "stop_control", "control_status", "screenshot", "describe_screen", "click_target", "move_to_target", "click_element", "move_to_text", "click", "mouse_move", "scroll", "drag", "locate", "key_chord", "type_text", "pointer_move_rel", "wait", "list_displays", "focus_display", "paste", "list_apps", "list_windows", "get_app_state", "get_app_shortcuts", "app_batch", "app_drag", "app_click", "app_hover", "app_type_text", "app_scroll", "app_key_chord", "app_set_value", "app_select_text", "app_perform_action", "app_wait_for", "build_interactive_view", "interactive_click", "interactive_type_text", "interactive_scroll", "build_visual_mark_view", "visual_click", "open_app", "show_window", "activate_app", "open_url", "open_file", "clipboard_get", "clipboard_set", "run_script", "run_apple_script", "get_os_info"],
@@ -2239,6 +2254,41 @@ impl ComputerUseTool {
         let host = context.computer_use_host.as_ref().ok_or_else(|| {
             OpenBitFunError::tool("Native Computer Use provider unavailable on the executing host")
         })?;
+        let frame_requested = match input.get("feedback") {
+            None => false,
+            Some(Value::String(value)) if value == "full" => false,
+            Some(Value::String(value)) if value == "frame" => true,
+            _ => {
+                return Err(OpenBitFunError::tool(
+                    "[INVALID_PARAMS] feedback must be full or frame",
+                ))
+            }
+        };
+        if frame_requested {
+            if !(action == "get_app_state"
+                || action == "app_batch"
+                || (action.starts_with("app_")
+                    && policy.target
+                    && !policy.observation
+                    && !policy.foreground))
+                || input
+                    .get("include_image")
+                    .is_some_and(|value| value != true)
+                || input.get("zoom").is_some_and(|value| !value.is_null())
+                || input.get("show_diff") == Some(&Value::Bool(true))
+            {
+                return Err(OpenBitFunError::tool("[INVALID_PARAMS] feedback=frame requires get_app_state or app input with images. Omit zoom and show_diff. No input was sent."));
+            }
+            if !Self::offers_image_actions(Some(context))
+                || !host
+                    .control_snapshot()
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == super::computer_use_program::FRAME_FEEDBACK)
+            {
+                return Err(OpenBitFunError::tool("[FRAME_FEEDBACK_UNAVAILABLE] A vision model and a window-frame-feedback-v1 host are required. No input was sent."));
+            }
+        }
         if action == "activate_app"
             && !host
                 .control_snapshot()
@@ -2366,6 +2416,7 @@ impl ComputerUseTool {
                     // preparation it could otherwise resolve the wrong app.
                     if explicit_target
                         && !exact_window
+                        && !frame_requested
                         && matches!(action, "get_app_state" | "get_app_shortcuts")
                         && input.get("zoom").is_none_or(Value::is_null)
                         && Self::capture_failure_allows_ax_observation(&error)
@@ -4558,6 +4609,12 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
 
+    #[derive(Debug, Default)]
+    struct ConcurrentReads {
+        discovery_started: tokio::sync::Notify,
+        observation_finished: tokio::sync::Notify,
+    }
+
     #[derive(Debug)]
     struct ControlRecordingHost {
         state: Mutex<ControlSnapshot>,
@@ -4567,10 +4624,13 @@ mod tests {
         fail_capture: bool,
         fail_observation: bool,
         observation_image: bool,
+        frame_scope: Option<&'static str>,
         replace_control_during_observation: Option<ControlSnapshot>,
         replace_control_during_input: Option<ControlSnapshot>,
+        rebind_during_discovery: Option<ConcurrentReads>,
         capture_error: &'static str,
         settle: Option<crate::agentic::tools::computer_use_host::AppInputSettle>,
+        settle_policies: Mutex<Vec<crate::agentic::tools::computer_use_host::AppInputSettlePolicy>>,
         /// `None` keeps the trait's unsupported window discovery.
         windows: Mutex<Option<Vec<crate::agentic::tools::computer_use_host::AppWindowInfo>>>,
         /// restore_window reports a change and later preparation succeeds.
@@ -4599,10 +4659,13 @@ mod tests {
                 fail_capture: false,
                 fail_observation: false,
                 observation_image: false,
+                frame_scope: None,
                 replace_control_during_observation: None,
                 replace_control_during_input: None,
+                rebind_during_discovery: None,
                 capture_error: "TARGET_APP_HIDDEN: no live surface",
                 settle: None,
+                settle_policies: Mutex::default(),
                 windows: Mutex::new(None),
                 restorable: false,
                 restore_without_surface: false,
@@ -4661,6 +4724,9 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl ComputerUseHost for ControlRecordingHost {
+        fn capture_scope(&self) -> Option<&'static str> {
+            self.frame_scope
+        }
         async fn activate_app(&self, app: AppSelector) -> OpenBitFunResult<()> {
             self.events
                 .lock()
@@ -4687,8 +4753,9 @@ mod tests {
         async fn settle_after_input(
             &self,
             app: AppSelector,
-            _policy: crate::agentic::tools::computer_use_host::AppInputSettlePolicy,
+            policy: crate::agentic::tools::computer_use_host::AppInputSettlePolicy,
         ) -> OpenBitFunResult<crate::agentic::tools::computer_use_host::AppInputSettle> {
+            self.settle_policies.lock().unwrap().push(policy);
             let Some(settle) = self.settle.clone() else {
                 return Ok(
                     crate::agentic::tools::computer_use_host::AppInputSettle::unavailable(
@@ -4849,6 +4916,10 @@ mod tests {
                     .expect("valid fixture"),
                 );
             }
+            if let Some(reads) = &self.rebind_during_discovery {
+                reads.discovery_started.notified().await;
+                reads.observation_finished.notify_one();
+            }
             Ok(snapshot)
         }
         async fn app_wait_for(
@@ -4890,6 +4961,19 @@ mod tests {
                 ));
             };
             self.events.lock().unwrap().push("list_windows".into());
+            if let Some(reads) = &self.rebind_during_discovery {
+                let after_input = self
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.starts_with("input:"));
+                if after_input {
+                    reads.discovery_started.notify_one();
+                    reads.observation_finished.notified().await;
+                    self.state.lock().unwrap().target_revision += 1;
+                }
+            }
             Ok(windows
                 .into_iter()
                 .filter(|window| {
@@ -4983,6 +5067,28 @@ mod tests {
             _params: ComputerUseScreenshotParams,
         ) -> OpenBitFunResult<ComputerScreenshot> {
             not_expected()
+        }
+        async fn capture_window_frame(&self) -> OpenBitFunResult<ComputerScreenshot> {
+            assert_eq!(
+                self.frame_scope,
+                Some("window"),
+                "must not use a legacy display capture"
+            );
+            self.events.lock().unwrap().push("frame".into());
+            if let Some(replacement) = &self.replace_control_during_observation {
+                *self.state.lock().unwrap() = replacement.clone();
+            }
+            if self.fail_observation {
+                return Err(OpenBitFunError::tool("fixture frame unavailable"));
+            }
+            Ok(serde_json::from_value(json!({
+                "screenshot_id":"latest-image", "bytes":[1,2,3], "mime_type":"image/jpeg",
+                "image_width":16,"image_height":12,"native_width":16,"native_height":12,
+                "display_origin_x":0,"display_origin_y":0,"vision_scale":1.0,
+                "image_content_rect":{"left":0,"top":0,"width":16,"height":12},
+                "image_global_bounds":{"left":0.0,"top":0.0,"width":16.0,"height":12.0}
+            }))
+            .unwrap())
         }
         fn map_image_coords_to_pointer(&self, _x: i32, _y: i32) -> OpenBitFunResult<(i32, i32)> {
             not_expected()
@@ -6459,6 +6565,329 @@ mod tests {
         }
     }
 
+    fn frame_host() -> ControlRecordingHost {
+        let host = ControlRecordingHost {
+            frame_scope: Some("window"),
+            observation_image: true,
+            windows: Mutex::new(Some(Vec::new())),
+            settle: Some(stable_settle()),
+            ..Default::default()
+        };
+        {
+            let mut state = host.state.lock().unwrap();
+            state.target = Some("pid:421/window:8".into());
+            state
+                .capabilities
+                .push(super::super::computer_use_program::FRAME_FEEDBACK.into());
+        }
+        host
+    }
+
+    #[tokio::test]
+    async fn frame_feedback_reads_one_image_per_decision_without_inventory_or_ax() {
+        use crate::agentic::tools::computer_use_host::{
+            app_input_settle_decision, AppInputSettlePolicy,
+        };
+        let host = Arc::new(frame_host());
+        let context = control_context(host.clone());
+        let tool = ComputerUseTool::new();
+        let schema = tool
+            .input_schema_for_model_with_context(Some(&context))
+            .await;
+        assert_eq!(
+            schema["properties"]["feedback"]["enum"],
+            json!(["full", "frame"])
+        );
+        assert_eq!(
+            tool.input_schema()["properties"]["feedback"],
+            schema["properties"]["feedback"]
+        );
+        for input in [
+            json!({"action":"get_app_state","app":{"pid":421},"feedback":"frame"}),
+            json!({"action":"app_click","feedback":"frame","target":{"kind":"image_xy","x":4,"y":5,"screenshot_id":"latest-image"}}),
+            json!({"action":"app_batch","feedback":"frame","steps":[
+                {"action":"app_type_text","text":"query"},
+                {"action":"app_key_chord","keys":["return"]}
+            ]}),
+        ] {
+            let result = tool.call_impl(&input, &context).await.unwrap();
+            let ToolResult::Result {
+                data,
+                image_attachments,
+                ..
+            } = &result[0]
+            else {
+                panic!("frame expected")
+            };
+            assert_eq!(image_attachments.as_ref().unwrap().len(), 1);
+            assert_eq!(data["feedback"], "frame");
+            assert_eq!(data["screenshot_meta"]["screenshot_id"], "latest-image");
+            assert_eq!(data["screenshot_meta"]["image_content_rect"]["width"], 16);
+            assert!(data.get("app_state").is_none());
+            assert!(data.get("settle").is_none());
+            if input["action"] != "get_app_state" {
+                assert_eq!(data["frame_wait"]["signal"], "repaint");
+                assert_eq!(data["status"], "submitted");
+            }
+        }
+        let events = host.events.lock().unwrap();
+        assert_eq!(events.iter().filter(|event| *event == "frame").count(), 3);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.starts_with("input:"))
+                .count(),
+            3
+        );
+        assert!(!events
+            .iter()
+            .any(|event| event == "list_windows" || event.starts_with("observe:")));
+        let policies = host.settle_policies.lock().unwrap();
+        assert_eq!(policies.len(), 2);
+        // Feed both production policies the same virtual frame timestamps.
+        // Continuous animation never supplies a normal quiet interval.
+        let decision_ms = |policy: AppInputSettlePolicy, last_change: fn(u64) -> Option<u64>| {
+            (0u64..=2_000)
+                .find(|&ms| app_input_settle_decision(policy, ms, last_change(ms)).is_some())
+                .unwrap()
+        };
+        let continuous = |ms| (ms >= 16).then_some(ms / 16 * 16);
+        let at_15_fps = |ms| (ms >= 67).then_some(ms / 67 * 67);
+        let one_repaint = |ms| (ms >= 67).then_some(67);
+        let no_repaint = |_| None;
+        let ordinary = AppInputSettlePolicy::default();
+        assert_eq!(decision_ms(ordinary, continuous), 2_000);
+        assert_eq!(decision_ms(ordinary, at_15_fps), 2_000);
+        assert_eq!(decision_ms(ordinary, one_repaint), 317);
+        assert_eq!(decision_ms(ordinary, no_repaint), 400);
+        for policy in policies.iter() {
+            assert_eq!(decision_ms(*policy, continuous), 16);
+            assert_eq!(decision_ms(*policy, at_15_fps), 67);
+            assert_eq!(decision_ms(*policy, one_repaint), 67);
+            assert_eq!(decision_ms(*policy, no_repaint), 100);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_frame_target_preparation_never_reads_the_previous_window() {
+        let host = Arc::new(ControlRecordingHost {
+            fail_capture: true,
+            capture_error: "TARGET_SURFACE_UNAVAILABLE: window is minimized",
+            ..frame_host()
+        });
+        let context = control_context(host.clone());
+        let result = ComputerUseTool::new()
+            .call_impl(
+                &json!({"action":"get_app_state","app":{"pid":999},"feedback":"frame"}),
+                &context,
+            )
+            .await;
+        assert!(result.is_err());
+        let events = host.events.lock().unwrap();
+        assert!(events.iter().any(|event| event == "prepare:Some(999)"));
+        assert!(!events
+            .iter()
+            .any(|event| event == "frame" || event.starts_with("observe:")));
+    }
+
+    #[tokio::test]
+    async fn frame_feedback_rejects_unsupported_or_ambiguous_routes_before_input() {
+        let tool = ComputerUseTool::new();
+        for case in [
+            "legacy", "display", "text", "no_image", "unknown", "diff", "unbound",
+        ] {
+            let mut host = frame_host();
+            let mut input = json!({"action":"app_type_text","app":{"pid":421},"text":"once","feedback":"frame"});
+            match case {
+                "legacy" => host.state.lock().unwrap().capabilities.clear(),
+                "display" => host.frame_scope = Some("display"),
+                "unbound" => host.state.lock().unwrap().target = None,
+                "no_image" => input["include_image"] = json!(false),
+                "unknown" => input["feedback"] = json!("typo"),
+                "diff" => input["show_diff"] = json!(true),
+                _ => {}
+            }
+            let host = Arc::new(host);
+            let mut context = control_context(host.clone());
+            if case == "text" {
+                context.primary_model_facts =
+                    tool_runtime::context::PrimaryModelFacts::new("m", "m", "anthropic", false);
+            }
+            if matches!(case, "legacy" | "text") {
+                let schema = tool
+                    .input_schema_for_model_with_context(Some(&context))
+                    .await;
+                assert!(schema["properties"].get("feedback").is_none());
+            }
+            assert!(tool.call_impl(&input, &context).await.is_err(), "{case}");
+            assert!(
+                !host
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.starts_with("input:") || event == "frame"),
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_timeout_keeps_partial_progress_and_skips_the_pending_submission() {
+        let mut host = frame_host();
+        host.settle = Some(crate::agentic::tools::computer_use_host::AppInputSettle {
+            changed: Some(false),
+            waited_ms: 100,
+            ..stable_settle()
+        });
+        let host = Arc::new(host);
+        let context = control_context(host.clone());
+        let results = ComputerUseTool::new()
+            .call_impl(
+                &json!({"action":"app_batch","feedback":"frame","steps":[
+                    {"action":"app_type_text","text":"first"},
+                    {"action":"app_type_text","text":"fixture-failure"},
+                    {"action":"app_key_chord","keys":["return"]}
+                ]}),
+                &context,
+            )
+            .await
+            .unwrap();
+        let receipt = results[0].content();
+        assert_eq!(receipt["status"], "partial");
+        assert_eq!(receipt["completed_steps"], 1);
+        assert_eq!(receipt["steps"][1]["input_may_have_been_submitted"], true);
+        assert_eq!(receipt["frame_wait"]["signal"], "timeout");
+        assert_eq!(receipt["screenshot_meta"]["screenshot_id"], "latest-image");
+        let events = host.events.lock().unwrap();
+        let inputs: Vec<_> = events
+            .iter()
+            .map(String::as_str)
+            .filter(|e| e.starts_with("input:"))
+            .collect();
+        assert_eq!(inputs, ["input:app_type_text", "input:app_type_text"]);
+    }
+
+    #[tokio::test]
+    async fn frame_feedback_never_replays_after_missing_pixels_or_late_rebind() {
+        for rebind in [false, true] {
+            let mut host = frame_host();
+            if rebind {
+                let mut next = host.control_snapshot();
+                next.target_revision += 1;
+                next.state = "active".into();
+                next.owner = Some("control-task".into());
+                host.replace_control_during_observation = Some(next);
+            } else {
+                host.fail_observation = true;
+            }
+            let host = Arc::new(host);
+            let context = control_context(host.clone());
+            let result = ComputerUseTool::new()
+                .call_impl(
+                    &json!({"action":"app_type_text","text":"once","feedback":"frame"}),
+                    &context,
+                )
+                .await
+                .unwrap();
+            let ToolResult::Result {
+                data,
+                image_attachments,
+                ..
+            } = &result[0]
+            else {
+                panic!("receipt expected")
+            };
+            assert!(image_attachments.is_none());
+            assert!(data.get("screenshot_meta").is_none());
+            assert_eq!(
+                data["status"],
+                if rebind { "cancelled" } else { "submitted" }
+            );
+            assert_eq!(data["completed_steps"], 1);
+            assert!(data["observation_error"].as_str().is_some());
+            assert_eq!(
+                host.events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event.starts_with("input:"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_completed_edits_shorten_the_quiet_interval_after_a_repaint() {
+        use crate::agentic::tools::computer_use_host::{
+            app_input_settle_decision, AppInputSettlePolicy,
+        };
+        let host = Arc::new(ControlRecordingHost {
+            settle: Some(stable_settle()),
+            ..Default::default()
+        });
+        let context = control_context(host.clone());
+        let tool = ComputerUseTool::new();
+        for steps in [
+            json!([{"action":"app_type_text","text":"input"}]),
+            json!([{"action":"app_type_text","text":"fixture-failure"}]),
+            json!([{"action":"app_type_text","text":"query"},{"action":"app_key_chord","keys":["return"]}]),
+            json!([{"action":"app_type_text","text":"input"},{"action":"wait","ms":0}]),
+        ] {
+            tool.call_impl(
+                &json!({"action":"app_batch","app":{"pid":421},"steps":steps}),
+                &context,
+            )
+            .await
+            .unwrap();
+        }
+        let policies = host.settle_policies.lock().unwrap();
+        let default = AppInputSettlePolicy::default();
+        let edit = AppInputSettlePolicy {
+            quiet_ms: 100,
+            ..default
+        };
+        assert_eq!(policies.as_slice(), [edit, default, default, default]);
+        // Repaint at t=20. A second repaint postpones delivery; no repaint
+        // keeps the full first-change budget even on the fast edit path.
+        assert!(app_input_settle_decision(edit, 120, Some(20)).is_some());
+        assert!(app_input_settle_decision(edit, 120, Some(80)).is_none());
+        assert!(app_input_settle_decision(edit, 120, None).is_none());
+        assert!(app_input_settle_decision(default, 120, Some(20)).is_none());
+    }
+
+    #[tokio::test]
+    async fn interrupted_settle_keeps_the_input_receipt_without_another_read() {
+        use crate::agentic::tools::computer_use_host::{AppInputSettle, AppInputSettleStatus};
+        let host = Arc::new(ControlRecordingHost {
+            settle: Some(AppInputSettle {
+                status: AppInputSettleStatus::Interrupted,
+                ..stable_settle()
+            }),
+            ..Default::default()
+        });
+        let context = control_context(host.clone());
+        let result = ComputerUseTool::new()
+            .call_impl(
+                &json!({"action":"app_type_text","app":{"pid":421},"text":"once"}),
+                &context,
+            )
+            .await
+            .unwrap();
+        let receipt = result[0].content();
+        assert_eq!(receipt["status"], "cancelled");
+        assert_eq!(receipt["action_status"], "submitted");
+        assert_eq!(receipt["completed_steps"], 1);
+        assert!(receipt.get("app_state").is_none());
+        assert!(!host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.starts_with("observe:")));
+    }
+
     #[tokio::test]
     async fn computer_use_batch_settles_once_between_last_input_and_observation() {
         let host = Arc::new(ControlRecordingHost {
@@ -6496,6 +6925,51 @@ mod tests {
             .position(|e| e.starts_with("observe:"))
             .unwrap();
         assert!(last_input < settle[0] && settle[0] < observe, "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn concurrent_observation_and_discovery_discard_both_results_on_late_rebind() {
+        use crate::agentic::tools::computer_use_host::{AppInputAction, AppSelector};
+        let host = ControlRecordingHost {
+            windows: Mutex::new(Some(Vec::new())),
+            windows_after_input: Some(vec![fixture_window(600, 30, "Helper", "New dialog", true)]),
+            observation_image: true,
+            rebind_during_discovery: Some(ConcurrentReads::default()),
+            ..Default::default()
+        };
+        host.state.lock().unwrap().state = "active".into();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::super::computer_use_program::execute(
+                &host,
+                AppSelector::by_pid(421),
+                vec![AppInputAction::TypeText {
+                    text: "once".into(),
+                    focus: None,
+                }],
+                None,
+                true,
+            ),
+        )
+        .await
+        .expect("both post-input reads must run concurrently");
+        assert!(result.snapshot.is_none());
+        assert!(result.receipt.get("opened_windows").is_none());
+        assert_eq!(result.receipt["status"], "cancelled");
+        assert_eq!(result.receipt["completed_steps"], 1);
+        assert_eq!(result.receipt["steps"][0]["status"], "submitted");
+        assert!(result.receipt["observation_error"]
+            .as_str()
+            .unwrap()
+            .contains("CONTROL_CHANGED_DURING_OBSERVATION"));
+        for key in [
+            "preflight_elapsed_ms",
+            "dispatch_elapsed_ms",
+            "observation_elapsed_ms",
+            "window_discovery_elapsed_ms",
+        ] {
+            assert!(result.receipt[key].is_u64());
+        }
     }
 
     #[tokio::test]
@@ -6827,6 +7301,7 @@ mod tests {
             .unwrap();
         assert_eq!(typed[0].content()["settle"]["status"], "unavailable");
         assert_eq!(typed[0].content()["status"], "submitted");
+        *host.windows.lock().unwrap() = Some(Vec::new());
         let waited = tool
             .call_impl(
                 &json!({"action":"app_batch","app":{"pid":421},"steps":[
@@ -6837,6 +7312,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(waited[0].content()["settle"]["status"], "skipped");
+        assert!(!host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event == "list_windows"));
     }
 
     #[tokio::test]
@@ -7285,6 +7766,8 @@ mod tests {
     async fn computer_use_cancelled_batch_submits_no_steps() {
         use crate::agentic::tools::computer_use_host::{AppInputAction, AppSelector};
         let host = Arc::new(ControlRecordingHost::default());
+        host.state.lock().unwrap().state = "active".into();
+        *host.windows.lock().unwrap() = Some(Vec::new());
         let mut context = control_context(host.clone());
         let token = tokio_util::sync::CancellationToken::new();
         token.cancel();
