@@ -1,11 +1,16 @@
 // Verifies intent-aware transcript auto-follow: immediate upward wheel/drag/scroll
-// detach with zero fight, macOS overscroll bounce & reflow immunity, single-rAF
-// coalesced bottom-following (no JS scrollToOffset chase loop), coarse threshold
+// detach with zero fight, macOS overscroll bounce & reflow immunity, 120Hz
+// velocity-continuous critically-damped spring tail-following, coarse threshold
 // signals, and active-scroll hover suppression.
 
 import { expect, test } from "nsh/test";
 import type { ScrollEvent, WheelEvent } from "nsh";
-import { canAnimateTranscriptScroll, createTranscriptScrollController, type ScrollContainerTarget } from "../src/transcriptScroll";
+import {
+  canAnimateTranscriptScroll,
+  createTranscriptScrollController,
+  stepFollowSpring,
+  type ScrollContainerTarget,
+} from "../src/transcriptScroll";
 import { buildTranscriptBlockProjection, TRANSCRIPT_TURN_GAP, type TurnRow } from "../src/transcript/projection";
 
 function scrollEvent(y: number, contentHeight: number, viewportHeight = 600): ScrollEvent {
@@ -225,7 +230,7 @@ test("drag gestures pause chasing and never fight the user", () => {
   expect(h.ctrl.following()).toBe(false);
 });
 
-test("line wraps coalesce into one native glide and cancel immediately on upward wheel", () => {
+test("line wraps coalesce into one 120Hz spring glide and cancel immediately on upward wheel", () => {
   const h = createHarness();
   h.ctrl.handleScroll(scrollEvent(600, 1200, 600));
   h.calls.length = 0;
@@ -237,38 +242,102 @@ test("line wraps coalesce into one native glide and cancel immediately on upward
   expect(h.pendingFrameCount()).toBe(1);
   expect(h.calls.length).toBe(0);
 
-  h.flushFrame();
+  // First 120Hz frame moves immediately without stalling or overshoot.
+  h.flushFrame(8.33);
   expect(h.calls.length).toBe(1);
-  expect(h.calls[0]).toEqual({ kind: "offset", offset: 644, animated: true });
-  expect(h.pendingFrameCount()).toBe(0);
-
-  // Interrupting a queued follow rAF with upward wheel cancels it cleanly.
-  h.calls.length = 0;
-  h.ctrl.handleTailResize(22);
+  expect(h.calls[0]!.kind).toBe("offset");
+  expect(h.calls[0]!.animated).toBe(false);
+  expect(h.calls[0]!.offset!).toBeGreaterThan(600);
+  expect(h.calls[0]!.offset!).toBeLessThan(644);
   expect(h.pendingFrameCount()).toBe(1);
+
+  // Interrupting an in-flight spring with upward wheel cancels it immediately.
+  h.calls.length = 0;
   h.ctrl.handleWheel(wheelEvent(-8));
   expect(h.ctrl.following()).toBe(false);
   expect(h.pendingFrameCount()).toBe(0);
-  h.flushFrame();
+  h.flushFrame(8.33);
   expect(h.calls.length).toBe(0);
 });
 
-test("new measurements retarget a glide without chasing its frames or animating a page replacement", () => {
+test("new measurements retarget the 120Hz spring smoothly without velocity reset or animating a page replacement", () => {
   const h = createHarness();
   h.ctrl.handleScroll(scrollEvent(600, 1200));
   h.ctrl.handleTailResize(24);
   h.ctrl.handleScroll(scrollEvent(600, 1224));
-  h.flushFrame();
-  expect(h.calls).toEqual([{ kind: "offset", offset: 624, animated: true }]);
-  h.ctrl.handleScroll(scrollEvent(612, 1224));
+
+  // Step 4 frames at 120Hz toward 624, feeding native onScroll back each frame.
+  let prevOffset = 600;
+  for (let i = 0; i < 4; i += 1) {
+    h.flushFrame(8.33);
+    const call = h.calls.at(-1)!;
+    expect(call.kind).toBe("offset");
+    expect(call.animated).toBe(false);
+    expect(call.offset!).toBeGreaterThan(prevOffset);
+    expect(call.offset!).toBeLessThanOrEqual(624);
+    prevOffset = call.offset!;
+    h.ctrl.handleScroll(scrollEvent(prevOffset, 1224));
+  }
+
+  // Content grows again mid-flight: spring keeps moving monotonically toward 648 without stalling.
+  h.ctrl.handleScroll(scrollEvent(prevOffset, 1248));
+  h.flushFrame(8.33);
+  const nextCall = h.calls.at(-1)!;
+  expect(nextCall.kind).toBe("offset");
+  expect(nextCall.animated).toBe(false);
+  expect(nextCall.offset!).toBeGreaterThan(prevOffset);
+  expect(nextCall.offset!).toBeLessThanOrEqual(648);
+
+  // Run until settled: lands exactly at 648 with zero overshoot.
+  for (let i = 0; i < 60 && h.pendingFrameCount() > 0; i += 1) {
+    h.flushFrame(8.33);
+    const cur = h.calls.at(-1)!.offset!;
+    expect(cur).toBeLessThanOrEqual(648.01);
+    h.ctrl.handleScroll(scrollEvent(cur, 1248));
+  }
+  expect(Math.abs(h.calls.at(-1)!.offset! - 648)).toBeLessThan(0.01);
   expect(h.pendingFrameCount()).toBe(0);
-  h.ctrl.handleScroll(scrollEvent(617, 1248));
-  h.flushFrame();
-  expect(h.calls[1]).toEqual({ kind: "offset", offset: 648, animated: true });
+
+  // Jumps exceeding one full viewport still snap instead of flying across unmounted cells.
+  h.calls.length = 0;
   h.ctrl.handleTailResize(610);
-  h.flushFrame();
-  expect(h.calls[2]).toEqual({ kind: "end", animated: false });
+  h.flushFrame(8.33);
+  expect(h.calls).toEqual([{ kind: "end", animated: false }]);
   expect(h.ctrl.following()).toBe(true);
+});
+
+test("follow spring never pulls backward if native scroll already jumped ahead (e.g. initialScrollAtEnd)", () => {
+  const h = createHarness();
+  h.ctrl.handleScroll(scrollEvent(28, 628, 600));
+  h.calls.length = 0;
+
+  // Tail grows by 26pt and schedules a spring from 28 -> 54.
+  h.ctrl.handleTailResize(26);
+  // Before the spring frame fires, NSH itself advances native offset to 54.
+  h.ctrl.handleScroll(scrollEvent(54, 654, 600));
+  h.flushFrame(8.33);
+
+  // Must never emit an offset < 54 and must stay following.
+  for (const call of h.calls) {
+    if (call.kind === "offset") expect(call.offset!).toBeGreaterThanOrEqual(54);
+  }
+  expect(h.ctrl.following()).toBe(true);
+});
+
+test("critically damped follow spring converges monotonically without overshoot across refresh rates", () => {
+  for (const hz of [60, 90, 120, 144]) {
+    let pos = 0;
+    let vel = 0;
+    const dt = 1 / hz;
+    for (let i = 0; i < hz; i += 1) {
+      const next = stepFollowSpring(pos, vel, 100, dt);
+      expect(next.pos).toBeGreaterThanOrEqual(pos);
+      expect(next.pos).toBeLessThanOrEqual(100.0001);
+      pos = next.pos;
+      vel = next.vel;
+    }
+    expect(Math.abs(pos - 100)).toBeLessThan(0.01);
+  }
 });
 
 test("farFromEnd updates coarsely at threshold and isScrolling settles after scroll activity", () => {

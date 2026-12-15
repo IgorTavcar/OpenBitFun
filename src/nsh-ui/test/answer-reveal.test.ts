@@ -1,6 +1,12 @@
 import { expect, test } from "nsh/test";
 import type { TextViewDocument } from "nsh/base";
-import { answerTempo, fadeAnswerTail, lineRevealStyle } from "../src/transcript/answerReveal";
+import {
+  answerTempo,
+  fadeAnswerTail,
+  lineRevealStyle,
+  revealCruiseSpeed,
+  revealCurtainStyle,
+} from "../src/transcript/answerReveal";
 
 test("fast bursts stay in line mode through gaps, then return to glyphs on sparse input", () => {
   let pace = answerTempo(0, 0, 1.5, false);
@@ -14,13 +20,36 @@ test("fast bursts stay in line mode through gaps, then return to glyphs on spars
   expect(pace.fast).toBe(false);
 });
 
-test("the line mask grows one line at a time and only shades new rows even deep in a long reply", () => {
-  const heights = [0, 0.3, 0.9, 1.1, 1.8, 2.3].map(phase => lineRevealStyle(120, 24, phase).maxHeight);
-  expect(heights).toEqual([120, 144, 144, 168, 168, 192]);
-  const deep = lineRevealStyle(0, 24, 1350.25);
-  expect(deep.maxHeight).toBe(32424);
-  expect(deep.maskImage).toContain("currentColor 32376px");
-  expect(deep.maskImage!.length).toBeLessThan(400);
+test("the reveal curtain grows continuously pixel-by-pixel and keeps a bounded feather mask deep in long replies", () => {
+  const heights = [0, 0.3, 0.9, 1.1, 1.8, 2.3].map(phase => lineRevealStyle(120, 24, phase).maxHeight as number);
+  // Strictly monotonic continuous pixel progress (0.5pt retina-aligned, no 24pt whole-line jumps).
+  expect(heights[0]).toBe(120);
+  for (let i = 1; i < heights.length; i += 1) {
+    expect(heights[i]!).toBeGreaterThan(heights[i - 1]!);
+  }
+  expect(heights[1]).toBe(127);
+  expect(heights[2]).toBe(141.5);
+  const deep = revealCurtainStyle(0, 40000, 32406, 39.6);
+  expect(deep.maxHeight).toBe(32406);
+  expect(deep.maskImage).toContain("currentColor 32366.4px");
+  expect(deep.maskImage!.length).toBeLessThan(320);
+
+  // Once the opaque front sweeps past contentHeight, maskImage drops so unmasking is invisible.
+  const settled = revealCurtainStyle(0, 400, 445, 39.6);
+  expect(settled.maxHeight).toBe(400);
+  expect(settled.maskImage).toBeUndefined();
+});
+
+test("cruise speed stays serene on normal backlogs and curves softly without sudden cliffs", () => {
+  const small = revealCruiseSpeed(100);
+  const medium = revealCruiseSpeed(320);
+  const large = revealCruiseSpeed(1200);
+  const huge = revealCruiseSpeed(4000);
+  expect(small).toBeGreaterThanOrEqual(115);
+  expect(medium).toBeGreaterThan(small);
+  expect(large).toBeGreaterThan(medium);
+  expect(huge).toBeGreaterThan(large);
+  expect(huge).toBeLessThan(960);
 });
 
 test("glyph opacity is linear on each display tick", () => {
