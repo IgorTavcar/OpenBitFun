@@ -144,6 +144,7 @@ pub(crate) struct DesktopMiniApps {
     launches: tokio::sync::Mutex<()>,
     operations: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
     endpoint: Mutex<Option<ipc::Endpoint>>,
+    #[cfg(unix)]
     socket_dir: Mutex<Option<tempfile::TempDir>>,
     sdk_listeners: Mutex<Vec<crate::host::ListenerId>>,
     liveness_wake: tokio::sync::Notify,
@@ -1693,6 +1694,7 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 
 pub(crate) fn install(app: &HostHandle) -> Result<(), String> {
     let host = app.state::<DesktopMiniApps>();
+    #[cfg(unix)]
     let dir = tempfile::Builder::new()
         .prefix("obf-miniapp-")
         .tempdir()
@@ -1727,7 +1729,10 @@ pub(crate) fn install(app: &HostHandle) -> Result<(), String> {
         .user_data_dir();
     ipc::private_json(&host.channel.endpoint_path(&data_dir), &endpoint)?;
     *host.endpoint.lock().unwrap_or_else(|p| p.into_inner()) = Some(endpoint.clone());
-    *host.socket_dir.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir);
+    #[cfg(unix)]
+    {
+        *host.socket_dir.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir);
+    }
     let handle = app.clone();
     tokio::spawn(async move {
         #[cfg(unix)]
