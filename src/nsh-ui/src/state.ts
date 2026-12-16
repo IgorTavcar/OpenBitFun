@@ -40,6 +40,10 @@ import {
   fleetSessionOwner,
   fleetSessionRow,
   fleetWorkspaceByKey,
+  forgetLiveSessionTitle,
+  noteLiveSessionTitle,
+  patchFleetSessionTitle,
+  reconcileLiveSessionTitle,
   refreshFleetNavigator,
   startFleetStore,
 } from "./fleetStore";
@@ -118,7 +122,7 @@ import {
   TURN_WINDOW_STEP,
   type TranscriptWindowCursor,
 } from "./transcript/windowStore";
-import { removeSessionTab } from "./workbenchTabStore";
+import { patchSessionTabTitle, removeSessionTab, workbenchTabs } from "./workbenchTabStore";
 import {
   activeSessionId, activeSessionDevice, activeSessionKey,
   secondarySessionId, secondarySessionDevice, secondarySessionKey, splitPaneOpen, sideQuestionOpen,
@@ -695,11 +699,13 @@ export function rememberWorkspaceSessionSummaries(
     const next = { ...current };
     for (const row of rows) {
       const dev = fleetActive() ? (row.deviceId ?? deviceId) : "";
-      const key = `${dev}/${row.sessionId}`;
+      const reconciledName = reconcileLiveSessionTitle(dev, row.sessionId, row.sessionName, connection, row.workspaceId);
+      const effectiveRow = reconciledName === row.sessionName ? row : { ...row, sessionName: reconciledName };
+      const key = `${dev}/${effectiveRow.sessionId}`;
       const existing = next[key];
-      if (!existing || existing.sessionName !== row.sessionName || existing.agentType !== row.agentType
-        || existing.lastUpdated !== row.lastUpdated || existing.workspaceId !== row.workspaceId) {
-        next[key] = row;
+      if (!existing || existing.sessionName !== effectiveRow.sessionName || existing.agentType !== effectiveRow.agentType
+        || existing.lastUpdated !== effectiveRow.lastUpdated || existing.workspaceId !== effectiveRow.workspaceId) {
+        next[key] = effectiveRow;
         changed = true;
       }
     }
@@ -1185,30 +1191,158 @@ export function sessionLastActivityMs(meta: SessionSummary | null | undefined): 
   return undefined;
 }
 
-/** Patches one session's display title in-place (used by live `session_title_generated` events). */
-export function patchSessionTitle(sessionId: string, title: string): void {
+const sessionTitlePatchedHandlers = new Set<
+  (info: { sessionId: string; deviceId: string; workspaceId?: string; title: string }) => void
+>();
+
+export function onSessionTitlePatched(
+  handler: (info: { sessionId: string; deviceId: string; workspaceId?: string; title: string }) => void,
+): () => void {
+  sessionTitlePatchedHandlers.add(handler);
+  return () => sessionTitlePatchedHandlers.delete(handler);
+}
+
+function reconcileSessionSummaries(
+  deviceId: string,
+  rows: SessionSummary[],
+  workspaceId?: string,
+): SessionSummary[] {
+  const effectiveDevice = fleetActive() ? deviceId : "";
+  const connection = backendConnection();
+  let changed = false;
+  const updated = rows.map(row => {
+    const dev = fleetActive() ? (row.deviceId ?? effectiveDevice) : "";
+    const resolved = reconcileLiveSessionTitle(dev, row.sessionId, row.sessionName, connection, row.workspaceId || workspaceId);
+    if (resolved === row.sessionName) return row;
+    changed = true;
+    return { ...row, sessionName: resolved };
+  });
+  return changed ? updated : rows;
+}
+
+/** Patches one session's display title in-place across live stores, sidebar, and open tabs. */
+export function patchSessionTitle(
+  sessionId: string,
+  title: string,
+  deviceId?: string,
+  workspaceId?: string,
+): void {
   const next = title.trim();
   if (!sessionId || !next) return;
-  sessions.update(current => {
-    let changed = false;
-    const updated = current.map(item => {
-      if (item.sessionId !== sessionId || item.sessionName === next) return item;
-      changed = true;
-      return { ...item, sessionName: next };
+  const connection = backendConnection();
+  const effectiveDevice = fleetActive() ? (deviceId || deviceOfSession(sessionId)) : "";
+  const key = `${effectiveDevice}/${sessionId}`;
+  const cache = workspaceSessionSummaryCacheFor(connection);
+  const fleetRow = fleetActive() ? fleetSessionRow(effectiveDevice, sessionId) : null;
+  const cachedRow = untracked(cache)[key];
+  const reviewRow = untracked(reviewSessionHeaders)[key];
+  const matchesCurrentDevice = !fleetActive() || effectiveDevice === untracked(deviceContext);
+  const listed = matchesCurrentDevice
+    ? untracked(sessions).find(
+      item => item.sessionId === sessionId && (!fleetActive() || !item.deviceId || item.deviceId === effectiveDevice),
+    )
+    : undefined;
+  const rawMatchingTab = untracked(workbenchTabs).find(
+    tab => tab.scene === "sessions" && tab.sessionId === sessionId && tab.deviceId === effectiveDevice,
+  );
+  const matchingTab = rawMatchingTab?.scene === "sessions" ? rawMatchingTab : undefined;
+  const resolvedWorkspaceId =
+    workspaceId ||
+    listed?.workspaceId ||
+    fleetRow?.workspaceId ||
+    cachedRow?.workspaceId ||
+    reviewRow?.workspaceId ||
+    matchingTab?.workspaceId ||
+    (matchesCurrentDevice && untracked(activeSessionId) === sessionId && untracked(activeSessionDevice) === effectiveDevice
+      ? untracked(activeWorkspaceId) ?? undefined
+      : undefined) ||
+    (untracked(secondarySessionId) === sessionId && untracked(secondarySessionDevice) === effectiveDevice
+      ? untracked(secondaryWorkspaceId) ?? undefined
+      : undefined);
+
+  const previousTitles: Array<string | null | undefined> = [
+    fleetRow?.title,
+    cachedRow?.sessionName,
+    reviewRow?.sessionName,
+    listed?.sessionName,
+    matchingTab?.title,
+  ];
+
+  noteLiveSessionTitle(effectiveDevice, sessionId, next, previousTitles, connection, resolvedWorkspaceId);
+
+  batch(() => {
+    if (fleetActive()) {
+      patchFleetSessionTitle(effectiveDevice, sessionId, next, resolvedWorkspaceId);
+    }
+    if (matchesCurrentDevice) {
+      let matchedRow = false;
+      sessions.update(current => {
+        let changed = false;
+        const updated = current.map(item => {
+          if (item.sessionId !== sessionId) return item;
+          if (fleetActive() && item.deviceId && item.deviceId !== effectiveDevice) return item;
+          if (resolvedWorkspaceId && item.workspaceId && item.workspaceId !== resolvedWorkspaceId) return item;
+          matchedRow = true;
+          if (item.sessionName === next) return item;
+          changed = true;
+          return { ...item, sessionName: next };
+        });
+        return changed ? updated : current;
+      });
+      if (matchedRow || !fleetActive()) {
+        catalogueGeneration++;
+      }
+    }
+    cache.update(current => {
+      const existing = current[key];
+      if (!existing || existing.sessionName === next) return current;
+      if (resolvedWorkspaceId && existing.workspaceId && existing.workspaceId !== resolvedWorkspaceId) return current;
+      return { ...current, [key]: { ...existing, sessionName: next } };
     });
-    return changed ? updated : current;
+    reviewSessionHeaders.update(current => {
+      const existing = current[key];
+      if (!existing || existing.sessionName === next) return current;
+      if (resolvedWorkspaceId && existing.workspaceId && existing.workspaceId !== resolvedWorkspaceId) return current;
+      return { ...current, [key]: { ...existing, sessionName: next } };
+    });
+    patchSessionTabTitle(sessionId, effectiveDevice, next);
+    for (const handler of sessionTitlePatchedHandlers) {
+      handler({ sessionId, deviceId: effectiveDevice, workspaceId: resolvedWorkspaceId, title: next });
+    }
   });
 }
 
 /** Upserts a session reported by `agentic://session-created` without reloading the catalog. */
-export function upsertSessionFromEvent(summary: SessionSummary): void {
+export function upsertSessionFromEvent(
+  summary: SessionSummary,
+  options?: { fromSessionCreatedEvent?: boolean },
+): void {
   if (!summary.sessionId) return;
-  const normalized = normalizeSessionSummary(summary);
+  const raw = normalizeSessionSummary(summary);
+  const effectiveDevice = fleetActive() ? (raw.deviceId ?? deviceContext()) : "";
+  const reconciledName = reconcileLiveSessionTitle(
+    effectiveDevice,
+    raw.sessionId,
+    raw.sessionName,
+    backendConnection(),
+    raw.workspaceId,
+  );
+  const normalized = reconciledName === raw.sessionName ? raw : { ...raw, sessionName: reconciledName };
   sessions.update(current => {
     const idx = current.findIndex(item => item.sessionId === normalized.sessionId);
     if (idx >= 0) {
       const next = [...current];
-      next[idx] = { ...next[idx], ...normalized };
+      const existing = next[idx]!;
+      next[idx] = {
+        ...existing,
+        ...normalized,
+        ...(options?.fromSessionCreatedEvent && existing.sessionName?.trim()
+          ? { sessionName: existing.sessionName }
+          : {}),
+        ...(options?.fromSessionCreatedEvent && typeof existing.messageCount === "number" && existing.messageCount > 0
+          ? { messageCount: existing.messageCount }
+          : {}),
+      };
       return next;
     }
     for (const changed of pendingCatalogueChanges) changed.set(normalized.sessionId, true);
@@ -1221,6 +1355,7 @@ export function upsertSessionFromEvent(summary: SessionSummary): void {
 export function removeSessionFromEvent(sessionId: string, device: string): void {
   if (!sessionId) return;
   const owner = fleetActive() ? device : "";
+  forgetLiveSessionTitle(owner, sessionId);
   const sameDevice = activeWorkspaceKey()?.deviceId === owner;
   if (sameDevice) {
     for (const changed of pendingCatalogueChanges) changed.set(sessionId, false);
@@ -1606,13 +1741,14 @@ export async function loadSessions(options?: { autoSelect?: boolean; background?
     return;
   }
   await runStep(() => applyCataloguePage(workspace, 50, undefined, page => {
-    sessions.set(page.sessions ?? []);
-    reconcileSessionReadState(page.sessions ?? []);
-    sessionTotal.set(page.totalTopLevelCount ?? page.sessions?.length ?? 0);
+    const incoming = reconcileSessionSummaries(workspace.deviceId, page.sessions ?? [], workspace.workspaceId);
+    sessions.set(incoming);
+    reconcileSessionReadState(incoming);
+    sessionTotal.set(page.totalTopLevelCount ?? incoming.length);
     sessionCursor.set(page.nextCursor ?? null);
     sessionHasMore.set(page.hasMore === true);
-    if (autoSelect && !activeSessionId() && page.sessions?.length) {
-      selectSession(page.sessions[0].sessionId, undefined, undefined, { autoSelected: true });
+    if (autoSelect && !activeSessionId() && incoming.length) {
+      selectSession(incoming[0].sessionId, undefined, undefined, { autoSelected: true });
     }
   }), stepOptions);
 }
@@ -1643,7 +1779,7 @@ export async function refreshSessionsSilently(): Promise<void> {
   try {
     const limit = Math.max(50, sessions().length);
     await applyCataloguePage(workspace, limit, undefined, page => {
-      const incoming = page.sessions ?? [];
+      const incoming = reconcileSessionSummaries(workspace.deviceId, page.sessions ?? [], workspace.workspaceId);
       if (!incoming.length && sessions().length > 0 && page.totalTopLevelCount === undefined) return;
       sessions.set(incoming);
       reconcileSessionReadState(incoming);
@@ -1670,7 +1806,11 @@ export async function loadMoreSessions(): Promise<void> {
   if (!workspace || cursor === null) return;
   await runStep(() => applyCataloguePage(workspace, 50, cursor, page => {
     const known = new Set(sessions().map(item => item.sessionId));
-    const extra = (page.sessions ?? []).filter(item => !known.has(item.sessionId));
+    const extra = reconcileSessionSummaries(
+      workspace.deviceId,
+      (page.sessions ?? []).filter(item => !known.has(item.sessionId)),
+      workspace.workspaceId,
+    );
     sessions.set([...sessions(), ...extra]);
     reconcileSessionReadState(extra);
     sessionCursor.set(page.nextCursor ?? null);
@@ -2727,7 +2867,7 @@ export async function renameSession(sessionId: string, name: string): Promise<bo
     );
     if (activeWorkspaceKey() === workspace) {
       catalogueGeneration++;
-      patchSessionTitle(sessionId, name);
+      patchSessionTitle(sessionId, name, workspace?.deviceId, workspaceId);
     }
     if (fleetActive()) {
       void refreshFleetNavigator();

@@ -24,6 +24,7 @@ import {
   archiveSessionRow,
   deleteSessionRow,
   applySessionArchive,
+  patchSessionTitle,
   removeSessionFromEvent,
   navigateScene,
   renameSession,
@@ -117,6 +118,7 @@ async function performRenameSessionTarget(target: SessionActionTarget, next: str
       { sessionId: target.sessionId, title: next, workspaceId: target.workspaceId },
       routeOptions(target),
     );
+    patchSessionTitle(target.sessionId, next, target.deviceId, target.workspaceId);
     afterRemoteChange();
   }
   refreshLoadedWorkspacePage(target.deviceId, target.workspaceId);

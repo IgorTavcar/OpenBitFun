@@ -15,3 +15,19 @@ export function removeSessionTab(sessionId: string, deviceId: string): void {
     !(tab.scene === "sessions" && tab.sessionId === sessionId && tab.deviceId === deviceId),
   ));
 }
+
+export function patchSessionTabTitle(sessionId: string, deviceId: string, title: string): void {
+  const next = title.trim();
+  if (!sessionId || !next) return;
+  workbenchTabs.update(tabs => {
+    let changed = false;
+    const updated = tabs.map(tab => {
+      if (tab.scene !== "sessions" || tab.sessionId !== sessionId || tab.deviceId !== deviceId || tab.title === next) {
+        return tab;
+      }
+      changed = true;
+      return { ...tab, title: next };
+    });
+    return changed ? updated : tabs;
+  });
+}
