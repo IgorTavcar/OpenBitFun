@@ -2,6 +2,21 @@
   "maxBlobBytes": 5242880,
   "allowedBlobs": [
     {
+      "oid": "364a1f112948cb6f141329eba7c5c5516a5bb1fa",
+      "path": "src/apps/desktop-nsh/assets/fonts/sarasa-ui/SarasaUiSC-Regular.woff2",
+      "reason": "Lossless WOFF2 encoding of unmodified Sarasa UI SC 1.0.44 Regular (400): Chlorophytum TrueType-hinted Pan-CJK + Inter desktop UI font for Windows and Linux (46,272 codepoints / 48,756 glyphs with ZHS/ZHT/ZHH/JAN/KOR locl)."
+    },
+    {
+      "oid": "ee805b66b55f17af6de7dfcbd980df6f5d772c5c",
+      "path": "src/apps/desktop-nsh/assets/fonts/sarasa-ui/SarasaUiSC-SemiBold.woff2",
+      "reason": "Lossless WOFF2 encoding of unmodified Sarasa UI SC 1.0.44 SemiBold (600): Chlorophytum TrueType-hinted Pan-CJK + Inter desktop UI font for Windows and Linux (46,272 codepoints / 48,756 glyphs with ZHS/ZHT/ZHH/JAN/KOR locl)."
+    },
+    {
+      "oid": "a525c2f21d6e07d0be7e9e34fa33f23f7b6eb87f",
+      "path": "src/apps/desktop-nsh/assets/fonts/sarasa-ui/SarasaUiSC-Bold.woff2",
+      "reason": "Lossless WOFF2 encoding of unmodified Sarasa UI SC 1.0.44 Bold (700): Chlorophytum TrueType-hinted Pan-CJK + Inter desktop UI font for Windows and Linux (46,272 codepoints / 48,756 glyphs with ZHS/ZHT/ZHH/JAN/KOR locl)."
+    },
+    {
       "oid": "91edb76b95851a087b1ddf65c873f99f12ac306b",
       "path": "src/apps/desktop-nsh/assets/fonts/harmonyos-sans/HarmonyOS_Sans_SC.ttf",
       "reason": "History-only since replaced by subsetted HarmonyOS_Sans_SC.woff2 (2.8 MiB): official unmodified HarmonyOS Sans SC 2.040 variable font. The exact oid stays approved because full-history scans still traverse it."

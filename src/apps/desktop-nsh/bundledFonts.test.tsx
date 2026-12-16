@@ -1,23 +1,48 @@
 import { expect, test } from "nsh/test";
 import "./src/bundledFonts";
 import { currentLocale } from "../../nsh-ui/src/i18n";
-import { componentAppearance, fontMono, fontSans, inputFontSans, textStyle } from "../../nsh-ui/src/theme";
+import {
+  componentAppearance,
+  fontMono,
+  fontSans,
+  hasBundledUiFonts,
+  inputFontSans,
+  selectedRowFontWeight,
+  textStyle,
+  uiFontWeight,
+} from "../../nsh-ui/src/theme";
 import { createDiffViewStyles, createEditorStyles, createMarkdownStyles } from "../../nsh-ui/src/ui/markdown";
 
-test("registering desktop code fonts leaves controls and body text on the system UI font", () => {
+test("registering desktop fonts puts unified Sarasa UI SC first across every locale", () => {
+  expect(hasBundledUiFonts()).toBe(true);
   for (const locale of ["zh-CN", "en-US", "zh-TW"] as const) {
     currentLocale.set(locale);
     const stack = fontSans();
-    expect(stack.split(", ")[0]).toBe("system-ui");
-    expect(stack).not.toMatch(/HarmonyOS|Fira Code/);
+    expect(stack.split(", ")[0]).toBe('"Sarasa UI SC"');
     expect(componentAppearance().fontFamily).toBe(stack);
     expect(textStyle("body").fontFamily).toBe(stack);
     expect(stack).toContain(locale === "zh-TW" ? '"Microsoft JhengHei UI"' : '"Microsoft YaHei UI"');
     expect(stack).toContain(locale === "zh-TW" ? '"Noto Sans CJK TC"' : '"Noto Sans CJK SC"');
+    expect(stack).not.toMatch(/HarmonyOS|Fira Code/);
   }
 });
 
-test("Windows RichEdit stays on system fonts while Linux inputs follow the display language", () => {
+test("Windows and Linux map 500 to Sarasa UI SC SemiBold (600) across all locales while keeping 400/600/700 distinct", () => {
+  for (const locale of ["zh-CN", "en-US", "zh-TW"] as const) {
+    currentLocale.set(locale);
+    for (const targetOs of ["windows", "linux"] as const) {
+      expect(uiFontWeight("400", targetOs)).toBe("400");
+      expect(uiFontWeight("500", targetOs)).toBe("600");
+      expect(uiFontWeight("600", targetOs)).toBe("600");
+      expect(uiFontWeight("700", targetOs)).toBe("700");
+      expect(selectedRowFontWeight(targetOs)).toBe("600");
+    }
+    expect(uiFontWeight("500", "macos")).toBe("500");
+    expect(selectedRowFontWeight("macos")).toBe("500");
+  }
+});
+
+test("Windows RichEdit stays on system fonts while Linux inputs follow unified Sarasa UI SC", () => {
   for (const locale of ["zh-CN", "en-US", "zh-TW"] as const) {
     currentLocale.set(locale);
     const input = inputFontSans(undefined, "windows");
