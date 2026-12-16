@@ -17,6 +17,7 @@
 import { batch, computed, effect, signal, untracked } from "nsh";
 import { runAfterInitialHydration } from "./startupScheduler";
 import {
+  backendConnection,
   entryDeviceId,
   fleetActive,
   fleetHello,
@@ -28,7 +29,7 @@ import {
   setFleetOwnerLookup,
   transportKind,
 } from "./bridge";
-import { errorMessageOf } from "./backendConnection";
+import { errorMessageOf, type BackendConnection } from "./backendConnection";
 import {
   FLEET_INDEX_CHANGED_EVENT,
   FLEET_PROMPTS_CHANGED_EVENT,
@@ -111,6 +112,175 @@ export function fleetSessionRow(deviceId: string, sessionId: string): FleetSessi
   return fleetSessionIndex().rows.get(`${deviceId}/${sessionId}`) ?? null;
 }
 
+// ── Live session title guards ────────────────────────────────────────────────
+//
+// Live `session_title_generated` events and confirmed renames arrive before a
+// coalesced `fleet_navigator` digest or in-flight session page read catches up.
+// Keep the superseded title set per connection until an authoritative snapshot
+// confirms the new title (or moves on to a different one) so stale snapshots
+// never revert a generated title back to the initial placeholder ("New session").
+
+interface LiveSessionTitleGuard {
+  title: string;
+  replacedTitles: Set<string>;
+  workspaceId?: string;
+}
+
+const liveSessionTitlesByConnection = new WeakMap<BackendConnection, Map<string, LiveSessionTitleGuard>>();
+
+function liveTitleMap(connection: BackendConnection): Map<string, LiveSessionTitleGuard> {
+  let map = liveSessionTitlesByConnection.get(connection);
+  if (!map) {
+    map = new Map();
+    liveSessionTitlesByConnection.set(connection, map);
+  }
+  return map;
+}
+
+function liveTitleKey(deviceId: string, sessionId: string): string {
+  return `${deviceId}/${sessionId}`;
+}
+
+export function noteLiveSessionTitle(
+  deviceId: string,
+  sessionId: string,
+  title: string,
+  previousTitles: Iterable<string | null | undefined> = [],
+  connection: BackendConnection = backendConnection(),
+  workspaceId?: string,
+): void {
+  const next = title.trim();
+  if (!sessionId || !next) return;
+  const map = liveTitleMap(connection);
+  const key = liveTitleKey(deviceId, sessionId);
+  const existing = map.get(key);
+  const sameWorkspace = !workspaceId || !existing?.workspaceId || existing.workspaceId === workspaceId;
+  const replacedTitles = new Set<string>(sameWorkspace ? existing?.replacedTitles : undefined);
+  if (sameWorkspace && existing && existing.title !== next) {
+    replacedTitles.add(existing.title);
+  }
+  for (const prev of previousTitles) {
+    const trimmed = typeof prev === "string" ? prev.trim() : "";
+    if (trimmed && trimmed !== next) replacedTitles.add(trimmed);
+  }
+  replacedTitles.delete(next);
+  map.set(key, {
+    title: next,
+    replacedTitles,
+    workspaceId: workspaceId ?? (sameWorkspace ? existing?.workspaceId : undefined),
+  });
+}
+
+export function reconcileLiveSessionTitle(
+  deviceId: string,
+  sessionId: string,
+  incomingTitle: string,
+  connection: BackendConnection = backendConnection(),
+  workspaceId?: string,
+): string {
+  if (!sessionId) return incomingTitle;
+  const map = liveSessionTitlesByConnection.get(connection);
+  if (!map || map.size === 0) return incomingTitle;
+  const key = liveTitleKey(deviceId, sessionId);
+  const guard = map.get(key);
+  if (!guard) return incomingTitle;
+  if (guard.workspaceId && workspaceId && guard.workspaceId !== workspaceId) {
+    return incomingTitle;
+  }
+  const trimmed = incomingTitle.trim();
+  if (trimmed === guard.title) {
+    map.delete(key);
+    return incomingTitle;
+  }
+  if (!trimmed || guard.replacedTitles.has(trimmed)) {
+    return guard.title;
+  }
+  map.delete(key);
+  return incomingTitle;
+}
+
+export function forgetLiveSessionTitle(
+  deviceId: string,
+  sessionId: string,
+  connection: BackendConnection = backendConnection(),
+): void {
+  if (!sessionId) return;
+  liveSessionTitlesByConnection.get(connection)?.delete(liveTitleKey(deviceId, sessionId));
+}
+
+/**
+ * Updates one session's title in-place inside `fleetNavigator` without changing
+ * the backend's revision, row ordering, or counts.
+ */
+export function patchFleetSessionTitle(
+  deviceId: string,
+  sessionId: string,
+  title: string,
+  workspaceId?: string,
+): boolean {
+  const next = title.trim();
+  if (!sessionId || !next) return false;
+  const current = untracked(fleetNavigator);
+  if (!current) return false;
+  let changed = false;
+  const devices = current.devices.map(device => {
+    if (device.deviceId !== deviceId) return device;
+    let deviceChanged = false;
+    const workspaces = device.workspaces.map(workspace => {
+      if (workspaceId && workspace.workspaceId !== workspaceId) return workspace;
+      let workspaceChanged = false;
+      const sessions = workspace.sessions.map(session => {
+        if (session.sessionId !== sessionId || session.title === next) return session;
+        workspaceChanged = true;
+        return { ...session, title: next };
+      });
+      if (!workspaceChanged) return workspace;
+      deviceChanged = true;
+      return { ...workspace, sessions };
+    });
+    if (!deviceChanged) return device;
+    changed = true;
+    return { ...device, workspaces };
+  });
+  if (!changed) return false;
+  fleetNavigator.set({ ...current, devices });
+  return true;
+}
+
+function reconcileNavigatorDevices(
+  devices: FleetDevice[],
+  connection: BackendConnection,
+): FleetDevice[] {
+  const map = liveSessionTitlesByConnection.get(connection);
+  if (!map || map.size === 0) return devices;
+  let changed = false;
+  const nextDevices = devices.map(device => {
+    let deviceChanged = false;
+    const workspaces = device.workspaces.map(workspace => {
+      let workspaceChanged = false;
+      const sessions = workspace.sessions.map(session => {
+        const resolved = reconcileLiveSessionTitle(
+          device.deviceId,
+          session.sessionId,
+          session.title,
+          connection,
+          workspace.workspaceId,
+        );
+        if (resolved === session.title) return session;
+        workspaceChanged = true;
+        return { ...session, title: resolved };
+      });
+      if (!workspaceChanged) return workspace;
+      deviceChanged = true;
+      return { ...workspace, sessions };
+    });
+    if (!deviceChanged) return device;
+    changed = true;
+    return { ...device, workspaces };
+  });
+  return changed ? nextDevices : devices;
+}
+
 /**
  * The device owning a workspace id: workspace ids are unique per device only,
  * so an id listed on more than one device has no single owner (`null`).
@@ -163,17 +333,24 @@ function noteEntryFromNavigator(view: FleetNavigator): void {
 }
 
 async function readNavigator(full: boolean): Promise<void> {
+  const connection = backendConnection();
   const current = fleetNavigator();
   const since = !full && current ? current.revision : undefined;
   const reply = await invokeCommand<FleetNavigator>(
     "fleet_navigator",
     since === undefined ? {} : { sinceRevision: since },
   );
+  if (connection !== backendConnection()) return;
   if (!reply || !Array.isArray(reply.devices)) throw new Error("fleet_navigator answered without devices");
   // Older entries can omit the capability list or send null in full and delta rows.
+  const normalizedDevices = reply.devices.map(device =>
+    device.hostCapabilities == null ? { ...device, hostCapabilities: [] } : device,
+  );
+  // Reconcile only the devices returned in this answer so unchanged devices
+  // carried forward by `applyDelta` do not prematurely clear live title guards.
   const answer = {
     ...reply,
-    devices: reply.devices.map(device => device.hostCapabilities == null ? { ...device, hostCapabilities: [] } : device),
+    devices: reconcileNavigatorDevices(normalizedDevices, connection),
   };
   const held = fleetNavigator();
   let nextView: FleetNavigator;
@@ -287,6 +464,7 @@ export async function refreshFleetPrompts(): Promise<void> {
 /** Drops the held views (the connection moved to an entry with another index, or lost fleet). */
 export function resetFleetStore(): void {
   wantedRevision = null;
+  liveSessionTitlesByConnection.get(backendConnection())?.clear();
   fleetNavigator.set(null);
   fleetPrompts.set(null);
   fleetStoreError.set("");

@@ -2153,8 +2153,8 @@ export function subscribeAgentEvents(): void {
   onAgentEvent<SessionTitleGeneratedPayload>("session_title_generated", payload => {
     const sessionId = sessionOf(payload);
     const title = typeof payload?.title === "string" ? payload.title.trim() : "";
-    if (!sessionId || !title || eventOrigin !== deviceContext()) return;
-    patchSessionTitle(sessionId, title);
+    if (!sessionId || !title) return;
+    patchSessionTitle(sessionId, title, eventOrigin);
   });
 
   onAgentEvent<{
@@ -2191,13 +2191,14 @@ export function subscribeAgentEvents(): void {
         (typeof payload?.agent_type === "string" && payload.agent_type) ||
         undefined,
       workspaceId: wsId || activeWs || undefined,
+      ...(eventOrigin ? { deviceId: eventOrigin } : {}),
       status: "active",
       persistedStatus: "active",
       createdAt: Date.now(),
       lastActiveAt: Date.now(),
       lastUpdated: Date.now(),
       messageCount: 0,
-    });
+    }, { fromSessionCreatedEvent: true });
   });
 
   onAgentEvent<TurnEventPayload>("agentic://session-deleted", payload => {

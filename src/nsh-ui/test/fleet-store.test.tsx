@@ -12,8 +12,11 @@ import {
   fleetNavigator,
   fleetPromptList,
   fleetSessionOwner,
+  fleetSessionRow as readFleetSessionRow,
   fleetTotals,
   fleetUnavailable,
+  noteLiveSessionTitle,
+  patchFleetSessionTitle,
   refreshFleetNavigator,
   refreshFleetPrompts,
   resetFleetStore,
@@ -293,4 +296,58 @@ test("join shares an in-flight full navigator read without queuing a second roun
 
   expect(navigatorReads(entry)).toEqual([{}]);
   expect(fleetNavigator()?.revision).toBe(5);
+});
+
+test("live session title guard protects fleet_navigator from stale snapshots and clears once confirmed", async () => {
+  const deviceWithTitle = (id: string, name: string, sessionId: string, title: string) =>
+    fleetDeviceRow(
+      id,
+      name,
+      [{ workspaceId: "ws-1", name: "repo", rootPath: "/repo", sessions: [fleetSessionRow(id, "ws-1", sessionId, title)] }],
+    ) as unknown as FleetNavigator["devices"][number];
+
+  let nextAnswer: FleetNavigator = view(1, [
+    deviceWithTitle("dev-a", "Studio", "s1", "新会话"),
+    deviceWithTitle("dev-b", "Builder", "s2", "Old peer"),
+  ]);
+  const entry = scriptedEntry(ENTRY, command => {
+    if (command === "fleet_prompts") return { revision: 1, prompts: [] };
+    if (command !== "fleet_navigator") return null;
+    return nextAnswer;
+  });
+  installBackendConnection(entry);
+  await entry.ready();
+  resetFleetStore();
+  startFleetStore();
+  await refreshFleetNavigator({ full: true });
+  expect(readFleetSessionRow("dev-a", "s1")?.title).toBe("新会话");
+
+  // Live event arrives before the coalesced digest catches up: patch in place
+  // without changing the backend revision.
+  noteLiveSessionTitle("dev-a", "s1", "排查标题残留问题", ["新会话"], entry);
+  expect(patchFleetSessionTitle("dev-a", "s1", "排查标题残留问题")).toBe(true);
+  expect(fleetNavigator()?.revision).toBe(1);
+  expect(readFleetSessionRow("dev-a", "s1")?.title).toBe("排查标题残留问题");
+
+  // A delta touching only another device must not prematurely clear dev-a's guard.
+  nextAnswer = view(2, [deviceWithTitle("dev-b", "Builder", "s2", "Updated peer")], false);
+  await refreshFleetNavigator();
+  expect(readFleetSessionRow("dev-a", "s1")?.title).toBe("排查标题残留问题");
+  expect(readFleetSessionRow("dev-b", "s2")?.title).toBe("Updated peer");
+
+  // A stale pre-title delta for dev-a (still carrying "新会话") must not revert the title.
+  nextAnswer = view(3, [deviceWithTitle("dev-a", "Studio", "s1", "新会话")], false);
+  await refreshFleetNavigator();
+  expect(fleetNavigator()?.revision).toBe(3);
+  expect(readFleetSessionRow("dev-a", "s1")?.title).toBe("排查标题残留问题");
+
+  // Once the backend digest confirms the generated title, the guard clears so a
+  // later explicit rename back to "新会话" is accepted.
+  nextAnswer = view(4, [deviceWithTitle("dev-a", "Studio", "s1", "排查标题残留问题")], false);
+  await refreshFleetNavigator();
+  expect(readFleetSessionRow("dev-a", "s1")?.title).toBe("排查标题残留问题");
+
+  nextAnswer = view(5, [deviceWithTitle("dev-a", "Studio", "s1", "新会话")], false);
+  await refreshFleetNavigator();
+  expect(readFleetSessionRow("dev-a", "s1")?.title).toBe("新会话");
 });

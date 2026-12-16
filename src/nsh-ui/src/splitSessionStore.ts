@@ -73,6 +73,7 @@ import {
   notifySessionCreated,
   registerSecondaryPaneBridge,
   rememberSubagentSession,
+  rememberWorkspaceSessionSummaries,
   replacePrimaryPaneFromTransfer,
   runningTurns,
   runStep,
@@ -947,6 +948,19 @@ export async function createSecondarySession(
         return;
       }
       const createdModel = (created.modelId ?? created.modelName ?? "").trim() || undefined;
+      rememberWorkspaceSessionSummaries(device, [{
+        sessionId: created.sessionId,
+        sessionName: created.sessionName || tr("nav.newSession"),
+        agentType: created.agentType || agentType || chosenAgentType(),
+        workspaceId: targetWs,
+        ...(device ? { deviceId: device } : {}),
+        status: "active",
+        persistedStatus: "active",
+        createdAt: Date.now(),
+        lastActiveAt: Date.now(),
+        lastUpdated: Date.now(),
+        messageCount: 0,
+      }]);
       notifySessionCreated({ sessionId: created.sessionId, deviceId: device, modelId: createdModel });
       selectSecondarySession(created.sessionId, device, targetWs, { freshlyCreated: true });
     }

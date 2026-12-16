@@ -2,11 +2,13 @@ import { computed, effect, Scroll, signal, untracked, View, type Point, type Scr
 import { sizeToken, UiTheme } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { DocumentTabs } from "../../../../design-system/packages/nsh-ui/src/navigation";
 import { LIBRARY_TAB_ICONS } from "../sidebarNavigation";
+import { fleetActive } from "../bridge";
+import { fleetNavigator, fleetSessionRow } from "../fleetStore";
 import { accountStatus } from "../homeStore";
 import { tr, type MessageKey } from "../i18n";
 import {
   activeScene, activeSession, activeSessionDevice, activeSessionId, activeWorkspaceId, closeSessionView,
-  libraryTab, navigateScene, selectSession, type SceneId,
+  deviceContext, libraryTab, navigateScene, selectSession, sessionSummaryOnDevice, sessions, type SceneId,
 } from "../state";
 import { componentAppearance, palette, space } from "../theme";
 import { workbenchTabs as tabs, type WorkbenchTarget } from "../workbenchTabStore";
@@ -47,15 +49,29 @@ const sceneIcons: Partial<Record<SceneId, IconName>> = {
 
 export const workbenchTabCount = computed(() => tabs().length);
 
+function resolvedSessionTitle(sessionId: string, deviceId: string): string {
+  const local = sessionSummaryOnDevice(sessionId, deviceId)?.sessionName?.trim();
+  if (local) return local;
+  const fleetTitle = fleetActive() ? fleetSessionRow(deviceId, sessionId)?.title?.trim() : "";
+  return fleetTitle || "";
+}
+
 const currentTarget = computed((): WorkbenchTarget | null => {
   const scene = activeScene();
   if (scene === "sessions") {
     const sessionId = activeSessionId();
     if (!sessionId) return null;
     const deviceId = activeSessionDevice();
-    return { id: `workbench-session-${deviceId}/${sessionId}`, scene, sessionId, deviceId,
-      workspaceId: activeSession()?.workspaceId || activeWorkspaceId() || undefined,
-      title: activeSession()?.sessionName || "" };
+    const session = activeSession();
+    const fleetRow = fleetActive() ? fleetSessionRow(deviceId, sessionId) : null;
+    return {
+      id: `workbench-session-${deviceId}/${sessionId}`,
+      scene,
+      sessionId,
+      deviceId,
+      workspaceId: session?.workspaceId || fleetRow?.workspaceId || activeWorkspaceId() || undefined,
+      title: session?.sessionName?.trim() || fleetRow?.title?.trim() || "",
+    };
   }
   if (scene === "library") {
     const section = libraryTab();
@@ -95,6 +111,28 @@ export function trackWorkbenchTabs(
         tabs.set(open.map(tab => tab.id === current.id
           ? { ...current, pinned: tab.pinned, title: current.title || existing.title } : tab));
       }
+    });
+  });
+  // Keep every open session tab (including background tabs) in sync when
+  // session lists or fleet navigator snapshots update a session's title.
+  effect(() => {
+    if (!enabled()) return;
+    sessions();
+    fleetNavigator();
+    fleetActive();
+    deviceContext();
+    untracked(() => {
+      const open = tabs();
+      if (!open.some(tab => tab.scene === "sessions")) return;
+      let changed = false;
+      const updated = open.map(tab => {
+        if (tab.scene !== "sessions") return tab;
+        const latest = resolvedSessionTitle(tab.sessionId, tab.deviceId);
+        if (!latest || latest === tab.title) return tab;
+        changed = true;
+        return { ...tab, title: latest };
+      });
+      if (changed) tabs.set(updated);
     });
   });
 }
