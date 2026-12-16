@@ -1,6 +1,6 @@
 import { cleanup, createAnimatedValue, effect, Image, lifecycle, reduceMotion, Scroll, signal, Text, View,
   type ImageProps, type JSX, type ScrollProps, type ScrollRef, type StyleProp, type TextStyle, type ViewProps, type ViewStyle } from "nsh";
-import { sizeToken, space, TextLabel, token, useAppearance } from "./appearance";
+import { sizeToken, space, TextLabel, token, useAppearance, uiFontWeight } from "./appearance";
 import { desktopWheelLineHeight } from "./motion";
 import { cardFrameStyle } from "./surfaces";
 
@@ -36,7 +36,7 @@ export function Avatar(props: {
       alignItems: "center", justifyContent: "center", backgroundColor: token("color.surface.tertiary") }, props.style]}>
     <If when={props.src && props.src !== broken()} else={props.children ??
       <Text adjustsFontSizeToFit style={{ fontFamily: useAppearance().fontFamily, fontSize: size() * 0.38,
-        fontWeight: "600", color: token("color.content.secondary"), numberOfLines: 1,
+        fontWeight: uiFontWeight("600"), color: token("color.content.secondary"), numberOfLines: 1,
         maxWidth: "100%", maxHeight: "100%" }}>{initials()}</Text>}>
       <Image src={props.src!} onError={() => broken.set(props.src)} style={{ width: size(), height: size(), borderRadius: radius(), objectFit: "cover" }} />
     </If>

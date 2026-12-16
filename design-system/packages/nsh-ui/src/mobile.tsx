@@ -2,7 +2,7 @@ import type { GlyphArtwork } from "./appearance";
 import { cleanup, effect, Picker, safeAreaInsets, Scroll, signal, View, windowSize, type JSX, type PickedFile, type PickFilesOptions,
   type PanResponder, type StyleProp, type ViewStyle } from "nsh";
 import { Button as NativeButton, Collapsible, Dialog, RadioGroup, Sheet, Tab, Tabs } from "nsh/base";
-import { focusPaint, Glyph, sizeToken, space, TextLabel, textRecipe, token } from "./appearance";
+import { focusPaint, Glyph, sizeToken, space, TextLabel, textRecipe, token, uiFontWeight } from "./appearance";
 import { Button, Link, TabGroup } from "./controls";
 import { Avatar, Card } from "./content";
 import { Alert, type AlertTone } from "./feedback";
@@ -408,7 +408,7 @@ function MobileNavigationBar(props: MobileNavigationBarProps) {
             </View>
           </If>
         </View>
-        <TextLabel style={[textRecipe("type.micro"), { color: color(), fontWeight: "500", maxWidth: "100%",
+        <TextLabel style={[textRecipe("type.micro"), { color: color(), fontWeight: uiFontWeight("500"), maxWidth: "100%",
           numberOfLines: 1, textOverflow: "ellipsis", userSelect: "none" }]}>{item().label}</TextLabel>
       </Tab>;
     }}</Each>
@@ -437,7 +437,7 @@ export function MobilePageHeader(props: { title: string; subtitle?: string; cent
     borderColor: token("color.border.subtle"),
   }, props.style]}>
     <View style={{ minWidth: props.leadingWidth ?? space(12), alignItems: "flex-start", flexShrink: 0 }}>{props.leading}</View>
-    <TextLabel heading={1} style={[textRecipe("type.body.lg"), { flex: 1, flexShrink: 1, minWidth: 0, fontWeight: "600",
+    <TextLabel heading={1} style={[textRecipe("type.body.lg"), { flex: 1, flexShrink: 1, minWidth: 0, fontWeight: uiFontWeight("600"),
       textAlign: props.centered === false ? "left" : "center", numberOfLines: 1, textOverflow: "ellipsis" }]}>{props.title}</TextLabel>
     <View style={{ minWidth: space(12), flexDirection: "row", alignItems: "center", justifyContent: "flex-end", flexShrink: 0 }}>
       {props.actions}

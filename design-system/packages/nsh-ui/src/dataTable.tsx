@@ -1,6 +1,6 @@
 import { computed, List, OffscreenCanvas, Scroll, Text, View, type CanvasRenderingContext2D, type TextStyle } from "nsh";
 import { DataTable as NativeDataTable, type DataTableProps } from "nsh/base";
-import { sizeToken, textRecipe, token, useAppearance } from "./appearance";
+import { sizeToken, textRecipe, token, useAppearance, uiFontWeight } from "./appearance";
 import { desktopWheelLineHeight } from "./motion";
 
 const rowHeight = 26;
@@ -21,7 +21,7 @@ function DataTableRow(props: { values: readonly string[]; tracks: string; header
       <Each of={props.values} key={(_, index) => index}>
         {value => (
           <Text role={props.header ? "columnheader" : "cell"}
-            style={{ ...props.cellStyle, fontWeight: props.header ? "600" : "400",
+            style={{ ...props.cellStyle, fontWeight: uiFontWeight(props.header ? "600" : "400"),
               textAlign: props.header ? "center" : "left", paddingHorizontal: 3, userSelect: "text" }}>
             {value()}
           </Text>

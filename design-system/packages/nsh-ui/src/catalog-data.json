@@ -22792,7 +22792,7 @@
       },
       {
         "name": "titleWeight",
-        "type": "\"400\" | \"500\" | \"600\" | undefined"
+        "type": "\"400\" | \"500\" | \"600\" | \"700\" | undefined"
       },
       {
         "name": "titleOverflow",

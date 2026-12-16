@@ -30,7 +30,7 @@ import {
 import { isAvailable, Window, type WindowOptions, type WindowRef } from "nsh/desktop";
 import { invokeCommand, localBinaryFileExport, localTextFileExport } from "./bridge";
 import { localizeHostError, tr } from "./i18n";
-import { resolvedScheme, palette, radii, space, textStyle } from "./theme";
+import { resolvedScheme, palette, radii, space, textStyle, uiFontWeight } from "./theme";
 import {
   SPACE_FRAME_SHIM,
   SpaceFrameSession,
@@ -551,7 +551,7 @@ function MiniAppWindowView(props: {
           accessibilityLabel="miniapp-window-title"
           style={{
             ...textStyle("label", { color: palette().text }),
-            fontWeight: "600",
+            fontWeight: uiFontWeight("600"),
             flexShrink: 1,
             minWidth: 0,
             numberOfLines: 1,
@@ -700,7 +700,7 @@ function MiniAppWindowView(props: {
             }}
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-              <Text style={{ ...textStyle("label", { color: palette().text }), fontWeight: "600", flex: 1 }}>
+              <Text style={{ ...textStyle("label", { color: palette().text }), fontWeight: uiFontWeight("600"), flex: 1 }}>
                 {chatState().title || displayTitle()}
               </Text>
               <IconButton
@@ -715,7 +715,7 @@ function MiniAppWindowView(props: {
               <View style={{ gap: space.sm }}>
                 <If when={chatState().turns.length === 0}>
                   <View style={{ gap: space.xs, paddingVertical: space.md }}>
-                    <Text style={{ ...textStyle("body", { color: palette().text }), fontWeight: "500" }}>
+                    <Text style={{ ...textStyle("body", { color: palette().text }), fontWeight: uiFontWeight("500") }}>
                       {chatState().welcomeTitle || displayTitle()}
                     </Text>
                     <If when={chatState().welcomeSubtitle}>
@@ -735,7 +735,7 @@ function MiniAppWindowView(props: {
                         backgroundColor: palette().surfaceTertiary,
                       }}
                     >
-                      <Text style={{ ...textStyle("caption", { color: palette().text }), fontWeight: "600" }}>
+                      <Text style={{ ...textStyle("caption", { color: palette().text }), fontWeight: uiFontWeight("600") }}>
                         {turn().user}
                       </Text>
                       <If when={turn().reply}>
@@ -800,7 +800,7 @@ function MiniAppWindowView(props: {
             {req => (
               <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
                 <View style={{ flex: 1, minWidth: 0, gap: space.hair }}>
-                  <Text style={{ ...textStyle("label", { color: palette().text }), fontWeight: "600" }}>
+                  <Text style={{ ...textStyle("label", { color: palette().text }), fontWeight: uiFontWeight("600") }}>
                     {tr("spaces.window.permissionTitle")}
                   </Text>
                   <Text style={textStyle("caption", { color: palette().textSecondary })}>

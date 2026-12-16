@@ -180,6 +180,7 @@ import {
   textSize,
   textStyle,
   touchSlop,
+  uiFontWeight,
 } from "../theme";
 import { deviceException, stateColor } from "../ui/fleet";
 import { Icon, type IconName } from "../ui/icons";
@@ -975,7 +976,7 @@ function PendingEditBar() {
             <Text
               style={{
                 ...textStyle("caption", { color: palette().text }),
-                fontWeight: "600",
+                fontWeight: uiFontWeight("600"),
                 flexShrink: 0,
               }}
             >
@@ -1087,7 +1088,7 @@ function ChangedFiles(props: { compact?: boolean }) {
         <Text
           style={{
             ...textStyle("caption", { color: palette().textSecondary, tabular: true }),
-            fontWeight: "600",
+            fontWeight: uiFontWeight("600"),
             flexShrink: 0,
           }}
         >
@@ -1124,7 +1125,7 @@ function ChangedFiles(props: { compact?: boolean }) {
         <Text
           style={{
             ...textStyle("caption", { color: palette().textMuted }),
-            fontWeight: "500",
+            fontWeight: uiFontWeight("500"),
             flexShrink: 0,
           }}
         >
@@ -1164,7 +1165,7 @@ function ChangedFileRow(props: { path: string }) {
           <Text
             style={{
               ...textStyle("caption", { color: palette().text }),
-              fontWeight: openFile()?.path === props.path ? "600" : "500",
+              fontWeight: uiFontWeight(openFile()?.path === props.path ? "600" : "500"),
               flexShrink: 1,
               minWidth: 0,
               numberOfLines: 1,
@@ -1265,7 +1266,7 @@ function SearchMatchRow(props: { hit: SearchHit; onOpen: () => void }) {
             style={{
               ...style(),
               color: palette().text,
-              fontWeight: "600",
+              fontWeight: uiFontWeight("600"),
               backgroundColor: palette().accentSoft,
             }}
           >
@@ -1311,7 +1312,7 @@ function SearchResults(props: { compact?: boolean; onOpenDetail: () => void }) {
             flex: 1,
             minWidth: 0,
             ...textStyle("caption", { color: palette().textMuted, tabular: true }),
-            fontWeight: "600",
+            fontWeight: uiFontWeight("600"),
             numberOfLines: 1,
           }}
         >
@@ -1369,7 +1370,7 @@ function SearchResults(props: { compact?: boolean; onOpenDetail: () => void }) {
                   <Text
                     style={{
                       ...textStyle("label", { color: palette().text }),
-                      fontWeight: "500",
+                      fontWeight: uiFontWeight("500"),
                       flexShrink: 0,
                       maxWidth: "60%",
                       numberOfLines: 1,
@@ -1552,11 +1553,11 @@ function renderExplorerRow(
                     : palette().textSecondary,
           }),
           fontWeight:
-            selectedPath() === entry.id
+            uiFontWeight(selectedPath() === entry.id
               ? "600"
               : entry.folder || knownDirectoryPaths().has(entry.id)
                 ? "500"
-                : "400",
+                : "400"),
           numberOfLines: 1,
           textOverflow: "ellipsis-middle",
         }}
@@ -1685,7 +1686,7 @@ function FileTree(props: {
           <Text
             style={{
               ...textStyle("label"),
-              fontWeight: "600", flexShrink: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis",
+              fontWeight: uiFontWeight("600"), flexShrink: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis",
             }}
           >
             {tr("files.explorer")}
@@ -2196,7 +2197,7 @@ function OpenFileTabChip(props: {
             ...textStyle("caption", {
               color: active() ? palette().text : palette().textSecondary,
             }),
-            fontWeight: active() ? "600" : "500",
+            fontWeight: uiFontWeight(active() ? "600" : "500"),
             textDecorationLine: changedOnDisk()[props.path] === "deleted" ? "line-through" : "none",
             numberOfLines: 1,
             textOverflow: "ellipsis-middle",
@@ -3962,7 +3963,7 @@ function Preview(props: { compact?: boolean; stacked?: boolean; onBack?: () => v
                 <Text
                   style={{
                     ...textStyle("caption", { color: palette().warning }),
-                    fontWeight: "600",
+                    fontWeight: uiFontWeight("600"),
                     flexShrink: 0,
                   }}
                 >

@@ -10,7 +10,7 @@ import {
 import { localizeHostError, tr, type MessageKey } from "../i18n";
 import { WorkspaceIndexStatus } from "./WorkspaceIndexStatus";
 import { activeWorkspace, activeWorkspaceId, deviceContext } from "../state";
-import { compactLayout, componentAppearance, controlHeight, designControlColors, layout, palette, space, textStyle } from "../theme";
+import { compactLayout, componentAppearance, controlHeight, designControlColors, layout, palette, space, textStyle, uiFontWeight } from "../theme";
 import { UiTheme } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { ScrollArea } from "../../../../design-system/packages/nsh-ui/src/content";
 import { SearchResultRow } from "../../../../design-system/packages/nsh-ui/src/selection";
@@ -384,7 +384,7 @@ function GlobalSearchDialogContent(props: {
                       <IconButton icon="chevron-left" size="sm" style={touchBox()} tooltip={tr("search.groupBack")}
                         accessibilityLabel="global-search-group-back" onPress={() => { reset(); input?.focus(); }} />
                     </If>
-                    <Text style={{ ...textStyle("caption", { color: palette().textMuted }), fontWeight: "600", flex: 1 }}>
+                    <Text style={{ ...textStyle("caption", { color: palette().textMuted }), fontWeight: uiFontWeight("600"), flex: 1 }}>
                       {title()}
                     </Text>
                     <If when={group().kind === "file"}>

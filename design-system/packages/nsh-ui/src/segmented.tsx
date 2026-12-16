@@ -1,5 +1,5 @@
 import { effect, reduceMotion, signal, untracked, View, type JSX, type StyleProp, type TextStyle, type ViewProps, type ViewRef, type ViewStyle } from "nsh";
-import { focusPaint, ink, lineBoxHeight, sizeToken, space, TextLabel, token, useAppearance, type Tone } from "./appearance";
+import { focusPaint, ink, lineBoxHeight, selectedRowFontWeight, sizeToken, space, TextLabel, token, uiFontWeight, useAppearance, type Tone } from "./appearance";
 import { Icon, type LibraryIconName } from "./icon";
 import { MOTION_DURATION, paintTransition, tactileActiveStyle } from "./motion";
 
@@ -118,8 +118,9 @@ export function SegmentedControl<T extends string>(props: {
   const labelLine = () => Math.round(font() * sizeToken("type.label.md.lineHeight"));
   const height = () => Math.max((props.minHeight ?? 0) - 2 * (pad() + border()), itemHeight(),
     lineBoxHeight(labelLine()) + (pills() ? 2 : 0));
-  const selectedWeight = () => String(sizeToken(segmented()
-    ? "type.label.sm.fontWeight" : "type.label.selected.fontWeight")) as TextStyle["fontWeight"];
+  const selectedWeight = (): TextStyle["fontWeight"] => segmented()
+    ? selectedRowFontWeight()
+    : uiFontWeight(sizeToken("type.label.selected.fontWeight"));
   return <View role={props.interaction === "buttons" ? "group" : "tablist"} accessibilityLabel={props.label}
     style={[{ boxSizing: "border-box", flexDirection: "row", alignItems: "center",
       width: props.fill || props.wrap ? "100%" : "fit-content", maxWidth: props.scrollable ? undefined : "100%", flexShrink: 0,

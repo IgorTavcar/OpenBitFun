@@ -42,7 +42,7 @@ import { SessionsScene } from "./scenes/SessionsScene";
 import { DeviceSidebarTree } from "./ui/deviceSidebar";
 import { IconButton, TooltipBubble } from "./ui/primitives";
 import { WindowsChromeTitleBar } from "./ui/titleBar";
-import { elevationShadow, layout, palette, radii, space, textStyle } from "./theme";
+import { elevationShadow, layout, palette, radii, space, textStyle, uiFontWeight } from "./theme";
 import { desktopWheelLineHeight } from "./ui/motion";
 
 export const COMPACT_CHAT_WINDOW_ID = "openbitfun-compact-chat";
@@ -192,7 +192,7 @@ export function CompactChatSurface(props: {
         <Text
           style={{
             ...textStyle("label", { color: palette().text }),
-            fontWeight: "600",
+            fontWeight: uiFontWeight("600"),
             flex: 1,
             minWidth: 0,
             numberOfLines: 1,

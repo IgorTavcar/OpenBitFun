@@ -25,7 +25,8 @@ import { workbenchLayout } from "../../../design-system/packages/nsh-ui/src/work
 import { designTokens } from "./generated/designTokens";
 import { currentLocale } from "./i18n";
 
-export { lineBoxHeight } from "../../../design-system/packages/nsh-ui/src/appearance";
+import { lineBoxHeight, selectedRowFontWeight, uiFontWeight } from "../../../design-system/packages/nsh-ui/src/appearance";
+export { lineBoxHeight, selectedRowFontWeight, uiFontWeight };
 
 const typography = designTokens.typography;
 
@@ -1618,7 +1619,7 @@ export function textStyle(role: TextRole, opts?: TextStyleOptions): TextStyle {
   const style: TextStyle = {
     color: opts?.color ?? spec.color(palette()),
     fontSize,
-    fontWeight: token.weight,
+    fontWeight: spec.mono ? token.weight : uiFontWeight(token.weight),
     lineHeight: textLineHeight(token.size,
       role === "smallBody" && cjkTypography() ? Math.max(token.lineHeight, CJK_LINE_HEIGHT_RATIO) : token.lineHeight,
     ),

@@ -96,6 +96,7 @@ import {
   textTracking,
   touchSlop,
   inputFontSans,
+  uiFontWeight,
 } from "../theme";
 import { stateColor } from "../ui/fleet";
 import { Icon } from "../ui/icons";
@@ -445,7 +446,7 @@ function CompanionsRail() {
                 minWidth: 0,
                 color: palette().text,
                 fontSize: textSize(studioCompact() ? studioTitleSize() : 17),
-                fontWeight: "600",
+                fontWeight: uiFontWeight("600"),
                 letterSpacing: textTracking(studioCompact() ? studioTitleSize() : 17),
                 lineHeight: textLineHeight(studioCompact() ? studioTitleSize() : 17, 1.25),
                 numberOfLines: 1,
@@ -694,7 +695,7 @@ function AvatarPickerLabel(props: { label: string }) {
       style={{
         color: palette().textMuted,
         fontSize: textSize(12),
-        fontWeight: "500",
+        fontWeight: uiFontWeight("500"),
         lineHeight: textLineHeight(12, 1.3),
       }}
     >
@@ -782,7 +783,7 @@ function AvatarPicker(props: { assistant: AssistantWorkspaceView; size: number }
               style={{
                 color: palette().text,
                 fontSize: textSize(13),
-                fontWeight: "600",
+                fontWeight: uiFontWeight("600"),
                 lineHeight: textLineHeight(13, 1.3),
               }}
             >
@@ -922,7 +923,7 @@ function AssistantNameEditor(props: { assistant: AssistantWorkspaceView }) {
               minWidth: 0,
               color: palette().text,
               fontSize: textSize(studioCompact() ? 17 : 22),
-              fontWeight: "600",
+              fontWeight: uiFontWeight("600"),
               letterSpacing: textTracking(studioCompact() ? 17 : 22),
               lineHeight: textLineHeight(studioCompact() ? 17 : 22, 1.25),
               numberOfLines: 1,
@@ -955,7 +956,7 @@ function AssistantNameEditor(props: { assistant: AssistantWorkspaceView }) {
           caretColor: palette().accent,
           fontFamily: inputFontSans(),
           fontSize: textSize(studioCompact() ? 17 : 22),
-          fontWeight: "600",
+          fontWeight: uiFontWeight("600"),
         }}
         onChange={event => assistantNameDraft.set(event.value)}
         onSubmit={() => void commitAssistantNameEdit()}
@@ -1002,7 +1003,7 @@ function AssistantSessionsPane(props: { assistant: AssistantWorkspaceView }) {
                 minWidth: 0,
                 color: palette().textSecondary,
                 fontSize: textSize(13),
-                fontWeight: "600",
+                fontWeight: uiFontWeight("600"),
                 lineHeight: textLineHeight(13, 1.3),
               }}
             >

@@ -21,6 +21,7 @@ import {
   space,
   textStyle,
   touchSlop,
+  uiFontWeight,
 } from "../theme";
 import {
   applySpaceDraft,
@@ -1038,7 +1039,7 @@ export function MiniAppAuxPane() {
               <Text
                 style={{
                   ...textStyle("label", { color: palette().text }),
-                  fontWeight: "600",
+                  fontWeight: uiFontWeight("600"),
                   flex: 1,
                   minWidth: 0,
                   numberOfLines: 1,

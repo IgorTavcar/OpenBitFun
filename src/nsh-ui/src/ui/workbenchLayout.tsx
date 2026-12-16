@@ -4,7 +4,7 @@
 // stays inside JSX bindings because NSH component bodies run once.
 
 import { computed, horizontalSizeClass, signal, Text, untracked, View, type Bounds, type ViewStyle } from "nsh";
-import { compactLayout, layout, palette, radii, space, textStyle } from "../theme";
+import { compactLayout, layout, palette, radii, space, textStyle, uiFontWeight } from "../theme";
 import { Icon } from "./icons";
 import { MOTION_DURATION, pressTransition, tactileActiveStyle } from "./motion";
 import { focusRingStyle } from "./primitives";
@@ -126,7 +126,7 @@ export function StackBackButton(props: {
       <Text
         style={{
           ...textStyle(compactLayout() ? "body" : "label", { color: palette().textSecondary }),
-          fontWeight: "500",
+          fontWeight: uiFontWeight("500"),
           maxWidth: 136,
           numberOfLines: 1,
           textOverflow: "ellipsis",

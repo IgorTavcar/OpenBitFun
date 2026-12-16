@@ -4,7 +4,7 @@
 import { Canvas, computed, Path2D, Scroll, signal, Text, View } from "nsh";
 import type { Signal } from "nsh";
 import { Input, Slider } from "nsh/base";
-import { compactLayout, controlHeight, fontMono, inputFontSans, layout, palette, radii, space, textLineHeight, textSize, typeScale } from "../theme";
+import { compactLayout, controlHeight, fontMono, inputFontSans, layout, palette, radii, space, textLineHeight, textSize, typeScale, uiFontWeight } from "../theme";
 import { Button, SegmentedTabs } from "../ui/primitives";
 import { formatAxisTick, niceAxisScale } from "./chartScale";
 import { desktopWheelLineHeight } from "../ui/motion";
@@ -63,7 +63,7 @@ function SpecialistHeader(props: { title: string; description?: string }) {
             color: palette().text,
             fontSize: textSize(typeScale.sectionTitle),
             lineHeight: textLineHeight(typeScale.sectionTitle, 1.35),
-            fontWeight: "600",
+            fontWeight: uiFontWeight("600"),
           }}
         >
           {props.title}
@@ -410,7 +410,7 @@ export function NativeRequestWaterfall(props: { stateKey: string; spec: Record<s
                     minWidth: 0,
                     color: isSelected() ? palette().text : palette().textSecondary,
                     fontSize: textSize(12),
-                    fontWeight: isSelected() ? "600" : "400",
+                    fontWeight: uiFontWeight(isSelected() ? "600" : "400"),
                     lineHeight: textLineHeight(12, 1.3),
                   }}
                 >
@@ -461,7 +461,7 @@ export function NativeRequestWaterfall(props: { stateKey: string; spec: Record<s
             gap: 4,
           }}
         >
-          <Text style={{ color: palette().text, fontSize: textSize(12), fontWeight: "600" }}>
+          <Text style={{ color: palette().text, fontSize: textSize(12), fontWeight: uiFontWeight("600") }}>
             {`${detail()!.name}${detail()!.service ? ` · ${detail()!.service}` : ""}${detail()!.status ? ` · ${detail()!.status}` : ""}`}
           </Text>
           <Text style={{ color: palette().textSecondary, fontSize: textSize(12), fontFamily: fontMono() }}>
@@ -706,7 +706,7 @@ export function NativeFlameChart(props: { stateKey: string; spec: Record<string,
 
       {detail() ? (
         <View style={{ paddingHorizontal: space.md, paddingVertical: space.sm, borderRadius: radii.sm, backgroundColor: palette().surfaceSubtle, gap: 2 }}>
-          <Text style={{ color: palette().text, fontSize: textSize(12), fontWeight: "600" }}>
+          <Text style={{ color: palette().text, fontSize: textSize(12), fontWeight: uiFontWeight("600") }}>
             {`${detail()!.name}${detail()!.category ? ` · ${detail()!.category}` : ""}`}
           </Text>
           <Text style={{ color: palette().textSecondary, fontSize: textSize(12), fontFamily: fontMono() }}>
@@ -718,9 +718,9 @@ export function NativeFlameChart(props: { stateKey: string; spec: Record<string,
       {showTable() === "1" && model.functions.length > 0 ? (
         <View style={{ borderWidth: 1, borderColor: palette().borderSubtle, borderRadius: radii.md, overflow: "hidden" }}>
           <View style={{ flexDirection: "row", backgroundColor: palette().surfaceSubtle, paddingHorizontal: space.md, paddingVertical: space.xs }}>
-            <Text style={{ flex: 2, color: palette().textSecondary, fontSize: textSize(12), fontWeight: "600" }}>Function</Text>
-            <Text style={{ flex: 1, textAlign: "right", color: palette().textSecondary, fontSize: textSize(12), fontWeight: "600" }}>Total</Text>
-            <Text style={{ flex: 1, textAlign: "right", color: palette().textSecondary, fontSize: textSize(12), fontWeight: "600" }}>Self</Text>
+            <Text style={{ flex: 2, color: palette().textSecondary, fontSize: textSize(12), fontWeight: uiFontWeight("600") }}>Function</Text>
+            <Text style={{ flex: 1, textAlign: "right", color: palette().textSecondary, fontSize: textSize(12), fontWeight: uiFontWeight("600") }}>Total</Text>
+            <Text style={{ flex: 1, textAlign: "right", color: palette().textSecondary, fontSize: textSize(12), fontWeight: uiFontWeight("600") }}>Self</Text>
           </View>
           {model.functions
             .filter(f => !query().trim() || f.name.toLowerCase().includes(query().trim().toLowerCase()))
@@ -1059,7 +1059,7 @@ export function NativeSimulation(props: {
       {rows().length > 1 ? (
         <View style={{ gap: 4 }}>
           <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-            <Text style={{ color: palette().textSecondary, fontSize: textSize(12), fontWeight: "500" }}>{paramKey}</Text>
+            <Text style={{ color: palette().textSecondary, fontSize: textSize(12), fontWeight: uiFontWeight("500") }}>{paramKey}</Text>
             <Text style={{ color: palette().accent, fontSize: textSize(13), fontWeight: "600", fontFamily: fontMono() }}>
               {text(currentRow()[paramKey])}
             </Text>

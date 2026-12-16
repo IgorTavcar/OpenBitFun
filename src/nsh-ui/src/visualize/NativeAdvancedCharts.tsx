@@ -5,7 +5,7 @@
 
 import { Canvas, computed, Path2D, Scroll, signal, Text, View } from "nsh";
 import type { Signal } from "nsh";
-import { fontMono, palette, radii, space, textLineHeight, textSize, typeScale } from "../theme";
+import { fontMono, palette, radii, space, textLineHeight, textSize, typeScale, uiFontWeight } from "../theme";
 import { Button } from "../ui/primitives";
 import { formatAxisTick, niceAxisScale } from "./chartScale";
 
@@ -138,7 +138,7 @@ function Header(props: { title: string; description?: string }) {
             color: palette().text,
             fontSize: textSize(typeScale.sectionTitle),
             lineHeight: textLineHeight(typeScale.sectionTitle, 1.35),
-            fontWeight: "600",
+            fontWeight: uiFontWeight("600"),
           }}
         >
           {props.title}
@@ -317,7 +317,7 @@ function NativeRanking(props: {
                 <Text style={{ width: 22, color: palette().textMuted, fontSize: textSize(11), fontFamily: fontMono() }}>
                   {String(idx + 1).padStart(2, "0")}
                 </Text>
-                <Text style={{ flex: 1, minWidth: 0, color: palette().text, fontSize: textSize(13), fontWeight: idx === 0 ? "600" : "400" }}>
+                <Text style={{ flex: 1, minWidth: 0, color: palette().text, fontSize: textSize(13), fontWeight: uiFontWeight(idx === 0 ? "600" : "400") }}>
                   {text(row[props.labelKey])}
                 </Text>
               </View>
@@ -581,7 +581,7 @@ function NativeFunnel(props: { rows: RecordRow[]; labelKey: string; valueKey: st
         return (
           <View style={{ gap: 4 }}>
             <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-              <Text style={{ color: palette().text, fontSize: textSize(12), fontWeight: "500" }}>
+              <Text style={{ color: palette().text, fontSize: textSize(12), fontWeight: uiFontWeight("500") }}>
                 {text(row[props.labelKey])}
               </Text>
               <Text style={{ color: palette().textMuted, fontSize: textSize(11), fontFamily: fontMono() }}>

@@ -3,7 +3,7 @@ import { Radio, RadioGroup } from "nsh/base";
 import { numberFormatterAtLocale } from "../../../shared/i18n/formatNumber";
 import { createFigureWidgetReader } from "../figureReaderStore";
 import { currentLocale, tr } from "../i18n";
-import { palette, radii, space, textStyle } from "../theme";
+import { palette, radii, space, textStyle, uiFontWeight } from "../theme";
 import { ChoiceCheckbox, ChoiceIndicator } from "./ChoiceIndicator";
 import { FigureFlowDiagram, FigureOutline } from "./FigureFlowGuide";
 import { DataTable } from "./DataTable";
@@ -155,7 +155,7 @@ function FigurePanel(props: {
                       backgroundColor: selected() ? figurePaint().info : "transparent" }}
                     hoverStyle={{ backgroundColor: selected() ? figurePaint().info : palette().panelHover }}>
                     <Text style={{ ...textStyle("label", { color: selected() ? figurePaint().canvas : palette().text }),
-                      fontWeight: "600" }}>{item().label}</Text>
+                      fontWeight: uiFontWeight("600") }}>{item().label}</Text>
                   </Radio>
                 );
               }}
@@ -169,7 +169,7 @@ function FigurePanel(props: {
             <If when={changesDiagram() ? nodes() : undefined}>{diagram => <FigureFlowDiagram nodes={diagram()} width={props.width} />}</If>
             <If when={choice().steps}>
               {steps => (
-                <Text style={{ ...textStyle("label"), fontWeight: "600", userSelect: "text" }}>{steps().join(" → ")}</Text>
+                <Text style={{ ...textStyle("label"), fontWeight: uiFontWeight("600"), userSelect: "text" }}>{steps().join(" → ")}</Text>
               )}
             </If>
             <If when={choice().detail}>

@@ -10,7 +10,7 @@ import {
   installedSkills, loadSkillsCatalog, skillCatalogHasDiagnostics, skillDiagnostics, skillsCatalogContextKey,
   skillsError, skillsLoadedKey, skillsLoading, type SkillRecord,
 } from "../skillsCatalogStore";
-import { compactLayout, layout, palette, space, textLineHeight, textSize, textStyle } from "../theme";
+import { compactLayout, layout, palette, space, textLineHeight, textSize, textStyle, uiFontWeight } from "../theme";
 import { MOTION_DURATION, paintTransition, pressTransition, Spinner, tactileActiveStyle } from "../ui/motion";
 import { FloatingNotice, type DropdownMenuItem } from "../ui/overlays";
 import { Button, focusRingStyle, InlineBanner } from "../ui/primitives";
@@ -314,7 +314,7 @@ function SkillGroupRow(props: {
           style={{
             color: palette().text,
             fontSize: textSize(14),
-            fontWeight: "500",
+            fontWeight: uiFontWeight("500"),
             lineHeight: textLineHeight(14, 1.35),
             numberOfLines: 1,
             textOverflow: "ellipsis",

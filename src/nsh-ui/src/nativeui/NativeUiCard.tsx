@@ -11,7 +11,7 @@ import { Clipboard, computed, openUrl, signal, Text, View } from "nsh";
 import type { JSX, Signal } from "nsh";
 import type { ToolCallView } from "../format";
 import { tr } from "../i18n";
-import { fontMono, palette, radii, space, textLineHeight, textSize, uiFontScale } from "../theme";
+import { fontMono, palette, radii, space, textLineHeight, textSize, uiFontScale, uiFontWeight } from "../theme";
 import { Icon } from "../ui/icons";
 import { pushToast } from "../ui/overlays";
 import { Button, IconButton } from "../ui/primitives";
@@ -87,7 +87,7 @@ function CardTitle(props: { title: string; trailing?: JSX.Element }) {
           color: palette().textSecondary,
           fontSize: textSize(12),
           lineHeight: textLineHeight(12, 1.3),
-          fontWeight: "500",
+          fontWeight: uiFontWeight("500"),
           numberOfLines: 1,
           textOverflow: "ellipsis",
         }}

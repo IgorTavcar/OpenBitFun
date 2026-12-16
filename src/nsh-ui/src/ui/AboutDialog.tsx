@@ -2,7 +2,7 @@ import { openUrl, signal, Text, View } from "nsh";
 import { controllerAppVersion, invokeCommand } from "../bridge";
 import { formatPercent } from "../format";
 import { localizeHostError, tr } from "../i18n";
-import { compactLayout, controlHeight, palette, radii, space, textStyle } from "../theme";
+import { compactLayout, controlHeight, palette, radii, space, textStyle, uiFontWeight } from "../theme";
 import { Spinner } from "./motion";
 import { ModalDialog, pushToast } from "./overlays";
 import { Button, IconButton, SkeletonBlock, StatusDot } from "./primitives";
@@ -144,7 +144,7 @@ function AboutUpdatePanel(props: AboutDialogProps) {
             <View style={{ flex: 1, minWidth: 0, gap: space.hair }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
                 <StatusDot kind="accent" size={UPDATE_DOT_SIZE} />
-                <Text style={{ ...textStyle("label"), fontWeight: "600", flexShrink: 1, numberOfLines: 1, textOverflow: "ellipsis" }}>
+                <Text style={{ ...textStyle("label"), fontWeight: uiFontWeight("600"), flexShrink: 1, numberOfLines: 1, textOverflow: "ellipsis" }}>
                   {tr("about.updateAvailable")}
                 </Text>
               </View>
@@ -188,7 +188,7 @@ function AboutUpdatePanel(props: AboutDialogProps) {
               </View>
               <If when={percentText()}>
                 {percent => (
-                  <Text style={{ ...textStyle("caption", { color: palette().textSecondary, tabular: true }), fontWeight: "500", flexShrink: 0 }}>
+                  <Text style={{ ...textStyle("caption", { color: palette().textSecondary, tabular: true }), fontWeight: uiFontWeight("500"), flexShrink: 0 }}>
                     {percent()}
                   </Text>
                 )}
@@ -221,7 +221,7 @@ function AboutUpdatePanel(props: AboutDialogProps) {
             <View style={{ flex: 1, minWidth: 0, gap: space.hair }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
                 <StatusDot kind="success" size={UPDATE_DOT_SIZE} />
-                <Text style={{ ...textStyle("label"), fontWeight: "600", flexShrink: 1, numberOfLines: 1, textOverflow: "ellipsis" }}>
+                <Text style={{ ...textStyle("label"), fontWeight: uiFontWeight("600"), flexShrink: 1, numberOfLines: 1, textOverflow: "ellipsis" }}>
                   {tr("about.updateReady")}
                 </Text>
               </View>

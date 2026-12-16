@@ -2,7 +2,7 @@ import { computed, List, Scroll, Text, View } from "nsh";
 import { numberFormatterAtLocale } from "../../../shared/i18n/formatNumber";
 import { createFigureWidgetReader } from "../figureReaderStore";
 import { currentLocale, tr } from "../i18n";
-import { layout, palette, radii, space, textStyle } from "../theme";
+import { layout, palette, radii, space, textStyle, uiFontWeight } from "../theme";
 import { figurePaint } from "./figurePaint";
 import type { FigureWidget } from "./figurePreviewDocument";
 import { focusRingStyle } from "./primitives";
@@ -90,7 +90,7 @@ export function FigureTrace(props: { figure: FigureWidget<"stack-trace">; showCa
       }}
       contentStyle={{ padding: space.sm }} header={
         <View style={{ gap: space.sm }}>
-          <If when={props.showCaption}><Text style={{ ...textStyle("body"), fontWeight: "600" }}>{props.figure.title}</Text></If>
+          <If when={props.showCaption}><Text style={{ ...textStyle("body"), fontWeight: uiFontWeight("600") }}>{props.figure.title}</Text></If>
           <If when={props.figure.data.description}>
             {description => <Text style={textStyle("body")}>{description()}</Text>}
           </If>
@@ -109,7 +109,7 @@ export function FigureTrace(props: { figure: FigureWidget<"stack-trace">; showCa
             <If when={error()}>
               {item => (
                 <View style={{ gap: space.xs }}>
-                  <Text style={{ ...textStyle("body"), fontWeight: "600", userSelect: "text" }}>{item().name} · {item().message}</Text>
+                  <Text style={{ ...textStyle("body"), fontWeight: uiFontWeight("600"), userSelect: "text" }}>{item().name} · {item().message}</Text>
                   <If when={item().original}>
                     {raw => <Text style={{ ...textStyle("mono"), userSelect: "text" }}>{raw()}</Text>}
                   </If>

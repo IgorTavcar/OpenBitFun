@@ -56,7 +56,7 @@ import {
   type DeviceTreeNode,
 } from "../deviceTree";
 import { deviceCanCreateWorkspace, deviceMenuItems, newWorkspaceOn } from "../deviceActions";
-import { compactLayout, componentChromeAppearance, layout, palette, space, textStyle } from "../theme";
+import { compactLayout, componentChromeAppearance, layout, palette, space, textStyle, uiFontWeight } from "../theme";
 import { formatCompactRelativeTime, formatPercent, formatRelativeTime } from "../format";
 import { StateMark, deviceException, deviceGlyphIcon, stateColor, type MarkState } from "./fleet";
 import { Icon, type IconName } from "./icons";
@@ -731,7 +731,7 @@ function WorkspaceBranch(props: { node: DeviceTreeNode; workspace: TreeWorkspace
               <Text
                 style={{
                   ...textStyle("label", { color: palette().chromeText }),
-                  fontWeight: current() ? "600" : "500",
+                  fontWeight: uiFontWeight(current() ? "600" : "500"),
                   flexShrink: 0,
                   maxWidth: "65%",
                   numberOfLines: 1,
@@ -825,7 +825,7 @@ function DevRouteTag(props: { node: DeviceTreeNode }) {
           testID={`sidebar-device-dev-route-${props.node.deviceId || "local"}`}
           style={{
             ...textStyle("micro", { color: palette().chromeTextMuted, tabular: true }),
-            fontWeight: "500",
+            fontWeight: uiFontWeight("500"),
             flexShrink: 0,
             numberOfLines: 1,
           }}
@@ -956,7 +956,7 @@ function DeviceSection(props: { node: DeviceTreeNode; onNavigate?: () => void })
           <Text
             style={{
               ...textStyle("caption", { uppercase: true, color: palette().chromeTextMuted }),
-              fontWeight: "600",
+              fontWeight: uiFontWeight("600"),
               opacity: offline() ? 0.6 : 1,
               flexShrink: 1,
               minWidth: 0,

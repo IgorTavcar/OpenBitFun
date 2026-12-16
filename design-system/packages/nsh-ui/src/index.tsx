@@ -19,7 +19,7 @@ export { FieldInput, FieldSurface } from "./fieldSurface";
 export * from "./voiceCall";
 export { ColorPicker } from "./colorPicker";
 export * from "./conversation";
-export { DesignSystemProvider, ThemeRoot, Glyph, TextLabel, token, sizeToken, UiTheme, useAppearance, type GlyphArtwork, type UiAppearance } from "./appearance";
+export { DesignSystemProvider, ThemeRoot, Glyph, TextLabel, token, sizeToken, UiTheme, selectedRowFontWeight, uiFontWeight, useAppearance, type GlyphArtwork, type UiAppearance, type UiFontWeight } from "./appearance";
 export { ProgressBar, RangeSlider } from "./progress";
 export { Switch, type SwitchProps } from "./switch";
 export { Disclosure, KeyHint, OptionRow, RadioOptions, SearchResultRow, StatusDot, StatusPill, type RadioOption, type StatusDotVariant } from "./selection";

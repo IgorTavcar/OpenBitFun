@@ -3,7 +3,7 @@ import { Command } from "nsh/base";
 import { getDirectoryChildren, type WorkspaceEntry } from "../api";
 import { localizeHostError, tr } from "../i18n";
 import { basenameOfPath, dirnameOfPath, isPathAtOrUnder } from "../shared/workspaceUtils";
-import { compactLayout, layout, palette, radii, space, textStyle, touchSlop } from "../theme";
+import { compactLayout, layout, palette, radii, space, textStyle, touchSlop, uiFontWeight } from "../theme";
 import { Icon } from "./icons";
 import { ListRowContent, menuSurfaceStyle, popoverWidth, registerEscapeDismiss } from "./overlays";
 import { PopupOverlay, PopupPresence, usePopupOpen } from "./popupPresence";
@@ -100,7 +100,7 @@ export function FileBreadcrumbs(props: {
 
   const labelStyle = (path: string) => ({
     ...textStyle("caption", { color: path === props.path ? palette().text : palette().textMuted }),
-    fontWeight: path === props.path ? "600" as const : "400" as const,
+    fontWeight: uiFontWeight(path === props.path ? "600" as const : "400"),
     numberOfLines: 1,
   });
 

@@ -3,7 +3,7 @@ import { formatCount } from "../format";
 import { localizeHostError, tr } from "../i18n";
 import { isSkillDisabled, type SkillRecord } from "../skillsCatalogStore";
 import type { UserSkillGroup } from "../skillGroups";
-import { compactLayout, layout, palette, space, textStyle } from "../theme";
+import { compactLayout, layout, palette, space, textStyle, uiFontWeight } from "../theme";
 import { ChoiceCheckbox } from "../ui/ChoiceIndicator";
 import { FloatingNotice, ModalDialog } from "../ui/overlays";
 import { Button, InlineBanner, InlineConfirmBar, InputBox, SearchField } from "../ui/primitives";
@@ -191,7 +191,7 @@ export function SkillGroupEditor(props: {
                     };
                     const content = () => (
                       <View style={{ flex: 1, minWidth: 0, gap: space.hair }}>
-                        <Text style={{ ...textStyle("label"), fontWeight: "500", numberOfLines: 1, textOverflow: "ellipsis" }}>
+                        <Text style={{ ...textStyle("label"), fontWeight: uiFontWeight("500"), numberOfLines: 1, textOverflow: "ellipsis" }}>
                           {title()}
                         </Text>
                         <Text style={{ ...textStyle("caption"), numberOfLines: 1, textOverflow: "ellipsis" }}>

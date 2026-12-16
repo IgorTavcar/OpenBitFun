@@ -1,7 +1,7 @@
 import { effect, lifecycle, reduceMotion, signal, Text, View, type JSX, type TextStyle } from "nsh";
 import { OpenBitFunMark } from "./brand";
 import { OpenBitFunLogoMark } from "./brandArtwork";
-import { sizeToken, space, TextLabel, textRecipe, token, useAppearance } from "./appearance";
+import { sizeToken, space, TextLabel, textRecipe, token, useAppearance, uiFontWeight } from "./appearance";
 
 const densityStyles = {
   regular: { mark: 56, heading: "type.heading.welcome" },
@@ -103,7 +103,7 @@ export function ConversationGreeting(props: {
     <View style={{ alignItems: "center", gap: space(4) }}>
       <OpenBitFunLogoMark size={props.narrow ? 48 : 64} color={props.markColor ?? token("color.content.primary")} />
       <Text style={{ color: color(), fontSize: fontSize(), lineHeight: Math.round(fontSize() * 1.28),
-        fontWeight: "600", textAlign: "center", ...props.titleStyle }}>{props.title}</Text>
+        fontWeight: uiFontWeight("600"), textAlign: "center", ...props.titleStyle }}>{props.title}</Text>
     </View>
   }>{avatar => (
     <View style={{ flexDirection: "row", alignItems: "center", alignSelf: props.narrow ? "stretch" : "center",

@@ -1,5 +1,5 @@
 import { Text, View, cleanup, type InputRef, type JSX, type StyleProp, type ViewRef, type ViewStyle } from "nsh";
-import { lineBoxHeight, sizeToken, space, textRecipe, token, useAppearance } from "./appearance";
+import { lineBoxHeight, sizeToken, space, textRecipe, token, useAppearance, uiFontWeight } from "./appearance";
 import { Button, IconButton } from "./controls";
 import { FieldInput, FieldSurface } from "./fieldSurface";
 import { Icon, type LibraryIconName } from "./icon";
@@ -363,7 +363,7 @@ export function SearchInput(props: SearchInputProps) {
               flexShrink: 0,
               color: token("color.content.muted"),
               fontSize: textSize(11),
-              fontWeight: "500",
+              fontWeight: uiFontWeight("500"),
               fontVariant: ["tabular-nums"],
               lineHeight: textLineHeight(11, 1.3),
             }}

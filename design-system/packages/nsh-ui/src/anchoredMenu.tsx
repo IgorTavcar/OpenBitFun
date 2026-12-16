@@ -2,7 +2,7 @@ import {
   Overlay, Scroll, Text, View, computed, effect, keymap, safeArea, signal, untracked, windowSize,
   type Align, type Bounds, type JSX, type KeyEvent, type Placement, type Point, type ViewRef, type ViewStyle,
 } from "nsh";
-import { focusPaint, lineBoxHeight, sizeToken, space, token, useAppearance, type UiAppearance } from "./appearance";
+import { focusPaint, lineBoxHeight, selectedRowFontWeight, sizeToken, space, token, uiFontWeight, useAppearance, type UiAppearance } from "./appearance";
 import { Icon, type LibraryIconName } from "./icon";
 import { MenuConfirmItem, MenuItem, MenuList, MenuSection, MenuSeparator } from "./menu";
 import {
@@ -63,7 +63,7 @@ export interface ListRowContentProps {
   leading?: JSX.Element;
   title: string;
   titleColor?: string;
-  titleWeight?: "400" | "500" | "600";
+  titleWeight?: "400" | "500" | "600" | "700";
   titleOverflow?: "ellipsis" | "ellipsis-middle";
   subtitle?: string;
   subtitleOverflow?: "ellipsis" | "ellipsis-middle";
@@ -102,7 +102,7 @@ export function ListRowContent(props: ListRowContentProps) {
           style={{
             color: props.titleColor ?? token("color.content.primary"),
             fontSize: textSize(13),
-            fontWeight: props.titleWeight ?? "400",
+            fontWeight: uiFontWeight(props.titleWeight ?? "400"),
             lineHeight: lineHeight(),
             numberOfLines: 1,
             textOverflow: props.titleOverflow ?? "ellipsis",
@@ -456,7 +456,7 @@ function AnchoredMenuList(props: Pick<DropdownMenuProps, "compactItemHeight" | "
                           iconColor={item().danger ? token("color.status.danger.content") : token("color.content.secondary")}
                           title={item().label}
                           titleColor={item().danger ? token("color.status.danger.content") : token("color.content.primary")}
-                          titleWeight={item().active ? "500" : "400"}
+                          titleWeight={item().active ? selectedRowFontWeight() : "400"}
                           subtitle={item().hint}
                           subtitleLines={2}
                           trailing={

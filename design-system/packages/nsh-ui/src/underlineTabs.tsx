@@ -1,6 +1,6 @@
 import { Text, View, signal, type JSX, type StyleProp, type ViewStyle } from "nsh";
 import { Tab, Tabs } from "nsh/base";
-import { focusPaint, sizeToken, space, token, useAppearance } from "./appearance";
+import { focusPaint, sizeToken, space, token, useAppearance, uiFontWeight } from "./appearance";
 import { Icon } from "./icon";
 import { MOTION_DURATION, pressTransition, tactileActiveStyle } from "./motion";
 import { SelectionCapsule, type CapsuleFrame } from "./selectionCapsule";
@@ -121,7 +121,7 @@ export function UnderlineTabs<T extends string>(props: UnderlineTabsProps<T>) {
                     minWidth: 0,
                     color: active() ? (props.colors?.text ?? token("color.content.primary")) : (props.colors?.textMuted ?? token("color.content.muted")),
                     fontSize: textSize(isSm() ? 13 : 14),
-                    fontWeight: active() ? "600" : "500",
+                    fontWeight: uiFontWeight(active() ? "600" : "500"),
                     lineHeight: textLineHeight(isSm() ? 13 : 14, 1.3),
                     numberOfLines: 1,
                     textOverflow: props.scrollable ? undefined : "ellipsis",
@@ -142,7 +142,7 @@ export function UnderlineTabs<T extends string>(props: UnderlineTabsProps<T>) {
                         flexShrink: 0,
                         color: active() ? (props.colors?.textSecondary ?? token("color.content.secondary")) : (props.colors?.textMuted ?? token("color.content.muted")),
                         fontSize: textSize(11),
-                        fontWeight: "600",
+                        fontWeight: uiFontWeight("600"),
                         fontVariant: ["tabular-nums"],
                         lineHeight: textLineHeight(11, 1.24),
                       }}

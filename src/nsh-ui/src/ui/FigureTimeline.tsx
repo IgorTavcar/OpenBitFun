@@ -3,7 +3,7 @@ import { Collapsible } from "nsh/base";
 import { numberFormatterAtLocale } from "../../../shared/i18n/formatNumber";
 import { createFigureWidgetReader } from "../figureReaderStore";
 import { currentLocale, tr } from "../i18n";
-import { palette, radii, space, textStyle } from "../theme";
+import { palette, radii, space, textStyle, uiFontWeight } from "../theme";
 import { analyzeSamples, analyzeSpans } from "../visualize/figureSchema";
 import { ChoiceCheckbox } from "./ChoiceIndicator";
 import { DataTable } from "./DataTable";
@@ -186,7 +186,7 @@ export function FigureTimeline(props: {
   return (
     <View testID={flame() ? "native-figure-flame" : "native-figure-waterfall"}
       style={{alignSelf: "stretch", minWidth: 0, backgroundColor: figurePaint().canvas, borderRadius: radii.md, gap: space.md, padding: space.sm }}>
-      <If when={props.showCaption}><Text style={{ ...textStyle("body"), fontWeight: "600" }}>{props.figure.title}</Text></If>
+      <If when={props.showCaption}><Text style={{ ...textStyle("body"), fontWeight: uiFontWeight("600") }}>{props.figure.title}</Text></If>
       <If when={props.figure.data.description}>{description => <Text style={textStyle("body")}>{description()}</Text>}</If>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
@@ -244,7 +244,7 @@ export function FigureTimeline(props: {
         </View>
       }>
         <If when={props.figure.data.kind === "flame-chart" ? props.figure.data.threadName : undefined}>
-          {name => <Text style={{ ...textStyle("body"), fontWeight: "600" }}>{name()}</Text>}
+          {name => <Text style={{ ...textStyle("body"), fontWeight: uiFontWeight("600") }}>{name()}</Text>}
         </If>
         <View style={{ gap: space.hair }} accessibilityLabel={tr("chat.figures.widget.functions")}>
           <Each of={depthRows()} key={(_, index) => index}>

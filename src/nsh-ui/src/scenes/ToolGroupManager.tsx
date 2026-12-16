@@ -2,7 +2,7 @@ import { cleanup, computed, signal, Text, View } from "nsh";
 import { setToolSelection, updateUserToolGroups, type UserToolGroup } from "../agentToolGroups";
 import { formatCount, formatPlural } from "../format";
 import { localizeHostError, tr } from "../i18n";
-import { compactLayout, layout, palette, space, textStyle } from "../theme";
+import { compactLayout, layout, palette, space, textStyle, uiFontWeight } from "../theme";
 import { ChoiceCheckbox } from "../ui/ChoiceIndicator";
 import { FloatingNotice, ModalDialog } from "../ui/overlays";
 import { Badge, Button, IconButton, InlineConfirmBar, InlineDeleteConfirm, InputBox, SearchField } from "../ui/primitives";
@@ -249,7 +249,7 @@ export function ToolGroupManager(props: ToolGroupManagerProps) {
                         }}
                       >
                         <View style={{ flexGrow: 1, minWidth: 0, gap: space.hair }}>
-                          <Text style={{ ...textStyle("label"), fontWeight: "500" }}>{group().name}</Text>
+                          <Text style={{ ...textStyle("label"), fontWeight: uiFontWeight("500") }}>{group().name}</Text>
                           <Text style={textStyle("caption", { color: palette().textMuted })}>
                             {missing()
                               ? `${countLabel()} · ${tr("agents.toolGroups.unavailableCount", { count: formatCount(missing()) })}`
