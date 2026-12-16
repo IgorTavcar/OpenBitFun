@@ -3378,6 +3378,35 @@ impl AgentDialogTurnPort for DialogScheduler {
             let mut retired = Box::pin(self.execution.active_turn_retired.notified());
             retired.as_mut().enable();
             let operation_guard = self.lock_session_operation(&request.session_id).await;
+            if self
+                .session_manager
+                .get_session(&request.session_id)
+                .is_none()
+            {
+                // Idle eviction may have released this session from memory after
+                // the turn was interrupted (#4209). Restore it from persistence
+                // exactly like the turn-start and user-message paths so that
+                // Continue keeps working after idle eviction instead of failing
+                // with NotFound.
+                debug!(
+                    "Session not found in memory, attempting restore before recovering interrupted dialog turn: session_id={}",
+                    request.session_id
+                );
+                if let Err(error) = self
+                    .coordinator
+                    .restore_unloaded_session_for_admission(&request.session_id)
+                    .await
+                {
+                    return Err(PortError::new(
+                        match error {
+                            OpenBitFunError::NotFound(_) => PortErrorKind::NotFound,
+                            OpenBitFunError::Validation(_) => PortErrorKind::InvalidRequest,
+                            _ => PortErrorKind::Backend,
+                        },
+                        error.to_string(),
+                    ));
+                }
+            }
             let session = self
                 .session_manager
                 .get_session(&request.session_id)
@@ -4131,6 +4160,106 @@ mod tests {
             .latest_dialog_turn_holds_dispatch(session_id)
             .await
             .expect("hold should remain durable"));
+    }
+
+    /// #4209: after idle eviction releases a stopped turn's session from
+    /// memory, Continue must restore it from persistence instead of failing
+    /// with `Session not found`.
+    #[tokio::test]
+    async fn recover_interrupted_turn_restores_idle_evicted_session() {
+        let (scheduler, session_manager, _, root) = test_scheduler_with_persistence(true);
+        let session_id = "evicted-recovery-session";
+        let turn_id = "evicted-recovery-turn";
+        let workspace = fixture_workspace_dir(root.path().join("workspace"));
+        // Persistence records the canonicalized workspace root; the request
+        // locator must restate that exact identity (#4209 recovery check).
+        let workspace = dunce::canonicalize(&workspace).unwrap_or(workspace);
+        let model_binding_fingerprint = model_runtime_binding_fingerprint(&AIModelConfig {
+            id: "model-original".to_string(),
+            name: "model-original".to_string(),
+            model_name: "model-original".to_string(),
+            enabled: true,
+            ..Default::default()
+        });
+        session_manager
+            .create_session_with_id(
+                Some(session_id.to_string()),
+                "Evicted recovery".to_string(),
+                "Standard".to_string(),
+                SessionConfig {
+                    tool_presentation_mode: Default::default(),
+                    workspace_path: Some(workspace.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create session");
+        session_manager
+            .start_dialog_turn(
+                session_id,
+                "Standard".to_string(),
+                "finish this".to_string(),
+                Some(turn_id.to_string()),
+                None,
+                Some(serde_json::json!({
+                    "resolved_permission_mode": "ask",
+                    "runtime_resolved_model_id": "model-original",
+                    "runtime_model_binding_fingerprint": model_binding_fingerprint,
+                    "runtime_reasoning_preset": null,
+                    "runtime_reasoning_selection": null,
+                    "runtime_reasoning_fingerprint": reasoning_preset_runtime_fingerprint(None)
+                })),
+            )
+            .await
+            .expect("start turn");
+        let recovery = session_manager
+            .mark_dialog_turn_interrupted(session_id, turn_id)
+            .await
+            .expect("interrupt turn");
+        session_manager
+            .update_session_state_for_turn_if_processing(session_id, turn_id, SessionState::Idle)
+            .await
+            .expect("settle session idle");
+        session_manager.evict_loaded_session_for_test(session_id);
+        assert!(session_manager.get_session(session_id).is_none());
+
+        // The scheduler must restore the evicted session from persistence and
+        // let recovery continue. The coordinator stage runs behind a spawn that
+        // does not inherit test task-locals, so the downstream AI-config error
+        // is a test-fixture artifact; the contract under test is that recovery
+        // no longer stops at `Session not found` and the session is resident.
+        let outcome = scheduler
+            .recover_interrupted_turn(openbitfun_runtime_ports::AgentDialogTurnRecoveryRequest {
+                session_id: session_id.to_string(),
+                turn_id: turn_id.to_string(),
+                execution_generation: recovery.execution_generation,
+                workspace_path: Some(workspace.to_string_lossy().into_owned()),
+                workspace_id: None,
+                remote_connection_id: None,
+                remote_ssh_host: None,
+            })
+            .await;
+        assert!(
+            session_manager.get_session(session_id).is_some(),
+            "idle-evicted session must be restored from persistence before recovery"
+        );
+        match outcome {
+            Ok(outcome) => {
+                assert_eq!(outcome.session_id, session_id);
+                assert_eq!(outcome.turn_id, turn_id);
+            }
+            Err(error) => {
+                assert_ne!(
+                    error.kind,
+                    PortErrorKind::NotFound,
+                    "recovery must not fail with Session not found after restore: {error:?}"
+                );
+                assert!(
+                    !error.message.contains("Session not found"),
+                    "recovery must not fail with Session not found after restore: {error:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
