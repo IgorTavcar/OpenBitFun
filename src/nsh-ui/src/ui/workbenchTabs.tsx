@@ -190,7 +190,7 @@ export function WorkbenchTabs(props: { onNewSession?: () => void } = {}) {
   const scrollOffset = signal(0);
   const scrollRef = signal<ScrollRef | null>(null);
   const tabHeight = computed(() => sizeToken("control.tabGroup.itemHeightSm", componentAppearance()));
-  const tabIconSize = computed(() => sizeToken("control.tabGroup.itemIconSizeSm", componentAppearance()));
+  const tabIconSize = computed(() => sizeToken("control.icon.sizeXs", componentAppearance()));
   const newTabWidth = () => (props.onNewSession ? tabHeight() + space.xs : 0);
   // Measure available width from the outer strip (excluding `+`) so showing inline
   // scroll buttons never causes oscillation when the window widens back past overflow.
@@ -381,7 +381,7 @@ export function WorkbenchTabs(props: { onNewSession?: () => void } = {}) {
                 label: titleOf(target),
                 labelTestID: target.scene === "sessions" && active ? "session-title" : undefined,
                 leading: <Icon name={iconOf(target)} size={tabIconSize()} color={active ? palette().text : palette().textMuted} />,
-                trailing: target.pinned ? <Icon name="pin" size={space.md} color={palette().textSecondary} /> : undefined,
+                trailing: target.pinned ? <Icon name="pin" size={tabIconSize()} color={palette().textSecondary} /> : undefined,
                 closeLabel: tr("workbench.closeTab", { title: titleOf(target) }),
               };
             })}

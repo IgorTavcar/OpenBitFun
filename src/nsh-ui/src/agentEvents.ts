@@ -209,11 +209,12 @@ interface LivePaneSlot {
 }
 
 /**
- * Whether `text` holds anything other than whitespace from `from` on, without
+ * Whether `text` holds anything other than whitespace within `[from, to)`, without
  * allocating a trimmed copy on every streaming frame.
  */
-export function hasVisibleTextFrom(text: string, from = 0): boolean {
-  for (let i = Math.max(0, from); i < text.length; i += 1) {
+export function hasVisibleTextFrom(text: string, from = 0, to = text.length): boolean {
+  const end = Math.min(text.length, Math.max(0, to));
+  for (let i = Math.max(0, from); i < end; i += 1) {
     const c = text.charCodeAt(i);
     if (
       c > 0x20 &&
@@ -485,6 +486,10 @@ export function hasLiveRoundText(roundId: string): boolean {
 }
 export function hasLiveRoundTailText(roundId: string): boolean {
   return primarySlot.roundStreams.get(roundId)?.text.hasTail() ?? false;
+}
+export function hasLiveRoundTextRange(pane: 0 | 1, roundId: string, start: number, end: number): boolean {
+  const text = (pane === 1 ? secondarySlot : primarySlot).roundStreams.get(roundId)?.text.displayedText ?? "";
+  return hasVisibleTextFrom(text, start, end);
 }
 export function hasLiveRoundThinking(roundId: string): boolean {
   return primarySlot.roundStreams.get(roundId)?.thinking.hasAny() ?? false;

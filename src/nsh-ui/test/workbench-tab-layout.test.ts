@@ -14,13 +14,13 @@ const BASE = {
 
 test("workbench tabs use full default width when the strip has plenty of space", () => {
   const two = computeWorkbenchTabMetrics({ ...BASE, count: 2, availableWidth: 600 });
-  expect(two).toEqual({ tabWidth: 150, contentWidth: 313, overflows: false });
+  expect(two).toEqual({ tabWidth: 180, contentWidth: 373, overflows: false });
 
-  const four = computeWorkbenchTabMetrics({ ...BASE, count: 4, availableWidth: 700 });
-  expect(four).toEqual({ tabWidth: 150, contentWidth: 623, overflows: false });
+  const four = computeWorkbenchTabMetrics({ ...BASE, count: 4, availableWidth: 800 });
+  expect(four).toEqual({ tabWidth: 180, contentWidth: 743, overflows: false });
 
   const empty = computeWorkbenchTabMetrics({ ...BASE, count: 0, availableWidth: 600 });
-  expect(empty).toEqual({ tabWidth: 150, contentWidth: 0, overflows: false });
+  expect(empty).toEqual({ tabWidth: 180, contentWidth: 0, overflows: false });
 });
 
 test("workbench tabs compress evenly down to the readable floor before entering scroll mode", () => {

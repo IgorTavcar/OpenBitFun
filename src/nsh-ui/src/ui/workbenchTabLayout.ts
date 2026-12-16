@@ -4,7 +4,7 @@ export interface WorkbenchTabLayoutInput {
   tabHeight: number;
   dividerStride: number;
   contentPaddingX: number;
-  /** Maximum / default width of each tab (defaults to `tabHeight * 5`). */
+  /** Maximum / default width of each tab (defaults to `tabHeight * 6`). */
   maxTabWidth?: number;
   /** Minimum readable width when compressing 2+ tabs before entering horizontal scroll. */
   minTabWidth?: number;
@@ -33,7 +33,7 @@ export interface WorkbenchTabSpan {
  */
 export function computeWorkbenchTabMetrics(input: WorkbenchTabLayoutInput): WorkbenchTabMetrics {
   const count = Math.max(0, Math.floor(input.count));
-  const maxWidth = input.maxTabWidth ?? input.tabHeight * 5;
+  const maxWidth = input.maxTabWidth ?? input.tabHeight * 6;
   if (count === 0) {
     return { tabWidth: maxWidth, contentWidth: 0, overflows: false };
   }

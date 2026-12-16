@@ -435,6 +435,9 @@ test("desktop workbench tabs keep leading icons aligned as close buttons and div
   const leadingOffsets = () => [first, second, home, board].map(tab =>
     app.layout(`${tab}-leading`)!.x - app.layout(tab)!.x);
   expect(leadingOffsets()).toEqual([8, 8, 8, 8]);
+  expect(homeTab.width).toBe(135);
+  expect([homeIcon.width, homeIcon.height]).toEqual([12, 12]);
+  expect(app.spanStyle(homeLabel).fontSize).toBe(12);
   expect(app.layout("id:workbench-new-tab")!.height).toBe(homeTab.height);
   expect(homeIcon.x + homeIcon.width).toBeLessThan(homeTitle.x);
   expect(homeTitle.x - (homeIcon.x + homeIcon.width)).toBeLessThanOrEqual(10);
