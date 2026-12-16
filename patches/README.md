@@ -52,17 +52,20 @@ selection and heavy-output verification are documented in
 [`tests/e2e/AGENTS.md`](../tests/e2e/AGENTS.md); results and outstanding work are
 tracked in the [workload report](../docs/performance/06-workload-residency-baseline-2026-11-05.md).
 
-## NSH `main` (`v0.9.0-main.9c98022`) minimal patches
+## NSH `v0.10.0` minimal patches
 
-OpenBitFun pins `longbridge/nsh` `main` (`9c98022c1391c437dfb93e98dde60f133359015e`)
-and keeps only product-essential patches under `patches/nsh-0.9.0-main.9c98022/`.
-Previous `0.9.0` patches for `nsh-core`, iOS, Android, macOS panel dragging /
-reflow / popup caching / display-link floors, Windows DirectWrite text
-rendering / compositor clock / scroll snapping, Linux IME / frame-clock ticks,
-and web custom wheel-glide timing have been retired in favor of upstream `main`.
+OpenBitFun pins the official `longbridge/nsh` `v0.10.0` release (GitHub Release
+CLI + `crates.io` `=0.10.0` crates) and keeps only product-essential patches
+under `patches/nsh-0.10.0/`. Previous `0.9.0` patches for `nsh-core`, iOS,
+Android, macOS panel dragging / reflow / popup caching / display-link floors,
+Windows DirectWrite text rendering / compositor clock / scroll snapping, Linux
+IME / frame-clock ticks, and web custom wheel-glide timing were retired in favor
+of upstream `0.10.0`; the temporary `main`-only `cli.patch` (for optional Git
+dependencies) was dropped upon returning to the tagged crates.io release.
 
 The desktop and web build scripts use `scripts/nsh-motion-runtime.mjs` to stage
-patched copies under `target/nsh-runtime`. HarmonyOS uses the commit in
+patched copies under `target/nsh-runtime`. The Rust crate archives are verified
+against the pinned crates.io release checksums. HarmonyOS uses the commit in
 `src/apps/mobile-nsh/nsh.lock`. Update these patches together with the NSH pin
 in `scripts/ci/install-nsh.mjs`.
 
@@ -75,14 +78,14 @@ server instead of quitting.
 
 ### macOS `ShaderEffect` / `Shader` / `GpuView` leaf-boxing fix (`macos.patch`)
 
-Upstream NSH `9c98022` (#5174) boxes default-prop plain `View` nodes as
+Upstream NSH `v0.10.0` (#5174) boxes default-prop plain `View` nodes as
 layer-only leaves inside leaf-taking parents during `MountItem::Insert`, which
 runs before `MountItem::Shader` / `MountItem::GpuView` in a bottom-up batch.
-Because `VIEW_IDS` did not include `MountItem::Shader` or `MountItem::GpuView`
-and neither handler materialized an existing leaf view, an unlabelled
-`<ShaderEffect>` (such as `ActivityFlowText` in live tool rows) stayed detached
+Because `VIEW_IDS` does not include `MountItem::Shader` or `MountItem::GpuView`
+and neither handler materializes an existing leaf view, an unlabelled
+`<ShaderEffect>` (such as `ActivityFlowText` in live tool rows) stays detached
 from the `NSView` hierarchy (`window() == None`) while `ensure_container()`
-moved its child text layer out of the visible `cell_box`, leaving the caption
+moves its child text layer out of the visible `cell_box`, leaving the caption
 blank except during plain-`<Text>` outgoing swaps.
 
 `macos.patch` adds `MountItem::Shader` and `MountItem::GpuView` to `VIEW_IDS`,
@@ -97,16 +100,6 @@ Verify on macOS against the staged crate:
 mac=$(node --input-type=module -e 'import { platformSource } from "./scripts/nsh-motion-runtime.mjs"; console.log(platformSource("macos"))')
 cargo test --manifest-path "$mac/Cargo.toml" --no-default-features --features "js,shader" --test draw_on_show -- shader_effect
 ```
-
-### CLI optional Git dependency resolution (`cli.patch`)
-
-While OpenBitFun pins NSH directly from `longbridge/nsh` `main`,
-`src/apps/desktop-nsh/native/Cargo.toml` declares optional and target-gated
-`nsh-*` Git dependencies (for the `--features runner` desktop binary).
-`cli.patch` skips unresolved optional/target-gated Git dependencies in
-`nsh-cli`'s `Nsh::resolve` so `nsh check` and `nsh build` do not misclassify
-them as crates.io dependencies. This patch can be dropped once upstream fixes
-`Nsh::resolve` or OpenBitFun returns to a tagged crates.io release.
 
 ### Desktop `TextView` link-scheme menus (`base.patch`)
 

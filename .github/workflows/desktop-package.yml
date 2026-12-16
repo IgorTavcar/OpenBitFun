@@ -204,7 +204,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs: prepare
     if: ${{ !inputs.artifact_run_ids && !inputs.verification_recovery_run_id }}
-    timeout-minutes: 35
+    timeout-minutes: 25
     outputs:
       prebuilt_ui: ${{ steps.capabilities.outputs.prebuilt_ui }}
     steps:
@@ -233,13 +233,6 @@ jobs:
             target/nsh-runtime
             ~/.nsh
           key: nsh-web-runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/install-nsh.mjs', 'scripts/nsh-motion-runtime.mjs', 'patches/**') }}
-
-      - name: Install LLVM tools for the NSH browser runtime
-        if: steps.capabilities.outputs.prebuilt_ui == 'true' && steps.nsh-web-runtime.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang llvm
 
       - name: Setup pnpm
         if: steps.capabilities.outputs.prebuilt_ui == 'true'
@@ -292,8 +285,6 @@ jobs:
       - name: Setup Rust toolchain
         if: steps.capabilities.outputs.prebuilt_ui == 'true'
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
 
       - name: Install NSH CLI
         if: steps.capabilities.outputs.prebuilt_ui == 'true'

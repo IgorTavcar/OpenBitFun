@@ -16,7 +16,7 @@
 - pnpm 12.26.0（运行 `npm install -g pnpm@12.26.0` 安装）
 - Rust toolchain（通过 rustup 安装），原生桌面应用需要 Rust 1.97 或更新版本
 - Linux 构建原生桌面另需 GTK4、libadwaita 和 WebKitGTK 6.0 开发包
-- 锁定版本的 [NSH CLI](docs/architecture/nsh-frontend.md)（`v0.9.0`）会在 `pnpm install` 时自动安装到 `~/.nsh/bin` 并链接至 `node_modules/.bin/nsh`（也可手动执行 `pnpm run nsh:install`，或设置 `OPENBITFUN_SKIP_NSH_INSTALL=1` 跳过）
+- 锁定版本的 [NSH CLI](docs/architecture/nsh-frontend.md)（`v0.10.0`）会在 `pnpm install` 时自动安装到 `~/.nsh/bin` 并链接至 `node_modules/.bin/nsh`（也可手动执行 `pnpm run nsh:install`，或设置 `OPENBITFUN_SKIP_NSH_INSTALL=1` 跳过）
 
 OpenBitFun 将本地 JavaScript 构建和 CI 统一到 Node.js 22.12+。仓库里的
 GitHub Actions 升级使用的是兼容 Node.js 24 的 action runtime，但项目脚本
@@ -37,7 +37,7 @@ pnpm run check:build-prereqs -- --fix  # 尝试自动修复缺失的前置依赖
 
 - 缺少 `node_modules` 或 pnpm virtual store 损坏（修复：`pnpm install`）
 - 缺少 `src/apps/extension-host/dist` Bun 宿主入口（修复：`pnpm run plugin-host:prepare`）
-- 缺少或版本不匹配的锁定版 NSH CLI（`v0.9.0`，修复：`pnpm run nsh:install`）
+- 缺少或版本不匹配的锁定版 NSH CLI（`v0.10.0`，修复：`pnpm run nsh:install`）
 
 ### 安装依赖
 
@@ -45,7 +45,7 @@ pnpm run check:build-prereqs -- --fix  # 尝试自动修复缺失的前置依赖
 pnpm install
 ```
 
-`pnpm install` 还会自动校验并安装锁定版本的 NSH CLI（`v0.9.0`，SHA-256 校验）到 `~/.nsh/bin`，同时链接到 `node_modules/.bin/nsh`，因此所有 `pnpm run ...` 脚本与 `pnpm exec nsh ...` 无需额外配置 `PATH` 即可运行（离线或非 NSH 开发可设置 `OPENBITFUN_SKIP_NSH_INSTALL=1` 跳过）。如需在终端中直接执行裸 `nsh` 命令，可将 `~/.nsh/bin` 加入 `PATH`。
+`pnpm install` 还会自动校验并安装锁定版本的 NSH CLI（`v0.10.0`，SHA-256 校验）到 `~/.nsh/bin`，同时链接到 `node_modules/.bin/nsh`，因此所有 `pnpm run ...` 脚本与 `pnpm exec nsh ...` 无需额外配置 `PATH` 即可运行（离线或非 NSH 开发可设置 `OPENBITFUN_SKIP_NSH_INSTALL=1` 跳过）。如需在终端中直接执行裸 `nsh` 命令，可将 `~/.nsh/bin` 加入 `PATH`。
 
 pnpm 工作区统一使用根目录的 `pnpm-lock.yaml`，不要为工作区包提交
 `package-lock.json`。独立的 `packages/dsh-acp` npm 包与
@@ -69,7 +69,7 @@ pnpm run e2e:ui                     # 无界面 NSH UI 测试（cd src/nsh-ui &&
 pnpm run e2e:smoke                  # 在临时配置下启动已构建的应用，并通过 OBP 驱动
 ```
 
-> `pnpm install` 会自动准备锁定版本的 NSH CLI（`v0.9.0`）。`desktop:dev` 每次启动前都会重新构建。只迭代界面时可用 `pnpm run nsh-ui:dev` 获得热更新。详见 [`docs/architecture/nsh-frontend.md`](docs/architecture/nsh-frontend.md)。
+> `pnpm install` 会自动准备锁定版本的 NSH CLI（`v0.10.0`）。`desktop:dev` 每次启动前都会重新构建。只迭代界面时可用 `pnpm run nsh-ui:dev` 获得热更新。详见 [`docs/architecture/nsh-frontend.md`](docs/architecture/nsh-frontend.md)。
 
 两种启动器默认使用安装版的日常数据，包括已有模型设置、工作区和会话。
 需要独立测试数据时，显式添加 `--isolated-data`，数据保存在当前仓库的

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Builds the platform-independent UI and JS bundles once in CI so every OS/arch
-// packaging runner reuses them instead of recompiling NSH's wasm32 browser
-// runtime, `openbitfun-nsh-native` describe crate, DSH bridge, and plugin Host
-// 5-7 times per release.
+// packaging runner reuses them instead of rebuilding the NSH browser bundle,
+// `openbitfun-nsh-native` describe crate, DSH bridge, and plugin Host 5-7 times
+// per release.
 //
 // Usage: node scripts/ci/build-shared-ui.mjs [--web-only] [--stage-dir <dir>]
 

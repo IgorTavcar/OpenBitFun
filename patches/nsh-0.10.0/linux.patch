@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index cd11af9..b1c1c19 100644
+index 47ad76b..5288870 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -886,6 +886,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
+@@ -913,6 +913,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
      nsh_core::restart::run_at_exit();
      if RESTART.take() {
          if dev_host {

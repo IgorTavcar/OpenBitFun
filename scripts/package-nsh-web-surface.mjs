@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { brotliCompressSync, gzipSync } from "node:zlib";
 import { ensureNsh, findMatchingNsh, NSH_VERSION } from "./ci/install-nsh.mjs";
-import { webRuntimeEnv } from "./nsh-motion-runtime.mjs";
 
 const run = promisify(execFile);
 
@@ -14,7 +13,7 @@ export async function packageNshWebSurface(entry, stage, cwd) {
   const cli = findMatchingNsh();
   if (!cli) throw new Error(`NSH ${NSH_VERSION} is required to package the browser frontend`);
   const output = await run(cli.binary, ["package", "--target", "web", entry, "--out", stage], {
-    cwd, env: webRuntimeEnv(process.env, false), windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+    cwd, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
   });
   if (output.stderr) process.stderr.write(output.stderr);
   const directories = (await readdir(stage, { withFileTypes: true })).filter(entry => entry.isDirectory());

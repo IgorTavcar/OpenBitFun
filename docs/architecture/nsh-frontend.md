@@ -220,13 +220,10 @@ all 12 scenes:
      supported systems. GTK uses the frame clock. Android uses the NSH
      runtime's system animators. The OS controls the actual refresh rate.
    - NSH owns wheel motion on both axes of ordinary `Scroll` and `List`
-     views. The native `wheel_glide` uses a linear 100 ms interval for
-     discrete steps. A reversal starts at the displayed position. Precision
-     gestures and touch drags keep platform physics. Web uses browser
-     scrolling for ordinary gestures. Redirected wheel steps and animated
-     scroll commands use the shared timing. The companion uses `wheelDeltaPoints` only when
-     forwarding wheel input from the pet to its sibling view. Verify both
-     paths with the patched core's scroll tests, `scroll_compat` and
+     views. Precision gestures and touch drags keep platform physics, and web
+     uses browser scrolling for ordinary gestures. The companion uses
+     `wheelDeltaPoints` only when forwarding wheel input from the pet to its
+     sibling view. Verify web staging with
      `node --test scripts/nsh-motion-runtime.test.mjs`.
    - `src/agentEvents.ts` coalesces incoming text updates by display frame.
      Only the mounted reply in `src/transcript/answerReveal.ts` paces the
@@ -554,15 +551,14 @@ not offer, and how it says so:
 
 The native desktop runner (`src/apps/desktop-nsh/native/Cargo.toml`) and mobile
 native module (`src/apps/mobile-nsh/native/Cargo.toml`) pin the `nsh-*` crates
-to `longbridge/nsh` commit `9c98022c1391c437dfb93e98dde60f133359015e`
-(`v0.9.0-main.9c98022`) and declare `rust-version = "1.97"`. The matching pinned
-NSH CLI (`scripts/ci/install-nsh.mjs`) is built and installed automatically by
-`pnpm install`:
+to `=0.10.0` (`v0.10.0`) and declare `rust-version = "1.97"`. The matching
+pinned NSH CLI (`scripts/ci/install-nsh.mjs`) is downloaded (SHA-256 verified)
+and installed automatically by `pnpm install`:
 
 - `pnpm install` runs `node scripts/ci/install-nsh.mjs --postinstall`, which
-  reuses an existing matching `v0.9.0-main.9c98022` installation if present or
-  builds `nsh-cli` from the pinned `longbridge/nsh` commit into `~/.nsh/bin`,
-  then links/shims it into `node_modules/.bin/nsh`. `pnpm-workspace.yaml` sets
+  reuses an existing matching `v0.10.0` installation if present or downloads
+  the pinned `v0.10.0` release archive into `~/.nsh/bin`, then links/shims it
+  into `node_modules/.bin/nsh`. `pnpm-workspace.yaml` sets
   `optimisticRepeatInstall: false` so `pnpm install` still runs `postinstall`
   on existing checkouts after pulling an NSH bump even when `pnpm-lock.yaml` is
   unchanged.
@@ -587,17 +583,18 @@ Because NSH is a native toolchain distributed via GitHub Releases (not npm),
 upgrading NSH spans CLI installers, Cargo manifests, platform patches, and
 generated `.d.ts` contracts. Check every item below in the same change:
 
-1. **Pinned CLI & revision**:
-   - Update `NSH_GIT_REV` / `NSH_CRATE_VERSION` (or switch back to release
-     archive digests once a tagged release ships) in `scripts/ci/install-nsh.mjs`.
+1. **Pinned CLI & checksums**:
+   - Update `NSH_VERSION` and the per-platform `NSH_ASSETS` SHA-256 digests in
+     `scripts/ci/install-nsh.mjs`, and update the patched crates.io `checksum`
+     digests in `scripts/nsh-motion-runtime.mjs`.
    - Keep `optimisticRepeatInstall: false` in `pnpm-workspace.yaml` so existing
      checkouts upgrade NSH on `pnpm install` even without a `pnpm-lock.yaml`
      change.
    - Update the pinned version text in `README.md`, `CONTRIBUTING.md`,
      `src/nsh-ui/AGENTS.md`, and this document.
 2. **Rust crates, manifests, and lockfiles**:
-   - Bump `nsh-*` `rev` / `version` (and `rust-version` if upstream raised MSRV)
-     in `src/apps/desktop-nsh/native/Cargo.toml` and refresh its `Cargo.lock`.
+   - Bump `nsh-*` `version` (and `rust-version` if upstream raised MSRV) in
+     `src/apps/desktop-nsh/native/Cargo.toml` and refresh its `Cargo.lock`.
    - Update `src/apps/mobile-nsh/native/Cargo.toml` / `Cargo.lock` and check
      `nsh-extra` / `nsh-platform-harmonyos` in `src/apps/mobile-nsh/nsh.json`
      and `nsh.lock`.
@@ -612,21 +609,26 @@ generated `.d.ts` contracts. Check every item below in the same change:
      **before** rebasing. Drop any patch or workaround that upstream has
      already shipped instead of carrying dead patches forward.
    - Rebase remaining minimal patches (`OPENBITFUN_NSH_DEV_SERVER` exit code
-     `75`, `TextViewMenuItem.link_schemes`, `web.patch` native input guard,
-     and `harmonyos.patch`) into `patches/nsh-<version>/`, and delete the
-     previous `patches/nsh-<old>/` directory.
+     `75`, macOS `ShaderEffect` / `GpuView` leaf-boxing fix,
+     `TextViewMenuItem.link_schemes`, `web.patch` native input guard + LAN
+     `randomUUID` staging fix, and `harmonyos.patch`) into
+     `patches/nsh-<version>/`, and delete the previous `patches/nsh-<old>/`
+     directory.
    - Re-check tracked upstream workarounds and platform shims against the new
      NSH source to retire any that upstream has resolved:
      - `src/nsh-ui/src/ui/PromptReferenceEditor.tsx` (macOS initial sink priming
-       on `autoFocus` with non-empty text)
-     - `src/nsh-ui/src/ui/companion.tsx` (same-commit `<Each>` removal +
-       `scrollTo` ordering)
+       on `autoFocus` with non-empty text — still required on `0.10.0`)
      - `src/apps/desktop-nsh/native/src/runner/folder_picker.rs` (native
-       directory/save dialogs)
+       directory/save dialogs returning host paths without granting JS `fs.write`
+       — `Picker.pickFolder()` in `0.10.0` reads file bytes instead of paths)
      - `src/apps/desktop-nsh/native/src/runner/genui_card.rs` (nested `AppView`
        cards across macOS/Windows/Linux)
-     - `src/nsh-ui/src/browserStore.ts` (macOS `WebViewRef.evaluate` wrapper)
-     - `src/nsh-ui/src/ui/terminalColors.ts` (ANSI 16-color SGR rewriter)
+     - `src/nsh-ui/src/browserStore.ts` (cross-platform `injectJavaScript` +
+       `postMessage` evaluation wrapper; re-verify macOS `WebViewRef.evaluate`
+       on real macOS hardware before retiring)
+     - `src/nsh-ui/src/ui/terminalColors.ts` (ANSI 16-color SGR rewriter +
+       bracketed paste tracker — `nsh-base 0.10.0` on crates.io still ships the
+       fixed VS Code palette; `#6306` landed only in the prebuilt CLI)
 4. **Refresh `.nsh/types` & audit API/behavior changes**:
    - Run `pnpm install` to install the new pinned NSH CLI into `~/.nsh/bin` and
      re-link `node_modules/.bin/nsh`.
