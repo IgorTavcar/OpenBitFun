@@ -428,6 +428,15 @@ jobs:
       - name: Install NSH UI dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache NSH CLI
+        uses: actions/cache@v5
+        with:
+          path: ~/.nsh
+          key: nsh-cli-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/install-nsh.mjs', 'patches/**') }}
+
       - name: Install NSH CLI
         run: node scripts/ci/install-nsh.mjs
 

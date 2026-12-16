@@ -204,7 +204,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs: prepare
     if: ${{ !inputs.artifact_run_ids && !inputs.verification_recovery_run_id }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     outputs:
       prebuilt_ui: ${{ steps.capabilities.outputs.prebuilt_ui }}
     steps:
@@ -229,8 +229,10 @@ jobs:
         if: steps.capabilities.outputs.prebuilt_ui == 'true'
         uses: actions/cache/restore@v5
         with:
-          path: target/nsh-runtime
-          key: nsh-web-runtime-v1-${{ hashFiles('scripts/ci/install-nsh.mjs', 'scripts/nsh-motion-runtime.mjs', 'patches/**') }}
+          path: |
+            target/nsh-runtime
+            ~/.nsh
+          key: nsh-web-runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/install-nsh.mjs', 'scripts/nsh-motion-runtime.mjs', 'patches/**') }}
 
       - name: Install LLVM tools for the NSH browser runtime
         if: steps.capabilities.outputs.prebuilt_ui == 'true' && steps.nsh-web-runtime.outputs.cache-hit != 'true'
@@ -343,7 +345,9 @@ jobs:
           steps.nsh-web-runtime.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
-          path: target/nsh-runtime
+          path: |
+            target/nsh-runtime
+            ~/.nsh
           key: ${{ steps.nsh-web-runtime.outputs.cache-primary-key }}
 
       - name: Save NSH native describe cache

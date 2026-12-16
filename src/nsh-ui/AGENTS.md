@@ -656,7 +656,7 @@ switcher in the main flow.
 ## Commands
 
 ```bash
-# `pnpm install` installs pinned nsh (v0.9.0) to ~/.nsh/bin and links node_modules/.bin/nsh.
+# `pnpm install` installs pinned nsh (v0.9.0-main.9c98022) to ~/.nsh/bin and links node_modules/.bin/nsh.
 # Use `pnpm exec nsh ...` directly, or export PATH="$HOME/.nsh/bin:$PATH" for bare `nsh`:
 export PATH="$HOME/.nsh/bin:$PATH"
 

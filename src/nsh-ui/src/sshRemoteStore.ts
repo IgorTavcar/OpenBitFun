@@ -2756,7 +2756,7 @@ export const newWorkspaceHostOptions = computed<WorkspaceSourceOption[]>(() => {
   return options;
 });
 
-export const newWorkspaceDockerHost = computed<SavedConnection | undefined>(() => {
+export const newWorkspaceDockerHost = computed<SavedConnection | undefined>((): SavedConnection | undefined => {
   const option = newWorkspaceHostOptions().find(opt => opt.id === newWorkspaceSelectedHostId());
   if (option?.connection) return option.connection;
   const entry = option?.sshConfigEntry;

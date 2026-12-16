@@ -9,10 +9,14 @@ import { desktopReleaseEnvironment, formatGithubEnv } from './desktop-release-en
 import {
   ensureNsh,
   findMatchingNsh,
+  isSupportedNshPlatform,
   linkNshIntoNodeModulesBin,
-  NSH_ASSETS,
+  NSH_CRATE_VERSION,
+  NSH_GIT_REPO,
+  NSH_GIT_REV,
+  NSH_PLATFORMS,
+  NSH_SHORT_REV,
   NSH_VERSION,
-  nshAsset,
   parseNshVersion,
 } from './install-nsh.mjs';
 
@@ -64,16 +68,22 @@ test('GitHub environment lines keep multi-line keys intact', () => {
 });
 
 test('the pinned NSH CLI matches the runner crates and covers every package runner', () => {
-  const manifest = readFileSync(path.join(root, 'src/apps/desktop-nsh/native/Cargo.toml'), 'utf8');
-  const crateVersion = manifest.match(/^nsh-core = \{ version = "=([^"]+)"/m)?.[1];
-  assert.equal(`v${crateVersion}`, NSH_VERSION, 'bump the NSH CLI and the runner crates together');
-  for (const entry of Object.values(NSH_ASSETS)) {
-    assert.match(entry.sha256, /^[0-9a-f]{64}$/);
+  assert.match(NSH_GIT_REV, /^[0-9a-f]{40}$/);
+  assert.equal(NSH_SHORT_REV, NSH_GIT_REV.slice(0, 7));
+  for (const rel of ['src/apps/desktop-nsh/native/Cargo.toml', 'src/apps/mobile-nsh/native/Cargo.toml']) {
+    const manifest = readFileSync(path.join(root, rel), 'utf8');
+    const match = manifest.match(/^nsh-core\s*=\s*\{\s*git\s*=\s*"([^"]+)",\s*rev\s*=\s*"([^"]+)"/m);
+    assert.ok(match, `${rel} must pin nsh-core to the NSH git repo and rev`);
+    assert.equal(match[1], NSH_GIT_REPO, `${rel}: git repo mismatch`);
+    assert.equal(match[2], NSH_GIT_REV, `${rel}: bump the NSH CLI and native crates together`);
   }
   for (const [platform, arch] of [['darwin', 'arm64'], ['darwin', 'x64'], ['linux', 'x64'], ['linux', 'arm64'], ['win32', 'x64']]) {
-    assert.match(nshAsset(platform, arch).url, new RegExp(`/releases/download/${NSH_VERSION}/nsh-`));
+    assert.equal(isSupportedNshPlatform(platform, arch), true, `${platform}-${arch}`);
   }
-  assert.throws(() => nshAsset('win32', 'ia32'), /No pinned NSH/);
+  assert.equal(isSupportedNshPlatform('win32', 'ia32'), false);
+  assert.equal(NSH_PLATFORMS.length, 5);
+  assert.equal(parseNshVersion(`nsh ${NSH_CRATE_VERSION} (${NSH_SHORT_REV})`), NSH_VERSION);
+  assert.equal(parseNshVersion(`nsh ${NSH_CRATE_VERSION} (0000000)`), `v${NSH_CRATE_VERSION}`);
 });
 
 test('every Desktop package platform builds through a native packaging script', () => {

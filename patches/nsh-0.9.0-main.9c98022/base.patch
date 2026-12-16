@@ -1,8 +1,9 @@
 diff --git a/src/text_view/view.rs b/src/text_view/view.rs
-index 3925402..197e5b1 100644
+index c027ac4..f09a87a 100644
 --- a/src/text_view/view.rs
 +++ b/src/text_view/view.rs
-@@ -182,4 +182,8 @@ pub struct TextViewMenuItem {
+@@ -196,6 +196,10 @@ pub struct TextViewMenuItem {
+     /// What it shows; a built-in item has its own.
      #[prop(skip_none)]
      pub label: Option<SharedString>,
 +    /// Restricts this item to links with one of these URI schemes.
@@ -10,16 +11,20 @@ index 3925402..197e5b1 100644
 +    #[prop(skip_none)]
 +    pub link_schemes: Option<Vec<SharedString>>,
  }
-
-@@ -197,4 +201,5 @@ impl TextViewMenuItem {
+ 
+ impl TextViewMenuItem {
+@@ -211,6 +215,7 @@ impl TextViewMenuItem {
+         Self {
              id: id.into(),
              label: None,
 +            link_schemes: None,
          }
      }
-@@ -206,7 +211,27 @@ impl TextViewMenuItem {
+ 
+@@ -220,9 +225,29 @@ impl TextViewMenuItem {
+         self
      }
-
+ 
 -    /// Whether it is one of the link's built-in items.
 -    fn of_link(&self) -> bool {
 -        self.id == Self::OPEN_LINK || self.id == Self::COPY_LINK
@@ -48,16 +53,19 @@ index 3925402..197e5b1 100644
 +        schemes.iter().any(|s| s.eq_ignore_ascii_case(scheme))
      }
  }
-@@ -2734,7 +2759,5 @@ fn press_link(
+ 
+@@ -3121,19 +3146,17 @@ fn has_link_url(url: &str) -> bool {
+     !url.trim().is_empty()
  }
-
+ 
 -/// What a right click shows of `items`: over the link to `url`, every
 -/// item; outside links, all but the link's. None when that is nothing, so
 -/// the platform's own menu shows.
 +/// None when no items apply, so the platform's own menu shows.
  fn context_menu(
      items: &[TextViewMenuItem],
-@@ -2743,8 +2766,8 @@ fn context_menu(
+     url: Option<SharedString>,
+     scope: Scope<TextViewEvent>,
      links: TextViewLinks,
  ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
 -    let items: Vec<TextViewMenuItem> = items
@@ -69,7 +77,9 @@ index 3925402..197e5b1 100644
 +        .map(|item| (item.id.clone(), item.label.clone()))
          .collect();
      if items.is_empty() {
-@@ -2754,6 +2777,6 @@ fn context_menu(
+         return None;
+@@ -3141,8 +3164,8 @@ fn context_menu(
+     Some(move |e: &ContextMenuEvent| {
          let menu = items
              .iter()
 -            .map(|item| {
@@ -78,23 +88,27 @@ index 3925402..197e5b1 100644
 +                let id = item_id.clone();
                  let url = url.clone();
                  let chosen = move || {
-@@ -2774,5 +2797,5 @@ fn context_menu(
+                     match (&*id, &url) {
+@@ -3161,13 +3184,13 @@ fn context_menu(
+                         },
                      ));
                  };
 -                let entry = match &*item.id {
 +                let entry = match item_id.as_ref() {
                      TextViewMenuItem::OPEN_LINK => MenuItem::new("Open Link"),
                      TextViewMenuItem::COPY_LINK => MenuItem::new("Copy Link"),
-@@ -2780,5 +2803,5 @@ fn context_menu(
+                     TextViewMenuItem::COPY => MenuItem::role(MenuRole::Copy),
                      other => MenuItem::new(other),
                  };
 -                let entry = match &item.label {
 +                let entry = match label {
                      Some(label) => entry.label(label.to_string()),
                      None => entry,
-@@ -3563,4 +3586,38 @@ mod tests {
+                 };
+@@ -4058,6 +4081,40 @@ mod tests {
+ 
      use super::*;
-
+ 
 +    #[test]
 +    fn context_menu_link_schemes() {
 +        let mut item = TextViewMenuItem::new("custom");
@@ -131,3 +145,4 @@ index 3925402..197e5b1 100644
 +
      #[test]
      fn streaming_table_retains_completed_cells_and_restores_column_floors() {
+         let cell =

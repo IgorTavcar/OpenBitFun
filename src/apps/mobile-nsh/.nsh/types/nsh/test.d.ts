@@ -20,6 +20,8 @@ export interface AccessibilityNode {
   expanded?: boolean | null;
   /** A toggle button's toggle state (`accessibilityState.pressed`): `"true"`, `"false"` or `"mixed"`; absent when it is unset. */
   pressed?: string | null;
+  /** The current item in its set: `"true"`, `"page"`, `"step"`, `"location"`, `"date"` or `"time"`. Absent when unset. */
+  current?: string | null;
   /** Its `accessibilityState.busy`: it is loading. */
   busy: boolean;
   /** Its `accessibilityValue.text`. */
@@ -113,6 +115,34 @@ export interface HostOptions {
 /** How hours are counted, as `Intl`'s `hourCycle` names it. */
 export type HourCycle = "h11" | "h12" | "h23" | "h24";
 
+/** A view's frame in the window's points (`app.layoutTree`). */
+export interface LayoutFrame {
+  /** Its left edge. */
+  x: number;
+  /** Its top edge. */
+  y: number;
+  /** Its width. */
+  width: number;
+  /** Its height. */
+  height: number;
+}
+
+/** A node of the layout tree (`app.layoutTree`). */
+export interface LayoutTreeNode {
+  /** Its view type: `view`, `text`, `image`, `scroll`, `input`, `stack`, `screen`, `modal`, `headerItem`, `inputAccessory`, `canvas`, `webView`, `native` or `video`. */
+  type: string;
+  /** Its `testID`, absent without one. */
+  testID?: string | null;
+  /** Its bounds, moved by the views and scroll offsets around it. */
+  frame: LayoutFrame;
+  /** It or a view around it is hidden (`visibility: hidden`). */
+  hidden: boolean;
+  /** A view around it that clips (`overflow: hidden` or a scroll view) cuts part or all of it off. */
+  clipped: boolean;
+  /** The views inside it, in tree order. */
+  children: (LayoutTreeNode)[];
+}
+
 /** Whether the app is in use (`lifecycle()`). */
 export type Lifecycle = "active" | "inactive" | "background";
 
@@ -145,6 +175,14 @@ export interface MenuEntry {
   checked?: boolean | null;
 }
 
+/** A registered native component a view hosts (`app.nativeProps`): its name and the props the app set last. */
+export interface NativeComponent {
+  /** The name it was registered by (`com.example.map`). */
+  name: string;
+  /** Its props, by name, as JSON. */
+  props: unknown;
+}
+
 /** The kind of link the device's default route takes (`network().kind`). */
 export type NetworkKind = "unknown" | "none" | "wifi" | "cellular" | "wired" | "other";
 
@@ -174,6 +212,8 @@ export interface OpenOptions {
   safeArea?: SafeArea | null;
   /** The regions the device reserves (`reservedRegions()`), each a `kind` and its `bounds` in points: a fold to lay out around (none). Headless only: on a device the system reports its own, so with `--target` giving it rejects with `ERR_NSH_TEST_UNSUPPORTED`. */
   reservedRegions?: (ReservedRegion)[] | null;
+  /** The height of the software keyboard over the viewport in points (0: none), as a phone shows it while an input has the focus (`keyboardFrame().height`, `env(keyboard-inset-height)`, the overlays that stay clear of it). With a positive height, `type`, `clear` and `submit` preserve `inputModality()`. Headless only: the keyboard is the system's own, so with `--target` giving it rejects with `ERR_NSH_TEST_UNSUPPORTED`. */
+  keyboardHeight?: number | null;
   /** The text on the clipboard at the start (none). */
   clipboard?: string | null;
   /** The system's appearance (`"light"`). */
@@ -184,6 +224,10 @@ export interface OpenOptions {
   localeSettings?: LocaleSettingsOptions | null;
   /** The user asked for less motion (false). */
   reducedMotion?: boolean | null;
+  /** The user's text size relative to the default (`fontScale()`, 1): on a desktop the system's text size setting no longer changes the test's layout or screenshots. */
+  fontScale?: number | null;
+  /** The embedding app's interface zoom (1, from 0.5 to 3): the app is drawn that many times as large and lays out in a window that many times smaller, as under an embedding app's `set_ui_scale`. */
+  uiScale?: number | null;
   /** The platform the app believes it runs on headless (`"ios"`; a desktop's: `"macos"`, `"windows"`, `"linux"`, `"web"`). With `--target`, the app runs on the target's platform: a desktop's runs on any desktop and the web, always as a desktop (on the web the page starts in the desktop idiom at any width, `platform.os` staying `"web"`; without a `platform`, or with `"web"`, the page measures its idiom as a browser does), `"ios"` and `"android"` on their own, and another rejects with `ERR_NSH_TEST_UNSUPPORTED`. */
   platform?: Platform | null;
   /** A manual clock for the app (none: the system's): its time moves only as the test moves it (`app.clock`), steps finish native animations at once (one looping forever moves with the clock instead), and `app.wait`, `app.waitFor` and `app.waitUntil` move it. */
@@ -216,6 +260,8 @@ export interface PickFile {
   type?: string | null;
   /** Its bytes. */
   data: Uint8Array;
+  /** Its path in the folder picked, from the folder's own name (`"skills/review/SKILL.md"`: `Picker.pickFolder`); none: `""`. */
+  relativePath?: string | null;
 }
 
 /** A group of file types a pick offers, as a test reads it. */
@@ -226,11 +272,11 @@ export interface PickFilter {
   extensions: (string)[];
 }
 
-/** A pick the app asked for (`Picker.pickImages`, `Picker.pickFiles`), as a test reads it. */
+/** A pick the app asked for (`Picker.pickImages`, `Picker.pickFiles`, `Picker.pickFolder`), as a test reads it. */
 export interface PickRequest {
-  /** What was asked for: `"images"` or `"files"`. */
+  /** What was asked for: `"images"`, `"files"` or `"folder"` (one folder, whose files the handler gives with their `relativePath`). */
   kind: string;
-  /** The user may pick several. */
+  /** The user may pick several (a folder: one). */
   multiple: boolean;
   /** At most this many. */
   limit: number;
@@ -242,17 +288,22 @@ export interface PickRequest {
   format: string;
   /** The file types offered (`pickFiles`); empty: any. */
   filters: (PickFilter)[];
-  /** The largest file read, in bytes (`pickFiles`' `maxSize`, at most 512 MiB); `null` for images. A larger file the handler gives answers with its name and size only. */
+  /** The largest file read, in bytes (`pickFiles`' and `pickFolder`'s `maxSize`, at most 512 MiB); `null` for images. A larger file the handler gives answers with its name and size only. */
   maxSize?: number | null;
 }
 
 /** The platform a headless app is opened as. */
 export type Platform = "ios" | "android" | "macos" | "windows" | "linux" | "web";
 
+/** The mouse button of a press (`PressOptions::button`). The secondary button is `rightClick`'s. */
+export type PressButton = "primary" | "middle" | "back" | "forward";
+
 /** Where a press lands (`App::press`), in points from the view's top left corner. */
 export interface PressOptions {
   /** The point in the view the press lands on; its middle when omitted. */
   position?: Point | null;
+  /** The mouse button that presses: `"primary"` when omitted. */
+  button?: PressButton | null;
 }
 
 /** A part of the surface the device reserves (TS: `ReservedRegion`): what UIKit calls a reserved region (`UIView.ReservedRegion`), Jetpack WindowManager a display feature. */
@@ -265,6 +316,22 @@ export interface ReservedRegion {
 
 /** What a reserved region asks of the content in it (TS: `ReservedRegion["kind"]`). */
 export type ReservedRegionKind = "occlusion" | "division";
+
+/** One resolved shadow layer as `app.viewStyle` reports it. */
+export interface ResolvedBoxShadow {
+  /** Horizontal offset in points. */
+  x: number;
+  /** Vertical offset in points. */
+  y: number;
+  /** Blur radius in points. */
+  blur: number;
+  /** Spread in points. */
+  spread: number;
+  /** Resolved color as `#rrggbbaa`. */
+  color: string;
+  /** Whether it is drawn inside the box. */
+  inset: boolean;
+}
 
 /** Safe area insets in points. */
 export interface SafeArea {
@@ -374,7 +441,7 @@ export interface ViewLayout {
   clipped: boolean;
 }
 
-/** The style of a view as the app set it (`app.viewStyle`). Colors are `#rrggbbaa`. The values are those the app set last: while an animation runs, its end value. A background the platform draws itself (a native control's) is not here; check it with a screenshot. */
+/** The style of a view as the app set it (`app.viewStyle`). Colors are `#rrggbbaa`; corner radii, borders and shadows are listed only when the view has some. The values are those the app set last: while an animation runs, its end value. A background the platform draws itself (a native control's) is not here; check it with a screenshot. */
 export interface ViewStyle {
   /** Its `backgroundColor`, absent when transparent. */
   backgroundColor?: string | null;
@@ -382,6 +449,14 @@ export interface ViewStyle {
   opacity: number;
   /** The opacity it shows with: its own times every view's around it. */
   effectiveOpacity: number;
+  /** The radius of each corner in points: top left, top right, bottom right, bottom left. Absent when every corner is square. */
+  cornerRadii?: (number)[] | null;
+  /** The width of each border in points: top, right, bottom, left. Absent without a border. */
+  borderWidths?: (number)[] | null;
+  /** The color of each border, `#rrggbbaa`: top, right, bottom, left. Absent without a border. */
+  borderColors?: (string)[] | null;
+  /** The resolved layers of `boxShadow`, in CSS order. Absent when empty. */
+  boxShadow?: (ResolvedBoxShadow)[] | null;
 }
 
 /** How a wait waits. */
@@ -394,6 +469,14 @@ export interface WaitOptions {
 
 /** What `WaitOptions` waits for. */
 export type WaitState = "shown" | "gone";
+
+/** How far a mouse wheel turns (`App::wheel`), in points, with DOM's signs: positive `y` moves the content up (`deltaY`), positive `x` left. */
+export interface WheelBy {
+  /** Horizontal turn (`deltaX`). */
+  x?: number;
+  /** Vertical turn (`deltaY`). */
+  y?: number;
+}
 
 /** A window's mode (TS `WindowMode`). Minimized is apart from it: a maximized window that is minimized comes back maximized. */
 export type WindowMode = "normal" | "maximized" | "fullScreen";
@@ -474,7 +557,7 @@ export declare function beforeEach(body: () => void, timeout?: number | null): v
 /** Runs `body` after each test of the block it is declared in, the inner blocks' first, whether the test passed or not. */
 export declare function afterEach(body: () => void, timeout?: number | null): void;
 
-/** Starts the app whose entry is `entry` (relative to the test file) on a phone-sized headless engine of its own, with what `options` set up, and resolves once it rendered and is quiet. Its requests fail unless `options.network` lists them; its storage starts with `options.storage`. With `nsh test --target`, an option the target's platform cannot honor rejects (`ERR_NSH_TEST_UNSUPPORTED`, naming it): `width` and `height` on iOS and Android, a `platform` the target is not (a phone's on a desktop, a desktop's on a phone, the other phone), `host.handlers`, `modules`, `url`. */
+/** Starts the app whose entry is `entry` (relative to the test file) on a phone-sized headless engine of its own, with what `options` set up, and resolves once it rendered and is quiet. Its requests fail unless `options.network` lists them; its storage starts with `options.storage`. With `nsh test --target`, an option the target's platform cannot honor rejects (`ERR_NSH_TEST_UNSUPPORTED`, naming it): `width` and `height` on iOS and Android, a `platform` the target is not (a phone's on a desktop, a desktop's on a phone, the other phone), `host.handlers`, `modules`, `url`, `reservedRegions`, `keyboardHeight`. */
 export declare function open(entry: string, options?: OpenOptions | null): Promise<App>;
 
 /** What to expect of `value`, compared as Jest compares values (as JS made them: `toBe` by `Object.is`, `toEqual` member by member): `expect(app.texts()).toContain("Saved")`. Given a function, what it throws: `expect(() => parse("x")).toThrow("not a number")`; given a promise (or a function returning one), with `rejects` and `resolves` what it settles to: `await expect(app.press("Pay")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" })`. */
@@ -484,7 +567,7 @@ export declare function expect(value: unknown): Expectation;
 export declare class App {
   /** Made by the class's members only. */
   private constructor();
-  /** Presses what `selector` names (or the nearest view around it that hears presses, as a tap on a button's text does), at `options.position` in it when given: points from its top left corner, so a press can land on a part another view does not cover (a sheet's backdrop around its panel). On iOS, a header button of `ios.headerLeftItems` / `ios.headerRightItems` is pressed too, by `id:<key>` or its label: it presses it, or opens its menu. */
+  /** Presses what `selector` names (or the nearest view around it that hears presses, as a tap on a button's text does), at `options.position` in it when given: points from its top left corner, so a press can land on a part another view does not cover (a sheet's backdrop around its panel). On iOS, a header button of `ios.headerLeftItems` / `ios.headerRightItems` is pressed too, by `id:<key>` or its label: it presses it, or opens its menu. `options.button` presses with the mouse's middle, back or forward button instead: the view and those around it listening hear `onMouseUp` with that `button`, followed by `onAuxClick` unless back navigation consumed `"back"`, and no `onPress` (the back button goes back too, as in browsers). Desktops and the web, headless only for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`). */
   press(selector: string, options?: PressOptions | null): Promise<void>;
   /** Types `text` at the end of the input `selector` names (or the first input in it; `text:` matches an input's text or placeholder too), key by key; a line break in a single line is the return key. */
   type(selector: string, text: string): Promise<void>;
@@ -492,19 +575,21 @@ export declare class App {
   submit(selector: string): Promise<void>;
   /** Drags the scroll view `selector` names (or the one around it, or the first in it) by `distance` points along its axis (negative: back), within its content. */
   scroll(selector: string, distance: number): Promise<void>;
-  /** Drags what `selector` names: a finger lands on its middle, rests for `options.hold` milliseconds (100 by default), moves by `by` points, 10 per display frame, and lifts. On a desktop or the web it is the mouse, its button down. A pan moves with it (`onPanStart`, `onPanEnd`), the views listening to touches hear them (`pointerType` `"touch"`, or `"mouse"`), a scroll view scrolls with a finger (pulled past its top, it refreshes) but not with the mouse, and the press is cancelled. */
-  drag(selector: string, by: DragBy, options?: DragOptions | null): Promise<void>;
+  /** Turns a mouse wheel over the middle of what `selector` names by `by` points (positive `y`: content moves up, as DOM's `deltaY`). The nearest view there listening hears `onWheel`, with the modifier keys `keyboard.down` holds (Ctrl-wheel zoom); otherwise the scroll view the platform's rule picks moves. Headless only for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`). */
+  wheel(selector: string, by: WheelBy): Promise<void>;
+  /** Drags what `selector` names: a finger lands on its middle, rests for `options.hold` milliseconds (100 by default), moves by `by` points, 10 per display frame, and lifts. On a desktop or the web it is the mouse, its button down. A pan moves with it (`onPanStart`, `onPanEnd`), the views listening to touches hear them (`pointerType` `"touch"`, or `"mouse"`), a scroll view scrolls with a finger (pulled past its top, it refreshes) but not with the mouse, and the press is cancelled. `by` may be a selector instead: the drag ends on the middle of what it names (a drop on a destination). */
+  drag(selector: string, by: DragBy | string, options?: DragOptions | null): Promise<void>;
   /** Drags as `drag` does but keeps the finger down, so the test can look at the screen mid-drag (a drag preview, a drop line); `drop()` lifts it. Headless, Linux and iOS; other native agents reject this step. */
-  dragAndHold(selector: string, by: DragBy, options?: DragOptions | null): Promise<void>;
+  dragAndHold(selector: string, by: DragBy | string, options?: DragOptions | null): Promise<void>;
   /** Drops local files (`file:` URLs, as a file manager drags them) or web links (`http:`, `https:`, as a browser drags them) on the middle of what `selector` names: it, or the nearest view around it listening, hears `onFileDrop`, the links in its `links`; any other URL rejects. Desktops, headless, on Linux and on macOS for now. */
   dropFiles(selector: string, uris: (string)[]): Promise<void>;
   /** Lifts the finger `dragAndHold` left down, where it is, at rest as a finger held still: the time the steps between let pass (a `wait`) passed for it, so its touch's `timestamp` comes that much after its last move, and the gesture ends with no speed. */
   drop(): Promise<void>;
   /** Several fingers at once, as W3C WebDriver's Actions drive touch pointers: each pointer is a finger with an action per tick, and a tick runs the n-th action of every finger, then a display frame (or its longest `pause`) passes. The views listening to touches hear them (`onTouch*`, the responder's `onResponder*`, `PanResponder`), `pointerType` `"touch"`, with each finger's `id` as its `identifier`. Fingers stay down across steps until they lift or are cancelled, and the time between steps (a `wait`) passes for them: their touches' `timestamp` counts it. Native presses, pans and scroll views do not take these touches (`press` and `drag` drive those). Headless only for now. */
   touch(pointers: (TouchPointer)[]): Promise<void>;
-  /** The mouse's secondary button over the middle of what `selector` names: it, or the nearest view around it listening, hears `onContextMenu`, whose handler shows a menu (`Menu.popup`: read it with `menu()`). Desktops and the web only: a phone has no mouse. */
+  /** The mouse's secondary button over the middle of what `selector` names: it, or the nearest view around it listening, hears `onContextMenu`, whose handler shows a menu (`Menu.popup`: read it with `menu()`), followed by `onMouseUp` (`"right"`) and, when unconsumed by `onContextMenu`, `onAuxClick`. Desktops and the web only: a phone has no mouse. */
   rightClick(selector: string): Promise<void>;
-  /** An input method composes `text` in the input `selector` names (or the first input in it), as a user typing pinyin or kana sees it: the input takes the focus and `text` shows marked at the caret, in place of what it composed, without changing its value (`onCompositionChange`); the input is laid out with it. An empty `text` ends the composition with nothing committed: end it so before the next step on the input. Headless, on macOS, iOS and Android for now. */
+  /** An input method composes `text` in the input `selector` names (or the first input in it), as a user typing pinyin or kana sees it: the input takes the focus and `text` shows marked at the caret, in place of what it composed, without changing its value (`onCompositionChange`); the input is laid out with it. An empty `text` ends the composition with nothing committed: end it so before the next step on the input. Headless, on macOS, Windows, iOS and Android for now. */
   compose(selector: string, text: string): Promise<void>;
   /** Pastes `content` into the input `selector` names (or the first input in it), as the user's paste does with it on the clipboard: the input takes the focus and hears `onPaste` (`files` are paths whose bytes it gets as `File`s), then its text goes in as `pasteBehavior` says. The machine's clipboard stays as it was. */
   paste(selector: string, content: PasteContent): Promise<void>;
@@ -536,11 +621,15 @@ export declare class App {
   value(selector: string): string | null;
   /** The style of the characters `selector` names, from the first character. `id:<testID>` names a nested text. `text:<text>` names where the text reads it. The parts before the last name the views to look in (`id:note >> text:here`). Headless tests read this style; an empty span reports an error because it has no first character. */
   spanStyle(selector: string): SpanStyle;
-  /** The style of the view `selector` names: `backgroundColor` (absent when transparent), its own `opacity` and `effectiveOpacity` (times every view's around it); `null` when none matches. The values are those the app set last, an animation's end value while it runs. */
+  /** The style of the view `selector` names: `backgroundColor` (absent when transparent), its own `opacity` and `effectiveOpacity` (times every view's around it), borders, corner radii and resolved `boxShadow` layers; `null` when none matches. The values are those the app set last, an animation's end value while it runs. */
   viewStyle(selector: string): ViewStyle | null;
+  /** The registered native component the view `selector` names hosts (`native()`): its `name` and the `props` the app set last, which a headless run keeps in place of the platform's view; `null` when none matches. Rejects when the view hosts no native component. Headless runs only. */
+  nativeProps(selector: string): NativeComponent | null;
   /** Where layout placed the view `selector` names, in the root's points: `x`, `y`, `width`, `height`, whether it is `hidden`, and whether a view around it that clips cuts it (`clipped`); `null` when none is on screen. */
   layout(selector: string): ViewLayout | null;
-  /** The accessibility tree as assistive technologies read it: the views on screen with a role or a label, each with `role`, `label`, `disabled`, `selected`, `checked`, `expanded`, `pressed`, `level`, `description` and the nodes inside it (`children`). With a selector, from the view it names (`null` when none is on screen); without, from a root that has no role. */
+  /** The views on screen as a tree, for layout checks: each node has its `type`, `testID` (absent without one), `frame` in the window's points, `hidden`, `clipped` and the nodes inside it (`children`). Styles are not here: read them with `viewStyle` and `spanStyle`. Headless runs only. */
+  layoutTree(): (LayoutTreeNode)[];
+  /** The accessibility tree as assistive technologies read it: the views on screen with a role or a label, each with `role`, `label`, `disabled`, `selected`, `checked`, `expanded`, `pressed`, `current`, `level`, `description` and the nodes inside it (`children`). With a selector, from the view it names (`null` when none is on screen); without, from a root that has no role. */
   accessibility(selector?: string | null): AccessibilityNode | null;
   /** What the app's storage holds now. */
   storage(): Record<string, string>;
@@ -550,12 +639,14 @@ export declare class App {
   forward(): Promise<void>;
   /** Answers the dialogs the app shows from now on (`AlertDialog.show`, action sheets): `handler` returns the text of the button to press, or `null` to close it without one. Without a handler, a dialog's cancel button is pressed, else it is closed when it can be, else the step that showed it rejects. */
   onDialog(handler: (dialog: Dialog) => string | null): void;
-  /** Answers the picks the app asks for from now on (`Picker.pickImages`, `Picker.pickFiles`; the request's `kind` says which): `handler` gets what the pick asks and returns the files the user picks, given as they are (no scaling or conversion), or `null` to cancel. Without a handler, every pick is cancelled. Headless runs only: a real platform shows its picker. */
+  /** Answers the picks the app asks for from now on (`Picker.pickImages`, `Picker.pickFiles`, `Picker.pickFolder`; the request's `kind` says which): `handler` gets what the pick asks and returns the files the user picks, given as they are (no scaling or conversion), or `null` to cancel. Without a handler, every pick is cancelled. Headless runs only: a real platform shows its picker. */
   onPick(handler: (pick: PickRequest) => (PickFile)[] | null): void;
   /** The picks the app asked for, in order. */
   picks(): (PickRequest)[];
   /** Calls `method` of the fake named `name` with `args`: the stand-in a native module the app turns on gives headless runs in place of a device (`"nsh-extra/speech"`: the recognizer the test speaks into; its methods are documented with the module). Resolves with its answer once the app is quiet. Rejects when no module of the app gives that fake, or the fake refuses the call. Headless runs only. */
   fake(name: string, method: string, args?: (unknown)[] | null): Promise<unknown>;
+  /** The registered native component the view `selector` names emits its event `name` with `data`, as its platform view does (`onNativeEvent`), and resolves once the app is quiet. Rejects when the view hosts no native component or nothing listens to it. Headless runs only. */
+  nativeEvent(selector: string, name: string, data?: unknown | null): Promise<void>;
   /** The work the app's core did since the app opened, every step taken so far included: ops applied, commits and their mount items, views laid out and texts measured anew. They depend on the app and the steps alone, so a test holds a change to them, where a timing would vary with the machine: `const before = app.workCounts(); await app.press("id:more");` `expect(app.workCounts().textMeasures - before.textMeasures).toBe(1)`. Headless runs only. */
   workCounts(): WorkCounts;
   /** What the app asked of the speaker (`Sound`, `AudioPlayer`), in order. Headless apps play sound: sounds decode as WAV (their length from the header; anything else fails with `decode`), players play a minute of their source at once and end when `endAudio` says. Headless runs only. */
@@ -608,6 +699,8 @@ export declare class App {
   setLocaleSettings(settings: LocaleSettingsOptions): Promise<void>;
   /** Makes `regions` the ones the device reserves (`[]`: none), as the system reports when a display folds or unfolds: each a `kind` and its `bounds` in points, as `open`'s `reservedRegions`; the ones before are replaced, and `reservedRegions()` follows. Headless only. */
   setReservedRegions(regions: (ReservedRegion)[]): Promise<void>;
+  /** Makes the software keyboard over the viewport `height` points tall, or puts it away with `0`, as a phone does while an input takes the focus: `keyboardFrame()`, `env(keyboard-inset-height)` and the overlays that stay clear of it follow. As with `keyboardHeight`, a positive height makes text steps use the software keyboard while `keyboard.press` still sends hardware keys. Headless only: on a device the keyboard is the system's own. Rejects a negative or a non-finite height. */
+  setKeyboardHeight(height: number): Promise<void>;
   /** The text on the clipboard now, `null` when it holds none. */
   clipboard(): string | null;
   /** The item on the clipboard now, `{ text, html? }` (`Clipboard.write`; text alone has no `html`), `null` when it holds none. Headless tests only. */

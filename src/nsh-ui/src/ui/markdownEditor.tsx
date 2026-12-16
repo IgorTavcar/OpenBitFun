@@ -1736,7 +1736,12 @@ function VisualEditorBody(props: { owner: MarkdownDocumentEditorProps }) {
   effect(() => {
     const text = owner.text;
     untracked(() => {
-      if (text === lastEmitted) return;
+      // A caller such as plan.withBody may restore CRLF line endings when
+      // echoing our edit back; avoid resetting RichEditor content and caret.
+      if (text === lastEmitted || text.replace(/\r\n/g, "\n") === lastEmitted.replace(/\r\n/g, "\n")) {
+        lastEmitted = text;
+        return;
+      }
       baseline = text;
       baselineSplit = splitFrontmatter(text);
       normalizedBaselineBody = null;
@@ -1871,9 +1876,11 @@ function VisualEditorBody(props: { owner: MarkdownDocumentEditorProps }) {
 
   const showBubble = () => hasSelection() || Boolean(activeLinkHref());
   const bubbleFade = createPopupFade(showBubble, MOTION_DURATION.popover);
-  const bubbleContent = computed<{ selection: boolean; link: boolean; ask: boolean }>(previous => showBubble()
-    ? { selection: hasSelection(), link: Boolean(activeLinkHref()), ask: Boolean(aiKey && hasSelection() && !aiOpen()) }
-    : previous ?? { selection: false, link: false, ask: false });
+  const bubbleContent = computed<{ selection: boolean; link: boolean; ask: boolean }>(
+    (previous: { selection: boolean; link: boolean; ask: boolean } | undefined) => showBubble()
+      ? { selection: hasSelection(), link: Boolean(activeLinkHref()), ask: Boolean(aiKey && hasSelection() && !aiOpen()) }
+      : previous ?? { selection: false, link: false, ask: false },
+  );
 
   return (
     <View onLayout={event => width.set(event.bounds.size.width)} style={{ flex: 1, minHeight: 0, minWidth: 0, flexDirection: "column" }}>

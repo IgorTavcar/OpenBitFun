@@ -10497,7 +10497,7 @@ function MentionPopoverSurface(props: { placement: Placement }) {
   // Closing clears the store immediately. Keep the outgoing result view
   // intact until its fade ends, instead of flashing the narrower source menu.
   function whileOpen<T>(read: () => T) {
-    return computed<T>(previous => open() || previous === undefined ? read() : previous);
+    return computed<T>((previous: T | undefined) => open() || previous === undefined ? read() : previous);
   }
   const inline = whileOpen(mentionInline);
   const source = whileOpen(mentionResultSource);
@@ -12185,7 +12185,7 @@ function ModelPickerSurface(props: {
     return resolved.groups ? "ready" : "unavailable";
   });
   const showDeviceHeaders = computed(() => shouldShowModelDeviceHeaders(catalog()));
-  const search = computed<string>(previous => open() ? modelPickerSearch() : previous ?? "");
+  const search = computed<string>((previous: string | undefined) => open() ? modelPickerSearch() : previous ?? "");
   const providers = computed(() => modelPickerProviders(catalog()));
   const activeProvider = computed(() => providers().find(item => item.id === props.provider));
   const visible = computed(() => {

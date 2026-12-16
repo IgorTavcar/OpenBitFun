@@ -1,0 +1,32 @@
+diff --git a/src/app.rs b/src/app.rs
+index ba7a660..a9e24bf 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -684,10 +684,12 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
+     }
+     // The run has ended (or the UI thread panicked, dropping `done`): the
+     // process ends with the UI thread still waiting, as the doc above says.
+-    let succeeded = ended
+-        .recv()
+-        .is_ok_and(|code| code == std::process::ExitCode::SUCCESS);
+-    std::process::exit(if succeeded { 0 } else { 1 })
++    let code = match ended.recv() {
++        Ok(code) if code == std::process::ExitCode::SUCCESS => 0,
++        Ok(code) if code == std::process::ExitCode::from(75) => 75,
++        _ => 1,
++    };
++    std::process::exit(code)
+ }
+ 
+ /// Whether the app was started with
+@@ -890,6 +892,10 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
+     nsh_core::restart::run_at_exit();
+     if RESTART.take() {
+         if dev_host {
++            if std::env::var_os("OPENBITFUN_NSH_DEV_SERVER").is_some() {
++                // The desktop:dev launcher owns the dev server and relaunches the runner.
++                return std::process::ExitCode::from(75);
++            }
+             // `nsh run` ends with its host and stops the dev server: a host
+             // started again would be cut off from both, so it only quits.
+             log::warn!("a development host quits on restart; restarting runs in a packaged app");

@@ -178,7 +178,7 @@ function cronPresets(): ReadonlyArray<{ label: string; expr: string }> {
   ];
 }
 
-const filterTabOptions = computed<ReadonlyArray<SegmentedTabOption<RoutineFilter>>>(() => [
+const filterTabOptions = computed<ReadonlyArray<SegmentedTabOption<RoutineFilter>>>((): ReadonlyArray<SegmentedTabOption<RoutineFilter>> => [
   { value: "all", label: tr("common.all"), accessibilityLabel: "routines-filter-all" },
   { value: "active", label: tr("common.enabled"), accessibilityLabel: "routines-filter-active" },
   { value: "paused", label: tr("common.paused"), accessibilityLabel: "routines-filter-paused" },

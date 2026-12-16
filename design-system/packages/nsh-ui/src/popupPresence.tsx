@@ -34,7 +34,7 @@ export function PopupPresence<T>(props: PopupPresenceProps<T>) {
     props.exitDuration ?? (() => props.compact ? 220 : MOTION_DURATION.menuOut),
   );
   const state = { fade, open };
-  const value = computed<T | undefined>(previous => open() ? props.when : fade.present() ? previous : undefined);
+  const value = computed<T | undefined>((previous: T | undefined) => open() ? props.when : fade.present() ? previous : undefined);
   return (
     <PopupContext.Provider value={state}>
       <If when={value()}>
@@ -52,7 +52,7 @@ export function PopupPresence<T>(props: PopupPresenceProps<T>) {
 export function PopupOverlay(props: OverlayProps) {
   const popup = PopupContext()!;
   const [surface, rest] = split(props, ["anchor", "style", "onCancel", "onPressOutside", "onPosition", "children"]);
-  const anchor = computed<OverlayProps["anchor"]>(previous => popup.open() ? surface.anchor : previous);
+  const anchor = computed<OverlayProps["anchor"]>((previous: OverlayProps["anchor"] | undefined) => popup.open() ? surface.anchor : previous);
   return (
     <Overlay {...rest} anchor={anchor()}
       accessibilityElementsHidden={!popup.open()}

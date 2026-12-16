@@ -144,6 +144,8 @@ jobs:
           sudo apt-get update
           # Jammy runners may have conflicting LLVM libunwind development files.
           sudo apt-get install -y --no-install-recommends \
+            clang \
+            llvm \
             libunwind-dev \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
@@ -156,10 +158,24 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev
 
+      - name: Restore NSH web runtime cache
+        id: nsh-web-runtime
+        uses: actions/cache@v5
+        with:
+          path: |
+            target/nsh-runtime
+            ~/.nsh
+          key: nsh-web-runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/install-nsh.mjs', 'scripts/nsh-motion-runtime.mjs', 'patches/**') }}
+
+      - name: Install LLVM tools for macOS NSH browser runtime
+        if: runner.os == 'macOS' && steps.nsh-web-runtime.outputs.cache-hit != 'true'
+        shell: bash
+        run: brew install llvm
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform.target }}
+          targets: ${{ matrix.platform.target }},wasm32-unknown-unknown
 
       - name: Cache Rust build
         uses: swatinem/rust-cache@v2
