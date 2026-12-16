@@ -108,12 +108,11 @@ impl ExecutionEngine {
             &model_config.format,
             supports_images,
         );
-        let context_window = request_budget_with_override(
+        let budget = request_budget_with_override(
             &model_config,
             pool_budget,
             session.config.context_window_override,
-        )
-        .context_window;
+        );
         let policy = registry
             .get_agent_tool_policy(&session.agent_type, workspace.workspace_id.as_deref())
             .await;
@@ -244,7 +243,7 @@ impl ExecutionEngine {
             &messages,
             &reminders,
             tools,
-            context_window,
+            budget,
             &inputs.turn_id,
             supports_images,
             options.include_contents,
@@ -257,7 +256,7 @@ impl ExecutionEngine {
         messages: &[Message],
         reminders: &PrependedPromptReminders,
         tools: Option<&[ToolDefinition]>,
-        context_window: usize,
+        budget: CompressionTriggerBudget,
         turn_id: &str,
         supports_images: bool,
         include_contents: bool,
@@ -267,7 +266,7 @@ impl ExecutionEngine {
             messages,
             reminders,
             tools,
-            context_window,
+            budget,
             turn_id,
             supports_images,
         );
@@ -306,7 +305,7 @@ mod tests {
             &[system.clone(), old],
             &reminders,
             None,
-            128_000,
+            CompressionTriggerBudget::for_model(128_000, 32_000),
             "turn-1",
             false,
             true,
@@ -319,7 +318,7 @@ mod tests {
             &[system, summary],
             &reminders,
             None,
-            128_000,
+            CompressionTriggerBudget::for_model(128_000, 32_000),
             "turn-1",
             false,
             true,
@@ -342,7 +341,7 @@ mod tests {
             std::slice::from_ref(&rules),
             &reminders,
             None,
-            128_000,
+            CompressionTriggerBudget::for_model(128_000, 32_000),
             "turn-1",
             false,
             false,
@@ -354,7 +353,7 @@ mod tests {
             &[rules.clone()],
             &reminders,
             None,
-            128_000,
+            CompressionTriggerBudget::for_model(128_000, 32_000),
             "turn-1",
             false,
             true,

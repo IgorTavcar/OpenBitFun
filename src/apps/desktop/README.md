@@ -932,7 +932,10 @@ their enabled vision models when admitting new attachments, so fallback models
 can accept the same batch. Each model request keeps the newest image-bearing
 messages within that limit and includes an omission notice for pixels left out. The Agent can
 read omitted files again in smaller batches; the original conversation is retained.
-Plain text continuation also applies the limit, including to old tool-image history.
+After the model answers, later requests keep the tool results and available
+image paths so the Agent can reopen a screenshot when needed. Earlier user
+uploads can also become references when the context fills up, even with
+automatic compression off. These changes leave saved attachments intact.
 Each selected model or fallback channel uses its own limit at the executing host;
 older hosts must be upgraded to enforce this optional setting.
 

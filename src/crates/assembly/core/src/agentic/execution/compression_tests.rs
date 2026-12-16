@@ -192,7 +192,10 @@ async fn compression_summary_projects_images_using_the_full_conversation() {
     ]
     .map(|message| message.with_turn_id("turn".into()));
     let observed_answer_tokens = messages[3].estimate_tokens_with_reasoning(true);
-    for (history, recent_tokens) in [(&messages[..], observed_answer_tokens), (&messages[..3], 0)] {
+    for (history, recent_tokens, pending) in [
+        (&messages[..], observed_answer_tokens, false),
+        (&messages[..3], 0, true),
+    ] {
         let server = RetryTestServer::new(vec![retry_test_success()]);
         let job = CompressionJob::new(
             engine.context_compressor.clone(),
@@ -220,8 +223,9 @@ async fn compression_summary_projects_images_using_the_full_conversation() {
         let requests = server.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         let wire = requests[0]["messages"].to_string();
-        assert!(wire.contains(&url));
-        assert!(!wire.contains("Earlier image pixels omitted"));
+        assert_eq!(wire.contains(&url), pending);
+        assert_eq!(wire.contains("Earlier image pixels omitted"), !pending);
+        assert!(wire.contains("screenshot.png"));
     }
 
     let tail_tokens = messages[1..]

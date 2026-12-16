@@ -9,7 +9,7 @@
 //! turn the turn's cached prefix into a full miss. A failed attempt retries once
 //! with the same request. Both attempts share the timeout and cancellation scope.
 
-use super::execution_engine::ExecutionEngine;
+use super::execution_engine::{ExecutionEngine, ImageHistory};
 use super::model_exchange_trace::{
     prepare_model_exchange_trace_for_workspace, ModelExchangeTraceOperation,
 };
@@ -47,6 +47,7 @@ pub(super) struct PromptSuggestionRequest {
     pub workspace: Option<WorkspaceBinding>,
     pub workspace_services: Option<WorkspaceServices>,
     pub attach_images: bool,
+    pub omit_replayed_uploads: bool,
 }
 
 fn suggestion_request_context(context: &ModelRequestContext) -> ModelRequestContext {
@@ -82,12 +83,12 @@ pub(super) async fn build_prompt_suggestion_messages(
         request.workspace_services.clone(),
     );
     image_context.session_id = Some(request.session_id.clone());
-    let mut ai_messages = ExecutionEngine::build_ai_message_prefix_for_send(
+    let (mut ai_messages, _) = ExecutionEngine::build_ai_message_prefix_for_send(
         &request.messages,
         &request.ai_client.config.format,
         image_context,
         &request.turn_id,
-        Message::image_turn_start(&request.messages, &request.turn_id),
+        ImageHistory::for_turn(&request.messages, request.omit_replayed_uploads),
         request.attach_images,
         true, // A suggestion cannot run a tool to reopen a missing snapshot.
         &reminders,
@@ -632,6 +633,7 @@ mod tests {
             workspace: None,
             workspace_services: None,
             attach_images: false,
+            omit_replayed_uploads: false,
         }
     }
 
@@ -811,6 +813,7 @@ mod tests {
             workspace: None,
             workspace_services: None,
             attach_images: false,
+            omit_replayed_uploads: false,
         };
         let suggestion_messages = build_prompt_suggestion_messages(&request)
             .await
