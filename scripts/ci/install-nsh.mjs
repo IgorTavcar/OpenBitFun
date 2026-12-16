@@ -398,6 +398,22 @@ function executableWorks(tool, args = ['--version'], env = process.env) {
   return res.status === 0;
 }
 
+function ensureRustupLlvmTools(env = process.env) {
+  const probe = spawnSync('rustup', ['--version'], {
+    env,
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+  if (probe.status !== 0) return false;
+  console.log('[install-nsh] Adding rustup component llvm-tools');
+  const added = spawnSync('rustup', ['component', 'add', 'llvm-tools'], {
+    env,
+    windowsHide: true,
+    stdio: 'inherit',
+  });
+  return added.status === 0;
+}
+
 /**
  * Resolves a C compiler capable of targeting `wasm32-unknown-unknown` and a
  * matching `llvm-ar` archiver for building `nsh-platform-web` (`zstd-sys`).
@@ -440,6 +456,13 @@ export function findWasm32Toolchain(env = process.env, platform = process.platfo
     if (existsSync(sibling)) arCandidates.push(sibling);
   }
   arCandidates.push(arName);
+  if (platform === 'darwin') {
+    arCandidates.push('/opt/homebrew/opt/llvm/bin/llvm-ar', '/usr/local/opt/llvm/bin/llvm-ar');
+  } else if (platform === 'win32') {
+    arCandidates.push('C:\\Program Files\\LLVM\\bin\\llvm-ar.exe');
+  } else {
+    arCandidates.push('llvm-ar-20', 'llvm-ar-19', 'llvm-ar-18', 'llvm-ar-17', 'llvm-ar-16');
+  }
   const rustupAr = findRustupLlvmAr(env, platform);
   if (rustupAr) arCandidates.push(rustupAr);
 
@@ -448,6 +471,12 @@ export function findWasm32Toolchain(env = process.env, platform = process.platfo
     if (candidate && executableWorks(candidate, ['--version'], env)) {
       ar = candidate;
       break;
+    }
+  }
+  if (!ar && ensureRustupLlvmTools(env)) {
+    const installedAr = findRustupLlvmAr(env, platform);
+    if (installedAr && executableWorks(installedAr, ['--version'], env)) {
+      ar = installedAr;
     }
   }
   if (!ar) {
