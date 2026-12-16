@@ -1465,11 +1465,13 @@ export const compactLayout = signal(false);
 /** Keep the phone's navigation stack when its long edge becomes the width.
  * A short desktop window or a landscape tablet still uses its workbench. */
 export function usesPhoneLayout(width: number, height: number): boolean {
-  // iPhone Duo's inner display is a regular-width iPhone environment even
-  // though its point width is below the ordinary workbench breakpoint.
-  if (platform.idiom === "phone" && horizontalSizeClass() === "regular") return false;
-  return width > 0 && (width <= layout.phoneMaxWidth ||
-    (platform.idiom === "phone" && height > 0 && height < 600));
+  // Size classes can change before the next layout pass during rotation.
+  // Keep short phones compact even when the long edge becomes regular.
+  if (platform.idiom === "phone" && width > 0 && height > 0) {
+    if (Math.min(width, height) < 600) return true;
+    if (platform.os === "ios" && horizontalSizeClass() === "regular") return false;
+  }
+  return width > 0 && width <= layout.phoneMaxWidth;
 }
 
 /** Search, address and filter fields sit directly on a scene. Keep the

@@ -11,11 +11,13 @@ import {
   mount,
   PanResponder,
   platform,
+  reservedRegions,
   safeArea,
   Scroll,
   signal,
   Text,
   View,
+  windowSize,
   type JSX,
   type Point,
   type PressEvent,
@@ -2862,6 +2864,16 @@ const hasWindowsTitleBar = computed(() =>
   nativeWindowsCanvas() && !windowFullscreen() && !pageDrawsWindowControls(),
 );
 const workspaceCaptionInset = computed(() => hasWindowsTitleBar() ? 0 : windowControlsRightInsetPx());
+// The Duo status capsule covers only the top corner. Inset the toolbar
+// without narrowing the conversation or drawing a desktop caption divider.
+const toolbarRightInset = computed(() => {
+  if (platform.os !== "ios" || compactShell()) return workspaceCaptionInset();
+  const width = windowSize().width;
+  return reservedRegions().reduce((inset, { kind, bounds: { origin, size } }) => {
+    if (kind !== "occlusion" || origin.y >= layout.topBarHeight || origin.x + size.width < width) return inset;
+    return Math.max(inset, width - origin.x);
+  }, safeArea().right);
+});
 const joinedWindowsCanvas = computed(() => nativeWindowsCanvas() && sidebarDocked());
 const floatingCanvas = computed(() => !compactShell() && !nativeWindowsCanvas());
 const canvasEdgeInset = computed(() => floatingCanvas() ? layout.canvasInset : 0);
@@ -2984,7 +2996,7 @@ function showCaptionDivider(): boolean {
 function canvasCaptionInset(): number {
   if (compactShell() || showSceneTopBar()) return 0;
   const rightFrame = canvasEdgeInset() + canvasFrameWidth();
-  return Math.max(0, workspaceCaptionInset() - rightFrame);
+  return Math.max(0, toolbarRightInset() - rightFrame);
 }
 
 function sceneCaptionInset(): number {
@@ -3103,7 +3115,7 @@ function SceneTopBar() {
         minWidth: 0,
         overflow: "hidden",
         paddingLeft: !drawerOpen() ? collapsedNavInset() : space.sm,
-        paddingRight: workspaceCaptionInset() > 0 ? workspaceCaptionInset() : space.sm,
+        paddingRight: toolbarRightInset() > 0 ? toolbarRightInset() : space.sm,
         paddingBottom: windowToolbarBottomPadding(),
         flexDirection: "row",
         alignItems: "center",
@@ -3450,7 +3462,7 @@ function AuxPaneSheet() {
             transform: sheet.surfaceTransform(),
           }}
         >
-          <AuxPane captionInset={() => onLeft() ? 0 : workspaceCaptionInset()} />
+          <AuxPane captionInset={() => onLeft() ? 0 : toolbarRightInset()} />
         </View>
         <SplitHandle
           surface="canvas"

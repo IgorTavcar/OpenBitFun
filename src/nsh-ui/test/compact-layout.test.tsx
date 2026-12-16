@@ -96,6 +96,26 @@ for (const platform of ["ios", "android"] as const) {
   });
 }
 
+test("the Duo inner screen keeps session actions clear of its upper-right status area", async () => {
+  const width = 951;
+  const rightInset = 84;
+  const entry = host();
+  const app = await open("./fixtures/obpApp.tsx", {
+    width, height: 669, platform: "ios",
+    reservedRegions: [{ kind: "occlusion", bounds: { origin: { x: width - rightInset, y: 0 }, size: { width: rightInset, height: 124 } } }],
+    host: { handlers: entry.handlers },
+  });
+  await app.waitFor("id:session-tools-toggle");
+  expect(app.shows("phone-tab-bar")).toBe(false);
+  const tools = app.layout("id:session-tools-toggle")!;
+  expect(tools.x + tools.width).toBeLessThanOrEqual(width - rightInset);
+  await app.setReservedRegions([]);
+  const restored = app.layout("id:session-tools-toggle")!;
+  expect(restored.x + restored.width).toBeGreaterThan(width - rightInset);
+  await app.setViewport(669, 951);
+  expect(app.shows("id:session-split-toggle")).toBe(true);
+});
+
 test("a short desktop window still has its workbench", async () => {
   const app = await open("./fixtures/obpApp.tsx", {
     ...MEDIUM, width: 844, height: 390, host: { handlers: host().handlers },

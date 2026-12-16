@@ -138,7 +138,7 @@ function SignInStep() {
       error={controllerFailure() ? failureText(controllerFailure()!) : ""}
       emailCode
       email={email()}
-      emailAutoFocus={false}
+      emailAutoFocus={platform.idiom !== "phone"}
       onEmailChange={value => {
         email.set(value);
         // A new attempt: the previous refusal no longer describes what is typed.
