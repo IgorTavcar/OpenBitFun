@@ -889,16 +889,9 @@ mod tests {
             .unwrap();
         let reference = &references[0];
         assert!(reference.starts_with("openbitfun://current-session/attachments/images/"));
-        assert!(context
-            .resolve_tool_path(reference)
-            .unwrap()
-            .resolved_path
-            .starts_with(
-                root.path()
-                    .join("sessions/screenshot-session")
-                    .to_str()
-                    .unwrap()
-            ));
+        let resolved = context.resolve_tool_path(reference).unwrap();
+        assert!(PathBuf::from(&resolved.resolved_path)
+            .starts_with(root.path().join("sessions").join("screenshot-session")));
         let restored = restore_tool_images(&references, &context).await.unwrap();
         assert_eq!(restored[0].data_base64, frame.data_base64);
         let result = ViewImageTool::new()
