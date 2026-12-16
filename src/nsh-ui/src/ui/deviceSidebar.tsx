@@ -56,7 +56,7 @@ import {
   type DeviceTreeNode,
 } from "../deviceTree";
 import { deviceCanCreateWorkspace, deviceMenuItems, newWorkspaceOn } from "../deviceActions";
-import { compactLayout, componentChromeAppearance, layout, palette, radii, space, textStyle } from "../theme";
+import { compactLayout, componentChromeAppearance, layout, palette, space, textStyle } from "../theme";
 import { formatCompactRelativeTime, formatPercent, formatRelativeTime } from "../format";
 import { StateMark, deviceException, deviceGlyphIcon, stateColor, type MarkState } from "./fleet";
 import { Icon, type IconName } from "./icons";
@@ -64,7 +64,7 @@ import { MOTION_DURATION, SmoothDisclosure, animateLayout, paintTransition, rota
 import { ContextMenuOverlay, DropdownMenu, pushToast, type DropdownMenuItem } from "./overlays";
 import { createContextMenuTrigger } from "./touchInteraction";
 import { Badge, Button, IconButton, TooltipBubble } from "./primitives";
-import { UpdateAction, UpdateProgress } from "./UpdateCapsule";
+import { SidebarCapsule, UpdateAction, UpdateProgress } from "./UpdateCapsule";
 import { externalSessionSourceLabel } from "../externalSession";
 import { sessionMenuItems } from "./sessionActions";
 import { AssistantAvatar, assistantAvatarPreset, DEFAULT_ASSISTANT_AVATAR } from "./studio";
@@ -968,30 +968,10 @@ function DeviceSection(props: { node: DeviceTreeNode; onNavigate?: () => void })
           </Text>
           <DeviceUpdateControl node={props.node} />
           <If when={props.node.isClient}>
-            <View
+            <SidebarCapsule
               testID={`sidebar-device-this-device-${id()}`}
-              style={{
-                paddingHorizontal: space.chip,
-                paddingVertical: space.hair,
-                borderRadius: radii.pill,
-                borderCurve: "continuous",
-                backgroundColor: palette().chromeTextMuted,
-                alignItems: "center",
-                justifyContent: "center",
-                flexShrink: 0,
-              }}
-            >
-              <Text
-                style={{
-                  ...textStyle("micro", { color: palette().chromeBg }),
-                  fontWeight: "500",
-                  fontVariant: undefined,
-                  numberOfLines: 1,
-                }}
-              >
-                {tr("device.thisDevice")}
-              </Text>
-            </View>
+              label={tr("device.thisDevice")}
+            />
           </If>
           {/* The fold state, shown while pointed at (a folded device always says so). */}
           <If when={hovered() || !open()}>

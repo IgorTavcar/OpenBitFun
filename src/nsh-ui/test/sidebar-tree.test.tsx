@@ -113,6 +113,9 @@ test("a peer update stays in the sidebar, including while the CLI reconnects", a
   await app.waitFor("id:sidebar-session-session-5");
 
   await app.waitFor("text:Update");
+  const localCapsuleHeight = app.layout("id:sidebar-device-this-device-dev-a")?.height ?? 0;
+  expect(localCapsuleHeight).toBeGreaterThan(0);
+  expect(app.layout("id:sidebar-device-update-dev-b")?.height).toBe(localCapsuleHeight);
   await app.press("id:sidebar-device-update-dev-b");
   await app.waitUntil(() => host.calls.some(call => call.command === "fleet_update_peer"));
   expect(host.calls.find(call => call.command === "fleet_update_peer")?.args).toMatchObject({
@@ -133,8 +136,10 @@ test("a peer update stays in the sidebar, including while the CLI reconnects", a
   await publish("online", { phase: "downloading", version, percent: 42 });
   await app.waitFor("id:sidebar-device-update-progress-dev-b");
   await app.waitFor("text:42%");
+  expect(app.layout("id:sidebar-device-update-progress-dev-b")?.height).toBe(localCapsuleHeight);
   await publish("offline", { phase: "restarting", version });
   await app.waitFor("text:Restarting");
+  expect(app.layout("id:sidebar-device-update-progress-dev-b")?.height).toBe(localCapsuleHeight);
   expect(app.shows("id:sidebar-device-row-dev-b")).toBe(true);
   expect(app.shows("id:sidebar-device-update-dev-b")).toBe(false);
 
