@@ -44,6 +44,22 @@ Windows and Linux native desktop distributions bundle the original Regular (400)
 Medium (500), and SemiBold (600) WOFF2 faces used by the former React desktop UI.
 The complete license and copyright notice ship under `nsh/third-party/fonts/fira-code/LICENSE.txt`.
 
+## Sarasa Gothic (Sarasa UI SC)
+
+- Project: Sarasa Gothic (`Sarasa UI SC`, v1.0.44)
+- Source: https://github.com/be5invis/Sarasa-Gothic/releases/tag/v1.0.44
+- License: SIL Open Font License 1.1
+- Copyright: Copyright (c) 2015-2025 Renzhi Li (Belleve Invis); portions Copyright (c) 2016 The Inter Project Authors; portions Copyright (c) 2014-2021 Adobe Systems Incorporated; portions Copyright (c) 2012 Google Inc.
+
+Windows and Linux native desktop distributions bundle lossless WOFF2 encodings of the
+unmodified, Chlorophytum TrueType-hinted `Sarasa UI SC` Regular (400), SemiBold (600),
+and Bold (700) faces (46,272 codepoints / 48,756 glyphs: Inter Latin/Greek/Cyrillic plus
+full Pan-CJK covering Simplified Chinese, Traditional Chinese, Hong Kong Chinese, Japanese,
+and all 11,172 modern Korean Hangul syllables with OpenType `locl` regional variants).
+
+Apple GUI distributions, mobile, and browser bundles use platform system fonts instead.
+The complete SIL Open Font License 1.1 text ships under `nsh/third-party/fonts/sarasa-ui/LICENSE.txt`.
+
 ## models.dev catalog data
 
 - Project: models.dev

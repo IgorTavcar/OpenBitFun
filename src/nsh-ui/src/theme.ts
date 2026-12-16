@@ -26,7 +26,12 @@ import { workbenchLayout } from "../../../design-system/packages/nsh-ui/src/work
 import { designTokens } from "./generated/designTokens";
 import { currentLocale } from "./i18n";
 
-import { lineBoxHeight, selectedRowFontWeight, uiFontWeight } from "../../../design-system/packages/nsh-ui/src/appearance";
+import {
+  lineBoxHeight,
+  selectedRowFontWeight,
+  setUiFontWeightOverride,
+  uiFontWeight,
+} from "../../../design-system/packages/nsh-ui/src/appearance";
 export { lineBoxHeight, selectedRowFontWeight, uiFontWeight };
 
 const typography = designTokens.typography;
@@ -891,8 +896,11 @@ export const APPEARANCE_ID_STORAGE_KEY = "openbitfun.nsh.appearance-id.v1";
 type UiLocale = ReturnType<typeof currentLocale>;
 
 /**
- * All surfaces use the host UI font at every scale. Prefer installed CJK
- * sans-serif families for the display language before generic fallback.
+ * Native-first sans-serif stacks covering macOS, iOS, Windows, Linux, Android,
+ * and browser hosts without bundling a heavy CJK font on web/Apple/mobile.
+ * Explicit CJK sans-serif families precede `sans-serif` so neither browsers on
+ * Linux/Windows nor native text engines ever fall back to serif faces (e.g.
+ * SimSun, PMingLiU, AR PL UMing).
  */
 const systemFontSansSC =
   'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "PingFang TC", "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans CJK TC", "Noto Sans TC", sans-serif';
@@ -904,16 +912,41 @@ const systemFontSansTC =
  * Windows native `<Input>` uses windowless RichEdit (`ITextServices2`), whose
  * hardware-accelerated DirectWrite mode (`TXTBIT_D2DDWRITE`) only sees system
  * fonts and whose single `CHARFORMAT2W.szFaceName` falls back to SimSun (serif)
- * for CJK when the face lacks CJK glyphs (such as Segoe UI). Name Windows'
- * CJK sans-serif UI face first, even in an English UI.
+ * for CJK when the face lacks CJK glyphs (such as Segoe UI). Naming Windows'
+ * built-in CJK sans-serif UI face first keeps RichEdit in DirectWrite mode and
+ * prevents SimSun fallback for both Latin and CJK input.
  */
 const windowsInputFontSansSC =
   '"Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif';
 const windowsInputFontSansTC =
   `"Microsoft JhengHei UI", "Microsoft JhengHei", ${windowsInputFontSansSC}`;
 
+type BundledUiFonts = { sans: string };
+let bundledUiFonts: BundledUiFonts | undefined;
+
+/** A desktop entry supplies the family name returned by NSH's font imports before mount. */
+export function installBundledUiFonts(fonts: BundledUiFonts): void {
+  bundledUiFonts = fonts;
+}
+
+export function hasBundledUiFonts(): boolean {
+  return bundledUiFonts !== undefined;
+}
+
+// Sarasa UI SC ships Regular (400), SemiBold (600, using Source Han Sans Medium's
+// optical weight), and Bold (700). Map 500 -> 600 on Windows and Linux desktop so
+// medium UI emphasis and selected rows stay cleanly distinct from 400 and 700.
+setUiFontWeightOverride((weight, targetOs) => {
+  if (!bundledUiFonts || (targetOs !== "windows" && targetOs !== "linux")) {
+    return undefined;
+  }
+  return weight === "500" ? "600" : weight;
+});
+
 export function fontSans(locale: UiLocale = currentLocale()): string {
-  return locale === "zh-TW" ? systemFontSansTC : systemFontSansSC;
+  const fallback = locale === "zh-TW" ? systemFontSansTC : systemFontSansSC;
+  if (!bundledUiFonts) return fallback;
+  return `"${bundledUiFonts.sans}", ${fallback}`;
 }
 
 export function inputFontSans(

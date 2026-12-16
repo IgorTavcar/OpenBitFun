@@ -76,6 +76,16 @@ in-app restart request exits with status code `75` so
 `scripts/desktop-nsh-dev.mjs` relaunches the runner against the existing dev
 server instead of quitting.
 
+### Windows DirectWrite 125% hinting threshold (`windows.patch`)
+
+Upstream `nsh-platform-windows` `0.10.0` switches smoothed text from
+`DWRITE_RENDERING_MODE_DEFAULT` to `DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC` at
+`scale > 1.01` (125% DPI). Keeping `DWRITE_RENDERING_MODE_DEFAULT` through 125%
+(`scale < 1.49`) lets DirectWrite follow the bundled TrueType `Sarasa UI SC`
+font's `gasp` table and Chlorophytum CJK hinting bytecode at both 100% (96 DPI)
+and 125% (120 DPI), switching to symmetric antialiasing at 150%+ (144 DPI and
+above).
+
 ### macOS `ShaderEffect` / `Shader` / `GpuView` leaf-boxing fix (`macos.patch`)
 
 Upstream NSH `v0.10.0` (#5174) boxes default-prop plain `View` nodes as

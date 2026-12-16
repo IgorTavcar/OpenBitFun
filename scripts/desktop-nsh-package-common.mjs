@@ -72,8 +72,8 @@ export const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DSH_PROFILE_DIR = join(root, "packages/dsh-acp/dist-profile");
 const DSH_PROFILE_STAMP = ".openbitfun-bridge.json";
 // Prebuilt UI skips source hashing. Invalidate bundles from before the font asset change.
-const NATIVE_UI_STAMP_SCHEMA = 4;
-const CODE_FONT_LICENSE = "fonts/fira-code/LICENSE.txt";
+const NATIVE_UI_STAMP_SCHEMA = 5;
+const BUNDLED_FONT_FAMILIES = ["sarasa-ui", "fira-code"];
 const DESKTOP_NSH_SKIP_DIRS = new Set([".nsh", "native", "target", "node_modules", "test", "vendor"]);
 const PARALLEL_RELEASE_MIN_RAM_BYTES = 24 * 1024 * 1024 * 1024;
 
@@ -311,7 +311,8 @@ export function planNativeUiBuild({ nshOut, fingerprint, apple, force = false } 
   if (!existsSync(join(nshOut, "bundle.nshc")) || !existsSync(join(nshOut, "app.json"))) {
     return { shouldBuild: true, reason: "native UI bundle output incomplete" };
   }
-  if (!apple && !existsSync(join(nshOut, "third-party", CODE_FONT_LICENSE))) {
+  if (!apple && BUNDLED_FONT_FAMILIES.some(font =>
+    !existsSync(join(nshOut, `third-party/fonts/${font}/LICENSE.txt`)))) {
     return { shouldBuild: true, reason: "bundled font notices missing" };
   }
   return { shouldBuild: false, reason: "up to date" };
@@ -319,9 +320,11 @@ export function planNativeUiBuild({ nshOut, fingerprint, apple, force = false } 
 
 function finalizeNativeUiBuild({ nshOut, app, apple, fingerprint, nshVersion }) {
   if (!apple) {
-    const license = join(nshOut, "third-party", CODE_FONT_LICENSE);
-    mkdirSync(dirname(license), { recursive: true });
-    copyFileSync(join(root, app, "assets", CODE_FONT_LICENSE), license);
+    for (const font of BUNDLED_FONT_FAMILIES) {
+      const license = join(nshOut, `third-party/fonts/${font}/LICENSE.txt`);
+      mkdirSync(dirname(license), { recursive: true });
+      copyFileSync(join(root, app, `assets/fonts/${font}/LICENSE.txt`), license);
+    }
   }
   const stampPath = nativeUiStampPath(nshOut);
   mkdirSync(dirname(stampPath), { recursive: true });
@@ -403,7 +406,8 @@ function verifyPrebuiltNativeUi({ nshOut, target }) {
   if (!existsSync(join(nshOut, "bundle.nshc")) || !existsSync(join(nshOut, "app.json"))) {
     throw new Error(`Prebuilt native UI bundle at ${nshOut} is incomplete`);
   }
-  if (!apple && !existsSync(join(nshOut, "third-party", CODE_FONT_LICENSE))) {
+  if (!apple && BUNDLED_FONT_FAMILIES.some(font =>
+    !existsSync(join(nshOut, `third-party/fonts/${font}/LICENSE.txt`)))) {
     throw new Error(`Prebuilt non-Apple native UI bundle at ${nshOut} is missing bundled font notices`);
   }
   return { built: false, reason: "prebuilt (OPENBITFUN_PREBUILT_UI=1)" };

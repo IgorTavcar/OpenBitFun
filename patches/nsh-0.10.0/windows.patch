@@ -30,3 +30,49 @@ index 1871938..1e5c3a6 100644
              // `nsh run` ends with its host and stops the dev server: a host
              // started again would be cut off from both, so it only quits.
              log::warn!("a development host quits on restart; restarting runs in a packaged app");
+diff --git a/src/text.rs b/src/text.rs
+index 571783f..ee0597d 100644
+--- a/src/text.rs
++++ b/src/text.rs
+@@ -3242,9 +3242,9 @@ fn font_smoothing_enabled() -> bool {
+ /// Starts from the monitor's ClearType Tuner settings (preserving gamma,
+ /// contrast, grid-fit mode, and aliased mode when font smoothing is
+ /// disabled) and applies minimum gamma and contrast floors matching
+-/// Chromium/Skia. At HiDPI (`scale > 1.0`, i.e. 125% and above), smoothed
++/// Chromium/Skia. At HiDPI (`scale >= 1.5`, i.e. 150% and above), smoothed
+ /// text uses symmetric antialiasing (`DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC`)
+-/// so curves and strokes stay smooth on both axes; at 100% DPI (`scale <= 1.0`),
++/// so curves and strokes stay smooth on both axes; at 100% and 125% DPI (`scale < 1.5`),
+ /// it leaves the mode as `DWRITE_RENDERING_MODE_DEFAULT` so DirectWrite follows
+ /// each font's `gasp` table and keeps horizontal CJK/Latin strokes on crisp
+ /// 1 px rows at small UI sizes.
+@@ -3262,7 +3262,7 @@ pub(crate) fn rendering_params(hwnd: HWND, scale: f32) -> Option<IDWriteRenderin
+         // monitor handle (or null when unavailable).
+         unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+     };
+-    let symmetric = scale > 1.01;
++    let symmetric = scale >= 1.49;
+     let key = (monitor.0 as isize, symmetric);
+     if let Some(cached) = RENDERING_PARAMS.with_borrow(|m| m.get(&key).cloned()) {
+         return Some(cached);
+@@ -5944,7 +5944,7 @@ mod tests {
+             || !font_smoothing_enabled();
+ 
+         let params_1x = rendering_params(HWND::default(), 1.0).expect("1x rendering params");
+-        let params_hidpi = rendering_params(HWND::default(), 1.25).expect("1.25x rendering params");
++        let params_hidpi = rendering_params(HWND::default(), 1.5).expect("1.5x rendering params");
+         // SAFETY: COM calls on live rendering params objects.
+         unsafe {
+             for (params, expected_mode) in [
+@@ -5976,9 +5976,9 @@ mod tests {
+         }
+         assert_ne!(params_1x.as_raw(), params_hidpi.as_raw());
+         // Cached on repeat calls per scale tier; rebuilt after invalidation.
+-        let again_1x = rendering_params(HWND::default(), 1.0).unwrap();
++        let again_1x = rendering_params(HWND::default(), 1.25).unwrap();
+         assert_eq!(params_1x.as_raw(), again_1x.as_raw());
+-        let again_hidpi = rendering_params(HWND::default(), 1.5).unwrap();
++        let again_hidpi = rendering_params(HWND::default(), 2.0).unwrap();
+         assert_eq!(params_hidpi.as_raw(), again_hidpi.as_raw());
+         let gen_before = rendering_params_generation();
+         invalidate_rendering_params();
