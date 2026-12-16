@@ -122,6 +122,7 @@ pub struct FleetDigestJournal {
     sessions_truncated: bool,
     models: Option<Vec<FleetModel>>,
     bots: Option<Vec<FleetBotChannel>>,
+    peer_update: Option<FleetPeerUpdate>,
     absorbed: bool,
 }
 
@@ -303,6 +304,7 @@ impl FleetDigestJournal {
             // The catalog is small: every answer carries it whole.
             models: self.models.clone(),
             bots: self.bots.clone(),
+            peer_update: self.peer_update.clone(),
         }
     }
 }
@@ -407,6 +409,82 @@ impl FleetDigestProducer {
             });
         }
         producer
+    }
+
+    /// Publish update state independently of workspace and session snapshots.
+    pub async fn offer_peer_update(&self, version: Option<String>) {
+        self.change_peer_update(|current| {
+            if current.as_ref().is_some_and(|state| {
+                matches!(
+                    state.phase,
+                    FleetPeerUpdatePhase::Downloading { .. }
+                        | FleetPeerUpdatePhase::Restarting { .. }
+                ) || (state.phase == FleetPeerUpdatePhase::Failed
+                    && Some(&state.version) == version.as_ref())
+            }) {
+                return false;
+            }
+            *current = version.map(|version| FleetPeerUpdate {
+                version,
+                phase: FleetPeerUpdatePhase::Available,
+            });
+            true
+        })
+        .await;
+    }
+
+    pub async fn begin_peer_update(&self, version: &str) -> Result<(), String> {
+        if self
+            .change_peer_update(|current| {
+                let Some(state) = current
+                    .as_mut()
+                    .filter(|state| state.version == version && state.phase.can_start())
+                else {
+                    return false;
+                };
+                state.phase = FleetPeerUpdatePhase::Downloading { percent: None };
+                true
+            })
+            .await
+        {
+            Ok(())
+        } else {
+            Err("The requested update is no longer available or is already running".into())
+        }
+    }
+
+    pub async fn peer_update_phase(&self, version: &str, phase: FleetPeerUpdatePhase) {
+        self.change_peer_update(|current| {
+            let Some(state) = current.as_mut().filter(|state| state.version == version) else {
+                return false;
+            };
+            if matches!(phase, FleetPeerUpdatePhase::Downloading { .. })
+                && !matches!(state.phase, FleetPeerUpdatePhase::Downloading { .. })
+            {
+                return false;
+            }
+            state.phase = phase;
+            true
+        })
+        .await;
+    }
+
+    async fn change_peer_update(
+        &self,
+        change: impl FnOnce(&mut Option<FleetPeerUpdate>) -> bool,
+    ) -> bool {
+        let mut journal = self.journal.lock().await;
+        let previous = journal.peer_update.clone();
+        if !change(&mut journal.peer_update) {
+            return false;
+        }
+        if previous != journal.peer_update {
+            journal.revision = journal.revision.saturating_add(1);
+            let revision = journal.revision;
+            drop(journal);
+            self.announce(revision).await;
+        }
+        true
     }
 
     /// The current digest revision.

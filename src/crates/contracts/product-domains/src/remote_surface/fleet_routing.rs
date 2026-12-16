@@ -1129,6 +1129,7 @@ mod tests {
                 "fleet_bot_set_verbose",
                 "fleet_bots",
                 "fleet_call",
+                "fleet_check_peer_update",
                 "fleet_device_detail",
                 "fleet_events",
                 "fleet_models",
@@ -1137,6 +1138,7 @@ mod tests {
                 "fleet_recent_sessions",
                 "fleet_subscribe",
                 "fleet_ui_bundle",
+                "fleet_update_peer",
             ])
         );
         for verb in entry.iter().chain(

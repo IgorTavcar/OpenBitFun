@@ -317,6 +317,7 @@ import {
   focusRingStyle,
   type ControlSurface,
 } from "./src/ui/primitives";
+import { SidebarCapsule, UpdateAction, UpdateProgress } from "./src/ui/UpdateCapsule";
 import {
   AccountAuthModal,
   onAccountAuthChanged,
@@ -1055,20 +1056,22 @@ function AccountRow() {
         <NavigationItem label="account-row" expanded={accountMenuOpen()} style={{ flex: 1 }}
           onPress={() => accountMenuOpen.update(open => !open)}
           leading={<AccountAvatar size={space.xl} testID="sidebar-account-avatar" />}
-          endContent={<If when={isUpdateDownloading()}><AppUpdateProgress /></If>}
           actions={<>
+            <If when={isUpdateDownloading()}>
+              <UpdateProgress fraction={updateFraction()} accessibilityLabel={updateProgressLabel()} testID="app-update-progress" />
+            </If>
             <If when={updatePhase() === "available"}>
-              <IconButton icon="download" size="xs" variant="primary" shape="circle"
+              <UpdateAction
                 testID="account-update-download"
                 accessibilityLabel={tr("shell.updates.download", { version: updateVersion() })}
-                tooltip={tr("shell.updates.download", { version: updateVersion() })}
                 onPress={() => void downloadAppUpdate()} />
             </If>
             <If when={updatePhase() === "ready"}>
-              <IconButton icon="refresh" size="xs" variant="primary" shape="circle"
+              <SidebarCapsule
+                label="Restart"
                 testID="account-update-restart"
                 accessibilityLabel={tr("shell.restartToUpdate")}
-                tooltip={tr("shell.restartToUpdate")}
+                tooltip="Restart to update"
                 onPress={openAppUpdatePrompt} />
             </If>
           </>}>
@@ -1453,29 +1456,6 @@ function updateProgressLabel(): string {
   return percent ? `${label} ${percent}` : label;
 }
 
-function AppUpdateProgress() {
-  const width = space.xl + space.lg;
-  return (
-    <View
-      role="progressbar"
-      testID="app-update-progress"
-      accessibilityLabel={updateProgressLabel()}
-      accessibilityValue={{ text: updateProgressLabel() }}
-      tooltip={<TooltipBubble text={updateProgressLabel()} />}
-      style={{ flexShrink: 0, width, alignItems: "center", gap: space.hair }}
-    >
-      <Text style={textStyle("micro", { color: palette().chromeTextMuted, tabular: true })}>
-        {formatPercent(updateFraction()) || "…"}
-      </Text>
-      <If when={updateFraction() !== null}>
-        <View style={{ width: "100%", height: 3, borderRadius: radii.pill, backgroundColor: palette().chromeBorder, overflow: "hidden" }}>
-          <View style={{ width: width * (updateFraction() ?? 0), height: "100%", backgroundColor: palette().chromeAccent }} />
-        </View>
-      </If>
-    </View>
-  );
-}
-
 function applyUpdateDownload(download: UpdateDownload): void {
   // The legacy progress payload has only byte counts. Its command response
   // still completes a manual update on an older desktop backend.
@@ -1597,6 +1577,7 @@ async function downloadAppUpdate(): Promise<void> {
   try {
     const pending = await invokeCommand<PendingAppUpdate>("download_update", {
       expectedVersion: expected,
+      allowNewerVersion: true,
     });
     if (updateVersion() !== expected && updateVersion() !== pending?.version) return;
     showReadyUpdate(pending?.version ? pending : { version: expected }, true);
@@ -3658,7 +3639,7 @@ function AppUpdateProgressNotice() {
 function AppUpdateRestartPrompt() {
   return (
     <ModalDialog open={updatePromptOpen()} size="sm" accessibilityLabel="app-update-restart-prompt"
-      title={tr("shell.updates.readyVersion", { version: updateVersion() })}
+      title={tr("shell.updates.restartTitle")} titleSize="sm"
       onClose={() => updatePromptOpen.set(false)}
       footer={<View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
         <Button size="sm" variant="secondary" label={tr("shell.updates.later")}

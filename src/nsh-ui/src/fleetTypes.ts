@@ -94,6 +94,7 @@ export interface FleetActionGate {
 
 export interface FleetDeviceActions {
   createWorkspace: FleetActionGate;
+  checkUpdate?: FleetActionGate;
 }
 
 export interface FleetSession {
@@ -136,6 +137,12 @@ export interface FleetWorkspace {
   hasMore: boolean;
 }
 
+export interface FleetPeerUpdate {
+  version: string;
+  phase: "available" | "downloading" | "restarting" | "failed" | (string & {});
+  percent?: number | null;
+}
+
 export interface FleetDevice {
   deviceId: string;
   name: string;
@@ -149,6 +156,7 @@ export interface FleetDevice {
   hostCapabilities: string[];
   route?: FleetDeviceRoute;
   actions: FleetDeviceActions;
+  peerUpdate?: FleetPeerUpdate;
   workspaces: FleetWorkspace[];
   sessionsTruncated: boolean;
 }

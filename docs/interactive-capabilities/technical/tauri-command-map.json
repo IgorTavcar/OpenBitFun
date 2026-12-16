@@ -2,12 +2,12 @@
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
   "catalogDigest": "7c73c1192a112c6107053cc4babdcc6099d0197505f9f3af4c96843fbc493156",
-  "commandCount": 739,
+  "commandCount": 741,
   "coverage": {
-    "commandCount": 739,
+    "commandCount": 741,
     "documentedCommandCount": 646,
-    "implementationCommandCount": 93,
-    "implementationDigest": "bb69d64c4768f0cf76c2e415d6951b2c7ada4bc3cc56fec4e26a689667e1bb18"
+    "implementationCommandCount": 95,
+    "implementationDigest": "298ff97393760cfc4804040fb814b52e55df73729c97fd47a3a039ef6b531c84"
   },
   "commands": [
     {
@@ -2930,6 +2930,20 @@
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {
+      "id": "fleet_check_peer_update",
+      "moduleId": "fleet",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [],
+      "visibility": "implementation",
+      "rustPath": "fleet::fleet_api::fleet_check_peer_update",
+      "sourceFile": "src/apps/desktop/src/fleet/fleet_api.rs",
+      "signature": "fn fleet_check_peer_update( request: openbitfun_product_domains::fleet::FleetPeerUpdateCheckRequest, ) -> Result<openbitfun_product_domains::fleet::FleetPeerUpdateCheckResponse, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
       "id": "fleet_device_detail",
       "moduleId": "fleet",
       "capabilityId": "feature.fleet",
@@ -3051,6 +3065,20 @@
       "rustPath": "fleet::fleet_api::fleet_ui_bundle",
       "sourceFile": "src/apps/desktop/src/fleet/fleet_api.rs",
       "signature": "fn fleet_ui_bundle( request: FleetUiBundleRequest, ) -> Result<FleetUiBundleResponse, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "fleet_update_peer",
+      "moduleId": "fleet",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [],
+      "visibility": "implementation",
+      "rustPath": "fleet::fleet_api::fleet_update_peer",
+      "sourceFile": "src/apps/desktop/src/fleet/fleet_api.rs",
+      "signature": "fn fleet_update_peer( request: openbitfun_product_domains::fleet::FleetPeerUpdateRequest, ) -> Result<(), String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {

@@ -311,6 +311,25 @@ impl FleetIndex {
             .map(|entry| entry.facts(device_id))
     }
 
+    pub(crate) fn expire_update_restarts(&self, now_ms: u64) {
+        self.change(|state, pending| {
+            let mut expired = Vec::new();
+            for (id, entry) in &mut state.devices {
+                if let Some(partition) = &mut entry.partition {
+                    if matches!(partition.peer_update.as_ref().map(|update| update.phase),
+                        Some(FleetPeerUpdatePhase::Restarting { until_ms }) if until_ms <= now_ms)
+                    {
+                        partition.peer_update = None;
+                        expired.push(id.clone());
+                    }
+                }
+            }
+            for id in expired {
+                Self::bump(state, &id, pending, false);
+            }
+        });
+    }
+
     /// The devices of the index, in no particular order.
     pub fn device_ids(&self) -> Vec<String> {
         self.lock().devices.keys().cloned().collect()
@@ -1001,6 +1020,7 @@ type PartitionContent<'a> = (
     bool,
     Option<&'a [FleetModel]>,
     Option<&'a [FleetBotChannel]>,
+    Option<&'a FleetPeerUpdate>,
 );
 
 fn content_of(partition: &FleetDigest) -> PartitionContent<'_> {
@@ -1011,6 +1031,7 @@ fn content_of(partition: &FleetDigest) -> PartitionContent<'_> {
         partition.sessions_truncated,
         partition.models.as_deref(),
         partition.bots.as_deref(),
+        partition.peer_update.as_ref(),
     )
 }
 
@@ -1035,6 +1056,7 @@ fn merge_delta(held: &FleetDigest, delta: FleetDigest) -> FleetDigest {
     let mut next = held.clone();
     next.revision = delta.revision;
     next.sessions_truncated = delta.sessions_truncated;
+    next.peer_update = delta.peer_update.clone();
     // The catalog and bot channel lists come whole in every answer of a build
     // that publishes them.
     if delta.models.is_some() {

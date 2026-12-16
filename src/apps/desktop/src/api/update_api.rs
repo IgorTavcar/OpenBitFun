@@ -49,16 +49,22 @@ pub struct PendingUpdateRequest {}
 pub struct DownloadUpdateRequest {
     #[serde(default)]
     pub expected_version: Option<String>,
+    #[serde(default)]
+    pub allow_newer_version: bool,
 }
 
 impl DownloadUpdateRequest {
-    pub(crate) fn validate_version(&self, available: &str) -> Result<(), String> {
+    pub(crate) fn validate_version(&self, available: &semver::Version) -> Result<(), String> {
         if let Some(expected) = &self.expected_version {
-            if expected != available {
-                return Err(format!(
-                    "Update version changed from {expected} to {available}; check for updates again"
-                ));
+            if semver::Version::parse(expected).is_ok_and(|expected| {
+                *available == expected
+                    || (self.allow_newer_version && available.cmp_precedence(&expected).is_gt())
+            }) {
+                return Ok(());
             }
+            return Err(format!(
+                "Update version changed from {expected} to {available}; check for updates again"
+            ));
         }
         Ok(())
     }
@@ -340,17 +346,28 @@ mod tests {
     #[test]
     fn download_request_preserves_legacy_payloads_and_checks_the_selected_version() {
         let legacy: DownloadUpdateRequest = serde_json::from_str("{}").unwrap();
-        assert!(legacy.validate_version("2.0.0").is_ok());
+        let expected = semver::Version::parse("2.0.0-beta.10").unwrap();
+        let newer = semver::Version::parse("2.0.0-beta.12").unwrap();
+        assert!(legacy.validate_version(&expected).is_ok());
         let roundtrip: DownloadUpdateRequest =
             serde_json::from_str(&serde_json::to_string(&legacy).unwrap()).unwrap();
         assert!(roundtrip.expected_version.is_none());
+        assert!(!roundtrip.allow_newer_version);
         let request: DownloadUpdateRequest =
-            serde_json::from_str(r#"{"expectedVersion":"2.0.0","futureField":true}"#).unwrap();
-        assert!(request.validate_version("2.0.0").is_ok());
+            serde_json::from_str(r#"{"expectedVersion":"2.0.0-beta.10","futureField":true}"#)
+                .unwrap();
+        assert!(request.validate_version(&expected).is_ok());
         assert!(request
-            .validate_version("2.1.0")
+            .validate_version(&newer)
             .unwrap_err()
             .contains("Update version changed"));
+        let request: DownloadUpdateRequest =
+            serde_json::from_str(r#"{"expectedVersion":"2.0.0-beta.10","allowNewerVersion":true}"#)
+                .unwrap();
+        assert!(request.validate_version(&expected).is_ok());
+        assert!(request.validate_version(&newer).is_ok());
+        let older = semver::Version::parse("2.0.0-beta.9").unwrap();
+        assert!(request.validate_version(&older).is_err());
     }
 
     fn record(bytes: &[u8]) -> PendingUpdateRecord {

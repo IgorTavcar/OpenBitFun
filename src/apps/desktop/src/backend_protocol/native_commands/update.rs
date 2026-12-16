@@ -17,6 +17,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use openbitfun_core::service::fleet::FleetDigestProducer;
+use openbitfun_product_domains::fleet::{FleetPeerUpdateCheckResponse, FleetPeerUpdatePhase};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -81,7 +83,7 @@ async fn check_automatic_update(host: &NativeHost) -> Result<bool, String> {
     if !enabled {
         return Ok(false);
     }
-    discover_update().await?;
+    discover_controller_update().await?;
     let _ = host.emit("update://availability", Value::Null);
     Ok(true)
 }
@@ -261,6 +263,8 @@ struct CheckResponse {
     latest_version: Option<String>,
     release_notes: Option<String>,
     release_date: Option<String>,
+    #[serde(skip)]
+    package_unavailable: bool,
 }
 
 fn check_response(release: Option<&Release>) -> CheckResponse {
@@ -271,6 +275,7 @@ fn check_response(release: Option<&Release>) -> CheckResponse {
             latest_version: Some(release.version.to_string()),
             release_notes: release.notes.clone(),
             release_date: release.date.clone(),
+            package_unavailable: false,
         },
         _ => CheckResponse {
             update_available: false,
@@ -278,11 +283,58 @@ fn check_response(release: Option<&Release>) -> CheckResponse {
             latest_version: None,
             release_notes: None,
             release_date: None,
+            package_unavailable: release.is_some(),
         },
     }
 }
 
 static AVAILABLE_UPDATE: std::sync::Mutex<Option<CheckResponse>> = std::sync::Mutex::new(None);
+static CONTROLLER_CHECKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn refresh_peers_after_local_check(host: &Arc<openbitfun_obp::fleet::host::FleetHost>) {
+    if CONTROLLER_CHECKED.load(std::sync::atomic::Ordering::Relaxed) {
+        host.refresh_peer_updates();
+    }
+}
+
+async fn discover_controller_update() -> Result<CheckResponse, String> {
+    let response = discover_update().await?;
+    CONTROLLER_CHECKED.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(host) = crate::fleet::current() {
+        host.refresh_peer_updates();
+    }
+    Ok(response)
+}
+
+pub(crate) async fn check_peer_update(
+    host: &NativeHost,
+) -> Result<FleetPeerUpdateCheckResponse, String> {
+    if !local_update_supported() {
+        return Err(UNSUPPORTED_IN_PLACE_UPDATE.to_string());
+    }
+    if release_pubkey().is_none() {
+        return Err(NO_RELEASE_KEY.to_string());
+    }
+    let response = discover_update().await?;
+    let _ = host.emit("update://availability", Value::Null);
+    if response.package_unavailable {
+        return Err("The newer release has no in-app update package for this installation".into());
+    }
+    Ok(FleetPeerUpdateCheckResponse {
+        current_version: response.current_version,
+        latest_version: response.latest_version,
+    })
+}
+
+pub(crate) async fn publish_peer_update(digest: &FleetDigestProducer) {
+    let version = AVAILABLE_UPDATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .and_then(|availability| availability.latest_version.clone());
+    digest.offer_peer_update(version).await;
+}
 
 async fn discover_update() -> Result<CheckResponse, String> {
     static CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -303,7 +355,76 @@ async fn discover_update() -> Result<CheckResponse, String> {
         .lock()
         .unwrap_or_else(|error| error.into_inner()) =
         response.update_available.then(|| response.clone());
+    if let Some(digest) = crate::fleet::account_digest() {
+        digest
+            .offer_peer_update(response.latest_version.clone())
+            .await;
+    }
     Ok(response)
+}
+
+pub(crate) async fn start_peer_update(
+    host: &Arc<NativeHost>,
+    digest: Arc<FleetDigestProducer>,
+    version: String,
+) -> Result<(), String> {
+    if !local_update_supported() || release_pubkey().is_none() {
+        return Err(UNSUPPORTED_IN_PLACE_UPDATE.to_string());
+    }
+    if !host.shell().offers(update_shell_operation()) {
+        return Err("The attached desktop shell cannot restart for an update".into());
+    }
+    digest.begin_peer_update(&version).await?;
+    let host = Arc::clone(host);
+    tokio::spawn(async move {
+        if let Err(error) = apply_peer_update(&host, &digest, &version).await {
+            log::warn!("Desktop peer update to {version} failed: {error}");
+            digest
+                .peer_update_phase(&version, FleetPeerUpdatePhase::Failed)
+                .await;
+        }
+    });
+    Ok(())
+}
+
+async fn apply_peer_update(
+    host: &NativeHost,
+    digest: &FleetDigestProducer,
+    version: &str,
+) -> Result<(), String> {
+    let transfer = download(
+        host,
+        update_api::DownloadUpdateRequest {
+            expected_version: Some(version.to_string()),
+            ..Default::default()
+        },
+    );
+    tokio::pin!(transfer);
+    let mut progress = tokio::time::interval(std::time::Duration::from_secs(1));
+    let pending = loop {
+        tokio::select! {
+            result = &mut transfer => break result?,
+            _ = progress.tick() => {
+                let activity = download_progress().clone();
+                let percent = activity.filter(|activity| activity.version == version)
+                    .and_then(|activity| activity.total.filter(|total| *total > 0)
+                        .map(|total| (activity.downloaded.saturating_mul(100) / total).min(100) as u8));
+                digest.peer_update_phase(version, FleetPeerUpdatePhase::Downloading { percent }).await;
+            }
+        }
+    };
+    if pending.version != version {
+        return Err("The downloaded desktop version changed during the update".into());
+    }
+    digest
+        .peer_update_phase(
+            version,
+            FleetPeerUpdatePhase::restarting_at(openbitfun_obp::now_ms()),
+        )
+        .await;
+    // Give the fleet a chance to read the new state before the shell exits.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    install(host, pending.version).await
 }
 
 fn available_after(
@@ -330,7 +451,7 @@ pub(in crate::backend_protocol) fn check_for_updates(
         if release_pubkey().is_none() {
             return Err(NO_RELEASE_KEY.to_string());
         }
-        serde_json::to_value(discover_update().await?).map_err(|error| error.to_string())
+        serde_json::to_value(discover_controller_update().await?).map_err(|error| error.to_string())
     })
 }
 
@@ -473,8 +594,8 @@ async fn download(
     let release = latest_release(&http_client()?, kind)
         .await?
         .ok_or_else(|| "No update available".to_string())?;
+    request.validate_version(&release.version)?;
     let version = release.version.to_string();
-    request.validate_version(&version)?;
     if let Some(record) = cached {
         if staged_version_satisfies(&record, &release.version) {
             return Ok(record.response());
@@ -706,16 +827,20 @@ pub(in crate::backend_protocol) fn download_update(
     })
 }
 
+fn update_shell_operation() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "app.restart"
+    } else {
+        "app.quit"
+    }
+}
+
 async fn install(host: &NativeHost, version: String) -> Result<(), String> {
     let current = current_version()?;
     if !local_update_supported() {
         return Err(UNSUPPORTED_IN_PLACE_UPDATE.to_string());
     }
-    let operation = if cfg!(target_os = "macos") {
-        "app.restart"
-    } else {
-        "app.quit"
-    };
+    let operation = update_shell_operation();
     if !host.shell().offers(operation) {
         return Err("The attached desktop shell cannot restart for an update".into());
     }

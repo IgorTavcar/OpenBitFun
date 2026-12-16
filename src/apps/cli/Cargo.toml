@@ -29,6 +29,7 @@ name = "terminal_process_contracts"
 path = "tests/terminal_process_contracts.rs"
 
 [dependencies]
+semver.workspace = true
 openbitfun-computer-use = { path = "../../crates/services/computer-use" }
 # Internal crates
 openbitfun-core = { path = "../../crates/assembly/core", features = [

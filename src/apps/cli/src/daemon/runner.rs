@@ -5,7 +5,14 @@
 //! account session, and claims this machine's device identity so it serves
 //! the device on OpenBitFun Link (and in the fleet) whenever the machine is up.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+static RUNNING_DAEMON: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn running_in_this_process() -> bool {
+    RUNNING_DAEMON.load(Ordering::Relaxed)
+}
 
 use anyhow::{anyhow, Result};
 
@@ -27,6 +34,7 @@ pub(crate) async fn run_daemon() -> Result<()> {
 
     let management = super::control::Server::reserve().await?;
     let _management_owner = management.owner_lease();
+    RUNNING_DAEMON.store(true, Ordering::Relaxed);
 
     // The daemon is not bound to the caller's cwd; peer commands carry their
     // own workspace paths. Home is a stable root for the runtime context.
@@ -122,6 +130,7 @@ pub(crate) async fn run_daemon() -> Result<()> {
     remote.shutdown().await;
     runtime.account_routing().stop_device_routing().await;
     pid::remove_pid_file();
+    RUNNING_DAEMON.store(false, Ordering::Relaxed);
     crate::shutdown_mcp_servers().await;
     tracing::info!("openbitfun daemon stopped");
     match exit_error {

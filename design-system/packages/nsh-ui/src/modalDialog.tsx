@@ -27,6 +27,7 @@ const ESCAPE_SAME_PRESS_MS = 150;
 
 export interface ModalHeaderProps {
   title: string;
+  titleSize?: "sm" | "md";
   subtitle?: string;
   leading?: JSX.Element;
   right?: JSX.Element;
@@ -45,7 +46,7 @@ export function ModalHeader(props: ModalHeaderProps) {
         <DialogHeaderLeading style={{ marginLeft: -space(1), marginTop: hasSubtitle() ? -2 : 0 }}>{props.leading}</DialogHeaderLeading>
       </If>
       <DialogHeading style={{ gap: 1 }}>
-        <DialogTitle style={textRecipe("type.heading.dialog")}>{props.title}</DialogTitle>
+        <DialogTitle style={textRecipe(props.titleSize === "sm" ? "type.heading.panel" : "type.heading.dialog")}>{props.title}</DialogTitle>
         <If when={props.subtitle}>{subtitle => <DialogDescription style={textRecipe("type.body.xs")}>{subtitle()}</DialogDescription>}</If>
       </DialogHeading>
       <If when={props.right != null}><DialogHeaderActions>{props.right}</DialogHeaderActions></If>
@@ -117,7 +118,7 @@ export function ModalFooter(props: ModalFooterProps) {
   );
 }
 
-export interface ModalDialogProps extends Pick<ModalHeaderProps, "compact" | "closeHitSlop"> {
+export interface ModalDialogProps extends Pick<ModalHeaderProps, "compact" | "closeHitSlop" | "titleSize"> {
   instantMotion?: boolean;
   labels?: { scrollbar: string; confirmDiscard: string };
   notificationOptions?: Pick<ToastHostProps, "copyLabel" | "copiedLabel" | "onCopy" | "surfaceColor">;
@@ -216,6 +217,7 @@ function ModalCard(props: ModalDialogProps & {
           {titleText => (
             <ModalHeader
               title={titleText()}
+              titleSize={props.titleSize}
               compact={props.compact}
               closeHitSlop={props.closeHitSlop}
               subtitle={props.subtitle}

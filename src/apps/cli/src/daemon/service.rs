@@ -219,8 +219,24 @@ fn ensure_success(program: &str, args: &[&str]) -> Result<()> {
     ))
 }
 
+/// Queue a restart from inside the service rather than waiting for it to stop
+/// the process that requested the restart.
+pub(super) fn queue_peer_update_restart() -> Result<()> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return ensure_systemctl_user_success(&["--no-block", "try-restart", SYSTEMD_UNIT_NAME]);
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let target = format!("gui/{uid}/{LAUNCH_AGENT_LABEL}");
+        return ensure_success("launchctl", &["kickstart", "-k", &target]);
+    }
+    #[cfg(not(unix))]
+    Err(anyhow!("No installed CLI daemon service on this platform"))
+}
+
 /// Whether the auto-start service unit file exists.
-fn service_unit_installed() -> bool {
+pub(super) fn service_unit_installed() -> bool {
     #[cfg(target_os = "macos")]
     {
         launch_agent_path().is_ok_and(|path| path.exists())

@@ -210,6 +210,7 @@ pub const NATIVE_COMMANDS: &[(&str, NativeCommandSupport)] = &[
     ("fleet_bot_set_verbose", NativeCommandSupport::Native),
     ("fleet_bots", NativeCommandSupport::Native),
     ("fleet_call", NativeCommandSupport::Native),
+    ("fleet_check_peer_update", NativeCommandSupport::Native),
     ("fleet_device_detail", NativeCommandSupport::Native),
     ("fleet_events", NativeCommandSupport::Native),
     ("fleet_models", NativeCommandSupport::Native),
@@ -218,6 +219,7 @@ pub const NATIVE_COMMANDS: &[(&str, NativeCommandSupport)] = &[
     ("fleet_recent_sessions", NativeCommandSupport::Native),
     ("fleet_subscribe", NativeCommandSupport::Native),
     ("fleet_ui_bundle", NativeCommandSupport::Native),
+    ("fleet_update_peer", NativeCommandSupport::Native),
     ("fork_session", NativeCommandSupport::Native),
     ("generate_commit_message", NativeCommandSupport::Native),
     ("generate_insights", NativeCommandSupport::Native),
@@ -961,6 +963,7 @@ pub(super) fn dispatch<'a>(
         "fleet_bot_set_verbose" => command_fleet_bot_set_verbose(host, args),
         "fleet_bots" => command_fleet_bots(host, args),
         "fleet_call" => command_fleet_call(host, args),
+        "fleet_check_peer_update" => command_fleet_check_peer_update(host, args),
         "fleet_device_detail" => command_fleet_device_detail(host, args),
         "fleet_events" => command_fleet_events(host, args),
         "fleet_models" => command_fleet_models(host, args),
@@ -969,6 +972,7 @@ pub(super) fn dispatch<'a>(
         "fleet_recent_sessions" => command_fleet_recent_sessions(host, args),
         "fleet_subscribe" => command_fleet_subscribe(host, args),
         "fleet_ui_bundle" => command_fleet_ui_bundle(host, args),
+        "fleet_update_peer" => command_fleet_update_peer(host, args),
         "fork_session" => command_fork_session(host, args),
         "generate_commit_message" => command_generate_commit_message(host, args),
         "generate_insights" => command_generate_insights(host, args),
@@ -3386,6 +3390,16 @@ fn command_fleet_call(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_>
 }
 
 #[inline(never)]
+fn command_fleet_check_peer_update(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::fleet::fleet_api::fleet_check_peer_update(
+            arg(&args, "request", "fleet_check_peer_update")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
 fn command_fleet_device_detail(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
     Box::pin(async move {
         let result = crate::fleet::fleet_api::fleet_device_detail(
@@ -3460,6 +3474,16 @@ fn command_fleet_ui_bundle(host: &Arc<NativeHost>, args: Value) -> DispatchFutur
     Box::pin(async move {
         let result = crate::fleet::fleet_api::fleet_ui_bundle(
             arg(&args, "request", "fleet_ui_bundle")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_fleet_update_peer(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::fleet::fleet_api::fleet_update_peer(
+            arg(&args, "request", "fleet_update_peer")?,
         ).await;
         CommandResponse(result).finish()
     })

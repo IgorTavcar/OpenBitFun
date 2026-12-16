@@ -878,6 +878,8 @@ enum DaemonAction {
     Uninstall,
     /// Show daemon and auto-start service status
     Status,
+    #[command(hide = true)]
+    RestartAfterUpdate,
     /// Show or change whether this device accepts remote control (shared with Desktop)
     RemoteControl {
         #[arg(value_enum)]
@@ -1795,6 +1797,16 @@ async fn run_cli() -> Result<()> {
             DaemonAction::Install => daemon::install_service()?,
             DaemonAction::Uninstall => daemon::uninstall_service()?,
             DaemonAction::Status => daemon::print_status()?,
+            DaemonAction::RestartAfterUpdate => {
+                let outcome = daemon::restart_daemon_after_update(&std::env::current_exe()?);
+                if !matches!(
+                    outcome,
+                    daemon::DaemonUpdateRestartOutcome::DetachedRestarted
+                        | daemon::DaemonUpdateRestartOutcome::ServiceRestarted { .. }
+                ) {
+                    anyhow::bail!("CLI restart after update did not complete: {outcome:?}");
+                }
+            }
             DaemonAction::RemoteControl { setting } => {
                 use openbitfun_core::service::remote_connect::device;
                 if let Some(setting) = setting {

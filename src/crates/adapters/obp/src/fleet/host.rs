@@ -23,12 +23,13 @@
 //! newest web UI among the online fleet hosts a browser can run against this
 //! entry, with every holder of that bundle for the server's pool.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use openbitfun_link::session::Link;
 use openbitfun_link::{MeshPeer, MeshRoute};
 use openbitfun_product_domains::fleet::*;
@@ -55,6 +56,10 @@ use crate::events::EventHub;
 
 /// Every `fleet_*` verb a host dispatcher hands to [`FleetHost::dispatch`].
 pub const FLEET_HOST_COMMANDS: &[&str] = &[
+    FLEET_UPDATE_PEER,
+    FLEET_APPLY_UPDATE,
+    FLEET_CHECK_PEER_UPDATE,
+    FLEET_CHECK_UPDATE,
     "fleet_attention",
     "fleet_attention_mark_read",
     "fleet_blob_get",
@@ -84,6 +89,8 @@ pub const FLEET_HOST_COMMANDS: &[&str] = &[
 /// The owner verbs (`fleet_v1`): same-account host verbs another runtime
 /// host calls on the mesh listener (`ObpBackend::is_account_device_host_verb`).
 pub const FLEET_OWNER_VERBS: &[&str] = &[
+    FLEET_APPLY_UPDATE,
+    FLEET_CHECK_UPDATE,
     "fleet_digest",
     "fleet_replay",
     // The account replica (`fleet::replica`, `account_replica_v1`).
@@ -1161,6 +1168,8 @@ pub struct FleetHost {
     transport: Arc<dyn FleetPeerTransport>,
     /// The account replica's exchange, once the host attached one.
     replica: Mutex<Option<Arc<super::replica::ReplicaSync>>>,
+    /// Devices checked since the last controller update check. Initially no check was requested.
+    peer_update_checks: Mutex<Option<HashSet<String>>>,
     /// A local-only fleet: the device network is off.
     local_only: bool,
 }
@@ -1271,10 +1280,12 @@ impl FleetHost {
             watcher: Mutex::new(None),
             transport,
             replica: Mutex::new(None),
+            peer_update_checks: Mutex::new(None),
             local_only,
         });
         let weak = Arc::downgrade(&sync);
         let attention = Arc::downgrade(&attention);
+        let fleet = Arc::downgrade(&host);
         let watcher = tokio::spawn(async move {
             let mut events = hub.subscribe(None);
             loop {
@@ -1291,6 +1302,15 @@ impl FleetHost {
                     .any(|event| event.event == FLEET_DIGEST_CHANGED_EVENT)
                 {
                     sync.local_changed();
+                }
+                if batch
+                    .events
+                    .iter()
+                    .any(|event| event.event == FLEET_INDEX_CHANGED_EVENT)
+                {
+                    if let Some(fleet) = fleet.upgrade() {
+                        fleet.check_newly_online_peers();
+                    }
                 }
                 // The Inbox is a projection of the index.
                 if batch.events.iter().any(|event| {
@@ -1458,6 +1478,30 @@ impl FleetHost {
             return Some(result.map_err(FleetCallError::into_message));
         }
         Some(match command {
+            FLEET_CHECK_PEER_UPDATE => match request_of::<FleetPeerUpdateCheckRequest>(&args) {
+                Ok(request) => self.check_peer_update(request).await.and_then(to_value),
+                Err(error) => Err(error),
+            },
+            FLEET_CHECK_UPDATE => match request_of::<FleetPeerUpdateCheckRequest>(&args) {
+                Ok(request) if request.device_id == self.device_id => {
+                    self.backend.check_peer_update().await.and_then(to_value)
+                }
+                Ok(_) => Err("The update check was addressed to a different device".to_string()),
+                Err(error) => Err(error),
+            },
+            FLEET_UPDATE_PEER => match request_of::<FleetPeerUpdateRequest>(&args) {
+                Ok(request) => self.update_peer(request).await.and_then(to_value),
+                Err(error) => Err(error),
+            },
+            FLEET_APPLY_UPDATE => match request_of::<FleetPeerUpdateRequest>(&args) {
+                Ok(request) if request.device_id == self.device_id => self
+                    .backend
+                    .start_peer_update(request.version)
+                    .await
+                    .and_then(to_value),
+                Ok(_) => Err("The update was addressed to a different device".to_string()),
+                Err(error) => Err(error),
+            },
             "fleet_bots" => {
                 request_of::<FleetBotsRequest>(&args).and_then(|_| to_value(self.bots()))
             }
@@ -1496,6 +1540,130 @@ impl FleetHost {
             "fleet_ui_bundle" => self.ui_bundle().await.and_then(to_value),
             other => Err(format!("fleet verb {other} has no handler on this host")),
         })
+    }
+
+    pub async fn check_peer_update(
+        &self,
+        request: FleetPeerUpdateCheckRequest,
+    ) -> Result<FleetPeerUpdateCheckResponse, String> {
+        if self.local_only || request.device_id == self.device_id {
+            return Err(
+                "Checking a peer for updates requires another online device in your fleet".into(),
+            );
+        }
+        let gate = self
+            .index
+            .device_facts(&request.device_id)
+            .as_ref()
+            .and_then(peer_update_check_gate)
+            .ok_or_else(|| "The selected device does not support peer update checks".to_string())?;
+        if !gate.allowed {
+            return Err(if gate.reason.as_deref() == Some("device_offline") {
+                "The selected device is offline".to_string()
+            } else {
+                "The selected device needs a newer OpenBitFun build to check updates remotely"
+                    .to_string()
+            });
+        }
+        let response = self
+            .transport
+            .call(
+                &request.device_id,
+                FLEET_CHECK_UPDATE,
+                json!({ "request": request }),
+            )
+            .await;
+        self.sync.hint(&request.device_id);
+        serde_json::from_value(response.map_err(FleetCallError::into_message)?)
+            .map_err(|error| format!("Invalid peer update check result: {error}"))
+    }
+
+    /// Starts one round of checks, including peers that finish connecting after startup.
+    pub fn refresh_peer_updates(self: &Arc<Self>) {
+        if self.local_only {
+            return;
+        }
+        *self
+            .peer_update_checks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(HashSet::new());
+        self.check_newly_online_peers();
+    }
+
+    fn check_newly_online_peers(self: &Arc<Self>) {
+        let targets: Vec<_> = {
+            let mut round = self
+                .peer_update_checks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let Some(checked) = round.as_mut() else {
+                return;
+            };
+            self.index
+                .device_ids()
+                .into_iter()
+                .filter(|id| {
+                    !checked.contains(id)
+                        && self
+                            .index
+                            .device_facts(id)
+                            .as_ref()
+                            .and_then(peer_update_check_gate)
+                            .is_some_and(|gate| gate.allowed)
+                        && checked.insert(id.clone())
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let fleet = Arc::downgrade(self);
+        tokio::spawn(async move {
+            futures::stream::iter(targets)
+                .for_each_concurrent(4, |device_id| async {
+                    if let Some(fleet) = fleet.upgrade() {
+                        if let Err(error) = fleet
+                            .check_peer_update(FleetPeerUpdateCheckRequest { device_id })
+                            .await
+                        {
+                            log::debug!("Peer update check failed: {error}");
+                        }
+                    }
+                })
+                .await;
+        });
+    }
+
+    pub async fn update_peer(&self, request: FleetPeerUpdateRequest) -> Result<(), String> {
+        if self.local_only || request.device_id == self.device_id {
+            return Err("The update requires another online device in your fleet".into());
+        }
+        let target = self
+            .index
+            .device_facts(&request.device_id)
+            .filter(|facts| facts.state == FleetDeviceState::Online)
+            .filter(|facts| matches!(facts.host_kind, FleetHostKind::Desktop | FleetHostKind::Cli))
+            .ok_or_else(|| {
+                "The selected device is offline or does not support updates".to_string()
+            })?;
+        let offered = self
+            .index
+            .partition(&target.device_id)
+            .and_then(|partition| partition.peer_update)
+            .is_some_and(|update| update.phase.can_start() && update.version == request.version);
+        if !offered {
+            return Err("The selected device is no longer offering this update".into());
+        }
+        let result = self
+            .transport
+            .call(
+                &target.device_id,
+                FLEET_APPLY_UPDATE,
+                json!({ "request": request }),
+            )
+            .await;
+        self.sync.hint(&target.device_id);
+        result.map(|_| ()).map_err(FleetCallError::into_message)
     }
 
     /// `fleet_bots`: account-wide IM bot channel projection merging live host
