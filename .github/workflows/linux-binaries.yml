@@ -62,7 +62,7 @@ jobs:
     # Skipped when the caller already built and uploaded the shared web UI.
     if: inputs.prebuilt_web_ui_artifact == ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -86,17 +86,6 @@ jobs:
             target/nsh-runtime
             ~/.nsh
           key: nsh-web-runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/install-nsh.mjs', 'scripts/nsh-motion-runtime.mjs', 'patches/**') }}
-
-      - name: Install LLVM tools for the NSH browser runtime
-        if: steps.nsh-web-runtime.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang llvm
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile

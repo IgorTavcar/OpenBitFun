@@ -176,7 +176,7 @@ Git インサイトパネル、スライド作業場、定型フォーム——�
 <summary><b>ダウンロードとソースからの実行（Desktop · CLI · Mobile）</b></summary>
 
 - **ダウンロード**：[公式ダウンロードページ](https://openbitfun.com/download) または [GitHub Releases](https://github.com/openBitFun/OpenBitFun/releases) から macOS / Windows / Linux 版を入手できます（[ユーザーガイド](https://playbook.openbitfun.com) · [署名検証](./docs/verify-downloads.md)）。
-- **デスクトップをソースから実行**：Node.js 22.12+、pnpm 12.26.0、Rust 1.97+ が必要です（Linux は GTK4 / libadwaita / WebKitGTK 6.0 開発パッケージも必要）。`pnpm install` で NSH CLI（`v0.9.0`）が自動導入されます：
+- **デスクトップをソースから実行**：Node.js 22.12+、pnpm 12.26.0、Rust 1.97+ が必要です（Linux は GTK4 / libadwaita / WebKitGTK 6.0 開発パッケージも必要）。`pnpm install` で NSH CLI（`v0.10.0`）が自動導入されます：
   ```bash
   pnpm install
   pnpm run desktop:dev

@@ -68,7 +68,6 @@ test('applyPatch reports the failing patch path on mismatch', () => {
 test('.gitattributes pins patch files and patches/ assets to LF', () => {
   const checked = [
     `${PATCH_DIR}/base.patch`,
-    `${PATCH_DIR}/cli.patch`,
     `${PATCH_DIR}/web.patch`,
     `${PATCH_DIR}/macos.patch`,
     `${PATCH_DIR}/windows.patch`,

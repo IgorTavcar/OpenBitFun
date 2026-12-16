@@ -291,10 +291,18 @@ export function AskUser(props: { questions: readonly AskQuestion[]; answers?: Re
           <Each of={question().customOption ? [...question().options, question().customOption!] : question().options} key={option => option.value}>
             {option => {
               const checked = () => selected(question().id).includes(option().value);
-              const shared = () => ({ label: option().label, description: option().description, checked: checked(), disabled: locked() || option().disabled,
-                onCheckedChange: (next: boolean) => change(question(), option(), next), style: { width: "100%" as const, minHeight: 34,
-                  paddingHorizontal: space(2), backgroundColor: checked() ? token("color.selection.surface") : "transparent" } });
-              return <If when={question().selectionMode === "multiple"} else={<Radio {...shared()} />}><Checkbox {...shared()} /></If>;
+              const disabled = () => locked() || option().disabled;
+              const onCheckedChange = (next: boolean) => change(question(), option(), next);
+              const rowStyle = (): ViewStyle => ({
+                width: "100%", minHeight: 34, paddingHorizontal: space(2),
+                backgroundColor: checked() ? token("color.selection.surface") : "transparent",
+              });
+              return <If when={question().selectionMode === "multiple"}
+                else={<Radio label={option().label} description={option().description} checked={checked()}
+                  disabled={disabled()} onCheckedChange={onCheckedChange} style={rowStyle()} />}>
+                <Checkbox label={option().label} description={option().description} checked={checked()}
+                  disabled={disabled()} onCheckedChange={onCheckedChange} style={rowStyle()} />
+              </If>;
             }}
           </Each>
         </RadioGroup>

@@ -176,7 +176,7 @@ Git 看板、PPT 工作台、效率表单——说出想法，Agent 就能做出
 <summary><b>下载安装与源码运行（Desktop · CLI · Mobile）</b></summary>
 
 - **安装包下载**：前往[官方下载页](https://openbitfun.com/zh/download)或 [GitHub Releases](https://github.com/openBitFun/OpenBitFun/releases)（[使用手册](https://playbook.openbitfun.com) · [下载校验](./docs/verify-downloads.zh-CN.md)）。
-- **源码运行桌面端**：需 Node.js 22.12+、pnpm 12.26.0、Rust 1.97+（Linux 另需 GTK4 / libadwaita / WebKitGTK 6.0 开发包），`pnpm install` 会自动安装锁定版 NSH CLI（`v0.9.0`）：
+- **源码运行桌面端**：需 Node.js 22.12+、pnpm 12.26.0、Rust 1.97+（Linux 另需 GTK4 / libadwaita / WebKitGTK 6.0 开发包），`pnpm install` 会自动安装锁定版 NSH CLI（`v0.10.0`）：
   ```bash
   pnpm install
   pnpm run desktop:dev

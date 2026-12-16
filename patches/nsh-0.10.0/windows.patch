@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index ba7a660..a9e24bf 100644
+index 1871938..1e5c3a6 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -684,10 +684,12 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
+@@ -711,10 +711,12 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
      }
      // The run has ended (or the UI thread panicked, dropping `done`): the
      // process ends with the UI thread still waiting, as the doc above says.
@@ -19,7 +19,7 @@ index ba7a660..a9e24bf 100644
  }
  
  /// Whether the app was started with
-@@ -890,6 +892,10 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
+@@ -917,6 +919,10 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
      nsh_core::restart::run_at_exit();
      if RESTART.take() {
          if dev_host {
