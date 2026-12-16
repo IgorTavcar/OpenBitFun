@@ -132,12 +132,17 @@ test("an immediate follow-up shows before its receipt and keeps its place throug
   const invoke = backend.handlers["openbitfun.invoke"];
   let accept!: (reply: unknown) => void;
   let nextId = "";
+  let markSubmitted!: () => void;
+  const submitted = new Promise<void>(resolve => { markSubmitted = resolve; });
   const settled: Record<string, unknown>[] = [];
   backend.handlers["openbitfun.invoke"] = data => {
     const call = data as { action?: string; request?: Request };
     if (call.action === "submit_user_message") {
       nextId = call.request?.turnId ?? "";
-      return new Promise(resolve => { accept = resolve; });
+      return new Promise(resolve => {
+        accept = resolve;
+        markSubmitted();
+      });
     }
     if (call.action === "get_session_transcript_view" && settled.length) {
       return { ok: true, value: { sessionId: firstSession, mode: "full", turns: settled, hasEarlier: false } };
@@ -159,6 +164,7 @@ test("an immediate follow-up shows before its receipt and keeps its place throug
   await app.waitFor("Steer this session");
   await app.type("composer", followup);
   const sending = app.press("Send");
+  await Promise.race([submitted, sending]);
   await app.waitUntil(() => app.texts().includes(followup));
   await app.waitUntil(() => Boolean(nextId) && app.shows(`id:user-message-surface-pending-${nextId}`));
   expect(composerValue(app)).toBe("");
@@ -216,8 +222,13 @@ test("refusing a second steering message restores its draft and keeps the accept
       ok: true, value: { outcome: "steered", turnId: "active", queueItemId: call.request?.turnId, steeringId: "a" },
     };
     refusedTurnId = call.request?.turnId ?? "";
-    return new Promise(resolve => { refuse = resolve; });
+    return new Promise(resolve => {
+      refuse = resolve;
+      markSecondSubmitted();
+    });
   };
+  let markSecondSubmitted!: () => void;
+  const secondSubmitted = new Promise<void>(resolve => { markSecondSubmitted = resolve; });
   const app = await open("../App.tsx", { ...desktop, host: { handlers: backend.handlers } });
   await openSession(app, "NSH skeleton");
   backend.setRunningTurn(firstSession, "active");
@@ -228,6 +239,7 @@ test("refusing a second steering message restores its draft and keeps the accept
   await app.waitFor("First follow-up");
   await app.type("composer", "Second follow-up");
   const sending = app.press("Send");
+  await Promise.race([secondSubmitted, sending]);
   await app.waitUntil(() => typeof refuse === "function" && app.texts().includes("Second follow-up"));
   expect(app.layout("First follow-up")!.y < app.layout("Second follow-up")!.y).toBe(true);
   refuse({ ok: false, error: "Host refused the second message" });

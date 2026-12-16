@@ -172,10 +172,15 @@ test("a lost continuation reply can be retried after its source moves to the oth
   const { backend, requests } = fixture({ withBranch: true, dropFirstReply: true });
   const invoke = backend.handlers["openbitfun.invoke"];
   let releaseFirstReply: (() => void) | undefined;
+  let markFirstSent!: () => void;
+  const firstSent = new Promise<void>(resolve => { markFirstSent = resolve; });
   backend.handlers["openbitfun.invoke"] = payload => {
     const reply = invoke(payload);
     if ((payload as { action?: string }).action !== "submit_user_message" || releaseFirstReply) return reply;
-    return new Promise(resolve => { releaseFirstReply = () => resolve(reply); });
+    return new Promise(resolve => {
+      releaseFirstReply = () => resolve(reply);
+      markFirstSent();
+    });
   };
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
   await openSession(app, sourceRow.sessionName);
@@ -186,7 +191,8 @@ test("a lost continuation reply can be retried after its source moves to the oth
   await app.waitFor("secondary-session-pane >> external-history-open-source");
 
   const firstSend = app.press("label:Send");
-  await app.waitUntil(() => releaseFirstReply !== undefined);
+  await Promise.race([firstSent, firstSend]);
+  expect(releaseFirstReply).not.toBeUndefined();
   await app.hover("id:split-divider-proximity-left");
   await app.press("split-divider-swap");
   await app.waitFor("secondary-session-pane >> external-history-fork");
