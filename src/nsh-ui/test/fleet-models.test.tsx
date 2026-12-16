@@ -47,7 +47,7 @@ const CATALOG: Record<string, Record<string, unknown>> = {
       { deviceId: "dev-a", name: "MacBook", hostKind: "desktop", state: "online", online: true, isThisDevice: true,
         models: [model("cfg-primary", "Primary model", "cfg-primary", true, true), model("cfg-fast", "Fast model", "cfg-fast")] },
       { deviceId: "dev-b", name: "linux-box", hostKind: "cli", state: "online", online: true, isThisDevice: false,
-        models: [model("big", "Big model", "fleet:dev-b/big", true, true)] },
+        models: [{ ...model("big", "Big model", "fleet:dev-b/big", true, true), contextWindow: 128_000 }] },
       { deviceId: "dev-c", name: "old-laptop", hostKind: "desktop", state: "offline", online: false, isThisDevice: false,
         unavailableReason: "device_offline", models: [model("gone", "Gone model", "fleet:dev-c/gone", false)] },
     ],
@@ -176,9 +176,21 @@ test("setting context length for a cross-device fleet model writes to the sessio
   }] } });
   await openSession(app, "Fix flaky test");
   await app.press("bot-capsule-trigger");
+  await app.hover("label:model-option-cfg-fast");
+  await app.waitFor("context-option-256000");
+  await app.press("context-option-256000");
+  await app.waitFor("label:bot-capsule-trigger >> text:Fast model");
   await app.press("id:model-device-toggle-dev-b");
+  await app.hover("label:model-option-fleet:dev-b/big");
+  await app.waitFor("id:model-config-side-panel >> text:Big model");
+  expect(app.accessibility("context-option-128000")?.selected).toBe(true);
   await app.press("label:model-option-fleet:dev-b/big");
   await app.waitFor("label:bot-capsule-trigger >> text:Big model");
+  // Clear the previous model's override so the host follows this model's catalog.
+  expect(host.fleetCalls.filter(call => call.command === "update_session_model").at(-1)).toMatchObject({
+    target: "dev-a",
+    args: { request: { modelName: "fleet:dev-b/big", contextWindowOverride: null } },
+  });
   await app.waitFor("id:model-config-side-panel");
   await app.press("context-option-500000");
   await app.waitUntil(() =>
@@ -193,6 +205,9 @@ test("setting context length for a cross-device fleet model writes to the sessio
     target: "dev-a",
     args: { request: { modelName: "fleet:dev-b/big", contextWindowOverride: 500_000 } },
   });
+  await app.hover("label:model-option-cfg-fast");
+  await app.waitFor("id:model-config-side-panel >> text:Fast model");
+  expect(app.accessibility("context-option-256000")?.selected).toBe(true);
 });
 
 test("an entry without fleet_models keeps the local model list", async () => {

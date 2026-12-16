@@ -229,8 +229,8 @@ export const defaultModels = signal<Record<string, string | null | undefined>>({
 export const defaultModelId = signal<string | null>(null);
 /** `sessionKey` → the model the host reported or the user picked in this surface. */
 export const sessionModels = signal<Record<string, string>>({});
-/** `sessionKey` → explicit context length in tokens reported by host or picked here (`null`/absent = default 300K). */
-export const sessionContextLengths = signal<Record<string, number | null>>({});
+/** The host persists the active override. Keep confirmed picks for other models while this workspace is open. */
+const sessionContextLengths = signal<Record<string, ReadonlyMap<string, number>>>({});
 /** `sessionKey` → pool id when the session is bound to a model pool. */
 const sessionPoolIds = signal<Record<string, string>>({});
 export const modelPickerOpen = signal(false);
@@ -593,7 +593,7 @@ function optionOf(entry: ModelCatalogEntry, legacyModelNameKeying: boolean): Mod
 export interface ChooseModelOptions {
   /** Explicit reasoning preset (`null` = model default); omitted defaults to `"high"` when offered. */
   reasoningPreset?: string | null;
-  /** Explicit context length in tokens; omitted keeps session's current length (or 300K default). */
+  /** Omitted restores the target model's selection. Null clears its override. */
   contextWindowOverride?: number | null;
   /** Keep the model picker open after applying (used when adjusting settings inside the submenu). */
   keepOpen?: boolean;
@@ -611,20 +611,38 @@ export function defaultReasoningPresetFor(
   return high ? high.id : null;
 }
 
-/** Explicit session context length if set, or the default `300K` (`300_000`) tokens. */
-export function contextLengthForSession(sessionId: string | null, deviceId?: string): number {
-  if (!sessionId) return DEFAULT_SESSION_CONTEXT_TOKENS;
-  const key = sessionKey(sessionId, deviceId ?? activeSessionDevice());
-  const stored = sessionContextLengths()[key];
-  return typeof stored === "number" && stored > 0 ? stored : DEFAULT_SESSION_CONTEXT_TOKENS;
+/** Preview and selection must address the same model, including qualified fleet references. */
+export function contextLengthForSession(
+  sessionId: string | null,
+  deviceId = activeSessionDevice(),
+  modelId = modelIdForSession(sessionId, deviceId),
+): number {
+  return explicitContextLengthForSession(sessionId, deviceId, modelId)
+    ?? modelContextOf(modelId, deviceId)?.contextWindow
+    ?? DEFAULT_SESSION_CONTEXT_TOKENS;
 }
 
-/** Explicit stored context length for a session, or `null` when not overridden yet. */
-export function explicitContextLengthForSession(sessionId: string | null, deviceId?: string): number | null {
-  if (!sessionId) return null;
-  const key = sessionKey(sessionId, deviceId ?? activeSessionDevice());
-  const stored = sessionContextLengths()[key];
-  return typeof stored === "number" && stored > 0 ? stored : null;
+export function explicitContextLengthForSession(
+  sessionId: string | null,
+  deviceId = activeSessionDevice(),
+  modelId = modelIdForSession(sessionId, deviceId),
+): number | null {
+  if (!sessionId || !modelId) return null;
+  const stored = sessionContextLengths()[sessionKey(sessionId, deviceId)];
+  if (!stored) return null;
+  const exact = stored.get(modelId);
+  if (exact !== undefined) return exact;
+  // The session target can arrive before the catalog resolves a legacy model name.
+  for (const [ref, tokens] of stored) {
+    if (resolveModelRef(ref, deviceId) === modelId) return tokens;
+  }
+  return null;
+}
+
+/** Null follows the target's catalog. Omitting the field would keep the previous model's override. */
+export function contextOverrideForModelPick(sessionId: string | null, deviceId: string, modelId: string): number | null {
+  return explicitContextLengthForSession(sessionId, deviceId, modelId)
+    ?? (modelContextOf(modelId, deviceId)?.contextWindow ? null : DEFAULT_SESSION_CONTEXT_TOKENS);
 }
 
 export const activeContextLength = computed<number>(() =>
@@ -635,11 +653,17 @@ export const activeContextLengthLabel = computed<string>(() =>
   formatContextLengthLabel(activeContextLength()),
 );
 
-function applyContextLengthToSession(key: string, tokens: number | null): void {
-  sessionContextLengths.update(current => (current[key] === tokens ? current : { ...current, [key]: tokens }));
+function applyContextLengthToSession(key: string, modelId: string, tokens: number | null): void {
+  sessionContextLengths.update(current => {
+    if ((current[key]?.get(modelId) ?? null) === tokens) return current;
+    const selections = new Map(current[key]);
+    if (tokens === null) selections.delete(modelId);
+    else selections.set(modelId, tokens);
+    return { ...current, [key]: selections };
+  });
 }
 
-/** Binds the target (or active) session to a model, with default `high` reasoning and `300K` context length when unspecified. */
+/** Binds the target (or active) session to a model and its context selection. */
 export async function chooseModel(
   modelId: string,
   target?: SessionModelTarget,
@@ -687,8 +711,8 @@ export async function chooseModel(
 
   const effectiveContext =
     options && "contextWindowOverride" in options
-      ? options.contextWindowOverride ?? DEFAULT_SESSION_CONTEXT_TOKENS
-      : contextLengthForSession(sessionId, deviceId);
+      ? options.contextWindowOverride ?? null
+      : contextOverrideForModelPick(sessionId, deviceId, resolved);
 
   const scope = modelScopeRevision;
   const write = bumpWriteGen(key);
@@ -728,7 +752,7 @@ export async function chooseModel(
       setSessionModelBinding(key, sessionId, resolved, null);
       if (deviceId === deviceContext()) defaultModelId.set(resolved);
       applyReasoningToSession(key, sendReasoning ? preset : null);
-      applyContextLengthToSession(key, effectiveContext);
+      applyContextLengthToSession(key, resolved, effectiveContext);
     });
   } finally {
     release();
@@ -1063,9 +1087,11 @@ export async function ensureReasoningLoaded(target?: SessionModelTarget): Promis
           if (result.reasoningPreset !== undefined) {
             applyReasoningToSession(key, result.reasoningPreset ?? null);
           }
-          if (result.contextWindowOverride !== undefined) {
+          const contextModel = modelIdForSession(sessionId, deviceId) ?? modelRef;
+          if (contextModel && result.contextWindowOverride !== undefined) {
             applyContextLengthToSession(
               key,
+              contextModel,
               typeof result.contextWindowOverride === "number" && result.contextWindowOverride > 0
                 ? result.contextWindowOverride
                 : null,
@@ -1259,7 +1285,7 @@ export async function chooseContextLength(
       if (canSendReasoning) {
         applyReasoningToSession(key, desiredReasoning);
       }
-      applyContextLengthToSession(key, tokens);
+      applyContextLengthToSession(key, resolvedModel, tokens);
     });
   } finally {
     release();
