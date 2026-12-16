@@ -4699,7 +4699,8 @@ test("a background download from an older host still shows progress and asks bef
     event: "openbitfun-update-ready",
     payload: { version: "2.0.9" },
   });
-  await app.waitFor("Update 2.0.1 is ready to install");
+  await app.waitFor("label:app-update-restart-prompt >> text:Update");
+  await app.waitFor("Restart OpenBitFun to install the downloaded update");
   await app.waitFor("id:app-update-progress", { state: "gone" });
   await app.press("label:app-update-restart-later");
   await app.waitFor("id:account-update-restart");
@@ -4758,7 +4759,7 @@ test("automatic update discovery supersedes a postponed restart and downloads a 
   const discover = async (version: string) => {
     available = version;
     await app.host.send("openbitfun.event", { event: "update://availability", payload: null });
-    await app.waitFor("id:account-update-download");
+    await app.waitFor("id:account-update-download >> text:Update");
   };
   const download = async (count: number, version: string) => {
     const click = app.press("id:account-update-download");
@@ -4778,7 +4779,7 @@ test("automatic update discovery supersedes a postponed restart and downloads a 
   expect(downloads).toEqual([]);
   await download(1, "2.0.1");
   await app.press("label:app-update-restart-later");
-  await app.waitFor("id:account-update-restart");
+  await app.waitFor("id:account-update-restart >> text:Restart");
   await app.press("id:account-update-restart");
   await app.waitFor("label:app-update-restart-prompt");
   await app.press("label:app-update-restart-later");

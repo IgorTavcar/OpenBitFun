@@ -317,7 +317,7 @@ import {
   focusRingStyle,
   type ControlSurface,
 } from "./src/ui/primitives";
-import { UpdateAction, UpdateProgress } from "./src/ui/UpdateCapsule";
+import { SidebarCapsule, UpdateAction, UpdateProgress } from "./src/ui/UpdateCapsule";
 import {
   AccountAuthModal,
   onAccountAuthChanged,
@@ -1067,7 +1067,8 @@ function AccountRow() {
                 onPress={() => void downloadAppUpdate()} />
             </If>
             <If when={updatePhase() === "ready"}>
-              <UpdateAction
+              <SidebarCapsule
+                label="Restart"
                 testID="account-update-restart"
                 accessibilityLabel={tr("shell.restartToUpdate")}
                 tooltip="Restart to update"
@@ -3638,7 +3639,7 @@ function AppUpdateProgressNotice() {
 function AppUpdateRestartPrompt() {
   return (
     <ModalDialog open={updatePromptOpen()} size="sm" accessibilityLabel="app-update-restart-prompt"
-      title={tr("shell.updates.readyVersion", { version: updateVersion() })}
+      title={tr("shell.updates.restartTitle")} titleSize="sm"
       onClose={() => updatePromptOpen.set(false)}
       footer={<View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
         <Button size="sm" variant="secondary" label={tr("shell.updates.later")}
