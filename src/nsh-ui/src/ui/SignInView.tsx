@@ -60,6 +60,8 @@ export interface SignInViewProps {
   /** Whether this host signs in with the email code; without it Continue starts the browser sign-in. */
   emailCode: boolean;
   email?: string;
+  /** Mobile launchers can wait for an explicit tap before showing the keyboard. */
+  emailAutoFocus?: boolean;
   onEmailChange?: (value: string) => void;
   onContinue: () => void;
   /** "Use on this device only" (desktop only). */
@@ -248,7 +250,7 @@ function EmailStep(outer: { p: SignInViewProps }) {
           placeholder={tr("signin.emailPlaceholder")}
           content="email"
           size="lg"
-          autoFocus
+          autoFocus={props.emailAutoFocus ?? true}
           accessibilityLabel={`${props.idPrefix}-email-input`}
         />
       </If>
