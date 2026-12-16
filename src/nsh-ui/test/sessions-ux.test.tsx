@@ -2523,6 +2523,7 @@ test("composer syncs session model from get_session_model_target, omits open ske
             sessionId: "sess-1",
             selection: { kind: "model", model_ref: "fast-small" },
             reasoningPreset: "high",
+            contextWindowOverride: 128_000,
           },
         };
       }
@@ -2563,7 +2564,12 @@ test("composer syncs session model from get_session_model_target, omits open ske
     sessionId: "sess-1",
     modelName: "cfg-fast",
     reasoningPreset: "low",
+    contextWindowOverride: 128_000,
   });
+  expect(app.accessibility("context-option-128000")?.selected).toBe(true);
+  await app.hover("label:model-option-cfg-primary");
+  await app.waitFor("id:model-config-side-panel >> text:Primary model");
+  expect(app.accessibility("context-option-128000")?.selected).toBe(false);
   await app.keyboard.press("escape");
   await app.waitFor("id:model-picker", { state: "gone" });
 
@@ -2621,7 +2627,7 @@ test("the model menu keeps reasoning selected until its device accepts the new p
   ]);
 });
 
-test("the model menu validates and applies custom session context length", async () => {
+test("the model menu validates and restores custom session context length per model", async () => {
   const backend = createBackend();
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
   await openSession(app, "NSH skeleton");
@@ -2648,6 +2654,28 @@ test("the model menu validates and applies custom session context length", async
   );
   await app.waitFor("id:model-config-side-panel >> text:64K");
   expect(app.shows("label:bot-capsule-trigger >> text:64K")).toBe(false);
+
+  // Previewing a different model must not carry over or write the custom length.
+  const writes = () => backend.calls.filter(call => call.action === "update_session_model");
+  const beforeHover = writes().length;
+  await app.hover("label:model-option-cfg-fast");
+  await app.waitFor("id:model-config-side-panel >> text:Fast model");
+  expect(app.accessibility("context-option-300000")?.selected).toBe(true);
+  expect(writes()).toHaveLength(beforeHover);
+
+  await app.press("label:model-option-cfg-fast");
+  await app.waitFor("label:bot-capsule-trigger >> text:Fast model");
+  expect(writes().at(-1)?.request).toMatchObject({ modelName: "cfg-fast", contextWindowOverride: 300_000 });
+  await app.press("context-option-500000");
+  await app.waitUntil(() => app.accessibility("context-option-500000")?.selected === true);
+  await app.hover("label:model-option-cfg-primary");
+  await app.waitFor("id:model-config-side-panel >> text:64K");
+  await app.press("label:model-option-cfg-primary");
+  await app.waitFor("label:bot-capsule-trigger >> text:Primary model");
+  expect(writes().at(-1)?.request).toMatchObject({ modelName: "cfg-primary", contextWindowOverride: 64_000 });
+  await app.hover("label:model-option-cfg-fast");
+  await app.waitFor("id:model-config-side-panel >> text:Fast model");
+  expect(app.accessibility("context-option-500000")?.selected).toBe(true);
 });
 
 test("hovering model picker rows keeps the list width and position steady across desktop widths", async () => {

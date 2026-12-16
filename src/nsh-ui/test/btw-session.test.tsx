@@ -362,6 +362,12 @@ test("BTW shares model config side panel, composer controls, and aligned pane fo
   expect(app.shows("context-option-256000")).toBe(true);
   await app.press("reasoning-option-low");
   await app.press("context-option-256000");
+  await app.hover("model-option-cfg-primary");
+  await app.waitFor("id:model-config-side-panel >> text:Primary model");
+  expect(app.accessibility("context-option-256000")?.selected).toBe(false);
+  await app.hover("model-option-cfg-fast");
+  await app.waitFor("id:model-config-side-panel >> text:Fast model");
+  expect(app.accessibility("context-option-256000")?.selected).toBe(true);
   await app.keyboard.press("escape");
   await app.waitFor("id:model-config-side-panel", { state: "gone" });
   expect(modelWrites).toHaveLength(0);

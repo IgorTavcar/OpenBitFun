@@ -182,7 +182,9 @@ test("cross-device fleet swap preserves both loaded transcripts and keeps live s
 test("swapping while the right pane is still loading finishes loading on the left without reloading the already-loaded pane", async () => {
   const backend = createBackend();
   const baseInvoke = backend.handlers["openbitfun.invoke"];
-  const pendingSecondaryLoads: Array<() => void> = [];
+  let releaseStaleLoad!: () => void;
+  let onLoad!: () => void;
+  const loadStarted = new Promise<void>(resolve => { onLoad = resolve; });
   let holdNextSession2 = true;
   backend.handlers["openbitfun.invoke"] = data => {
     const payload = data as { action?: string; request?: { session_id?: string } };
@@ -190,12 +192,14 @@ test("swapping while the right pane is still loading finishes loading on the lef
       holdNextSession2 = false;
       const result = baseInvoke(data);
       return new Promise(resolve => {
-        pendingSecondaryLoads.push(() => resolve(result));
+        releaseStaleLoad = () => resolve(result);
+        onLoad();
       });
     }
     return baseInvoke(data);
   };
-  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  // The read stays pending across the swap. Avoid waiting for host idle on each gesture.
+  const app = await open("../App.tsx", { ...DESKTOP, clock: {}, host: { handlers: backend.handlers } });
 
   await openSession(app, "NSH skeleton");
   await app.waitFor(`${PRIMARY} >> text:Port the session list.`);
@@ -204,7 +208,9 @@ test("swapping while the right pane is still loading finishes loading on the lef
   ).length;
 
   const openSplit = app.press("id:session-split-toggle");
-  await app.waitUntil(() => pendingSecondaryLoads.length === 1);
+  // A concurrent app.waitUntil can take the host call and block on our own release.
+  await Promise.race([loadStarted, openSplit]);
+  expect(holdNextSession2).toBe(false);
 
   // Swap while session-2 is still loading.
   await app.hover("id:split-divider-proximity-left");
@@ -219,7 +225,7 @@ test("swapping while the right pane is still loading finishes loading on the lef
   expect(session1ReadsAfter).toBe(session1ReadsBefore);
 
   // Resolving the stale pre-swap request must not overwrite Pane 1.
-  pendingSecondaryLoads[0]!();
+  releaseStaleLoad();
   await openSplit;
   await app.waitFor(`${SECONDARY} >> text:Port the session list.`);
 });
@@ -228,7 +234,9 @@ test("swapping while a completed turn is settling completes the handoff on its n
   const backend = createBackend();
   const baseInvoke = backend.handlers["openbitfun.invoke"];
   let holdSettleRead = false;
-  let releaseStaleSettle: (() => void) | null = null;
+  let releaseStaleSettle!: () => void;
+  let onSettleRead!: () => void;
+  const settleStarted = new Promise<void>(resolve => { onSettleRead = resolve; });
   let turnPersisted = false;
   backend.handlers["openbitfun.invoke"] = data => {
     const args = (data ?? {}) as { action?: string; request?: { session_id?: string } };
@@ -251,11 +259,12 @@ test("swapping while a completed turn is settling completes the handoff on its n
       const result = baseInvoke(data);
       return new Promise(resolve => {
         releaseStaleSettle = () => resolve(result);
+        onSettleRead();
       });
     }
     return baseInvoke(data);
   };
-  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  const app = await open("../App.tsx", { ...DESKTOP, clock: {}, host: { handlers: backend.handlers } });
 
   await openSession(app, "NSH skeleton");
   await app.waitFor(`${PRIMARY} >> text:Port the session list.`);
@@ -279,7 +288,9 @@ test("swapping while a completed turn is settling completes the handoff on its n
     event: "agentic://dialog-turn-completed",
     payload: { sessionId: "session-2", turnId: "turn-settle-2" },
   });
-  await app.waitUntil(() => releaseStaleSettle !== null);
+  // Let host.send receive the held read before driving any further app steps.
+  await Promise.race([settleStarted, completeEvent]);
+  expect(holdSettleRead).toBe(false);
 
   // Swap before Pane 1's settle read returns: Pane 0 resumes settlement and commits persisted turn.
   await app.hover("id:split-divider-proximity-left");
@@ -287,7 +298,7 @@ test("swapping while a completed turn is settling completes the handoff on its n
   await app.waitFor(`${PRIMARY} >> text:Persisted after swap.`);
   await app.waitFor(`${SECONDARY} >> text:Port the session list.`);
 
-  releaseStaleSettle!();
+  releaseStaleSettle();
   await completeEvent;
   expect(app.shows(`${PRIMARY} >> text:Persisted after swap.`)).toBe(true);
 });

@@ -272,6 +272,7 @@ import {
   chooseModel,
   chooseReasoning,
   contextLengthForSession,
+  contextOverrideForModelPick,
   defaultReasoningPresetFor,
   ensureModelsLoaded,
   ensureReasoningChoicesForModel,
@@ -618,6 +619,7 @@ import {
   removeSideQuestionSessionReference,
   requestSideQuestionClose,
   saveSideQuestionAsSession,
+  setSideQuestionContextLength,
   sideQuestion,
   sideQuestionChildId,
   sideQuestionCloseRequest,
@@ -6549,8 +6551,8 @@ function submitSideQuestionPrompt(rawText?: string): void {
     return;
   }
   const hasReasoningOverride = sideQuestionReasoningOverride() !== undefined;
-  const contextOverride = sideQuestionContextLengthOverride();
   const explicitModel = sideQuestionModelOverride();
+  const contextOverride = sideQuestionContextLengthOverride(btwEffectiveModelId());
   const modelId = explicitModel ?? (hasReasoningOverride || contextOverride !== null ? btwEffectiveModelId() : null);
   void askSideQuestion(
     {
@@ -6558,7 +6560,9 @@ function submitSideQuestionPrompt(rawText?: string): void {
       modelId,
       hasExplicitReasoning: hasReasoningOverride,
       reasoningPreset: sideQuestionReasoningOverride() ?? null,
-      contextWindowOverride: contextOverride,
+      contextWindowOverride: contextOverride ?? (explicitModel
+        ? contextOverrideForModelPick(parent.sessionId, parent.deviceId, explicitModel)
+        : undefined),
     },
     text,
   );
@@ -7870,7 +7874,7 @@ function ContextUsageSurface(props: { usage: NonNullable<ReturnType<typeof popov
               const tokens = Number(value);
               if (!Number.isFinite(tokens) || tokens <= 0) return;
               if (target().isBtw) {
-                sideQuestionContextLengthOverride.set(tokens);
+                setSideQuestionContextLength(btwEffectiveModelId(), tokens);
                 return;
               }
               void chooseContextLength(tokens, sessionModelTarget(), { keepOpen: true });
@@ -9982,18 +9986,17 @@ function btwEffectiveReasoningLabel(): string {
   return match ? reasoningPresetLabel(match) : id;
 }
 
-function btwEffectiveContextLength(): number {
-  const override = sideQuestionContextLengthOverride();
-  if (override !== null && override > 0) return override;
+function btwEffectiveContextLength(modelId = btwEffectiveModelId()): number {
   const parent = btwParentSession();
-  return contextLengthForSession(parent.sessionId, parent.deviceId);
+  return sideQuestionContextLengthOverride(modelId)
+    ?? contextLengthForSession(parent.sessionId, parent.deviceId, modelId);
 }
 
 function btwExplicitContextLength(): number | null {
-  const override = sideQuestionContextLengthOverride();
-  if (override !== null && override > 0) return override;
+  const modelId = btwEffectiveModelId();
   const parent = btwParentSession();
-  return explicitContextLengthForSession(parent.sessionId, parent.deviceId);
+  return sideQuestionContextLengthOverride(modelId)
+    ?? explicitContextLengthForSession(parent.sessionId, parent.deviceId, modelId);
 }
 
 function pickerTargetModelId(): string | null {
@@ -10023,13 +10026,13 @@ function pickerTargetReasoningLabel(): string {
   return activeReasoningLabel();
 }
 
-function pickerTargetContextLength(): number {
+function pickerTargetContextLength(modelId: string): number {
   const target = modelPickerTarget();
-  if (target?.kind === "btw") return btwEffectiveContextLength();
+  if (target?.kind === "btw") return btwEffectiveContextLength(modelId);
   if (target?.kind === "session") {
-    return contextLengthForSession(target.sessionId, target.deviceId);
+    return contextLengthForSession(target.sessionId, target.deviceId, modelId);
   }
-  return contextLengthForSession(activeSessionId(), activeSessionDevice());
+  return contextLengthForSession(activeSessionId(), activeSessionDevice(), modelId);
 }
 
 function selectModelForPickerTarget(
@@ -10065,7 +10068,7 @@ function selectModelForPickerTarget(
       }
     }
     if (options && "contextWindowOverride" in options) {
-      sideQuestionContextLengthOverride.set(options.contextWindowOverride ?? DEFAULT_SESSION_CONTEXT_TOKENS);
+      setSideQuestionContextLength(modelId, options.contextWindowOverride ?? DEFAULT_SESSION_CONTEXT_TOKENS);
     }
     if (!options?.keepOpen) {
       modelPickerOpen.set(false);
@@ -10086,11 +10089,7 @@ function selectContextForPickerTarget(modelId: string, tokens: number): void {
   modelConfigPinnedId.set(modelId);
   modelCustomContextError.set("");
   if (pickerTargetIsBtw()) {
-    const switching = modelId !== btwEffectiveModelId();
-    sideQuestionContextLengthOverride.set(tokens);
-    if (switching) {
-      selectModelForPickerTarget(modelId, { contextWindowOverride: tokens, keepOpen: true });
-    }
+    selectModelForPickerTarget(modelId, { contextWindowOverride: tokens, keepOpen: true });
     return;
   }
   const sessionTarget = pickerTargetSession();
@@ -13141,7 +13140,7 @@ function ModelConfigPanelContent(props: {
     return defaultReasoningPresetFor(props.modelId, choices(), props.deviceId);
   };
   const reasoningView = computed(() => modelReasoningPresentation(choices(), effectiveReasoningId()));
-  const currentContextTokens = () => pickerTargetContextLength();
+  const currentContextTokens = () => pickerTargetContextLength(props.modelId);
   const customActive = () => isCustomContextLength(currentContextTokens());
   const contextOptions = CONTEXT_LENGTH_PRESETS.map(preset => ({
     value: String(preset.tokens),
