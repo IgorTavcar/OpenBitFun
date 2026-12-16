@@ -24,7 +24,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { webRuntimeEnv, webRuntimeEnvAsync } from './nsh-motion-runtime.mjs';
-import { NSH_VERSION } from './ci/install-nsh.mjs';
+import { NSH_VERSION, parseNshVersion } from './ci/install-nsh.mjs';
 import { MANIFEST_FILE, readUiBundleManifest, writeUiBundleManifest } from './write-ui-bundle-manifest.mjs';
 import { prepareFigureMapAssets, prepareFigureRendererAsset, preparePdfRendererAsset, prepareWhiteboardRendererAsset } from './sync-nsh-vendor-assets.mjs';
 
@@ -56,7 +56,7 @@ export function readNshVersion(env = process.env) {
     windowsHide: true,
     shell: process.platform === 'win32',
   });
-  return String(result.stdout ?? '').match(/\b(\d+\.\d+\.\d+[^\s]*)/)?.[1] ?? 'unknown';
+  return parseNshVersion(result.stdout)?.slice(1) ?? 'unknown';
 }
 
 function isIgnoredSourceEntry(name, isDirectory, skipDirs = SKIP_DIRS) {

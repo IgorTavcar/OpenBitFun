@@ -30,6 +30,9 @@ export interface TabBarItem {
  * (a JSX element, so any element type-checks; the bar takes only these). */
 export type TabIcon = JSX.Element;
 
+/** Whether a `TabBar`'s tabs show their labels, each tab's title under its icon (`labelVisibility`, Material's label visibility mode). */
+export type TabLabelVisibility = "visible" | "hidden";
+
 export interface TabBarProps extends ComponentHostProps {
   /** The tabs, in order. */
   items?: (TabBarItem)[];
@@ -37,6 +40,8 @@ export interface TabBarProps extends ComponentHostProps {
   selectedIndex?: number;
   /** Out of sight, without a transition (default false): the app sets it when it switches tabs, whose pages are kept and shown again as they were. */
   hidden?: boolean;
+  /** Whether the tabs show their labels, their titles, under their icons (default `TabLabelVisibility::Visible`). Hidden, iOS gives each title to VoiceOver alone and Android to TalkBack alone, and the bar keeps its height. */
+  labelVisibility?: TabLabelVisibility;
   /** The user chose a tab: its index. The bar shows the choice at once, as the system's does; the app shows the tab's content and sets `selectedIndex`. */
   onChange?: (event: { index: number }) => void;
 }

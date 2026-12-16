@@ -428,6 +428,15 @@ jobs:
       - name: Install NSH UI dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache NSH CLI
+        uses: actions/cache@v5
+        with:
+          path: ~/.nsh
+          key: nsh-cli-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/install-nsh.mjs', 'patches/**') }}
+
       - name: Install NSH CLI
         run: node scripts/ci/install-nsh.mjs
 
@@ -648,8 +657,35 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Restore NSH web runtime cache
+        id: nsh-web-runtime-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            target/nsh-runtime
+            ~/.nsh
+          key: nsh-web-runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/install-nsh.mjs', 'scripts/nsh-motion-runtime.mjs', 'patches/**') }}
+
+      - name: Setup Rust toolchain for NSH web runtime
+        if: steps.nsh-web-runtime-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: llvm-tools
+
       - name: Validate interactive capability contract
         run: pnpm run capabilities:check && pnpm run capabilities:test && pnpm run website:test && pnpm run website:build
+
+      - name: Save NSH web runtime cache
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          steps.nsh-web-runtime-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            target/nsh-runtime
+            ~/.nsh
+          key: nsh-web-runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/install-nsh.mjs', 'scripts/nsh-motion-runtime.mjs', 'patches/**') }}
 
       - name: Test core boundary contracts
         run: pnpm run check:core-boundaries:test

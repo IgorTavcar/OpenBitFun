@@ -234,6 +234,14 @@ export interface PickFilesOptions {
   maxSize?: number | null;
 }
 
+/** How `pickFolder` picks a folder. */
+export interface PickFolderOptions {
+  /** At most this many of its files (none: up to 100, the most one pick gives). */
+  limit?: number | null;
+  /** The largest file read, in bytes (none: 512 MiB, also the most a larger one reads): a larger one comes with its name and size only (`status` `"tooLarge"`). */
+  maxSize?: number | null;
+}
+
 /** The formats picked images come in. */
 export type PickFormat = "compatible" | "current";
 
@@ -251,12 +259,14 @@ export interface PickImagesOptions {
   format?: PickFormat | null;
 }
 
-/** A file the user picked (`Picker.pickFiles`). */
+/** A file the user picked (`Picker.pickFiles`, `Picker.pickFolder`). */
 export interface PickedFile {
   /** The file: its name, type, size in bytes and bytes; `null` when its bytes were not read (`status`). */
   file: File | null;
   /** Its name, without its folders. */
   name: string;
+  /** Its path in the folder picked (`Picker.pickFolder`), from the folder's own name, its folders separated by `/` (`"skills/review/SKILL.md"`), as the web's `File.webkitRelativePath`; `""` for a pick of files. */
+  relativePath: string;
   /** Its media type (`application/pdf`; `application/octet-stream` when unknown). */
   type: string;
   /** Its size in bytes, read or not. */
@@ -432,6 +442,8 @@ export interface PickerModule {
   pickImages(options?: PickImagesOptions | null): Promise<(PickedImage)[]>;
   /** Shows the system's picker for files of any type (the open dialog on the desktops, the document picker on iOS and Android, a file input on the web) and resolves with the files the user picked, their bytes and names as they are; `[]` when the user cancels. `filters` limit what the picker offers, so check what you get: a system's picker may let other files through. Every file's bytes are read into memory, except a file larger than `maxSize` (or 512 MiB): that one comes with its name and size only, `file` null and `status` `"tooLarge"`, so the app can tell the user. Needs no permission on any platform. Rejects with `ERR_ACCESS_DENIED` when the `picker` capability is not granted, and with a `RangeError` for options out of range. */
   pickFiles(options?: PickFilesOptions | null): Promise<(PickedFile)[]>;
+  /** Shows the system's picker for a folder (the open dialog on the desktops, a folder input on the web) and resolves with the files in the folder the user picked and in its subfolders, as `pickFiles` gives them, each with its path in the folder (`relativePath`, from the folder's own name: `"skills/review/SKILL.md"`); `[]` when the user cancels. At most `limit` files (100, also the most) answer: a folder holding more rejects with a `RangeError`, none of it read past the limit, so the app never gets a part of a folder; a file larger than `maxSize` (or 512 MiB) comes unread, as with `pickFiles`. Needs no permission. Rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS and Android, which pick no folder here, with `ERR_ACCESS_DENIED` when the `picker` capability is not granted, and with a `RangeError` for options out of range. */
+  pickFolder(options?: PickFolderOptions | null): Promise<(PickedFile)[]>;
 }
 
 /** The system's picker. */
@@ -618,8 +630,21 @@ export declare function appInfo(): AppInfo;
 export declare function signal<T>(value: T, options?: SignalOptions<T>): Signal<T>;
 export declare function signal<T = undefined>(): Signal<T | undefined>;
 
-/** A value derived from signals, computed again when they change (and read). */
+/**
+ * A value derived from signals, computed again when they change (and read). An `async`
+ * `fn` makes a resource: what it reads before its first `await` loads it again when it
+ * changes, only the latest run counts (the one it supersedes is aborted, `info.signal`),
+ * and the value stays while loading again, as `resource` does.
+ */
+export declare function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options: ResourceOptions<T> & { initialValue: T }): InitializedResource<T>;
+export declare function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>;
 export declare function computed<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T>;
+
+/**
+ * A signal whose value is `fn()`, computed again when what `fn` reads changes, that can
+ * also be set: a value set holds until the source changes again.
+ */
+export declare function linkedSignal<T>(fn: () => T, options?: SignalOptions<T>): Signal<T>;
 
 /**
  * Runs `fn` after rendering, and again when what it read changes. A function `fn`
@@ -672,6 +697,14 @@ export declare function split<T extends object, K extends readonly (keyof T)[]>(
  * the boundary above.
  */
 export declare function ErrorBoundary(props: { fallback: JSX.Element | ((error: unknown, reset: () => void) => JSX.Element); children?: JSX.Element }): JSX.Element;
+
+/**
+ * Its children, or `fallback` while a resource made under them loads its first value.
+ * The children are built at once (their resources start loading) and shown once every
+ * first load ended (loaded or failed); loading again later keeps them shown. A resource
+ * waits for the nearest `<Loading>` above it.
+ */
+export declare function Loading(props: { fallback?: JSX.Element | (() => JSX.Element); children?: JSX.Element }): JSX.Element;
 
 /**
  * A view: the box layout, styles, touches and accessibility work on
@@ -824,6 +857,12 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
   onLoadMoreAtStart?: () => void;
   /** How close to the start (in viewports) `onLoadMoreAtStart` fires; default 1. */
   loadMoreAtStartThreshold?: number;
+  /** Rows came within a few rows past those the list renders, in the direction it
+   * scrolls: items `first` to `last` (inclusive) are next, so warm their images
+   * (`Image.prefetch`) or parse their text now. Each row once as it enters the
+   * lookahead; one that leaves and comes back is reported again, and a change of the
+   * items starts over. An idle list reports nothing. */
+  onPrefetch?: (e: { first: number; last: number }) => void;
   ref?: ListRef | ((node: ListRef) => void);
   /** Renders one row. Called once per recycled cell; `item` and `index`
    * change when the cell is reused for another item. */
@@ -1226,6 +1265,14 @@ export interface LocaleSettings {
    * them. `TimeField`'s and `DatePicker`'s `hourCycle` is `"h12"` for
    * `"h11"` and `"h12"`, `"h23"` for the others. */
   readonly hourCycle: "h11" | "h12" | "h23" | "h24";
+  /** How the user writes a short date, as an ICU / CLDR date pattern
+   * (Unicode TR 35's field letters: `"M/d/yy"`, `"dd.MM.y"`, `"y-MM-dd"`;
+   * text in single quotes is literal). The system's short date format with
+   * the user's change to it, on macOS, iOS, Windows and Android; the
+   * region's elsewhere (CLDR's for common languages, else `"y-MM-dd"`).
+   * Use it to write dates in the order and form the user set, which
+   * `Intl`'s `dateStyle: "short"` (the locale's own) does not follow. */
+  readonly shortDatePattern: string;
   /** The day weeks start on, as ISO 8601 numbers days (and `Intl.Locale`'s
    * `firstDay`): 1 for Monday to 7 for Sunday. A calendar's first column.
    * The system's setting, else the region's (7 in the US, 1 in Germany).
@@ -1303,6 +1350,15 @@ export declare const windowSize: Accessor<Size>;
 export declare const colorScheme: Accessor<"light" | "dark">;
 
 /**
+ * The accent color the user chose in the system's settings, as `#RRGGBB`
+ * in the shade of the appearance shown (reactive): macOS's accent color,
+ * Windows' accent color, the desktop portal's `accent-color`, Android's
+ * dynamic colors, a browser's `AccentColor`. `null` where the system has
+ * none (iOS, the terminal) or does not say.
+ */
+export declare const accentColor: Accessor<string | null>;
+
+/**
  * Shows the app in `scheme` whatever the system's appearance, at once:
  * `colorScheme()`, `dark:` classes, the components' theme and the
  * platform's controls (alerts, the status bar's default style) follow it;
@@ -1340,9 +1396,21 @@ export declare const inputModality: Accessor<"keyboard" | "pointer" | null>;
 
 /**
  * The user's preferred text size relative to the default (reactive):
- * the system's, unless the embedding app set its own.
+ * the system's, unless the embedding app set its own; the app's own while
+ * it sets one (`setFontScale`).
  */
 export declare const fontScale: Accessor<number>;
+
+/**
+ * Shows the app's text at `scale` times its size whatever the user's text
+ * size, at once: `fontScale()` reads it and every text that allows font
+ * scaling is laid out again, as when the user changes the setting; lengths
+ * and `rem` stay as they are. It holds when the system's setting changes
+ * and over an embedding app's text size; `"system"` follows them again.
+ * A desktop app gives its users a text size of its own with it. A scale
+ * that is not a finite number above 0 throws a `TypeError`.
+ */
+export declare function setFontScale(scale: number | "system"): void;
 
 /**
  * Device pixels per point (reactive): it changes when the window moves to
@@ -1425,7 +1493,7 @@ export declare const shadersAvailable: Accessor<boolean>;
 /** Whether the user asked for less motion (reactive; also `motion-reduce:`). */
 export declare const reduceMotion: Accessor<boolean>;
 
-/** Whether a screen reader (VoiceOver, TalkBack) runs (reactive). */
+/** Whether a screen reader (VoiceOver, TalkBack, Narrator, NVDA) runs (reactive). On Windows it follows the system's screen reader flag (`SPI_GETSCREENREADER`), which Narrator, NVDA and JAWS set; an assistive tool that only reads UI Automation without setting it is not counted. */
 export declare const screenReaderEnabled: Accessor<boolean>;
 
 
@@ -1514,7 +1582,7 @@ export interface PanResponderCallbacks {
   onPanResponderRelease?: PanHandler;
   onPanResponderTerminate?: PanHandler;
   onPanResponderTerminationRequest?: PanHandler<boolean>;
-  /** Keep native scroll views from taking the touches (default true). */
+  /** Keep native scroll views and pans around it from taking the touches (default true). */
   onShouldBlockNativeResponder?: PanHandler<boolean>;
 }
 
@@ -2234,6 +2302,12 @@ export interface Keymap {
    * that removes it. A handler added while a component renders is removed
    * with the component; the newest handler of an action runs. */
   onAction(name: string, handler: (e: ActionEvent) => void): () => void;
+  /** The keystrokes that run the action `name` (at the root, as `onAction`
+   * handles it), in the order they were bound, as `ActionEvent.keystroke`
+   * writes them (`"cmd+shift+k"`): the platform's defaults, the tables
+   * loaded and the `bind` calls, an empty array when no key runs it. Pass
+   * one to `label` to show it. */
+  keystrokesFor(name: string): string[];
   /** `keystroke` as menus and hints show it where the app runs: `"⇧⌘L"` on
    * Apple platforms (and in a browser on one), `"Ctrl+Shift+L"` elsewhere,
    * for `"mod+shift+l"`; `"⌃⇧L"` in a macOS terminal that cannot report

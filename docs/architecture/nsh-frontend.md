@@ -17,10 +17,12 @@ window the NSH web target ran in during the migration.
 - **Native desktop.** `src/apps/desktop-nsh/App.tsx` installs the in-process
   connection (`src/jsonWireConnection.ts` over the `openbitfun/native` module) and
   the native window shell (`src/nshDesktopShell.ts`), then mounts this app.
-  Windows and Linux builds enter through `BundledFontsApp.tsx` to register
-  Fira Code (400/500/600) before mount. Code blocks, inline code, editors and
-  terminals share the mono stack. Latin uses Fira Code when available, and
-  missing glyphs follow the active locale's UI font. Cached
+  Windows and Linux builds enter through `BundledFontsApp.tsx` to register the
+  bundled HarmonyOS Sans fonts before mount. The UI uses the SC face for Simplified
+  Chinese, the base face for English and system fonts for Traditional Chinese.
+  That entry also registers Fira Code (400/500/600), retained from the former React
+  UI. Code blocks, inline code, editors and terminals share the mono stack: Latin
+  uses Fira Code, and missing glyphs follow the active locale's UI font. Cached
   widget styles include that family so changing the display language updates code too.
 - **Browser / phone.** `servedBackend.ts` installs `webSocketConnection.ts` when the
   page was served by a backend's OBP listener (`#nsh-params`).
@@ -156,12 +158,15 @@ process.
 - Default light and dark colors, semantic typography, spacing, and control
   sizes come from the design-system token sources in `design-system/packages`.
   After changing a shared token, run `node scripts/generate-nsh-design-tokens.mjs`.
-  The frontend color audit checks the generated NSH projection.
-- UI and prose use `system-ui` at every display scale on all surfaces. The
-  display language orders installed Simplified and Traditional Chinese fallback
-  families. Chinese text requires a system font with those glyphs, such as
-  Noto Sans CJK on Linux. Windows RichEdit takes one face, so inputs request
-  Microsoft YaHei UI or Microsoft JhengHei UI directly.
+  The frontend color audit checks the generated NSH projection. The native
+  desktop entry on Windows and Linux registers the bundled HarmonyOS Sans
+  families before mounting.
+- Apple, web, mobile, and Traditional Chinese UI use `system-ui`, while Windows
+  and Linux desktop builds prefer the bundled HarmonyOS Sans families for
+  English and Simplified Chinese. The display language orders installed
+  Simplified and Traditional Chinese fallback families. Windows RichEdit takes
+  one face, so inputs request Microsoft YaHei UI or Microsoft JhengHei UI
+  directly.
 - Give text controls a minimum height so their content can grow. NSH applies
   the OS text scale to font sizes and line heights. Where an editor, tab
   indicator or virtual list needs a numeric slot height, use `lineBoxHeight`
@@ -552,15 +557,17 @@ not offer, and how it says so:
 
 ## Toolchain & setup
 
-The native desktop runner (`src/apps/desktop-nsh/native/Cargo.toml`) pins the
-`nsh-*` crates to `=0.9.0` and declares `rust-version = "1.97"`. The matching
-pinned NSH CLI (`v0.9.0`, SHA-256 verified against `scripts/ci/install-nsh.mjs`)
-is installed automatically by `pnpm install`:
+The native desktop runner (`src/apps/desktop-nsh/native/Cargo.toml`) and mobile
+native module (`src/apps/mobile-nsh/native/Cargo.toml`) pin the `nsh-*` crates
+to `longbridge/nsh` commit `9c98022c1391c437dfb93e98dde60f133359015e`
+(`v0.9.0-main.9c98022`) and declare `rust-version = "1.97"`. The matching pinned
+NSH CLI (`scripts/ci/install-nsh.mjs`) is built and installed automatically by
+`pnpm install`:
 
 - `pnpm install` runs `node scripts/ci/install-nsh.mjs --postinstall`, which
-  reuses an existing matching `v0.9.0` installation if present or downloads the
-  pinned release archive into `~/.nsh/bin`, then links/shims it into
-  `node_modules/.bin/nsh`. `pnpm-workspace.yaml` sets
+  reuses an existing matching `v0.9.0-main.9c98022` installation if present or
+  builds `nsh-cli` from the pinned `longbridge/nsh` commit into `~/.nsh/bin`,
+  then links/shims it into `node_modules/.bin/nsh`. `pnpm-workspace.yaml` sets
   `optimisticRepeatInstall: false` so `pnpm install` still runs `postinstall`
   on existing checkouts after pulling an NSH bump even when `pnpm-lock.yaml` is
   unchanged.
@@ -585,22 +592,20 @@ Because NSH is a native toolchain distributed via GitHub Releases (not npm),
 upgrading NSH spans CLI installers, Cargo manifests, platform patches, and
 generated `.d.ts` contracts. Check every item below in the same change:
 
-1. **Pinned CLI & release checksums**:
-   - Update `NSH_VERSION` and all 5 platform SHA-256 digests (`darwin-arm64`,
-     `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64`) in
-     `scripts/ci/install-nsh.mjs`.
+1. **Pinned CLI & revision**:
+   - Update `NSH_GIT_REV` / `NSH_CRATE_VERSION` (or switch back to release
+     archive digests once a tagged release ships) in `scripts/ci/install-nsh.mjs`.
    - Keep `optimisticRepeatInstall: false` in `pnpm-workspace.yaml` so existing
      checkouts upgrade NSH on `pnpm install` even without a `pnpm-lock.yaml`
      change.
-   - Update the pinned version text in `README.md`, `CONTRIBUTING.md`, and this
-     document.
+   - Update the pinned version text in `README.md`, `CONTRIBUTING.md`,
+     `src/nsh-ui/AGENTS.md`, and this document.
 2. **Rust crates, manifests, and lockfiles**:
-   - Bump `nsh-* = "=X.Y.Z"` (and `rust-version` if upstream raised MSRV) in
-     `src/apps/desktop-nsh/native/Cargo.toml` and refresh its `Cargo.lock`.
-   - Bump `nsh-extra` (and check whether `nsh-platform-harmonyos` published a
-     matching tag) in `src/apps/mobile-nsh/nsh.json`, refresh
-     `src/apps/mobile-nsh/nsh.lock`, and update
-     `src/apps/mobile-nsh/native/Cargo.toml` / `Cargo.lock`.
+   - Bump `nsh-*` `rev` / `version` (and `rust-version` if upstream raised MSRV)
+     in `src/apps/desktop-nsh/native/Cargo.toml` and refresh its `Cargo.lock`.
+   - Update `src/apps/mobile-nsh/native/Cargo.toml` / `Cargo.lock` and check
+     `nsh-extra` / `nsh-platform-harmonyos` in `src/apps/mobile-nsh/nsh.json`
+     and `nsh.lock`.
    - Audit all remaining `nsh.json` manifests (`src/apps/desktop-nsh/nsh.json`,
      `src/nsh-ui/nsh.json`, `src/nsh-ui/web/launcher/nsh.json`,
      `src/miniapp-market-web/identity/nsh.json`,
@@ -608,22 +613,19 @@ generated `.d.ts` contracts. Check every item below in the same change:
      `design-system/apps/design-lab/native/nsh.json`, `website/src/nsh/nsh.json`)
      for deprecated or renamed keys.
 3. **Platform patches & temporary workarounds (`patches/nsh-<version>/`)**:
-   - Read the upstream NSH release notes and inspect the unpacked platform crate
-     sources **before** rebasing. Drop any patch or workaround that upstream
-     has already shipped instead of carrying dead patches forward.
-   - Rebase remaining product-policy patches (such as the desktop
-     `OPENBITFUN_NSH_DEV_SERVER` exit code `75`) into
-     `patches/nsh-<version>/`, delete the previous `patches/nsh-<old>/`
-     directory, and update the upstream crate SHA-256 `checksum` map in
-     `scripts/nsh-motion-runtime.mjs`.
+   - Read the upstream NSH changes and inspect the upstream crate sources
+     **before** rebasing. Drop any patch or workaround that upstream has
+     already shipped instead of carrying dead patches forward.
+   - Rebase remaining minimal patches (`OPENBITFUN_NSH_DEV_SERVER` exit code
+     `75`, `TextViewMenuItem.link_schemes`, `web.patch` native input guard,
+     and `harmonyos.patch`) into `patches/nsh-<version>/`, and delete the
+     previous `patches/nsh-<old>/` directory.
    - Re-check tracked upstream workarounds and platform shims against the new
      NSH source to retire any that upstream has resolved:
      - `src/nsh-ui/src/ui/PromptReferenceEditor.tsx` (macOS initial sink priming
        on `autoFocus` with non-empty text)
      - `src/nsh-ui/src/ui/companion.tsx` (same-commit `<Each>` removal +
        `scrollTo` ordering)
-     - `patches/nsh-<version>/macos.patch` (`chrome.rs` / `input.rs`
-       `NonactivatingPanel` pointer-drag hunks, `longbridge/nsh#4476`)
      - `src/apps/desktop-nsh/native/src/runner/folder_picker.rs` (native
        directory/save dialogs)
      - `src/apps/desktop-nsh/native/src/runner/genui_card.rs` (nested `AppView`

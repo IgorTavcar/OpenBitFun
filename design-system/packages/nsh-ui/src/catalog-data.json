@@ -23778,7 +23778,8 @@
       "color.surface.chrome",
       "color.action.neutral.surface",
       "control.tabGroup.itemGap",
-      "type.label.md.fontSize",
+      "control.icon.sizeXs",
+      "type.label.sm.fontSize",
       "space.1",
       "space.4"
     ]

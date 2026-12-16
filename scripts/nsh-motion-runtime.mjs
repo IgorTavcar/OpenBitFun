@@ -1,35 +1,36 @@
 // Stage immutable copies per patch digest so Cargo, other apps and concurrent
 // builds stay isolated. Rendering and accessibility follow each native host.
-// When upgrading NSH, update `patches/nsh-<version>/` and the crate
-// `checksum` table below per `docs/architecture/nsh-frontend.md#upgrading-nsh`.
+// When upgrading NSH, update `NSH_GIT_REV` in `scripts/ci/install-nsh.mjs` and
+// `patches/nsh-<version>/` per `docs/architecture/nsh-frontend.md#upgrading-nsh`.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
   realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { findMatchingNsh, NSH_VERSION } from './ci/install-nsh.mjs';
+import {
+  buildWebRuntime,
+  ensureNshCheckout,
+  findMatchingNsh,
+  NSH_GIT_REPO,
+  NSH_GIT_REV,
+  NSH_SHORT_REV,
+  NSH_VERSION,
+} from './ci/install-nsh.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const version = NSH_VERSION.slice(1);
 const patches = path.join(root, 'patches', `nsh-${version}`);
 const cache = path.join(root, 'target', 'nsh-runtime', version);
-const checksum = {
-  core: 'd347b52ef47ca3de1bbc95f616f3409116e7bc710b8ad2bd2f6865f7e12d599f',
-  base: '4f3ae811d476a63b86f9f72e9faeb79fb5142905aa56fc1a1226dc3cacb9225f',
-  macos: 'c227159a9ceec5acacb2e15b47e7dd87a8aa16650d73587be4f987dbaa2c8203',
-  windows: 'cc4854f4c7d23fa6d0633adafcb60abbeeb3c626470ae142f008a3dc2018c999',
-  linux: '7bb86716ab993e9cfe562cfe9b3fcf135b80d16f7a0d7db8304ed9dda071d9b6',
-  ios: 'b5c3830e58c3af4f202e429f36f591ec7bdced92b1aaba8752c3488c73ce13d3',
-  android: 'e240772e6249019b0b6a900803326262e86dcabfe9c6616b2bfd1d7dbd3af55f',
-};
-const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const installScript = path.join(root, 'scripts', 'ci', 'install-nsh.mjs');
 
 function prepare(name, inputs, build) {
-  const hash = createHash('sha256').update(readFileSync(fileURLToPath(import.meta.url)));
+  const hash = createHash('sha256')
+    .update(readFileSync(fileURLToPath(import.meta.url)))
+    .update(readFileSync(installScript));
   for (const input of inputs) hash.update(readFileSync(input));
   const dest = path.join(cache, `${name}-${hash.digest('hex').slice(0, 20)}`);
   if (!existsSync(dest)) {
@@ -52,7 +53,7 @@ function run(tool, args, cwd, env = process.env) {
 
 export function applyPatch(stage, patch) {
   // Normalize CRLF so Windows checkouts materialized before `.gitattributes`
-  // pinned LF still apply cleanly onto LF crate tarballs and runtime files.
+  // pinned LF still apply cleanly onto LF crate sources and runtime files.
   const input = readFileSync(patch, 'utf8').replace(/\r\n/g, '\n');
   try {
     execFileSync('git', ['apply', '--no-index', '--whitespace=nowarn', '-'], {
@@ -70,35 +71,45 @@ export function applyPatch(stage, patch) {
   }
 }
 
-function crateSource(crate, digest, sourcePatches, env) {
-  return prepare(crate, sourcePatches, stage => {
-    const filename = `${crate}-${version}.crate`;
-    const registry = path.join(env.CARGO_HOME || path.join(homedir(), '.cargo'), 'registry', 'cache');
-    const local = existsSync(registry) && readdirSync(registry)
-      .map(index => path.join(registry, index, filename)).find(file => existsSync(file));
-    const archive = local || path.join(stage, filename);
-    if (!local) run('curl', ['--fail', '--location', '--retry', '3', '--output', archive,
-      `https://static.crates.io/crates/${crate}/${filename}`], stage, env);
-    if (sha256(readFileSync(archive)) !== digest) throw new Error(`Checksum mismatch for ${filename}`);
-    run('tar', ['-xf', archive, '--strip-components', '1'], stage, env);
-    if (!local) rmSync(archive);
-    for (const patch of sourcePatches) applyPatch(stage, patch);
+/**
+ * Stages a single crate from the pinned `longbridge/nsh` Git revision with
+ * workspace inheritance intact and sibling `nsh-*` dependencies rewritten back
+ * to the pinned Git revision, so Cargo `--config paths=[...]` works with
+ * `--locked`, zero lockfile churn, and zero path-override warnings.
+ */
+function gitCrateSource(crate, sourcePatches, env) {
+  const stagedRoot = prepare(crate, sourcePatches, (stage) => {
+    const checkout = ensureNshCheckout({ env });
+    const gitRef = `git = ${JSON.stringify(NSH_GIT_REPO)}, rev = ${JSON.stringify(NSH_GIT_REV)}`;
+    const destCrate = path.join(stage, 'crates', crate);
+    mkdirSync(path.join(stage, 'crates'), { recursive: true });
+    cpSync(path.join(checkout, 'crates', crate), destCrate, { recursive: true });
+
+    let rootToml = readFileSync(path.join(checkout, 'Cargo.toml'), 'utf8');
+    rootToml = rootToml.replace(/path\s*=\s*"crates\/[^"]+"/g, gitRef);
+    rootToml = rootToml.replace(/^members\s*=\s*\[[\s\S]*?\]/m, `members = ["crates/${crate}"]`);
+    rootToml = rootToml.replace(/^exclude\s*=\s*\[[\s\S]*?\]/m, '');
+    rootToml = rootToml.replace(/^default-members\s*=\s*\[[\s\S]*?\]/m, '');
+    rootToml = rootToml.replace(/\n\[patch\.[\s\S]*$/m, '\n');
+    writeFileSync(path.join(stage, 'Cargo.toml'), rootToml);
+
+    const crateTomlPath = path.join(destCrate, 'Cargo.toml');
+    let crateToml = readFileSync(crateTomlPath, 'utf8');
+    crateToml = crateToml.replace(/path\s*=\s*"\.\.\/[^"]+"/g, gitRef);
+    writeFileSync(crateTomlPath, crateToml);
+
+    for (const patch of sourcePatches) applyPatch(destCrate, patch);
   });
+  return path.join(stagedRoot, 'crates', crate);
 }
 
 export function platformSource(platform, env = process.env) {
-  return crateSource(`nsh-platform-${platform}`, checksum[platform], [path.join(patches, platform + '.patch')], env);
-}
-
-// Shared line distances and linear display-clock interpolation apply to
-// every native desktop and mobile runner.
-export function coreSource(env = process.env) {
-  return crateSource('nsh-core', checksum.core, [path.join(patches, 'core.patch')], env);
+  return gitCrateSource(`nsh-platform-${platform}`, [path.join(patches, `${platform}.patch`)], env);
 }
 
 // Only the desktop runner needs scheme-scoped TextView menu items.
 export function baseSource(env = process.env) {
-  return crateSource('nsh-base', checksum.base, [path.join(patches, 'base.patch')], env);
+  return gitCrateSource('nsh-base', [path.join(patches, 'base.patch')], env);
 }
 
 function pinnedNsh(env) {
@@ -107,16 +118,31 @@ function pinnedNsh(env) {
   return nsh.binary;
 }
 
-function installedComponent(component, env) {
-  const binary = pinnedNsh(env);
-  const runtime = env.NSH_RUNTIME || path.resolve(path.dirname(realpathSync(binary)), '../runtime');
-  const dir = path.join(runtime, component);
-  if (!existsSync(dir) && !env.NSH_RUNTIME) run(binary, ['component', 'add', component], root, env);
-  return dir;
+function installedWebComponent(env, wasmFile) {
+  if (env.NSH_RUNTIME) {
+    const dir = path.join(env.NSH_RUNTIME, 'web');
+    if (existsSync(path.join(dir, wasmFile))) return dir;
+  }
+  const nsh = findMatchingNsh({ env });
+  if (nsh) {
+    const rootDir = path.resolve(path.dirname(realpathSync(nsh.binary)), '..');
+    const dir = path.join(rootDir, 'runtime', 'web');
+    const recordPath = path.join(rootDir, 'components', 'web.json');
+    let matchesRev = false;
+    if (existsSync(recordPath)) {
+      try {
+        matchesRev = JSON.parse(readFileSync(recordPath, 'utf8'))?.commit === NSH_SHORT_REV;
+      } catch {
+        matchesRev = false;
+      }
+    }
+    if (matchesRev && existsSync(path.join(dir, wasmFile))) return dir;
+  }
+  return null;
 }
 
-// NSH 0.9.0 realm.js installs the shim on the same Crypto object on HTTP LAN
-// pages. Resolve the browser method before installation to avoid self-recursion.
+// NSH realm.js installs the shim on the same Crypto object on HTTP LAN pages.
+// Resolve the browser method before installation to avoid self-recursion.
 // Apply the same fix to the source and the prebuilt copy used by nsh package.
 function patchWebUuid(file) {
   const source = readFileSync(file, 'utf8');
@@ -125,14 +151,38 @@ function patchWebUuid(file) {
   writeFileSync(file, source.replace(lookup, 'randomUUID: nativeCrypto.randomUUID?.bind(nativeCrypto) ?? randomUUID,'));
 }
 
-export function webRuntimeEnv(env, development = false) {
-  const source = installedComponent('web', env);
+export function webRuntimeEnv(env = process.env, development = false) {
   const patch = path.join(patches, 'web.patch');
-  const module = development ? 'nsh-dev.wasm' : 'nsh-browser.wasm';
-  const inputs = ['nsh.js', 'browser/standard.js', 'browser/bootstrap.js', module].map(file => path.join(source, file));
-  const runtime = prepare(development ? 'web-dev' : 'web', [patch, ...inputs], stage => {
+  const wasmFile = development ? 'nsh-dev.wasm' : 'nsh-browser.wasm';
+  const name = development ? 'web-dev' : 'web';
+
+  // When an explicit NSH_RUNTIME override is set, include its files in the hash
+  // so custom runtimes never collide with the cached source-built runtime.
+  if (env.NSH_RUNTIME) {
+    const source = path.join(env.NSH_RUNTIME, 'web');
+    const inputs = ['nsh.js', 'browser/standard.js', 'browser/bootstrap.js', wasmFile].map(file => path.join(source, file));
+    const runtime = prepare(`${name}-override`, [patch, ...inputs], stage => {
+      const web = path.join(stage, 'web');
+      cpSync(source, web, { recursive: true });
+      applyPatch(web, patch);
+      patchWebUuid(path.join(web, 'browser', 'standard.js'));
+      patchWebUuid(path.join(web, 'browser', 'bootstrap.js'));
+    });
+    return { ...env, NSH_RUNTIME: runtime };
+  }
+
+  // Deterministic directory under `target/nsh-runtime/<version>/` so CI cache
+  // hits skip both wasm compilation and LLVM installation completely.
+  const runtime = prepare(name, [patch], stage => {
     const web = path.join(stage, 'web');
-    cpSync(source, web, { recursive: true });
+    const prebuilt = installedWebComponent(env, wasmFile);
+    if (prebuilt) {
+      cpSync(prebuilt, web, { recursive: true });
+    } else {
+      const upstreamDir = path.join(cache, 'web-upstream');
+      buildWebRuntime({ destDir: upstreamDir, development, env });
+      cpSync(upstreamDir, web, { recursive: true });
+    }
     applyPatch(web, patch);
     patchWebUuid(path.join(web, 'browser', 'standard.js'));
     patchWebUuid(path.join(web, 'browser', 'bootstrap.js'));
@@ -140,30 +190,18 @@ export function webRuntimeEnv(env, development = false) {
   return { ...env, NSH_RUNTIME: runtime };
 }
 
-export async function webRuntimeEnvAsync(env, development = false) {
+export async function webRuntimeEnvAsync(env = process.env, development = false) {
   return webRuntimeEnv(env, development);
 }
 
-// Generated mobile crates are built by NSH itself. A config file keeps paths
-// with spaces out of the shell, and the CARGO_ key invalidates NSH's own
-// native artifact fingerprint when the staged crate changes.
-function mobileCargoEnv(env, paths) {
-  const wrapper = prepare('mobile-cargo-' + sha256(paths.join('\n')).slice(0, 16), [], stage => {
-    writeFileSync(path.join(stage, 'paths.toml'), `paths = ${JSON.stringify(paths)}\n`);
-    writeFileSync(path.join(stage, 'cargo'), '#!/bin/sh\nexec "$OPENBITFUN_CARGO" --config "$CARGO_OPENBITFUN_NSH_CONFIG" "$@"\n', { mode: 0o755 });
-    writeFileSync(path.join(stage, 'cargo.cmd'), '@echo off\r\n"%OPENBITFUN_CARGO%" --config "%CARGO_OPENBITFUN_NSH_CONFIG%" %*\r\n');
-  });
-  return { ...env, CARGO: path.join(wrapper, process.platform === 'win32' ? 'cargo.cmd' : 'cargo'),
-    OPENBITFUN_CARGO: env.CARGO || 'cargo', CARGO_OPENBITFUN_NSH_CONFIG: path.join(wrapper, 'paths.toml') };
-}
-
-export function iosRuntimeEnv(env) {
-  return mobileCargoEnv(env, [coreSource(env), platformSource('ios', env)]);
+// Upstream NSH main covers all previous iOS and Android patches.
+export function iosRuntimeEnv(env = process.env) {
+  return { ...env };
 }
 
 // The HarmonyOS adapter is a separately locked NSH module. Give this build
 // its own installed copy so other NSH applications keep their upstream module.
-export function harmonyRuntimeEnv(env) {
+export function harmonyRuntimeEnv(env = process.env) {
   const lock = path.join(root, 'src/apps/mobile-nsh/nsh.lock');
   const adapter = JSON.parse(readFileSync(lock, 'utf8')).packages.find(pkg => pkg.name === 'nsh-platform-harmonyos');
   const patch = path.join(patches, 'harmonyos.patch');
@@ -193,12 +231,11 @@ export function harmonyRuntimeEnv(env) {
   return { ...env, NSH_HOME: home };
 }
 
-export function androidRuntimeEnv(env) {
-  // Let NSH supply its Java runtime and system animators for each ABI.
-  return mobileCargoEnv(env, [coreSource(env), platformSource('android', env)]);
+export function androidRuntimeEnv(env = process.env) {
+  return { ...env };
 }
 
-export function runtimeEnv(target, env, development = false) {
+export function runtimeEnv(target, env = process.env, development = false) {
   switch (target) {
     case 'web': return webRuntimeEnv(env, development);
     case 'android': return androidRuntimeEnv(env);

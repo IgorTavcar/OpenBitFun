@@ -4,9 +4,9 @@
     {
       "name": "nsh-extra",
       "version": "0.9.0",
-      "source": "crates.io",
-      "checksum": "sha256-8654c7f68c88179f5388ebea67bf52087a52ae310c8b8a8c5947f005e8de0a35",
-      "dir": "nsh-extra/0.9.0",
+      "source": "git+https://github.com/longbridge/nsh.git?rev=9c98022c1391c437dfb93e98dde60f133359015e",
+      "commit": "9c98022c1391c437dfb93e98dde60f133359015e",
+      "dir": "github.com/longbridge/nsh/9c98022c1391/crates/nsh-extra",
       "module": "nsh-extra"
     },
     {

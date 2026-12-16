@@ -20,6 +20,45 @@ export interface DownloadUpdateOptions {
   signal?: AbortSignal | null;
 }
 
+/** Options of `checkForExtension`. */
+export interface ExtensionCheckOptions {
+  /** As `checkForUpdate`'s: the language `notes` is in, when the manifest has it. */
+  locale?: string | null;
+  /** The extension's manifest (its `"package"` is the newer build), for an app whose `nsh.json` lets its code name it (`"extensions": { "source": "runtime" }`). HTTPS, or plain HTTP with `"allowHttp": true`, which keeps the feed's files and redirects on its origin. The manifest's signature is checked against the app's `publicKey`, and the package's against `extensions.roots`. */
+  url?: string | null;
+}
+
+/** Where an installed extension stands in this run (`ExtensionInfo::state`). */
+export type ExtensionState = "running" | "trial" | "incompatible" | "failed";
+
+/** A newer build of an extension, as a signed package. */
+export interface ExtensionUpdate {
+  /** The extension's id. */
+  id: string;
+  /** Its version. */
+  version: string;
+  /** Its build number, newer than the installed one. */
+  build: number;
+  /** What changed, as the manifest says it: in the check's `locale` when the manifest has it. */
+  notes?: string | null;
+  /** Its size in bytes, when the manifest says it. */
+  size?: number | null;
+}
+
+/** An extension package installed for the app. */
+export interface InstalledExtension {
+  /** Its id. */
+  id: string;
+  /** Its version. */
+  version: string;
+  /** Its build number. */
+  build: number;
+  /** The API of the app it was built for (`"1.2"`). */
+  api: string;
+  /** `"running"`: loaded. `"trial"`: loaded for the first time, rolled back if it fails before it proves it runs. `"incompatible"`: not loaded, built for another API of the app. `"failed"`: its activation threw. */
+  state: ExtensionState;
+}
+
 /** Options of `checkForPackage`. */
 export interface PackageCheckOptions {
   /** As `checkForUpdate`'s: the language `notes` is in, when the manifest has it. */
@@ -103,7 +142,7 @@ export declare function installOnQuit(): Promise<void>;
 /** Checks for a newer version as `checkForUpdate` does and asks the user about it in NSH's built-in prompt, as macOS apps' Sparkle does: the version, its notes and Skip This Version, Remind Me Later and Install Update, then the download's progress and Install and Relaunch or Install on Quit. Where the app cannot install itself (`canInstall` false: iOS, Android) Install Update opens the update's `url`. The user's Skip This Version and "Automatically download and install updates" are kept in the app's data directory: a `quiet` check (at startup, in the background) shows nothing for a skipped version, and installs an update as the app quits without asking once the user chose to; it shows nothing either when the app is up to date or the check fails. Without `quiet` (a "Check for Updates…" menu item) the user hears that too. Resolves once the prompt shows, or there is nothing to show; never rejects. */
 export declare function promptForUpdate(options?: UpdatePromptOptions | null): Promise<void>;
 
-/** Asks the source in `nsh.json`'s `"updater"` for a newer build of the app's code: a signed package newer than the running build (the running package's, else the one the app shipped with) that this runtime runs. With `url`, asks that manifest instead, when the app lets its code choose (`updater.source` or `updater.packages.source` set to `"runtime"`). Resolves with it, or `null` when there is none, the app trusts no package roots (`"updater": { "packages": { "roots" } }`) or runs where apps do not update (the web, a development run). Rejects as `checkForUpdate` does, and for a `url` the package does not let the app choose, or without one when the package names no source of its own. */
+/** Asks the source in `nsh.json`'s `"updater"` for a newer build of the app's code: a signed package newer than the running build (the running package's, else the one the app shipped with) that this app runs: its runtime, the Rust nshm it links and the runtime parts it was built with meet what the feed entry says the package needs (an entry this app cannot run gives `null`, and the reason is logged). With `url`, asks that manifest instead, when the app lets its code choose (`updater.source` or `updater.packages.source` set to `"runtime"`). Resolves with it, or `null` when there is none, the app trusts no package roots (`"updater": { "packages": { "roots" } }`) or runs where apps do not update (the web, a development run). Rejects as `checkForUpdate` does, and for a `url` the package does not let the app choose, or without one when the package names no source of its own. */
 export declare function checkForPackage(options?: PackageCheckOptions | null): Promise<PackageUpdate | null>;
 
 /** Downloads the package the last `checkForPackage` found, checks it against the manifest and verifies it as the app's next start will: signed by a release key a trusted root certifies, for this app, newer than the running build, for this runtime. It then runs from the app's next start (`restartToPackage`). Calls `onProgress` as bytes arrive. An interrupted transfer keeps its partial file keyed to the package and resumes on the next call when the host supports HTTP `Range` requests, starting over when the server ignores the range or the file does not match. Transient network failures are retried within the call. Rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when the check found none, and with an error saying why when the download fails or the package is refused (a refused package leaves nothing behind). */
@@ -114,6 +153,15 @@ export declare function restartToPackage(): Promise<void>;
 
 /** The signed package this run's code came from: its version and build; `null` for the code the app shipped with. */
 export declare function runningPackage(): RunningPackage | null;
+
+/** Asks a feed for a newer build of extension `id` (installed or not): a signed package of it newer than the installed build that this runtime runs. The feed is `url`, which the app's code may name when its `nsh.json` lets it (`"extensions": { "source": "runtime" }`). Resolves with it, or `null` when there is none, the app runs no extensions (`nsh.json` `"extensions"`) or runs where apps do not update (the web, a development run). Rejects for an id that is no extension id, a `url` the app does not let its code name, a manifest of another extension, and as `checkForPackage` does. `downloadExtension` downloads what it found. */
+export declare function checkForExtension(id: string, options?: ExtensionCheckOptions | null): Promise<ExtensionUpdate | null>;
+
+/** Downloads the build `checkForExtension` found (`available`, its result), checks it against the manifest and verifies it as the app's next start will: signed by a release key the app's extension roots certify, for this app and an API it offers, newer than the installed build, for this runtime. It then runs from the app's next start (extensions do not unload: the running build stays until then). Calls `onProgress` as bytes arrive; an interrupted transfer resumes as `downloadPackage`'s does. Rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` when no check found that build, and with an error saying why when the download fails or the package is refused (a refused package leaves nothing behind). */
+export declare function downloadExtension(available: ExtensionUpdate, onProgress?: ((progress: UpdateProgress) => void) | null): Promise<void>;
+
+/** The extension packages installed for the app, by id, as this run's launcher found them: those it loaded (`"running"`, `"trial"`, `"failed"` once activating threw) and those it did not (`"incompatible"`). Empty for an app that runs no extensions and where apps do not update (the web, a development run). */
+export declare function installedExtensions(): (InstalledExtension)[];
 
 /** The installed app this code runs in, its shell: the version and build it was packaged with (on iOS its `CFBundleShortVersionString` and `CFBundleVersion`), the NSH runtime built into it (`nshVersion`) and whether it runs signed packages. A package replaces the app's code, not its shell: `runningPackage()` says which code runs, this what runs it. `version` and `build` are `null` for an app without `"updater"` in `nsh.json`, and where apps do not update (the web, a development run); `packages` is false there. */
 export declare function shellInfo(): ShellInfo;

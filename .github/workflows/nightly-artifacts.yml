@@ -62,7 +62,7 @@ jobs:
     name: Build Shared UI
     if: ${{ inputs.build_desktop_packages || inputs.build_linux_binaries }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
         with:
@@ -72,8 +72,10 @@ jobs:
         id: nsh-web-runtime
         uses: actions/cache/restore@v5
         with:
-          path: target/nsh-runtime
-          key: nsh-web-runtime-v1-${{ hashFiles('scripts/ci/install-nsh.mjs', 'scripts/nsh-motion-runtime.mjs', 'patches/**') }}
+          path: |
+            target/nsh-runtime
+            ~/.nsh
+          key: nsh-web-runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/install-nsh.mjs', 'scripts/nsh-motion-runtime.mjs', 'patches/**') }}
 
       - name: Install LLVM tools for the NSH browser runtime
         if: steps.nsh-web-runtime.outputs.cache-hit != 'true'
@@ -180,7 +182,9 @@ jobs:
           steps.nsh-web-runtime.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
-          path: target/nsh-runtime
+          path: |
+            target/nsh-runtime
+            ~/.nsh
           key: ${{ steps.nsh-web-runtime.outputs.cache-primary-key }}
 
       - name: Save NSH native describe cache

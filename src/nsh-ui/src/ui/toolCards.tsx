@@ -2066,7 +2066,7 @@ function FoldedActivityCard(props: ExploreGroupProps) {
     const parent = call.ptcParentId && props.calls?.find(item => item.id === call.ptcParentId);
     return (parent && agentActivity(parent)) || agentActivity(call);
   }
-  const activity = computed<ActivityCaption>(() => {
+  const activity = computed<ActivityCaption>((): ActivityCaption => {
     const items = resolvedItems();
     let pending: ToolCallView | undefined;
     let finished: ToolCallView | undefined;

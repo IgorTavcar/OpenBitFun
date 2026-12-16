@@ -212,7 +212,7 @@ function clampHistorySplitRatio(ratio: number, containerWidth: number): number {
   return Math.max(HISTORY_SPLIT_MIN_RATIO, Math.min(HISTORY_SPLIT_MAX_RATIO, ratio));
 }
 
-const gitTabs = computed<ReadonlyArray<SegmentedTabOption<GitTab>>>(() => [
+const gitTabs = computed<ReadonlyArray<SegmentedTabOption<GitTab>>>((): ReadonlyArray<SegmentedTabOption<GitTab>> => [
   { value: "working", label: tr("git.tabWorkingCopy"), badge: totalWorkingChanges() },
   { value: "branches", label: tr("git.tabBranches"), badge: gitBranches().length },
   { value: "history", label: tr("git.tabHistory"), badge: gitCommits().length },
@@ -220,7 +220,7 @@ const gitTabs = computed<ReadonlyArray<SegmentedTabOption<GitTab>>>(() => [
   { value: "pull-requests", label: tr("pullRequests.title"), accessibilityLabel: "git-tab-pull-requests" },
 ]);
 
-const compactGitTabs = computed<ReadonlyArray<SegmentedTabOption<GitTab>>>(() => [
+const compactGitTabs = computed<ReadonlyArray<SegmentedTabOption<GitTab>>>((): ReadonlyArray<SegmentedTabOption<GitTab>> => [
   { value: "working", label: tr("git.tabChanges"), badge: compactLayout() ? undefined : totalWorkingChanges() },
   { value: "branches", label: tr("git.tabBranches") },
   { value: "history", label: tr("git.tabHistory") },

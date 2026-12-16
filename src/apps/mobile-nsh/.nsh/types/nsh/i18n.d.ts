@@ -37,8 +37,9 @@ export declare function t<K extends TranslationKey>(key: K, ...args: K extends k
 
 /**
  * Shows the app in `locale` (a BCP 47 tag, `"zh-CN"`) whatever the
- * user's language: `locale()`, `t` and `Intl` follow it; `null` follows
- * the user's again.
+ * user's language: `locale()`, `t`, `Intl` and the layout direction
+ * follow it (`"ar"` lays the app out right to left); `null` follows the
+ * user's again.
  */
 export declare function setLocale(locale: LocaleTag | null): void;
 

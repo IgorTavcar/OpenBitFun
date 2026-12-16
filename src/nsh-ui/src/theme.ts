@@ -889,8 +889,11 @@ export const APPEARANCE_ID_STORAGE_KEY = "openbitfun.nsh.appearance-id.v1";
 type UiLocale = ReturnType<typeof currentLocale>;
 
 /**
- * All surfaces use the host UI font at every scale. Prefer installed CJK
- * sans-serif families for the display language before generic fallback.
+ * Native-first sans-serif stacks covering macOS, iOS, Windows, Linux, Android,
+ * and browser hosts without bundling a heavy CJK font on web/Apple/mobile.
+ * Explicit CJK sans-serif families precede `sans-serif` so neither browsers on
+ * Linux/Windows nor native text engines ever fall back to serif faces (e.g.
+ * SimSun, PMingLiU, AR PL UMing).
  */
 const systemFontSansSC =
   'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "PingFang TC", "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans CJK TC", "Noto Sans TC", sans-serif';
@@ -902,16 +905,37 @@ const systemFontSansTC =
  * Windows native `<Input>` uses windowless RichEdit (`ITextServices2`), whose
  * hardware-accelerated DirectWrite mode (`TXTBIT_D2DDWRITE`) only sees system
  * fonts and whose single `CHARFORMAT2W.szFaceName` falls back to SimSun (serif)
- * for CJK when the face lacks CJK glyphs (such as Segoe UI). Name Windows'
- * CJK sans-serif UI face first, even in an English UI.
+ * for CJK whenever the face lacks CJK glyphs (such as Segoe UI or Latin-only
+ * HarmonyOS Sans) or GDI rejects/mismatches an in-memory variable font. Naming
+ * Windows' built-in CJK sans-serif UI face first keeps RichEdit in DirectWrite
+ * mode and prevents SimSun fallback for both Latin and CJK input.
  */
 const windowsInputFontSansSC =
   '"Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif';
 const windowsInputFontSansTC =
   `"Microsoft JhengHei UI", "Microsoft JhengHei", ${windowsInputFontSansSC}`;
 
+type BundledUiFonts = { base: string; simplifiedChinese: string };
+let bundledUiFonts: BundledUiFonts | undefined;
+
+/** A desktop entry supplies the family names returned by NSH's font imports before mount. */
+export function installBundledUiFonts(fonts: BundledUiFonts): void {
+  bundledUiFonts = fonts;
+}
+
+export function hasBundledUiFonts(): boolean {
+  return bundledUiFonts !== undefined;
+}
+
 export function fontSans(locale: UiLocale = currentLocale()): string {
-  return locale === "zh-TW" ? systemFontSansTC : systemFontSansSC;
+  const fallback = locale === "zh-TW" ? systemFontSansTC : systemFontSansSC;
+  if (!bundledUiFonts || locale === "zh-TW") return fallback;
+  if (locale === "zh-CN") {
+    return `"${bundledUiFonts.simplifiedChinese}", "${bundledUiFonts.base}", ${fallback}`;
+  }
+  // Keep the bundled SC face right behind the Latin face so CJK text shown in
+  // an English UI still renders in HarmonyOS Sans instead of degrading.
+  return `"${bundledUiFonts.base}", "${bundledUiFonts.simplifiedChinese}", ${fallback}`;
 }
 
 export function inputFontSans(

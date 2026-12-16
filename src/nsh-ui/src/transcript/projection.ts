@@ -11,6 +11,7 @@ import {
   getSecondaryLiveRoundThinking,
   hasLiveRoundTailText,
   hasLiveRoundText,
+  hasLiveRoundTextRange,
   hasLiveRoundThinking,
   hasSecondaryLiveRoundTailText,
   hasSecondaryLiveRoundText,
@@ -476,6 +477,12 @@ export function livePaneHasTailText(pane: LivePane, round: LiveModelRound): bool
       : hasLiveRoundTailText(round.roundId);
 }
 
+function livePaneHasTextRange(pane: LivePane, round: LiveModelRound, start: number, end: number): boolean {
+  return typeof pane === "function"
+    ? hasVisibleTextFrom(round.text, start, end)
+    : hasLiveRoundTextRange(pane, round.roundId, start, end);
+}
+
 /**
  * Resolves the user prompt for the active live/pending turn from all available
  * sources in priority order: optimistic pending submission -> live event state
@@ -553,15 +560,17 @@ export function buildLiveDisplayBlocks(rounds: LiveModelRound[], pane: LivePane 
     let segment = 0;
     for (const tool of round.tools) {
       const offset = Math.max(cursor, tool.textOffset ?? 0);
-      if (hasText && offset > cursor) {
-        raw.push({
-          kind: "liveText",
-          key: `live-text-${round.roundId}-${segment}`,
-          roundId: round.roundId,
-          start: cursor,
-          end: offset,
-        });
-        segment += 1;
+      if (offset > cursor) {
+        if (hasText && livePaneHasTextRange(pane, round, cursor, offset)) {
+          raw.push({
+            kind: "liveText",
+            key: `live-text-${round.roundId}-${segment}`,
+            roundId: round.roundId,
+            start: cursor,
+            end: offset,
+          });
+          segment += 1;
+        }
         cursor = offset;
       }
       raw.push({ kind: "tool", key: `tool:${tool.toolId}`, call: liveToolToCallView(tool) });

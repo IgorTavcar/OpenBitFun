@@ -210,24 +210,25 @@ export function DocumentTabs(props: {
 }) {
   const size = () => sizeToken("control.tabGroup.itemHeightSm");
   const labelSize = () => {
-    const base = sizeToken("type.label.md.fontSize");
+    const base = sizeToken("type.label.sm.fontSize");
     return useAppearance().scaleText?.(base) ?? base;
   };
-  const labelLine = () => Math.round(labelSize() * sizeToken("type.label.md.lineHeight"));
+  const labelLine = () => Math.round(labelSize() * sizeToken("type.label.sm.lineHeight"));
   const tabHeight = () => Math.max(size(), lineBoxHeight(labelLine()));
-  const resolvedTabWidth = () => props.tabWidth ?? size() * 5;
+  const resolvedTabWidth = () => props.tabWidth ?? size() * 6;
   const inset = () => sizeToken("control.tabGroup.itemPaddingInlineSm");
   const actionSize = () => sizeToken("control.tabGroup.itemActionSize");
   const actionInset = () => sizeToken("control.tabGroup.itemActionInset");
+  const closeIconSize = () => sizeToken("control.icon.sizeXs");
   const row = () => props.shape === "row";
-  // Short row titles shrink to fit. Once the strip compresses below four
-  // control heights all tabs have the same width for scroll positioning.
+  // Short row titles shrink to fit. Once the strip compresses below the row
+  // floor all tabs have the same width for scroll positioning.
   const tabSizing = () => row()
-    ? { minWidth: Math.min(size() * 4, resolvedTabWidth()), maxWidth: resolvedTabWidth() }
+    ? { minWidth: Math.min(Math.round(size() * 4.5), resolvedTabWidth()), maxWidth: resolvedTabWidth() }
     : { width: resolvedTabWidth() };
   // Balance row tabs with a leading icon against the opposite close button:
-  // space(2) (8px) matches the leading icon's vertical margin and aligns its
-  // edge clearance with the 14px xmark centered inside the 20px close button.
+  // space(2) (8px) matches the 12px xmark centered inside the 20px close button
+  // (4px actionInset + 4px inner margin).
   const rowLeadingInset = (hasLeading: boolean) => (hasLeading ? space(2) : inset());
   const closeInset = () => Math.max(inset(), actionSize() + actionInset() + (row() ? space(1) : 0));
   const tabRadius = () => sizeToken(row() ? "radius.md" : "radius.pill");
@@ -316,7 +317,7 @@ export function DocumentTabs(props: {
             pointerEvents: showClose() ? "auto" : "none",
           }}>
             <IconButton label={item().closeLabel} name="xmark"
-              size={actionSize()} iconSize={sizeToken("control.tabGroup.itemIconSizeSm")} shape="circle"
+              size={actionSize()} iconSize={closeIconSize()} shape="circle"
               iconColor={active() && props.activeAppearance ? token("color.content.secondary", props.activeAppearance) : undefined}
               hoverStyle={active() && props.activeAppearance ? { backgroundColor: token("color.action.neutral.surfaceHover", props.activeAppearance) } : undefined}
               activeStyle={active() && props.activeAppearance ? { backgroundColor: token("color.action.neutral.surfacePressed", props.activeAppearance) } : undefined}

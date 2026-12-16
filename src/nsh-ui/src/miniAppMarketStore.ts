@@ -181,7 +181,7 @@ const installedSummariesSnapshot = signal<{
   key: string;
   result: InstalledMarketSummaries;
 } | null>(null);
-export const installedMarketSummaries = computed<InstalledMarketSummaries>(() => {
+export const installedMarketSummaries = computed<InstalledMarketSummaries>((): InstalledMarketSummaries => {
   const snapshot = installedSummariesSnapshot();
   return snapshot && marketScopeIsCurrent(snapshot.scope) ? snapshot.result
     : { items: emptyInstalledSummaries, status: "idle" };

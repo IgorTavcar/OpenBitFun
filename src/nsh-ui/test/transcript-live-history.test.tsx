@@ -244,6 +244,7 @@ test("sending before initial transcript load returns still loads settled history
       }
       // Delay the first transcript load until AFTER the user submits Turn 6, simulating
       // the race where the backend only returns the newly created unsettled Turn 6.
+      markInitialStarted();
       return initialGate.then(() => {
         const all = inProgressTurn ? [...settledHistory, inProgressTurn] : settledHistory;
         // Return ONLY the unsettled tail turn to test the worst-case 0-settled-turns boundary!
@@ -273,13 +274,16 @@ test("sending before initial transcript load returns still loads settled history
     return baseInvoke(payload);
   };
 
+  let markInitialStarted!: () => void;
+  const initialStarted = new Promise<void>(resolve => { markInitialStarted = resolve; });
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
   await openSession(app, "Initial session");
   const switchSession = app.press("id:sidebar-session-session-fast-send >> nth=0");
   let typing: Promise<void> | undefined;
   let sending: Promise<void> | undefined;
   try {
-    await app.waitUntil(() => transcriptCalls.length >= 1, { timeout: 5_000 });
+    await Promise.race([initialStarted, switchSession]);
+    expect(transcriptCalls.length).toBeGreaterThanOrEqual(1);
     await app.waitFor("text:Loading…", { timeout: 5_000 });
 
     // User types and sends before the initial transcript read resolves.

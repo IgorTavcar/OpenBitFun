@@ -78,14 +78,18 @@ test("switching to a blank session keeps the welcome area visible while its tran
   });
   const invoke = backend.handlers["openbitfun.invoke"];
   const load = { release: null as (() => void) | null };
+  let markLoaded!: () => void;
+  const loadStarted = new Promise<void>(resolve => { markLoaded = resolve; });
   let holdTranscript = false;
   backend.handlers["openbitfun.invoke"] = data => {
     const call = data as { action?: string; request?: { session_id?: string } };
     if (!holdTranscript || call.action !== "get_session_transcript_view" || call.request?.session_id !== "session-empty") {
       return invoke(data);
     }
+    holdTranscript = false;
     return new Promise(resolve => {
       load.release = () => resolve(invoke(data));
+      markLoaded();
     });
   };
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
@@ -96,7 +100,10 @@ test("switching to a blank session keeps the welcome area visible while its tran
   const switchSession = app.press("id:sidebar-session-session-empty >> nth=0");
   let welcomeBounds;
   try {
-    await app.waitUntil(() => load.release !== null);
+    // Let press handle the held host call; a concurrent waitUntil can pick it
+    // up and block on load.release, which only runs after the wait.
+    await Promise.race([loadStarted, switchSession]);
+    expect(load.release).not.toBeNull();
     await app.waitFor("text:Loading…");
     welcomeBounds = app.layout("id:session-welcome");
     expect(welcomeBounds).not.toBeNull();
@@ -2590,11 +2597,16 @@ test("the model menu keeps reasoning selected until its device accepts the new p
   const invoke = backend.handlers["openbitfun.invoke"];
   const requests: Array<Record<string, unknown> | undefined> = [];
   let respond: ((reply: unknown) => void) | undefined;
+  let onRequest: (() => void) | undefined;
   backend.handlers["openbitfun.invoke"] = data => {
     const call = data as { action?: string; request?: Record<string, unknown> };
     if (call.action !== "update_session_model") return invoke(data);
     requests.push(call.request);
-    return new Promise(resolve => { respond = resolve; });
+    return new Promise(resolve => {
+      respond = resolve;
+      onRequest?.();
+      onRequest = undefined;
+    });
   };
   const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
   await openSession(app, "NSH skeleton");
@@ -2606,9 +2618,11 @@ test("the model menu keeps reasoning selected until its device accepts the new p
   await app.waitFor("reasoning-option-low");
   expect(String(app.accessibility("reasoning-option-high")?.pressed)).toBe("true");
 
+  const firstStarted = new Promise<void>(resolve => { onRequest = resolve; });
   const first = app.press("reasoning-option-low");
-  await app.waitUntil(() => requests.length === 1);
-  expect(app.enabled("reasoning-option-low")).toBe(false);
+  await Promise.race([firstStarted, first]);
+  expect(requests.length).toBe(1);
+  await app.waitUntil(() => app.enabled("reasoning-option-low") === false);
   expect(String(app.accessibility("reasoning-option-high")?.pressed)).toBe("true");
   respond?.({ ok: false, error: "The model setting could not be saved" });
   await first;
@@ -2616,8 +2630,10 @@ test("the model menu keeps reasoning selected until its device accepts the new p
   expect(app.enabled("reasoning-option-low")).toBe(true);
   expect(String(app.accessibility("reasoning-option-high")?.pressed)).toBe("true");
 
+  const retryStarted = new Promise<void>(resolve => { onRequest = resolve; });
   const retry = app.press("reasoning-option-low");
-  await app.waitUntil(() => requests.length === 2);
+  await Promise.race([retryStarted, retry]);
+  expect(requests.length).toBe(2);
   respond?.({ ok: true, value: null });
   await retry;
   await app.waitFor("label:bot-capsule-trigger >> text:Low");
@@ -2935,6 +2951,8 @@ test("consecutive live explore rounds fold directly into one collapsed group wit
 
 test("composer clears immediately on submit before the host RPC resolves and restores on failure", async () => {
   let resolveSend!: (value: unknown) => void;
+  let markSubmitted!: () => void;
+  const submitted = new Promise<void>(resolve => { markSubmitted = resolve; });
   let shouldFail = false;
   const backend = createBackend();
   const baseInvoke = backend.handlers["openbitfun.invoke"];
@@ -2943,6 +2961,7 @@ test("composer clears immediately on submit before the host RPC resolves and res
     if (args.action === "submit_user_message") {
       return new Promise(resolve => {
         resolveSend = resolve;
+        markSubmitted();
       });
     }
     return baseInvoke(data);
@@ -2955,11 +2974,12 @@ test("composer clears immediately on submit before the host RPC resolves and res
   // Send while backend RPC is still pending: composer text clears synchronously (0ms).
   await app.type("composer", "Instant clear test");
   const pressPromise = app.press("Send");
+  await Promise.race([submitted, pressPromise]);
   await app.waitUntil(() => composerValue(app) === "");
   expect(app.texts()).toContain("Instant clear test");
 
   // If the RPC fails, the draft is restored so the user never loses what they typed.
-  await app.waitUntil(() => typeof resolveSend === "function");
+  expect(typeof resolveSend).toBe("function");
   shouldFail = true;
   resolveSend({ ok: false, error: "network timeout" });
   await pressPromise;
@@ -3527,6 +3547,8 @@ test("returning to a session paints the tail it was left with and reloads it fro
   const baseInvoke = backend.handlers["openbitfun.invoke"];
   let holdSession1Reload = false;
   const reloadGate: { release: (() => void) | null } = { release: null };
+  let markReloadStarted!: () => void;
+  const reloadStarted = new Promise<void>(resolve => { markReloadStarted = resolve; });
   let delayedResponse: unknown = null;
   let heldRequest: { session_id?: string; cursor?: string } | undefined;
 
@@ -3538,6 +3560,7 @@ test("returning to a session paints the tail it was left with and reloads it fro
       delayedResponse = baseInvoke(data);
       return new Promise(resolve => {
         reloadGate.release = () => resolve(delayedResponse);
+        markReloadStarted();
       });
     }
     return baseInvoke(data);
@@ -3554,9 +3577,12 @@ test("returning to a session paints the tail it was left with and reloads it fro
   // Returning to session-1 shows that tail at once, without an empty view, while the host's answer is out.
   holdSession1Reload = true;
   const switchPromise = app.press("id:sidebar-session-session-1 >> nth=0");
-  await app.waitUntil(() => reloadGate.release !== null);
+  // Let press handle the held reload; a concurrent waitUntil can pick it up
+  // and block on reloadGate.release, which only runs after the wait.
+  await Promise.race([reloadStarted, switchPromise]);
+  expect(reloadGate.release).not.toBeNull();
+  await app.waitUntil(() => app.texts().includes("Add the plan and fix the imports."));
   expect(app.texts()).not.toContain("How can I help today?");
-  expect(app.texts()).toContain("Add the plan and fix the imports.");
   expect(app.texts()).not.toContain("Port the terminal.");
 
   // The host's answer is the truth: it is a whole read and it replaces the tail.
@@ -4282,12 +4308,18 @@ test("workspace plus in a split pane reuses a session on the selected fleet devi
 test("creating a session on the active workspace reuses cached default mode and skips empty-session open RPCs", async () => {
   const backend = createBackend();
   const gate: { release?: () => void } = {};
+  let markHeld!: () => void;
+  const catalogueHeld = new Promise<void>(resolve => { markHeld = resolve; });
   let holdCatalogue = false;
   const invoke = backend.handlers["openbitfun.invoke"];
   backend.handlers["openbitfun.invoke"] = data => {
     const answer = invoke(data);
     if (holdCatalogue && (data as { action?: string }).action === "list_persisted_sessions_page") {
-      return new Promise(resolve => { gate.release = () => resolve(answer); });
+      holdCatalogue = false;
+      return new Promise(resolve => {
+        gate.release = () => resolve(answer);
+        markHeld();
+      });
     }
     return answer;
   };
@@ -4300,7 +4332,8 @@ test("creating a session on the active workspace reuses cached default mode and 
   await app.hover("id:sidebar-workspace-row-workspace-1");
   const click = app.press("sidebar-new-session-workspace-1");
   try {
-    await app.waitUntil(() => Boolean(gate.release));
+    await Promise.race([catalogueHeld, click]);
+    expect(Boolean(gate.release)).toBe(true);
     await app.waitUntil(() => app.shows("How can I help today?"));
   } finally {
     holdCatalogue = false;

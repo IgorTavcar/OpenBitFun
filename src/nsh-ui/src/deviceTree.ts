@@ -429,7 +429,7 @@ function reuseTreeNode(held: DeviceTreeNode, fresh: DeviceTreeNode): DeviceTreeN
  * (and so does the list), so a status change on one session rebuilds that row
  * and its parents only.
  */
-export const deviceTree = computed<DeviceTreeNode[]>(previous =>
+export const deviceTree = computed<DeviceTreeNode[]>((previous: DeviceTreeNode[] | undefined) =>
   reuseRows(previous, buildDeviceTree(), node => node.deviceId, reuseTreeNode),
 );
 
