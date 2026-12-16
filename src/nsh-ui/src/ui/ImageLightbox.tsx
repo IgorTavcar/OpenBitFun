@@ -23,6 +23,7 @@ import {
   pressTransition,
   tactileActiveStyle,
   type MeasuredRect,
+  desktopWheelLineHeight,
 } from "./motion";
 import { pushToast, ToastHost, registerEscapeDismiss } from "./overlays";
 import { IconButton, TooltipBubble, focusRingStyle } from "./primitives";
@@ -515,6 +516,7 @@ export function ImageViewerSurface(props: ImageViewerSurfaceProps) {
           }
         >
           <Scroll
+            wheelLineHeight={desktopWheelLineHeight()}
             smoothWheel
             horizontal={false}
             scrollable={props.view.zoom() !== "fit"}
@@ -523,6 +525,7 @@ export function ImageViewerSurface(props: ImageViewerSurfaceProps) {
             contentStyle={{ flexGrow: 1, alignItems: "center", justifyContent: "center" }}
           >
             <Scroll
+              wheelLineHeight={desktopWheelLineHeight()}
               smoothWheel
               horizontal
               scrollable={props.view.zoom() !== "fit"}

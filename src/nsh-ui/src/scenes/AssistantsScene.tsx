@@ -137,6 +137,7 @@ import {
   paintTransition,
   pressTransition,
   tactileActiveStyle,
+  desktopWheelLineHeight,
 } from "../ui/motion";
 import { PopupPresence, PopupOverlay } from "../ui/popupPresence";
 import { FloatingNotice, DropdownMenu, ModalDialog, listRowHoverBg, menuSurfaceStyle, type DropdownMenuItem } from "../ui/overlays";
@@ -497,7 +498,7 @@ function CompanionsRail() {
         </If>
       </View>
 
-      <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }}>
         <View
           style={{
             paddingHorizontal: studioCompact() ? studioGutter() : space.sm,
@@ -556,7 +557,7 @@ function CompanionsRail() {
 
 function AssistantLibraryList() {
   return (
-    <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }}>
+    <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }}>
       <LibraryToolbar
         accessibilityLabel="assistants-toolbar"
         fillLeading
@@ -987,6 +988,7 @@ function StudioTabs() {
 function AssistantSessionsPane(props: { assistant: AssistantWorkspaceView }) {
   return (
     <Scroll
+      wheelLineHeight={desktopWheelLineHeight()}
       smoothWheel
       style={{ flex: 1, minHeight: 0 }}
       contentStyle={{ paddingHorizontal: studioGutter(), paddingTop: space.xl, paddingBottom: space.lg, alignItems: "center" }}
@@ -1247,7 +1249,7 @@ function PersonaStudioPane() {
                             gap: space.sm,
                           }}
                         >
-                          <Scroll smoothWheel horizontal scrollbar={false} style={{ maxWidth: "100%", minWidth: 0 }}>
+                          <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal scrollbar={false} style={{ maxWidth: "100%", minWidth: 0 }}>
                             <SegmentedTabs
                               size="sm"
                               options={PERSONA_TAB_OPTIONS}
@@ -1434,6 +1436,7 @@ function PersonaStudioPane() {
                         }
                       >
                         <Scroll
+                          wheelLineHeight={desktopWheelLineHeight()}
                           smoothWheel
                           style={{ flex: 1, minHeight: 0 }}
                           contentStyle={{ paddingHorizontal: studioGutter(), paddingTop: space.sm, paddingBottom: space.xl, alignItems: "center" }}

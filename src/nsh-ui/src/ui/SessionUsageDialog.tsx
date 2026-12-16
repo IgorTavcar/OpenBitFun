@@ -7,6 +7,7 @@ import { localizeHostError, tr } from "../i18n";
 import { layout, lineBoxHeight, space, textStyle } from "../theme";
 import { ModalDialog } from "./overlays";
 import { ConfigRow, ConfigSection, InlineBanner } from "./primitives";
+import { desktopWheelLineHeight } from "./motion";
 
 const USAGE_COMMAND = "get_session_usage_report";
 
@@ -136,7 +137,7 @@ export function SessionUsageDialog() {
         </If>
         <If when={Boolean(dialog()?.models?.length)}>
           <ConfigSection title={tr("settings.usage.byModel")} flush>
-            <List<ModelUsage> each={dialog()?.models ?? []} keyExtractor={row => row.modelId} estimatedItemSize={modelRowHeight()}
+            <List<ModelUsage> wheelLineHeight={desktopWheelLineHeight()} each={dialog()?.models ?? []} keyExtractor={row => row.modelId} estimatedItemSize={modelRowHeight()}
               style={{ height: Math.min(dialog()?.models?.length ?? 0, 5) * modelRowHeight() }}>
               {model => <View style={{ minHeight: modelRowHeight(), justifyContent: "center", paddingHorizontal: space.md }}>
                 <Text style={{ ...textStyle("label"), numberOfLines: 1, textOverflow: "ellipsis" }}>{model().modelId}</Text>

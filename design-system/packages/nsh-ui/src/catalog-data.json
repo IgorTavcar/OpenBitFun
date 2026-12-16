@@ -12384,6 +12384,10 @@
         "type": "boolean | undefined"
       },
       {
+        "name": "wheelLineHeight",
+        "type": "number | undefined"
+      },
+      {
         "name": "pagingEnabled",
         "type": "boolean | undefined"
       },

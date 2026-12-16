@@ -40,7 +40,7 @@ import { tr } from "../i18n";
 import { compactLayout, lineBoxHeight, palette, radii, space, textLineHeight, textStyle, touchSlop } from "../theme";
 import { StateMark, stateBorderColor, stateColor, stateWord, type MarkState } from "./fleet";
 import { Icon } from "./icons";
-import { motionReduced, pressTransition, tactileActiveStyle, wheelDeltaPoints } from "./motion";
+import { motionReduced, pressTransition, tactileActiveStyle, wheelDeltaPoints, desktopWheelLineHeight } from "./motion";
 import { focusRingStyle, SkeletonBlock, TooltipBubble } from "./primitives";
 import { MoreMenu } from "./studio";
 
@@ -394,6 +394,7 @@ export function PetWindowContent(props: PetWindowContentProps) {
     >
       <If when={bubbles().length > 0}>
         <Scroll
+          wheelLineHeight={desktopWheelLineHeight()}
           ref={node => {
             scrollRef = node;
             displayedY = 0;

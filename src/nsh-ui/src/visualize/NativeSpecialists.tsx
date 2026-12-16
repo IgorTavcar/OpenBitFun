@@ -7,6 +7,7 @@ import { Input, Slider } from "nsh/base";
 import { compactLayout, controlHeight, fontMono, inputFontSans, layout, palette, radii, space, textLineHeight, textSize, typeScale } from "../theme";
 import { Button, SegmentedTabs } from "../ui/primitives";
 import { formatAxisTick, niceAxisScale } from "./chartScale";
+import { desktopWheelLineHeight } from "../ui/motion";
 
 type RecordRow = Record<string, unknown>;
 type FollowUp = (prompt: string) => void;
@@ -689,7 +690,7 @@ export function NativeFlameChart(props: { stateKey: string; spec: Record<string,
           }}
         />
         {/* Clickable frame chips for keyboard/pointer selection */}
-        <Scroll horizontal scrollbar={false} style={{ maxWidth: "100%" }}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} horizontal scrollbar={false} style={{ maxWidth: "100%" }}>
           <View style={{ flexDirection: "row", gap: space.xs }}>
             {visibleCalls().slice(0, 24).map(c => (
               <Button
@@ -869,7 +870,7 @@ export function NativeStackTrace(props: { stateKey: string; spec: Record<string,
             </View>
 
             {section.frames.length === 0 && section.rawStack ? (
-              <Scroll horizontal scrollbar={false} style={{ padding: space.md }}>
+              <Scroll wheelLineHeight={desktopWheelLineHeight()} horizontal scrollbar={false} style={{ padding: space.md }}>
                 <Text style={{ color: palette().textSecondary, fontSize: textSize(12), fontFamily: fontMono(), lineHeight: textLineHeight(12, 1.5) }}>
                   {section.rawStack}
                 </Text>
@@ -923,6 +924,7 @@ export function NativeStackTrace(props: { stateKey: string; spec: Record<string,
                         </View>
                         {isSelected() && frame.source ? (
                           <Scroll
+                            wheelLineHeight={desktopWheelLineHeight()}
                             horizontal
                             scrollbar={false}
                             style={{

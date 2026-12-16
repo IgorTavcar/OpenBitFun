@@ -36,7 +36,7 @@ import { compactLayout, componentAppearance, controlHeight, fontMono, inputFontS
 import { Icon, isIconName, type IconName } from "../ui/icons";
 import { ChoiceIndicator } from "../ui/ChoiceIndicator";
 import { createMarkdownStyles } from "../ui/markdown";
-import { createPopupFade, MOTION_DURATION, paintTransition, pressTransition, tactileActiveStyle } from "../ui/motion";
+import { createPopupFade, MOTION_DURATION, paintTransition, pressTransition, tactileActiveStyle, desktopWheelLineHeight } from "../ui/motion";
 import { SelectDropdown, pushToast } from "../ui/overlays";
 import { Button, IconButton, SegmentedTabs, focusRingStyle, type ButtonVariant } from "../ui/primitives";
 import type { ToolRunState } from "../ui/toolCards";
@@ -591,7 +591,7 @@ function GenNode(props: { node: GenElement; ctx: GenContext }): JSX.Element {
     }
     case "Carousel":
       return (
-        <Scroll smoothWheel horizontal style={{ width: "100%", ...FLEX_BOUNDED, minHeight: 0 }}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal style={{ width: "100%", ...FLEX_BOUNDED, minHeight: 0 }}>
           <View style={{ flexDirection: "row", gap: space(p().gap, 12) }}>
             <Each of={childrenOf(p().children, key())} key={child => `${child.key}|${child.kind}`}>
               {child => (
@@ -1313,7 +1313,7 @@ function GenCode(props: { node: GenElement }) {
           }}
         />
       </View>
-      <Scroll smoothWheel horizontal style={{ width: "100%", minWidth: 0, minHeight: 0 }}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal style={{ width: "100%", minWidth: 0, minHeight: 0 }}>
         <Text style={{ color: palette().text, fontFamily: fontMono(), fontSize: textSize(12), lineHeight: textLineHeight(12, 1.55), userSelect: "text" }}>
           {display(props.node.props.code)}
         </Text>
@@ -1477,7 +1477,7 @@ function GenChoice(props: { node: GenElement; ctx: GenContext }) {
     >
       <View style={{ gap: themeSpace.chip, alignSelf: truthy(p().block) ? "stretch" : "flex-start", ...FLEX_BOUNDED }}>
         {fieldLabel({ label: p().label })}
-        <Scroll smoothWheel horizontal scrollbar={false} style={{ maxWidth: "100%", minWidth: 0 }}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal scrollbar={false} style={{ maxWidth: "100%", minWidth: 0 }}>
           <SegmentedTabs
             options={options().map(option => ({ value: option.value, label: option.label }))}
             value={current()}
@@ -1736,7 +1736,7 @@ function GenTable(props: { node: GenElement; ctx: GenContext }) {
   });
   return (
     <View style={{ width: "100%", ...FLEX_BOUNDED, borderRadius: radii.md, borderCurve: "continuous", borderWidth: 1, borderColor: palette().borderSubtle, overflow: "hidden" }}>
-      <Scroll smoothWheel horizontal style={{ width: "100%", minWidth: 0, minHeight: 0 }} contentStyle={{ width: wideTable() ? undefined : "100%", minWidth: "100%" }}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal style={{ width: "100%", minWidth: 0, minHeight: 0 }} contentStyle={{ width: wideTable() ? undefined : "100%", minWidth: "100%" }}>
         <View style={{ width: wideTable() ? undefined : "100%", minWidth: "100%" }}>
           <View style={{ flexDirection: "row", backgroundColor: palette().surfaceSubtle }}>
             <Each of={columns().map((name, index) => ({ name, index }))} key={column => `${column.index}`}>

@@ -27,7 +27,7 @@ import { compactLayout, fontMono, palette, radii, space, textStyle } from "../th
 import { ActionCard } from "../ui/ActionCard";
 import { createDiffViewStyles } from "../ui/markdown";
 import { MarkdownPreview } from "../ui/markdownEditor";
-import { Spinner } from "../ui/motion";
+import { Spinner, desktopWheelLineHeight } from "../ui/motion";
 import { FloatingNotice, pushToast } from "../ui/overlays";
 import { Button, EmptyStateCard, IconButton, InputBox } from "../ui/primitives";
 import { TabGroup } from "../ui/TabGroup";
@@ -215,7 +215,7 @@ function ReviewCheckCard(props: {
         <If when={result()}>
           {output => <>
             <If when={output().log} else={<Text style={textStyle("caption")}>{output().message || tr("pullRequests.noLog")}</Text>}>
-              {value => <Scroll style={{ maxHeight: 240 }}>
+              {value => <Scroll wheelLineHeight={desktopWheelLineHeight()} style={{ maxHeight: 240 }}>
                 <Text style={{ ...textStyle("monoBlock"), userSelect: "text" }}>{value()}</Text>
               </Scroll>}
             </If>
@@ -595,7 +595,7 @@ export function ReviewPlatformView(props: { compact: boolean }) {
               <IconButton icon="refresh" size="sm" tooltip={tr("common.refresh")} accessibilityLabel="pr-refresh"
                 disabled={listBusy()} onPress={() => void loadList(listPage())} />
             </>} />
-          <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }} contentStyle={{ padding: space.md, gap: space.sm }}>
+          <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }} contentStyle={{ padding: space.md, gap: space.sm }}>
             <If when={snapshot()?.remotes.some(value => value.supported)}>
               <TabGroup size="sm" wrap accessibilityLabel="pr-remotes" value={remote() ?? ""}
                 items={[{ value: "", label: tr("pullRequests.defaultRemote"), testID: "pr-remote-default" },
@@ -675,7 +675,7 @@ export function ReviewPlatformView(props: { compact: boolean }) {
               items={detailSections.map(value => ({ value, label: tr(SECTIONS[value]), testID: `pr-section-${value}` }))}
               onChange={next => { if (next !== section()) void loadDetail(next); }} />
           </View>
-          <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }} contentStyle={{ padding: space.md, gap: space.sm }}>
+          <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }} contentStyle={{ padding: space.md, gap: space.sm }}>
             <If when={detailBusy()}><Spinner size={18} /></If>
             <If when={detailError()}>
               <FloatingNotice tone="warning" message={detailError()} actionLabel={tr("common.retry")}

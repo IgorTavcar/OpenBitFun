@@ -207,6 +207,7 @@ import {
   rotatingChevronStyle,
   Spinner,
   tactileActiveStyle,
+  desktopWheelLineHeight,
 } from "../ui/motion";
 import { createImageViewState, ImageViewerSurface } from "../ui/ImageLightbox";
 import { PdfReviewWorkspace } from "../ui/PdfReviewWorkspace";
@@ -1131,7 +1132,7 @@ function ChangedFiles(props: { compact?: boolean }) {
         </Text>
       </View>
       <If when={gitListOpen()}>
-        <Scroll smoothWheel style={{ maxHeight: props.compact ? 120 : 176, minHeight: 0 }}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ maxHeight: props.compact ? 120 : 176, minHeight: 0 }}>
           <View style={{ paddingHorizontal: space.xs, paddingBottom: space.xs, gap: 2 }}>
             <List<string> viewport="parent" each={changedPaths()} keyExtractor={path => path}
               estimatedItemSize={compactLayout() ? WORKBENCH_TOUCH_MIN : layout.navItemHeight}
@@ -1335,7 +1336,7 @@ function SearchResults(props: { compact?: boolean; onOpenDetail: () => void }) {
           onPress={clearFileSearchResults}
         />
       </View>
-      <Scroll smoothWheel style={{ maxHeight: props.compact ? 160 : 280, minHeight: 0 }}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ maxHeight: props.compact ? 160 : 280, minHeight: 0 }}>
         <View style={{ paddingHorizontal: space.xs, paddingBottom: space.xs, paddingTop: 2, gap: 2 }}>
           <List<SearchRow> viewport="parent" each={searchRows().rows} keyExtractor={row => row.key}
             estimatedItemSize={compactLayout() ? WORKBENCH_TOUCH_MIN : layout.navItemHeight}
@@ -2252,6 +2253,7 @@ function OpenFileTabStrip(props: { compact?: boolean }) {
       else={<View style={{ flex: 1 }} />}
     >
       <Scroll
+        wheelLineHeight={desktopWheelLineHeight()}
         smoothWheel
         horizontal
         onLayout={event => tabStripWidth.set(Math.round(event.bounds.size.width))}
@@ -3189,7 +3191,7 @@ function PreviewBody(props: { compact?: boolean; onDiffStats: (stats: DiffStats)
           </If>
           <If when={markdownMode() === "preview"}>
             <ReadOnlyPreviewBar file={file()} compact={props.compact} />
-            <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }}>
+            <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }}>
               <View style={{ padding: props.compact ? space.lg : space.x3l, alignItems: "center" }}>
                 <View style={{ width: "100%", maxWidth: layout.conversationWidth }}>
                   <If when={openPlan()} else={renderMarkdown(editingContent() ?? file().content, file().path)}>
@@ -3253,7 +3255,7 @@ function PreviewBody(props: { compact?: boolean; onDiffStats: (stats: DiffStats)
                 }}
               />
               <View style={{ flex: 1 - markdownSplitRatio(), minWidth: 240, minHeight: 0, overflow: "hidden", flexDirection: "column" }}>
-                <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }}>
+                <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }}>
                   <View style={{ padding: space.xl, alignItems: "center" }}>
                     <View style={{ width: "100%", maxWidth: layout.conversationWidth }}>
                       <MarkdownPreview
@@ -3463,7 +3465,7 @@ function PreviewBody(props: { compact?: boolean; onDiffStats: (stats: DiffStats)
                 }
               >
                 {/* Word, slides and sheets, converted to Markdown by the device that owns the workspace. */}
-                <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }}>
+                <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }}>
                   <View style={{ padding: props.compact ? space.md : space.xl, alignItems: "center" }}>
                     <View style={{ width: "100%", maxWidth: layout.conversationWidth }}>
                       <MarkdownPreview
@@ -3487,7 +3489,7 @@ function PreviewBody(props: { compact?: boolean; onDiffStats: (stats: DiffStats)
             <View style={{ flex: 1, minHeight: 0, padding: space.md, gap: space.sm }}>
               <If when={file().note}>{note => <Text style={textStyle("caption")}>{note()}</Text>}</If>
               <If when={file().archiveEntries?.length} else={<If when={!file().note}><Text>{tr("files.archiveEmpty")}</Text></If>}>
-                <List<string> each={file().archiveEntries ?? []} estimatedItemSize={32} smoothWheel
+                <List<string> wheelLineHeight={desktopWheelLineHeight()} each={file().archiveEntries ?? []} estimatedItemSize={32} smoothWheel
                   accessibilityLabel="file-archive-entries" style={{ flex: 1 }}>
                   {name => <Text style={{ ...textStyle("body"), fontFamily: fontMono(), paddingVertical: space.xs }}>{name()}</Text>}
                 </List>

@@ -576,6 +576,7 @@ import {
   Spinner,
   subtleCrossfadeMotion,
   tactileActiveStyle,
+  desktopWheelLineHeight,
 } from "../ui/motion";
 import {
   FloatingNotice,
@@ -3965,7 +3966,7 @@ function McpSection() {
                 </If>
                 <If when={!mcpResourceContentBusy() && mcpResourceContent() ? mcpResourceContent() : ""}>
                   {content => (
-                    <Scroll smoothWheel style={{ maxHeight: 240, minHeight: 0, flexShrink: 1 }}>
+                    <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ maxHeight: 240, minHeight: 0, flexShrink: 1 }}>
                       <Text style={textStyle("mono", { color: palette().textSecondary })}>
                         {content()}
                       </Text>
@@ -5915,7 +5916,7 @@ function ModelSection() {
                       {tr(remoteDiscoveryLoading() ? "settings.models.queryingRemote" : "settings.models.noMatches")}
                     </Text>
                   </If>
-                  <Scroll smoothWheel style={{ maxHeight: 240, minHeight: 0, flexShrink: 1 }}>
+                  <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ maxHeight: 240, minHeight: 0, flexShrink: 1 }}>
                     <Each of={discoveredMatches()} key={item => item.id}>
                       {(item, index) => {
                         const configured = () => configuredModelNames().has(item().id);
@@ -6025,7 +6026,7 @@ function ModelSection() {
                     </View>
                     <View style={{ gap: space.sm }}>
                       <ModelFieldLabel text={tr("settings.models.category")} />
-                      <Scroll smoothWheel horizontal style={{ maxWidth: "100%" }}>
+                      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal style={{ maxWidth: "100%" }}>
                         <SegmentedTabs
                           size="sm"
                           value={modelDraft().category}
@@ -8946,6 +8947,7 @@ function ModelsPage() {
     <View style={{ gap: layout.sectionGap, minWidth: 0 }}>
       <If when={scrollTabs()} else={tabBar()}>
         <Scroll
+          wheelLineHeight={desktopWheelLineHeight()}
           smoothWheel
           horizontal={true}
           scrollbar={false}
@@ -9292,7 +9294,7 @@ function SettingsPageViewport(props: { pageId: SettingsPageId; deviceId: string;
     viewport.scrollTo({ y, animated: false });
   };
   return (
-    <Scroll smoothWheel scrollEventThrottle={64} ref={node => { viewport = node; }} testID="settings-page-scroll"
+    <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel scrollEventThrottle={64} ref={node => { viewport = node; }} testID="settings-page-scroll"
       style={{ flex: 1, minHeight: 0 }} contentStyle={{ alignItems: "center" }}
       onLayout={event => {
         viewportHeight = event.bounds.size.height;
@@ -9745,7 +9747,7 @@ function SettingsNavigationPanel(props: { compact?: boolean; docked?: boolean })
           placeholder={tr("settings.search.placeholder")} size="sm"
           accessibilityLabel={props.compact ? "settings-compact-search" : "settings-search"} />
       </View>
-      <Scroll smoothWheel ref={node => { viewport = node; }} testID="settings-navigation-scroll"
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel ref={node => { viewport = node; }} testID="settings-navigation-scroll"
         style={{ flex: 1, minHeight: 0 }} keyboardShouldPersistTaps="handled"
         contentStyle={{ paddingHorizontal: inset(), paddingBottom: space.xl + (props.docked ? 0 : settingsScrollBottomInset()) }}>
         <If when={searchMode()} else={

@@ -12,6 +12,7 @@ import { compactLayout, layout, palette, space, textStyle } from "../theme";
 import { SceneAtWindowTop, SceneCaptionInset, SceneLeadingNavigation, SceneToolbarBottomPadding, SceneWorkbenchTabs } from "./titleBar";
 import { DeviceBadge, deviceException } from "./fleet";
 import { SegmentedTabs, type SegmentedTabOption } from "./primitives";
+import { desktopWheelLineHeight } from "./motion";
 
 export type ToolSceneId = "files" | "git" | "terminal" | "browser";
 
@@ -120,6 +121,7 @@ export function ToolPaneHeader() {
         }
       >
         <Scroll
+          wheelLineHeight={desktopWheelLineHeight()}
           smoothWheel
           horizontal
           scrollbar={false}

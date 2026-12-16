@@ -142,6 +142,7 @@ import {
   rotatingChevronStyle,
   Spinner,
   tactileActiveStyle,
+  desktopWheelLineHeight,
 } from "../ui/motion";
 import {
   FloatingNotice,
@@ -361,7 +362,7 @@ function QuietStatusText(props: {
 
 function GitViewTabs(props: { options: ReadonlyArray<SegmentedTabOption<GitTab>> }) {
   return (
-    <Scroll smoothWheel horizontal scrollbar={false} style={{ width: "100%", minWidth: 0 }}>
+    <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal scrollbar={false} style={{ width: "100%", minWidth: 0 }}>
       <TabGroup<GitTab>
         size="sm"
         items={props.options.map(({ value, label, badge, accessibilityLabel }) =>
@@ -807,6 +808,7 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
         </If>
 
         <Scroll
+          wheelLineHeight={desktopWheelLineHeight()}
           smoothWheel
           style={{ flex: 1, minHeight: 0 }}
           contentStyle={{
@@ -1433,7 +1435,7 @@ function BranchesView(props: { compact?: boolean }) {
           )}
         </If>
 
-        <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }} contentStyle={{ gap: space.lg, paddingBottom: space.xl }}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }} contentStyle={{ gap: space.lg, paddingBottom: space.xl }}>
           <View style={{ gap: space.sm }}>
             <Text
               style={{
@@ -2081,7 +2083,7 @@ function CommitDetailsPane(props: { compact?: boolean; stacked?: boolean; flexGr
             </If>
           </View>
           <View style={{ flex: 1, minHeight: 0, flexDirection: "column" }}>
-            <Scroll smoothWheel style={{ maxHeight: props.compact ? 140 : 200, minHeight: 0, flexShrink: 0 }}>
+            <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ maxHeight: props.compact ? 140 : 200, minHeight: 0, flexShrink: 0 }}>
               <View style={{ padding: space.xs, gap: 2 }}>
                 <If when={commitFilesLoading()}>
                   <View style={{ flexDirection: "row", gap: space.xs, alignItems: "center", padding: space.xs }}>
@@ -2326,6 +2328,7 @@ function HistoryView(props: { compact?: boolean; stacked?: boolean }) {
           }
         >
           <List<GitCommitRow>
+            wheelLineHeight={desktopWheelLineHeight()}
             smoothWheel
             style={{ flex: 1, minHeight: 0 }}
             contentStyle={{ paddingVertical: space.xs, paddingBottom: space.lg }}
@@ -2449,7 +2452,7 @@ function WorktreesView(props: { compact?: boolean }) {
           />
         </If>
 
-        <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }} contentStyle={{ paddingBottom: space.lg }}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }} contentStyle={{ paddingBottom: space.lg }}>
           <If when={gitWorktrees().length === 0 && !gitWorktreeRemoteUnsupported() && !gitWorktreeNote()}>
             <EmptyStateCard
               icon="folder-plus"
@@ -2837,6 +2840,7 @@ export function GitScene(props: GitSceneProps = {}) {
 
       <If when={Boolean(activeWorkspace()) && gitRepoState() === "error"}>
         <Scroll
+          wheelLineHeight={desktopWheelLineHeight()}
           smoothWheel
           style={{ flex: 1, minHeight: 0 }}
           contentStyle={{
@@ -2860,6 +2864,7 @@ export function GitScene(props: GitSceneProps = {}) {
 
       <If when={Boolean(activeWorkspace()) && gitRepoState() === "trust_required"}>
         <Scroll
+          wheelLineHeight={desktopWheelLineHeight()}
           smoothWheel
           style={{ flex: 1, minHeight: 0 }}
           contentStyle={{
@@ -2946,6 +2951,7 @@ export function GitScene(props: GitSceneProps = {}) {
 
       <If when={Boolean(activeWorkspace()) && gitRepoState() === "not_a_repository"}>
         <Scroll
+          wheelLineHeight={desktopWheelLineHeight()}
           smoothWheel
           style={{ flex: 1, minHeight: 0 }}
           contentStyle={{

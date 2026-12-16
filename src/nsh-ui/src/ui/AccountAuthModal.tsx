@@ -45,6 +45,7 @@ import { deviceException } from "./fleet";
 import { FloatingNotice, ModalDialog, pushToast } from "./overlays";
 import { Button } from "./primitives";
 import { SignInView, signInStepBody, signInStepTitle, type SignInDevice, type SignInStep } from "./SignInView";
+import { desktopWheelLineHeight } from "./motion";
 
 export { onAccountAuthChanged, type AccountAuthChangeListener };
 
@@ -430,6 +431,7 @@ export function SignInScreen(props: SignInScreenProps) {
   };
   return (
     <Scroll
+      wheelLineHeight={desktopWheelLineHeight()}
       smoothWheel
       accessibilityLabel="sign-in-screen"
       style={{

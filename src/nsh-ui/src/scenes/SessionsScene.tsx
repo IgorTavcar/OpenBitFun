@@ -585,6 +585,7 @@ import {
   pressTransition,
   subtleCrossfadeMotion,
   tactileActiveStyle,
+  desktopWheelLineHeight,
 } from "../ui/motion";
 import {
   FloatingNotice,
@@ -3253,6 +3254,7 @@ function ThinkingBlock(props: {
       contentGap={space.xs}
       content={() => (
         <Scroll
+          wheelLineHeight={desktopWheelLineHeight()}
           smoothWheel
           scrollEventThrottle={32}
           ref={el => { tailRef = el ?? undefined; }}
@@ -4481,6 +4483,7 @@ function ConversationWelcome(props: {
 }) {
   const width = signal(0);
   return <Scroll
+    wheelLineHeight={desktopWheelLineHeight()}
     smoothWheel
     onLayout={event => width.set(event.bounds.size.width)}
     style={{ flex: 1, minHeight: 0 }}
@@ -5405,6 +5408,7 @@ function SessionTranscriptList(props: SessionTranscriptListProps) {
         return (
           <View style={{ flex: 1, minHeight: 0 }}>
             <List<TranscriptBlockRow>
+              wheelLineHeight={desktopWheelLineHeight()}
               ref={el => {
                 if (!untracked(isTransitioning)) {
                   props.scrollController.attach(el);
@@ -6699,7 +6703,7 @@ function SlashCommandSurface(props: { placement: Placement; slash: ComposerSlash
         motion.style,
       ]}
     >
-      <Scroll testID={`${prefix}slash-command-list`} smoothWheel style={{ maxHeight: 312, minHeight: 0 }} contentStyle={{ paddingBottom: space.xs }} scrollbar={true}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} testID={`${prefix}slash-command-list`} smoothWheel style={{ maxHeight: 312, minHeight: 0 }} contentStyle={{ paddingBottom: space.xs }} scrollbar={true}>
         <View style={{ gap: space.hair }}>
           <Each of={props.sections} key={section => section.label}>
             {section => (
@@ -10621,7 +10625,7 @@ function MentionPopoverSurface(props: { placement: Placement }) {
         />
       </If>
       <If when={inline() && !drilledIn()}>
-        <Scroll testID="mention-tab-strip" horizontal smoothWheel scrollbar={false} style={{ width: "100%", minWidth: 0, flexShrink: 0 }}
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} testID="mention-tab-strip" horizontal smoothWheel scrollbar={false} style={{ width: "100%", minWidth: 0, flexShrink: 0 }}
           contentStyle={{ flexDirection: "row", alignItems: "center", gap: space.hair, paddingHorizontal: space.xs, paddingVertical: space.hair }}>
           <Each of={mentionInlineTabs} key={tab => tab.value}>
             {tab => {
@@ -10678,7 +10682,7 @@ function MentionPopoverSurface(props: { placement: Placement }) {
         </Scroll>
       </If>
       <If when={source() === "sources"}>
-        <Scroll testID="mention-source-list" smoothWheel style={{ maxHeight: 312, minHeight: 0 }} scrollbar={true}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} testID="mention-source-list" smoothWheel style={{ maxHeight: 312, minHeight: 0 }} scrollbar={true}>
           <View style={{ gap: POPOVER_ROW_GAP }}>
             <Each of={mentionSourceRows} key={row => row.id}>
               {(row, idx) => {
@@ -10734,7 +10738,7 @@ function MentionPopoverSurface(props: { placement: Placement }) {
             tooltip={tr("common.back")}
             onPress={browseMentionParent}
           />
-          <Scroll horizontal smoothWheel scrollbar={false} style={{ flex: 1, minWidth: 0 }}
+          <Scroll wheelLineHeight={desktopWheelLineHeight()} horizontal smoothWheel scrollbar={false} style={{ flex: 1, minWidth: 0 }}
             contentStyle={{ flexDirection: "row", alignItems: "center", gap: space.hair }}>
             <View
               role="button"
@@ -10919,7 +10923,7 @@ function MentionPopoverSurface(props: { placement: Placement }) {
         </Text>
       </If>
       <If when={mentionHits().length > 0}>
-        <Scroll testID="mention-result-list" smoothWheel style={{ maxHeight: 312, minHeight: 0 }} scrollbar={true}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} testID="mention-result-list" smoothWheel style={{ maxHeight: 312, minHeight: 0 }} scrollbar={true}>
           <View style={{ gap: space.hair }}>
             <Each of={hitSections()} key={section => section.key}>
               {(section, sectionIdx) => (
@@ -11161,7 +11165,7 @@ function AgentSubmenuContent(props: {
   return (
     <View style={{ gap: POPOVER_ROW_GAP }}>
       <If when={hasChoices()}>
-        <Scroll smoothWheel style={{ maxHeight: 320, minHeight: 0 }} scrollbar={true}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ maxHeight: 320, minHeight: 0 }} scrollbar={true}>
           <View
             onMouseLeave={() => hoveredKey.set(null)}
             style={{ position: "relative", gap: POPOVER_ROW_GAP }}
@@ -11486,7 +11490,7 @@ function AgentPickerSurface(props: { placement: Placement }) {
         when={isCompact() ? mobileSubmenu() : null}
         else={
           <If when={hasContent()}>
-            <Scroll smoothWheel style={{ maxHeight: 360, minHeight: 0 }} scrollbar={true}>
+            <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ maxHeight: 360, minHeight: 0 }} scrollbar={true}>
               <View
                 onMouseLeave={() => hoveredKey.set(null)}
                 style={{ position: "relative", gap: POPOVER_ROW_GAP }}
@@ -11941,7 +11945,7 @@ function AcpOptionsSurface(props: {
       <If
         when={needsConnect()}
         else={
-          <Scroll smoothWheel style={{ maxHeight: 340, minHeight: 0 }} scrollbar={true}>
+          <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ maxHeight: 340, minHeight: 0 }} scrollbar={true}>
             <View style={{ gap: POPOVER_ROW_GAP }}>
               <If
                 when={(options()?.availableModels.length ?? 0) > 0}
@@ -12626,6 +12630,7 @@ function ModelPickerList(props: {
   const maxHeight = () => compactLayout() ? 228 : 340;
   return (
     <Scroll
+      wheelLineHeight={desktopWheelLineHeight()}
       smoothWheel
       onLayout={event => {
         if (!props.filtering) unfilteredHeight.set(event.bounds.size.height);
@@ -13803,7 +13808,7 @@ function QueuedPanel() {
             onOpenChange={open => queueCollapsed.set(!open)}
             style={enter?.style}
           >
-            <Scroll smoothWheel style={{ maxHeight: 168, minHeight: 0 }} scrollbar={true}>
+            <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ maxHeight: 168, minHeight: 0 }} scrollbar={true}>
               <View style={{ gap: space.hair }}>
                 <Each of={queuedForActive()} key={item => item.id}>
                   {(item, index) => (
@@ -14219,6 +14224,7 @@ function SecondaryEmptyPicker() {
   });
   return (
     <Scroll
+      wheelLineHeight={desktopWheelLineHeight()}
       smoothWheel
       style={{ flex: 1, minHeight: 0 }}
       contentStyle={{

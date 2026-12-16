@@ -105,6 +105,7 @@ import {
   pressTransition,
   Spinner,
   tactileActiveStyle,
+  desktopWheelLineHeight,
 } from "../ui/motion";
 import {
   GallerySkeleton,
@@ -1471,7 +1472,7 @@ export function RoutinesScene() {
         }}
         style={{ flex: 1, minWidth: 0, minHeight: 0, flexDirection: "row" }}
       >
-        <Scroll smoothWheel style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
           <DevicePageHeader title={tr("nav.routines")} />
           <RoutinesToolbar />
           <StudioBody style={libraryBodyStyle()}>
@@ -1489,6 +1490,7 @@ export function RoutinesScene() {
         </Scroll>
         <If when={showCalendar() && sideCalendar()}>
           <Scroll
+            wheelLineHeight={desktopWheelLineHeight()}
             smoothWheel
             accessibilityLabel="routines-calendar-panel"
             style={{

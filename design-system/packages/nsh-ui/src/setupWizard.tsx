@@ -1,5 +1,6 @@
 import { Scroll, signal, View, windowSize, type JSX, type StyleProp, type ViewStyle } from "nsh";
 import { TextLabel, token } from "./appearance";
+import { desktopWheelLineHeight } from "./motion";
 
 const spacing = (step: number) => Number.parseFloat(token(`space.${step}`));
 
@@ -34,7 +35,7 @@ export function SetupWizard(props: {
         flexDirection: "row", gap: spacing(2), backgroundColor: stacked() ? background() : undefined }}>{props.headerActions}</View>
     </View>
     <View style={{ flex: 1, minHeight: 0, flexDirection: stacked() ? "column" : "row" }}>
-      <Scroll role="region" accessibilityLabel={props.guideLabel} style={{ width: stacked() ? undefined : sidebarWidth(),
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} role="region" accessibilityLabel={props.guideLabel} style={{ width: stacked() ? undefined : sidebarWidth(),
         maxHeight: stacked() ? Math.min(180, windowSize().height * 0.24) : undefined, minHeight: 0, flexShrink: 0, backgroundColor: background() }}
         contentStyle={{ flexGrow: 1, gap: spacing(stacked() ? 4 : 8), padding: contentPadding() }}>
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: spacing(3) }}>
@@ -48,7 +49,7 @@ export function SetupWizard(props: {
         </View>
       </Scroll>
       <View style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
-        <If when={props.contained} else={<Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ flexGrow: 1 }}>{form()}</Scroll>}>
+        <If when={props.contained} else={<Scroll wheelLineHeight={desktopWheelLineHeight()} style={{ flex: 1, minHeight: 0 }} contentStyle={{ flexGrow: 1 }}>{form()}</Scroll>}>
           {form()}
         </If>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap",

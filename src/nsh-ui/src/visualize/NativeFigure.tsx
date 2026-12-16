@@ -31,6 +31,7 @@ import {
   resetNativeSpecialistState,
 } from "./NativeSpecialists";
 import { drawIllustration, drawLayerPlate, hasDiagramArtwork, type DrawingPath, type DrawingTone } from "./nativeArtwork";
+import { desktopWheelLineHeight } from "../ui/motion";
 
 type RecordRow = Record<string, unknown>;
 type FollowUp = (prompt: string) => void;
@@ -566,7 +567,7 @@ function NativeChart(props: {
         <EmptyFigure />
       )}
       {rows().length && text(props.spec.followUp) ? (
-        <Scroll horizontal scrollbar={false} style={{ maxWidth: "100%" }}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} horizontal scrollbar={false} style={{ maxWidth: "100%" }}>
           <View style={{ flexDirection: "row", gap: space.xs }}>
             {rows().map((row, index) => (
               <Button
@@ -598,7 +599,7 @@ function NativeTable(props: { stateKey: string; spec: Record<string, unknown>; c
   return (
     <View style={{ width: "100%", minWidth: 0, gap: space.xs }}>
       <FigureTitle title={text(props.spec.title) || props.caption} description={text(props.spec.description)} />
-      <Scroll horizontal scrollbar={false} style={{ maxWidth: "100%" }} contentStyle={{ width: wide ? undefined : "100%", minWidth: "100%" }}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} horizontal scrollbar={false} style={{ maxWidth: "100%" }} contentStyle={{ width: wide ? undefined : "100%", minWidth: "100%" }}>
         <View style={{ width: wide ? undefined : "100%", minWidth: "100%", borderWidth: 1, borderColor: palette().borderSubtle, borderRadius: radii.md, overflow: "hidden" }}>
           <View style={{ flexDirection: "row", backgroundColor: palette().surfaceSubtle }}>
             {columns.map(column => (
@@ -995,7 +996,7 @@ function NativeTabs(props: { stateKey: string; spec: Record<string, unknown>; ca
     <View style={{ width: "100%", minWidth: 0, gap: space.sm }}>
       <FigureTitle title={props.caption || text(props.spec.title)} description={text(props.spec.description)} />
       <If when={options.length > 1}>
-        <Scroll horizontal scrollbar={false} style={{ maxWidth: "100%", minWidth: 0 }}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} horizontal scrollbar={false} style={{ maxWidth: "100%", minWidth: 0 }}>
           <SegmentedTabs
             value={String(selected())}
             options={options}

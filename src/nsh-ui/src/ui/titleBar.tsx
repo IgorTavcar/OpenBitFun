@@ -2,6 +2,7 @@ import { context, Scroll, View, type JSX, type ViewStyle } from "nsh";
 import { UiTheme } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { WorkbenchTitleBar } from "../../../../design-system/packages/nsh-ui/src/workbench";
 import { componentChromeAppearance, layout, palette, space, textStyle } from "../theme";
+import { desktopWheelLineHeight } from "./motion";
 
 /** Width of this scene header occupied by the host's caption buttons, in layout points. */
 export const SceneCaptionInset = context<() => number>(() => 0);
@@ -91,7 +92,7 @@ export function CaptionActionStrip(props: {
         </View>
       }
     >
-      <Scroll horizontal role={props.role} style={{ minWidth: 0, maxWidth: "60%", flexShrink: 1 }} contentStyle={row()}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} horizontal role={props.role} style={{ minWidth: 0, maxWidth: "60%", flexShrink: 1 }} contentStyle={row()}>
         {props.children}
       </Scroll>
     </If>

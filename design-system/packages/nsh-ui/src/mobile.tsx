@@ -8,7 +8,7 @@ import { Avatar, Card } from "./content";
 import { Alert, type AlertTone } from "./feedback";
 import { Checkbox, Input, NumberInput, Radio, SegmentedControl, Textarea } from "./forms";
 import { StatusPill } from "./selection";
-import { MOTION_DURATION, MOTION_LINEAR, motionReduced } from "./motion";
+import { MOTION_DURATION, MOTION_LINEAR, motionReduced, desktopWheelLineHeight } from "./motion";
 import { Spinner } from "./spinner";
 import { Switch } from "./switch";
 
@@ -92,7 +92,7 @@ export function MobileSheet(props: {
       <View style={{ width: 36, height: 4, alignSelf: "center", backgroundColor: token("color.border.strong"), borderRadius: 9999 }} />
       <TextLabel size={16} lineHeight={24} weight="600" heading={2} style={{ textAlign: "center", paddingTop: 4 }}>{props.title}</TextLabel>
       <If when={props.description}>{description => <TextLabel size={13} tone="secondary" style={{ textAlign: "center" }}>{description()}</TextLabel>}</If>
-      <Scroll scrollbar={true} style={{ minHeight: 0, flexShrink: 1 }} contentStyle={{ gap: 8, alignItems: "stretch" }}>{props.children}</Scroll>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} scrollbar={true} style={{ minHeight: 0, flexShrink: 1 }} contentStyle={{ gap: 8, alignItems: "stretch" }}>{props.children}</Scroll>
       <If when={props.footer != null}><View style={{ gap: 8 }}>{props.footer}</View></If>
     </View>
   </Sheet>;

@@ -5,6 +5,7 @@ import { Button } from "./controls";
 import { OverflowText } from "./content";
 import { focusPaint, Glyph, sizeToken, space, TextLabel, token, useAppearance, type Tone } from "./appearance";
 import { Spinner } from "./spinner";
+import { desktopWheelLineHeight } from "./motion";
 
 export const flowSize = (name: string) => sizeToken(`control.flowChat.${name}`);
 
@@ -237,7 +238,7 @@ export function TurnNotice(props: {
           </If>
           <If when={props.diagnostic}>
             {diagnostic => (
-              <Scroll smoothWheel style={{ maxHeight: 240, minHeight: 0 }} scrollbar>
+              <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ maxHeight: 240, minHeight: 0 }} scrollbar>
                 <TextLabel
                   mono
                   tone="muted"

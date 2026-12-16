@@ -28,7 +28,7 @@ import {
 import { activeWorkspace } from "../state";
 import { compactLayout, fontMono, inputFontSans, layout, palette, radii, space, textLineHeight, textSize } from "../theme";
 import { ChoiceIndicator } from "./ChoiceIndicator";
-import { MOTION_DURATION, Spinner, paintTransition, pressTransition, tactileActiveStyle } from "./motion";
+import { MOTION_DURATION, Spinner, paintTransition, pressTransition, tactileActiveStyle, desktopWheelLineHeight } from "./motion";
 import { FloatingNotice, ModalDialog } from "./overlays";
 import { FieldInput, Button, SegmentedTabs, focusRingStyle } from "./primitives";
 
@@ -250,6 +250,7 @@ export function ReviewLauncherDialog() {
             }}
           >
             <Scroll
+              wheelLineHeight={desktopWheelLineHeight()}
               smoothWheel
               style={{ maxHeight: reviewFileRowHeight() * REVIEW_VISIBLE_FILE_ROWS, minHeight: 0 }}
               scrollbar={true}

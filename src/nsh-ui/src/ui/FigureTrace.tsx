@@ -6,6 +6,7 @@ import { layout, palette, radii, space, textStyle } from "../theme";
 import { figurePaint } from "./figurePaint";
 import type { FigureWidget } from "./figurePreviewDocument";
 import { focusRingStyle } from "./primitives";
+import { desktopWheelLineHeight } from "./motion";
 
 type TraceData = FigureWidget<"stack-trace">["data"];
 type TraceFrame = TraceData["frames"][number];
@@ -51,7 +52,7 @@ function visibleTraceRows(data: TraceData, state: Record<string, string>): Trace
 function TraceSource(props: { source: NonNullable<TraceFrame["source"]>; activeLine?: number }) {
   const number = computed(() => numberFormatterAtLocale(currentLocale()));
   return (
-    <Scroll horizontal scrollbar={true} style={{ alignSelf: "stretch" }}
+    <Scroll wheelLineHeight={desktopWheelLineHeight()} horizontal scrollbar={true} style={{ alignSelf: "stretch" }}
       contentStyle={{ paddingVertical: space.xs }}>
       <View style={{ minWidth: 0, flexShrink: 0 }}>
         <Each of={props.source.lines} key={(_, index) => index}>
@@ -81,7 +82,7 @@ export function FigureTrace(props: { figure: FigureWidget<"stack-trace">; showCa
   });
 
   return (
-    <List<TraceRow> testID="native-figure-trace" each={rows()} keyExtractor={row => row.key}
+    <List<TraceRow> wheelLineHeight={desktopWheelLineHeight()} testID="native-figure-trace" each={rows()} keyExtractor={row => row.key}
       estimatedItemSize={layout.touchTarget}
       style={{
         height: Math.min(layout.touchTarget * 12, layout.touchTarget * (rows().length + 3)),

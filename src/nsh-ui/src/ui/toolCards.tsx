@@ -73,6 +73,7 @@ import {
   pressTransition,
   rotatingChevronStyle,
   tactileActiveStyle,
+  desktopWheelLineHeight,
 } from "./motion";
 import { resolveTooltip, Button, IconButton, InlineBanner, InputBox, StatusDot, focusRingStyle } from "./primitives";
 
@@ -613,6 +614,7 @@ function MonoBlock(props: { copyKey: string; label: string; text: string; displa
         }}
       >
         <Scroll
+          wheelLineHeight={desktopWheelLineHeight()}
           smoothWheel
           style={{ maxHeight: Math.min(props.maxHeight ?? 240, 240), minHeight: 0 }}
           scrollbar={true}
@@ -942,7 +944,7 @@ function ListBody(props: { call: ToolCallView; cardId: string; openFile?: OpenTo
       <SectionLabel label={tr("chat.tool.matches", { count: rows().length })}>
         <SmallCopyButton copyKey={`${props.cardId}-list`} text={rows().join("\n")} />
       </SectionLabel>
-      <Scroll smoothWheel style={{ maxHeight: 240, minHeight: 0 }} scrollbar={true}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ maxHeight: 240, minHeight: 0 }} scrollbar={true}>
         <List<string> viewport="parent" each={visible()} keyExtractor={(_, index) => String(index)}
           estimatedItemSize={props.openFile && compactLayout() ? layout.touchTarget : textLineHeight(12, 1.5) + 2 * space.hair}
           contentStyle={{ gap: space.hair }}>

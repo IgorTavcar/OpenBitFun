@@ -9,7 +9,7 @@ import {
 import { compactLayout, controlHeight, designControlColors, layout, palette, radii, space, textStyle } from "../theme";
 import { ChoiceIndicator } from "./ChoiceIndicator";
 import { Icon } from "./icons";
-import { MOTION_DURATION, paintTransition } from "./motion";
+import { MOTION_DURATION, paintTransition, desktopWheelLineHeight } from "./motion";
 import { Button, InputBox, focusRingStyle } from "./primitives";
 
 const metrics = designTokens.metrics.askUser;
@@ -188,7 +188,7 @@ export function AskUser(props: AskUserProps) {
       </If>
       <Each of={active() ? [active()!] : []} key={() => index()}>
         {question => (
-          <Scroll smoothWheel scrollbar={true} style={{ maxHeight: 340, minHeight: 0 }}>
+          <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel scrollbar={true} style={{ maxHeight: 340, minHeight: 0 }}>
             <View style={{ gap: metrics.questionOptionsGap, paddingHorizontal: metrics.inlinePadding, paddingVertical: metrics.bodyPadding }}>
               <Text style={{ ...textStyle("smallBody"), fontWeight: "600" }}>
                 {question().question || question().header}

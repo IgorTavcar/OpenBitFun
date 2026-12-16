@@ -292,6 +292,7 @@ import {
   pressTransition,
   tactileActiveStyle,
   type CapsuleFrame,
+  desktopWheelLineHeight,
 } from "./src/ui/motion";
 import {
   FloatingNotice,
@@ -3357,7 +3358,7 @@ function CompactDrawer(props: { open: () => boolean }) {
           style={{ width: layout.touchTarget, height: layout.touchTarget }}
         />
       </View>
-      <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }} contentStyle={{ paddingHorizontal: space.sm, paddingBottom: space.lg }}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }} contentStyle={{ paddingHorizontal: space.sm, paddingBottom: space.lg }}>
         <If when={showCloudHistory()}>
           <ConversationHistory onOpen={() => drawerOpen.set(false)} />
         </If>

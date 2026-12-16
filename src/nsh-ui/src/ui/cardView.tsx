@@ -37,7 +37,7 @@ import { Icon, type IconName } from "./icons";
 import { ChoiceIndicator } from "./ChoiceIndicator";
 import { DesktopCardChart } from "./DesktopCardChart";
 import { documentWebViewsAvailable } from "./markdownEditor";
-import { pressTransition, Spinner, tactileActiveStyle } from "./motion";
+import { pressTransition, Spinner, tactileActiveStyle, desktopWheelLineHeight } from "./motion";
 import { Button, focusRingStyle, IconButton, InlineConfirmBar, SkeletonBlock } from "./primitives";
 import { ProgressBar } from "./ProgressBar";
 import { GalleryGrid, galleryCardStyle, MoreMenu, StudioEmpty, StudioSection } from "./studio";
@@ -374,7 +374,7 @@ function CardBody(props: { deviceId: string; card: DesktopCard; placement: "wind
         </View>
       }
     >
-      <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }} contentStyle={{ gap: space.sm }}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }} contentStyle={{ gap: space.sm }}>
         <CardBodyContent deviceId={props.deviceId} card={props.card} />
       </Scroll>
     </If>

@@ -101,7 +101,7 @@ import { SpacePinButton, SpaceWindowButton } from "./SpaceDetailActions";
 import { stateColor } from "./fleet";
 import { Icon } from "./icons";
 import { SpaceIcon } from "./SpaceIcon";
-import { pressTransition, Spinner, tactileActiveStyle } from "./motion";
+import { pressTransition, Spinner, tactileActiveStyle, desktopWheelLineHeight } from "./motion";
 import { FloatingNotice, ModalDialog, pushToast, SelectDropdown, type SelectDropdownOption } from "./overlays";
 import { resolveTooltip, Badge, Button, focusRingStyle, InlineBanner, InlineConfirmBar, InlineDeleteConfirm, InputBox, SearchField } from "./primitives";
 import {
@@ -758,7 +758,7 @@ export function MarketListingDetails(props: MarketManageActions) {
         }
       />
 
-      <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }}>
         <StudioBody style={{ ...libraryBodyStyle(), paddingTop: space.xl }}>
           <If when={marketDetailLoading()}>
             <View style={{ padding: space.xxl, alignItems: "center" }}>

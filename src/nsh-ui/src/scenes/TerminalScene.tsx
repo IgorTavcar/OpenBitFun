@@ -80,6 +80,7 @@ import {
   pressTransition,
   Spinner,
   tactileActiveStyle,
+  desktopWheelLineHeight,
 } from "../ui/motion";
 import {
   FloatingNotice,
@@ -895,7 +896,7 @@ export function TerminalScene(props: { compact?: boolean } = {}) {
       {/* Full workbench toolbar: tabs, profile controls, and the new terminal split button. */}
       <If when={!narrow()}>
         <View style={{ ...toolBarStyle(), flexWrap: "wrap" }}>
-          <Scroll smoothWheel horizontal scrollbar={false} onLayout={tabStrip.onLayout} style={{ flex: 1, minWidth: 140, overflow: "hidden" }}>
+          <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal scrollbar={false} onLayout={tabStrip.onLayout} style={{ flex: 1, minWidth: 140, overflow: "hidden" }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: space.hair }}>
               <Each of={visibleTerminalTabs()} key={tab => tab.id}>
                 {(tab, index) => (
@@ -964,7 +965,7 @@ export function TerminalScene(props: { compact?: boolean } = {}) {
       {/* Narrow strip (< 680 pt or phone): tabs, a quiet '+', and one "…" menu. */}
       <If when={narrow()}>
         <View style={toolBarStyle()}>
-          <Scroll smoothWheel horizontal scrollbar={false} onLayout={tabStrip.onLayout} style={{ flex: 1, minWidth: 0 }}>
+          <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal scrollbar={false} onLayout={tabStrip.onLayout} style={{ flex: 1, minWidth: 0 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: space.hair }}>
               <Each of={visibleTerminalTabs()} key={tab => tab.id}>
                 {(tab, index) => (

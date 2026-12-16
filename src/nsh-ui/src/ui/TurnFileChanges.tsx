@@ -19,6 +19,7 @@ import {
   rotatingChevronStyle,
   Spinner,
   tactileActiveStyle,
+  desktopWheelLineHeight,
 } from "./motion";
 import {
   compactLayout,
@@ -417,6 +418,7 @@ export function TurnChangesDiffModal(props: {
         {state => (
           <View style={{ flex: 1, gap: space.sm, minHeight: 0 }}>
             <List<TranscriptTurnFileChange>
+              wheelLineHeight={desktopWheelLineHeight()}
               horizontal
               smoothWheel
               each={state().changes}

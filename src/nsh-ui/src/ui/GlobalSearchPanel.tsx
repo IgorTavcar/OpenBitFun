@@ -24,6 +24,7 @@ import {
   motionDuration,
   motionReduced,
   Spinner,
+  desktopWheelLineHeight,
 } from "./motion";
 import { FloatingNotice, registerEscapeDismiss, ToastHost } from "./overlays";
 import { Button, IconButton, KbdHint, SearchField } from "./primitives";
@@ -350,7 +351,7 @@ function GlobalSearchDialogContent(props: {
                 tooltip={tr("common.closeEsc")} onPress={props.dismissByPointer} />
             </View>
           } />
-        <Scroll smoothWheel horizontal scrollbar={false} style={{ flexShrink: 0 }} contentStyle={{
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal scrollbar={false} style={{ flexShrink: 0 }} contentStyle={{
           paddingHorizontal: horizontalInset(), paddingTop: space.sm, paddingBottom: space.sm,
         }}>
           <TabGroup size="sm" value={effectiveSearchScope()} onChange={chooseScope}

@@ -5,6 +5,7 @@ import { palette, radii, space, textStyle } from "../theme";
 import { Icon } from "./icons";
 import { FloatingNotice, ListRowContent } from "./overlays";
 import { focusRingStyle, SegmentedTabs } from "./primitives";
+import { desktopWheelLineHeight } from "./motion";
 
 function equivalence(preset: ReasoningChoice): string {
   const effort = reasoningEffort(preset);
@@ -85,7 +86,7 @@ export function ReasoningControl(props: {
       </View>
     </If>
     <If when={expanded()}>
-      <Scroll smoothWheel style={{ maxHeight: 208, minHeight: 0 }}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ maxHeight: 208, minHeight: 0 }}>
         <SegmentedTabs options={config().options} value={config().value} size="sm" wrap disabled={props.pending}
           interaction="buttons" accessibilityLabel="reasoning-preset-segments" onChange={value => void select(value)} />
       </Scroll>
