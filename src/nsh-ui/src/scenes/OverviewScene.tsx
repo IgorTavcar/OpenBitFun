@@ -12,7 +12,7 @@ import { homeUsageActivity, loadAccountActivity, overviewLoading, overviewResour
 import { tr } from "../i18n";
 import { skillsTab } from "../skillsCatalogStore";
 import { deviceContext, navigateScene } from "../state";
-import { componentAppearance, layout, palette, space, textStyle, uiFontScale } from "../theme";
+import { componentAppearance, layout, palette, space, textStyle, uiFontScale, uiFontWeight } from "../theme";
 import { paintTransition, desktopWheelLineHeight } from "../ui/motion";
 import { FloatingNotice } from "../ui/overlays";
 import { Button } from "../ui/primitives";
@@ -58,7 +58,7 @@ function OverviewResource(props: {
       alignItems: "stretch", cursor: "pointer", userSelect: "none", ...paintTransition() }}>
     <View style={{ minWidth: 0, gap: space.xs, pointerEvents: "none" }}>
       <View style={{ flexDirection: "row", gap: space.sm, alignItems: "center" }}>
-        <Text style={{ ...textStyle("body"), fontWeight: "500", flexShrink: 1 }}>{props.label}</Text>
+        <Text style={{ ...textStyle("body"), fontWeight: uiFontWeight("500"), flexShrink: 1 }}>{props.label}</Text>
         <If when={count()}>{value => <Text style={textStyle("caption", { tabular: true })}>{value()}</Text>}</If>
       </View>
       <Text style={textStyle("caption", { color: palette().textSecondary })}>{props.description}</Text>

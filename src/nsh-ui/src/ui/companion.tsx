@@ -37,7 +37,7 @@ import {
   type PetSessionBubble,
 } from "../companionStore";
 import { tr } from "../i18n";
-import { compactLayout, lineBoxHeight, palette, radii, space, textLineHeight, textStyle, touchSlop } from "../theme";
+import { compactLayout, lineBoxHeight, palette, radii, space, textLineHeight, textStyle, touchSlop, uiFontWeight } from "../theme";
 import { StateMark, stateBorderColor, stateColor, stateWord, type MarkState } from "./fleet";
 import { Icon } from "./icons";
 import { motionReduced, pressTransition, tactileActiveStyle, wheelDeltaPoints, desktopWheelLineHeight } from "./motion";
@@ -313,7 +313,7 @@ function PetSessionBubbleCard(props: {
             maxFontSizeMultiplier={waiting() ? undefined : (PET_BUBBLE_HEIGHT - 2 * (space.chip + PET_BUBBLE_BORDER)) / titleLineHeight()}
             style={{
               ...textStyle("caption", { color: palette().text }),
-              fontWeight: "500",
+              fontWeight: uiFontWeight("500"),
               lineHeight: titleLineHeight(),
               flexShrink: 1,
               minWidth: 0,
@@ -334,7 +334,7 @@ function PetSessionBubbleCard(props: {
             testID={`pet-bubble-prompt-${targetId()}`}
             style={{
               ...textStyle("micro", { color: stateColor("needs_you") }),
-              fontWeight: "500",
+              fontWeight: uiFontWeight("500"),
               lineHeight: promptLineHeight(),
               marginRight: space.xs,
               numberOfLines: 1,
@@ -538,7 +538,7 @@ export function PetCharacterGrid() {
                     <Text
                       style={{
                         ...textStyle("caption", { color: isSelected(pet()) ? palette().text : palette().textSecondary }),
-                        fontWeight: isSelected(pet()) ? "600" : "400",
+                        fontWeight: uiFontWeight(isSelected(pet()) ? "600" : "400"),
                         flexShrink: 1,
                         minWidth: 0,
                         textAlign: "center",

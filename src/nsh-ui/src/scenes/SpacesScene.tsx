@@ -50,6 +50,7 @@ import {
   textLineHeight,
   textSize,
   textStyle,
+  uiFontWeight,
 } from "../theme";
 import { deviceContext } from "../state";
 import {
@@ -752,7 +753,7 @@ function SpaceInspectorModal() {
                               color:
                                 ver().label === `v${detail().version}` ? palette().text : palette().textSecondary,
                               fontSize: textSize(13),
-                              fontWeight: ver().label === `v${detail().version}` ? "600" : "400",
+                              fontWeight: uiFontWeight(ver().label === `v${detail().version}` ? "600" : "400"),
                               fontVariant: ["tabular-nums"],
                               lineHeight: textLineHeight(13, 1.4),
                             }}

@@ -10,7 +10,7 @@ import { FigureWidgetView } from "../ui/FigureWidgetView";
 import { widgetSchema, type Widget } from "./figureSchema";
 import { DatePicker } from "nsh/base";
 import type { DatePickerValue } from "nsh/base";
-import { compactLayout, componentWorkbenchAppearance, fontMono, palette, radii, space, textLineHeight, textSize, typeScale } from "../theme";
+import { compactLayout, componentWorkbenchAppearance, fontMono, palette, radii, space, textLineHeight, textSize, typeScale, uiFontWeight } from "../theme";
 import { DesignSystemProvider } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { CalendarCell, CalendarGrid } from "../../../../design-system/packages/nsh-ui/src/calendar";
 import { Button, SegmentedTabs } from "../ui/primitives";
@@ -164,7 +164,7 @@ function FigureTitle(props: { title: string; description?: string }) {
   return (
     <View style={{ gap: 3 }}>
       {props.title ? (
-        <Text style={{ color: palette().text, fontSize: textSize(typeScale.sectionTitle), lineHeight: textLineHeight(typeScale.sectionTitle, 1.35), fontWeight: "600" }}>
+        <Text style={{ color: palette().text, fontSize: textSize(typeScale.sectionTitle), lineHeight: textLineHeight(typeScale.sectionTitle, 1.35), fontWeight: uiFontWeight("600") }}>
           {props.title}
         </Text>
       ) : null}
@@ -603,7 +603,7 @@ function NativeTable(props: { stateKey: string; spec: Record<string, unknown>; c
         <View style={{ width: wide ? undefined : "100%", minWidth: "100%", borderWidth: 1, borderColor: palette().borderSubtle, borderRadius: radii.md, overflow: "hidden" }}>
           <View style={{ flexDirection: "row", backgroundColor: palette().surfaceSubtle }}>
             {columns.map(column => (
-              <Text style={{ flex: 1, minWidth: wide ? 112 : 0, flexShrink: 1, paddingHorizontal: space.md, paddingVertical: space.sm, color: palette().textSecondary, fontSize: textSize(12), fontWeight: "600" }}>
+              <Text style={{ flex: 1, minWidth: wide ? 112 : 0, flexShrink: 1, paddingHorizontal: space.md, paddingVertical: space.sm, color: palette().textSecondary, fontSize: textSize(12), fontWeight: uiFontWeight("600") }}>
                 {column}
               </Text>
             ))}
@@ -705,7 +705,7 @@ function NativeLayers(props: { stateKey: string; spec: Record<string, unknown>; 
                     color: isSelected() ? palette().text : palette().textSecondary,
                     fontSize: textSize(13),
                     lineHeight: textLineHeight(13, 1.35),
-                    fontWeight: isSelected() ? "600" : "400",
+                    fontWeight: uiFontWeight(isSelected() ? "600" : "400"),
                   }}
                 >
                   {name}
@@ -726,7 +726,7 @@ function NativeLayers(props: { stateKey: string; spec: Record<string, unknown>; 
             gap: space.xs,
           }}
         >
-          <Text style={{ color: palette().text, fontSize: textSize(15), lineHeight: textLineHeight(15, 1.35), fontWeight: "600" }}>
+          <Text style={{ color: palette().text, fontSize: textSize(15), lineHeight: textLineHeight(15, 1.35), fontWeight: uiFontWeight("600") }}>
             {text(active().name) || text(active().title)}
           </Text>
           <If when={text(active().summary) || text(active().text)}>
@@ -869,7 +869,7 @@ function FlowDiagram(props: { nodes: RecordRow[] }) {
                     color: palette().text,
                     fontSize: textSize(13),
                     lineHeight: textLineHeight(13, 1.35),
-                    fontWeight: "600",
+                    fontWeight: uiFontWeight("600"),
                     textAlign: stacked() ? "left" : "center",
                   }}
                 >
@@ -947,7 +947,7 @@ function OutlineTimeline(props: { items: RecordRow[] }) {
               }}
             >
               <View style={{ flex: compactLayout() ? undefined : 0.9, minWidth: 0, gap: 2 }}>
-                <Text style={{ color: palette().text, fontSize: textSize(13), lineHeight: textLineHeight(13, 1.4), fontWeight: "600" }}>
+                <Text style={{ color: palette().text, fontSize: textSize(13), lineHeight: textLineHeight(13, 1.4), fontWeight: uiFontWeight("600") }}>
                   {text(row.title)}
                 </Text>
                 <If when={text(row.path)}>
@@ -1039,7 +1039,7 @@ function NativeTabs(props: { stateKey: string; spec: Record<string, unknown>; ca
             </If>
             <View style={{ gap: space.xs }}>
               <If when={Array.isArray(activeVariant().steps) && (activeVariant().steps as unknown[]).length > 0}>
-                <Text style={{ color: palette().text, fontSize: textSize(13), lineHeight: textLineHeight(13, 1.45), fontWeight: "600" }}>
+                <Text style={{ color: palette().text, fontSize: textSize(13), lineHeight: textLineHeight(13, 1.45), fontWeight: uiFontWeight("600") }}>
                   {(activeVariant().steps as unknown[]).map(text).filter(Boolean).join(" → ")}
                 </Text>
               </If>
@@ -1316,7 +1316,7 @@ export function NativeFigure(props: { figureKey: string; figures: FigureSpec[]; 
         return (
           <View style={{ width: "100%", minWidth: 0, gap: space.sm }}>
             <If when={Boolean(figure.caption) && !ownsCaption}>
-              <Text style={{ color: palette().text, fontSize: textSize(15), lineHeight: textLineHeight(15, 1.35), fontWeight: "600" }}>
+              <Text style={{ color: palette().text, fontSize: textSize(15), lineHeight: textLineHeight(15, 1.35), fontWeight: uiFontWeight("600") }}>
                 {figure.caption}
               </Text>
             </If>

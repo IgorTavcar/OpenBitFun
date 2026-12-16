@@ -48,7 +48,7 @@ import {
   type ConversationMessage,
   type SuperagentModelSelection,
 } from "../superagentStore";
-import { compactLayout, controlHeight, layout, palette, radii, space, textStyle } from "../theme";
+import { compactLayout, controlHeight, layout, palette, radii, space, textStyle, uiFontWeight } from "../theme";
 import { openAccountAuthModal } from "../ui/AccountAuthModal";
 import { Icon } from "../ui/icons";
 import { CaptionDragStrip, SceneAtWindowTop, SceneCaptionInset, SceneLeadingNavigation, SceneToolbarBottomPadding } from "../ui/titleBar";
@@ -467,7 +467,7 @@ function UserBubble(props: { text: string; pending?: boolean }) {
             activeStyle={tactileActiveStyle(0.98)}
             focusVisibleStyle={focusRingStyle()}
           >
-            <Text style={{ ...textStyle("caption", { color: palette().textSecondary }), fontWeight: "500" }}>
+            <Text style={{ ...textStyle("caption", { color: palette().textSecondary }), fontWeight: uiFontWeight("500") }}>
               {expanded() ? tr("session.showLess") : tr("session.showMore")}
             </Text>
           </View>

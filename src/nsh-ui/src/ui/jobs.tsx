@@ -48,6 +48,7 @@ import {
   textSize,
   textStyle,
   touchSlop,
+  uiFontWeight,
 } from "../theme";
 import { answerPrompt } from "../attentionStore";
 import { ATTENTION_INDENT, PromptAttention, formatAge } from "./attention";
@@ -149,7 +150,7 @@ export function CitationChip(props: CitationChipProps) {
         <Text
           style={{
             ...textStyle("caption", { color: palette().textSecondary }),
-            fontWeight: "500",
+            fontWeight: uiFontWeight("500"),
             flexShrink: 1,
             minWidth: 0,
             numberOfLines: 1,
@@ -305,7 +306,7 @@ function CardTextAction(props: {
       focusVisibleStyle={focusRingStyle()}
     >
       <Text
-        style={{ ...textStyle("caption", { color: palette().textSecondary }), fontWeight: "500" }}
+        style={{ ...textStyle("caption", { color: palette().textSecondary }), fontWeight: uiFontWeight("500") }}
         hoverStyle={props.allowed && props.danger ? { color: palette().danger } : undefined}
       >
         {props.label}
@@ -393,7 +394,7 @@ export function JobCard(props: JobCardProps) {
           <Text
             style={{
               ...textStyle("body"),
-              fontWeight: "500",
+              fontWeight: uiFontWeight("500"),
               flex: 1,
               minWidth: 0,
               numberOfLines: 1,
@@ -598,7 +599,7 @@ export function JobCard(props: JobCardProps) {
                     activeStyle={tactileActiveStyle(0.97)}
                     focusVisibleStyle={focusRingStyle()}
                   >
-                    <Text style={{ ...textStyle("caption", { color: palette().textSecondary }), fontWeight: "500" }}>
+                    <Text style={{ ...textStyle("caption", { color: palette().textSecondary }), fontWeight: uiFontWeight("500") }}>
                       {tr("common.details")}
                     </Text>
                   </View>
@@ -744,7 +745,7 @@ function JobActionsSheetPanel(props: { card: JobCardData; onClose: () => void; o
           <View style={{ width: space.x3l + space.xs, height: space.xs, borderRadius: radii.pill, backgroundColor: palette().border }} />
         </View>
         <View style={{ paddingHorizontal: space.lg, paddingBottom: space.md, gap: space.xs }}>
-          <Text style={{ ...textStyle("body"), fontWeight: "500", numberOfLines: 2 }}>{props.card.title}</Text>
+          <Text style={{ ...textStyle("body"), fontWeight: uiFontWeight("500"), numberOfLines: 2 }}>{props.card.title}</Text>
           <DeviceBadge name={props.card.deviceName} kind={props.card.hostKind} />
         </View>
         {row(tr("job.open"), actions().openTranscript, () => void openJob(props.card))}
@@ -885,7 +886,7 @@ function WorkingNowRow(props: { card: JobCardData; divided: boolean }) {
         when={phone()}
         else={
           <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: space.xs }}>
-            <Text style={{ ...textStyle("body"), fontWeight: "500", flexShrink: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
+            <Text style={{ ...textStyle("body"), fontWeight: uiFontWeight("500"), flexShrink: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
               {card().title}
             </Text>
             <Text style={textStyle("caption")}>·</Text>
@@ -899,7 +900,7 @@ function WorkingNowRow(props: { card: JobCardData; divided: boolean }) {
         }
       >
         <View style={{ flex: 1, minWidth: 0, gap: space.hair }}>
-          <Text style={{ ...textStyle("body"), fontWeight: "500", minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
+          <Text style={{ ...textStyle("body"), fontWeight: uiFontWeight("500"), minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
             {card().title}
           </Text>
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, minWidth: 0 }}>
@@ -956,7 +957,7 @@ function WorkingNowSection(props: { title: string; cards: JobCardData[]; testID:
   return (
     <If when={props.cards.length > 0}>
       <View testID={props.testID} style={{ gap: space.sm }}>
-        <Text style={{ ...textStyle("label", { color: palette().textSecondary }), fontWeight: "600" }}>{props.title}</Text>
+        <Text style={{ ...textStyle("label", { color: palette().textSecondary }), fontWeight: uiFontWeight("600") }}>{props.title}</Text>
         <View style={{ paddingLeft: 0 }}>
           <Each of={props.cards} key={card => card.jobId}>
             {(card, index) => <WorkingNowRow card={jobCards()[card().jobId] ?? card()} divided={index() > 0} />}
@@ -1475,7 +1476,7 @@ export function ConversationRow(props: ConversationRowProps) {
       <Text
         style={{
           ...textStyle("label", { color: palette().chromeText }),
-          fontWeight: props.row.unread ? "600" : "400",
+          fontWeight: uiFontWeight(props.row.unread ? "600" : "400"),
           flex: 1,
           minWidth: 0,
           numberOfLines: 1,
@@ -1550,7 +1551,7 @@ export function ConversationHistory(props: { onOpen?: () => void } = {}) {
                 <Text
                   style={{
                     ...textStyle("caption", { color: palette().chromeTextMuted }),
-                    fontWeight: "500",
+                    fontWeight: uiFontWeight("500"),
                     paddingHorizontal: space.sm,
                     paddingBottom: space.xs,
                   }}
@@ -1619,7 +1620,7 @@ export function ConversationHistory(props: { onOpen?: () => void } = {}) {
             activeStyle={tactileActiveStyle(0.98)}
             focusVisibleStyle={focusRingStyle()}
           >
-            <Text style={{ ...textStyle("caption", { color: palette().chromeText }), fontWeight: "500" }}>
+            <Text style={{ ...textStyle("caption", { color: palette().chromeText }), fontWeight: uiFontWeight("500") }}>
               {tr("common.tryAgain")}
             </Text>
           </View>

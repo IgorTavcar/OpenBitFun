@@ -31,7 +31,7 @@ import { fleetDeviceById } from "../fleetStore";
 import { formatDate, formatRelativeTime, formatTime } from "../format";
 import { localizeHostError, tr } from "../i18n";
 import { navigateScene, showDevice, selectSession } from "../state";
-import { compactLayout, layout, palette, radii, space, textStyle, touchSlop, type Palette } from "../theme";
+import { compactLayout, layout, palette, radii, space, textStyle, touchSlop, type Palette, uiFontWeight } from "../theme";
 import { DeviceBadge, deviceException, stateColor } from "./fleet";
 import { Icon, type IconName } from "./icons";
 import { ChoiceIndicator } from "./ChoiceIndicator";
@@ -536,7 +536,7 @@ export function CardView(props: CardViewProps) {
           {icon => <Icon name={icon()} size={16} color={palette().textSecondary} />}
         </If>
         <View style={{ flex: 1, minWidth: 0, paddingRight: space.xs }}>
-          <Text style={{ ...textStyle("body"), fontWeight: "500", numberOfLines: 1, textOverflow: "ellipsis" }}>
+          <Text style={{ ...textStyle("body"), fontWeight: uiFontWeight("500"), numberOfLines: 1, textOverflow: "ellipsis" }}>
             {props.card.title}
           </Text>
           <If when={props.card.subtitle ?? ""}>

@@ -32,7 +32,7 @@ import {
   type RendererCapabilities,
 } from "../visualize/figureSpec";
 import { documentWebViewsAvailable } from "../ui/markdownEditor";
-import { compactLayout, componentAppearance, controlHeight, fontMono, inputFontSans, layout, palette, radii, space as themeSpace, textLineHeight, textSize, typeScale } from "../theme";
+import { compactLayout, componentAppearance, controlHeight, fontMono, inputFontSans, layout, palette, radii, space as themeSpace, textLineHeight, textSize, typeScale, uiFontWeight } from "../theme";
 import { Icon, isIconName, type IconName } from "../ui/icons";
 import { ChoiceIndicator } from "../ui/ChoiceIndicator";
 import { createMarkdownStyles } from "../ui/markdown";
@@ -256,7 +256,7 @@ export function GenUIApplication(props: {
             color: palette().textMuted,
             fontSize: textSize(12),
             lineHeight: textLineHeight(12, 1.3),
-            fontWeight: "500",
+            fontWeight: uiFontWeight("500"),
           }}
         >
           {props.doc.title}
@@ -624,7 +624,7 @@ function GenNode(props: { node: GenElement; ctx: GenContext }): JSX.Element {
             color: colorOf(p().color, palette().text),
             fontSize: textSize(titlePx()),
             lineHeight: textLineHeight(titlePx(), 1.35),
-            fontWeight: "600",
+            fontWeight: uiFontWeight("600"),
             userSelect: "text",
           }}
         >
@@ -654,7 +654,7 @@ function GenNode(props: { node: GenElement; ctx: GenContext }): JSX.Element {
                     color: colorOf(p().color, ctx.inCard ? palette().textSecondary : palette().text),
                     fontSize: textSize(bodyPx()),
                     lineHeight: textLineHeight(bodyPx(), 1.55),
-                    fontWeight: p().weight === "semibold" ? "600" : p().weight === "medium" ? "500" : "400",
+                    fontWeight: uiFontWeight(p().weight === "semibold" ? "600" : p().weight === "medium" ? "500" : "400"),
                     fontStyle: truthy(p().italic) ? "italic" : "normal",
                     textDecorationLine: truthy(p().lineThrough) ? "line-through" : "none",
                     fontVariant: truthy(p().tabularNums) ? ["tabular-nums"] : undefined,
@@ -701,7 +701,7 @@ function GenNode(props: { node: GenElement; ctx: GenContext }): JSX.Element {
     }
     case "Label":
       return (
-        <Text style={{ ...FLEX_BOUNDED, color: palette().textSecondary, fontSize: textSize(13), lineHeight: textLineHeight(13, 1.4), fontWeight: "600" }}>
+        <Text style={{ ...FLEX_BOUNDED, color: palette().textSecondary, fontSize: textSize(13), lineHeight: textLineHeight(13, 1.4), fontWeight: uiFontWeight("600") }}>
           {display(p().text)}
         </Text>
       );
@@ -1118,7 +1118,7 @@ function GenBadge(props: { node: GenElement }) {
       <If when={iconNameOf(props.node.props.icon)}>
         {icon => <Icon name={icon()} size={12} color={tone().fg} />}
       </If>
-      <Text style={{ ...FLEX_BOUNDED, color: tone().fg, fontSize: textSize(12), lineHeight: textLineHeight(12, 1.4), fontWeight: "500" }}>
+      <Text style={{ ...FLEX_BOUNDED, color: tone().fg, fontSize: textSize(12), lineHeight: textLineHeight(12, 1.4), fontWeight: uiFontWeight("500") }}>
         {display(props.node.props.text)}
       </Text>
     </View>
@@ -1226,7 +1226,7 @@ function GenList(props: { node: GenElement; ctx: GenContext }) {
                             color: palette().text,
                             fontSize: textSize(14),
                             lineHeight: textLineHeight(14, 1.4),
-                            fontWeight: "600",
+                            fontWeight: uiFontWeight("600"),
                             userSelect: "text",
                           }}
                         >
@@ -1268,7 +1268,7 @@ function GenListItem(props: { node: GenElement; ctx: GenContext; marker: string 
         {display(props.node.props.marker) || props.marker}
       </Text>
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <Text style={{ ...FLEX_BOUNDED, color: palette().text, fontSize: textSize(14), lineHeight: textLineHeight(14, 1.5), fontWeight: "500", userSelect: "text" }}>
+        <Text style={{ ...FLEX_BOUNDED, color: palette().text, fontSize: textSize(14), lineHeight: textLineHeight(14, 1.5), fontWeight: uiFontWeight("500"), userSelect: "text" }}>
           {display(props.node.props.title)}
         </Text>
         <If when={display(props.node.props.description)}>
@@ -1326,7 +1326,7 @@ function fieldLabel(props: { label: unknown }) {
   return (
     <If when={display(props.label)}>
       {text => (
-        <Text style={{ color: palette().textSecondary, fontSize: textSize(13), lineHeight: textLineHeight(13, 1.4), fontWeight: "500" }}>
+        <Text style={{ color: palette().textSecondary, fontSize: textSize(13), lineHeight: textLineHeight(13, 1.4), fontWeight: uiFontWeight("500") }}>
           {text()}
         </Text>
       )}
@@ -1611,7 +1611,7 @@ function GenTimer(props: { node: GenElement; ctx: GenContext }) {
             color: palette().text,
             fontSize: textSize(typeScale.pageTitle),
             lineHeight: textLineHeight(typeScale.pageTitle, 1.2),
-            fontWeight: "600",
+            fontWeight: uiFontWeight("600"),
             fontVariant: ["tabular-nums"],
           }}
         >
@@ -1742,7 +1742,7 @@ function GenTable(props: { node: GenElement; ctx: GenContext }) {
             <Each of={columns().map((name, index) => ({ name, index }))} key={column => `${column.index}`}>
               {column => (
                 <View style={cellStyle(column().index)}>
-                  <Text style={{ ...FLEX_BOUNDED, color: palette().textSecondary, fontSize: textSize(12), lineHeight: textLineHeight(12, 1.3), fontWeight: "600" }}>
+                  <Text style={{ ...FLEX_BOUNDED, color: palette().textSecondary, fontSize: textSize(12), lineHeight: textLineHeight(12, 1.3), fontWeight: uiFontWeight("600") }}>
                     {column().name}
                   </Text>
                 </View>

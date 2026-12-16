@@ -70,6 +70,7 @@ import {
   textSize,
   terminalFontFamily,
   textStyle,
+  uiFontWeight,
 } from "../theme";
 import { deviceException, stateColor, StateMark, type MarkState } from "../ui/fleet";
 import { Icon } from "../ui/icons";
@@ -265,7 +266,7 @@ function TabChip(props: {
                 color: props.active ? palette().text : palette().textSecondary,
                 fontSize: textSize(12),
                 lineHeight: textLineHeight(12, 16 / 12),
-                fontWeight: props.active ? "600" : "500",
+                fontWeight: uiFontWeight(props.active ? "600" : "500"),
               }}
             >
               {displayTitle()}
@@ -1157,7 +1158,7 @@ export function TerminalScene(props: { compact?: boolean } = {}) {
               <Text
                 style={{
                   ...textStyle("label", { color: palette().textSecondary }),
-                  fontWeight: "600",
+                  fontWeight: uiFontWeight("600"),
                 }}
               >
                 {tr("terminal.createProfile")}
@@ -1202,7 +1203,7 @@ export function TerminalScene(props: { compact?: boolean } = {}) {
                 <Text
                   style={{
                     ...textStyle("caption", { color: palette().textSecondary }),
-                    fontWeight: "500",
+                    fontWeight: uiFontWeight("500"),
                   }}
                 >
                   {tr("terminal.profileShell")}
@@ -1375,7 +1376,7 @@ export function TerminalScene(props: { compact?: boolean } = {}) {
                 }}>
                   <Text style={{
                     ...textStyle(item().id === "paste" ? "caption" : "mono", { color: palette().text }),
-                    fontWeight: "500", numberOfLines: 1, textOverflow: "ellipsis", maxWidth: "100%",
+                    fontWeight: uiFontWeight("500"), numberOfLines: 1, textOverflow: "ellipsis", maxWidth: "100%",
                   }}>{item().label}</Text>
                 </View>
               </View>

@@ -1,5 +1,5 @@
 import { Text, View, type JSX } from "nsh";
-import { layout, space, textStyle } from "../../theme";
+import { layout, space, textStyle, uiFontWeight } from "../../theme";
 import { PhoneMaterial } from "./PhoneMaterial";
 
 interface PhoneNavigationBarProps {
@@ -25,7 +25,7 @@ export function PhoneNavigationBar(props: PhoneNavigationBarProps): JSX.Element 
         {props.leading}
       </View>
       <Text role="header" style={{
-        ...textStyle(props.root ? "pageTitle" : "prose"), fontWeight: "600",
+        ...textStyle(props.root ? "pageTitle" : "prose"), fontWeight: uiFontWeight("600"),
         flex: 1, minWidth: 0, textAlign: props.root ? "left" : "center",
         numberOfLines: 1, textOverflow: "ellipsis",
       }}>

@@ -130,6 +130,7 @@ import {
   textTracking,
   touchSlop,
   inputFontSans,
+  uiFontWeight,
 } from "../theme";
 import { deviceException, stateColor } from "../ui/fleet";
 import { Icon } from "../ui/icons";
@@ -413,7 +414,7 @@ function GroupHeader(props: {
           flex: 1,
           minWidth: 0,
           ...textStyle("caption", { color: palette().textSecondary }),
-          fontWeight: "600",
+          fontWeight: uiFontWeight("600"),
           numberOfLines: 1,
           textOverflow: "ellipsis",
         }}
@@ -574,7 +575,7 @@ function GitFileRow(props: GitFileRowProps) {
               ...textStyle("label", {
                 color: palette().text,
               }),
-              fontWeight: props.selected ? "600" : "500",
+              fontWeight: uiFontWeight(props.selected ? "600" : "500"),
               flexShrink: 1,
               minWidth: 0,
               numberOfLines: 1,
@@ -736,7 +737,7 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
                 flex: 1,
                 minWidth: 72,
                 ...textStyle("caption", { color: palette().text, tabular: true }),
-                fontWeight: "600",
+                fontWeight: uiFontWeight("600"),
               }}
             >
               {tr("git.selectedCount", { count: formatCount(checkedGitPaths().length) })}
@@ -1247,7 +1248,7 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
                       flex: 1,
                       minWidth: 0,
                       ...textStyle("caption", { color: palette().text }),
-                      fontWeight: "600",
+                      fontWeight: uiFontWeight("600"),
                       numberOfLines: 1,
                       textOverflow: "ellipsis-middle",
                     }}
@@ -1440,7 +1441,7 @@ function BranchesView(props: { compact?: boolean }) {
             <Text
               style={{
                 ...textStyle("caption", { color: palette().textMuted, tabular: true }),
-                    fontWeight: "600",
+                    fontWeight: uiFontWeight("600"),
                 paddingHorizontal: space.xs,
               }}
             >
@@ -1503,7 +1504,7 @@ function BranchesView(props: { compact?: boolean }) {
                             flexShrink: 1,
                             minWidth: 0,
                             ...textStyle("body", { color: palette().text }),
-                            fontWeight: "600",
+                            fontWeight: uiFontWeight("600"),
                             numberOfLines: 1,
                             textOverflow: "ellipsis-middle",
                           }}
@@ -1569,7 +1570,7 @@ function BranchesView(props: { compact?: boolean }) {
               <Text
                 style={{
                   ...textStyle("caption", { color: palette().textMuted, tabular: true }),
-                    fontWeight: "600",
+                    fontWeight: uiFontWeight("600"),
                   paddingHorizontal: space.xs,
                 }}
               >
@@ -1861,7 +1862,7 @@ function HistoryRow(props: {
             ...textStyle("label", {
               color: palette().text,
             }),
-            fontWeight: selected() ? "600" : "500",
+            fontWeight: uiFontWeight(selected() ? "600" : "500"),
             numberOfLines: 1,
             textOverflow: "ellipsis",
           }}
@@ -1973,7 +1974,7 @@ function CommitDetailsPane(props: { compact?: boolean; stacked?: boolean; flexGr
                   flex: 1,
                   minWidth: 0,
                   ...textStyle("body", { color: palette().text }),
-                            fontWeight: "600",
+                            fontWeight: uiFontWeight("600"),
                   userSelect: "text",
                 }}
               >
@@ -2258,7 +2259,7 @@ function HistoryView(props: { compact?: boolean; stacked?: boolean }) {
           <Text
             style={{
               ...textStyle("label", { color: palette().text }),
-              fontWeight: "600",
+              fontWeight: uiFontWeight("600"),
               flexShrink: 0,
             }}
           >
@@ -2509,7 +2510,7 @@ function WorktreesView(props: { compact?: boolean }) {
                             flexShrink: 1,
                             minWidth: 0,
                             ...textStyle("body", { color: palette().text }),
-                            fontWeight: "600",
+                            fontWeight: uiFontWeight("600"),
                             numberOfLines: 1,
                             textOverflow: "ellipsis-middle",
                           }}
@@ -2597,7 +2598,7 @@ function GitBranchControls(props: { compact?: boolean }) {
               fontSize: textSize(13),
               lineHeight: textLineHeight(13, 1.3),
               letterSpacing: textTracking(13),
-              fontWeight: "600",
+              fontWeight: uiFontWeight("600"),
               numberOfLines: 1,
               textOverflow: "ellipsis",
             }}

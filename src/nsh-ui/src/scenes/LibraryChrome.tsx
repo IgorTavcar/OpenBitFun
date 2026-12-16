@@ -27,6 +27,7 @@ import {
   textSize,
   textStyle,
   touchSlop,
+  uiFontWeight,
 } from "../theme";
 import { deviceException, deviceGlyphIcon } from "../ui/fleet";
 import type { IconName } from "../ui/icons";
@@ -495,7 +496,7 @@ export function LibraryModalField(props: {
             minWidth: 0,
             color: palette().textSecondary,
             fontSize: textSize(12),
-            fontWeight: "500",
+            fontWeight: uiFontWeight("500"),
             lineHeight: textLineHeight(12, 1.35),
           }}
         >
@@ -552,7 +553,7 @@ export function LibraryModalToggleRow(props: {
           style={{
             color: palette().text,
             fontSize: textSize(13),
-            fontWeight: "500",
+            fontWeight: uiFontWeight("500"),
             lineHeight: textLineHeight(13, 1.35),
           }}
         >
@@ -631,7 +632,7 @@ export function LibraryPresetChip(props: {
         style={{
           color: props.active ? palette().accent : palette().textSecondary,
           fontSize: textSize(12),
-          fontWeight: props.active ? "600" : "500",
+          fontWeight: uiFontWeight(props.active ? "600" : "500"),
           lineHeight: textLineHeight(12, 1.3),
           numberOfLines: 1,
         }}

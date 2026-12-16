@@ -6,7 +6,7 @@ import { canonicalHarnessId, HARNESS_IDS, type HarnessId } from "../../../shared
 import { openAgentInspector, type AgentCatalogItem } from "../agentsCatalogStore";
 import { designTokens } from "../generated/designTokens";
 import { tr } from "../i18n";
-import { componentAppearance, palette, radii, resolvedScheme, space, textSize, textStyle } from "../theme";
+import { componentAppearance, palette, radii, resolvedScheme, space, textSize, textStyle, uiFontWeight } from "../theme";
 import { Icon, type IconName } from "../ui/icons";
 import { ModalDialog } from "../ui/overlays";
 import { Button, IconButton } from "../ui/primitives";
@@ -76,7 +76,7 @@ function ModeCard(props: { profile: HarnessId; available: boolean; onPreview: ()
     <View style={{ flex: 1, minWidth: 0, height: "100%", padding: space.lg, gap: space.sm, opacity: props.available ? 1 : 0.65 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>
         <Icon name={props.profile} size={24} />
-        <Text style={{ ...textStyle("label"), fontWeight: "600" }}>{tr(`agents.mode${props.profile}`)}</Text>
+        <Text style={{ ...textStyle("label"), fontWeight: uiFontWeight("600") }}>{tr(`agents.mode${props.profile}`)}</Text>
       </View>
       <Text style={{ ...textStyle("caption"), flex: 1 }}>{tr(`agents.harness.${props.profile}`)}</Text>
       <StrategyRoute profile={props.profile} hovered={hovered()} />

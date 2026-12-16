@@ -6,7 +6,7 @@ import {
   buildQuestionAnswers, hasQuestionAnswer, pickQuestionOption, questionSelection,
   type QuestionAnswers, type QuestionDraft, type QuestionView,
 } from "../questionDraft";
-import { compactLayout, controlHeight, designControlColors, layout, palette, radii, space, textStyle } from "../theme";
+import { compactLayout, controlHeight, designControlColors, layout, palette, radii, space, textStyle, uiFontWeight } from "../theme";
 import { ChoiceIndicator } from "./ChoiceIndicator";
 import { Icon } from "./icons";
 import { MOTION_DURATION, paintTransition, desktopWheelLineHeight } from "./motion";
@@ -35,7 +35,7 @@ export function AskUserReview(props: { questions: QuestionView[] }) {
       <Each of={props.questions} key="index">
         {(question, questionIndex) => (
           <View style={{ gap: metrics.optionGap }}>
-            <Text style={{ ...textStyle("smallBody"), fontWeight: "600" }}>{question().question || question().header}</Text>
+            <Text style={{ ...textStyle("smallBody"), fontWeight: uiFontWeight("600") }}>{question().question || question().header}</Text>
             <Each of={question().options} key="index">
               {(option, optionIndex) => <AskUserOption id={`question-review-${questionIndex()}-${optionIndex()}`}
                 label={option().label} description={option().description}
@@ -162,11 +162,11 @@ export function AskUser(props: AskUserProps) {
         <Icon name="help-circle" size={metrics.iconSize} color={palette().text} />
         {props.leading}
         <If when={total() > 1} else={
-          <Text style={{ ...textStyle("smallBody"), flex: 1, minWidth: 0, fontWeight: "600" }}>
+          <Text style={{ ...textStyle("smallBody"), flex: 1, minWidth: 0, fontWeight: uiFontWeight("600") }}>
             {props.title ?? tr("sessions.questionTitle")}
           </Text>
         }>
-          <Text style={{ ...textStyle("smallBody", { tabular: true }), fontWeight: "600" }}>
+          <Text style={{ ...textStyle("smallBody", { tabular: true }), fontWeight: uiFontWeight("600") }}>
             {`${formatCount(index() + 1)}/${formatCount(total())}`}
           </Text>
           <Text style={{ ...textStyle("smallBody", { color: palette().textSecondary }), flex: 1, minWidth: 0, numberOfLines: 1 }}>
@@ -190,7 +190,7 @@ export function AskUser(props: AskUserProps) {
         {question => (
           <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel scrollbar={true} style={{ maxHeight: 340, minHeight: 0 }}>
             <View style={{ gap: metrics.questionOptionsGap, paddingHorizontal: metrics.inlinePadding, paddingVertical: metrics.bodyPadding }}>
-              <Text style={{ ...textStyle("smallBody"), fontWeight: "600" }}>
+              <Text style={{ ...textStyle("smallBody"), fontWeight: uiFontWeight("600") }}>
                 {question().question || question().header}
               </Text>
               <View style={{ gap: metrics.optionGap }}>

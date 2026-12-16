@@ -3,7 +3,7 @@ import {
   type Align, type InputRef, type KeyEvent, type ListRef, type Placement, type StyleProp, type ViewProps, type ViewRef, type ViewStyle,
 } from "nsh";
 import { ListRowContent, listRowHoverBg, menuSurfaceStyle, popoverWidth } from "./anchoredMenu";
-import { focusPaint, lineBoxHeight, sizeToken, space, textRecipe, token, useAppearance } from "./appearance";
+import { focusPaint, lineBoxHeight, selectedRowFontWeight, sizeToken, space, textRecipe, token, useAppearance } from "./appearance";
 import { SelectTrigger } from "./controls";
 import { FieldInput } from "./fieldSurface";
 import { useFieldSurface } from "./formLayout";
@@ -261,7 +261,7 @@ function SelectPopoverSurface<T extends string>(props: Pick<SelectDropdownProps<
             icon={opt().icon}
             iconColor={token("color.content.secondary")}
             title={opt().label}
-            titleWeight={opt().value === props.value ? "500" : "400"}
+            titleWeight={opt().value === props.value ? selectedRowFontWeight() : "400"}
             subtitle={opt().description}
             trailing={
               opt().value === props.value ? (

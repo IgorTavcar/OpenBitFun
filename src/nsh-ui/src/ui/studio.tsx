@@ -35,6 +35,7 @@ import {
   textStyle,
   textTracking,
   typeScale,
+  uiFontWeight,
 } from "../theme";
 import {
   OpenBitFunLogoMark as SharedLogoMark,
@@ -134,7 +135,7 @@ export function StudioHeader(props: StudioHeaderProps) {
             style={{
               color: palette().text,
               fontSize: textSize(studioTitleSize()),
-              fontWeight: "600",
+              fontWeight: uiFontWeight("600"),
               letterSpacing: textTracking(studioTitleSize()),
               lineHeight: textLineHeight(studioTitleSize(), 1.2),
               numberOfLines: 1,
@@ -229,7 +230,7 @@ export function StudioSection(props: StudioSectionProps) {
               minWidth: 0,
               color: palette().textSecondary,
               fontSize: textSize(13),
-              fontWeight: "600",
+              fontWeight: uiFontWeight("600"),
               lineHeight: textLineHeight(13, 1.35),
               numberOfLines: 1,
               textOverflow: "ellipsis",

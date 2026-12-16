@@ -35,6 +35,7 @@ import {
   textSize,
   textStyle,
   touchSlop,
+  uiFontWeight,
 } from "../theme";
 import { Icon } from "./icons";
 import { createDiffViewStyles } from "./markdown";
@@ -190,7 +191,7 @@ export function TurnFileChangesCard(props: {
                           color: item().changeKind === "delete" ? palette().textMuted : palette().text,
                           fontSize: textSize(13),
                           lineHeight: textLineHeight(13, 1.35),
-                          fontWeight: "500",
+                          fontWeight: uiFontWeight("500"),
                           flexShrink: 0,
                           numberOfLines: 1,
                         }}
@@ -261,7 +262,7 @@ export function TurnFileChangesCard(props: {
                 color: palette().text,
                 fontSize: textSize(13),
                 lineHeight: textLineHeight(13, 1.35),
-                fontWeight: "500",
+                fontWeight: uiFontWeight("500"),
                 flexShrink: 1,
                 minWidth: 0,
                 numberOfLines: 1,
@@ -311,7 +312,7 @@ export function TurnFileChangesCard(props: {
                 color: palette().text,
                 fontSize: textSize(12),
                 lineHeight: textLineHeight(12, 1.3),
-                fontWeight: "500",
+                fontWeight: uiFontWeight("500"),
               }}
             >
               {tr("sessions.turnFilesReview")}
@@ -458,7 +459,7 @@ export function TurnChangesDiffModal(props: {
                         color: active() ? palette().text : palette().textSecondary,
                         fontSize: textSize(12),
                         lineHeight: textLineHeight(12, 1.3),
-                        fontWeight: active() ? "600" : "500",
+                        fontWeight: uiFontWeight(active() ? "600" : "500"),
                       }}
                     >
                       {basename(item().filePath)}

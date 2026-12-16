@@ -6,7 +6,7 @@ import {
   questionReplies, readQuestionResult, readQuestions,
   type QuestionAnswers, type QuestionDraft, type QuestionReply, type QuestionView,
 } from "../questionDraft";
-import { compactLayout, designControlColors, layout, palette, radii, space, textStyle } from "../theme";
+import { compactLayout, designControlColors, layout, palette, radii, space, textStyle, uiFontWeight } from "../theme";
 import { detailedToolCall, loadToolDetail, toolDetailState } from "../toolDetailStore";
 import { AskUser, AskUserReview } from "./AskUser";
 import { Icon } from "./icons";
@@ -43,7 +43,7 @@ function QuestionReplyCard(props: { id: string; replies: QuestionReply[]; late?:
       }}>
         <Each of={props.replies} key="index">
           {reply => <View style={{ minWidth: 0, gap: space.xs }}>
-            <Text style={{ ...textStyle("smallBody"), fontWeight: "600", userSelect: "text" }}>
+            <Text style={{ ...textStyle("smallBody"), fontWeight: uiFontWeight("600"), userSelect: "text" }}>
               {reply().question}
             </Text>
             <Each of={reply().values} key="index">

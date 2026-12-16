@@ -12,7 +12,7 @@ import type { WebViewRef } from "nsh";
 import { rendererAssets } from "../documentRenderers";
 import { parseFigureReaderEvent, writeFigureReaderState } from "../figureReaderStore";
 import { currentLocale, tr } from "../i18n";
-import { palette, radii, resolvedScheme, space, textLineHeight, textSize } from "../theme";
+import { palette, radii, resolvedScheme, space, textLineHeight, textSize, uiFontWeight } from "../theme";
 import { createFigurePreviewDocument, hasFigureDeclaration, type FigurePreviewDocument } from "../ui/figurePreviewDocument";
 import { pushToast } from "../ui/overlays";
 import { appearanceScript, figureDocument, figureStyleVariables, parseFigureMessage, usesEcharts } from "./figureDocument";
@@ -180,7 +180,7 @@ export function WebViewFigure(props: {
               color: palette().textMuted,
               fontSize: textSize(12),
               lineHeight: textLineHeight(12, 1.3),
-              fontWeight: "500",
+              fontWeight: uiFontWeight("500"),
             }}
           >
             {props.title}

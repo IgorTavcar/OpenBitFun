@@ -1,5 +1,5 @@
 import { computed, List, Text, View, type JSX, type ViewRef } from "nsh";
-import { compactLayout, layout, palette, radii, space, textStyle } from "../theme";
+import { compactLayout, layout, palette, radii, space, textStyle, uiFontWeight } from "../theme";
 import { pressTransition } from "./motion";
 import { focusRingStyle, resolveTooltip, SkeletonBlock } from "./primitives";
 import { InsetDivider, InsetGroup } from "./studio";
@@ -84,7 +84,7 @@ export function ResourceRow(props: {
           <View style={{ flexDirection: stack() ? "column" : "row", alignItems: stack() ? "stretch" : "center",
             minWidth: 0, gap: stack() ? space.hair : space.sm }}>
             <Text style={{ ...textStyle("body", { color: props.muted ? palette().textSecondary : palette().text }),
-              fontWeight: "500", flexShrink: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
+              fontWeight: uiFontWeight("500"), flexShrink: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
               {props.title}
             </Text>
             {props.metadata}

@@ -526,6 +526,8 @@ import {
   touchSlop,
   inputFontSans,
   isAppearanceId,
+  selectedRowFontWeight,
+  uiFontWeight,
   type AppearanceId,
 } from "../theme";
 import { UiTheme } from "../../../../design-system/packages/nsh-ui/src/appearance";
@@ -2105,7 +2107,7 @@ function SettingsNumberStepper(props: {
   const valueStyle = () => ({
     ...textStyle("label", { color: palette().text, tabular: true }),
     lineHeight: Math.round(fontSize() * 1.4),
-    fontWeight: "600" as const,
+    fontWeight: uiFontWeight("600"),
   });
   const unit = (): string => props.unit ?? "";
   /** The typed value's own width (at least three digits, so it stays easy to click). */
@@ -2656,7 +2658,7 @@ function SelectableChip(props: {
         style={{
           ...textStyle("caption"),
           color: activeColor(),
-          fontWeight: props.active ? "600" : "500",
+          fontWeight: uiFontWeight(props.active ? "600" : "500"),
         }}
       >
         {props.label}
@@ -3355,7 +3357,7 @@ function WebSearchSection() {
             >
               <RowSeparator edge="top" />
               <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 180, minWidth: 0, gap: space.hair }}>
-                <Text style={{ ...textStyle("body"), fontWeight: "500" }}>
+                <Text style={{ ...textStyle("body"), fontWeight: uiFontWeight("500") }}>
                   {tr("settings.models.apiKey")}
                 </Text>
                 <If when={credentialLine()}>
@@ -3467,7 +3469,7 @@ function QuickActionsSection() {
                 <Text
                   style={{
                     ...textStyle("body"),
-                    fontWeight: "500",
+                    fontWeight: uiFontWeight("500"),
                     numberOfLines: 1,
                     textOverflow: "ellipsis",
                   }}
@@ -3956,7 +3958,7 @@ function McpSection() {
                 <Text
                   style={{
                     ...textStyle("caption", { color: palette().text }),
-                    fontWeight: "600",
+                    fontWeight: uiFontWeight("600"),
                   }}
                 >
                   {`${selected().name}${selected().mimeType ? ` · ${selected().mimeType}` : ""}`}
@@ -4256,7 +4258,7 @@ function UsageTrend() {
           <Text
             style={{
               ...textStyle("caption", { color: palette().text, tabular: true }),
-              fontWeight: "600",
+              fontWeight: uiFontWeight("600"),
             }}
           >
             {tr("settings.usage.trendHover", {
@@ -4412,7 +4414,7 @@ function ActivityCalendar(props: { activity: UsageActivityView }) {
 function UsageMetricRow(props: { testID: string; label: string; value: string; description?: string; first?: boolean }) {
   return (
     <SettingsRow testID={props.testID} label={props.label} description={props.description} first={props.first}>
-      <Text style={{ ...textStyle("body", { tabular: true }), fontWeight: "600" }}>{props.value}</Text>
+      <Text style={{ ...textStyle("body", { tabular: true }), fontWeight: uiFontWeight("600") }}>{props.value}</Text>
     </SettingsRow>
   );
 }
@@ -5575,7 +5577,7 @@ function ModelSection() {
                       <Text
                         style={{
                           ...textStyle("label"),
-                          fontWeight: "600",
+                          fontWeight: uiFontWeight("600"),
                           flexShrink: 1,
                           minWidth: 0,
                           numberOfLines: 1,
@@ -5605,7 +5607,7 @@ function ModelSection() {
                             color: palette().textMuted,
                             fontSize: textSize(11),
                             lineHeight: textLineHeight(11, 1),
-                            fontWeight: "500",
+                            fontWeight: uiFontWeight("500"),
                             fontVariant: ["tabular-nums"],
                             numberOfLines: 1,
                           }}
@@ -5951,7 +5953,7 @@ function ModelSection() {
                             </If>
                             <Icon name={configured() || selected() ? "check" : "plus"} size={13}
                               color={selected() ? palette().text : palette().textMuted} />
-                            <Text style={{ ...textStyle("body", { color: palette().text }), fontWeight: selected() ? "500" : "400",
+                            <Text style={{ ...textStyle("body", { color: palette().text }), fontWeight: selected() ? selectedRowFontWeight() : "400",
                               flexShrink: 1, minWidth: 0, numberOfLines: 1, textOverflow: "ellipsis" }}>
                               {item().label}
                             </Text>
@@ -6129,7 +6131,7 @@ function ModelSection() {
                   <View style={{ flexShrink: 0, ...rotatingChevronStyle(modelAdvancedOpen()) }}>
                     <Icon name="chevron-right" size={13} color={palette().textMuted} />
                   </View>
-                  <Text style={{ ...textStyle("label", { color: palette().textSecondary }), fontWeight: "600" }}>
+                  <Text style={{ ...textStyle("label", { color: palette().textSecondary }), fontWeight: uiFontWeight("600") }}>
                     {tr("settings.models.advanced")}
                   </Text>
                 </View>
@@ -6340,7 +6342,7 @@ function AppearanceSwatchGallery() {
                       ...textStyle("caption", { color: palette().text }),
                       flex: settingsCompact() ? undefined : 1,
                       minWidth: 0,
-                      fontWeight: active() ? "600" : "500",
+                      fontWeight: uiFontWeight(active() ? "600" : "500"),
                       textAlign: settingsCompact() ? "center" : "left",
                       numberOfLines: 1,
                       textOverflow: "ellipsis",
@@ -8236,7 +8238,7 @@ function SnapshotStorageSection() {
           <InlineBanner tone="warning" message={[tr("storage.incomplete"), ...overview().scanErrors].join("\n")} />
         </If>
         <If when={overview().workspaces.length || overview().unidentifiedBytes}>
-          <Text role="header" style={{ ...textStyle("body"), fontWeight: "600" }}>{tr("storage.breakdown")}</Text>
+          <Text role="header" style={{ ...textStyle("body"), fontWeight: uiFontWeight("600") }}>{tr("storage.breakdown")}</Text>
           <SettingsGroup id="snapshot-usage" title={tr("storage.breakdown")} hideTitle>
             <If when={!compact()}><SnapshotColumns /></If>
             <Each of={overview().workspaces} key={row => row.workspaceId}>{row =>
@@ -9465,7 +9467,7 @@ export function SettingsScene(props: { dockedNavigation?: boolean; shellBackButt
                 }}
                 leading={<Icon name="arrow-left" size={14} color={palette().textMuted} />}
               >
-                <Text style={{ ...textStyle("label", { color: palette().text }), fontWeight: "500" }}>
+                <Text style={{ ...textStyle("label", { color: palette().text }), fontWeight: uiFontWeight("500") }}>
                   {tr("common.back")}
                 </Text>
               </NavigationItem>
@@ -9505,7 +9507,7 @@ export function SettingsDockedNavigation() {
           onPress={exitSettings}
           leading={<Icon name="arrow-left" size={14} color={palette().chromeTextMuted} />}
         >
-          <Text style={{ ...textStyle("label", { color: palette().chromeText }), fontWeight: "500" }}>
+          <Text style={{ ...textStyle("label", { color: palette().chromeText }), fontWeight: uiFontWeight("500") }}>
             {tr("common.back")}
           </Text>
         </NavigationItem>
@@ -9527,7 +9529,7 @@ function SettingsNavText(props: { text: string; query?: string; primary: boolean
       { color: props.docked
         ? (props.primary ? palette().chromeText : palette().chromeTextMuted)
         : (props.primary ? palette().text : palette().textMuted) }),
-      ...(props.selected && props.primary ? { fontWeight: settingsNavigationMetrics.selectedWeight } : {}),
+      ...(props.selected && props.primary ? { fontWeight: uiFontWeight(settingsNavigationMetrics.selectedWeight) } : {}),
       numberOfLines: 1, textOverflow: "ellipsis" }}>
       <If when={match()} else={props.text}>
         {parts => <>{parts().before}<Text style={{

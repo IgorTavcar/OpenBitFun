@@ -2,7 +2,7 @@ import { Canvas, Path2D, signal, Text, View } from "nsh";
 import { Radio, RadioGroup } from "nsh/base";
 import { createFigureWidgetReader } from "../figureReaderStore";
 import { tr } from "../i18n";
-import { palette, radii, space, textStyle } from "../theme";
+import { palette, radii, space, textStyle, uiFontWeight } from "../theme";
 import { figurePaint } from "./figurePaint";
 import type { FigureWidget } from "./figurePreviewDocument";
 import { focusRingStyle } from "./primitives";
@@ -87,7 +87,7 @@ export function FigureLayers(props: { figure: FigureWidget<"layers">; showCaptio
                     selected={active()} hovered={hovered()} />
                   <Text style={{
                     ...textStyle("label", { color: active() || hovered() ? palette().text : palette().textSecondary }),
-                    fontWeight: active() ? "600" : "400", flex: 1, minWidth: 0,
+                    fontWeight: uiFontWeight(active() ? "600" : "400"), flex: 1, minWidth: 0,
                   }}>{entry().name}</Text>
                 </Radio>
               );

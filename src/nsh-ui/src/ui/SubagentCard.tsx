@@ -55,9 +55,11 @@ import {
   palette,
   radii,
   space,
+  selectedRowFontWeight,
   textLineHeight,
   textSize,
   textStyle,
+  uiFontWeight,
 } from "../theme";
 import { detailedToolCall, loadToolDetail } from "../toolDetailStore";
 import { normalizeToolName, toolInputRecord } from "../toolPresentation";
@@ -420,9 +422,7 @@ function SubagentCardItem(props: {
   const statusTextStyle = () => ({
     fontSize: textSize(12),
     lineHeight: textLineHeight(12, 1.15),
-    fontWeight: (isRunningGlint() || model().state === "waiting" || model().state === "failed" ? "500" : "400") as
-      | "400"
-      | "500",
+    fontWeight: isRunningGlint() || model().state === "waiting" || model().state === "failed" ? selectedRowFontWeight() : "400",
     fontVariant: ["tabular-nums"] as ("tabular-nums")[],
     numberOfLines: 1,
   });
@@ -498,7 +498,7 @@ function SubagentCardItem(props: {
               minWidth: 0,
               fontSize: textSize(13),
               lineHeight: textLineHeight(13, 1.3),
-              fontWeight: "600",
+              fontWeight: uiFontWeight("600"),
               color: nameColor(),
               numberOfLines: 1,
               textOverflow: "ellipsis",
@@ -650,7 +650,7 @@ function SubagentCardItem(props: {
           borderColor: palette().border, backgroundColor: palette().popoverBg, boxShadow: palette().shadowTooltip,
         }}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-            <Text style={{ ...textStyle("micro", { color: palette().textMuted }), fontWeight: "600" }}>
+            <Text style={{ ...textStyle("micro", { color: palette().textMuted }), fontWeight: uiFontWeight("600") }}>
               {tr("subagent.promptHeading")}
             </Text>
             <SmallCopyButton copyKey={`${props.cardId}-prompt`} text={model().hoverPrompt} />
@@ -712,7 +712,7 @@ function SubagentDetailDrawer(props: {
           <Text
             style={{
               ...textStyle("label", { color: palette().text }),
-              fontWeight: "600",
+              fontWeight: uiFontWeight("600"),
               flexShrink: 0,
             }}
           >

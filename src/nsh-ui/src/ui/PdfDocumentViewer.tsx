@@ -4,7 +4,7 @@ import { formatCount } from "../format";
 import { tr } from "../i18n";
 import { MAX_REVIEW_JSON, MAX_REVIEW_PDF, PDF_REVIEW_CHUNK, parsePdfReview,
   type PdfReviewAnnotation, type PdfReviewColor, type PdfReviewData, type PdfReviewTool } from "../pdfReviewData";
-import { palette, space, textStyle } from "../theme";
+import { palette, space, textStyle, uiFontWeight } from "../theme";
 import { readRendererAsset, resolveBrowserAsset } from "./documentRendererAssets";
 import { Spinner } from "./motion";
 import { DropdownMenu, type DropdownMenuItem } from "./overlays";
@@ -306,7 +306,7 @@ export function PdfDocumentViewer(props: {
   return <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
     <Toolbar size="sm"
       leading={<Text style={{ ...textStyle("caption", { color: palette().text }),
-        numberOfLines: 1, textOverflow: "ellipsis-middle", fontWeight: "600", flexShrink: 1 }}>{props.name}</Text>}
+        numberOfLines: 1, textOverflow: "ellipsis-middle", fontWeight: uiFontWeight("600"), flexShrink: 1 }}>{props.name}</Text>}
       trailing={<>
         <IconButton icon="chevron-left" size="xs" tooltip={tr("doc.pdfPreviousPage")}
           accessibilityLabel="file-pdf-previous" disabled={!ready() || page() <= 1} onPress={() => changeView(page() - 1)} />

@@ -26,7 +26,7 @@ import {
   type ReviewLaunchFile,
 } from "../reviewStore";
 import { activeWorkspace } from "../state";
-import { compactLayout, fontMono, inputFontSans, layout, palette, radii, space, textLineHeight, textSize } from "../theme";
+import { compactLayout, fontMono, inputFontSans, layout, palette, radii, space, textLineHeight, textSize, uiFontWeight } from "../theme";
 import { ChoiceIndicator } from "./ChoiceIndicator";
 import { MOTION_DURATION, Spinner, paintTransition, pressTransition, tactileActiveStyle, desktopWheelLineHeight } from "./motion";
 import { FloatingNotice, ModalDialog } from "./overlays";
@@ -55,7 +55,7 @@ function SectionHeader(props: { text: string; trailing?: JSX.Element }) {
           color: palette().textSecondary,
           fontSize: textSize(13),
           lineHeight: textLineHeight(13, 1.3),
-          fontWeight: "600",
+          fontWeight: uiFontWeight("600"),
         }}
       >
         {props.text}
@@ -219,7 +219,7 @@ export function ReviewLauncherDialog() {
                 activeStyle={tactileActiveStyle(0.97)}
                 focusVisibleStyle={focusRingStyle()}
               >
-                <Text style={{ color: palette().textSecondary, fontSize: textSize(12), lineHeight: textLineHeight(12, 1.3), fontWeight: "500" }}>
+                <Text style={{ color: palette().textSecondary, fontSize: textSize(12), lineHeight: textLineHeight(12, 1.3), fontWeight: uiFontWeight("500") }}>
                   {tr("review.includeAll", { summary: scopeSummary() })}
                 </Text>
               </View>

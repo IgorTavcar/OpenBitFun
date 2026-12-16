@@ -85,6 +85,7 @@ import {
   textStyle,
   touchSlop,
   uiFontScale,
+  uiFontWeight,
 } from "../theme";
 import {
   LibraryCard,
@@ -191,7 +192,7 @@ function MarketCard(props: { item: () => MarketListing; onRef: (node: ViewRef | 
             minWidth: 0,
             color: palette().text,
             fontSize: textSize(14),
-            fontWeight: "600",
+            fontWeight: uiFontWeight("600"),
             lineHeight: textLineHeight(14, 1.35),
             numberOfLines: 1,
             textOverflow: "ellipsis",
@@ -206,7 +207,7 @@ function MarketCard(props: { item: () => MarketListing; onRef: (node: ViewRef | 
               flexShrink: 0,
               color: palette().accent,
               fontSize: textSize(12),
-              fontWeight: "500",
+              fontWeight: uiFontWeight("500"),
               lineHeight: textLineHeight(12, 1.3),
             }}
           >
@@ -699,7 +700,7 @@ function MarketListingActions(props: Pick<MarketManageActions, "manageButtonRef"
           <Icon name="check" size={14} color={palette().accent} />
           <Text
             accessibilityLabel="market-detail-installed"
-            style={{ color: palette().textSecondary, fontSize: textSize(12), fontWeight: "500", lineHeight: textLineHeight(12, 1.3) }}
+            style={{ color: palette().textSecondary, fontSize: textSize(12), fontWeight: uiFontWeight("500"), lineHeight: textLineHeight(12, 1.3) }}
           >
             {tr("market.installedMark")}
           </Text>
@@ -1113,7 +1114,7 @@ export function PackageImportModal() {
                   style={{
                     color: palette().text,
                     fontSize: textSize(14),
-                    fontWeight: "600",
+                    fontWeight: uiFontWeight("600"),
                     lineHeight: textLineHeight(14, 1.35),
                   }}
                 >

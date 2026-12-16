@@ -1,5 +1,5 @@
 import { Text, View, signal, type JSX, type StyleProp, type ViewStyle } from "nsh";
-import { sizeToken, space, token, useAppearance } from "./appearance";
+import { sizeToken, space, token, useAppearance, uiFontWeight } from "./appearance";
 import { Button, IconButton, type ButtonSize, type ButtonVariant } from "./controls";
 import type { LibraryIconName } from "./icon";
 
@@ -67,7 +67,7 @@ export function InlineConfirmBar(props: InlineConfirmBarProps) {
       <View style={{ flex: 1, minWidth: plain() ? 180 : 140, flexDirection: "row", alignItems: "flex-start", gap: space(2) }}>
         {props.leading}
         <Text style={{ flex: 1, minWidth: 0, color: plain() ? token("color.content.secondary") : paint("text", props.appearance),
-          fontSize: textSize(plain() ? 13 : 12), fontWeight: plain() ? "400" : "500",
+          fontSize: textSize(plain() ? 13 : 12), fontWeight: uiFontWeight(plain() ? "400" : "500"),
           lineHeight: textLineHeight(plain() ? 13 : 12, 1.42) }}>{props.message}</Text>
       </View>
       <View

@@ -1,5 +1,5 @@
 import { context, Text, View, type JSX, type StyleProp, type ViewRef, type ViewStyle } from "nsh";
-import { focusPaint, Glyph, sizeToken, space, textRecipe, token, useAppearance, type GlyphArtwork } from "./appearance";
+import { focusPaint, Glyph, selectedRowFontWeight, sizeToken, space, textRecipe, token, useAppearance, type GlyphArtwork } from "./appearance";
 import { controlPaintTransition } from "./controlPaint";
 import { tactileActiveStyle } from "./motion";
 
@@ -128,7 +128,7 @@ export function FieldChoiceRow(props: {
         </View>
       }</If>
       <View style={{ flex: 1, minWidth: 0, gap: sizeToken("border.width.default") * 2 }}>
-        <Text style={{ ...labelStyle(), color: token("color.content.primary"), fontWeight: props.selected ? "500" : "400" }}>{props.label}</Text>
+        <Text style={{ ...labelStyle(), color: token("color.content.primary"), fontWeight: props.selected ? selectedRowFontWeight() : "400" }}>{props.label}</Text>
         <If when={props.description}>{description =>
           <Text style={{ ...textRecipe("type.label.sm", "type.body.md.lineHeight"),
             color: token("color.content.muted"), fontWeight: "400" }}>{description()}</Text>

@@ -8,7 +8,7 @@ import {
   deleteMcpServer, enableMcpServer, isRemoteMcpServer, mcpBusy, mcpEntryOf, mcpListError, mcpOAuthBusy, mcpServerRows,
   openMcpAuth, openMcpDraft, refreshMcpServers, restartMcpServer, startMcpServer, stopMcpServer, type McpServerRow,
 } from "../mcpStore";
-import { controlHeight, palette, radii, space, textStyle } from "../theme";
+import { controlHeight, palette, radii, space, textStyle, uiFontWeight } from "../theme";
 import { StateMark, type MarkState } from "../ui/fleet";
 import { Icon } from "../ui/icons";
 import { DropdownMenu, FloatingNotice, ModalDialog } from "../ui/overlays";
@@ -190,7 +190,7 @@ function McpServerItem(props: { row: McpServerRow; compact: boolean; first: bool
           <Icon name={remote() ? "globe" : row().transport.toLowerCase() === "stdio" ? "terminal" : "plug"}
             size={16} color={palette().textMuted} />
         </View>
-        <Text style={{ ...textStyle("body"), fontWeight: "500", minWidth: 0, flexShrink: 1, ...singleLine }}>
+        <Text style={{ ...textStyle("body"), fontWeight: uiFontWeight("500"), minWidth: 0, flexShrink: 1, ...singleLine }}>
           {row().name}
         </Text>
       </View>

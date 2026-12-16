@@ -6,7 +6,7 @@ import { fleetDeviceContext } from "../bridge";
 import { formatCount } from "../format";
 import { localizeHostError, tr } from "../i18n";
 import { skillsCatalogContextKey } from "../skillsCatalogStore";
-import { compactLayout, layout, palette, space, textLineHeight, textSize, textStyle } from "../theme";
+import { compactLayout, layout, palette, space, textLineHeight, textSize, textStyle, uiFontWeight } from "../theme";
 import { ChoiceCheckbox } from "../ui/ChoiceIndicator";
 import { Badge, Button, SearchField } from "../ui/primitives";
 import { InsetGroup } from "../ui/studio";
@@ -88,7 +88,7 @@ export function AgentToolGroups(props: {
             style={{
               color: palette().textSecondary,
               fontSize: textSize(12),
-              fontWeight: "600",
+              fontWeight: uiFontWeight("600"),
               lineHeight: textLineHeight(12, 1.35),
             }}
           >
@@ -219,7 +219,7 @@ function ToolGroupCard(props: {
       else={
         <InsetGroup style={{ padding: space.md }}>
           <View style={{ gap: space.sm }}>
-            <Text role="header" style={{ ...textStyle("label"), fontWeight: "600" }}>{props.group.label}</Text>
+            <Text role="header" style={{ ...textStyle("label"), fontWeight: uiFontWeight("600") }}>{props.group.label}</Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
               <Each of={props.visibleNames} key={name => name}>
                 {name => <Badge tone="neutral" label={name()} />}
@@ -241,7 +241,7 @@ function ToolGroupCard(props: {
           onChange={enabled => props.onChange(props.group.toolNames, enabled)}
           style={{ ...rowStyle(), backgroundColor: palette().canvasSubtle }}
         >
-          <Text role="header" style={{ ...textStyle("label"), fontWeight: "600", flex: 1, minWidth: 0 }}>
+          <Text role="header" style={{ ...textStyle("label"), fontWeight: uiFontWeight("600"), flex: 1, minWidth: 0 }}>
             {props.group.label}
           </Text>
           <Text style={textStyle("caption", { color: palette().textMuted, tabular: true })}>

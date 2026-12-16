@@ -2,7 +2,7 @@ import { Canvas, signal, Text, View } from "nsh";
 import type { SnapshotStorageOverview } from "../api";
 import { formatBytes, formatCount, formatDate, formatPercent } from "../format";
 import { tr } from "../i18n";
-import { palette, radii, space, textSize, textStyle } from "../theme";
+import { palette, radii, space, textSize, textStyle, uiFontWeight } from "../theme";
 import { Icon } from "../ui/icons";
 import { ConfigFormCompactContext, focusRingStyle, InlineBanner } from "../ui/primitives";
 
@@ -99,7 +99,7 @@ export function UnidentifiedSnapshots(props: { bytes: number; total: number }) {
       <Icon name="help-circle" size={space.lg} color={palette().textMuted} />
     </If>
     <View style={{ flex: 1, gap: space.hair }}>
-      <Text style={{ ...textStyle("label"), fontWeight: "600" }}>{tr("storage.unidentified")}</Text>
+      <Text style={{ ...textStyle("label"), fontWeight: uiFontWeight("600") }}>{tr("storage.unidentified")}</Text>
       <Text style={textStyle("caption")}>{tr("storage.unidentifiedHint")}</Text>
     </View>
     <SnapshotUsage bytes={props.bytes} total={props.total} />
@@ -129,7 +129,7 @@ export function SnapshotWorkspaceRow(props: {
         <Icon name={open() ? "folder-open" : "folder"} size={space.lg} color={palette().textMuted} />
       </If>
       <View style={{ flex: 1, minWidth: 0, gap: space.hair }}>
-        <Text style={{ ...textStyle("label"), fontWeight: "600", ...(!open() && ellipsis) }}>{row().name}</Text>
+        <Text style={{ ...textStyle("label"), fontWeight: uiFontWeight("600"), ...(!open() && ellipsis) }}>{row().name}</Text>
         <Text style={{ ...textStyle("caption"), ...(!open() && ellipsis) }}>{row().location}</Text>
         <If when={compact() && candidates()}>
           <Text style={textStyle("caption", { color: palette().accent })}>

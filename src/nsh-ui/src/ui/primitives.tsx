@@ -56,6 +56,7 @@ import {
   type ControlSize,
   type SurfacePlane,
   touchSlop,
+  uiFontWeight,
 } from "../theme";
 import {
   TextField as SharedTextField, SearchInput as SharedSearchInput,
@@ -586,7 +587,7 @@ export function SectionCard(props: SectionCardProps) {
         <LibraryCardHeader contentAlign="center" contentGap={3} style={{ gap: 10 }}
           action={(props.right || props.trailing) ? <View style={{ flexShrink: 0 }}>{props.right ?? props.trailing}</View> : undefined}>
           <If when={props.title ?? ""}>{title => <Text style={{ color: palette().text,
-            fontSize: textSize(14), fontWeight: "600", letterSpacing: textTracking(14),
+            fontSize: textSize(14), fontWeight: uiFontWeight("600"), letterSpacing: textTracking(14),
             fontVariant: ["tabular-nums"], lineHeight: textLineHeight(14, 1.3) }}>{title()}</Text>}</If>
           <If when={props.subtitle ?? ""}>{subtitle => <Text style={{ color: palette().textMuted,
             fontSize: textSize(12), lineHeight: textLineHeight(12, 1.44) }}>{subtitle()}</Text>}</If>
@@ -697,7 +698,7 @@ export function EmptyStateCard(props: EmptyStateCardProps) {
   return <UiTheme.Provider value={controlAppearance("canvas")}>
     <Empty presentation="scene" accessibilityLabel={props.accessibilityLabel} title={props.title}
       description={props.subtitle} style={props.style}
-      titleStyle={{ ...textStyle("body"), fontWeight: "500", color: palette().text }}
+      titleStyle={{ ...textStyle("body"), fontWeight: uiFontWeight("500"), color: palette().text }}
       descriptionStyle={textStyle("caption", { color: palette().textSecondary })}
       icon={props.icon ? <Icon name={props.icon} size={space.xxl} color={palette().textMuted} /> : undefined}
       actions={<>

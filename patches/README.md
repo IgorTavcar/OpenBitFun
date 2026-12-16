@@ -73,6 +73,31 @@ in-app restart request exits with status code `75` so
 `scripts/desktop-nsh-dev.mjs` relaunches the runner against the existing dev
 server instead of quitting.
 
+### macOS `ShaderEffect` / `Shader` / `GpuView` leaf-boxing fix (`macos.patch`)
+
+Upstream NSH `9c98022` (#5174) boxes default-prop plain `View` nodes as
+layer-only leaves inside leaf-taking parents during `MountItem::Insert`, which
+runs before `MountItem::Shader` / `MountItem::GpuView` in a bottom-up batch.
+Because `VIEW_IDS` did not include `MountItem::Shader` or `MountItem::GpuView`
+and neither handler materialized an existing leaf view, an unlabelled
+`<ShaderEffect>` (such as `ActivityFlowText` in live tool rows) stayed detached
+from the `NSView` hierarchy (`window() == None`) while `ensure_container()`
+moved its child text layer out of the visible `cell_box`, leaving the caption
+blank except during plain-`<Text>` outgoing swaps.
+
+`macos.patch` adds `MountItem::Shader` and `MountItem::GpuView` to `VIEW_IDS`,
+materializes already-boxed leaf views before attaching a shader or GPU view,
+and drains `cell_box` in `unleaf_content_layer()` once the view has its backing
+layer. This patch can be dropped once upstream fixes macOS shader/GPU leaf
+materialization.
+
+Verify on macOS against the staged crate:
+
+```sh
+mac=$(node --input-type=module -e 'import { platformSource } from "./scripts/nsh-motion-runtime.mjs"; console.log(platformSource("macos"))')
+cargo test --manifest-path "$mac/Cargo.toml" --no-default-features --features "js,shader" --test draw_on_show -- shader_effect
+```
+
 ### CLI optional Git dependency resolution (`cli.patch`)
 
 While OpenBitFun pins NSH directly from `longbridge/nsh` `main`,

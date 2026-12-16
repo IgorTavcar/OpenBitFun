@@ -4,7 +4,7 @@ import { formatCount } from "../format";
 import { tr, type MessageKey } from "../i18n";
 import { readUserSkillGroups, resolveSkillGroups, type UserSkillGroup } from "../skillGroups";
 import { skillsCatalogContextKey } from "../skillsCatalogStore";
-import { compactLayout, layout, palette, space, textLineHeight, textSize, textStyle } from "../theme";
+import { compactLayout, layout, palette, space, textLineHeight, textSize, textStyle, uiFontWeight } from "../theme";
 import { ChoiceCheckbox } from "../ui/ChoiceIndicator";
 import { Badge, Button, InlineBanner } from "../ui/primitives";
 import { InsetGroup } from "../ui/studio";
@@ -92,7 +92,7 @@ export function AgentSkillGroups(props: {
                   style={{
                     color: palette().textSecondary,
                     fontSize: textSize(12),
-                    fontWeight: "600",
+                    fontWeight: uiFontWeight("600"),
                     lineHeight: textLineHeight(12, 1.35),
                     paddingHorizontal: space.xs,
                   }}
@@ -117,7 +117,7 @@ export function AgentSkillGroups(props: {
                             style={{ ...rowStyle(), backgroundColor: palette().canvasSubtle }}
                             onChange={enabled => props.onChange(selectable().map(skill => skill.key), enabled)}
                           >
-                            <Text style={{ ...textStyle("label"), fontWeight: "600", flex: 1, minWidth: 0 }}>
+                            <Text style={{ ...textStyle("label"), fontWeight: uiFontWeight("600"), flex: 1, minWidth: 0 }}>
                               {group().label}
                             </Text>
                             <Text style={textStyle("caption", { tabular: true })}>
@@ -135,7 +135,7 @@ export function AgentSkillGroups(props: {
                           else={
                             <View style={{ padding: space.md, gap: space.sm }}>
                               <If when={group().kind !== "other"}>
-                                <Text style={{ ...textStyle("label"), fontWeight: "600" }}>{group().label}</Text>
+                                <Text style={{ ...textStyle("label"), fontWeight: uiFontWeight("600") }}>{group().label}</Text>
                               </If>
                               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
                                 <Each of={group().skills} key={skill => skill.key}>

@@ -73,6 +73,7 @@ import {
   textLineHeight,
   textSize,
   textStyle,
+  uiFontWeight,
 } from "../theme";
 import {
   LibraryActionButton,
@@ -841,7 +842,7 @@ function AgentCapabilityCards(props: { onOpen: (capability: AgentCapability) => 
                       minWidth: 0,
                       color: palette().text,
                       fontSize: textSize(14),
-                      fontWeight: "600",
+                      fontWeight: uiFontWeight("600"),
                       lineHeight: textLineHeight(14, 1.35),
                       numberOfLines: 1,
                       textOverflow: "ellipsis",
@@ -960,7 +961,7 @@ function ParentSubagentsPanel(props: {
                   onChange={enabled => props.onChange([item().id], enabled)}
                 >
                   <View style={{ flex: 1, minWidth: 0, gap: space.hair }}>
-                    <Text style={{ ...textStyle("label"), fontWeight: "500" }}>{rowLabel(item())}</Text>
+                    <Text style={{ ...textStyle("label"), fontWeight: uiFontWeight("500") }}>{rowLabel(item())}</Text>
                     <Text style={{ ...textStyle("caption"), numberOfLines: 1, textOverflow: "ellipsis" }}>
                       {plainDescriptionText(item().description) || item().id}
                     </Text>

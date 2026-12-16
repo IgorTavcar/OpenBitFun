@@ -8,7 +8,7 @@ import { fleetDeviceById } from "../fleetStore";
 import { tr } from "../i18n";
 import { remoteWorkspaceAliasOf } from "../sshRemoteStore";
 import { activeScene, activeWorkspace, activeWorkspaceKey, navigateScene, showDevice } from "../state";
-import { compactLayout, layout, palette, space, textStyle } from "../theme";
+import { compactLayout, layout, palette, space, textStyle, uiFontWeight } from "../theme";
 import { SceneAtWindowTop, SceneCaptionInset, SceneLeadingNavigation, SceneToolbarBottomPadding, SceneWorkbenchTabs } from "./titleBar";
 import { DeviceBadge, deviceException } from "./fleet";
 import { SegmentedTabs, type SegmentedTabOption } from "./primitives";
@@ -89,7 +89,7 @@ export function ToolPaneHeader() {
         <If when={tabs?.visible()} else={<Text
           style={{
             ...textStyle("body", { color: palette().text }),
-            fontWeight: "600",
+            fontWeight: uiFontWeight("600"),
             flexShrink: 1,
             minWidth: 0,
             numberOfLines: 1,

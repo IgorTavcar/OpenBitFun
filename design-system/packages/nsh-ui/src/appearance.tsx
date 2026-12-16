@@ -1,4 +1,4 @@
-import { computed, fontScale, Image, pixelRatio, Text, context, type ImageProps, type JSX, type StyleProp, type TextStyle, type ViewStyle } from "nsh";
+import { computed, fontScale, Image, pixelRatio, platform, Text, context, type ImageProps, type JSX, type StyleProp, type TextStyle, type ViewStyle } from "nsh";
 import { iconSource, type LibraryIconName } from "./iconArtwork";
 
 export interface UiAppearance {
@@ -60,12 +60,49 @@ export function lineBoxHeight(lineHeight: number, scale = fontScale(), density =
   return Math.ceil(lineHeight * scale * density) / density;
 }
 
+export type UiFontWeight = "400" | "500" | "600" | "700";
+
+/**
+ * Normalizes a sans-serif UI font weight for the active OS font stack.
+ *
+ * Windows' built-in CJK UI faces (`Microsoft YaHei UI` / `Microsoft JhengHei UI`)
+ * only ship `400` (Regular) and `700` (Bold), whereas `Segoe UI` / `Segoe UI Variable`
+ * also render `500` (Medium) and `600` (Semibold). Requesting `500` or `600` on
+ * Windows splits mixed Latin + Chinese text onto mismatched stroke weights
+ * (`500` vs `400`, or `600` vs `700`). Snapping non-mono UI weights to Windows'
+ * two optically matched weights (`500 -> 400`, `600 -> 700`) keeps mixed Latin
+ * and CJK balanced while leaving macOS, Linux, mobile, web, and monospace
+ * (`Fira Code`) weights unchanged.
+ */
+export function uiFontWeight(
+  weight: TextStyle["fontWeight"] | number | undefined,
+  targetOs: string = platform.os,
+): TextStyle["fontWeight"] {
+  const raw = weight == null ? "400" : String(weight);
+  const normalized = raw === "normal" ? "400" : raw === "bold" ? "700" : raw;
+  if (targetOs !== "windows") return normalized as TextStyle["fontWeight"];
+  if (normalized === "500") return "400";
+  if (normalized === "600") return "700";
+  return normalized as TextStyle["fontWeight"];
+}
+
+/**
+ * Font weight for selected/active rows in menus, pickers, and choice lists that
+ * distinguish selection by weight (`"500"` vs `"400"` on Apple/Linux). Promotes
+ * to `"700"` on Windows so CJK labels (which lack a `500` face) keep a clear
+ * weight distinction against `"400"` unselected rows.
+ */
+export function selectedRowFontWeight(targetOs: string = platform.os): UiFontWeight {
+  return targetOs === "windows" ? "700" : "500";
+}
+
 export function textRecipe(role: string, leading = `${role}.lineHeight`): TextStyle {
   const { fontFamily, scaleText } = useAppearance();
   const base = sizeToken(`${role}.fontSize`);
   const fontSize = scaleText?.(base) ?? base;
+  const rawWeight = String(sizeToken(`${role}.fontWeight`)) as TextStyle["fontWeight"];
   return { fontFamily, fontSize, lineHeight: Math.round(fontSize * sizeToken(leading)),
-    fontWeight: String(sizeToken(`${role}.fontWeight`)) as TextStyle["fontWeight"],
+    fontWeight: role.startsWith("type.code.") ? rawWeight : uiFontWeight(rawWeight),
     letterSpacing: fontSize * sizeToken(`${role}.letterSpacing`) };
 }
 
@@ -101,7 +138,8 @@ export function TextLabel(props: {
     <Text testID={props.testID} role={props.heading ? "header" : undefined} accessibilityLevel={props.heading}
       style={[{
         fontFamily: props.mono ? useAppearance().monospace : useAppearance().fontFamily,
-        color: token(ink[props.tone ?? "default"]), fontSize: props.size ?? 14, fontWeight: props.weight ?? "400",
+        color: token(ink[props.tone ?? "default"]), fontSize: props.size ?? 14,
+        fontWeight: props.mono ? (props.weight ?? "400") : uiFontWeight(props.weight ?? "400"),
         lineHeight: props.lineHeight ?? (props.size ?? 14) * 1.5,
         flexShrink: 0, userSelect: "text",
       }, props.style]}>

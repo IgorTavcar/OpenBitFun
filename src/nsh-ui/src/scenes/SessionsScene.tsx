@@ -517,8 +517,10 @@ import {
   textSize,
   textStyle,
   textTracking,
+  selectedRowFontWeight,
   touchSlop,
   uiFontScale,
+  uiFontWeight,
 } from "../theme";
 import { UiTheme } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { FlowDisclosureRow } from "../../../../design-system/packages/nsh-ui/src/conversation";
@@ -1156,7 +1158,7 @@ function PopoverSectionHeader(props: { label: string; count?: number; first?: bo
           color: palette().textMuted,
           opacity: props.compact ? 0.78 : 1,
           fontSize: textSize(labelSize),
-          fontWeight: "500",
+          fontWeight: uiFontWeight("500"),
           lineHeight: textLineHeight(labelSize, 1.3),
           letterSpacing: props.compact ? 0.2 : undefined,
           numberOfLines: 1,
@@ -1279,7 +1281,7 @@ function TranscriptSearchBar() {
                   color: transcriptMatchCount() > 0 ? palette().accent : palette().textMuted,
                   fontSize: textSize(11),
                   lineHeight: textLineHeight(11, 1.25),
-                  fontWeight: "500",
+                  fontWeight: uiFontWeight("500"),
                   fontVariant: ["tabular-nums"],
                 }}
               >
@@ -1792,7 +1794,7 @@ function SessionBreadcrumb(props: {
                   ...textStyle(isCompact() ? "micro" : "label", {
                     color: isCompact() ? palette().textMuted : palette().textSecondary,
                   }),
-                  fontWeight: isCompact() ? "400" : "500",
+                  fontWeight: uiFontWeight(isCompact() ? "400" : "500"),
                   ...(isCompact() ? { lineHeight: textLineHeight(11, 1.15), opacity: 0.85 } : {}),
                   minWidth: 0,
                   numberOfLines: 1,
@@ -1978,7 +1980,7 @@ function SessionHeaderBar(props: {
                   testID={props.titleTestID}
                   style={{
                     ...textStyle(isStacked() ? "caption" : "label", { color: titleColor() }),
-                    fontWeight: "500",
+                    fontWeight: uiFontWeight("500"),
                     ...(isStacked() ? { lineHeight: textLineHeight(12, 1.25) } : {}),
                     minWidth: 0,
                     numberOfLines: 1,
@@ -2778,7 +2780,7 @@ function UserBubble(props: {
                     color: palette().text,
                     fontSize: textSize(12),
                     lineHeight: textLineHeight(12, 1.3),
-                    fontWeight: "500",
+                    fontWeight: uiFontWeight("500"),
                     numberOfLines: 1,
                     textOverflow: "ellipsis-middle",
                   }}
@@ -2848,7 +2850,7 @@ function UserBubble(props: {
             activeStyle={tactileActiveStyle(0.98)}
             focusVisibleStyle={focusRingStyle()}
           >
-            <Text style={{ ...textStyle("caption", { color: palette().textSecondary }), fontWeight: "500" }}>
+            <Text style={{ ...textStyle("caption", { color: palette().textSecondary }), fontWeight: uiFontWeight("500") }}>
               {expanded() ? tr("chat.showLess") : tr("chat.showMore")}
             </Text>
           </View>
@@ -6729,7 +6731,7 @@ function SlashCommandSurface(props: { placement: Placement; slash: ComposerSlash
                             color: palette().text,
                             fontSize: textSize(13),
                             lineHeight: textLineHeight(13, 1.3),
-                            fontWeight: "500",
+                            fontWeight: uiFontWeight("500"),
                             numberOfLines: 1,
                           }}
                         >
@@ -7194,7 +7196,7 @@ function PermissionModeSurface(props: { placement: Placement; align: "start" | "
                       ? tr("chat.permissionMode.defaultWith", { mode: permissionModeLabel(permissionMode() ?? "ask") })
                       : tr(row().labelKey)
                   }
-                  titleWeight={permissionRowCurrent(row().mode) ? "500" : "400"}
+                  titleWeight={permissionRowCurrent(row().mode) ? selectedRowFontWeight() : "400"}
                   trailing={permissionRowCurrent(row().mode) ? <PopoverCheck /> : undefined}
                 />
               </View>
@@ -7657,7 +7659,7 @@ function ContextUsageSurface(props: { usage: NonNullable<ReturnType<typeof popov
     >
       <View style={{ gap: space.xs }}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-          <Text style={{ color: palette().text, fontSize: textSize(13), lineHeight: textLineHeight(13, 1.3), fontWeight: "600" }}>
+          <Text style={{ color: palette().text, fontSize: textSize(13), lineHeight: textLineHeight(13, 1.3), fontWeight: uiFontWeight("600") }}>
             {tr("chat.context.title")}
           </Text>
           <If when={ratio() !== null}>
@@ -7804,7 +7806,7 @@ function ContextUsageSurface(props: { usage: NonNullable<ReturnType<typeof popov
                         color: focused() ? palette().text : palette().textMuted,
                         fontSize: textSize(12),
                         lineHeight: textLineHeight(12, 1.35),
-                        fontWeight: focused() ? "500" : "400",
+                        fontWeight: focused() ? selectedRowFontWeight() : "400",
                         numberOfLines: 1,
                         textOverflow: "ellipsis",
                       }}
@@ -7926,7 +7928,7 @@ function ContextUsageSurface(props: { usage: NonNullable<ReturnType<typeof popov
               color: compactDisabled() ? palette().textMuted : palette().text,
               fontSize: textSize(12),
               lineHeight: textLineHeight(12, 1.3),
-              fontWeight: "500",
+              fontWeight: uiFontWeight("500"),
               numberOfLines: 1,
               textOverflow: "ellipsis",
             }}
@@ -7946,7 +7948,7 @@ function ContextUsageSurface(props: { usage: NonNullable<ReturnType<typeof popov
 function ContextUsageDetails(props: { usage: NonNullable<ReturnType<typeof popoverContextUsage>> }) {
   return (
     <View style={{ gap: space.xs }}>
-      <Text style={{ color: palette().text, fontSize: textSize(13), lineHeight: textLineHeight(13, 1.35), fontWeight: "600" }}>
+      <Text style={{ color: palette().text, fontSize: textSize(13), lineHeight: textLineHeight(13, 1.35), fontWeight: uiFontWeight("600") }}>
         {tr("chat.context.title")}
       </Text>
       <Text style={{ color: palette().textSecondary, fontSize: textSize(12), lineHeight: textLineHeight(12, 1.45), fontVariant: ["tabular-nums"] }}>
@@ -9698,7 +9700,7 @@ function ComposerDock() {
                   <Icon name="warning" size={14} color={stateColor("needs_you")} />
                 </View>
                 <View style={{ flex: 1, minWidth: 0, gap: space.hair }}>
-                  <Text style={{ ...textStyle("caption", { color: palette().text }), fontWeight: "500" }}>
+                  <Text style={{ ...textStyle("caption", { color: palette().text }), fontWeight: uiFontWeight("500") }}>
                     {tr("sessions.acpResumeDegradedTitle")}
                   </Text>
                   <Text style={textStyle("caption", { color: palette().textMuted })}>
@@ -10447,7 +10449,7 @@ function MentionHitRow(props: {
             color: palette().text,
             fontSize: textSize(13),
             lineHeight: textLineHeight(13, 1.3),
-            fontWeight: "500",
+            fontWeight: uiFontWeight("500"),
             numberOfLines: 1,
             textOverflow: "ellipsis",
           }}
@@ -10669,7 +10671,7 @@ function MentionPopoverSurface(props: { placement: Placement }) {
                       color: active() ? palette().text : palette().textMuted,
                       fontSize: textSize(12),
                       lineHeight: textLineHeight(12, 1.3),
-                      fontWeight: active() ? "500" : "400",
+                      fontWeight: active() ? selectedRowFontWeight() : "400",
                       numberOfLines: 1,
                     }}
                   >
@@ -10763,7 +10765,7 @@ function MentionPopoverSurface(props: { placement: Placement }) {
                   color: palette().textMuted,
                   fontSize: textSize(12),
                   lineHeight: textLineHeight(12, 1.3),
-                  fontWeight: "500",
+                  fontWeight: uiFontWeight("500"),
                   numberOfLines: 1,
                 }}
               >
@@ -10797,7 +10799,7 @@ function MentionPopoverSurface(props: { placement: Placement }) {
                           color: isLast() ? palette().text : palette().textMuted,
                           fontSize: textSize(12),
                           lineHeight: textLineHeight(12, 1.3),
-                          fontWeight: "500",
+                          fontWeight: uiFontWeight("500"),
                           numberOfLines: 1,
                         }}
                       >
@@ -10835,7 +10837,7 @@ function MentionPopoverSurface(props: { placement: Placement }) {
                 color: palette().accent,
                 fontSize: textSize(11),
                 lineHeight: textLineHeight(11, 1.25),
-                fontWeight: "500",
+                fontWeight: uiFontWeight("500"),
                 numberOfLines: 1,
               }}
             >
@@ -10983,7 +10985,7 @@ function QuickActionsSurface(props: { placement: Placement }) {
           color: palette().textMuted,
           fontSize: textSize(12),
           lineHeight: textLineHeight(12, 1.3),
-          fontWeight: "500",
+          fontWeight: uiFontWeight("500"),
         }}
       >
         {tr("sessions.quickActions")}
@@ -11073,7 +11075,7 @@ function AgentRow(props: {
       <ListRowContent
         leading={<Icon name={agentModeIcon(props.choice.id)} size={POPOVER_ICON_SIZE} color={palette().textMuted} />}
         title={label()}
-        titleWeight={current() ? "500" : "400"}
+        titleWeight={current() ? selectedRowFontWeight() : "400"}
         trailing={
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
             <If when={needsSetup()}>
@@ -11123,7 +11125,7 @@ function AgentSubmenuTriggerRow(props: {
       <ListRowContent
         icon={props.icon}
         title={props.label}
-        titleWeight={props.selected ? "500" : "400"}
+        titleWeight={props.selected ? selectedRowFontWeight() : "400"}
         trailing={
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
             <If when={props.selected}>
@@ -11935,7 +11937,7 @@ function AcpOptionsSurface(props: {
       ]}
     >
       <View style={{ paddingHorizontal: POPOVER_ROW_PADDING_X, paddingTop: space.xs }}>
-        <Text style={{ ...textStyle("label", { color: palette().text }), fontWeight: "500" }}>
+        <Text style={{ ...textStyle("label", { color: palette().text }), fontWeight: uiFontWeight("500") }}>
           {tr("sessions.acpOptionsTitle", { name: name() })}
         </Text>
       </View>
@@ -11984,7 +11986,7 @@ function AcpOptionsSurface(props: {
                         <ListRowContent
                           icon="cpu"
                           title={model().name || model().id}
-                          titleWeight={selected() ? "500" : "400"}
+                          titleWeight={selected() ? selectedRowFontWeight() : "400"}
                           subtitle={model().description || model().providerName || ""}
                           trailing={selected() ? <PopoverCheck /> : undefined}
                         />
@@ -12357,7 +12359,7 @@ function ModelPickerSurface(props: {
                     color: palette().accent,
                     fontSize: textSize(11),
                     lineHeight: textLineHeight(11, 1.3),
-                    fontWeight: "500",
+                    fontWeight: uiFontWeight("500"),
                     numberOfLines: 1,
                     textOverflow: "ellipsis",
                   }}
@@ -12410,7 +12412,7 @@ function ModelPickerSurface(props: {
                 color: !activeProvider() ? palette().text : palette().textMuted,
                 fontSize: textSize(12),
                 lineHeight: textLineHeight(12, 1.3),
-                fontWeight: !activeProvider() ? "500" : "400",
+                fontWeight: !activeProvider() ? selectedRowFontWeight() : "400",
               }}
             >
               {tr("sessions.modelAllProviders")}
@@ -12445,7 +12447,7 @@ function ModelPickerSurface(props: {
                       color: selected() ? palette().text : palette().textMuted,
                       fontSize: textSize(12),
                       lineHeight: textLineHeight(12, 1.3),
-                      fontWeight: selected() ? "500" : "400",
+                      fontWeight: selected() ? selectedRowFontWeight() : "400",
                     }}
                   >
                     {item().label}
@@ -12699,7 +12701,7 @@ function ModelPickerList(props: {
                             color: palette().textMuted,
                             fontSize: textSize(11),
                             lineHeight: textLineHeight(11, 1.3),
-                            fontWeight: "500",
+                            fontWeight: uiFontWeight("500"),
                             numberOfLines: 1,
                             textOverflow: "ellipsis",
                           }}
@@ -12844,7 +12846,7 @@ function ModelPickerRow(props: {
               color: palette().text,
               fontSize: textSize(13),
               lineHeight: listRowTitleLineHeight(),
-              fontWeight: active() ? "600" : "400",
+              fontWeight: uiFontWeight(active() ? "600" : "400"),
               numberOfLines: 1,
               textOverflow: "ellipsis",
             }}
@@ -12858,7 +12860,7 @@ function ModelPickerRow(props: {
                 color: palette().textMuted,
                 fontSize: textSize(11),
                 lineHeight: textLineHeight(11, 1.25),
-                fontWeight: "500",
+                fontWeight: uiFontWeight("500"),
                 paddingHorizontal: space.chip + 1,
                 paddingVertical: 1,
                 borderRadius: radii.pill,
@@ -13029,7 +13031,7 @@ function ModelParamRail(props: {
                   color: selected() ? palette().text : palette().textMuted,
                   fontSize: textSize(12),
                   lineHeight: textLineHeight(12, 1.3),
-                  fontWeight: selected() ? "500" : "400",
+                  fontWeight: selected() ? selectedRowFontWeight() : "400",
                   ...(props.tabular ? { fontVariant: ["tabular-nums"] } : {}),
                   numberOfLines: 1,
                   textOverflow: "ellipsis",
@@ -13185,7 +13187,7 @@ function ModelConfigPanelContent(props: {
             color: palette().text,
             fontSize: textSize(13),
             lineHeight: textLineHeight(13, 1.3),
-            fontWeight: "600",
+            fontWeight: uiFontWeight("600"),
             numberOfLines: 1,
             textOverflow: "ellipsis",
           }}
@@ -13221,7 +13223,7 @@ function ModelConfigPanelContent(props: {
                 color: palette().accent,
                 fontSize: textSize(11),
                 lineHeight: textLineHeight(11, 1.3),
-                fontWeight: "500",
+                fontWeight: uiFontWeight("500"),
               }}
             >
               {tr("common.current")}
@@ -13238,7 +13240,7 @@ function ModelConfigPanelContent(props: {
               color: palette().textMuted,
               fontSize: textSize(12),
               lineHeight: textLineHeight(12, 1.3),
-              fontWeight: "500",
+              fontWeight: uiFontWeight("500"),
             }}
           >
             {tr("sessions.reasoning")}
@@ -13250,7 +13252,7 @@ function ModelConfigPanelContent(props: {
                   color: isCurrentModel() ? palette().accent : palette().textSecondary,
                   fontSize: textSize(11),
                   lineHeight: textLineHeight(11, 1.3),
-                  fontWeight: "500",
+                  fontWeight: uiFontWeight("500"),
                 }}
               >
                 {label()}
@@ -13339,7 +13341,7 @@ function ModelConfigPanelContent(props: {
               color: palette().textMuted,
               fontSize: textSize(12),
               lineHeight: textLineHeight(12, 1.3),
-              fontWeight: "500",
+              fontWeight: uiFontWeight("500"),
             }}
           >
             {tr("models.contextLength")}
@@ -13350,7 +13352,7 @@ function ModelConfigPanelContent(props: {
                 color: customActive() ? palette().accent : palette().textSecondary,
                 fontSize: textSize(11),
                 lineHeight: textLineHeight(11, 1.3),
-                fontWeight: "500",
+                fontWeight: uiFontWeight("500"),
                 fontVariant: ["tabular-nums"],
               }}
             >
@@ -13399,7 +13401,7 @@ function ModelConfigPanelContent(props: {
                   color: modelCustomContextOpen() || customActive() ? palette().accent : palette().textMuted,
                   fontSize: textSize(11),
                   lineHeight: textLineHeight(11, 1.3),
-                  fontWeight: "500",
+                  fontWeight: uiFontWeight("500"),
                 }}
               >
                 {modelCustomContextOpen() ? tr("models.contextPresets") : tr("models.contextCustom")}
@@ -13796,7 +13798,7 @@ function QueuedPanel() {
                       color: palette().textMuted,
                       fontSize: textSize(11),
                       lineHeight: textLineHeight(11, 1.3),
-                      fontWeight: "500",
+                      fontWeight: uiFontWeight("500"),
                     }}
                   >
                     {tr("sessions.queuedClearAll")}
@@ -13832,7 +13834,7 @@ function QueuedPanel() {
                               color: palette().textMuted,
                               fontSize: textSize(10.5),
                               lineHeight: textLineHeight(10.5, 1.2),
-                              fontWeight: "600",
+                              fontWeight: uiFontWeight("600"),
                               fontVariant: ["tabular-nums"],
                               textAlign: "center",
                             }}

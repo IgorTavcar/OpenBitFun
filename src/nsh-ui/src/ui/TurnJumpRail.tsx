@@ -33,6 +33,7 @@ import {
   lineBoxHeight,
   textLineHeight,
   textSize,
+  uiFontWeight,
 } from "../theme";
 import { Icon } from "./icons";
 import { MOTION_DURATION, paintTransition, pressTransition, tactileActiveStyle, desktopWheelLineHeight } from "./motion";
@@ -439,7 +440,7 @@ function TurnJumpPreview(props: {
                 color: palette().text,
                 fontSize: textSize(13),
                 lineHeight: textLineHeight(13, 1.4),
-                fontWeight: "600",
+                fontWeight: uiFontWeight("600"),
                 numberOfLines: 2,
                 textOverflow: "ellipsis",
               }}
@@ -663,7 +664,7 @@ function TurnJumpGroupPopover(props: {
             color: isCurrent() ? palette().text : palette().textMuted,
             fontSize: textSize(11),
             lineHeight: textLineHeight(11, 1.3),
-            fontWeight: isCurrent() ? "600" : "400",
+            fontWeight: uiFontWeight(isCurrent() ? "600" : "400"),
             fontVariant: ["tabular-nums"],
             flexShrink: 0,
           }}
@@ -677,7 +678,7 @@ function TurnJumpGroupPopover(props: {
             color: palette().text,
             fontSize: textSize(12),
             lineHeight: textLineHeight(12, 1.35),
-            fontWeight: isCurrent() ? "600" : "400",
+            fontWeight: uiFontWeight(isCurrent() ? "600" : "400"),
             numberOfLines: 1,
             textOverflow: "ellipsis",
           }}
@@ -732,7 +733,7 @@ function TurnJumpGroupPopover(props: {
                   color: palette().text,
                   fontSize: textSize(12),
                   lineHeight: textLineHeight(12, 1.3),
-                  fontWeight: "600",
+                  fontWeight: uiFontWeight("600"),
                   fontVariant: ["tabular-nums"],
                 }}
               >
@@ -839,7 +840,7 @@ function TurnJumpGroupPopover(props: {
                           color: isSelected() ? palette().text : palette().textMuted,
                           fontSize: textSize(11),
                           lineHeight: textLineHeight(11, 1.25),
-                          fontWeight: isSelected() ? "600" : "400",
+                          fontWeight: uiFontWeight(isSelected() ? "600" : "400"),
                           fontVariant: ["tabular-nums"],
                         }}
                       >
