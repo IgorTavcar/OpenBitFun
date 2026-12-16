@@ -1137,6 +1137,7 @@ mod tests {
                 "fleet_recent_sessions",
                 "fleet_subscribe",
                 "fleet_ui_bundle",
+                "fleet_update_peer",
             ])
         );
         for verb in entry.iter().chain(

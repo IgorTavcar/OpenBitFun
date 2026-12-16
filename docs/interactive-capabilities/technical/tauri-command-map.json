@@ -2,12 +2,12 @@
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
   "catalogDigest": "7c73c1192a112c6107053cc4babdcc6099d0197505f9f3af4c96843fbc493156",
-  "commandCount": 739,
+  "commandCount": 740,
   "coverage": {
-    "commandCount": 739,
+    "commandCount": 740,
     "documentedCommandCount": 646,
-    "implementationCommandCount": 93,
-    "implementationDigest": "bb69d64c4768f0cf76c2e415d6951b2c7ada4bc3cc56fec4e26a689667e1bb18"
+    "implementationCommandCount": 94,
+    "implementationDigest": "f25173867e2b8d585514f47b5bdc702ac58083d2f776b057c74eb91fa1dedcdd"
   },
   "commands": [
     {
@@ -3051,6 +3051,20 @@
       "rustPath": "fleet::fleet_api::fleet_ui_bundle",
       "sourceFile": "src/apps/desktop/src/fleet/fleet_api.rs",
       "signature": "fn fleet_ui_bundle( request: FleetUiBundleRequest, ) -> Result<FleetUiBundleResponse, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "fleet_update_peer",
+      "moduleId": "fleet",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [],
+      "visibility": "implementation",
+      "rustPath": "fleet::fleet_api::fleet_update_peer",
+      "sourceFile": "src/apps/desktop/src/fleet/fleet_api.rs",
+      "signature": "fn fleet_update_peer( request: openbitfun_product_domains::fleet::FleetPeerUpdateRequest, ) -> Result<(), String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {

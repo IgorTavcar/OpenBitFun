@@ -402,6 +402,53 @@ pub struct FleetWorkspace {
     pub has_more: bool,
 }
 
+/// The target only accepts a version it offered from its own update feed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FleetPeerUpdateRequest {
+    pub device_id: String,
+    pub version: String,
+}
+
+pub const FLEET_UPDATE_PEER: &str = "fleet_update_peer";
+pub const FLEET_APPLY_UPDATE: &str = "fleet_apply_update";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetPeerUpdate {
+    pub version: String,
+    #[serde(flatten)]
+    pub phase: FleetPeerUpdatePhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum FleetPeerUpdatePhase {
+    Available,
+    Downloading {
+        percent: Option<u8>,
+    },
+    Restarting {
+        #[serde(rename = "untilMs")]
+        until_ms: u64,
+    },
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+impl FleetPeerUpdatePhase {
+    pub fn can_start(self) -> bool {
+        matches!(self, Self::Available | Self::Failed)
+    }
+
+    pub fn restarting_at(now_ms: u64) -> Self {
+        Self::Restarting {
+            until_ms: now_ms.saturating_add(300_000),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FleetDevice {
@@ -433,6 +480,8 @@ pub struct FleetDevice {
     pub route: Option<FleetDeviceRoute>,
     #[serde(deserialize_with = "null_default")]
     pub actions: FleetDeviceActions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_update: Option<FleetPeerUpdate>,
     #[serde(deserialize_with = "null_default")]
     pub workspaces: Vec<FleetWorkspace>,
     #[serde(deserialize_with = "null_default")]
@@ -779,6 +828,8 @@ pub struct FleetDigest {
     /// answer (full or delta). `None` from a build before `fleet_bots_v1`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bots: Option<Vec<super::bots::FleetBotChannel>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_update: Option<FleetPeerUpdate>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

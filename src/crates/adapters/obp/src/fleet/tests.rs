@@ -1524,3 +1524,60 @@ async fn link_reconnect_and_router_failure_recover_online_without_waiting_for_an
 
     sync.shutdown();
 }
+
+#[test]
+fn peer_update_restarting_survives_link_loss_and_clears_on_reconnect() {
+    let index = FleetIndex::new("dev-a".into(), None, None);
+    index.set_presence(&[presence("dev-b", "Build", FleetHostKind::Cli)]);
+    let mut digest = FleetDigest {
+        instance_id: "old".into(),
+        full: true,
+        revision: 1,
+        peer_update: Some(FleetPeerUpdate {
+            version: "2.0.0-beta.2".into(),
+            phase: FleetPeerUpdatePhase::Available,
+        }),
+        ..FleetDigest::default()
+    };
+    index.apply_digest("dev-b", None, digest.clone());
+    let projected = || {
+        index
+            .navigator(None)
+            .devices
+            .into_iter()
+            .find(|device| device.device_id == "dev-b")
+            .unwrap()
+    };
+    assert_eq!(
+        projected().peer_update.unwrap().phase,
+        FleetPeerUpdatePhase::Available
+    );
+
+    digest.revision += 1;
+    let phase = FleetPeerUpdatePhase::restarting_at(crate::now_ms());
+    digest.peer_update.as_mut().unwrap().phase = phase;
+    index.apply_digest(
+        "dev-b",
+        Some(1),
+        FleetDigest {
+            full: false,
+            ..digest.clone()
+        },
+    );
+    index.mark_link_failed("dev-b", "link_failed");
+    assert_ne!(projected().state, FleetDeviceState::Online);
+    assert_eq!(projected().peer_update.unwrap().phase, phase);
+
+    index.apply_digest(
+        "dev-b",
+        None,
+        FleetDigest {
+            instance_id: "new".into(),
+            revision: 1,
+            peer_update: None,
+            ..digest
+        },
+    );
+    assert_eq!(projected().state, FleetDeviceState::Online);
+    assert!(projected().peer_update.is_none());
+}

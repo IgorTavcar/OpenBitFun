@@ -201,6 +201,13 @@ impl FleetBackend for CliFleetBackend {
         Box::pin(self.digest.digest(request))
     }
 
+    fn start_peer_update(&self, version: String) -> FleetFuture<'_, Result<(), String>> {
+        Box::pin(crate::self_update::start_peer_update(
+            Arc::clone(&self.digest),
+            version,
+        ))
+    }
+
     fn dispatch_local(
         &self,
         command: String,
@@ -405,6 +412,7 @@ pub(crate) fn start(start: CliFleetStart) {
         obp: start.obp,
         digest: Arc::clone(&digest),
     });
+    crate::self_update::start_peer_update_checks(&digest);
     // The digest follows model changes too (its catalog).
     spawn_model_config_follower(&digest);
     let on_local_event: LocalEventHook = Arc::new(move |event: &str| {

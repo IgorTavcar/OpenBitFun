@@ -98,6 +98,13 @@ fn ensure_model_config_follower() {
 /// The digest producer of the running fleet (Detached Dispatch pokes it).
 static DIGEST: RwLock<Option<Arc<FleetDigestProducer>>> = RwLock::new(None);
 
+pub(crate) fn account_digest() -> Option<Arc<FleetDigestProducer>> {
+    DIGEST
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
 struct DesktopBotFleetPort;
 
 #[async_trait::async_trait]
@@ -497,6 +504,14 @@ impl FleetBackend for DesktopFleetBackend {
         Box::pin(self.digest.digest(request))
     }
 
+    fn start_peer_update(&self, version: String) -> FleetFuture<'_, Result<(), String>> {
+        Box::pin(crate::backend_protocol::start_peer_update(
+            self.service.host(),
+            Arc::clone(&self.digest),
+            version,
+        ))
+    }
+
     fn dispatch_local(
         &self,
         command: String,
@@ -568,6 +583,9 @@ pub fn start(device_id: String, authority: Arc<dyn MeshAuthority>, link: Arc<Lin
     *DIGEST
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&digest));
+    let update_digest = Arc::clone(&digest);
+    tokio::spawn(async move { crate::backend_protocol::publish_peer_update(&update_digest).await });
+
     let backend: Arc<dyn FleetBackend> = Arc::new(DesktopFleetBackend {
         device_id: device_id.clone(),
         service: installed.service.clone(),

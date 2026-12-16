@@ -5304,6 +5304,11 @@ export const zhTWMessages: Record<MessageKey, string> = {
   // wave23-E: the sidebar device tree, and copy used while Super Agent is gated off.
   "tree.workspaces": "工作區",
   "tree.deviceActions": "裝置操作",
+  "tree.peerUpdate.start": "將 {{device}} 更新至 {{version}}",
+  "tree.peerUpdate.downloading": "下載中",
+  "tree.peerUpdate.progress": "下載中 {{progress}}",
+  "tree.peerUpdate.restarting": "重新啟動中",
+  "tree.peerUpdate.failed": "對端更新失敗，請重試",
   "gate.sessionsOne": "{{count}} 個會話",
   "gate.sessionsOther": "{{count}} 個會話",
   "gate.allSessionsEmptyBody": "在側邊欄的工作區裡新增一個會話。",

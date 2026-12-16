@@ -305,6 +305,18 @@ pub fn project_device(facts: &FleetDeviceFacts, partition: Option<&FleetDigest>)
         fleet_protocol: facts.fleet_protocol,
         host_capabilities: facts.host_capabilities.clone(),
         route: facts.route.clone(),
+        peer_update: partition
+            .and_then(|partition| partition.peer_update.clone())
+            .filter(|update| {
+                !facts.is_client_device
+                    && !facts
+                        .route
+                        .as_ref()
+                        .is_some_and(|route| route.kind == FleetRouteKind::Local)
+                    && matches!(facts.host_kind, FleetHostKind::Desktop | FleetHostKind::Cli)
+                    && (facts.state == FleetDeviceState::Online
+                        || matches!(update.phase, FleetPeerUpdatePhase::Restarting { .. }))
+            }),
         actions: FleetDeviceActions {
             create_workspace: create_workspace_gate(facts),
         },

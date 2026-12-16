@@ -218,6 +218,7 @@ pub const NATIVE_COMMANDS: &[(&str, NativeCommandSupport)] = &[
     ("fleet_recent_sessions", NativeCommandSupport::Native),
     ("fleet_subscribe", NativeCommandSupport::Native),
     ("fleet_ui_bundle", NativeCommandSupport::Native),
+    ("fleet_update_peer", NativeCommandSupport::Native),
     ("fork_session", NativeCommandSupport::Native),
     ("generate_commit_message", NativeCommandSupport::Native),
     ("generate_insights", NativeCommandSupport::Native),
@@ -969,6 +970,7 @@ pub(super) fn dispatch<'a>(
         "fleet_recent_sessions" => command_fleet_recent_sessions(host, args),
         "fleet_subscribe" => command_fleet_subscribe(host, args),
         "fleet_ui_bundle" => command_fleet_ui_bundle(host, args),
+        "fleet_update_peer" => command_fleet_update_peer(host, args),
         "fork_session" => command_fork_session(host, args),
         "generate_commit_message" => command_generate_commit_message(host, args),
         "generate_insights" => command_generate_insights(host, args),
@@ -3460,6 +3462,16 @@ fn command_fleet_ui_bundle(host: &Arc<NativeHost>, args: Value) -> DispatchFutur
     Box::pin(async move {
         let result = crate::fleet::fleet_api::fleet_ui_bundle(
             arg(&args, "request", "fleet_ui_bundle")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_fleet_update_peer(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::fleet::fleet_api::fleet_update_peer(
+            arg(&args, "request", "fleet_update_peer")?,
         ).await;
         CommandResponse(result).finish()
     })

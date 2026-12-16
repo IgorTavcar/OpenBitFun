@@ -338,6 +338,7 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     // backend, never over the relay HostInvoke bridge).
     // The Inbox (`fleet_attention`): an index projection of the serving
     // runtime host, with its read state.
+    host_invoke_only("fleet_apply_update",                           Agnostic,    OperatorOnly,     REFUSED),
     op("fleet_attention",                                            Agnostic,    FleetEntry,       FLEET_LAYER_ONLY),
     op("fleet_attention_mark_read",                                  Agnostic,    FleetEntry,       FLEET_LAYER_ONLY),
     // Account replica owner verb (`account_replica_v1`, `fleet::replica`):
@@ -383,6 +384,7 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     host_invoke_only("fleet_replica_push",                           Agnostic,    OperatorOnly,     REFUSED),
     op("fleet_subscribe",                                            Agnostic,    FleetEntry,       FLEET_LAYER_ONLY),
     op("fleet_ui_bundle",                                            Agnostic,    FleetEntry,       FLEET_LAYER_ONLY),
+    op("fleet_update_peer",                                         Agnostic,    FleetEntry,       FLEET_LAYER_ONLY),
     op("fork_session",                                               Routed,      Proxied,          HANDLED),
     op("generate_commit_message",                                    Unaudited,   Proxied,          HANDLED),
     op("generate_insights",                                          Routed,      ControllerLocal,  REFUSED),

@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 
 pub(crate) use pid::{is_daemon_running, request_daemon_shutdown};
 pub(crate) use runner::{run_daemon, shutdown_signal};
+
+pub(crate) fn running_in_this_process() -> bool {
+    runner::running_in_this_process()
+}
 pub(crate) use service::{
     install_service, print_status, restart_installed_service, uninstall_service,
     ServiceRestartOutcome,
@@ -40,6 +44,41 @@ pub(crate) enum DaemonUpdateRestartOutcome {
         error: String,
     },
     ManualRestartRequired,
+}
+
+pub(crate) fn can_restart_for_peer_update() -> bool {
+    pid::is_current_daemon_process()
+        && (service::service_unit_installed() || pid::is_detached_daemon_running())
+}
+
+pub(crate) fn schedule_peer_update_restart(new_exe: &Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::process::Stdio;
+
+    if service::service_unit_installed() {
+        return service::queue_peer_update_restart();
+    }
+    let mut command = openbitfun_services_core::process_manager::create_command(new_exe);
+    command
+        .args(["daemon", "restart-after-update"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and does not allocate.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    command.spawn().context("start CLI update restart helper")?;
+    Ok(())
 }
 
 /// Restart the daemon after `openbitfun update` replaces the binary on disk:

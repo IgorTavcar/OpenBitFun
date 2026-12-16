@@ -98,6 +98,50 @@ test("the sidebar lists reachable devices with their workspaces and sessions, om
   );
 });
 
+test("a peer update stays in the sidebar, including while the CLI reconnects", async () => {
+  const nav = navigator();
+  const device = nav.devices[1];
+  const version = "2.0.0-beta.2";
+  device.peerUpdate = { phase: "available", version };
+  const backend = createBackend();
+  const baseInvoke = backend.handlers["openbitfun.invoke"]!;
+  backend.handlers["openbitfun.invoke"] = (data: unknown) =>
+    (data as { action?: string }).action === "fleet_update_peer" ? { ok: true } : baseInvoke(data);
+  const host = fleetObpHost(backend, { fleet: ENTRY, navigator: nav });
+  const app = await open("./fixtures/obpApp.tsx", { ...DESKTOP, host: { handlers: host.handlers } });
+  await showDevices(app);
+  await app.waitFor("id:sidebar-session-session-5");
+
+  await app.press("id:sidebar-device-update-dev-b");
+  await app.waitUntil(() => host.calls.some(call => call.command === "fleet_update_peer"));
+  expect(host.calls.find(call => call.command === "fleet_update_peer")?.args).toMatchObject({
+    request: { deviceId: "dev-b", version },
+  });
+  expect(app.shows("id:sidebar-session-session-5")).toBe(true);
+
+  const publish = (state: string, peerUpdate?: Record<string, unknown>) => {
+    device.state = state;
+    device.peerUpdate = peerUpdate;
+    const revision = ++nav.revision;
+    return app.host.send("openbitfun.obpFrames", [JSON.stringify({
+      jsonrpc: "2.0",
+      method: "event",
+      params: { seq: revision, event: "fleet://index-changed", payload: { revision, deviceIds: ["dev-b"] } },
+    })]);
+  };
+  await publish("online", { phase: "downloading", version, percent: 42 });
+  await app.waitFor("text:Downloading 42%");
+  await publish("offline", { phase: "restarting", version });
+  await app.waitFor("text:Restarting");
+  expect(app.shows("id:sidebar-device-row-dev-b")).toBe(true);
+  expect(app.shows("id:sidebar-device-update-dev-b")).toBe(false);
+
+  await publish("online");
+  await app.waitUntil(() => !app.shows("text:Restarting"));
+  expect(app.shows("id:sidebar-device-row-dev-b")).toBe(true);
+  expect(app.shows("id:sidebar-device-update-dev-b")).toBe(false);
+});
+
 test("an unavailable fleet workspace stays visible, recovers, and can still be closed", async () => {
   const nav = navigator();
   const [workspace] = nav.devices[1].workspaces as Array<{ directoryUnavailable?: boolean }>;

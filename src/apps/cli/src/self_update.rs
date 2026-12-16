@@ -1,6 +1,8 @@
 use anyhow::{anyhow, Context, Result};
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
+use openbitfun_core::service::fleet::FleetDigestProducer;
+use openbitfun_product_domains::fleet::FleetPeerUpdatePhase;
 use openbitfun_services_core::process_manager::create_command;
 use reqwest::Client;
 use serde::Deserialize;
@@ -9,6 +11,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tar::Archive;
 
@@ -152,7 +155,7 @@ pub(crate) async fn run_manual(check_only: bool) -> Result<UpdateOutcome> {
     } else {
         Some(InstallLock::acquire()?)
     };
-    let result = update_from_configured_sources(check_only).await;
+    let result = update_from_configured_sources(check_only, None).await;
     // A background install writes to /dev/null, so this file is the only way its
     // failure ever reaches the user — the next launch reports it.
     if is_background_install() {
@@ -385,8 +388,115 @@ pub(crate) fn run_install_lock_helper(args: &[std::ffi::OsString]) -> Option<Res
     })())
 }
 
-async fn update_from_configured_sources(check_only: bool) -> Result<UpdateOutcome> {
-    let Some(platform) = current_platform() else {
+pub(crate) fn start_peer_update_checks(digest: &Arc<FleetDigestProducer>) {
+    if !crate::daemon::running_in_this_process() {
+        return;
+    }
+    let digest = Arc::downgrade(digest);
+    tokio::spawn(async move {
+        let mut delay = Duration::from_secs(5);
+        loop {
+            tokio::time::sleep(delay).await;
+            let Some(digest) = digest.upgrade() else {
+                return;
+            };
+            match check_peer_update().await {
+                Ok(version) => {
+                    digest.offer_peer_update(version).await;
+                    delay = AUTO_CHECK_INTERVAL;
+                }
+                Err(error) => {
+                    tracing::warn!("CLI peer update discovery failed: {error:#}");
+                    delay = Duration::from_secs(30 * 60);
+                }
+            }
+        }
+    });
+}
+
+async fn check_peer_update() -> Result<Option<String>> {
+    let Some(platform) = peer_platform() else {
+        return Ok(None);
+    };
+    let (manifests, errors) = fetch_manifests(&build_client()?, platform).await;
+    anyhow::ensure!(!manifests.is_empty(), "{}", errors.join("; "));
+    let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    Ok(manifests
+        .into_iter()
+        .filter_map(|(_, manifest)| {
+            let asset = platform_asset(&manifest, platform).ok()?;
+            asset.sig_url.as_ref()?;
+            let version = semver::Version::parse(&manifest.version).ok()?;
+            (version > current).then_some(version)
+        })
+        .max()
+        .map(|version| version.to_string()))
+}
+
+fn peer_platform() -> Option<PlatformSpec> {
+    let platform = current_platform()?;
+    let path = std::env::current_exe().ok()?;
+    if is_homebrew_binary(&path)
+        || is_development_binary(&path)
+        || !crate::daemon::can_restart_for_peer_update()
+        || std::env::var_os("OPENBITFUN_CLI_DISABLE_AUTO_UPDATE").is_some()
+    {
+        return None;
+    }
+    let endpoint = if cfg!(target_os = "linux") {
+        option_env!("OPENBITFUN_CLI_LINUX_UPDATER_ENDPOINT")
+    } else {
+        option_env!("OPENBITFUN_CLI_UPDATER_ENDPOINT")
+    };
+    if let Some(endpoint) = endpoint.filter(|url| !url.is_empty()) {
+        return Some(PlatformSpec {
+            github_manifest: endpoint,
+            mirror_manifest: endpoint,
+            ..platform
+        });
+    }
+    let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
+    current.pre.is_empty().then_some(platform)
+}
+
+pub(crate) async fn start_peer_update(
+    digest: Arc<FleetDigestProducer>,
+    version: String,
+) -> Result<(), String> {
+    if peer_platform().is_none() {
+        return Err("This CLI installation cannot restart automatically for an update".into());
+    }
+    digest.begin_peer_update(&version).await?;
+    tokio::spawn(async move {
+        let result = async {
+            let _lock = InstallLock::acquire()?;
+            match update_from_configured_sources(false, Some((&digest, version.as_str()))).await? {
+                UpdateOutcome::Updated => Ok(()),
+                _ => Err(anyhow!("CLI update was not installed")),
+            }
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!("CLI peer update to {version} failed: {error:#}");
+            digest
+                .peer_update_phase(&version, FleetPeerUpdatePhase::Failed)
+                .await;
+        }
+    });
+    Ok(())
+}
+
+type PeerUpdate<'a> = (&'a FleetDigestProducer, &'a str);
+
+async fn update_from_configured_sources(
+    check_only: bool,
+    peer: Option<PeerUpdate<'_>>,
+) -> Result<UpdateOutcome> {
+    let Some(platform) = (if peer.is_some() {
+        peer_platform()
+    } else {
+        current_platform()
+    }) else {
         return Ok(UpdateOutcome::Unsupported);
     };
     let current_exe =
@@ -399,7 +509,15 @@ async fn update_from_configured_sources(check_only: bool) -> Result<UpdateOutcom
     }
 
     let client = build_client()?;
-    let (manifests, errors) = fetch_manifests(&client, platform).await;
+    let (mut manifests, errors) = fetch_manifests(&client, platform).await;
+    if let Some((_, expected)) = peer {
+        let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+        anyhow::ensure!(
+            semver::Version::parse(expected)? > current,
+            "The requested CLI update is not newer"
+        );
+        manifests.retain(|(_, manifest)| manifest.version == expected);
+    }
     if manifests.is_empty() {
         return Err(anyhow!(
             "CLI update failed from both configured sources: {}",
@@ -408,7 +526,7 @@ async fn update_from_configured_sources(check_only: bool) -> Result<UpdateOutcom
     }
 
     let newest = newest_version(&manifests);
-    if !is_newer_version(&newest, env!("CARGO_PKG_VERSION")) {
+    if peer.is_none() && !is_newer_version(&newest, env!("CARGO_PKG_VERSION")) {
         return Ok(UpdateOutcome::Current);
     }
     if check_only {
@@ -505,7 +623,7 @@ async fn update_from_configured_sources(check_only: bool) -> Result<UpdateOutcom
     }
     let mut failures = Vec::new();
     for (candidate, _) in &ranked {
-        let outcome = download_resumable(&client, &candidate.url, &mut buffer).await;
+        let outcome = download_resumable(&client, &candidate.url, &mut buffer, peer).await;
         staging.save(&buffer);
         if let Err(error) = outcome {
             failures.push(format!("{}: {error:#}", candidate.url));
@@ -565,6 +683,17 @@ async fn update_from_configured_sources(check_only: bool) -> Result<UpdateOutcom
 
         install_archive(&buffer, &current_exe)?;
         staging.discard();
+        if let Some((digest, expected)) = peer {
+            digest
+                .peer_update_phase(
+                    expected,
+                    FleetPeerUpdatePhase::restarting_at(openbitfun_obp::now_ms()),
+                )
+                .await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            crate::daemon::schedule_peer_update_restart(&current_exe)?;
+            return Ok(UpdateOutcome::Updated);
+        }
         let restart_outcome = crate::daemon::restart_daemon_after_update(&current_exe);
         println!("Updated OpenBitFun CLI to {newest} from {}.", candidate.url);
         report_daemon_restart_outcome(&newest, &restart_outcome);
@@ -673,6 +802,12 @@ async fn fetch_manifests(
 ) -> (Vec<(&'static str, CliBinariesManifest)>, Vec<String>) {
     // Concurrently: one unreachable source must not add its whole ceiling to
     // the other's, which matters most on the startup path.
+    if platform.github_manifest == platform.mirror_manifest {
+        return match fetch_manifest(client, platform.github_manifest).await {
+            Ok(manifest) => (vec![("GitHub", manifest)], Vec::new()),
+            Err(error) => (Vec::new(), vec![error.to_string()]),
+        };
+    }
     let (github, mirror) = tokio::join!(
         fetch_manifest(client, platform.github_manifest),
         fetch_manifest(client, platform.mirror_manifest),
@@ -885,6 +1020,7 @@ async fn stream_with_stall_guard(
     response: reqwest::Response,
     buffer: &mut Vec<u8>,
     url: &str,
+    peer: Option<PeerUpdate<'_>>,
 ) -> Result<()> {
     // `Content-Length` is the server's claim, not a promise, so it only shapes
     // the progress line; the hard limit below is what actually bounds memory.
@@ -895,6 +1031,11 @@ async fn stream_with_stall_guard(
     let mut window_start = Instant::now();
     let mut window_bytes: u64 = 0;
     let mut last_report = Instant::now();
+    let report_interval = if peer.is_some() {
+        Duration::from_secs(1)
+    } else {
+        PROGRESS_INTERVAL
+    };
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.with_context(|| format!("read {url}"))?;
@@ -907,8 +1048,17 @@ async fn stream_with_stall_guard(
         buffer.extend_from_slice(&chunk);
         window_bytes += chunk.len() as u64;
 
-        if last_report.elapsed() >= PROGRESS_INTERVAL {
-            report_progress(buffer.len(), expected_total);
+        if last_report.elapsed() >= report_interval {
+            if let Some((digest, version)) = peer {
+                let percent = expected_total
+                    .filter(|total| *total > 0)
+                    .map(|total| (buffer.len().saturating_mul(100) / total).min(100) as u8);
+                digest
+                    .peer_update_phase(version, FleetPeerUpdatePhase::Downloading { percent })
+                    .await;
+            } else {
+                report_progress(buffer.len(), expected_total);
+            }
             last_report = Instant::now();
         }
 
@@ -945,7 +1095,12 @@ fn report_progress(downloaded: usize, expected_total: Option<usize>) {
 /// Download `url`, resuming with a Range request when a previous source left a
 /// partial body. Every source serves an identical artifact, so partial progress
 /// carries across sources; a bad resume is caught by the checksum.
-async fn download_resumable(client: &Client, url: &str, buffer: &mut Vec<u8>) -> Result<()> {
+async fn download_resumable(
+    client: &Client,
+    url: &str,
+    buffer: &mut Vec<u8>,
+    peer: Option<PeerUpdate<'_>>,
+) -> Result<()> {
     let mut request = client.get(url);
     if !buffer.is_empty() {
         request = request.header(reqwest::header::RANGE, format!("bytes={}-", buffer.len()));
@@ -963,7 +1118,7 @@ async fn download_resumable(client: &Client, url: &str, buffer: &mut Vec<u8>) ->
     let response = response
         .error_for_status()
         .with_context(|| format!("download {url}"))?;
-    stream_with_stall_guard(response, buffer, url).await
+    stream_with_stall_guard(response, buffer, url, peer).await
 }
 
 async fn download_text(client: &Client, url: &str) -> Result<String> {
@@ -1841,7 +1996,7 @@ mod tests {
         let client = build_client().expect("client");
 
         let mut buffer = Vec::new();
-        download_resumable(&client, &slow.url, &mut buffer)
+        download_resumable(&client, &slow.url, &mut buffer, None)
             .await
             .expect("slow source must still finish");
         assert_eq!(buffer, *body);
@@ -1856,7 +2011,7 @@ mod tests {
 
         let mut buffer = Vec::new();
         // First source hangs up early, leaving a partial body behind.
-        let _ = download_resumable(&client, &truncating.url, &mut buffer).await;
+        let _ = download_resumable(&client, &truncating.url, &mut buffer, None).await;
         let partial = buffer.len();
         assert!(
             partial > 0 && partial < body.len(),
@@ -1864,7 +2019,7 @@ mod tests {
         );
 
         // Second source must continue from there, not restart.
-        download_resumable(&client, &complete.url, &mut buffer)
+        download_resumable(&client, &complete.url, &mut buffer, None)
             .await
             .expect("resume");
         assert_eq!(buffer, *body, "resumed body must match the original");

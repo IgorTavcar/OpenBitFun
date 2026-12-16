@@ -35,10 +35,10 @@ pub(super) use pet::{
     hide_agent_companion_desktop_pet, resize_agent_companion_desktop_pet,
     show_agent_companion_desktop_pet,
 };
-pub(crate) use update::start_automatic_updates;
 pub(super) use update::{
     check_for_updates, download_update, get_pending_update, install_pending_update,
 };
+pub(crate) use update::{publish_peer_update, start_automatic_updates, start_peer_update};
 
 /// Reads `args[key]` (Tauri's camelCase argument key) into `T`.
 fn arg<T: for<'de> Deserialize<'de>>(args: &Value, key: &str, command: &str) -> Result<T, String> {

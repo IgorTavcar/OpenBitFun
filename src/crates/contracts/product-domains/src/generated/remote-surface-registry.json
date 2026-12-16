@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "digest": "fnv1a64:ec66bb79a18816fc",
+  "digest": "fnv1a64:7a3b1ecc6cf82070",
   "capabilities": {
     "ids": [
       "model_routing_v1",
@@ -2381,6 +2381,18 @@
       }
     },
     {
+      "id": "fleet_apply_update",
+      "surface": "host_invoke_only",
+      "remoteWorkspace": "WorkspaceAgnostic",
+      "peer": {
+        "kind": "operator_only"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
       "id": "fleet_attention",
       "surface": "tauri_command",
       "remoteWorkspace": "WorkspaceAgnostic",
@@ -2691,6 +2703,18 @@
     },
     {
       "id": "fleet_ui_bundle",
+      "surface": "tauri_command",
+      "remoteWorkspace": "WorkspaceAgnostic",
+      "peer": {
+        "kind": "fleet_entry"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "fleet commands are answered by the fleet layer of an OpenBitFun runtime host over OBP, not over the relay HostInvoke bridge"
+      }
+    },
+    {
+      "id": "fleet_update_peer",
       "surface": "tauri_command",
       "remoteWorkspace": "WorkspaceAgnostic",
       "peer": {

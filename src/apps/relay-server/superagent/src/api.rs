@@ -1153,6 +1153,7 @@ impl Service {
             // The cloud node holds no models or IM bots of its own.
             models: None,
             bots: None,
+            peer_update: None,
             removed: Default::default(),
         };
         serde_json::to_value(digest).map_err(|e| e.to_string())

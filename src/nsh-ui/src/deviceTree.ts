@@ -91,6 +91,7 @@ export interface DeviceTreeNode {
   state: string;
   asOfMs?: number;
   version?: string;
+  peerUpdate?: FleetDevice["peerUpdate"];
   // TEMPORARY (dev diagnostics): Link route kind & latency for the sidebar header tag; remove/comment out before release.
   routeKind?: FleetRouteKind;
   routeLatencyMs?: number;
@@ -113,7 +114,9 @@ export function isRuntimeFleetDevice(device: FleetDevice): boolean {
  * and open-session offline notices.
  */
 export function isSidebarFleetDevice(device: FleetDevice): boolean {
-  return isRuntimeFleetDevice(device) && (device.isClientDevice || deviceException(device.state) !== "offline");
+  return isRuntimeFleetDevice(device) && (
+    device.isClientDevice || device.peerUpdate?.phase === "restarting" || deviceException(device.state) !== "offline"
+  );
 }
 
 /**
@@ -337,6 +340,7 @@ function buildDeviceTree(): DeviceTreeNode[] {
           state: device.state,
           asOfMs: device.asOfMs,
           version: device.version,
+          peerUpdate: device.peerUpdate,
           // TEMPORARY (dev diagnostics): Link route kind & latency for the sidebar header tag.
           routeKind: device.route?.kind,
           routeLatencyMs: device.route?.latencyMs,

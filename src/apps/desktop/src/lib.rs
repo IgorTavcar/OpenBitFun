@@ -1331,6 +1331,7 @@ backend_commands![
     fleet::fleet_api::fleet_recent_sessions,
     fleet::fleet_api::fleet_subscribe,
     fleet::fleet_api::fleet_ui_bundle,
+    fleet::fleet_api::fleet_update_peer,
 ];
 
 /// Starts the backend services every host runs once its managed state is

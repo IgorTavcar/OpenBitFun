@@ -196,6 +196,16 @@ pub(crate) async fn owner_verb(command: String, args: Value) -> Result<Value, St
         .unwrap_or_else(|| Err(format!("unknown fleet owner verb {command}")))
 }
 
+/// Start an update on another device in the connected account.
+// @backend-command
+pub async fn fleet_update_peer(
+    request: openbitfun_product_domains::fleet::FleetPeerUpdateRequest,
+) -> Result<(), String> {
+    super::require("fleet_update_peer")?
+        .update_peer(request)
+        .await
+}
+
 pub(crate) struct DesktopFleetControlHost;
 
 #[async_trait::async_trait]

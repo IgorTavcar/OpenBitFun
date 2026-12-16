@@ -17,6 +17,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use openbitfun_core::service::fleet::FleetDigestProducer;
+use openbitfun_product_domains::fleet::FleetPeerUpdatePhase;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -284,6 +286,15 @@ fn check_response(release: Option<&Release>) -> CheckResponse {
 
 static AVAILABLE_UPDATE: std::sync::Mutex<Option<CheckResponse>> = std::sync::Mutex::new(None);
 
+pub(crate) async fn publish_peer_update(digest: &FleetDigestProducer) {
+    let version = AVAILABLE_UPDATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .and_then(|availability| availability.latest_version.clone());
+    digest.offer_peer_update(version).await;
+}
+
 async fn discover_update() -> Result<CheckResponse, String> {
     static CHECK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _check = CHECK.lock().await;
@@ -303,7 +314,75 @@ async fn discover_update() -> Result<CheckResponse, String> {
         .lock()
         .unwrap_or_else(|error| error.into_inner()) =
         response.update_available.then(|| response.clone());
+    if let Some(digest) = crate::fleet::account_digest() {
+        digest
+            .offer_peer_update(response.latest_version.clone())
+            .await;
+    }
     Ok(response)
+}
+
+pub(crate) async fn start_peer_update(
+    host: &Arc<NativeHost>,
+    digest: Arc<FleetDigestProducer>,
+    version: String,
+) -> Result<(), String> {
+    if !local_update_supported() || release_pubkey().is_none() {
+        return Err(UNSUPPORTED_IN_PLACE_UPDATE.to_string());
+    }
+    if !host.shell().offers(update_shell_operation()) {
+        return Err("The attached desktop shell cannot restart for an update".into());
+    }
+    digest.begin_peer_update(&version).await?;
+    let host = Arc::clone(host);
+    tokio::spawn(async move {
+        if let Err(error) = apply_peer_update(&host, &digest, &version).await {
+            log::warn!("Desktop peer update to {version} failed: {error}");
+            digest
+                .peer_update_phase(&version, FleetPeerUpdatePhase::Failed)
+                .await;
+        }
+    });
+    Ok(())
+}
+
+async fn apply_peer_update(
+    host: &NativeHost,
+    digest: &FleetDigestProducer,
+    version: &str,
+) -> Result<(), String> {
+    let transfer = download(
+        host,
+        update_api::DownloadUpdateRequest {
+            expected_version: Some(version.to_string()),
+        },
+    );
+    tokio::pin!(transfer);
+    let mut progress = tokio::time::interval(std::time::Duration::from_secs(1));
+    let pending = loop {
+        tokio::select! {
+            result = &mut transfer => break result?,
+            _ = progress.tick() => {
+                let activity = download_progress().clone();
+                let percent = activity.filter(|activity| activity.version == version)
+                    .and_then(|activity| activity.total.filter(|total| *total > 0)
+                        .map(|total| (activity.downloaded.saturating_mul(100) / total).min(100) as u8));
+                digest.peer_update_phase(version, FleetPeerUpdatePhase::Downloading { percent }).await;
+            }
+        }
+    };
+    if pending.version != version {
+        return Err("The downloaded desktop version changed during the update".into());
+    }
+    digest
+        .peer_update_phase(
+            version,
+            FleetPeerUpdatePhase::restarting_at(openbitfun_obp::now_ms()),
+        )
+        .await;
+    // Give the fleet a chance to read the new state before the shell exits.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    install(host, pending.version).await
 }
 
 fn available_after(
@@ -706,16 +785,20 @@ pub(in crate::backend_protocol) fn download_update(
     })
 }
 
+fn update_shell_operation() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "app.restart"
+    } else {
+        "app.quit"
+    }
+}
+
 async fn install(host: &NativeHost, version: String) -> Result<(), String> {
     let current = current_version()?;
     if !local_update_supported() {
         return Err(UNSUPPORTED_IN_PLACE_UPDATE.to_string());
     }
-    let operation = if cfg!(target_os = "macos") {
-        "app.restart"
-    } else {
-        "app.quit"
-    };
+    let operation = update_shell_operation();
     if !host.shell().offers(operation) {
         return Err("The attached desktop shell cannot restart for an update".into());
     }

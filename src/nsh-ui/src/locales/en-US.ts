@@ -5305,6 +5305,11 @@ export const enUSMessages = {
   // wave23-E: the sidebar device tree, and copy used while Super Agent is gated off.
   "tree.workspaces": "Workspaces",
   "tree.deviceActions": "Device actions",
+  "tree.peerUpdate.start": "Update {{device}} to {{version}}",
+  "tree.peerUpdate.downloading": "Downloading",
+  "tree.peerUpdate.progress": "Downloading {{progress}}",
+  "tree.peerUpdate.restarting": "Restarting",
+  "tree.peerUpdate.failed": "Could not update the device. Try again",
   "gate.sessionsOne": "{{count}} session",
   "gate.sessionsOther": "{{count}} sessions",
   "gate.allSessionsEmptyBody": "Start one from a workspace in the sidebar.",

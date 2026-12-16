@@ -55,6 +55,8 @@ use crate::events::EventHub;
 
 /// Every `fleet_*` verb a host dispatcher hands to [`FleetHost::dispatch`].
 pub const FLEET_HOST_COMMANDS: &[&str] = &[
+    FLEET_UPDATE_PEER,
+    FLEET_APPLY_UPDATE,
     "fleet_attention",
     "fleet_attention_mark_read",
     "fleet_blob_get",
@@ -84,6 +86,7 @@ pub const FLEET_HOST_COMMANDS: &[&str] = &[
 /// The owner verbs (`fleet_v1`): same-account host verbs another runtime
 /// host calls on the mesh listener (`ObpBackend::is_account_device_host_verb`).
 pub const FLEET_OWNER_VERBS: &[&str] = &[
+    FLEET_APPLY_UPDATE,
     "fleet_digest",
     "fleet_replay",
     // The account replica (`fleet::replica`, `account_replica_v1`).
@@ -1458,6 +1461,19 @@ impl FleetHost {
             return Some(result.map_err(FleetCallError::into_message));
         }
         Some(match command {
+            FLEET_UPDATE_PEER => match request_of::<FleetPeerUpdateRequest>(&args) {
+                Ok(request) => self.update_peer(request).await.and_then(to_value),
+                Err(error) => Err(error),
+            },
+            FLEET_APPLY_UPDATE => match request_of::<FleetPeerUpdateRequest>(&args) {
+                Ok(request) if request.device_id == self.device_id => self
+                    .backend
+                    .start_peer_update(request.version)
+                    .await
+                    .and_then(to_value),
+                Ok(_) => Err("The update was addressed to a different device".to_string()),
+                Err(error) => Err(error),
+            },
             "fleet_bots" => {
                 request_of::<FleetBotsRequest>(&args).and_then(|_| to_value(self.bots()))
             }
@@ -1496,6 +1512,38 @@ impl FleetHost {
             "fleet_ui_bundle" => self.ui_bundle().await.and_then(to_value),
             other => Err(format!("fleet verb {other} has no handler on this host")),
         })
+    }
+
+    pub async fn update_peer(&self, request: FleetPeerUpdateRequest) -> Result<(), String> {
+        if self.local_only || request.device_id == self.device_id {
+            return Err("The update requires another online device in your fleet".into());
+        }
+        let target = self
+            .index
+            .device_facts(&request.device_id)
+            .filter(|facts| facts.state == FleetDeviceState::Online)
+            .filter(|facts| matches!(facts.host_kind, FleetHostKind::Desktop | FleetHostKind::Cli))
+            .ok_or_else(|| {
+                "The selected device is offline or does not support updates".to_string()
+            })?;
+        let offered = self
+            .index
+            .partition(&target.device_id)
+            .and_then(|partition| partition.peer_update)
+            .is_some_and(|update| update.phase.can_start() && update.version == request.version);
+        if !offered {
+            return Err("The selected device is no longer offering this update".into());
+        }
+        let result = self
+            .transport
+            .call(
+                &target.device_id,
+                FLEET_APPLY_UPDATE,
+                json!({ "request": request }),
+            )
+            .await;
+        self.sync.hint(&target.device_id);
+        result.map(|_| ()).map_err(FleetCallError::into_message)
     }
 
     /// `fleet_bots`: account-wide IM bot channel projection merging live host

@@ -349,6 +349,7 @@ impl FleetSync {
         let mut wake_failing = true;
         loop {
             self.refresh_presence_inner(wake_failing).await;
+            self.index.expire_update_restarts(crate::now_ms());
             wake_failing = tokio::select! {
                 _ = self.presence_hint.notified() => true,
                 _ = tokio::time::sleep(self.config.presence_poll) => false,

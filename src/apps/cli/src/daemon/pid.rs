@@ -87,6 +87,13 @@ pub(crate) fn is_detached_daemon_running() -> bool {
         .is_some_and(process_alive)
 }
 
+pub(crate) fn is_current_daemon_process() -> bool {
+    default_pid_file_path()
+        .ok()
+        .and_then(|path| read_pid_file_from(&path))
+        == Some(std::process::id())
+}
+
 /// Whether a daemon process recorded in the pid file is alive right now.
 pub(crate) fn is_daemon_running() -> bool {
     if super::control::owner_is_running() {

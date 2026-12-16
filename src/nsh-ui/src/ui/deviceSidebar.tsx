@@ -15,7 +15,7 @@
 import { cleanup, computed, effect, platform, signal, Text, untracked, View, type JSX, type Point, type ViewRef } from "nsh";
 import { TextLabel, UiTheme, textRecipe } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { NavigationHeading, NavigationItem, NavigationLabel } from "../../../../design-system/packages/nsh-ui/src/navigation";
-import { backendConnection, fleetActive, invokeRawCommand, listenEvent } from "../bridge";
+import { backendConnection, fleetActive, invokeCommand, invokeRawCommand, listenEvent } from "../bridge";
 import { assistantAvatarWritten } from "../assistantStore";
 import { agentLabel, isAcpAgentType } from "../agentModeStore";
 import type { SessionPage, WorkspaceRecord } from "../api";
@@ -57,10 +57,10 @@ import {
 } from "../deviceTree";
 import { deviceCanCreateWorkspace, deviceMenuItems, newWorkspaceOn } from "../deviceActions";
 import { compactLayout, componentChromeAppearance, layout, palette, radii, space, textStyle } from "../theme";
-import { formatCompactRelativeTime, formatRelativeTime } from "../format";
+import { formatCompactRelativeTime, formatPercent, formatRelativeTime } from "../format";
 import { StateMark, deviceException, deviceGlyphIcon, stateColor, type MarkState } from "./fleet";
 import { Icon, type IconName } from "./icons";
-import { MOTION_DURATION, SmoothDisclosure, animateLayout, paintTransition, rotatingChevronStyle } from "./motion";
+import { MOTION_DURATION, SmoothDisclosure, Spinner, animateLayout, paintTransition, rotatingChevronStyle } from "./motion";
 import { ContextMenuOverlay, DropdownMenu, pushToast, type DropdownMenuItem } from "./overlays";
 import { createContextMenuTrigger } from "./touchInteraction";
 import { Badge, Button, IconButton, TooltipBubble } from "./primitives";
@@ -836,6 +836,58 @@ function DevRouteTag(props: { node: DeviceTreeNode }) {
   );
 }
 
+function DeviceUpdateControl(props: { node: DeviceTreeNode }) {
+  const update = () => props.node.peerUpdate;
+  const sending = signal(false);
+  const phase = () => update()?.phase;
+  const restarting = () => phase() === "restarting";
+  const status = () => {
+    if (restarting()) return tr("tree.peerUpdate.restarting");
+    const percent = update()?.percent;
+    return percent == null
+      ? tr("tree.peerUpdate.downloading")
+      : tr("tree.peerUpdate.progress", { progress: formatPercent(percent / 100) });
+  };
+  const start = async () => {
+    const offered = update();
+    if (!offered || sending()) return;
+    sending.set(true);
+    try {
+      await invokeCommand<void>("fleet_update_peer", { deviceId: props.node.deviceId, version: offered.version });
+    } catch {
+      pushToast(tr("tree.peerUpdate.failed"), "error");
+    } finally {
+      sending.set(false);
+    }
+  };
+  return (
+    <>
+      <If when={phase() === "available" || phase() === "failed"}>
+        <IconButton
+          icon="download"
+          size="xs"
+          shape="circle"
+          variant="primary"
+          surface="chrome"
+          loading={sending()}
+          accessibilityLabel={tr("tree.peerUpdate.start", { device: props.node.name, version: update()?.version ?? "" })}
+          tooltip={phase() === "failed"
+            ? tr("tree.peerUpdate.failed")
+            : tr("tree.peerUpdate.start", { device: props.node.name, version: update()?.version ?? "" })}
+          testID={`sidebar-device-update-${props.node.deviceId}`}
+          onPress={() => void start()}
+        />
+      </If>
+      <If when={phase() === "downloading" || restarting()}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
+          <Spinner size={space.sm} color={palette().chromeTextMuted} />
+          <Text style={textStyle("micro", { color: palette().chromeTextMuted })}>{status()}</Text>
+        </View>
+      </If>
+    </>
+  );
+}
+
 function DeviceSection(props: { node: DeviceTreeNode; onNavigate?: () => void }) {
   const hovered = signal(false);
   const menuOpen = signal(false);
@@ -877,7 +929,7 @@ function DeviceSection(props: { node: DeviceTreeNode; onNavigate?: () => void })
             <If when={!(hovered() || menuOpen())}>
               <DevRouteTag node={props.node} />
             </If>
-            <If when={!(hovered() || menuOpen() || alwaysShowRowActions())}>
+            <If when={props.node.peerUpdate?.phase !== "restarting" && !(hovered() || menuOpen() || alwaysShowRowActions())}>
               <DeviceState node={props.node} />
             </If>
             <If when={hovered() || menuOpen() || alwaysShowRowActions()}>
@@ -918,6 +970,7 @@ function DeviceSection(props: { node: DeviceTreeNode; onNavigate?: () => void })
           >
             {props.node.name}
           </Text>
+          <DeviceUpdateControl node={props.node} />
           <If when={props.node.isClient}>
             <View
               testID={`sidebar-device-this-device-${id()}`}
