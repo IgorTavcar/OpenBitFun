@@ -13,6 +13,7 @@ import {
   colorScheme,
   computed,
   context,
+  horizontalSizeClass,
   platform,
   setColorScheme,
   setTheme,
@@ -1464,6 +1465,9 @@ export const compactLayout = signal(false);
 /** Keep the phone's navigation stack when its long edge becomes the width.
  * A short desktop window or a landscape tablet still uses its workbench. */
 export function usesPhoneLayout(width: number, height: number): boolean {
+  // iPhone Duo's inner display is a regular-width iPhone environment even
+  // though its point width is below the ordinary workbench breakpoint.
+  if (platform.idiom === "phone" && horizontalSizeClass() === "regular") return false;
   return width > 0 && (width <= layout.phoneMaxWidth ||
     (platform.idiom === "phone" && height > 0 && height < 600));
 }
