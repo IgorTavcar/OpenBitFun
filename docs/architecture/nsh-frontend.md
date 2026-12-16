@@ -17,10 +17,12 @@ window the NSH web target ran in during the migration.
 - **Native desktop.** `src/apps/desktop-nsh/App.tsx` installs the in-process
   connection (`src/jsonWireConnection.ts` over the `openbitfun/native` module) and
   the native window shell (`src/nshDesktopShell.ts`), then mounts this app.
-  Windows and Linux builds enter through `BundledFontsApp.tsx` to register
-  Fira Code (400/500/600) before mount. Code blocks, inline code, editors and
-  terminals share the mono stack. Latin uses Fira Code when available, and
-  missing glyphs follow the active locale's UI font. Cached
+  Windows and Linux builds enter through `BundledFontsApp.tsx` to register the
+  bundled HarmonyOS Sans fonts before mount. The UI uses the SC face for Simplified
+  Chinese, the base face for English and system fonts for Traditional Chinese.
+  That entry also registers Fira Code (400/500/600), retained from the former React
+  UI. Code blocks, inline code, editors and terminals share the mono stack: Latin
+  uses Fira Code, and missing glyphs follow the active locale's UI font. Cached
   widget styles include that family so changing the display language updates code too.
 - **Browser / phone.** `servedBackend.ts` installs `webSocketConnection.ts` when the
   page was served by a backend's OBP listener (`#nsh-params`).
@@ -156,12 +158,15 @@ process.
 - Default light and dark colors, semantic typography, spacing, and control
   sizes come from the design-system token sources in `design-system/packages`.
   After changing a shared token, run `node scripts/generate-nsh-design-tokens.mjs`.
-  The frontend color audit checks the generated NSH projection.
-- UI and prose use `system-ui` at every display scale on all surfaces. The
-  display language orders installed Simplified and Traditional Chinese fallback
-  families. Chinese text requires a system font with those glyphs, such as
-  Noto Sans CJK on Linux. Windows RichEdit takes one face, so inputs request
-  Microsoft YaHei UI or Microsoft JhengHei UI directly.
+  The frontend color audit checks the generated NSH projection. The native
+  desktop entry on Windows and Linux registers the bundled HarmonyOS Sans
+  families before mounting.
+- Apple, web, mobile, and Traditional Chinese UI use `system-ui`, while Windows
+  and Linux desktop builds prefer the bundled HarmonyOS Sans families for
+  English and Simplified Chinese. The display language orders installed
+  Simplified and Traditional Chinese fallback families. Windows RichEdit takes
+  one face, so inputs request Microsoft YaHei UI or Microsoft JhengHei UI
+  directly.
 - Give text controls a minimum height so their content can grow. NSH applies
   the OS text scale to font sizes and line heights. Where an editor, tab
   indicator or virtual list needs a numeric slot height, use `lineBoxHeight`
