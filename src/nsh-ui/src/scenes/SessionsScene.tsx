@@ -2699,11 +2699,10 @@ function UserBubble(props: {
     () => displayText().length > 900 || lineCountOf(displayText(), USER_MESSAGE_CLAMP_LINES + 1) > USER_MESSAGE_CLAMP_LINES,
   );
   const expanded = userMessageExpandedSignal(props.partKey);
-  // Keep the hover targets next to a short prompt without reserving a
-  // blank line beneath it. Let flex wrap them below a wide message. Touch,
-  // attachments and the in-place editor keep their dedicated action row.
-  const inlineActions = () => !compactLayout() && !edit() && !props.images?.length &&
-    !parsed().files.length && !props.referenceDraft?.references.length;
+  // The action row sits beneath the bubble: the timestamp and copy stay under the
+  // message they belong to instead of beside it. Touch, attachments and the
+  // in-place editor keep their dedicated action row.
+  const inlineActions = () => false;
   const revealActions = computed(
     () =>
       compactLayout() ||
