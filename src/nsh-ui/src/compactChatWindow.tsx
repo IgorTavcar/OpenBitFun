@@ -43,6 +43,7 @@ import { DeviceSidebarTree } from "./ui/deviceSidebar";
 import { IconButton, TooltipBubble } from "./ui/primitives";
 import { WindowsChromeTitleBar } from "./ui/titleBar";
 import { elevationShadow, layout, palette, radii, space, textStyle } from "./theme";
+import { desktopWheelLineHeight } from "./ui/motion";
 
 export const COMPACT_CHAT_WINDOW_ID = "openbitfun-compact-chat";
 export const COMPACT_CHAT_WIDTH = 400;
@@ -240,7 +241,7 @@ export function CompactChatSurface(props: {
           when={showSessions()}
           else={<SessionsScene />}
         >
-          <Scroll style={{ flex: 1, minHeight: 0 }}>
+          <Scroll wheelLineHeight={desktopWheelLineHeight()} style={{ flex: 1, minHeight: 0 }}>
             <View style={{ paddingVertical: space.sm }}>
               <DeviceSidebarTree onNavigate={() => showSessions.set(false)} />
             </View>

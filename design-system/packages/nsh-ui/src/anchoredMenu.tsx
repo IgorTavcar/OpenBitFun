@@ -8,6 +8,7 @@ import { MenuConfirmItem, MenuItem, MenuList, MenuSection, MenuSeparator } from 
 import {
   MOTION_DURATION, SlidingRowHighlight, createRowMetrics,
   popoverOrigin, popupMenuTransform, pressTransition, tactileActiveStyle,
+  desktopWheelLineHeight,
 } from "./motion";
 import { registerEscapeDismiss } from "./overlayStack";
 import { PopupOverlay, PopupPresence, usePopupOpen, usePopupProgress } from "./popupPresence";
@@ -371,6 +372,7 @@ function AnchoredMenuList(props: Pick<DropdownMenuProps, "compactItemHeight" | "
         </View>
       </If>
       <Scroll
+        wheelLineHeight={desktopWheelLineHeight()}
         smoothWheel
         style={{
           flexShrink: 1,

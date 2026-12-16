@@ -1,5 +1,5 @@
 import {
-  Animated, View, cleanup, createAnimatedValue, effect, reduceMotion, signal, untracked,
+  Animated, View, cleanup, createAnimatedValue, effect, platform, reduceMotion, signal, untracked,
   type Align, type AnimatedNode, type CompositeAnimation,
   type Placement, type Signal, type ViewRef, type ViewStyle,
 } from "nsh";
@@ -10,6 +10,18 @@ export const MOTION_LINEAR = "linear" as const;
 
 /** Duration (ms) for calm opacity-only transitions under OS Reduce Motion. */
 export const REDUCED_MOTION_FADE_MS = 150;
+
+/**
+ * Mouse-wheel line height (in points) for desktop `<Scroll>` and `<List>` views
+ * so desktop native wheel travel matches Chromium / WebUI instead of NSH's
+ * smaller platform defaults (10 pt on macOS, 16 pt on Windows, viewport-scaled
+ * on Linux). Windows multiplies this by the OS scroll-lines setting
+ * (`SPI_GETWHEELSCROLLLINES`, default 3 -> ~99 pt/notch); trackpad pixel
+ * gestures and Web/mobile hosts ignore it.
+ */
+export function desktopWheelLineHeight(targetOs: string = platform.os): number {
+  return targetOs === "windows" ? 33 : targetOs === "linux" ? 53 : 40;
+}
 
 /**
  * Reactive system Reduce Motion flag. When enabled, all motion helpers strip

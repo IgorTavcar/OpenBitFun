@@ -6,6 +6,7 @@ import { Button, Field } from "./controls";
 import { KeyHint, OptionRow } from "./selection";
 import { Spinner } from "./spinner";
 import { overlayFrameStyle } from "./surfaces";
+import { desktopWheelLineHeight } from "./motion";
 
 export type ControlSize = "sm" | "md" | "lg";
 type FieldProps = Parameters<typeof Field>[0];
@@ -282,7 +283,7 @@ export function Listbox(props: {
           : event.key === "ArrowUp" ? (current + rows.length - 1) % rows.length : current;
       if (next !== current && next >= 0) moveTo(rows[next]);
     }}>
-    <Scroll scrollbar={props.scrollbarVisibility !== "hidden"} style={{ flex: 1, minHeight: 0, minWidth: 0 }}
+    <Scroll wheelLineHeight={desktopWheelLineHeight()} scrollbar={props.scrollbarVisibility !== "hidden"} style={{ flex: 1, minHeight: 0, minWidth: 0 }}
       contentStyle={{ gap: rowGap(), padding: padding() }}>
     <If when={props.options.length > 0} else={props.empty}>
       <Each of={props.options} key={option => option.value}>{option => <NativeButton role="option"

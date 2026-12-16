@@ -54,7 +54,7 @@ import { ATTENTION_INDENT, PromptAttention, formatAge } from "./attention";
 import { DeviceBadge, StateLabel, StateMark, deviceException as fleetDeviceException, markState, type DeviceException, type MarkState } from "./fleet";
 import { OpenBitFunLogoMark } from "./studio";
 import { Icon } from "./icons";
-import { MOTION_DURATION, MOTION_LINEAR, drawerEnterMotion, enterMotion, paintTransition, pressTransition, tactileActiveStyle } from "./motion";
+import { MOTION_DURATION, MOTION_LINEAR, drawerEnterMotion, enterMotion, paintTransition, pressTransition, tactileActiveStyle, desktopWheelLineHeight } from "./motion";
 import { FloatingNotice, DropdownMenu, ModalDialog, pushToast, ToastHost, registerEscapeDismiss } from "./overlays";
 import { FieldInput, resolveTooltip, Button, IconButton, TextField, focusRingStyle } from "./primitives";
 
@@ -1244,7 +1244,7 @@ export function SuggestionChips(props: { suggestions: string[]; onPick: (text: s
   return (
     <If when={props.suggestions.length > 0}>
       <If when={compactLayout()} else={<View testID="sa-suggestions" style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>{chips()}</View>}>
-        <Scroll smoothWheel horizontal testID="sa-suggestions" contentStyle={{ flexDirection: "row", gap: space.sm }}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal testID="sa-suggestions" contentStyle={{ flexDirection: "row", gap: space.sm }}>
           {chips()}
         </Scroll>
       </If>

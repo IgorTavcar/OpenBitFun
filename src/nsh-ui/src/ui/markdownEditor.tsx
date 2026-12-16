@@ -107,7 +107,7 @@ import {
   resolveWorkspaceMarkdownLink,
   STATIC_MARKDOWN_OPTIONS,
 } from "./markdown";
-import { MOTION_DURATION, paintTransition, createPopupFade, pressTransition, rotatingChevronStyle, Spinner, tactileActiveStyle } from "./motion";
+import { MOTION_DURATION, paintTransition, createPopupFade, pressTransition, rotatingChevronStyle, Spinner, tactileActiveStyle, desktopWheelLineHeight } from "./motion";
 import { menuSurfaceStyle, ModalDialog, pushToast, registerEscapeDismiss } from "./overlays";
 import { Button, focusRingStyle, IconButton, InputBox, SegmentedTabs, type SegmentedTabOption } from "./primitives";
 import { Toolbar } from "./Toolbar";
@@ -2133,7 +2133,7 @@ function InlineAiPanel(props: {
       accessibilityLabel="doc-ai-panel"
       style={{ ...menuSurfaceStyle(), width: props.width, maxHeight: props.maxHeight, flexDirection: "column" }}
     >
-      <Scroll smoothWheel accessibilityLabel="doc-ai-body"
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel accessibilityLabel="doc-ai-body"
         style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: space.sm, padding: space.sm }}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
           <View style={{ flex: 1, minWidth: 160, flexDirection: "row", alignItems: "center", gap: space.sm }}>

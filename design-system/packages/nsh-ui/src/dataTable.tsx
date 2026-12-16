@@ -1,6 +1,7 @@
 import { computed, List, OffscreenCanvas, Scroll, Text, View, type CanvasRenderingContext2D, type TextStyle } from "nsh";
 import { DataTable as NativeDataTable, type DataTableProps } from "nsh/base";
 import { sizeToken, textRecipe, token, useAppearance } from "./appearance";
+import { desktopWheelLineHeight } from "./motion";
 
 const rowHeight = 26;
 const maxHeight = 384;
@@ -62,8 +63,8 @@ export function DataTable(props: { columns: readonly string[]; rows: readonly (r
   const tracks = () => widths().map(width => `${width}px`).join(" ");
   const tableWidth = () => widths().reduce((total, width) => total + width, 0);
   return (
-    <Scroll horizontal scrollbar={true} style={{ alignSelf: "stretch", flexShrink: 0 }}>
-      <List<readonly string[]> role="table" each={props.rows} keyExtractor={(_, index) => String(index)}
+    <Scroll wheelLineHeight={desktopWheelLineHeight()} horizontal scrollbar={true} style={{ alignSelf: "stretch", flexShrink: 0 }}>
+      <List<readonly string[]> wheelLineHeight={desktopWheelLineHeight()} role="table" each={props.rows} keyExtractor={(_, index) => String(index)}
         estimatedItemSize={rowHeight} header={<DataTableRow values={props.columns} tracks={tracks()} cellStyle={style()} header />}
         style={{ width: tableWidth(), flexShrink: 0, height: Math.min(maxHeight, (props.rows.length + 1) * rowHeight) }}>
         {row => <DataTableRow values={row()} tracks={tracks()} cellStyle={style()} />}

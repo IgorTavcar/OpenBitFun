@@ -7,6 +7,7 @@ import { tr } from "../i18n";
 import { palette, radii, space, textStyle } from "../theme";
 import { ChoiceCheckbox } from "./ChoiceIndicator";
 import { Button, IconButton } from "./primitives";
+import { desktopWheelLineHeight } from "./motion";
 
 /** Review the host's exact excerpts without adding them to the editable message. */
 export function AcpHandoffPreview(props: {
@@ -70,7 +71,7 @@ export function AcpHandoffPreview(props: {
             {tr("sessions.handoffScope", { name: draft().toLabel })}
           </Text>
         </View>
-        <Scroll smoothWheel scrollbar style={{ maxHeight: 180, minHeight: 0 }}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel scrollbar style={{ maxHeight: 180, minHeight: 0 }}>
           <Each of={draft().excerpts} key={item => item.turnId}>{item =>
             <ChoiceCheckbox testID={"acp-handoff-turn-" + item().turnId} accessibilityLabel={item().question}
               style={{ paddingVertical: space.xs, alignItems: "flex-start" }}

@@ -65,7 +65,7 @@ import {
   type ComposerBlocked,
 } from "../ui/jobs";
 import { createMarkdownCodeActions, createMarkdownStyles, STATIC_MARKDOWN_OPTIONS, STREAMING_MARKDOWN_OPTIONS } from "../ui/markdown";
-import { BrandSpinner, MOTION_DURATION, motionReduced, paintTransition, pressTransition, tactileActiveStyle } from "../ui/motion";
+import { BrandSpinner, MOTION_DURATION, motionReduced, paintTransition, pressTransition, tactileActiveStyle, desktopWheelLineHeight } from "../ui/motion";
 import { FloatingNotice, DropdownMenu, type DropdownMenuItem } from "../ui/overlays";
 import { resolveTooltip, Button, EmptyStateCard, IconButton, focusRingStyle } from "../ui/primitives";
 import { CardsStrip } from "../ui/cardView"; // wave22-p3
@@ -293,6 +293,7 @@ function NewConversation(props: { height: number }) {
     <View style={{ flex: 1, minHeight: 0, flexDirection: "column" }}>
       <CaptionDragStrip testID="openbitfun-caption-drag-strip" />
       <Scroll
+        wheelLineHeight={desktopWheelLineHeight()}
         smoothWheel
         testID="sa-new-conversation"
         style={{ flex: 1, minHeight: 0 }}
@@ -638,6 +639,7 @@ function Thread(props: { height: number }) {
       <ConversationHeader />
       <View style={{ flex: 1, minHeight: 0, position: "relative" }}>
         <Scroll
+          wheelLineHeight={desktopWheelLineHeight()}
           smoothWheel
           ref={el => {
             scrollRef = el;

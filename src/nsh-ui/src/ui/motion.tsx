@@ -37,7 +37,7 @@ import {
 } from "nsh";
 import {
   MOTION_DURATION as sharedMotionDuration,
-  MOTION_LINEAR, REDUCED_MOTION_FADE_MS, motionReduced,
+  MOTION_LINEAR, REDUCED_MOTION_FADE_MS, desktopWheelLineHeight, motionReduced,
 } from "../../../../design-system/packages/nsh-ui/src/motion";
 import { SelectionCapsule as SharedSelectionCapsule, type CapsuleFrame, type SelectionCapsuleProps } from "../../../../design-system/packages/nsh-ui/src/selectionCapsule";
 import { createSheetMotion as createSharedSheetMotion, type SheetMotionOptions as SharedSheetMotionOptions } from "../../../../design-system/packages/nsh-ui/src/sheetMotion";
@@ -49,7 +49,7 @@ import { compactLayout, isLightAppearance, palette, radii, space } from "../them
 
 export {
   MOTION_LINEAR, REDUCED_MOTION_FADE_MS,
-  createPopupFade, createRowMetrics, motionReduced, paintTransition, popoverOrigin,
+  createPopupFade, createRowMetrics, desktopWheelLineHeight, motionReduced, paintTransition, popoverOrigin,
   popupMenuTransform, pressTransition, SlidingRowHighlight, tactileActiveStyle, type PaintTransitionStyle,
 } from "../../../../design-system/packages/nsh-ui/src/motion";
 
@@ -83,11 +83,10 @@ export function motionDuration(mobileMs: number, opts?: { desktopMs: number }): 
 }
 
 /** Only for wheel events forwarded to another view. NSH handles events over
- * Scroll and List directly. Match nsh_core::scroll::wheel_line_height. */
+ * Scroll and List directly via `wheelLineHeight={desktopWheelLineHeight()}`. */
 export function wheelDeltaPoints(event: Pick<WheelEvent, "delta" | "deltaMode">): number {
   if (event.deltaMode === "points") return event.delta.y;
-  const line = platform.os === "windows" ? 33 : platform.os === "linux" ? 53 : 40;
-  return event.delta.y * line;
+  return event.delta.y * desktopWheelLineHeight();
 }
 
 /** Shared screen-coordinate rectangle returned by `measureViewRect`. */

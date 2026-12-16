@@ -72,6 +72,7 @@ import {
   liveBlockEnterMotion,
   motionReduced,
   paintTransition,
+  desktopWheelLineHeight,
 } from "./motion";
 import { copyTextToClipboard } from "./overlays";
 import { Button, IconButton, focusRingStyle } from "./primitives";
@@ -654,7 +655,7 @@ function SubagentCardItem(props: {
             </Text>
             <SmallCopyButton copyKey={`${props.cardId}-prompt`} text={model().hoverPrompt} />
           </View>
-          <Scroll smoothWheel scrollbar style={{ maxHeight: 240, minHeight: 0 }}>
+          <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel scrollbar style={{ maxHeight: 240, minHeight: 0 }}>
             <SelectablePrompt text={model().hoverPrompt} />
           </Scroll>
         </View>

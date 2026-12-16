@@ -12,6 +12,7 @@ import { PdfReviewWorkspace } from "./PdfReviewWorkspace";
 import { Button, EmptyStateCard, InlineBanner, InputBox, SegmentedTabs, SplitHandle, splitDragging, ToggleSwitch } from "./primitives";
 import { Toolbar } from "./Toolbar";
 import { createSceneWidth } from "./workbenchLayout";
+import { desktopWheelLineHeight } from "./motion";
 
 type BuildInput = NonNullable<LatexTabView["lastAttempt"]>;
 
@@ -151,7 +152,7 @@ export function LatexDocumentLayout(props: {
         message={error() ? (build() ? tr("doc.latexPreviousBuild") + " " : "") + error() : tr("doc.latexUnavailable")} />
     </If>
     <If when={logOpen() && log()}>
-      <Scroll style={{ maxHeight: 160, borderBottomWidth: 1, borderColor: palette().borderSubtle }}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} style={{ maxHeight: 160, borderBottomWidth: 1, borderColor: palette().borderSubtle }}>
         <Text style={{ ...textStyle("monoBlock", { color: palette().textMuted }), padding: space.md, userSelect: "text" }}>
           {log()}
         </Text>

@@ -107,7 +107,7 @@ import {
   studioCompact,
   trackStudioWidth,
 } from "../ui/studio";
-import { MOTION_DURATION, paintTransition, Spinner } from "../ui/motion";
+import { MOTION_DURATION, paintTransition, Spinner, desktopWheelLineHeight } from "../ui/motion";
 import { FloatingNotice, ModalDialog, SelectDropdown, type SelectDropdownOption } from "../ui/overlays";
 import {
   Button,
@@ -983,7 +983,7 @@ export function SkillsScene(props: { embedded?: boolean }) {
       onLayout={trackStudioWidth}
       style={{ flex: 1, minWidth: 0, minHeight: 0, flexDirection: "column", backgroundColor: palette().canvas }}
     >
-      <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }}>
         <If
           when={props.embedded}
           else={

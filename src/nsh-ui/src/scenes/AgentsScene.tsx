@@ -92,7 +92,7 @@ import { AgentHarnessOverview } from "./AgentHarnessOverview";
 import { ChoiceCheckbox } from "../ui/ChoiceIndicator";
 import { Icon, type IconName } from "../ui/icons";
 import type { MessageKey } from "../locales/en-US";
-import { Spinner } from "../ui/motion";
+import { Spinner, desktopWheelLineHeight } from "../ui/motion";
 import {
   InsetGroup,
   MoreMenu,
@@ -1152,7 +1152,7 @@ export function AgentsScene(props: { embedded?: boolean }) {
       onLayout={trackStudioWidth}
       style={{ flex: 1, minWidth: 0, minHeight: 0, flexDirection: "column", backgroundColor: palette().canvas }}
     >
-      <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }}>
         <If
           when={props.embedded}
           else={

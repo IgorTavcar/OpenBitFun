@@ -66,7 +66,7 @@ import {
 import { StateMark, stateColor } from "../ui/fleet";
 import { Icon } from "../ui/icons";
 import { createEditorStyles, inferCodeLanguage } from "../ui/markdown";
-import { Spinner } from "../ui/motion";
+import { Spinner, desktopWheelLineHeight } from "../ui/motion";
 import { FloatingNotice, ModalDialog, type DropdownMenuItem } from "../ui/overlays";
 import {
   MarketListingDetails,
@@ -522,7 +522,7 @@ function InstalledSpaceDetails(props: {
         }
       />
 
-      <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }}>
         <StudioBody style={{ ...libraryBodyStyle(), paddingTop: space.xl }}>
           <If when={copy().description || spaceOpenBlockedReason()}>
             <View style={{ gap: space.md, minWidth: 0 }}>
@@ -768,7 +768,7 @@ function SpaceInspectorModal() {
 
               {/* Syntax-highlighted Read-Only Source Bundle Viewer */}
               <View style={{ gap: space.sm }}>
-                <Scroll smoothWheel horizontal scrollbar={false} style={{ maxWidth: "100%", minWidth: 0 }}>
+                <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal scrollbar={false} style={{ maxWidth: "100%", minWidth: 0 }}>
                   <SegmentedTabs
                     size="sm"
                     options={sourceTabs()}
@@ -989,7 +989,7 @@ export function SpacesScene(props: { embedded?: boolean }) {
   );
   const spaceViewTabs = () => (
     <If when={props.embedded && compactLayout()} else={
-      <Scroll smoothWheel horizontal scrollbar={false} style={{ maxWidth: "100%", minWidth: 0 }}>{viewSelector()}</Scroll>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal scrollbar={false} style={{ maxWidth: "100%", minWidth: 0 }}>{viewSelector()}</Scroll>
     }>
       {viewSelector()}
     </If>
@@ -1098,6 +1098,7 @@ export function SpacesScene(props: { embedded?: boolean }) {
       </If>
       <If when={!spacePageOpen() && !detailedSpace() && !detailedMarket()}>
         <Scroll
+          wheelLineHeight={desktopWheelLineHeight()}
           testID="spaces-catalog-scroll"
           smoothWheel
           ref={node => {

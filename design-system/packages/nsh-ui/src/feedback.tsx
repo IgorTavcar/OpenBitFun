@@ -7,6 +7,7 @@ import { Button, IconButton } from "./controls";
 import { Spinner } from "./spinner";
 import { overlayFrameStyle } from "./surfaces";
 import { ToastSurface } from "./toastSurface";
+import { desktopWheelLineHeight } from "./motion";
 
 export { ToastSurface } from "./toastSurface";
 
@@ -168,7 +169,7 @@ export function DialogBody(props: { children?: JSX.Element; scroll?: boolean; st
   scrollbar?: ScrollProps["scrollbar"] }) {
   const frame = { flexShrink: 1, minHeight: 0 };
   return <If when={props.scroll !== false} else={<View style={[frame, props.contentStyle, props.style]}>{props.children}</View>}>
-    <Scroll smoothWheel scrollbar={props.scrollbar} style={[frame, props.style]} contentStyle={props.contentStyle}>{props.children}</Scroll>
+    <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel scrollbar={props.scrollbar} style={[frame, props.style]} contentStyle={props.contentStyle}>{props.children}</Scroll>
   </If>;
 }
 

@@ -7,6 +7,7 @@ import { useSessionReviewRecords, type SessionReviewRecord } from "../sessionRev
 import { space, textStyle } from "../theme";
 import { ActionCard } from "./ActionCard";
 import { Button, InlineBanner } from "./primitives";
+import { desktopWheelLineHeight } from "./motion";
 
 function reviewTargetLabel(record: SessionReviewRecord): string {
   switch (record.target.kind) {
@@ -47,6 +48,7 @@ export function SessionReviewRecords(props: {
             actionLabel={tr("common.retry")} onAction={records.reload} />
         </If>
         <Scroll
+          wheelLineHeight={desktopWheelLineHeight()}
           scrollable={expanded()}
           scrollbar={expanded()}
           style={{ maxHeight: expanded() ? 260 : undefined, minHeight: 0, flexShrink: 1 }}

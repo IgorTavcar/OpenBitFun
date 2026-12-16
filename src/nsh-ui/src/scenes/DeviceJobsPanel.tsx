@@ -64,7 +64,7 @@ import { compactLayout, layout, palette, radii, space, textStyle, touchSlop } fr
 import { StateMark, stateColor, stateWord, type MarkState } from "../ui/fleet";
 import { Icon } from "../ui/icons";
 import { createMarkdownCodeActions, createMarkdownStyles } from "../ui/markdown";
-import { MOTION_DURATION, pressTransition, tactileActiveStyle } from "../ui/motion";
+import { MOTION_DURATION, pressTransition, tactileActiveStyle, desktopWheelLineHeight } from "../ui/motion";
 import { FloatingNotice, ModalDialog, SelectDropdown, type DropdownMenuItem } from "../ui/overlays";
 import { Button, ConfigRow, InlineBanner, InputBox, SegmentedTabs, ToggleSwitch, focusRingStyle } from "../ui/primitives";
 import { InsetGroup, InsetRow, MoreMenu, StudioEmpty } from "../ui/studio";
@@ -359,7 +359,7 @@ function JobForm() {
       </ConfigRow>
       <View style={{ gap: space.chip }}>
         <FieldLabel text={tr("devices.approvalPolicy")} />
-        <Scroll smoothWheel horizontal scrollbar={false} style={{ width: "100%", minWidth: 0 }}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal scrollbar={false} style={{ width: "100%", minWidth: 0 }}>
           <SegmentedTabs
             size="sm"
             value={dispatchApprovalPolicy()}
@@ -582,7 +582,7 @@ function JobLog() {
         }}
       >
         <If when={phone()} else={
-          <Scroll smoothWheel style={{ maxHeight: 320, minHeight: 0 }}>
+          <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ maxHeight: 320, minHeight: 0 }}>
             <ObservedEvents />
           </Scroll>
         }>

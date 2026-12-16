@@ -11,7 +11,7 @@ import {
 import { componentAppearance, palette, space } from "../theme";
 import { workbenchTabs as tabs, type WorkbenchTarget } from "../workbenchTabStore";
 import { Icon, type IconName } from "./icons";
-import { motionReduced } from "./motion";
+import { motionReduced, desktopWheelLineHeight } from "./motion";
 import { ContextMenuOverlay, type DropdownMenuItem } from "./overlays";
 import { IconButton } from "./primitives";
 import {
@@ -355,7 +355,7 @@ export function WorkbenchTabs(props: { onNewSession?: () => void } = {}) {
       }}
     >
       {scrollButton("left")}
-      <Scroll testID="workbench-tab-scroll" horizontal smoothWheel scrollbar={false}
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} testID="workbench-tab-scroll" horizontal smoothWheel scrollbar={false}
         scrollEventThrottle={16}
         ref={node => { scrollRef.set(node); }}
         onLayout={event => {

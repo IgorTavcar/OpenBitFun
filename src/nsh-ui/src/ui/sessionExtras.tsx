@@ -92,7 +92,7 @@ import {
   textSize,
   textStyle,
 } from "../theme";
-import { BrandSpinner, MOTION_DURATION, paintTransition, pressTransition, tactileActiveStyle } from "./motion";
+import { BrandSpinner, MOTION_DURATION, paintTransition, pressTransition, tactileActiveStyle, desktopWheelLineHeight } from "./motion";
 import {
   FloatingNotice,
   DropdownMenu,
@@ -710,6 +710,7 @@ function BackgroundCommandsDialog(): JSX.Element {
               <Text style={textStyle("caption", { color: palette().textMuted })}>{backgroundStatusWord(command())}</Text>
             </View>
             <Scroll
+              wheelLineHeight={desktopWheelLineHeight()}
               smoothWheel
               style={{
                 flex: 1,

@@ -11,7 +11,7 @@ import { layout, palette, radii, space, textStyle } from "../theme";
 import { DeviceSidebarTree } from "../ui/deviceSidebar";
 import { SpaceShortcuts } from "../ui/SpaceShortcuts";
 import { Icon } from "../ui/icons";
-import { MOTION_DURATION, pressTransition, tactileActiveStyle } from "../ui/motion";
+import { MOTION_DURATION, pressTransition, tactileActiveStyle, desktopWheelLineHeight } from "../ui/motion";
 import { focusRingStyle } from "../ui/primitives";
 
 /** A search field look-alike that opens the global search (sessions, files, commands). */
@@ -49,6 +49,7 @@ function SearchEntry(): JSX.Element {
 export function SessionListScene(): JSX.Element {
   return (
     <Scroll
+      wheelLineHeight={desktopWheelLineHeight()}
       smoothWheel
       accessibilityLabel="session-list-scene"
       scrollbar={true}

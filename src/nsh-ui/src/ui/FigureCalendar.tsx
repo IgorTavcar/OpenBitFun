@@ -11,6 +11,7 @@ import { figurePaint } from "./figurePaint";
 import type { FigureWidget } from "./figurePreviewDocument";
 import { SelectDropdown } from "./overlays";
 import { focusRingStyle, IconButton } from "./primitives";
+import { desktopWheelLineHeight } from "./motion";
 
 type CalendarData = FigureWidget<"calendar">["data"];
 type FigureEvent = CalendarData["events"][number];
@@ -85,7 +86,7 @@ export function FigureCalendar(props: { figure: FigureWidget<"calendar">; showCa
 
   return (
     <DesignSystemProvider appearance={componentAppearance()}>
-    <Scroll testID="native-figure-calendar" smoothWheel scrollbar={true}
+    <Scroll wheelLineHeight={desktopWheelLineHeight()} testID="native-figure-calendar" smoothWheel scrollbar={true}
       style={{ flex: 1, minHeight: 0, alignSelf: "stretch", borderRadius: radii.md, backgroundColor: figurePaint().canvas }}
       contentStyle={{ gap: space.md, padding: space.sm }}>
       <If when={props.showCaption}>

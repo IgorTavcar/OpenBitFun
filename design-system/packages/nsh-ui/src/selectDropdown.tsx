@@ -12,6 +12,7 @@ import { ListboxEmpty, ListboxGroup, ListboxOption, MenuSeparator } from "./menu
 import {
   MOTION_DURATION, MOTION_LINEAR, SlidingRowHighlight, createRowMetrics,
   motionReduced, paintTransition, popoverOrigin, popupMenuTransform, pressTransition, tactileActiveStyle,
+  desktopWheelLineHeight,
 } from "./motion";
 import { registerEscapeDismiss } from "./overlayStack";
 import { bindPickerNavigation } from "./pickerNavigation";
@@ -344,7 +345,7 @@ function SelectPopoverSurface<T extends string>(props: Pick<SelectDropdownProps<
         </View>
       </If>
       <If when={virtual()} else={
-        <Scroll ref={props.listRef} role="listbox" smoothWheel scrollbar
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} ref={props.listRef} role="listbox" smoothWheel scrollbar
           style={{ flexShrink: 1, minHeight: 0, maxHeight: listMaxHeight() }}>
           <View style={{ position: "relative", gap: menuSize("rowGap") }}>
             <SlidingRowHighlight
@@ -362,7 +363,7 @@ function SelectPopoverSurface<T extends string>(props: Pick<SelectDropdownProps<
           </View>
         </Scroll>
       }>
-        <List<SelectDropdownOption<T>> role="listbox" smoothWheel scrollbar
+        <List<SelectDropdownOption<T>> wheelLineHeight={desktopWheelLineHeight()} role="listbox" smoothWheel scrollbar
           ref={node => { list = node; props.listRef(node); }}
           each={props.options} keyExtractor={opt => opt.value}
           initialScrollIndex={initialIndex()}

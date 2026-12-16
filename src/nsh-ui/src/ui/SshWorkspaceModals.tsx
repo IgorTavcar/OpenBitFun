@@ -225,6 +225,7 @@ import {
   paintTransition,
   pressTransition,
   tactileActiveStyle,
+  desktopWheelLineHeight,
 } from "./motion";
 import {
   FloatingNotice,
@@ -1217,7 +1218,7 @@ function SshConnectionModal() {
 
       {/* Target type selector — clean underline tabs, zero heavy box */}
       <If when={!sshFixedSource() && !sshEditOnly()}>
-        <Scroll smoothWheel horizontal scrollbar={false} style={{ width: "100%", minWidth: 0 }}>
+        <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel horizontal scrollbar={false} style={{ width: "100%", minWidth: 0 }}>
           <UnderlineTabs
             size="sm"
             scrollable={compactLayout()}
@@ -2853,6 +2854,7 @@ function RemoteFileBrowserModal() {
           when={browserLoading()}
           else={
             <Scroll
+              wheelLineHeight={desktopWheelLineHeight()}
               smoothWheel
               style={{ flex: 1, minHeight: 0 }}
               scrollbar={true}
@@ -3121,7 +3123,7 @@ function PortForwardModal() {
           </If>
 
           <If when={listeningPorts().length > 0}>
-            <Scroll smoothWheel style={{ maxHeight: 164, minHeight: 0 }} scrollbar={true}>
+            <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ maxHeight: 164, minHeight: 0 }} scrollbar={true}>
               <View>
                 <Each of={listeningPorts()} key={p => `${p.port}-${p.bindAddress}`}>
                   {(port, idx) => {

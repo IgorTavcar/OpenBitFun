@@ -43,7 +43,7 @@ import { createNormalSessionChatHooks } from "./miniAppChatBridge";
 import { openLibrary } from "./state";
 import { spacesView } from "./miniAppMarketStore";
 import { Icon, type IconName } from "./ui/icons";
-import { Spinner } from "./ui/motion";
+import { Spinner, desktopWheelLineHeight } from "./ui/motion";
 import { ModalDialog } from "./ui/overlays";
 import { Button, IconButton, TextField } from "./ui/primitives";
 import type { FileDialogOptions } from "./windowShell";
@@ -711,7 +711,7 @@ function MiniAppWindowView(props: {
                 onPress={() => chatState.update(prev => ({ ...prev, open: false }))}
               />
             </View>
-            <Scroll style={{ flex: 1, minHeight: 0 }}>
+            <Scroll wheelLineHeight={desktopWheelLineHeight()} style={{ flex: 1, minHeight: 0 }}>
               <View style={{ gap: space.sm }}>
                 <If when={chatState().turns.length === 0}>
                   <View style={{ gap: space.xs, paddingVertical: space.md }}>

@@ -25,7 +25,7 @@ import {
   type Palette,
   type TextRole,
 } from "../src/theme";
-import { paintTransition, pressTransition, wheelDeltaPoints } from "../src/ui/motion";
+import { desktopWheelLineHeight, paintTransition, pressTransition, wheelDeltaPoints } from "../src/ui/motion";
 import { DEFAULT_TOAST_DURATION_MS } from "../src/ui/overlays";
 
 function channel(value: number): number {
@@ -152,10 +152,13 @@ test("spacing, radii and control heights are on their scales", () => {
 });
 
 test("forwarded wheel input preserves fractional points and reversals", () => {
+  expect(desktopWheelLineHeight("macos")).toBe(40);
+  expect(desktopWheelLineHeight("windows")).toBe(33);
+  expect(desktopWheelLineHeight("linux")).toBe(53);
   const delta = { x: 0, y: -2.25 };
   expect(wheelDeltaPoints({ delta, deltaMode: "points" })).toBe(-2.25);
   const line = wheelDeltaPoints({ delta: { x: 0, y: 1 }, deltaMode: "lines" });
-  expect(line).toBeGreaterThan(0);
+  expect(line).toBe(desktopWheelLineHeight());
   expect(wheelDeltaPoints({ delta, deltaMode: "lines" })).toBe(-2.25 * line);
 });
 

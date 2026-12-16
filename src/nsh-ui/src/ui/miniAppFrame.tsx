@@ -68,7 +68,7 @@ import { ResourceList, ResourceRow } from "./ResourceList";
 import { SpaceIcon, spaceIconName } from "./SpaceIcon";
 import { DeviceBadge, StateMark, deviceException } from "./fleet";
 import { Icon } from "./icons";
-import { pressTransition, Spinner, tactileActiveStyle } from "./motion";
+import { pressTransition, Spinner, tactileActiveStyle, desktopWheelLineHeight } from "./motion";
 import { FloatingNotice, ModalDialog, pushToast, type DropdownMenuItem } from "./overlays";
 import { Button, focusRingStyle, IconButton, InlineBanner } from "./primitives";
 import { MoreMenu, InsetGroup, studioCompact } from "./studio";
@@ -977,7 +977,7 @@ export function MiniAppAuxPane() {
       <If
         when={openSpace() && spaceSession() && spaceHostMode() === "aux" ? { current: openSpace()!, session: spaceSession()! } : null}
         else={
-          <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }}>
+          <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }}>
             <View style={{ width: "100%", maxWidth: layout.pageWidth + space.xxl * 2, alignSelf: "center",
               padding: compactLayout() ? layout.phoneGutter : space.xxl, gap: space.lg }}>
               <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center",

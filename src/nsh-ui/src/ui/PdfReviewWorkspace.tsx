@@ -15,6 +15,7 @@ import { FloatingNotice, DropdownMenu, ModalDialog, pushToast } from "./overlays
 import { Button, IconButton, InlineConfirmBar, InputBox, SegmentedTabs } from "./primitives";
 import { Toolbar } from "./Toolbar";
 import { createSceneWidth } from "./workbenchLayout";
+import { desktopWheelLineHeight } from "./motion";
 
 const toolKeys = { select: "pdfReview.select", note: "pdfReview.note", highlight: "pdfReview.highlight", ink: "pdfReview.ink" } as const;
 const tools = Object.keys(toolKeys) as PdfReviewTool[];
@@ -281,7 +282,7 @@ export function PdfReviewWorkspace(props: { path: string; name: string; base64: 
         <View style={{ width: sideBySide() ? 264 : "100%", maxHeight: sideBySide() ? undefined : 236,
           minHeight: 0, flexShrink: 0, backgroundColor: palette().panelRaised,
           borderLeftWidth: sideBySide() ? 1 : 0, borderTopWidth: sideBySide() ? 0 : 1, borderColor: palette().borderSubtle }}>
-          <Scroll style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}>
+          <Scroll wheelLineHeight={desktopWheelLineHeight()} style={{ flexGrow: 1, flexShrink: 1, minHeight: 0 }}>
             <View style={{ padding: space.sm, gap: space.sm }}>
               <If when={!data().annotations.length}>
                 <Text style={textStyle("caption", { color: palette().textMuted })}>

@@ -13,7 +13,7 @@ import { tr } from "../i18n";
 import { skillsTab } from "../skillsCatalogStore";
 import { deviceContext, navigateScene } from "../state";
 import { componentAppearance, layout, palette, space, textStyle, uiFontScale } from "../theme";
-import { paintTransition } from "../ui/motion";
+import { paintTransition, desktopWheelLineHeight } from "../ui/motion";
 import { FloatingNotice } from "../ui/overlays";
 import { Button } from "../ui/primitives";
 import { CaptionDragStrip } from "../ui/titleBar";
@@ -126,7 +126,7 @@ export function OverviewScene() {
   return <UiTheme.Provider value={componentAppearance()}>
     <View testID="personal-overview" style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
       <CaptionDragStrip />
-      <Scroll smoothWheel style={{ flex: 1, minHeight: 0 }}>
+      <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }}>
         <View testID="overview-content" style={{ width: "100%", maxWidth: (layout.conversationWidth + space.x3l * 2) * 3 / 4,
           alignSelf: "center", paddingHorizontal: space.x3l, paddingVertical: space.xxl, gap: space.xxl }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>

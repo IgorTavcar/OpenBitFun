@@ -35,7 +35,7 @@ import {
   textSize,
 } from "../theme";
 import { Icon } from "./icons";
-import { MOTION_DURATION, paintTransition, pressTransition, tactileActiveStyle } from "./motion";
+import { MOTION_DURATION, paintTransition, pressTransition, tactileActiveStyle, desktopWheelLineHeight } from "./motion";
 import { listRowHoverBg, popoverWidth, registerEscapeDismiss } from "./overlays";
 import { focusRingStyle, SearchField } from "./primitives";
 import {
@@ -873,6 +873,7 @@ function TurnJumpGroupPopover(props: {
               when={displayedItems().length > GROUP_VIRTUALIZE_THRESHOLD}
               else={
                 <Scroll
+                  wheelLineHeight={desktopWheelLineHeight()}
                   smoothWheel
                   style={{
                     flexShrink: 1,
@@ -890,6 +891,7 @@ function TurnJumpGroupPopover(props: {
               }
             >
               <List<TurnGroupListItem>
+                wheelLineHeight={desktopWheelLineHeight()}
                 ref={el => {
                   listRef = el;
                 }}
