@@ -802,7 +802,7 @@ mod tests {
     #[test]
     fn fleet_verbs_are_answered_by_the_fleet_layer_not_the_relay_bridge() {
         let entry: Vec<&str> = fleet_entry_commands().collect();
-        assert_eq!(entry.len(), 16, "{entry:?}");
+        assert_eq!(entry.len(), 18, "{entry:?}");
         for id in entry {
             let op = operation(id).unwrap();
             // Registered backend commands of the desktop host.
@@ -828,6 +828,8 @@ mod tests {
         }
         assert!(!controller_local_commands().any(|id| id.starts_with("fleet_")));
         for owner_verb in [
+            "fleet_apply_update",
+            "fleet_check_update",
             "fleet_digest",
             "fleet_replay",
             "fleet_blob_get",
