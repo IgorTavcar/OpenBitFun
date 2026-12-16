@@ -31,7 +31,8 @@ use crate::agentic::execution::conditional_instructions::{
 };
 use crate::agentic::execution::types::FinishReason;
 use crate::agentic::image_analysis::image_processing::{
-    process_image_contexts_in_workspace, ImageInputRequirement,
+    process_image_contexts_in_workspace, resolve_vision_model_from_global_config,
+    ImageInputRequirement,
 };
 use crate::agentic::image_analysis::{
     build_multimodal_message_with_images, ImageContextData, ImageLimits,
@@ -2012,19 +2013,31 @@ impl ExecutionEngine {
         analysis_tool_available: bool,
     ) -> ImageInputRequirement {
         let fresh = &messages[Self::fresh_image_start(messages, current_turn_start)..];
-        if !fresh.iter().any(Self::message_bears_images) {
-            return ImageInputRequirement::None;
+        let mut requirement = ImageInputRequirement::None;
+        for message in fresh.iter().filter(|msg| Self::message_bears_images(msg)) {
+            if let MessageContent::ToolResult {
+                tool_name,
+                effective_tool_name,
+                ..
+            } = &message.content
+            {
+                // Ordinary tool snapshots supplement a usable text result. Keep live
+                // control observations native and never delegate view_image to itself.
+                if matches!(
+                    effective_tool_name.as_deref().unwrap_or(tool_name),
+                    "ComputerUse" | "view_image"
+                ) {
+                    return ImageInputRequirement::Native;
+                }
+                continue;
+            }
+            // User attachments and steering images still require a working route.
+            if !analysis_tool_available {
+                return ImageInputRequirement::Native;
+            }
+            requirement = ImageInputRequirement::NativeOrAnalysisTool;
         }
-        if !analysis_tool_available
-            || fresh.iter().any(|message| {
-                matches!(message.content, MessageContent::ToolResult { .. })
-                    && Self::message_bears_images(message)
-            })
-        {
-            ImageInputRequirement::Native
-        } else {
-            ImageInputRequirement::NativeOrAnalysisTool
-        }
+        requirement
     }
 
     fn image_turn_start(messages: &[Message], current_turn_id: &str) -> usize {
@@ -2367,6 +2380,15 @@ impl ExecutionEngine {
                             // A saved window capture is historical evidence. Reloading it
                             // through a vision model cannot refresh live input targets.
                             "[Earlier window pixels omitted. For authorized live control, if ComputerUse is available, observe the target again with get_app_state or describe_screen and use current AX/OCR facts. Never infer click coordinates from an old screenshot or replay a submitted action.]".to_string()
+                        } else if !attach_images
+                            && !view_image_reply
+                            && Self::message_bears_images(msg)
+                        {
+                            Self::tool_image_note(
+                                references,
+                                view_image_unavailable,
+                                &image_context,
+                            )
                         } else {
                             let paths: Vec<&str> = if let Some(source) = view_source {
                                 vec![source]
@@ -2420,6 +2442,36 @@ impl ExecutionEngine {
         }
 
         Ok(result)
+    }
+
+    fn tool_image_note(
+        references: &[String],
+        view_image_unavailable: bool,
+        context: &ToolUseContext,
+    ) -> String {
+        let mut note =
+            String::from("[Tool image omitted. The primary model cannot inspect pixels directly.");
+        if view_image_unavailable {
+            note.push_str(" Image analysis is unavailable. Use the tool's text or structured data and report any visual checks you could not perform.]");
+            return note;
+        }
+        let mut paths = references
+            .iter()
+            .filter(|path| {
+                crate::agentic::image_analysis::attachments::is_saved_image(path, context)
+            })
+            .peekable();
+        if paths.peek().is_none() {
+            note.push_str(" No saved snapshot is available. Use the tool's text or structured data and report any visual checks you could not perform.]");
+            return note;
+        }
+        note.push_str(" For visual checks, call view_image with the exact saved path and a prompt describing what to inspect:");
+        for path in paths {
+            note.push('\n');
+            note.push_str(path);
+        }
+        note.push(']');
+        note
     }
 
     fn historical_image_note(
@@ -4709,16 +4761,22 @@ impl ExecutionEngine {
                     &model_fingerprint,
                     selected_pool.is_some(),
                 );
-                let view_image_unavailable = primary_supports_image_understanding
-                    && (!enable_tools
-                        || context
-                            .runtime_tool_restrictions
-                            .denied_tool_names
-                            .contains("view_image")
-                        || !available_tools
+                // A visible view_image tool alone does not guarantee a configured
+                // delegate. Only look it up when projecting saved tool snapshots.
+                let view_image_unavailable = !enable_tools
+                    || context
+                        .runtime_tool_restrictions
+                        .denied_tool_names
+                        .contains("view_image")
+                    || !available_tools
+                        .iter()
+                        .chain(&deferred_tools)
+                        .any(|name| name == "view_image")
+                    || (!primary_supports_image_understanding
+                        && request_messages
                             .iter()
-                            .chain(&deferred_tools)
-                            .any(|name| name == "view_image"));
+                            .any(|msg| !msg.metadata.tool_image_references.is_empty())
+                        && resolve_vision_model_from_global_config().await.is_err());
                 let mut image_context = ToolUseContext::for_tool_listing(
                     context.workspace.clone(),
                     context.workspace_services.clone(),
@@ -6237,6 +6295,99 @@ mod tests {
         assert_eq!(
             ExecutionEngine::image_input_requirement(&[hidden], 0, true),
             Requirement::None
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_image_preview_preserves_whiteboard_data_and_offers_only_usable_snapshots() {
+        use super::ImageInputRequirement as Requirement;
+        use crate::agentic::image_analysis::attachments;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = crate::agentic::tools::ToolUseContext::for_tool_listing(
+            Some(WorkspaceBinding::new(None, dir.path().to_owned())),
+            None,
+        );
+        context.session_id = Some("board-session".into());
+        context
+            .custom_data
+            .insert("__openbitfun_test_runtime_root".into(), json!(dir.path()));
+        let pixels = attachments::test_image().data_url.unwrap();
+        let frame = crate::util::types::ToolImageAttachment {
+            mime_type: "image/png".into(),
+            data_base64: pixels.split_once(',').unwrap().1.to_owned(),
+        };
+        let mut message = Message::tool_result(ToolResult {
+            tool_id: "draw".into(),
+            tool_name: "CallDeferredTool".into(),
+            effective_tool_name: Some("create_diagram".into()),
+            result: json!({"status": "pending_review", "diagramId": "board-1"}),
+            result_for_assistant: None,
+            is_error: false,
+            duration_ms: None,
+            image_attachments: Some(vec![frame.clone()]),
+        })
+        .with_turn_id("turn".into());
+        let references = attachments::tool_image_references(std::slice::from_ref(&frame), &context)
+            .await
+            .unwrap();
+        message.metadata.tool_image_references = references.clone();
+        for available in [false, true] {
+            let messages = std::slice::from_ref(&message);
+            assert_eq!(
+                ExecutionEngine::image_input_requirement(messages, 0, available),
+                Requirement::None
+            );
+            let outgoing = ExecutionEngine::build_ai_message_prefix_for_send(
+                messages,
+                "openai",
+                context.clone(),
+                "turn",
+                0,
+                false,
+                !available,
+                &[],
+            )
+            .await
+            .unwrap();
+            let text = outgoing[0].content.as_deref().unwrap();
+            assert!(
+                text.contains("pending_review") && text.contains("board-1"),
+                "{text}"
+            );
+            assert!(outgoing[0].tool_image_attachments.is_none());
+            assert_eq!(text.contains("view_image"), available, "{text}");
+            assert_eq!(text.contains(&references[0]), available, "{text}");
+            assert_eq!(
+                text.contains("Image analysis is unavailable"),
+                !available,
+                "{text}"
+            );
+            assert!(!text.contains(&frame.data_base64));
+        }
+        let native = ExecutionEngine::build_ai_message_prefix_for_send(
+            std::slice::from_ref(&message),
+            "openai",
+            context.clone(),
+            "turn",
+            0,
+            true,
+            false,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            native[0].tool_image_attachments.as_ref().unwrap()[0].data_base64,
+            frame.data_base64
+        );
+        assert!(!native[0].content.as_deref().unwrap().contains("omitted"));
+        assert!(
+            ExecutionEngine::tool_image_note(&[], false, &context).contains("No saved snapshot")
+        );
+        assert!(
+            !ExecutionEngine::tool_image_note(&["C:/other/board.png".into()], false, &context)
+                .contains("view_image")
         );
     }
 
@@ -8106,6 +8257,10 @@ mod tests {
         let start = ExecutionEngine::image_turn_start(&messages, "active");
         assert_eq!(
             ExecutionEngine::image_input_requirement(&messages, start, true),
+            ImageInputRequirement::NativeOrAnalysisTool
+        );
+        assert_eq!(
+            ExecutionEngine::image_input_requirement(&messages, start, false),
             ImageInputRequirement::Native
         );
         let outgoing = ExecutionEngine::build_ai_messages_for_send(
