@@ -140,6 +140,37 @@ unblurred image draws to Direct2D's aliased clip grid (`ceil(edge - 0.5)`) with
 `D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR`. This patch can be dropped once
 upstream fixes Windows dynamic DPI image/SVG rescaling and 1:1 icon snapping.
 
+### Windows DirectWrite UTS #51 emoji presentation & span font collection (`windows.patch`)
+
+Upstream `nsh-platform-windows` `0.10.0` delegates emoji font selection entirely
+to DirectWrite's `IDWriteFontFallback`, which only runs when a span's primary
+font lacks a code point. Because bundled `Sarasa UI SC` (and standard Windows
+Latin/UI fonts) include ASCII digits/symbols (`0`–`9`, `#`, `*`) as well as
+monochrome glyphs for dozens of BMP/SMP emoji characters (`⚠`, `❤`, `☀`, `⚽`,
+etc.), DirectWrite:
+
+1. Splits keycap sequences (`1️⃣`, `2️⃣`, `#️⃣`, `*️⃣`) and ZWJ emoji (`❤️‍🔥`,
+   `❤️‍🩹`) across two fonts — leaving the base digit/symbol in `Sarasa UI SC`
+   and falling back `U+20E3` alone to a hollow combining box (`Segoe UI` /
+   `Segoe UI Symbol`), preventing `Segoe UI Emoji`'s OpenType GSUB ligatures
+   from firing.
+2. Ignores `U+FE0F` (VS16) and Unicode `Emoji_Presentation=Yes` for code points
+   covered by `Sarasa UI SC`, `Arial`, or `Segoe UI Symbol` (hijacking them into
+   monochrome glyphs), and fails to map newer Unicode 16/17 emoji supported by
+   `Segoe UI Emoji` when Windows' built-in system fallback table lags behind.
+3. Calls `SetFontCollection(custom, r)` in `DWriteTextEngine::build` only when
+   `face.custom` is true, leaving non-custom (system) inline spans inside a
+   custom-font paragraph looking up their family in the custom collection.
+
+`windows.patch` adds UTS #51 emoji-presentation run segmentation
+(`apply_emoji_presentation_runs`) for both `DWriteTextEngine::build` and
+`canvas::make_layout` — routing keycap, VS16, default `Emoji_Presentation`,
+skin-tone modifier, regional-indicator, tag, and ZWJ sequences to the stack's
+first color font or `Segoe UI Emoji` while preserving plain text and `U+FE0E`
+(VS15) text presentation — and resets `SetFontCollection` explicitly for both
+custom and system inline spans. This patch can be dropped once upstream adds
+Windows DirectWrite emoji segmentation and resets span font collections.
+
 ### macOS `ShaderEffect` / `Shader` / `GpuView` leaf-boxing fix (`macos.patch`)
 
 Upstream NSH `v0.10.0` (#5174) boxes default-prop plain `View` nodes as

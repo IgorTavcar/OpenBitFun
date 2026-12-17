@@ -67,7 +67,7 @@ index bafee24..208c063 100644
  }
  
 diff --git a/src/canvas.rs b/src/canvas.rs
-index c89ca95..0afe0e5 100644
+index c89ca95..e8ba50b 100644
 --- a/src/canvas.rs
 +++ b/src/canvas.rs
 @@ -144,6 +144,10 @@ pub(crate) struct CanvasState {
@@ -191,7 +191,26 @@ index c89ca95..0afe0e5 100644
  }
  
  /// Animated value slots changed (`(slot, value)`, every bound slot on each
-@@ -4529,4 +4588,100 @@ mod tests {
+@@ -3076,6 +3135,18 @@ fn make_layout(
+         }
+         format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+         let layout = factory.CreateTextLayout(&wide, &format, f32::MAX / 4.0, f32::MAX / 4.0)?;
++        if let Some((emoji_name, emoji_collection)) = &family.emoji_fallback {
++            crate::text::apply_emoji_presentation_runs(
++                &layout,
++                &wide,
++                DWRITE_TEXT_RANGE {
++                    startPosition: 0,
++                    length: wide.len() as u32,
++                },
++                emoji_name,
++                emoji_collection.as_ref(),
++            );
++        }
+         // `fontVariantNumeric` (tabular figures in charts...).
+         if font.variant.0 != 0 {
+             let typography = factory.CreateTypography()?;
+@@ -4529,4 +4600,100 @@ mod tests {
          assert!(destructive(Composite::Copy) && destructive(Composite::SourceIn));
          assert!(!destructive(Composite::DestinationOut) && !destructive(Composite::Multiply));
      }
@@ -1342,10 +1361,692 @@ index 47f1b4a..a4c77ff 100644
      /// it sent meanwhile, so the frame `WM_SIZE` draws shows the window at its
      /// new size rather than growing around stale content. The one place the
 diff --git a/src/text.rs b/src/text.rs
-index 571783f..ee0597d 100644
+index 571783f..231db5b 100644
 --- a/src/text.rs
 +++ b/src/text.rs
-@@ -3242,9 +3242,9 @@ fn font_smoothing_enabled() -> bool {
+@@ -76,7 +76,7 @@ use windows::{
+                 DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                 DWRITE_TRIMMING_GRANULARITY_NONE, DWRITE_UNDERLINE, DWRITE_UNICODE_RANGE,
+                 DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
+-                IDWriteFactory2, IDWriteFactory5, IDWriteFont, IDWriteFontCollection,
++                IDWriteFactory2, IDWriteFactory5, IDWriteFont, IDWriteFont2, IDWriteFontCollection,
+                 IDWriteFontCollection1, IDWriteFontFace, IDWriteFontFace2, IDWriteFontFallback,
+                 IDWriteFontFile, IDWriteInMemoryFontFileLoader, IDWriteInlineObject,
+                 IDWriteInlineObject_Impl, IDWritePixelSnapping_Impl, IDWriteRenderingParams,
+@@ -399,19 +399,28 @@ fn find_matching_font(
+     }
+ }
+ 
+-/// The metrics of the font of `collection` named `name` nearest to
+-/// `weight` and `italic`, if the collection has the family.
++/// Whether `font` carries color glyph tables (`COLR`/`CPAL`, `SVG`, etc.).
++fn is_color_font(font: &IDWriteFont) -> bool {
++    // SAFETY: COM call on a live font.
++    unsafe {
++        font.cast::<IDWriteFont2>()
++            .is_ok_and(|f| f.IsColorFont().as_bool())
++    }
++}
++
++/// The metrics and color-font flag of the font of `collection` named `name`
++/// nearest to `weight` and `italic`, if the collection has the family.
+ fn find_font(
+     collection: &IDWriteFontCollection,
+     name: &str,
+     weight: u16,
+     italic: bool,
+-) -> Option<Metrics> {
++) -> Option<(Metrics, bool)> {
+     let font = find_matching_font(collection, name, weight, italic)?;
+     let mut m = DWRITE_FONT_METRICS::default();
+     // SAFETY: COM call on a live font with a local out value.
+     unsafe { font.GetMetrics(&mut m) };
+-    Some(Metrics::of(&m))
++    Some((Metrics::of(&m), is_color_font(&font)))
+ }
+ 
+ /// The Win32/GDI family name (Name ID 1) of `font`, if present: GDI
+@@ -469,6 +478,440 @@ pub(crate) struct ResolvedFamily {
+     /// Any remaining installed/registered families in the stack as DirectWrite
+     /// fallback (`None`: the system's alone).
+     pub(crate) fallback: Option<IDWriteFontFallback>,
++    /// Color emoji family (and its DirectWrite font collection) to route
++    /// UTS #51 emoji presentation sequences to (`None` when the primary font
++    /// is already a color font or no color emoji font is installed).
++    pub(crate) emoji_fallback: Option<(HSTRING, Option<IDWriteFontCollection>)>,
++}
++
++/// The Windows system color emoji family, when installed in `system`.
++const SYSTEM_EMOJI_FAMILY: &str = "Segoe UI Emoji";
++
++fn system_emoji_family(system: Option<&IDWriteFontCollection>) -> Option<HSTRING> {
++    let system = system?;
++    let font = find_matching_font(system, SYSTEM_EMOJI_FAMILY, 400, false)?;
++    is_color_font(&font).then(|| HSTRING::from(SYSTEM_EMOJI_FAMILY))
++}
++
++/// Unicode 18.0 `Emoji_Presentation=Yes` code point ranges (sorted, inclusive).
++const EMOJI_PRESENTATION_RANGES: &[(u32, u32)] = &[
++    (0x231A, 0x231B),
++    (0x23E9, 0x23EC),
++    (0x23F0, 0x23F0),
++    (0x23F3, 0x23F3),
++    (0x25FD, 0x25FE),
++    (0x2614, 0x2615),
++    (0x2648, 0x2653),
++    (0x267F, 0x267F),
++    (0x2693, 0x2693),
++    (0x26A1, 0x26A1),
++    (0x26AA, 0x26AB),
++    (0x26BD, 0x26BE),
++    (0x26C4, 0x26C5),
++    (0x26CE, 0x26CE),
++    (0x26D4, 0x26D4),
++    (0x26EA, 0x26EA),
++    (0x26F2, 0x26F3),
++    (0x26F5, 0x26F5),
++    (0x26FA, 0x26FA),
++    (0x26FD, 0x26FD),
++    (0x2705, 0x2705),
++    (0x270A, 0x270B),
++    (0x2728, 0x2728),
++    (0x274C, 0x274C),
++    (0x274E, 0x274E),
++    (0x2753, 0x2755),
++    (0x2757, 0x2757),
++    (0x2795, 0x2797),
++    (0x27B0, 0x27B0),
++    (0x27BF, 0x27BF),
++    (0x2B1B, 0x2B1C),
++    (0x2B50, 0x2B50),
++    (0x2B55, 0x2B55),
++    (0x1F004, 0x1F004),
++    (0x1F0CF, 0x1F0CF),
++    (0x1F18E, 0x1F18E),
++    (0x1F191, 0x1F19A),
++    (0x1F1E6, 0x1F1FF),
++    (0x1F201, 0x1F201),
++    (0x1F21A, 0x1F21A),
++    (0x1F22F, 0x1F22F),
++    (0x1F232, 0x1F236),
++    (0x1F238, 0x1F23A),
++    (0x1F250, 0x1F251),
++    (0x1F300, 0x1F320),
++    (0x1F32D, 0x1F335),
++    (0x1F337, 0x1F37C),
++    (0x1F37E, 0x1F393),
++    (0x1F3A0, 0x1F3CA),
++    (0x1F3CF, 0x1F3D3),
++    (0x1F3E0, 0x1F3F0),
++    (0x1F3F4, 0x1F3F4),
++    (0x1F3F8, 0x1F43E),
++    (0x1F440, 0x1F440),
++    (0x1F442, 0x1F4FC),
++    (0x1F4FF, 0x1F53D),
++    (0x1F54B, 0x1F54E),
++    (0x1F550, 0x1F567),
++    (0x1F57A, 0x1F57A),
++    (0x1F595, 0x1F596),
++    (0x1F5A4, 0x1F5A4),
++    (0x1F5FB, 0x1F64F),
++    (0x1F680, 0x1F6C5),
++    (0x1F6CC, 0x1F6CC),
++    (0x1F6D0, 0x1F6D2),
++    (0x1F6D5, 0x1F6D9),
++    (0x1F6DC, 0x1F6DF),
++    (0x1F6EB, 0x1F6EC),
++    (0x1F6F4, 0x1F6FC),
++    (0x1F7E0, 0x1F7EB),
++    (0x1F7F0, 0x1F7F0),
++    (0x1F90C, 0x1F93A),
++    (0x1F93C, 0x1F945),
++    (0x1F947, 0x1F9FF),
++    (0x1FA70, 0x1FA7C),
++    (0x1FA80, 0x1FAC6),
++    (0x1FAC8, 0x1FAC8),
++    (0x1FACC, 0x1FADD),
++    (0x1FADF, 0x1FAEB),
++    (0x1FAEF, 0x1FAFA),
++];
++
++/// Unicode 18.0 `Emoji=Yes` code point ranges excluding ASCII keycap bases
++/// (`#`, `*`, `0`..=`9`), which are handled specifically by the keycap rule
++/// (sorted, inclusive).
++const EMOJI_BASE_RANGES: &[(u32, u32)] = &[
++    (0x00A9, 0x00A9),
++    (0x00AE, 0x00AE),
++    (0x203C, 0x203C),
++    (0x2049, 0x2049),
++    (0x2122, 0x2122),
++    (0x2139, 0x2139),
++    (0x2194, 0x2199),
++    (0x21A9, 0x21AA),
++    (0x231A, 0x231B),
++    (0x2328, 0x2328),
++    (0x23CF, 0x23CF),
++    (0x23E9, 0x23F3),
++    (0x23F8, 0x23FA),
++    (0x24C2, 0x24C2),
++    (0x25AA, 0x25AB),
++    (0x25B6, 0x25B6),
++    (0x25C0, 0x25C0),
++    (0x25FB, 0x25FE),
++    (0x2600, 0x2604),
++    (0x260E, 0x260E),
++    (0x2611, 0x2611),
++    (0x2614, 0x2615),
++    (0x2618, 0x2618),
++    (0x261D, 0x261D),
++    (0x2620, 0x2620),
++    (0x2622, 0x2623),
++    (0x2626, 0x2626),
++    (0x262A, 0x262A),
++    (0x262E, 0x262F),
++    (0x2638, 0x263A),
++    (0x2640, 0x2640),
++    (0x2642, 0x2642),
++    (0x2648, 0x2653),
++    (0x265F, 0x2660),
++    (0x2663, 0x2663),
++    (0x2665, 0x2666),
++    (0x2668, 0x2668),
++    (0x267B, 0x267B),
++    (0x267E, 0x267F),
++    (0x2692, 0x2697),
++    (0x2699, 0x2699),
++    (0x269B, 0x269C),
++    (0x26A0, 0x26A1),
++    (0x26A7, 0x26A7),
++    (0x26AA, 0x26AB),
++    (0x26B0, 0x26B1),
++    (0x26BD, 0x26BE),
++    (0x26C4, 0x26C5),
++    (0x26C8, 0x26C8),
++    (0x26CE, 0x26CF),
++    (0x26D1, 0x26D1),
++    (0x26D3, 0x26D4),
++    (0x26E9, 0x26EA),
++    (0x26F0, 0x26F5),
++    (0x26F7, 0x26FA),
++    (0x26FD, 0x26FD),
++    (0x2702, 0x2702),
++    (0x2705, 0x2705),
++    (0x2708, 0x270D),
++    (0x270F, 0x270F),
++    (0x2712, 0x2712),
++    (0x2714, 0x2714),
++    (0x2716, 0x2716),
++    (0x271D, 0x271D),
++    (0x2721, 0x2721),
++    (0x2728, 0x2728),
++    (0x2733, 0x2734),
++    (0x2744, 0x2744),
++    (0x2747, 0x2747),
++    (0x274C, 0x274C),
++    (0x274E, 0x274E),
++    (0x2753, 0x2755),
++    (0x2757, 0x2757),
++    (0x2763, 0x2764),
++    (0x2795, 0x2797),
++    (0x27A1, 0x27A1),
++    (0x27B0, 0x27B0),
++    (0x27BF, 0x27BF),
++    (0x2934, 0x2935),
++    (0x2B05, 0x2B07),
++    (0x2B1B, 0x2B1C),
++    (0x2B50, 0x2B50),
++    (0x2B55, 0x2B55),
++    (0x3030, 0x3030),
++    (0x303D, 0x303D),
++    (0x3297, 0x3297),
++    (0x3299, 0x3299),
++    (0x1F004, 0x1F004),
++    (0x1F0CF, 0x1F0CF),
++    (0x1F170, 0x1F171),
++    (0x1F17E, 0x1F17F),
++    (0x1F18E, 0x1F18E),
++    (0x1F191, 0x1F19A),
++    (0x1F1E6, 0x1F1FF),
++    (0x1F201, 0x1F202),
++    (0x1F21A, 0x1F21A),
++    (0x1F22F, 0x1F22F),
++    (0x1F232, 0x1F23A),
++    (0x1F250, 0x1F251),
++    (0x1F300, 0x1F321),
++    (0x1F324, 0x1F393),
++    (0x1F396, 0x1F397),
++    (0x1F399, 0x1F39B),
++    (0x1F39E, 0x1F3F0),
++    (0x1F3F3, 0x1F3F5),
++    (0x1F3F7, 0x1F4FD),
++    (0x1F4FF, 0x1F53D),
++    (0x1F549, 0x1F54E),
++    (0x1F550, 0x1F567),
++    (0x1F56F, 0x1F570),
++    (0x1F573, 0x1F57A),
++    (0x1F587, 0x1F587),
++    (0x1F58A, 0x1F58D),
++    (0x1F590, 0x1F590),
++    (0x1F595, 0x1F596),
++    (0x1F5A4, 0x1F5A5),
++    (0x1F5A8, 0x1F5A8),
++    (0x1F5B1, 0x1F5B2),
++    (0x1F5BC, 0x1F5BC),
++    (0x1F5C2, 0x1F5C4),
++    (0x1F5D1, 0x1F5D3),
++    (0x1F5DC, 0x1F5DE),
++    (0x1F5E1, 0x1F5E1),
++    (0x1F5E3, 0x1F5E3),
++    (0x1F5E8, 0x1F5E8),
++    (0x1F5EF, 0x1F5EF),
++    (0x1F5F3, 0x1F5F3),
++    (0x1F5FA, 0x1F64F),
++    (0x1F680, 0x1F6C5),
++    (0x1F6CB, 0x1F6D2),
++    (0x1F6D5, 0x1F6D9),
++    (0x1F6DC, 0x1F6E5),
++    (0x1F6E9, 0x1F6E9),
++    (0x1F6EB, 0x1F6EC),
++    (0x1F6F0, 0x1F6F0),
++    (0x1F6F3, 0x1F6FC),
++    (0x1F7E0, 0x1F7EB),
++    (0x1F7F0, 0x1F7F0),
++    (0x1F90C, 0x1F93A),
++    (0x1F93C, 0x1F945),
++    (0x1F947, 0x1F9FF),
++    (0x1FA70, 0x1FA7C),
++    (0x1FA80, 0x1FAC6),
++    (0x1FAC8, 0x1FAC8),
++    (0x1FACC, 0x1FADD),
++    (0x1FADF, 0x1FAEB),
++    (0x1FAEF, 0x1FAFA),
++];
++
++fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
++    ranges
++        .binary_search_by(|&(lo, hi)| {
++            if cp < lo {
++                std::cmp::Ordering::Greater
++            } else if cp > hi {
++                std::cmp::Ordering::Less
++            } else {
++                std::cmp::Ordering::Equal
++            }
++        })
++        .is_ok()
++}
++
++fn next_utf16_cp(units: &[u16], i: usize) -> Option<(u32, usize)> {
++    let first = *units.get(i)?;
++    if (0xD800..=0xDBFF).contains(&first)
++        && let Some(&second) = units.get(i + 1)
++        && (0xDC00..=0xDFFF).contains(&second)
++    {
++        let cp = 0x10000 + ((u32::from(first) - 0xD800) << 10) + (u32::from(second) - 0xDC00);
++        return Some((cp, i + 2));
++    }
++    Some((u32::from(first), i + 1))
++}
++
++fn may_contain_emoji_presentation(units: &[u16]) -> bool {
++    units.iter().any(|&u| {
++        u == 0xFE0F
++            || u == 0x20E3
++            || (0x231A..=0x2B55).contains(&u)
++            || (0xD83C..=0xD83E).contains(&u)
++    })
++}
++
++/// Parses one UTS #51 emoji element at `i`, returning `(end, emoji_presentation)`.
++fn parse_emoji_element(units: &[u16], i: usize) -> Option<(usize, bool)> {
++    let (cp, j) = next_utf16_cp(units, i)?;
++    // Keycap sequences: `[0-9#*] U+FE0F? U+20E3` (not `U+FE0E U+20E3`).
++    if matches!(cp, 0x0023 | 0x002A | 0x0030..=0x0039) {
++        if let Some((next, k)) = next_utf16_cp(units, j) {
++            if next == 0x20E3 {
++                return Some((k, true));
++            }
++            if next == 0xFE0F
++                && let Some((0x20E3, m)) = next_utf16_cp(units, k)
++            {
++                return Some((m, true));
++            }
++        }
++        return None;
++    }
++    // Regional indicator flag pairs.
++    if (0x1F1E6..=0x1F1FF).contains(&cp) {
++        if let Some((next, k)) = next_utf16_cp(units, j)
++            && (0x1F1E6..=0x1F1FF).contains(&next)
++        {
++            return Some((k, true));
++        }
++        return Some((j, true));
++    }
++    // Emoji tag sequences (e.g. subdivision flags starting with U+1F3F4).
++    if cp == 0x1F3F4
++        && let Some((next, mut k)) = next_utf16_cp(units, j)
++        && (0xE0020..=0xE007E).contains(&next)
++    {
++        while let Some((tag, m)) = next_utf16_cp(units, k) {
++            if (0xE0020..=0xE007E).contains(&tag) {
++                k = m;
++            } else if tag == 0xE007F {
++                return Some((m, true));
++            } else {
++                break;
++            }
++        }
++        return Some((k, true));
++    }
++    if !in_ranges(cp, EMOJI_BASE_RANGES) {
++        return None;
++    }
++    let mut end = j;
++    let mut emoji_pres = in_ranges(cp, EMOJI_PRESENTATION_RANGES);
++    let mut force_text = false;
++    if let Some((next, k)) = next_utf16_cp(units, end) {
++        if next == 0xFE0F {
++            end = k;
++            emoji_pres = true;
++        } else if next == 0xFE0E {
++            end = k;
++            emoji_pres = false;
++            force_text = true;
++        }
++    }
++    if !force_text
++        && let Some((next, k)) = next_utf16_cp(units, end)
++        && (0x1F3FB..=0x1F3FF).contains(&next)
++    {
++        end = k;
++        emoji_pres = true;
++    }
++    Some((end, emoji_pres))
++}
++
++/// Calls `visit(start, len)` for each contiguous UTF-16 range inside `units`
++/// that has UTS #51 emoji presentation (keycaps, VS16 sequences, default
++/// `Emoji_Presentation` characters without VS15, skin-tone modifier sequences,
++/// regional indicator pairs, tag sequences, and ZWJ sequences).
++fn for_each_emoji_presentation_run(units: &[u16], mut visit: impl FnMut(u32, u32)) {
++    if !may_contain_emoji_presentation(units) {
++        return;
++    }
++    let mut i = 0usize;
++    let mut pending: Option<(usize, usize)> = None;
++    while i < units.len() {
++        let Some((mut seq_end, mut seq_pres)) = parse_emoji_element(units, i) else {
++            let Some((_, next)) = next_utf16_cp(units, i) else {
++                break;
++            };
++            if let Some((s, e)) = pending.take() {
++                visit(s as u32, (e - s) as u32);
++            }
++            i = next;
++            continue;
++        };
++        while let Some((0x200D, after_zwj)) = next_utf16_cp(units, seq_end) {
++            let Some((next_end, _)) = parse_emoji_element(units, after_zwj) else {
++                break;
++            };
++            seq_end = next_end;
++            seq_pres = true;
++        }
++        if seq_pres {
++            match pending {
++                Some((s, e)) if e == i => pending = Some((s, seq_end)),
++                Some((s, e)) => {
++                    visit(s as u32, (e - s) as u32);
++                    pending = Some((i, seq_end));
++                }
++                None => pending = Some((i, seq_end)),
++            }
++        } else if let Some((s, e)) = pending.take() {
++            visit(s as u32, (e - s) as u32);
++        }
++        i = seq_end;
++    }
++    if let Some((s, e)) = pending {
++        visit(s as u32, (e - s) as u32);
++    }
++}
++
++/// Routes UTS #51 emoji presentation sequences inside `range` of `text` to
++/// `emoji_family` (in `collection`).
++///
++/// DirectWrite's `IDWriteTextLayout` only invokes `IDWriteFontFallback` when
++/// the span's primary font lacks a code point, so primary fonts that include
++/// ASCII digits or monochrome symbols (`1` in `1️⃣`, `⚠` in `⚠️`, `❤` in `❤️`
++/// and `❤️‍🔥`, `⚽`, etc.) otherwise keep the base character, split keycap/ZWJ
++/// ligatures across two fonts, or hijack VS16/default-emoji code points into
++/// monochrome glyphs.
++pub(crate) fn apply_emoji_presentation_runs(
++    layout: &IDWriteTextLayout,
++    text: &[u16],
++    range: DWRITE_TEXT_RANGE,
++    emoji_family: &HSTRING,
++    collection: Option<&IDWriteFontCollection>,
++) {
++    let start = range.startPosition as usize;
++    let end = start.saturating_add(range.length as usize).min(text.len());
++    if start >= end {
++        return;
++    }
++    for_each_emoji_presentation_run(&text[start..end], |rel_start, len| {
++        let sub = DWRITE_TEXT_RANGE {
++            startPosition: range.startPosition + rel_start,
++            length: len,
++        };
++        // SAFETY: COM calls on a live layout with a range inside `text`.
++        unsafe {
++            let _ = layout.SetFontFamilyName(emoji_family, sub);
++            let _ = layout.SetFontCollection(collection, sub);
++        }
++    });
+ }
+ 
+ /// Builds a DirectWrite fallback chain over `families` followed by the
+@@ -526,21 +969,26 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
+         Some(name) => family_names(name, &ui),
+         None => vec![ui.to_string()],
+     };
+-    let find = |name: &str| -> Option<(String, String, bool)> {
++    let find = |name: &str| -> Option<(String, String, bool, bool)> {
+         if let Some(c) = &custom
+             && let Some(font) = find_matching_font(c, name, weight, italic)
+         {
+             let gdi = win32_family_name(&font).unwrap_or_else(|| name.to_owned());
+-            return Some((name.to_owned(), gdi, true));
++            return Some((name.to_owned(), gdi, true, is_color_font(&font)));
+         }
+-        find_matching_font(system.as_ref()?, name, weight, italic)?;
+-        Some((name.to_owned(), name.to_owned(), false))
++        let font = find_matching_font(system.as_ref()?, name, weight, italic)?;
++        Some((
++            name.to_owned(),
++            name.to_owned(),
++            false,
++            is_color_font(&font),
++        ))
+     };
+-    let (primary, mut gdi_name, is_custom) = names
++    let (primary, mut gdi_name, is_custom, is_color) = names
+         .iter()
+         .find_map(|n| find(n))
+         .or_else(|| names.iter().find_map(|n| alias(n).and_then(find)))
+-        .unwrap_or_else(|| (ui.to_string(), ui.to_string(), false));
++        .unwrap_or_else(|| (ui.to_string(), ui.to_string(), false, false));
+     let mut gdi_custom = is_custom && (has_gdi_family(&gdi_name) || has_gdi_family(&primary));
+     // If DirectWrite accepted the custom font but GDI rejected it, keep the
+     // custom font for DirectWrite (`CreateTextFormat`) while giving RichEdit
+@@ -559,22 +1007,41 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
+     }
+     let primary_h = HSTRING::from(&primary);
+     let mut others: Vec<(HSTRING, bool)> = Vec::new();
+-    for (found, _, registered) in names
++    let mut stack_color: Option<(HSTRING, bool)> = None;
++    for (found, _, registered, color) in names
+         .iter()
+         .filter_map(|n| find(n).or_else(|| alias(n).and_then(find)))
+     {
+         let h = HSTRING::from(&found);
+         if h != primary_h && !others.iter().any(|(n, _)| *n == h) {
++            if color && stack_color.is_none() {
++                stack_color = Some((h.clone(), registered));
++            }
+             others.push((h, registered));
+         }
+     }
+     let fallback = build_fallback(&factory, &others, custom.as_ref());
++    let emoji_fallback = if is_color {
++        None
++    } else if let Some((name, registered)) = stack_color {
++        Some((
++            name,
++            if registered {
++                custom.clone()
++            } else {
++                system.clone()
++            },
++        ))
++    } else {
++        system_emoji_family(system.as_ref()).map(|name| (name, system.clone()))
++    };
+     ResolvedFamily {
+         name: primary_h,
+         gdi_name,
+         gdi_custom,
+         collection: if is_custom { custom } else { None },
+         fallback,
++        emoji_fallback,
+     }
+ }
+ 
+@@ -585,12 +1052,18 @@ struct Face {
+     name: HSTRING,
+     /// It is a registered font (in [`custom_collection`]).
+     custom: bool,
++    /// Its primary font carries color glyph tables (already an emoji font).
++    color: bool,
+     /// Its primary font's metrics.
+     metrics: Metrics,
+     /// The other families of its `fontFamily` list the system has, which
+     /// characters the first lacks are taken from before the system's
+     /// fallback (`None`: the system's alone).
+     fallback: Option<IDWriteFontFallback>,
++    /// Color emoji family (and whether it lives in the custom collection) to
++    /// route UTS #51 emoji presentation sequences to (`None` when the primary
++    /// font is already a color font or no color emoji font is installed).
++    emoji_fallback: Option<(HSTRING, bool)>,
+ }
+ 
+ /// Metrics of a font a run is set in.
+@@ -1667,21 +2140,25 @@ impl DWriteTextEngine {
+         let (weight, italic) = (style.font_weight, style.italic);
+         let find = |name: &str| -> Option<Face> {
+             if let Some(c) = &custom
+-                && let Some(metrics) = find_font(c, name, weight, italic)
++                && let Some((metrics, color)) = find_font(c, name, weight, italic)
+             {
+                 return Some(Face {
+                     name: name.into(),
+                     custom: true,
++                    color,
+                     metrics,
+                     fallback: None,
++                    emoji_fallback: None,
+                 });
+             }
+-            let metrics = find_font(self.system.as_ref()?, name, weight, italic)?;
++            let (metrics, color) = find_font(self.system.as_ref()?, name, weight, italic)?;
+             Some(Face {
+                 name: name.into(),
+                 custom: false,
++                color,
+                 metrics,
+                 fallback: None,
++                emoji_fallback: None,
+             })
+         };
+         let mut face = names
+@@ -1694,26 +2171,37 @@ impl DWriteTextEngine {
+                 let metrics = self
+                     .system
+                     .as_ref()
+-                    .and_then(|s| find_font(s, &self.ui_family, weight, italic))
++                    .and_then(|s| find_font(s, &self.ui_family, weight, italic).map(|(m, _)| m))
+                     .unwrap_or(DEFAULT_METRICS);
+                 Face {
+                     name: names[0].as_str().into(),
+                     custom: false,
++                    color: false,
+                     metrics,
+                     fallback: None,
++                    emoji_fallback: None,
+                 }
+             });
+         // The list's other families the system has, in order.
+         let mut others: Vec<(HSTRING, bool)> = Vec::new();
++        let mut stack_color: Option<(HSTRING, bool)> = None;
+         for found in names
+             .iter()
+             .filter_map(|n| find(n).or_else(|| alias(n).and_then(find)))
+         {
+             if found.name != face.name && !others.iter().any(|(n, _)| *n == found.name) {
++                if found.color && stack_color.is_none() {
++                    stack_color = Some((found.name.clone(), found.custom));
++                }
+                 others.push((found.name, found.custom));
+             }
+         }
+         face.fallback = self.fallback(&others, custom.as_ref());
++        face.emoji_fallback = if face.color {
++            None
++        } else {
++            stack_color.or_else(|| system_emoji_family(self.system.as_ref()).map(|n| (n, false)))
++        };
+         let face = Rc::new(face);
+         self.faces.borrow_mut().insert(key, face.clone());
+         face
+@@ -1843,9 +2331,12 @@ impl DWriteTextEngine {
+                 }
+                 let face = self.face(style);
+                 let _ = layout.SetFontFamilyName(&face.name, r);
+-                if face.custom {
+-                    let _ = layout.SetFontCollection(self.custom().as_ref(), r);
+-                }
++                let collection = if face.custom {
++                    self.custom()
++                } else {
++                    self.system.clone()
++                };
++                let _ = layout.SetFontCollection(collection.as_ref(), r);
+                 let _ = layout.SetFontSize(style.font_size.0.max(0.1), r);
+                 let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT(i32::from(style.font_weight)), r);
+                 let _ = layout.SetFontStyle(font_style(style.italic), r);
+@@ -1859,6 +2350,20 @@ impl DWriteTextEngine {
+                 {
+                     let _ = layout.SetTypography(&typography, r);
+                 }
++                if let Some((emoji_name, emoji_custom)) = &face.emoji_fallback {
++                    let emoji_collection = if *emoji_custom {
++                        self.custom()
++                    } else {
++                        self.system.clone()
++                    };
++                    apply_emoji_presentation_runs(
++                        &layout,
++                        block.text,
++                        r,
++                        emoji_name,
++                        emoji_collection.as_ref(),
++                    );
++                }
+             };
+             // A merge walk: spans and pieces in order, whatever their
+             // number (an indented text has a piece per paragraph).
+@@ -3242,9 +3747,9 @@ fn font_smoothing_enabled() -> bool {
  /// Starts from the monitor's ClearType Tuner settings (preserving gamma,
  /// contrast, grid-fit mode, and aliased mode when font smoothing is
  /// disabled) and applies minimum gamma and contrast floors matching
@@ -1357,7 +2058,7 @@ index 571783f..ee0597d 100644
  /// it leaves the mode as `DWRITE_RENDERING_MODE_DEFAULT` so DirectWrite follows
  /// each font's `gasp` table and keeps horizontal CJK/Latin strokes on crisp
  /// 1 px rows at small UI sizes.
-@@ -3262,7 +3262,7 @@ pub(crate) fn rendering_params(hwnd: HWND, scale: f32) -> Option<IDWriteRenderin
+@@ -3262,7 +3767,7 @@ pub(crate) fn rendering_params(hwnd: HWND, scale: f32) -> Option<IDWriteRenderin
          // monitor handle (or null when unavailable).
          unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
      };
@@ -1366,7 +2067,97 @@ index 571783f..ee0597d 100644
      let key = (monitor.0 as isize, symmetric);
      if let Some(cached) = RENDERING_PARAMS.with_borrow(|m| m.get(&key).cloned()) {
          return Some(cached);
-@@ -5944,7 +5944,7 @@ mod tests {
+@@ -5692,6 +6197,89 @@ mod tests {
+         assert!(l.runs.iter().any(|r| r.layers.is_some()));
+     }
+ 
++    #[test]
++    fn emoji_presentation_scanner_handles_keycaps_vs16_zwj_and_vs15() {
++        let collect = |s: &str| -> Vec<String> {
++            let units: Vec<u16> = s.encode_utf16().collect();
++            let mut out = Vec::new();
++            for_each_emoji_presentation_run(&units, |start, len| {
++                let s = start as usize;
++                out.push(String::from_utf16_lossy(&units[s..s + len as usize]));
++            });
++            out
++        };
++
++        // Plain digits, ASCII, CJK, arrows, and text-default symbols stay untouched.
++        assert!(collect("123 #* NSH 渲染器补丁 → ✓ © ™ ⚠ ❤").is_empty());
++        // Explicit VS15 text presentation is respected even for default-emoji and keycaps.
++        assert!(collect("1\u{FE0E}\u{20E3} \u{26A0}\u{FE0E} \u{26BD}\u{FE0E}").is_empty());
++        // Keycaps (with or without VS16), VS16, default emoji, skin tones, ZWJ, flags, tags.
++        assert_eq!(
++            collect(
++                "## 1\u{FE0F}\u{20E3} 2\u{FE0F}\u{20E3} #\u{FE0F}\u{20E3} 3\u{20E3} \u{26A0}\u{FE0F} \u{2764}\u{FE0F}\u{200D}\u{1F525} \u{1F937}\u{200D}\u{2642}\u{FE0F} \u{261D}\u{1F3FD} \u{26BD} \u{1F1E8}\u{1F1F3} \u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"
++            ),
++            vec![
++                "1\u{FE0F}\u{20E3}",
++                "2\u{FE0F}\u{20E3}",
++                "#\u{FE0F}\u{20E3}",
++                "3\u{20E3}",
++                "\u{26A0}\u{FE0F}",
++                "\u{2764}\u{FE0F}\u{200D}\u{1F525}",
++                "\u{1F937}\u{200D}\u{2642}\u{FE0F}",
++                "\u{261D}\u{1F3FD}",
++                "\u{26BD}",
++                "\u{1F1E8}\u{1F1F3}",
++                "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
++            ]
++        );
++        // Adjacent emoji sequences coalesce into one DirectWrite range.
++        assert_eq!(
++            collect("1\u{FE0F}\u{20E3}2\u{FE0F}\u{20E3}"),
++            vec!["1\u{FE0F}\u{20E3}2\u{FE0F}\u{20E3}"]
++        );
++    }
++
++    #[test]
++    fn keycap_and_vs16_emoji_shape_as_color_runs_under_text_fonts() {
++        let engine = engine();
++        for weight in [400u16, 700] {
++            let mut st = plain(16.0);
++            st.font_weight = weight;
++            st.font_family = Some(nsh_core::FontFamily::new(
++                r#""Segoe UI", Arial, "Microsoft YaHei UI", sans-serif"#,
++            ));
++            let sample = "1\u{FE0F}\u{20E3} 2\u{FE0F}\u{20E3} #\u{FE0F}\u{20E3} \u{263A}\u{FE0F} \u{2764}\u{FE0F}\u{200D}\u{1F525} \u{26A0}\u{FE0F} \u{26BD} 123";
++            let t = text(&[(sample, st)]);
++            let (_, layout) = layout_of(&engine, &t, None);
++            let l = layout.downcast::<WinLayout>().unwrap();
++            assert!(
++                l.runs.iter().all(|r| !r.glyphs.contains(&0)),
++                "unexpected tofu at weight {weight}"
++            );
++            // Each of the 7 emoji sequences must shape as a single color glyph run
++            // (not split into base digit + combining box or monochrome Arial/Segoe UI).
++            let color_runs: Vec<_> = l
++                .runs
++                .iter()
++                .filter(|r| r.font.color && r.layers.is_some())
++                .collect();
++            assert_eq!(
++                color_runs.len(),
++                7,
++                "expected 7 color emoji runs at weight {weight}, got {}",
++                color_runs.len()
++            );
++            assert!(
++                color_runs.iter().all(|r| r.glyphs.len() == 1),
++                "each keycap/VS16/ZWJ emoji should ligate to 1 color glyph"
++            );
++            // Trailing plain digits stay in a non-color text run.
++            let last = l.runs.last().expect("trailing text run");
++            assert!(!last.font.color && last.layers.is_none());
++            assert_eq!(last.glyphs.len(), 4); // " 123"
++        }
++    }
++
+     #[test]
+     fn empty_text_has_one_line() {
+         let engine = engine();
+@@ -5944,7 +6532,7 @@ mod tests {
              || !font_smoothing_enabled();
  
          let params_1x = rendering_params(HWND::default(), 1.0).expect("1x rendering params");
@@ -1375,7 +2166,7 @@ index 571783f..ee0597d 100644
          // SAFETY: COM calls on live rendering params objects.
          unsafe {
              for (params, expected_mode) in [
-@@ -5976,9 +5976,9 @@ mod tests {
+@@ -5976,9 +6564,9 @@ mod tests {
          }
          assert_ne!(params_1x.as_raw(), params_hidpi.as_raw());
          // Cached on repeat calls per scale tier; rebuilt after invalidation.
