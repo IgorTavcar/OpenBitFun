@@ -5,6 +5,7 @@ import { focusPaint, lineBoxHeight, sizeToken, space, TextLabel, token, useAppea
 import { NumberBadge, ScrollArea } from "./content";
 import { IconButton } from "./controls";
 import { ControlBackground } from "./fieldSurface";
+import { MOTION_DURATION } from "./motion";
 
 const navigationSize = (name: string) => sizeToken(`layout.navigationPanel.${name}`);
 
@@ -408,7 +409,7 @@ export function PillTabs(props: {
               : "transparent",
           cursor: "pointer", userSelect: "none",
           transitionProperty: "background-color, transform",
-          transitionDuration: 140,
+          transitionDuration: MOTION_DURATION.fast,
           transitionTimingFunction: "linear",
         }}
         activeStyle={{ transform: [{ scale: 0.97 }] }}
@@ -560,7 +561,7 @@ export function SplitHandle(props: SplitHandleProps) {
   const seamColor = () => props.seamColor ?? token("color.border.subtle");
   const hoverColor = () => props.hoverColor ?? token("color.border.strong");
   const activeColor = () => props.activeColor ?? token("color.accent.default");
-  const duration = () => reduceMotion() ? 0 : sizeToken("motion.duration.fast");
+  const duration = () => reduceMotion() ? 0 : MOTION_DURATION.fast;
   const dragging = signal(false);
   let dragCounted = false;
   let lastOffset = 0;

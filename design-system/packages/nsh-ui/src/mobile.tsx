@@ -393,7 +393,7 @@ function MobileNavigationBar(props: MobileNavigationBarProps) {
         onPress={() => item().onPress()} focusVisibleStyle={focusPaint()} activeStyle={{ transform: [{ scale: 0.96 }] }}
         style={{ flex: 1, minWidth: 0, paddingHorizontal: space(1), alignItems: "center", justifyContent: "center",
           gap: space(1) / 2, cursor: "pointer", userSelect: "none", transitionProperty: "transform",
-          transitionDuration: 120, transitionTimingFunction: "linear" }}>
+          transitionDuration: MOTION_DURATION.fast, transitionTimingFunction: "linear" }}>
         <View style={{ width: iconSize(), height: iconSize(), alignItems: "center", justifyContent: "center" }}>
           {item().renderIcon(color())}
           <If when={count() > 0}>

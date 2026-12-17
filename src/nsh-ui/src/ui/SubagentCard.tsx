@@ -525,7 +525,7 @@ function SubagentCardItem(props: {
                 gap: space.xs,
                 opacity: showOpenArrow() ? 0 : 1,
                 transitionProperty: motionReduced() ? "none" : "opacity",
-                transitionDuration: motionReduced() ? 0 : 130,
+                transitionDuration: motionReduced() ? 0 : MOTION_DURATION.fast,
                 transitionTimingFunction: MOTION_LINEAR,
               }}
             >
@@ -581,7 +581,7 @@ function SubagentCardItem(props: {
                 pointerEvents: "none",
                 opacity: showOpenArrow() ? 1 : 0,
                 transitionProperty: motionReduced() ? "none" : "opacity",
-                transitionDuration: motionReduced() ? 0 : 130,
+                transitionDuration: motionReduced() ? 0 : MOTION_DURATION.fast,
                 transitionTimingFunction: MOTION_LINEAR,
               }}
             >

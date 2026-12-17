@@ -1037,7 +1037,7 @@ export function SuperComposer(props: SuperComposerProps) {
         borderColor: focused() ? palette().fieldFocusBorder : palette().border,
         backgroundColor: palette().inputBg,
         boxShadow: elevationShadow(1, { focused: focused() }),
-        ...paintTransition(120),
+        ...paintTransition(),
       }}
     >
       <If when={props.context}>

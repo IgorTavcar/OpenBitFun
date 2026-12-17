@@ -5,7 +5,7 @@ import { Button } from "./controls";
 import { OverflowText } from "./content";
 import { focusPaint, Glyph, sizeToken, space, TextLabel, token, useAppearance, type Tone } from "./appearance";
 import { Spinner } from "./spinner";
-import { desktopWheelLineHeight } from "./motion";
+import { desktopWheelLineHeight, MOTION_DURATION } from "./motion";
 
 export const flowSize = (name: string) => sizeToken(`control.flowChat.${name}`);
 
@@ -306,7 +306,7 @@ export function FlowDisclosureRow(props: Pick<ViewProps, "style" | "hoverStyle" 
     onPress={props.onPress} onMouseEnter={props.onMouseEnter} onMouseLeave={props.onMouseLeave} onFocus={props.onFocus} onBlur={props.onBlur}
     style={[{ flexDirection: "row", alignItems: "center", minWidth: 0, borderRadius: sizeToken("radius.sm"),
       gap: flowSize("rowIconGap"), cursor: props.onPress ? "pointer" : "default", userSelect: "none",
-      transitionProperty: "background-color, transform", transitionDuration: reduceMotion() ? 0 : 120, transitionTimingFunction: "linear" }, props.style]}
+      transitionProperty: "background-color, transform", transitionDuration: reduceMotion() ? 0 : MOTION_DURATION.fast, transitionTimingFunction: "linear" }, props.style]}
     hoverStyle={props.hoverStyle ?? (props.onPress ? { backgroundColor: token("color.surface.subtle") } : undefined)}
     activeStyle={props.activeStyle} focusVisibleStyle={props.focusVisibleStyle ?? (props.onPress ? focusPaint(-1) : undefined)}>
     {props.children}

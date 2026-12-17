@@ -30,8 +30,8 @@ export function PopupPresence<T>(props: PopupPresenceProps<T>) {
   const open = computed(() => parentOpen() && Boolean(props.when));
   const fade = createPopupFade(
     open,
-    props.enterDuration ?? (() => props.compact ? 280 : MOTION_DURATION.popover),
-    props.exitDuration ?? (() => props.compact ? 220 : MOTION_DURATION.menuOut),
+    props.enterDuration ?? (() => props.compact ? MOTION_DURATION.sheetInMobile : MOTION_DURATION.popover),
+    props.exitDuration ?? (() => props.compact ? 110 : MOTION_DURATION.menuOut),
   );
   const state = { fade, open };
   const value = computed<T | undefined>((previous: T | undefined) => open() ? props.when : fade.present() ? previous : undefined);

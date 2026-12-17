@@ -322,7 +322,7 @@ export function DeviceBadge(props: DeviceBadgeProps) {
           borderRadius: radii.xs,
           cursor: props.onPress ? "pointer" : undefined,
           userSelect: props.onPress ? "none" : undefined,
-          ...(props.onPress ? pressTransition(120) : {}),
+          ...(props.onPress ? pressTransition() : {}),
         },
         props.style,
       ]}
@@ -337,7 +337,7 @@ export function DeviceBadge(props: DeviceBadgeProps) {
           minWidth: 0,
           numberOfLines: 1,
           textOverflow: "ellipsis",
-          ...paintTransition(120),
+          ...paintTransition(),
         }}
         hoverStyle={props.onPress ? { color: palette().text } : undefined}
       >

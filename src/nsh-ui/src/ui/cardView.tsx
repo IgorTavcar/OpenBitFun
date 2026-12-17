@@ -158,7 +158,7 @@ function Checklist(props: { deviceId: string; card: DesktopCard }) {
               opacity: busy() ? 0.45 : 1,
               cursor: busy() ? "default" : "pointer",
               userSelect: "none",
-              ...pressTransition(120),
+              ...pressTransition(),
             }}
           >
             <ChoiceIndicator kind="checkbox" checked={item().done === true} disabled={busy()} style={{ marginTop: space.hair }} />
