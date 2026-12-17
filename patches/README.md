@@ -81,10 +81,10 @@ server instead of quitting.
 Upstream `nsh-platform-windows` `0.10.0` switches smoothed text from
 `DWRITE_RENDERING_MODE_DEFAULT` to `DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC` at
 `scale > 1.01` (125% DPI). Keeping `DWRITE_RENDERING_MODE_DEFAULT` through 125%
-(`scale < 1.49`) lets DirectWrite follow the bundled TrueType `Sarasa UI SC`
-font's `gasp` table and Chlorophytum CJK hinting bytecode at both 100% (96 DPI)
-and 125% (120 DPI), switching to symmetric antialiasing at 150%+ (144 DPI and
-above).
+(`scale < 1.49`) lets DirectWrite follow TrueType-hinted UI fonts' `gasp` tables
+and CJK hinting bytecode (such as `Microsoft YaHei UI` / `Microsoft JhengHei UI`)
+at both 100% (96 DPI) and 125% (120 DPI), switching to symmetric antialiasing at
+150%+ (144 DPI and above).
 
 ### Windows shader bitmap pixel-snapping & owning-window scale (`windows.patch`)
 
@@ -144,20 +144,21 @@ upstream fixes Windows dynamic DPI image/SVG rescaling and 1:1 icon snapping.
 
 Upstream `nsh-platform-windows` `0.10.0` delegates emoji font selection entirely
 to DirectWrite's `IDWriteFontFallback`, which only runs when a span's primary
-font lacks a code point. Because bundled `Sarasa UI SC` (and standard Windows
-Latin/UI fonts) include ASCII digits/symbols (`0`–`9`, `#`, `*`) as well as
-monochrome glyphs for dozens of BMP/SMP emoji characters (`⚠`, `❤`, `☀`, `⚽`,
-etc.), DirectWrite:
+font lacks a code point. Because standard Windows UI fonts (`Microsoft YaHei UI`,
+`Segoe UI`, `Arial`, `Segoe UI Symbol`) and custom registered fonts include
+ASCII digits/symbols (`0`–`9`, `#`, `*`) as well as monochrome glyphs for BMP
+and SMP emoji characters (`☺`, `⚠`, `❤`, `⚽`, `🃏`, `🀄`, etc.), DirectWrite:
 
 1. Splits keycap sequences (`1️⃣`, `2️⃣`, `#️⃣`, `*️⃣`) and ZWJ emoji (`❤️‍🔥`,
-   `❤️‍🩹`) across two fonts — leaving the base digit/symbol in `Sarasa UI SC`
+   `❤️‍🩹`) across two fonts — leaving the base digit/symbol in the text font
    and falling back `U+20E3` alone to a hollow combining box (`Segoe UI` /
    `Segoe UI Symbol`), preventing `Segoe UI Emoji`'s OpenType GSUB ligatures
    from firing.
 2. Ignores `U+FE0F` (VS16) and Unicode `Emoji_Presentation=Yes` for code points
-   covered by `Sarasa UI SC`, `Arial`, or `Segoe UI Symbol` (hijacking them into
-   monochrome glyphs), and fails to map newer Unicode 16/17 emoji supported by
-   `Segoe UI Emoji` when Windows' built-in system fallback table lags behind.
+   covered by a primary or earlier fallback font (`Arial`, `Segoe UI Symbol`, or
+   a custom font — hijacking them into monochrome glyphs), and fails to map
+   newer Unicode 16/17 emoji supported by `Segoe UI Emoji` when Windows'
+   built-in system fallback table lags behind.
 3. Calls `SetFontCollection(custom, r)` in `DWriteTextEngine::build` only when
    `face.custom` is true, leaving non-custom (system) inline spans inside a
    custom-font paragraph looking up their family in the custom collection.

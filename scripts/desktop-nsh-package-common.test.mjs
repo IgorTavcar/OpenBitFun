@@ -230,27 +230,23 @@ test('native UI build planning skips up-to-date bundles and keeps stamps outside
   assert.equal(stampFile.startsWith(`${nshOut}${join('/', '')}`), false, 'stamp must live outside nshOut');
   assert.equal(planNativeUiBuild({ nshOut, fingerprint: fp1.fingerprint, apple: true }).shouldBuild, true);
 
-  writeFileSync(stampFile, JSON.stringify({ schema: 5, fingerprint: fp1.fingerprint, apple: true }));
+  writeFileSync(stampFile, JSON.stringify({ schema: 6, fingerprint: fp1.fingerprint, apple: true }));
   assert.equal(planNativeUiBuild({ nshOut, fingerprint: fp1.fingerprint, apple: true }).shouldBuild, false);
   assert.equal(planNativeUiBuild({ nshOut, fingerprint: fp1.fingerprint, apple: true, force: true }).shouldBuild, true);
 
   const prebuilt = () => buildNativeUiAsync({
     nshOut, target: 'x86_64-pc-windows-msvc', env: { OPENBITFUN_PREBUILT_UI: '1' },
   });
-  writeFileSync(stampFile, JSON.stringify({ schema: 5, ...fpWin }));
+  writeFileSync(stampFile, JSON.stringify({ schema: 6, ...fpWin }));
   assert.equal(planNativeUiBuild({ nshOut, ...fpWin }).shouldBuild, true);
   await assert.rejects(prebuilt, /missing bundled font notices/);
   mkdirSync(join(nshOut, 'third-party/fonts/fira-code'), { recursive: true });
   writeFileSync(join(nshOut, 'third-party/fonts/fira-code/LICENSE.txt'), 'Fira Code license');
-  assert.equal(planNativeUiBuild({ nshOut, ...fpWin }).shouldBuild, true);
-  await assert.rejects(prebuilt, /missing bundled font notices/);
-  mkdirSync(join(nshOut, 'third-party/fonts/sarasa-ui'), { recursive: true });
-  writeFileSync(join(nshOut, 'third-party/fonts/sarasa-ui/LICENSE.txt'), 'OFL 1.1 license');
   assert.equal(planNativeUiBuild({ nshOut, ...fpWin }).shouldBuild, false);
   assert.equal((await prebuilt()).built, false);
 
-  // Old prebuilt bundles lack the bundled UI font notices.
-  writeFileSync(stampFile, JSON.stringify({ schema: 4, ...fpWin }));
+  // Old prebuilt bundles still carry the former bundled UI fonts.
+  writeFileSync(stampFile, JSON.stringify({ schema: 5, ...fpWin }));
   assert.equal(planNativeUiBuild({ nshOut, ...fpWin }).shouldBuild, true);
   await assert.rejects(prebuilt, /stamp .* is invalid/);
 });

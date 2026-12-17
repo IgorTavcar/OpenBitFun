@@ -29,7 +29,6 @@ import { currentLocale } from "./i18n";
 import {
   lineBoxHeight,
   selectedRowFontWeight,
-  setUiFontWeightOverride,
   uiFontWeight,
 } from "../../../design-system/packages/nsh-ui/src/appearance";
 export { lineBoxHeight, selectedRowFontWeight, uiFontWeight };
@@ -921,32 +920,8 @@ const windowsInputFontSansSC =
 const windowsInputFontSansTC =
   `"Microsoft JhengHei UI", "Microsoft JhengHei", ${windowsInputFontSansSC}`;
 
-type BundledUiFonts = { sans: string };
-let bundledUiFonts: BundledUiFonts | undefined;
-
-/** A desktop entry supplies the family name returned by NSH's font imports before mount. */
-export function installBundledUiFonts(fonts: BundledUiFonts): void {
-  bundledUiFonts = fonts;
-}
-
-export function hasBundledUiFonts(): boolean {
-  return bundledUiFonts !== undefined;
-}
-
-// Sarasa UI SC ships Regular (400), SemiBold (600, using Source Han Sans Medium's
-// optical weight), and Bold (700). Map 500 -> 600 on Windows and Linux desktop so
-// medium UI emphasis and selected rows stay cleanly distinct from 400 and 700.
-setUiFontWeightOverride((weight, targetOs) => {
-  if (!bundledUiFonts || (targetOs !== "windows" && targetOs !== "linux")) {
-    return undefined;
-  }
-  return weight === "500" ? "600" : weight;
-});
-
 export function fontSans(locale: UiLocale = currentLocale()): string {
-  const fallback = locale === "zh-TW" ? systemFontSansTC : systemFontSansSC;
-  if (!bundledUiFonts) return fallback;
-  return `"${bundledUiFonts.sans}", ${fallback}`;
+  return locale === "zh-TW" ? systemFontSansTC : systemFontSansSC;
 }
 
 /**
