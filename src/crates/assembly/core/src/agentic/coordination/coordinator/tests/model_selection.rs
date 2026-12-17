@@ -1,8 +1,8 @@
 use super::super::test_support::test_coordinator;
 use super::super::{
     apply_primary_agent_model_default, normalize_model_selection, resolve_subagent_model_selection,
-    runtime_session_summary, snapshot_normal_session_model, SubagentExecutionRequest,
-    TEST_AGENT_MODEL_DEFAULTS,
+    runtime_session_summary, snapshot_normal_session_model, ConversationCoordinator,
+    SubagentExecutionRequest, TEST_AGENT_MODEL_DEFAULTS,
 };
 use crate::agentic::agents::ExternalSubagentModelBinding;
 use crate::agentic::core::{
@@ -546,6 +546,125 @@ async fn normal_sessions_keep_the_mode_default_snapshotted_at_creation() {
     let _ = std::fs::remove_dir_all(workspace_path);
 }
 
+fn subagent_request(parent_id: &str, fork: bool) -> SubagentExecutionRequest {
+    SubagentExecutionRequest {
+        task_description: "Inspect files".into(),
+        requested_agent_id: None,
+        context_mode: if fork {
+            SubagentContextMode::Fork
+        } else {
+            SubagentContextMode::Fresh
+        },
+        target_session_id: None,
+        subagent_type: if fork { None } else { Some("Explore".into()) },
+        logical_subagent_type: None,
+        continuation_policy: SessionContinuationPolicy::Reusable,
+        model_binding_policy: SessionModelBindingPolicy::Mutable,
+        workspace_path: None,
+        model_id: None,
+        inherit_parent_model: false,
+        subagent_parent_info: SubagentParentInfo {
+            session_id: parent_id.into(),
+            dialog_turn_id: "turn".into(),
+            tool_call_id: "task".into(),
+        },
+        context: HashMap::new(),
+        permission_runtime_ceiling: PermissionRuntimeCeiling::default(),
+        delegation_policy: DelegationPolicy::top_level().spawn_child(),
+        external_generation_lease: None,
+    }
+}
+
+#[tokio::test]
+async fn subagent_model_uses_session_choice_only_when_both_default_roles_are_unset() {
+    use crate::agentic::image_analysis::image_processing::ImageInputRequirement;
+
+    let (coordinator, manager) = test_coordinator();
+    let workspace = tempfile::tempdir().unwrap();
+    let record =
+        crate::service::workspace::legacy_compat::register_local_fixture(workspace.path(), None)
+            .await;
+    let parent = manager
+        .create_session(
+            "Parent".into(),
+            "Standard".into(),
+            SessionConfig {
+                workspace_id: Some(record.id),
+                workspace_path: Some(workspace.path().to_string_lossy().into_owned()),
+                model_id: Some("chat".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut ai = AIConfig::default();
+    ai.models = ["chat", "main", "worker"]
+        .into_iter()
+        .map(|id| AIModelConfig {
+            id: id.into(),
+            enabled: true,
+            ..Default::default()
+        })
+        .collect();
+    for (fast, primary, expected) in [
+        (None, None, "chat"),
+        (None, Some("main"), "main"),
+        (Some("worker"), None, "worker"),
+        (Some("worker"), Some("main"), "worker"),
+    ] {
+        ai.default_models.fast = fast.map(str::to_owned);
+        ai.default_models.primary = primary.map(str::to_owned);
+        TEST_MODEL_RESOLUTION_AI_CONFIG
+            .scope(ai.clone(), async {
+                TEST_AGENT_MODEL_DEFAULTS
+                    .scope(AgentModelSelections::default(), async {
+                        let request = coordinator
+                            .resolve_hidden_subagent_execution_request(subagent_request(
+                                &parent.session_id,
+                                false,
+                            ))
+                            .await
+                            .unwrap();
+                        let child = manager
+                            .create_transient_session_with_id_and_details(
+                                None,
+                                "Child".into(),
+                                "Explore".into(),
+                                request.session_config,
+                                Some(format!("session-{}", parent.session_id)),
+                                SessionKind::Subagent,
+                            )
+                            .await
+                            .unwrap();
+                        let (actual, _) = coordinator
+                            .execution_engine
+                            .resolve_model_id_for_turn(
+                                &child,
+                                0,
+                                None,
+                                None,
+                                ImageInputRequirement::None,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(actual, expected);
+                        if fast.is_none() && primary.is_none() {
+                            let nested = coordinator
+                                .resolve_hidden_subagent_execution_request(subagent_request(
+                                    &child.session_id,
+                                    false,
+                                ))
+                                .await
+                                .unwrap();
+                            assert_eq!(nested.session_config.model_id.as_deref(), Some("chat"));
+                        }
+                    })
+                    .await;
+            })
+            .await;
+    }
+}
+
 #[tokio::test]
 async fn subagent_model_policy_is_unchanged_by_smart_routing_or_legacy_role_settings() {
     let (coordinator, manager) = test_coordinator();
@@ -573,32 +692,6 @@ async fn subagent_model_policy_is_unchanged_by_smart_routing_or_legacy_role_sett
             vec![Message::user("Inspect the workspace".into())],
         )
         .await;
-    let request = |parent_id: &str, fork: bool| SubagentExecutionRequest {
-        task_description: "Inspect files".into(),
-        requested_agent_id: None,
-        context_mode: if fork {
-            SubagentContextMode::Fork
-        } else {
-            SubagentContextMode::Fresh
-        },
-        target_session_id: None,
-        subagent_type: if fork { None } else { Some("Explore".into()) },
-        logical_subagent_type: None,
-        continuation_policy: SessionContinuationPolicy::Reusable,
-        model_binding_policy: SessionModelBindingPolicy::Mutable,
-        workspace_path: None,
-        model_id: None,
-        inherit_parent_model: false,
-        subagent_parent_info: SubagentParentInfo {
-            session_id: parent_id.into(),
-            dialog_turn_id: "turn".into(),
-            tool_call_id: "task".into(),
-        },
-        context: HashMap::new(),
-        permission_runtime_ceiling: PermissionRuntimeCeiling::default(),
-        delegation_policy: DelegationPolicy::top_level().spawn_child(),
-        external_generation_lease: None,
-    };
     let mut manual_config = parent.config.clone();
     manual_config.model_routing = Some("manual".into());
     let manual = manager
@@ -621,7 +714,7 @@ async fn subagent_model_policy_is_unchanged_by_smart_routing_or_legacy_role_sett
                 TEST_AGENT_MODEL_DEFAULTS
                     .scope(AgentModelSelections::default(), async {
                         let fresh = coordinator
-                            .resolve_hidden_subagent_execution_request(request(
+                            .resolve_hidden_subagent_execution_request(subagent_request(
                                 &parent.session_id,
                                 false,
                             ))
@@ -629,7 +722,7 @@ async fn subagent_model_policy_is_unchanged_by_smart_routing_or_legacy_role_sett
                             .unwrap();
                         assert_eq!(fresh.session_config.model_id.as_deref(), Some("fast"));
                         let forked = coordinator
-                            .resolve_hidden_subagent_execution_request(request(
+                            .resolve_hidden_subagent_execution_request(subagent_request(
                                 &parent.session_id,
                                 true,
                             ))
@@ -650,7 +743,7 @@ async fn subagent_model_policy_is_unchanged_by_smart_routing_or_legacy_role_sett
                             .await
                             .unwrap();
                         let nested = coordinator
-                            .resolve_hidden_subagent_execution_request(request(
+                            .resolve_hidden_subagent_execution_request(subagent_request(
                                 &nested_parent.session_id,
                                 false,
                             ))
@@ -671,12 +764,12 @@ async fn subagent_model_policy_is_unchanged_by_smart_routing_or_legacy_role_sett
                 };
                 TEST_AGENT_MODEL_DEFAULTS
                     .scope(defaults, async {
-                        let configured = coordinator
-                            .resolve_fresh_subagent_model_target(
+                        let configured =
+                            ConversationCoordinator::resolve_fresh_subagent_model_target(
                                 None,
                                 false,
                                 "Explore",
-                                &parent.session_id,
+                                &parent.config,
                             )
                             .await
                             .unwrap();
@@ -686,12 +779,12 @@ async fn subagent_model_policy_is_unchanged_by_smart_routing_or_legacy_role_sett
                                 model_ref: "primary".into()
                             }
                         );
-                        let explicit = coordinator
-                            .resolve_fresh_subagent_model_target(
+                        let explicit =
+                            ConversationCoordinator::resolve_fresh_subagent_model_target(
                                 Some("fast"),
                                 false,
                                 "Explore",
-                                &parent.session_id,
+                                &parent.config,
                             )
                             .await
                             .unwrap();
@@ -701,12 +794,12 @@ async fn subagent_model_policy_is_unchanged_by_smart_routing_or_legacy_role_sett
                                 model_ref: "fast".into()
                             }
                         );
-                        let inherited = coordinator
-                            .resolve_fresh_subagent_model_target(
+                        let inherited =
+                            ConversationCoordinator::resolve_fresh_subagent_model_target(
                                 None,
                                 true,
                                 "Explore",
-                                &parent.session_id,
+                                &parent.config,
                             )
                             .await
                             .unwrap();
@@ -717,7 +810,7 @@ async fn subagent_model_policy_is_unchanged_by_smart_routing_or_legacy_role_sett
                             }
                         );
                         let forked = coordinator
-                            .resolve_hidden_subagent_execution_request(request(
+                            .resolve_hidden_subagent_execution_request(subagent_request(
                                 &parent.session_id,
                                 true,
                             ))
@@ -733,45 +826,80 @@ async fn subagent_model_policy_is_unchanged_by_smart_routing_or_legacy_role_sett
 
 #[tokio::test]
 async fn fresh_subagent_request_can_explicitly_inherit_parent_model() {
-    let (coordinator, session_manager) = test_coordinator();
-    let workspace_path = std::env::temp_dir().join(format!(
-        "openbitfun-fresh-subagent-inherit-test-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&workspace_path).expect("workspace dir should exist");
-    crate::service::workspace::legacy_compat::register_local_fixture_blocking(&workspace_path);
-    struct TempWorkspaceGuard(std::path::PathBuf);
-    impl Drop for TempWorkspaceGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _workspace_guard = TempWorkspaceGuard(workspace_path.clone());
-    let parent_session = session_manager
-        .create_session(
-            "Parent".to_string(),
-            "Standard".to_string(),
-            SessionConfig {
-                tool_presentation_mode: Default::default(),
-                model_id: Some("primary".to_string()),
-                workspace_path: Some(workspace_path.to_string_lossy().into_owned()),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("parent session should be created");
-
-    let model_id = coordinator
-        .resolve_fresh_subagent_model_target(None, true, "Explore", &parent_session.session_id)
-        .await
-        .expect("fresh subagent request should inherit the parent model");
-
+    let parent = SessionConfig {
+        model_id: Some("primary".into()),
+        ..Default::default()
+    };
+    let target = ConversationCoordinator::resolve_fresh_subagent_model_target(
+        None, true, "Explore", &parent,
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        model_id,
-        openbitfun_core_types::model_pool::ModelSelection::Model {
+        target,
+        ModelSelection::Model {
             model_ref: "primary".into()
         }
     );
+}
+
+#[tokio::test]
+async fn subagent_model_fallback_preserves_parent_pool_and_explicit_choices() {
+    use crate::service::config::global::TEST_CONFIG_SERVICE;
+
+    let root = tempfile::tempdir().unwrap();
+    let service = pool_config(root.path()).await;
+    let mut ai = service.get_effective_ai_config().await.unwrap();
+    ai.default_models = Default::default();
+    let parent = SessionConfig {
+        model_pool_id: Some("pool".into()),
+        model_binding_policy: SessionModelBindingPolicy::Pool,
+        ..Default::default()
+    };
+    TEST_CONFIG_SERVICE
+        .scope(service, async {
+            TEST_MODEL_RESOLUTION_AI_CONFIG
+                .scope(ai, async {
+                    let resolve = |explicit| {
+                        ConversationCoordinator::resolve_fresh_subagent_model_target(
+                            explicit, false, "Explore", &parent,
+                        )
+                    };
+                    assert_eq!(
+                        resolve(None).await.unwrap(),
+                        ModelSelection::Pool {
+                            pool_id: "pool".into()
+                        }
+                    );
+                    let fast = ModelSelection::Model {
+                        model_ref: "fast".into(),
+                    };
+                    assert_eq!(resolve(Some("fast")).await.unwrap(), fast);
+                    let mut unavailable = AIConfig::default();
+                    unavailable.default_models.primary = Some("disabled".into());
+                    assert_eq!(
+                        TEST_MODEL_RESOLUTION_AI_CONFIG
+                            .scope(unavailable, resolve(None))
+                            .await
+                            .unwrap(),
+                        fast
+                    );
+                    let mut defaults = AgentModelSelections::default();
+                    defaults
+                        .subagents
+                        .builtin
+                        .insert("Explore".into(), defaults.subagents.default.clone());
+                    assert_eq!(
+                        TEST_AGENT_MODEL_DEFAULTS
+                            .scope(defaults, resolve(None))
+                            .await
+                            .unwrap(),
+                        fast
+                    );
+                })
+                .await;
+        })
+        .await;
 }
 
 #[test]
