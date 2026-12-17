@@ -23,7 +23,7 @@ test("system Reduce Motion disables transform motion across helpers and keeps in
 
   await app.waitFor("id:motion-reduced-flag");
   expect(app.shows("id:motion-reduced-flag >> text:reduced=true")).toBe(true);
-  expect(app.shows("id:motion-duration-flag >> text:duration=150")).toBe(true);
+  expect(app.shows("id:motion-duration-flag >> text:duration=75")).toBe(true);
   expect(app.shows("id:press-transition-flag >> text:transform=false")).toBe(true);
   expect(app.shows("id:tactile-active-flag >> text:hasTransform=false")).toBe(true);
   expect(app.shows("id:chevron-duration-flag >> text:chevronMs=0")).toBe(true);

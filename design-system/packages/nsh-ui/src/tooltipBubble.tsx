@@ -76,7 +76,7 @@ export function TooltipBubble(props: TooltipBubbleProps) {
   const color = (name: string) => token(name, theme());
   const textSize = (size: number) => props.textSize?.(size) ?? theme().scaleText?.(size) ?? size;
   const textLineHeight = (size: number, ratio: number) => props.textLineHeight?.(size, ratio) ?? textSize(size) * ratio;
-  const fade = createPopupFade(open, 120);
+  const fade = createPopupFade(open, 60);
   let lastEpoch = tooltipDismissEpoch();
   effect(() => {
     const epoch = tooltipDismissEpoch();

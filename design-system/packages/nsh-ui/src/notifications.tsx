@@ -52,7 +52,7 @@ interface ToastTimerState {
   startedAt: number;
 }
 
-const TOAST_EXIT_MS = 160;
+const TOAST_EXIT_MS = 80;
 const toasts = signal<InternalToastEntry[]>([]);
 const visibleToasts = computed(() => {
   const entries = toasts();

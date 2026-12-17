@@ -132,7 +132,7 @@ export function animateLayout(onEnd?: () => void): void {
     onEnd?.();
     return;
   }
-  LayoutAnimation.configureNext(LayoutAnimation.create(160, "linear", "opacity"), onEnd);
+  LayoutAnimation.configureNext(LayoutAnimation.create(80, "linear", "opacity"), onEnd);
 }
 
 export type EnterMotionKind = Extract<
@@ -224,7 +224,7 @@ export function dockedPaneEnterSpec(edge: "left" | "right" | "bottom"): MotionSp
         : { opacity: [0, 1], translateX: [44, 0] };
   return {
     keyframes,
-    duration: motionDuration(340, { desktopMs: 260 }),
+    duration: motionDuration(170, { desktopMs: 130 }),
     easing: MOTION_LINEAR,
   };
 }
@@ -246,7 +246,7 @@ export function modalEnterMotion(): Motion {
   return createMotion({
     enter: {
       keyframes: { opacity: [0, 1], scale: [0.96, 1], translateY: [6, 0] },
-      duration: motionDuration(360, { desktopMs: MOTION_DURATION.sheetInDesktop }),
+      duration: motionDuration(180, { desktopMs: MOTION_DURATION.sheetInDesktop }),
       easing: MOTION_LINEAR,
     },
   });

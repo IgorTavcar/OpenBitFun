@@ -9,7 +9,7 @@ import { sizeToken } from "./appearance";
 export const MOTION_LINEAR = "linear" as const;
 
 /** Duration (ms) for calm opacity-only transitions under OS Reduce Motion. */
-export const REDUCED_MOTION_FADE_MS = 150;
+export const REDUCED_MOTION_FADE_MS = 75;
 
 /**
  * Mouse-wheel line height (in points) for desktop `<Scroll>` and `<List>` views
@@ -34,28 +34,28 @@ export function motionReduced(): boolean {
 
 /** Shared duration scale in milliseconds across desktop and mobile surfaces. */
 export const MOTION_DURATION = {
-  instant: 80,
-  fast: 140,
+  instant: 40,
+  fast: 70,
   reducedFade: REDUCED_MOTION_FADE_MS,
-  popover: 200,
-  menuIn: 160,
-  menuInMobile: 190,
-  menuOut: 110,
-  drawerOut: 180,
-  base: 200,
-  contentSwap: 200,
-  drawerIn: 240,
-  sheetInDesktop: 200,
-  sheetOutDesktop: 140,
-  sheetInMobile: 280,
-  sheetOutMobile: 190,
-  capsuleDesktop: 180,
-  capsuleMobile: 210,
-  lightboxDesktop: 280,
-  lightboxMobile: 420,
-  lightboxOut: 190,
-  toast: 220,
-  slow: 360,
+  popover: 100,
+  menuIn: 80,
+  menuInMobile: 95,
+  menuOut: 55,
+  drawerOut: 90,
+  base: 100,
+  contentSwap: 100,
+  drawerIn: 120,
+  sheetInDesktop: 100,
+  sheetOutDesktop: 70,
+  sheetInMobile: 140,
+  sheetOutMobile: 95,
+  capsuleDesktop: 90,
+  capsuleMobile: 105,
+  lightboxDesktop: 140,
+  lightboxMobile: 210,
+  lightboxOut: 95,
+  toast: 110,
+  slow: 180,
   loop: 680,
 } as const;
 
@@ -233,7 +233,7 @@ export function SlidingRowHighlight(props: {
       } else {
         activeFade = Animated.timing(pillOpacity, {
           toValue: 0,
-          duration: 80,
+          duration: MOTION_DURATION.instant,
           easing: MOTION_LINEAR,
         });
         void activeFade.start();
@@ -285,7 +285,7 @@ export function SlidingRowHighlight(props: {
         opacity: pillOpacity,
         transform: [{ translateY: pillY }],
         pointerEvents: "none",
-        ...paintTransition(115),
+        ...paintTransition(MOTION_DURATION.menuOut),
       }}
     />
   );

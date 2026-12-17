@@ -1435,19 +1435,19 @@ export function elevationShadow(level: ElevationLevel, opts?: ElevationOptions):
 
 /** Motion durations in milliseconds. */
 export const motionTiming = {
-  /** Hover and press tint (`paintTransition(120)`). */
-  hover: 120,
+  /** Hover and press tint. */
+  hover: 60,
   /** A state word, mark, count or diffstat change crossfades in place. */
-  crossfade: 160,
-  /** Sheets, drawers, the ⌘I Inbox sheet: in at 220, out at 180. */
-  sheetIn: 220,
-  sheetOut: 180,
+  crossfade: 80,
+  /** Sheets, drawers, the ⌘I Inbox sheet: in at 110, out at 90. */
+  sheetIn: 110,
+  sheetOut: 90,
   /** Menus and popovers: fade + 4 px rise. */
-  popover: 160,
+  popover: 80,
   popoverRise: 4,
   /** Toasts: fade + 8 px rise in, faster out. */
-  toastIn: 220,
-  toastOut: 160,
+  toastIn: 110,
+  toastOut: 80,
   toastRise: 8,
   /** The working pulse: `animationName: "pulse"`, infinite. */
   pulse: 1600,
@@ -1455,12 +1455,12 @@ export const motionTiming = {
   matrixStagger: 140,
   matrixLoop: 680,
   /** An answered prompt fades to `textMuted`, holds, then collapses. */
-  answeredFade: 160,
+  answeredFade: 80,
   answeredHold: 1600,
   /** A cited card's `accentSoft` fades out. */
   citationFade: 600,
   /** `SceneTransition` fade. */
-  scene: 160,
+  scene: 80,
 } as const;
 
 /** What never animates (visual spec §2.6). */

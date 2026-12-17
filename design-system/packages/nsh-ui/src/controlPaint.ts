@@ -1,11 +1,12 @@
 import type { ViewStyle } from "nsh";
-import { sizeToken, token, useAppearance } from "./appearance";
+import { token, useAppearance } from "./appearance";
 import type { ButtonVariant, IconButtonVariant } from "./controls";
+import { MOTION_DURATION } from "./motion";
 
 export function controlPaintTransition(): ViewStyle {
   return {
     transitionProperty: "background-color, border-color, color",
-    transitionDuration: sizeToken("motion.duration.fast"),
+    transitionDuration: MOTION_DURATION.fast,
     transitionTimingFunction: "linear",
   };
 }

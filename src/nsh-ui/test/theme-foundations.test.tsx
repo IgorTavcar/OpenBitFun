@@ -29,7 +29,7 @@ import {
   type Palette,
   type TextRole,
 } from "../src/theme";
-import { desktopWheelLineHeight, paintTransition, pressTransition, wheelDeltaPoints } from "../src/ui/motion";
+import { MOTION_DURATION, desktopWheelLineHeight, paintTransition, pressTransition, wheelDeltaPoints } from "../src/ui/motion";
 import { DEFAULT_TOAST_DURATION_MS } from "../src/ui/overlays";
 
 function channel(value: number): number {
@@ -166,9 +166,17 @@ test("forwarded wheel input preserves fractional points and reversals", () => {
   expect(wheelDeltaPoints({ delta, deltaMode: "lines" })).toBe(-2.25 * line);
 });
 
-test("shared control transitions advance linearly and keep the pulse duration", () => {
+test("shared control transitions advance linearly on the 2x faster scale and keep the pulse duration", () => {
   expect(paintTransition().transitionTimingFunction).toBe("linear");
   expect(pressTransition().transitionTimingFunction).toBe("linear");
+  expect(paintTransition().transitionDuration).toBe(MOTION_DURATION.fast);
+  expect(pressTransition().transitionDuration).toBe(MOTION_DURATION.fast);
+  expect(MOTION_DURATION.fast).toBe(70);
+  expect(MOTION_DURATION.menuIn).toBe(80);
+  expect(MOTION_DURATION.menuOut).toBe(55);
+  expect(MOTION_DURATION.popover).toBe(100);
+  expect(MOTION_DURATION.sheetInDesktop).toBe(100);
+  expect(MOTION_DURATION.sheetOutDesktop).toBe(70);
   expect(motionTiming.pulse).toBe(1600);
 });
 

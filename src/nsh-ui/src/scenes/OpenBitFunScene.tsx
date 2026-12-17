@@ -435,7 +435,7 @@ function UserBubble(props: { text: string; pending?: boolean }) {
           backgroundColor: palette().userBubble,
           opacity: props.pending ? 0.72 : 1,
           gap: space.xs,
-          ...paintTransition(160),
+          ...paintTransition(),
         }}
       >
         <Text

@@ -288,7 +288,7 @@ function PetSessionBubbleCard(props: {
         opacity: 0.88,
         cursor: "pointer",
         userSelect: "none",
-        ...pressTransition(120),
+        ...pressTransition(),
       }}
     >
       {/* Keep `popoverBg` opaque on the card so translucent `panelHover` overlays stay legible over light desktop backgrounds. */}
@@ -304,7 +304,7 @@ function PetSessionBubbleCard(props: {
           paddingRight: space.xs,
           paddingVertical: space.chip,
           backgroundColor: "transparent",
-          ...pressTransition(120),
+          ...pressTransition(),
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
@@ -461,7 +461,7 @@ export function PetWindowContent(props: PetWindowContentProps) {
           borderRadius: radii.md,
           cursor: "grab",
           userSelect: "none",
-          ...pressTransition(120),
+          ...pressTransition(),
         }}
       >
         <PetSprite pet={props.pet} state={petState()} height={props.height} />
@@ -527,7 +527,7 @@ export function PetCharacterGrid() {
                     borderRadius: radii.md,
                     cursor: busy() ? "default" : "pointer",
                     userSelect: "none",
-                    ...pressTransition(120),
+                    ...pressTransition(),
                   }}
                 >
                   <PetStill pet={pet()} height={PET_PREVIEW_HEIGHT} />
