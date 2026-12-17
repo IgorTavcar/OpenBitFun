@@ -60,11 +60,10 @@ test("ACP transcript restores the active client and keeps per-turn attribution a
 test("a live ACP handoff supersedes late transcript, start, usage and permission events", async () => {
   let resolveView!: (value: unknown) => void;
   const pending = new Promise(resolve => { resolveView = resolve; });
-  let delay = false;
-  let requested = false;
+  let onRead: (() => void) | undefined;
   const backend = host(() => {
-    if (!delay) return { sessionId, mode: "full", hasEarlier: false, agentType: "acp:claude-code", turns: [] };
-    requested = true;
+    if (!onRead) return { sessionId, mode: "full", hasEarlier: false, agentType: "acp:claude-code", turns: [] };
+    onRead();
     return pending;
   });
   const app = await open("../App.tsx", { ...desktop, host: { handlers: backend.handlers } });
@@ -72,9 +71,13 @@ test("a live ACP handoff supersedes late transcript, start, usage and permission
   await app.waitFor("Model for claude-code");
   const send = (event: string, payload: Record<string, unknown>) =>
     app.host.send("openbitfun.event", { event, payload: { sessionId, ...payload } });
-  delay = true;
+  // A concurrent app.waitUntil can take the held read and block on resolveView below.
+  const requested = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Transcript read did not start within 5 s")), 5_000);
+    onRead = () => { clearTimeout(timer); resolve(); };
+  });
   const reading = send("agentic://session-history-changed", { settledTurnId: "turn-1" });
-  await app.waitUntil(() => requested, { timeout: 5_000 });
+  await requested;
   await send("agentic://dialog-turn-started", { turnId: "turn-2", agentType: "acp:agy", userInput: "Plan" });
   await send("agentic://dialog-turn-started", {
     turnId: "turn-3", agentType: "acp:codex", userInput: "Implement",

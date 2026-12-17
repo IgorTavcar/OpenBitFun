@@ -36,6 +36,7 @@ import {
   focusedPane,
   isSessionArchived,
   navigateScene,
+  onSessionCreated,
   onSessionTitlePatched,
   rememberWorkspaceSessionSummaries,
   secondarySessionDevice,
@@ -277,6 +278,11 @@ export function refreshLoadedWorkspacePage(deviceId: string, workspaceId: string
   inFlight.delete(JSON.stringify([key, undefined, undefined, count]));
   void loadWorkspaceSessions(device, workspaceId, count);
 }
+
+// Once a local workspace loses focus, its cached page takes over from sessions().
+onSessionCreated(({ deviceId, workspaceId }) => {
+  if (!fleetActive()) refreshLoadedWorkspacePage(deviceId, workspaceId);
+});
 
 /** Without the fleet layer: a workspace other than the open one reads its own catalogue when unfolded. */
 export function loadLocalWorkspace(workspaceId: string): Promise<SessionPage | null> {

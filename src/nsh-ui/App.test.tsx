@@ -4645,7 +4645,9 @@ test("a background download from an older host still shows progress and asks bef
   let version: string | null = null;
   let statusReads = 0;
   let manualDownloads = 0;
-  let finishCheck: (() => void) | undefined;
+  let markRequested!: () => void;
+  const checkRequested = new Promise<void>(resolve => { markRequested = resolve; });
+  let finishCheck!: () => void;
   const target = "2.0.1";
   const app = await open("./App.tsx", {
     ...DESKTOP,
@@ -4660,6 +4662,7 @@ test("a background download from an older host still shows progress and asks bef
         if (args.action === "check_for_updates") {
           return new Promise(resolve => {
             finishCheck = () => resolve({ ok: true, value: { updateAvailable: true, latestVersion: target } });
+            markRequested();
           });
         }
         if (args.action === "download_update") manualDownloads++;
@@ -4671,14 +4674,14 @@ test("a background download from an older host still shows progress and asks bef
   await app.waitUntil(() => statusReads > 0);
   await app.press("label:account-row");
   const checking = app.press("Check for updates");
-  await app.waitUntil(() => Boolean(finishCheck));
-  const started = app.host.send("openbitfun.event", {
+  await checkRequested;
+  await app.host.send("openbitfun.event", {
     event: "openbitfun-update-progress",
     payload: { version: target, phase: "downloading", fraction: null },
   });
   await app.waitFor("id:app-update-progress");
-  finishCheck?.();
-  await Promise.all([checking, started]);
+  finishCheck();
+  await checking;
   await app.press("label:account-row");
   await app.waitFor("Downloading update…");
   expect(app.shows("Check for updates")).toBe(false);

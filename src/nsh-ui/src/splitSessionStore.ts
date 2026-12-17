@@ -942,12 +942,15 @@ export async function createSecondarySession(
     );
     refreshCreatedSessionRow(targetWs, device, created?.sessionId);
     if (created?.sessionId) {
+      if (!created.reused) {
+        const createdModel = (created.modelId ?? created.modelName ?? "").trim() || undefined;
+        notifySessionCreated({ sessionId: created.sessionId, deviceId: device, workspaceId: targetWs, modelId: createdModel });
+      }
       if (secondarySessionKey() !== originalSession || splitPaneOpen() !== wasOpen) return;
       if (created.reused) {
         selectSecondarySession(created.sessionId, device, targetWs);
         return;
       }
-      const createdModel = (created.modelId ?? created.modelName ?? "").trim() || undefined;
       rememberWorkspaceSessionSummaries(device, [{
         sessionId: created.sessionId,
         sessionName: created.sessionName || tr("nav.newSession"),
@@ -961,7 +964,6 @@ export async function createSecondarySession(
         lastUpdated: Date.now(),
         messageCount: 0,
       }]);
-      notifySessionCreated({ sessionId: created.sessionId, deviceId: device, modelId: createdModel });
       selectSecondarySession(created.sessionId, device, targetWs, { freshlyCreated: true });
     }
   });

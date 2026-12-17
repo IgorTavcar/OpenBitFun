@@ -479,6 +479,74 @@ test("without the fleet layer the tree lists this machine's workspaces under one
   expect(app.shows("sidebar-new-workspace")).toBe(true);
 });
 
+function localWorkspaceBackend() {
+  return createBackend({
+    openedWorkspaces: [
+      { id: "a", name: "Project A", rootPath: "/a", workspaceKind: "local" },
+      { id: "b", name: "Project B", rootPath: "/b", workspaceKind: "local" },
+    ],
+    currentWorkspaceId: "b",
+    sessions: [
+      { sessionId: "a1", workspaceId: "a", sessionName: "First A", messageCount: 1 },
+      { sessionId: "b1", workspaceId: "b", sessionName: "First B", messageCount: 1 },
+    ],
+  });
+}
+
+async function openLocalWorkspaces(backend: ReturnType<typeof createBackend>) {
+  const app = await open("../App.tsx", { ...DESKTOP, platform: "windows", host: { handlers: backend.handlers } });
+  // Start in B so the sidebar has already read A's page before creation.
+  await app.waitFor("id:sidebar-session-b1");
+  await app.waitFor("id:sidebar-session-a1");
+  await app.press("id:sidebar-session-a1");
+  await app.hover("id:sidebar-workspace-row-a");
+  return app;
+}
+
+test("without Fleet a new running session stays reachable after switching workspaces", async () => {
+  const backend = localWorkspaceBackend();
+  const app = await openLocalWorkspaces(backend);
+  await app.press("sidebar-new-session-a");
+  const row = "id:sidebar-session-session-new";
+  await app.waitUntil(() => app.accessibility(row)?.selected === true);
+  backend.setRunningTurn("session-new", "turn-new");
+  await app.host.send("openbitfun.event", {
+    event: "agentic://dialog-turn-started",
+    payload: { sessionId: "session-new", turnId: "turn-new", userInput: "Run tests" },
+  });
+  await app.waitFor(`${row} >> label:Working`);
+  await app.press("id:sidebar-session-b1");
+  await app.waitUntil(() => app.accessibility("id:sidebar-session-b1")?.selected === true);
+  expect(app.shows("id:sidebar-session-a1")).toBe(true);
+  expect(app.shows(`${row} >> label:Working`)).toBe(true);
+  await app.press(row);
+  await app.waitUntil(() => app.accessibility(row)?.selected === true);
+});
+
+test("a late session creation refreshes its original workspace without taking focus back", async () => {
+  const backend = localWorkspaceBackend();
+  const invoke = backend.handlers["openbitfun.invoke"];
+  let markRequested!: () => void;
+  const requested = new Promise<void>(resolve => { markRequested = resolve; });
+  let finish!: () => void;
+  backend.handlers["openbitfun.invoke"] = data => {
+    if ((data as { action: string }).action !== "create_session") return invoke(data);
+    return new Promise(resolve => {
+      finish = () => resolve(invoke(data));
+      markRequested();
+    });
+  };
+  const app = await openLocalWorkspaces(backend);
+  const creating = app.press("sidebar-new-session-a");
+  await requested;
+  await app.press("id:sidebar-session-b1");
+  await app.waitUntil(() => app.accessibility("id:sidebar-session-b1")?.selected === true);
+  finish();
+  await creating;
+  await app.waitFor("id:sidebar-session-session-new");
+  expect(app.accessibility("id:sidebar-session-b1")?.selected).toBe(true);
+});
+
 test("a phone's Sessions tab is the same tree with touch-sized rows and its actions shown", async () => {
   const { app } = await openFleet(navigator(), PHONE);
   await app.waitFor("label:session-list-scene");

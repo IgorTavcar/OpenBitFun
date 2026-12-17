@@ -2757,16 +2757,19 @@ export function sessionStarted(sessionId: string | null): boolean {
   return row.messageCount === undefined || row.messageCount > 0;
 }
 
-const sessionCreatedHandlers = new Set<(info: { sessionId: string; deviceId: string; modelId?: string }) => void>();
+interface SessionCreatedInfo extends WorkspaceKey {
+  sessionId: string;
+  modelId?: string;
+}
 
-export function onSessionCreated(
-  handler: (info: { sessionId: string; deviceId: string; modelId?: string }) => void,
-): () => void {
+const sessionCreatedHandlers = new Set<(info: SessionCreatedInfo) => void>();
+
+export function onSessionCreated(handler: (info: SessionCreatedInfo) => void): () => void {
   sessionCreatedHandlers.add(handler);
   return () => sessionCreatedHandlers.delete(handler);
 }
 
-export function notifySessionCreated(info: { sessionId: string; deviceId: string; modelId?: string }): void {
+export function notifySessionCreated(info: SessionCreatedInfo): void {
   for (const handler of sessionCreatedHandlers) {
     handler(info);
   }
@@ -2804,7 +2807,7 @@ export async function createSessionInWorkspace(
         chosenAgentType.set(created.agentType.trim());
       }
       const createdModel = (created.modelId ?? created.modelName ?? "").trim() || undefined;
-      notifySessionCreated({ sessionId: created.sessionId, deviceId: device, modelId: createdModel });
+      notifySessionCreated({ sessionId: created.sessionId, deviceId: device, workspaceId, modelId: createdModel });
     }
     refreshCreatedSessionRow(workspaceId, device, created?.sessionId);
     if (created?.sessionId) {
