@@ -40,7 +40,7 @@ import {
 import { tr, type MessageKey } from "../i18n";
 import { addReviewNote, editingReviewNote, patchLineNumber, removeReviewNote, reviewNotesFor, updateReviewNote, type ReviewNote } from "../reviewStore";
 import { openSessionFileLink } from "../fileOpenAction";
-import { activeSessionId, activeSessionKey, activeWorkspace, deviceContext, selectSession } from "../state";
+import { activeSessionDevice, activeSessionId, activeSessionKey, activeWorkspace, deviceContext, selectSession, sessionKey } from "../state";
 import { FlowDisclosureRow, FlowRowIconSlot, flowTranscriptRowStyle } from "../../../../design-system/packages/nsh-ui/src/conversation";
 import { compactLayout, controlHeight, designControlColors, fontMono, layout, palette, radii, space, textLineHeight, textSize, tintedInk, uiFontWeight } from "../theme";
 import { normalizeToolName, toolAwaitsApproval, toolInputRecord } from "../toolPresentation";
@@ -786,7 +786,7 @@ function ReviewNoteView(props: { note: ReviewNote }) {
   );
 }
 
-function DiffBody(props: { call: ToolCallView; kind: ToolKind }) {
+function DiffBody(props: { call: ToolCallView; kind: ToolKind; owner?: AttachmentPreviewOwner }) {
   const maxHeight = 240;
   const lineHeight = () => textLineHeight(12, 18 / 12);
   const contentHeight = signal(maxHeight);
@@ -799,8 +799,12 @@ function DiffBody(props: { call: ToolCallView; kind: ToolKind }) {
     }
     return diffOf(props.call.input);
   });
+  const ownerKey = () =>
+    props.owner?.sessionId
+      ? sessionKey(props.owner.sessionId, props.owner.deviceId ?? undefined)
+      : activeSessionKey();
   const notes = computed(() =>
-    reviewNotesFor(activeSessionKey()).filter(note => note.path === (filePath() ?? "")),
+    reviewNotesFor(ownerKey()).filter(note => note.path === (filePath() ?? "")),
   );
   return (
     <If when={change()}>
@@ -844,7 +848,7 @@ function DiffBody(props: { call: ToolCallView; kind: ToolKind }) {
                   accessibilityLabel={tr("reviewNotes.add")}
                   tooltip={resolveTooltip(tr("reviewNotes.add"))}
                   onPress={() => {
-                    const key = activeSessionKey();
+                    const key = ownerKey();
                     if (!key) return;
                     const side: "old" | "new" = range.side === "old" ? "old" : "new";
                     const patch = "patch" in value() ? (value() as { patch: string }).patch : undefined;
@@ -1429,7 +1433,7 @@ function ToolBody(props: { subagentHeaderAction?: boolean; call: ToolCallView; c
         <ChecklistBody call={props.call} />
       </If>
       <If when={kind() === "edit" || kind() === "write"}>
-        <DiffBody call={props.call} kind={kind()} />
+        <DiffBody call={props.call} kind={kind()} owner={props.owner} />
       </If>
       <If when={kind() === "exec" ? execCommandOf(props.call) : ""}>
         {command => (
@@ -1551,7 +1555,7 @@ function ToolBody(props: { subagentHeaderAction?: boolean; call: ToolCallView; c
       </If>
       {/* wave22-p5: an MCP tool with an interactive UI opens it in a panel. */}
       <If when={kind() === "mcp"}>
-        <McpAppLauncher call={props.call} cardId={props.cardId} />
+        <McpAppLauncher call={props.call} cardId={props.cardId} deviceId={() => props.owner.deviceId ?? activeSessionDevice()} />
       </If>
       <If when={report()}>
         {value => <CodeReviewReport report={value()} actions={

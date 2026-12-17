@@ -93,11 +93,62 @@ export const agentPickerOpen = signal(false);
 export const agentNotice = signal("");
 const catalogSession = signal<{ key: string; started: boolean } | null>(null);
 
-/** Read-only mode catalog for a non-primary pane on another workspace or device. */
+/** Read-only/writable mode catalog per target (`<deviceId>\0<workspaceId>\0<sessionId>`) for non-primary panes. */
 export const secondaryAgentChoices = signal<AgentChoice[]>([]);
 export const secondaryAgentCatalogNotice = signal("");
+const targetCatalogs = signal<Record<string, { choices: AgentChoice[]; started?: boolean; answered: boolean; notice: string }>>({});
 let secondaryCatalogKey: string | null = null;
 let secondaryCatalogGeneration = 0;
+
+export interface AgentModeTarget {
+  workspaceId: string;
+  workspacePath?: string;
+  sessionId?: string | null;
+  deviceId?: string;
+}
+
+function targetCatalogKeyOf(target: Pick<AgentModeTarget, "workspaceId" | "sessionId" | "deviceId">): string {
+  return `${target.deviceId ?? ""}\u0000${target.workspaceId}\u0000${target.sessionId ?? ""}`;
+}
+
+export function agentCatalogForTarget(target: Pick<AgentModeTarget, "workspaceId" | "sessionId" | "deviceId"> | null) {
+  if (!target?.workspaceId) return null;
+  return targetCatalogs()[targetCatalogKeyOf(target)] ?? null;
+}
+
+export function isSessionAgentLocked(options: {
+  sessionId: string | null;
+  deviceId?: string;
+  workspaceId?: string | null;
+  hasPendingOrRunning: boolean;
+  turnsCount: number;
+  messageCount?: number;
+  isPrimary?: boolean;
+}): boolean {
+  const { sessionId, deviceId, workspaceId, hasPendingOrRunning, turnsCount, messageCount, isPrimary } = options;
+  if (sessionId) {
+    if (hasPendingOrRunning || turnsCount > 0) return true;
+    const key = sessionKey(sessionId, deviceId);
+    const primaryCatalog = catalogSession();
+    const targetCatalog = workspaceId
+      ? targetCatalogs()[targetCatalogKeyOf({ workspaceId, sessionId, deviceId })]
+      : undefined;
+    const started = primaryCatalog?.key === key
+      ? primaryCatalog.started
+      : targetCatalog?.started;
+    if (started || (messageCount ?? 0) > 0) return true;
+    // A metadata-only session stays locked until the host confirms it is empty.
+    if (started === undefined && messageCount === undefined) return true;
+  }
+  const targetCatalog = !isPrimary && workspaceId
+    ? targetCatalogs()[targetCatalogKeyOf({ workspaceId, sessionId, deviceId })]
+    : undefined;
+  const answered = targetCatalog ? targetCatalog.answered : agentCatalogAnswered();
+  if (!answered) return false;
+  const choices = targetCatalog ? targetCatalog.choices : agentChoices();
+  if (choices.length !== 1) return false;
+  return agentIdsMatch(agentTypeOf(sessionId, deviceId), choices[0]!.id);
+}
 
 export function partitionAgentChoices(choices: readonly AgentChoice[]): {
   profiles: AgentChoice[];
@@ -376,14 +427,15 @@ export async function loadAgentModes(workspaceId: string): Promise<string | null
   return promise;
 }
 
-export async function loadAgentModesForTarget(target: {
-  workspaceId: string;
-  workspacePath?: string;
-  sessionId?: string | null;
-  deviceId?: string;
-}, options?: { force?: boolean }): Promise<void> {
-  const key = `${target.deviceId ?? ""}\u0000${target.workspaceId}\u0000${target.sessionId ?? ""}`;
-  if (!options?.force && key === secondaryCatalogKey) return;
+export async function loadAgentModesForTarget(target: AgentModeTarget, options?: { force?: boolean }): Promise<void> {
+  const key = targetCatalogKeyOf(target);
+  const existing = targetCatalogs()[key];
+  if (!options?.force && existing?.answered) {
+    secondaryCatalogKey = key;
+    secondaryAgentChoices.set(existing.choices);
+    secondaryAgentCatalogNotice.set(existing.notice);
+    return;
+  }
   const generation = ++secondaryCatalogGeneration;
   secondaryAgentCatalogNotice.set("");
   if (key !== secondaryCatalogKey) secondaryAgentChoices.set([]);
@@ -398,24 +450,27 @@ export async function loadAgentModesForTarget(target: {
     );
     if (generation !== secondaryCatalogGeneration) return;
     secondaryCatalogKey = key;
-    secondaryAgentChoices.set((catalog.entries ?? []).map(choiceOf));
+    const entries = (catalog.entries ?? []).map(choiceOf);
+    secondaryAgentChoices.set(entries);
     secondaryAgentCatalogNotice.set("");
+    targetCatalogs.update(current => ({
+      ...current,
+      [key]: { choices: entries, started: catalog.sessionStarted, answered: true, notice: "" },
+    }));
   } catch (error) {
     if (generation !== secondaryCatalogGeneration) return;
     secondaryCatalogKey = null;
     secondaryAgentChoices.set([]);
-    secondaryAgentCatalogNotice.set(
-      tr("sessions.agentCatalogUnavailable", { error: error instanceof Error ? error.message : String(error) }),
-    );
+    const notice = tr("sessions.agentCatalogUnavailable", { error: error instanceof Error ? error.message : String(error) });
+    secondaryAgentCatalogNotice.set(notice);
+    targetCatalogs.update(current => ({
+      ...current,
+      [key]: { choices: [], answered: false, notice },
+    }));
   }
 }
 
-export function reloadAgentModesForTarget(target: {
-  workspaceId: string;
-  workspacePath?: string;
-  sessionId?: string | null;
-  deviceId?: string;
-}): void {
+export function reloadAgentModesForTarget(target: AgentModeTarget): void {
   void loadAgentModesForTarget(target, { force: true });
 }
 
@@ -424,29 +479,55 @@ export async function loadAgentPreference(): Promise<void> {
   reloadAgentModes();
 }
 
-/** Apply a draft choice or bind a switchable mode to the current empty session. */
-export async function chooseAgentMode(modeId: string): Promise<void> {
+/** Apply a draft choice or bind a switchable mode to the given (or active) empty session. */
+export async function chooseAgentMode(
+  modeId: string,
+  target?: {
+    sessionId?: string | null;
+    deviceId?: string;
+    workspaceId?: string | null;
+    workspacePath?: string;
+    locked?: boolean;
+  },
+): Promise<void> {
   const id = modeId.trim();
-  if (!id || agentPickerLocked()) return;
+  const locked = target?.locked !== undefined ? target.locked : agentPickerLocked();
+  if (!id || locked) return;
   agentPickerOpen.set(false);
   agentNotice.set("");
-  const sessionId = activeSessionId();
+  const sessionId = target ? (target.sessionId ?? null) : activeSessionId();
   if (!sessionId) {
     // A draft choice; the host records it when a session is created with it.
     chosenAgentType.set(id);
     pendingModeRecord = id;
     return;
   }
-  if (agentIdsMatch(agentTypeOf(sessionId), id)) return;
-  const choice = agentChoices().find(entry => agentIdsMatch(entry.id, id));
+  const device = target?.deviceId !== undefined ? target.deviceId : activeSessionDevice();
+  if (agentIdsMatch(agentTypeOf(sessionId, device), id)) return;
+  const targetCatalog = target?.workspaceId
+    ? targetCatalogs()[targetCatalogKeyOf({ workspaceId: target.workspaceId, sessionId, deviceId: device })]
+    : undefined;
+  const choices = targetCatalog?.answered ? targetCatalog.choices : agentChoices();
+  const choice = choices.find(entry => agentIdsMatch(entry.id, id));
   if (choice?.switchable === false) return;
-  await bindSessionAgent(sessionId, id);
+  await bindSessionAgent(sessionId, id, {
+    deviceId: device,
+    workspaceId: target?.workspaceId,
+    workspacePath: target?.workspacePath,
+  });
 }
 
-async function bindSessionAgent(sessionId: string, modeId: string): Promise<boolean> {
-  const workspaceId = sessions().find(row => row.sessionId === sessionId)?.workspaceId || activeWorkspaceId();
+async function bindSessionAgent(
+  sessionId: string,
+  modeId: string,
+  target?: { deviceId?: string; workspaceId?: string | null; workspacePath?: string },
+): Promise<boolean> {
+  const device = target?.deviceId !== undefined ? target.deviceId : activeSessionDevice();
+  const workspaceId =
+    target?.workspaceId ||
+    sessions().find(row => row.sessionId === sessionId)?.workspaceId ||
+    activeWorkspaceId();
   const workspace = activeWorkspaceKey();
-  const device = activeSessionDevice();
   const key = sessionKey(sessionId, device);
   let bound = false;
   await runStep(async () => {
@@ -455,24 +536,29 @@ async function bindSessionAgent(sessionId: string, modeId: string): Promise<bool
         sessionId,
         modeId,
         ...(workspaceId ? { workspaceId } : {}),
+        ...(target?.workspacePath ? { workspacePath: target.workspacePath } : {}),
         includeInternal: false,
       }, { target: device });
       sessionAgentTypes.update(current => ({ ...current, [key]: modeId }));
       bound = true;
-      if (activeWorkspaceKey() !== workspace) return;
-      sessions.update(current =>
-        current.map(row => (row.sessionId === sessionId ? { ...row, agentType: modeId } : row)));
+      if (activeWorkspaceKey() === workspace && (!device || workspace?.deviceId === device)) {
+        sessions.update(current =>
+          current.map(row => (row.sessionId === sessionId ? { ...row, agentType: modeId } : row)));
+      }
       if (activeSessionKey() === key) chosenAgentType.set(modeId);
       // The host may have advanced last_mode_id. A pending catalogue read predates the write.
       loadedDefaultWorkspaceId = null;
       loadedDefaultModeId = null;
       if (inFlightLoad) reloadAgentModes();
     } catch (error) {
-      if (activeWorkspaceKey() !== workspace || activeSessionKey() !== key) return;
       const message = error instanceof Error ? error.message : String(error);
       if (message.includes("session_mode_locked")) {
         // Another client may have started the session since the catalogue read.
-        reloadAgentModes();
+        if (workspaceId && (sessionId !== activeSessionId() || device !== activeSessionDevice() || workspaceId !== activeWorkspaceId())) {
+          reloadAgentModesForTarget({ workspaceId, workspacePath: target?.workspacePath, sessionId, deviceId: device });
+        } else {
+          reloadAgentModes();
+        }
         return;
       }
       agentNotice.set(message);

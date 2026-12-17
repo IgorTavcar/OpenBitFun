@@ -18,6 +18,7 @@ import {
   type WebViewRef,
 } from "nsh";
 import {
+  backgroundCommandsTarget,
   backgroundInputDraft,
   backgroundOutputNotice,
   backgroundOutputOpen,
@@ -26,9 +27,11 @@ import {
   controlBackgroundCommand,
   loadBackgroundCommands,
   openBackgroundOutput,
-  runningBackgroundCommands,
+  runningBackgroundCommandsFor,
+  selectBackgroundCommandsDialogTarget,
   sendBackgroundInput,
   type BackgroundCommand,
+  type BackgroundCommandsTarget,
 } from "../backgroundCommandsStore";
 import { listenEvent, type EventMeta } from "../bridge";
 import {
@@ -115,19 +118,26 @@ function goalTarget(): GoalTarget | null {
 }
 
 let extrasMountCount = 0;
-let extrasTimer: ReturnType<typeof setTimeout> | null = null;
+const backgroundRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const watchedBackgroundTargets = new Set<() => BackgroundCommandsTarget | null>();
 let extrasUnsubscribe: Array<() => void> = [];
 
-/** Starts the per-session reads; mounted once with the session scene. */
+/** Keeps one session pane's background commands loaded and refreshed live. */
+export function watchPaneBackgroundCommands(target: () => BackgroundCommandsTarget | null): void {
+  watchedBackgroundTargets.add(target);
+  effect(() => {
+    const current = target();
+    if (current?.sessionId) void loadBackgroundCommands(current);
+  });
+  cleanup(() => {
+    watchedBackgroundTargets.delete(target);
+  });
+}
+
+/** Starts the shared session-extras event subscriptions; mounted once with the session scene. */
 export function useSessionExtras(): void {
   subscribeGoalEvents();
   subscribeSideQuestionEvents();
-  effect(() => {
-    const target = goalTarget();
-    if (!target) return;
-    void loadSessionGoal(target);
-    void loadBackgroundCommands({ sessionId: target.sessionId, deviceId: target.deviceId });
-  });
   effect(() => {
     const target = mcpPromptTarget();
     if (target && !target.current()) closeTargetMcpPrompt();
@@ -136,14 +146,22 @@ export function useSessionExtras(): void {
   extrasMountCount += 1;
   if (extrasMountCount === 1) {
     const refresh = (sessionId: string | null | undefined, origin: string) => {
-      const target = goalTarget();
-      if (!target || sessionId !== target.sessionId || (origin && target.deviceId && origin !== target.deviceId)) return;
-      if (extrasTimer) return;
-      extrasTimer = setTimeout(() => {
-        extrasTimer = null;
-        const current = goalTarget();
-        if (current) void loadBackgroundCommands(current);
-      }, 600);
+      if (!sessionId) return;
+      for (const readTarget of watchedBackgroundTargets) {
+        const target = untracked(readTarget);
+        if (!target || target.sessionId !== sessionId) continue;
+        if (origin && target.deviceId && origin !== target.deviceId) continue;
+        const key = `${target.deviceId}/${target.sessionId}`;
+        if (backgroundRefreshTimers.has(key)) continue;
+        const timer = setTimeout(() => {
+          backgroundRefreshTimers.delete(key);
+          const latest = untracked(readTarget);
+          if (latest && `${latest.deviceId}/${latest.sessionId}` === key) {
+            void loadBackgroundCommands(latest);
+          }
+        }, 600);
+        backgroundRefreshTimers.set(key, timer);
+      }
     };
     const refreshTurn = (payload: { sessionId?: string }, meta: EventMeta) => refresh(payload?.sessionId, meta.origin);
     extrasUnsubscribe = [
@@ -157,10 +175,8 @@ export function useSessionExtras(): void {
     extrasMountCount -= 1;
     if (extrasMountCount <= 0) {
       extrasMountCount = 0;
-      if (extrasTimer) {
-        clearTimeout(extrasTimer);
-        extrasTimer = null;
-      }
+      for (const timer of backgroundRefreshTimers.values()) clearTimeout(timer);
+      backgroundRefreshTimers.clear();
       for (const unsubscribe of extrasUnsubscribe) unsubscribe();
       extrasUnsubscribe = [];
     }
@@ -567,11 +583,19 @@ function backgroundStatusWord(command: BackgroundCommand): string {
   return key ? tr(key) : command.status;
 }
 
-export function BackgroundCommandsButton(): JSX.Element {
-  const running = computed(() => runningBackgroundCommands().length);
+export function BackgroundCommandsButton(props: {
+  target?: () => BackgroundCommandsTarget | null;
+  onFocusPane?: () => void;
+} = {}): JSX.Element {
+  const resolveTarget = (): BackgroundCommandsTarget | null => {
+    if (props.target) return props.target();
+    const id = activeSessionId();
+    return id ? { sessionId: id, deviceId: activeSessionDevice() } : null;
+  };
+  const running = computed(() => runningBackgroundCommandsFor(resolveTarget()).length);
   const description = () => formatPlural(running(), "background.runningOne", "background.runningOther");
   return (
-    <If when={Boolean(activeSessionId()) && running() > 0}>
+    <If when={Boolean(resolveTarget()?.sessionId) && running() > 0}>
       <Button
         testID="background-commands-button"
         leadingIcon="terminal"
@@ -582,8 +606,10 @@ export function BackgroundCommandsButton(): JSX.Element {
         size={compactLayout() ? "sm" : "xs"}
         style={compactLayout() ? { minWidth: layout.touchTarget, minHeight: layout.touchTarget } : undefined}
         onPress={() => {
-          const target = goalTarget();
+          const target = resolveTarget();
           if (!target) return;
+          props.onFocusPane?.();
+          selectBackgroundCommandsDialogTarget(target);
           void loadBackgroundCommands(target);
           backgroundListOpen.set(true);
         }}
@@ -592,12 +618,16 @@ export function BackgroundCommandsButton(): JSX.Element {
   );
 }
 
-function BackgroundCommandRow(props: { command: BackgroundCommand }) {
+function BackgroundCommandRow(props: { command: BackgroundCommand; target: BackgroundCommandsTarget | null }) {
   return (
     <View
       role="button"
       accessibilityLabel={`background-command-${props.command.execSessionId}`}
-      onPress={() => void openBackgroundOutput(props.command, activeSessionDevice())}
+      onPress={() => void openBackgroundOutput(
+        props.command,
+        props.target?.deviceId ?? activeSessionDevice(),
+        props.target?.sessionId,
+      )}
       style={{
         flexDirection: "row",
         alignItems: "center",
@@ -636,6 +666,8 @@ function BackgroundCommandRow(props: { command: BackgroundCommand }) {
 function BackgroundCommandsDialog(): JSX.Element {
   const viewing = () => backgroundOutputOpen();
   const running = () => viewing()?.status === "running";
+  const currentTarget = () => backgroundCommandsTarget();
+  const runningList = computed(() => runningBackgroundCommandsFor(currentTarget()));
   return (
     <ModalDialog
       open={backgroundListOpen()}
@@ -647,6 +679,7 @@ function BackgroundCommandsDialog(): JSX.Element {
       onClose={() => {
         closeBackgroundOutput();
         backgroundListOpen.set(false);
+        selectBackgroundCommandsDialogTarget(null);
       }}
       footer={
         <If when={viewing()}>
@@ -684,11 +717,11 @@ function BackgroundCommandsDialog(): JSX.Element {
         when={viewing()}
         else={
           <View style={{ gap: space.hair }}>
-            <If when={runningBackgroundCommands().length === 0}>
+            <If when={runningList().length === 0}>
               <Text style={textStyle("body", { color: palette().textSecondary })}>{tr("background.none")}</Text>
             </If>
-            <Each of={runningBackgroundCommands()} key={command => `${command.remote}:${command.execSessionId}`}>
-              {command => <BackgroundCommandRow command={command()} />}
+            <Each of={runningList()} key={command => `${command.remote}:${command.execSessionId}`}>
+              {command => <BackgroundCommandRow command={command()} target={currentTarget()} />}
             </Each>
           </View>
         }
@@ -858,17 +891,18 @@ const appDescriptors = signal<Record<string, McpAppDescriptor | null>>({});
 const pendingAppLookups = new Set<string>();
 
 /** "Open app" on a finished MCP tool call whose tool declares a UI; nothing otherwise. */
-export function McpAppLauncher(props: { call: ToolCallView; cardId: string }): JSX.Element {
+export function McpAppLauncher(props: { call: ToolCallView; cardId: string; deviceId?: () => string }): JSX.Element {
   const done = computed(() => props.call.status === "completed" || props.call.success === true);
-  const key = computed(() => `${activeSessionDevice()}/${props.cardId}`);
+  const device = () => (props.deviceId ? props.deviceId() : activeSessionDevice());
+  const key = computed(() => `${device()}/${props.cardId}`);
   effect(() => {
     if (!done()) return;
     const currentKey = key();
-    const device = activeSessionDevice();
+    const currentDevice = device();
     const call = props.call;
     if (currentKey in untracked(appDescriptors) || pendingAppLookups.has(currentKey)) return;
     pendingAppLookups.add(currentKey);
-    void mcpAppFor(call, device)
+    void mcpAppFor(call, currentDevice)
       .then(found => {
         appDescriptors.set({ ...untracked(appDescriptors), [currentKey]: found });
       })

@@ -1579,8 +1579,8 @@ function applyRoundStartedToSlot(slot: LivePaneSlot, sessionId: string, payload:
     );
     slot.liveTurn.set(updated);
   });
-  if (sessionId && hasPendingSteeringForSession(sessionId)) {
-    void loadQueueForSession(sessionId, true);
+  if (sessionId && hasPendingSteeringForSession(sessionId, eventOrigin)) {
+    void loadQueueForSession(sessionId, true, eventOrigin);
   }
 }
 
@@ -1909,11 +1909,12 @@ export function subscribeAgentEvents(): void {
     if (sessionId) clearPromptSuggestion(sessionId, eventOrigin);
 
     const queueSession = sessionId || activeSessionId() || "";
+    const queueDevice = sessionId ? eventOrigin : activeSessionDevice();
     let dequeuedImages: ImageAttachment[] = [];
     if (queueSession && running) {
-      const hadQueued = queueForSession(queueSession).length > 0;
-      dequeuedImages = markQueuedTurnStarted(queueSession, running);
-      if (hadQueued) void loadQueueForSession(queueSession, true);
+      const hadQueued = queueForSession(queueSession, queueDevice).length > 0;
+      dequeuedImages = markQueuedTurnStarted(queueSession, running, queueDevice);
+      if (hadQueued) void loadQueueForSession(queueSession, true, queueDevice);
     }
 
     if (running && !snapshotStepStart) rememberFollowedTurn(key, running);
@@ -1992,8 +1993,9 @@ export function subscribeAgentEvents(): void {
       );
     }
 
+    const queueDevice = rawSession ? eventOrigin : activeSessionDevice();
     if (sessionId && !matchesSessionActiveTurn(sessionId, eventTurnId)) {
-      if (drainQueue) void loadQueueForSession(sessionId, true);
+      if (drainQueue) void loadQueueForSession(sessionId, true, queueDevice);
       return;
     }
 
@@ -2014,7 +2016,7 @@ export function subscribeAgentEvents(): void {
         if (!eventTurnId || !parked?.turnId || parked.turnId === eventTurnId) {
           parkedTurns.delete(key);
         }
-        if (drainQueue) void loadQueueForSession(rawSession, true);
+        if (drainQueue) void loadQueueForSession(rawSession, true, eventOrigin);
       }
       return;
     }
@@ -2038,7 +2040,7 @@ export function subscribeAgentEvents(): void {
     if (sessionId) {
       settlingTurns.set(keyOf(sessionId), { turnId: effectiveTurnId, afterPersist: kind !== "completed" });
       void settleSlotCompletedTurn(slot, sessionId, effectiveTurnId, kind !== "completed");
-      if (drainQueue) void loadQueueForSession(sessionId, true);
+      if (drainQueue) void loadQueueForSession(sessionId, true, queueDevice);
     } else {
       batch(() => {
         clearSlotStreams(slot);
@@ -2220,7 +2222,7 @@ export function subscribeAgentEvents(): void {
     clearPromptSuggestion(sessionId, eventOrigin);
     forgetComposerDraft(sessionKey(sessionId, eventOrigin));
     dismissSteeringBubble(key);
-    forgetQueueForSession(sessionId);
+    forgetQueueForSession(sessionId, eventOrigin);
     clearReviewQueue(key);
     removeSessionFromEvent(sessionId, eventOrigin);
   });
