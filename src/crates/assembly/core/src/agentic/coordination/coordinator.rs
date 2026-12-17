@@ -13202,30 +13202,49 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
     }
 
     async fn resolve_fresh_subagent_model_target(
-        &self,
         explicit_model_id: Option<&str>,
         inherit_parent_model: bool,
         agent_type: &str,
-        parent_session_id: &str,
+        parent_config: &SessionConfig,
     ) -> OpenBitFunResult<ModelSelection> {
         let defaults = Self::agent_model_defaults().await?;
-        let parent = self.parent_model_target(parent_session_id, &defaults)?;
+        let parent = Self::model_target_from_config(parent_config, &defaults)?;
         let configured = if inherit_parent_model {
             AgentModelSelection::Inherit
+        } else if let Some(selection) = get_agent_registry()
+            .get_explicit_subagent_model_selection(
+                agent_type,
+                parent_config.workspace_id.as_deref(),
+            )
+            .map(AgentModelSelection::from)
+            .or_else(|| defaults.subagents.builtin.get(agent_type).cloned())
+        {
+            selection
         } else {
-            let parent_session = self
-                .session_manager
-                .get_session(parent_session_id)
-                .ok_or_else(|| {
-                    OpenBitFunError::NotFound(format!("Session not found: {parent_session_id}"))
-                })?;
-            get_agent_registry()
-                .get_explicit_subagent_model_selection(
-                    agent_type,
-                    parent_session.config.workspace_id.as_deref(),
-                )
-                .map(AgentModelSelection::from)
-                .unwrap_or(defaults.builtin(agent_type))
+            // Only the shared fast default may inherit when both roles are unset.
+            // Keep configured roles intact even if their credentials are invalid.
+            let default = defaults.subagents.default;
+            let use_fast =
+                matches!(&default, AgentModelSelection::Model { model_ref } if model_ref == "fast");
+            let parent_has_target = match &parent {
+                ModelSelection::Pool { .. } => true,
+                ModelSelection::Model { model_ref } => {
+                    !matches!(model_ref.as_str(), "fast" | "primary")
+                }
+            };
+            if explicit_model_id.is_none()
+                && use_fast
+                && parent_has_target
+                && SessionManager::load_ai_config_for_session(parent_config)
+                    .await?
+                    .is_some_and(|ai| {
+                        ai.default_models.fast.is_none() && ai.default_models.primary.is_none()
+                    })
+            {
+                AgentModelSelection::Inherit
+            } else {
+                default
+            }
         };
         let target = resolve_subagent_model_target(
             if inherit_parent_model {
@@ -13555,11 +13574,11 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
                     )
                 } else {
                     (
-                        self.resolve_fresh_subagent_model_target(
+                        Self::resolve_fresh_subagent_model_target(
                             model_id.as_deref(),
                             inherit_parent_model,
                             &agent_type,
-                            &request.subagent_parent_info.session_id,
+                            &parent_session.config,
                         )
                         .await?,
                         None,
