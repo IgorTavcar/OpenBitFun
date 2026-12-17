@@ -4,7 +4,7 @@
 import { Canvas, computed, Path2D, Scroll, signal, Text, View } from "nsh";
 import type { Signal } from "nsh";
 import { Input, Slider } from "nsh/base";
-import { compactLayout, controlHeight, fontMono, inputFontSans, layout, palette, radii, space, textLineHeight, textSize, typeScale, uiFontWeight } from "../theme";
+import { canvasFont, compactLayout, controlHeight, fontMono, inputFontSans, layout, palette, radii, space, textLineHeight, textSize, typeScale, uiFontWeight } from "../theme";
 import { Button, SegmentedTabs } from "../ui/primitives";
 import { formatAxisTick, niceAxisScale } from "./chartScale";
 import { desktopWheelLineHeight } from "../ui/motion";
@@ -661,7 +661,7 @@ export function NativeFlameChart(props: { stateKey: string; spec: Record<string,
             const calls = visibleCalls();
             const sel = selectedId();
             cx.clearRect(0, 0, size.width, size.height);
-            cx.font = `500 11px system-ui`;
+            cx.font = canvasFont(11, "500");
             cx.textBaseline = "middle";
             for (const c of calls) {
               const x1 = Math.max(0, ((c.start - s) / w) * size.width);
@@ -684,7 +684,7 @@ export function NativeFlameChart(props: { stateKey: string; spec: Record<string,
                 cx.fillStyle = p.actionSolidFg;
                 const maxChars = Math.max(3, Math.floor((bw - 10) / 6.5));
                 const label = c.name.length > maxChars ? `${c.name.slice(0, maxChars - 1)}…` : c.name;
-                cx.fillText(label, x1 + 6, by + rowH / 2);
+                cx.fillText(label, Math.round(x1 + 6), Math.round(by + rowH / 2));
               }
             }
           }}
@@ -1128,7 +1128,7 @@ export function NativeSimulation(props: {
             const y = (v: number) => top + height - ((v - scale.min) / (scale.max - scale.min || 1)) * height;
 
             cx.clearRect(0, 0, size.width, size.height);
-            cx.font = "11px system-ui";
+            cx.font = canvasFont(11);
             for (const tick of scale.ticks) {
               const py = y(tick);
               cx.strokeStyle = p.borderSubtle;
@@ -1139,7 +1139,7 @@ export function NativeSimulation(props: {
               cx.stroke();
               cx.fillStyle = p.textMuted;
               cx.textAlign = "right";
-              cx.fillText(formatAxisTick(tick), left - 8, py + 4);
+              cx.fillText(formatAxisTick(tick), Math.round(left - 8), Math.round(py + 4));
             }
             cx.textAlign = "left";
 

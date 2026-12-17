@@ -8,6 +8,7 @@ import { createMarkdownStyles } from "../src/ui/markdown";
 import {
   APPEARANCE_PRESETS,
   SPACE_SCALE,
+  canvasFont,
   controlHeight,
   fontMono,
   fontSans,
@@ -22,6 +23,7 @@ import {
   textLineHeight,
   textStyle,
   textTracking,
+  tintedInk,
   typeScale,
   uiFontWeight,
   type Palette,
@@ -327,4 +329,21 @@ test("Windows sans-serif UI weights align Latin with Microsoft YaHei UI's 400 an
     expect(uiFontWeight("700", targetOs)).toBe("700");
     expect(selectedRowFontWeight(targetOs)).toBe("500");
   }
+});
+
+test("tintedInk and canvasFont keep attenuated and Canvas text on native brushes and bundled fonts", () => {
+  expect(tintedInk("#767676", 0.72)).toBe("color-mix(in srgb, #767676 72%, transparent)");
+  expect(tintedInk("#767676", 1)).toBe("#767676");
+  expect(tintedInk("#767676", 1.2)).toBe("#767676");
+  expect(tintedInk("#767676", -0.5)).toBe("color-mix(in srgb, #767676 0%, transparent)");
+
+  const regular = canvasFont(11);
+  expect(regular).toBe(`11px ${fontSans()}`);
+  const medium = canvasFont(11, "500");
+  const expectedMediumWeight = uiFontWeight("500");
+  expect(medium).toBe(
+    expectedMediumWeight === "400" ? `11px ${fontSans()}` : `${expectedMediumWeight} 11px ${fontSans()}`,
+  );
+  const semibold = canvasFont(16, "600");
+  expect(semibold).toBe(`${uiFontWeight("600")} 16px ${fontSans()}`);
 });

@@ -42,7 +42,7 @@ import { addReviewNote, editingReviewNote, patchLineNumber, removeReviewNote, re
 import { openSessionFileLink } from "../fileOpenAction";
 import { activeSessionId, activeSessionKey, activeWorkspace, deviceContext, selectSession } from "../state";
 import { FlowDisclosureRow, FlowRowIconSlot, flowTranscriptRowStyle } from "../../../../design-system/packages/nsh-ui/src/conversation";
-import { compactLayout, controlHeight, designControlColors, fontMono, layout, palette, radii, space, textLineHeight, textSize, uiFontWeight } from "../theme";
+import { compactLayout, controlHeight, designControlColors, fontMono, layout, palette, radii, space, textLineHeight, textSize, tintedInk, uiFontWeight } from "../theme";
 import { normalizeToolName, toolAwaitsApproval, toolInputRecord } from "../toolPresentation";
 import { ToolCardFrame, toolCardHeaderHeight, toolCardMetrics } from "./ToolCardFrame";
 import { CodeReviewReport } from "./CodeReviewReport";
@@ -1943,8 +1943,7 @@ export function ToolCard(props: {
           prefix=""
           style={{
             flexShrink: 0,
-            color: palette().textMuted,
-            opacity: 0.76,
+            color: tintedInk(palette().textMuted, 0.76),
             fontSize: textSize(12),
             lineHeight: textLineHeight(12, 1.35),
           }}
@@ -2309,8 +2308,7 @@ function FoldedActivityCard(props: ExploreGroupProps) {
               minSeconds={2}
               style={{
                 flexShrink: 0,
-                color: palette().textMuted,
-                opacity: 0.72,
+                color: tintedInk(palette().textMuted, 0.72),
                 fontSize: textSize(12),
                 lineHeight: textLineHeight(12, 1.35),
                 fontVariant: ["tabular-nums"],

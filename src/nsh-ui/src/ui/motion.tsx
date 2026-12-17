@@ -7,7 +7,6 @@ import {
   Canvas,
   Easing,
   LayoutAnimation,
-  ShaderEffect,
   ShaderTransition,
   Text,
   View,
@@ -597,8 +596,9 @@ export function ActiveFlowText(props: {
 /**
  * Lightweight UI-thread luminous flow for short active status labels
  * (e.g. "Running", "Spawning", "运行中"). Uses a single `<Text>` node with a
- * single GPU opacity pulse (preserving kerning, ligatures, and complex scripts
- * instead of splitting text into per-character `<Text>` nodes).
+ * native animated ink color (preserving kerning, ligatures, and opaque-ground
+ * DirectWrite text rendering on Windows instead of pushing a translucent
+ * opacity layer or splitting text into per-character nodes).
  */
 export function GlintFlowText(props: {
   active: boolean | (() => boolean);
@@ -646,9 +646,14 @@ export function GlintFlowText(props: {
   });
 
   const resolvedText = computed(() => (typeof props.text === "function" ? props.text() : props.text));
-  const breathOpacity = sweep.interpolate({
-    inputRange: [0, 0.5, 1],
-    outputRange: [0.56, 1, 0.56],
+  const animatedColor = computed<string | AnimatedNode>(() => {
+    const low = palette().textMuted;
+    if (!animated()) return low;
+    const high = palette().text;
+    return sweep.interpolate({
+      inputRange: [0, 0.5, 1],
+      outputRange: [low, high, low],
+    });
   });
 
   return (
@@ -656,8 +661,7 @@ export function GlintFlowText(props: {
       style={[
         props.style,
         {
-          color: animated() ? palette().text : palette().textMuted,
-          opacity: animated() ? breathOpacity : 1,
+          color: animatedColor(),
         },
       ]}
     >
@@ -968,16 +972,6 @@ export function SmoothSwap(props: {
   );
 }
 
-// Sweep across the glyphs as one native text run, preserving kerning, CJK and
-// ligatures. Only the ink's opacity changes, so every theme keeps its contrast.
-const ACTIVITY_SWEEP = `
-fn shade(uv: vec2f) -> vec4f {
-  let ink = sample_content(uv);
-  let center = fract(nsh.time / 2.4) * 1.8 - 0.4;
-  let wave = 1.0 - smoothstep(0.0, 0.4, abs(uv.x - center));
-  return vec4f(ink.rgb, ink.a * (0.72 + 0.28 * wave));
-}`;
-
 // Give a meaningful caption time to be read. Queue transitions and short-lived
 // returns to older parallel calls need to persist before replacing it.
 const ACTIVITY_READ_MS = 1400;
@@ -1078,16 +1072,17 @@ export function ActivityFlowText(props: {
         )}
       </If>
       <View style={{ minWidth: 0, opacity: progress, transform: [{ translateY: riseIn }] }}>
-        <If when={animated() && shadersAvailable()} else={
-          <ActiveFlowText
-            active={animated} text={current} style={props.style}
-            mutedColor={() => palette().textSecondary} staticColor={() => palette().text}
-          />
-        }>
-          <ShaderEffect source={ACTIVITY_SWEEP} style={{ alignSelf: "flex-start", maxWidth: "100%" }}>
-            <Text style={[props.style, { color: palette().text }]}>{current()}</Text>
-          </ShaderEffect>
-        </If>
+        {/* Render directly through native `<Text>` color animation (`ActiveFlowText`)
+         * rather than `<ShaderEffect>` offscreen rasterization so DirectWrite
+         * keeps pixel-snapped, opaque-ground glyph rendering at 100%/125%/150% DPI. */}
+        <ActiveFlowText
+          active={animated}
+          text={current}
+          style={props.style}
+          mutedColor={() => palette().textSecondary}
+          brightColor={() => palette().text}
+          staticColor={() => palette().text}
+        />
       </View>
     </View>
   );

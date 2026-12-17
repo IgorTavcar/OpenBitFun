@@ -949,6 +949,29 @@ export function fontSans(locale: UiLocale = currentLocale()): string {
   return `"${bundledUiFonts.sans}", ${fallback}`;
 }
 
+/**
+ * Attenuates a theme ink color in sRGB without setting view `opacity < 1`.
+ * On Windows Direct2D, `<Text style={{ opacity: <1 }}>` pushes a translucent
+ * offscreen layer that disables opaque-ground DirectWrite gamma blending at
+ * 100%/125%/150% DPI; applying alpha on the text brush keeps native rendering.
+ */
+export function tintedInk(color: string, opacity: number): string {
+  const pct = Math.max(0, Math.min(100, Math.round(opacity * 100)));
+  if (pct >= 100) return color;
+  return `color-mix(in srgb, ${color} ${pct}%, transparent)`;
+}
+
+/**
+ * CSS font shorthand for 2D `<Canvas>` labels using the scaled UI size,
+ * normalized weight (`uiFontWeight`), and active UI font stack (`fontSans`).
+ */
+export function canvasFont(baseSize: number, weight: TextStyle["fontWeight"] = "400"): string {
+  const resolved = uiFontWeight(weight);
+  const size = textSize(baseSize);
+  const prefix = resolved && resolved !== "400" && resolved !== "normal" ? `${resolved} ` : "";
+  return `${prefix}${size}px ${fontSans()}`;
+}
+
 export function inputFontSans(
   locale: UiLocale = currentLocale(),
   targetOs: string = platform.os,

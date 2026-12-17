@@ -159,7 +159,7 @@ export function TextLabel(props: {
         fontFamily: props.mono ? useAppearance().monospace : useAppearance().fontFamily,
         color: token(ink[props.tone ?? "default"]), fontSize: props.size ?? 14,
         fontWeight: props.mono ? (props.weight ?? "400") : uiFontWeight(props.weight ?? "400"),
-        lineHeight: props.lineHeight ?? (props.size ?? 14) * 1.5,
+        lineHeight: props.lineHeight ?? Math.round((props.size ?? 14) * 1.5),
         flexShrink: 0, userSelect: "text",
       }, props.style]}>
       {props.children}

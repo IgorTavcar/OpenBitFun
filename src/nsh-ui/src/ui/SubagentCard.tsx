@@ -59,6 +59,7 @@ import {
   textLineHeight,
   textSize,
   textStyle,
+  tintedInk,
   uiFontWeight,
 } from "../theme";
 import { detailedToolCall, loadToolDetail } from "../toolDetailStore";
@@ -623,8 +624,7 @@ function SubagentCardItem(props: {
                   minWidth: 0,
                   fontSize: textSize(12),
                   lineHeight: textLineHeight(12, 1.3),
-                  color: palette().textMuted,
-                  opacity: 0.85,
+                  color: tintedInk(palette().textMuted, 0.85),
                   textAlign: "right",
                   numberOfLines: 1,
                   textOverflow: "ellipsis",
