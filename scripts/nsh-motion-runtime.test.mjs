@@ -12,6 +12,7 @@ import {
   addComponentWithRetry,
   addComponentWithRetryAsync,
   applyPatch,
+  downloadCrateArchive,
   isInstalledComponentCurrent,
   webRuntimeEnv,
 } from './nsh-motion-runtime.mjs';
@@ -154,6 +155,46 @@ test('addComponentWithRetry and addComponentWithRetryAsync retry transient downl
     /Aborted/,
   );
   assert.equal(abortedCalls, 1);
+});
+
+test('downloadCrateArchive retries curl TLS/network errors and cleans partial files between attempts', (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'openbitfun-crate-dl-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const archive = path.join(dir, 'nsh-base-0.10.0.crate');
+  const sleeps = [];
+  let calls = 0;
+  downloadCrateArchive('https://static.crates.io/crates/nsh-base/nsh-base-0.10.0.crate', archive, dir, {}, {
+    attempts: 3,
+    delayMs: 500,
+    runCommand: (cmd, args) => {
+      calls += 1;
+      assert.equal(cmd, 'curl');
+      assert.equal(existsSync(archive), false, 'stale partial archive must be removed before each attempt');
+      assert.ok(args.includes('--connect-timeout'));
+      assert.ok(args.includes('--speed-time'));
+      writeFileSync(archive, `attempt-${calls}`);
+      if (calls < 3) throw new Error('curl: (35) LibreSSL SSL_connect: SSL_ERROR_SYSCALL');
+    },
+    sleep: (ms) => sleeps.push(ms),
+  });
+  assert.equal(calls, 3);
+  assert.deepEqual(sleeps, [500, 1000]);
+  assert.equal(readFileSync(archive, 'utf8'), 'attempt-3');
+
+  const failingArchive = path.join(dir, 'failing.crate');
+  assert.throws(
+    () => downloadCrateArchive('https://static.crates.io/crates/nsh-base/failing.crate', failingArchive, dir, {}, {
+      attempts: 2,
+      delayMs: 10,
+      runCommand: () => {
+        writeFileSync(failingArchive, 'partial');
+        throw new Error('curl: (35) SSL_ERROR_SYSCALL');
+      },
+      sleep: () => {},
+    }),
+    /Failed to download .* after 2 attempts.*SSL_ERROR_SYSCALL/,
+  );
+  assert.equal(existsSync(failingArchive), false, 'failed download must not leave a partial archive behind');
 });
 
 test('.gitattributes pins patch files and patches/ assets to LF', () => {

@@ -67,6 +67,47 @@ export function applyPatch(stage, patch) {
   }
 }
 
+export function downloadCrateArchive(
+  url,
+  archive,
+  cwd,
+  env = process.env,
+  {
+    attempts = 3,
+    delayMs = 2000,
+    runCommand = (cmd, args, workdir, childEnv) => run(cmd, args, workdir, childEnv),
+    sleep = sleepSync,
+  } = {},
+) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    rmSync(archive, { force: true });
+    try {
+      runCommand(
+        'curl',
+        ['--fail', '--location', '--connect-timeout', '30', '--speed-limit', '1024', '--speed-time', '30', '--output', archive, url],
+        cwd,
+        env,
+      );
+      return;
+    } catch (error) {
+      lastError = error;
+      rmSync(archive, { force: true });
+      if (attempt < attempts) {
+        const waitMs = attempt * delayMs;
+        console.warn(
+          `[nsh-runtime] Downloading ${path.basename(archive)} failed (attempt ${attempt}/${attempts}): ${error instanceof Error ? error.message : String(error)}. Retrying in ${(waitMs / 1000).toFixed(0)}s...`,
+        );
+        sleep(waitMs);
+      }
+    }
+  }
+  throw new Error(
+    `Failed to download ${url} after ${attempts} attempts: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+    { cause: lastError },
+  );
+}
+
 function crateSource(crate, digest, sourcePatches, env) {
   return prepare(crate, sourcePatches, stage => {
     const filename = `${crate}-${version}.crate`;
@@ -74,8 +115,9 @@ function crateSource(crate, digest, sourcePatches, env) {
     const local = existsSync(registry) && readdirSync(registry)
       .map(index => path.join(registry, index, filename)).find(file => existsSync(file));
     const archive = local || path.join(stage, filename);
-    if (!local) run('curl', ['--fail', '--location', '--retry', '3', '--output', archive,
-      `https://static.crates.io/crates/${crate}/${filename}`], stage, env);
+    if (!local) {
+      downloadCrateArchive(`https://static.crates.io/crates/${crate}/${filename}`, archive, stage, env);
+    }
     if (sha256(readFileSync(archive)) !== digest) throw new Error(`Checksum mismatch for ${filename}`);
     run('tar', ['-xf', archive, '--strip-components', '1'], stage, env);
     if (!local) rmSync(archive);
