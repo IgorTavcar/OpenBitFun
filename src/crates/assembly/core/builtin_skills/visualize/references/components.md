@@ -1,6 +1,6 @@
 # FlowChat figure component contract
 
-Use the v2 visualization artifact namespace (`openbitfun://current-session/artifacts/visualizations/v2/<slug>.html`) for every new figure. Never write a new figure under `visualizations/v1/`.
+Use the session-relative v2 visualization path (`artifacts/visualizations/v2/<slug>.html`) for every new figure. Never write a new figure under `visualizations/v1/` or construct an internal runtime URL.
 
 ---
 

@@ -7,7 +7,7 @@ description: "Show a visual or an interactive tool in the conversation. Use for 
 
 ## Output contract
 
-Use the current artifact and reference formats in every new response. Write figures under `openbitfun://current-session/artifacts/visualizations/v2/`. Put an inline reference on its own line only as `visualize{"path":"openbitfun://current-session/artifacts/visualizations/v2/<slug>.html"}`. Do not use the legacy `visualizations/v1/` namespace, and do not emit a fenced `visualize{"path":...}` line. Existing v1 figures remain readable when a user asks to revise or reuse one, but new writes and new references must use v2.
+Use the current artifact and reference formats in every new response. Write figures under the session-relative path `artifacts/visualizations/v2/<slug>.html`. Put an inline reference on its own line as `visualize{"path":"artifacts/visualizations/v2/<slug>.html"}`. Do not construct internal runtime URLs or use the legacy `visualizations/v1/` namespace. Existing v1 figures remain readable when a user asks to revise or reuse one, but new writes and new references must use v2.
 
 Choose the format from what the reader needs to see or do:
 
@@ -48,4 +48,4 @@ See `references/components.md` for full schemas and examples of:
 2. Interactive declarative figures v1/v2 (`layers`, illustrated `tabs`, `calendar`, `request-waterfall`, `flame-chart`, `stack-trace`, `simulation`, and standard chart configurations), and
 3. Explicit WebView escape hatch (`data-openbitfun-renderer="webview"` and `window.openai` APIs).
 
-Write the complete artifact with one `Write` payload whose first line is `+++` followed by its v2 URI (`+++ openbitfun://current-session/artifacts/visualizations/v2/<slug>.html`). Read the receipt; if publication fails, repair the same URI before replying. FlowChat attaches the published figure automatically.
+Write the complete artifact with one `Write` payload whose first line is `+++` followed by its session-relative v2 path (`+++ artifacts/visualizations/v2/<slug>.html`). Read the receipt; if publication fails, repair the same path before replying. FlowChat attaches the published figure automatically.

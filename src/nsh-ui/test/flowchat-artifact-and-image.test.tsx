@@ -80,6 +80,54 @@ test("clicking an openbitfun://current-session link in FlowChat opens its runtim
   ).toBe(false);
 });
 
+test("session-scoped Markdown images resolve openbitfun://current-session URIs", async () => {
+  const runtimeImageUri =
+    "openbitfun://runtime/workspace-1/sessions/session-1/artifacts/visualizations/v2/pelican.png";
+  const backend = createBackend({
+    fileContent: { [runtimeImageUri]: TINY_PNG_BASE64 },
+  });
+  withTranscriptView(backend, {
+    sessionId: "session-1",
+    mode: "full",
+    hasEarlier: false,
+    turns: [
+      {
+        turnId: "turn-image",
+        turnIndex: 0,
+        kind: "user_dialog",
+        status: "done",
+        settled: true,
+        startTimeMs: 1763150000000,
+        assistantTimestampMs: 1763150001000,
+        user: { id: "u-image", text: "画图", timestampMs: 1763150000000 },
+        items: [
+          {
+            kind: "text",
+            id: "ans-image",
+            roundIndex: 0,
+            text: "![pelican](openbitfun://current-session/artifacts/visualizations/v2/pelican.png)",
+          },
+        ],
+      },
+    ],
+  });
+
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  await app.waitUntil(() =>
+    backend.calls.some(call => {
+      const request = call.request as Record<string, unknown> | undefined;
+      return call.action === "read_file_content" && request?.filePath === runtimeImageUri && request?.encoding === "base64";
+    }),
+  );
+  expect(
+    backend.calls.some(call => {
+      const request = call.request as Record<string, unknown> | undefined;
+      return call.action === "read_file_content" && String(request?.filePath ?? "").startsWith("openbitfun://current-session/");
+    }),
+  ).toBe(false);
+});
+
 test("path-only user images and pasted file:// images hydrate via read_file_content so NSH displays them when file:// is blocked", async () => {
   const persistedImagePath = "/Users/user/.openbitfun/projects/demo/attachments/images/abc123.png";
   const pastedImagePath = "/tmp/copied-from-other-app.png";

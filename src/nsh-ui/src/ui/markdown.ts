@@ -699,11 +699,15 @@ export interface InlineFigureDirective {
 
 const LEGACY_VISUALIZE_PREFIX = "openbitfun://current-session/artifacts/visualizations/v1/";
 const CANONICAL_VISUALIZE_PREFIX = "openbitfun://current-session/artifacts/visualizations/v2/";
+const MODEL_VISUALIZE_PREFIX = "artifacts/visualizations/v2/";
 
 /** Keeps legacy figure references readable while normalizing only the exact v1 URI prefix. */
 export function canonicalVisualizePath(path: string): string {
-  return path.startsWith(LEGACY_VISUALIZE_PREFIX)
-    ? `${CANONICAL_VISUALIZE_PREFIX}${path.slice(LEGACY_VISUALIZE_PREFIX.length)}`
+  if (path.startsWith(LEGACY_VISUALIZE_PREFIX)) {
+    return `${CANONICAL_VISUALIZE_PREFIX}${path.slice(LEGACY_VISUALIZE_PREFIX.length)}`;
+  }
+  return path.startsWith(MODEL_VISUALIZE_PREFIX)
+    ? `${CANONICAL_VISUALIZE_PREFIX}${path.slice(MODEL_VISUALIZE_PREFIX.length)}`
     : path;
 }
 

@@ -106,6 +106,13 @@ impl SkillTool {
         }
         Some(section)
     }
+
+    /// Keep the built-in visual capability visible when the full skill catalog
+    /// is deferred behind FindSkill. The model still loads the full SKILL.md
+    /// only when it chooses the capability.
+    pub(crate) fn core_capability_context_section() -> String {
+        "<available_skills>\n- visualize: show diagrams, charts, maps, architecture views, mockups, and interactive explanations inside the conversation; load it with Skill(command: \"visualize\")\n</available_skills>".to_string()
+    }
 }
 
 #[async_trait]

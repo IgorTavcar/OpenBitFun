@@ -1303,12 +1303,12 @@ impl ExecutionEngine {
                 .any(|definition| definition.name == "GetToolSpec");
 
         ToolListingSections {
-            skill_listing: if manifest.exposes_direct_tool("Skill")
-                && !manifest.exposes_direct_tool("FindSkill")
-            {
-                SkillTool::build_available_skills_context_section(Some(tool_context)).await
-            } else {
+            skill_listing: if !manifest.exposes_direct_tool("Skill") {
                 None
+            } else if manifest.exposes_direct_tool("FindSkill") {
+                Some(SkillTool::core_capability_context_section())
+            } else {
+                SkillTool::build_available_skills_context_section(Some(tool_context)).await
             },
             agent_listing: if manifest.exposes_direct_tool("Task")
                 || manifest.exposes_direct_tool("AgentSpawn")

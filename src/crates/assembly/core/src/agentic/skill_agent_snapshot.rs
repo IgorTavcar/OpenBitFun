@@ -2,6 +2,7 @@ use crate::agentic::agents::{
     get_agent_registry, render_direct_tool_listing_body, PromptBuilder, SubagentListScope,
     SubagentQueryContext, ToolListingSections, UserContextPolicy,
 };
+use crate::agentic::tools::implementations::skill_tool::SkillTool;
 use crate::agentic::tools::implementations::skills::{get_skill_registry, SkillInfo};
 use crate::agentic::tools::manifest_resolver::{resolve_tool_manifest, ResolvedToolManifest};
 use crate::agentic::tools::product_runtime::GetToolSpecTool;
@@ -155,10 +156,14 @@ fn build_tool_listing_sections(
     snapshot: &TurnSkillAgentSnapshot,
 ) -> ToolListingSections {
     ToolListingSections {
-        skill_listing: (manifest.exposes_direct_tool("Skill")
-            && !manifest.exposes_direct_tool("FindSkill"))
-        .then(|| render_full_skill_listing_body(&snapshot.skills))
-        .filter(|body| !body.is_empty()),
+        skill_listing: if !manifest.exposes_direct_tool("Skill") {
+            None
+        } else if manifest.exposes_direct_tool("FindSkill") {
+            Some(SkillTool::core_capability_context_section())
+        } else {
+            let body = render_full_skill_listing_body(&snapshot.skills);
+            (!body.is_empty()).then_some(body)
+        },
         agent_listing: (manifest.exposes_direct_tool("Task")
             || manifest.exposes_direct_tool("AgentSpawn"))
         .then(|| render_full_agent_listing_body(&snapshot.subagents))

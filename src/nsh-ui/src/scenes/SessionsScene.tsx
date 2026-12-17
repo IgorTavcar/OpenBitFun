@@ -3342,13 +3342,14 @@ function MarkdownBody(props: { text: string; live?: boolean; reveal?: AnswerReve
             const context = owner();
             void openMarkdownImageInLightbox(event.image, {
               owner: context,
+              sessionContext: context ?? undefined,
               onOpenWorkspacePath: path => {
                 if (context && owner() === context) void openSessionFileLink({ ...context, path });
               },
             });
           }}
           extensions={extensions()}
-          renderImage={image => <MarkdownImageView image={image} owner={owner()} containerWidth={() => transcriptColumnWidth()} />}
+          renderImage={image => <MarkdownImageView image={image} owner={owner()} sessionContext={owner() ?? undefined} containerWidth={() => transcriptColumnWidth()} />}
           renderCustom={node =>
             node.name === "media" ? (
               <MarkdownMediaEmbed rawJson={node.text ?? ""} owner={owner()} containerWidth={() => transcriptColumnWidth()}

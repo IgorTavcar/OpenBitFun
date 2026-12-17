@@ -1,4 +1,7 @@
-use crate::agentic::inline_figure::{verify_written_figure, written_figure_uri, MAX_SOURCE_BYTES};
+use crate::agentic::inline_figure::{
+    canonical_figure_write_path, model_figure_path, verify_written_figure, written_figure_uri,
+    MAX_SOURCE_BYTES,
+};
 use crate::agentic::tools::file_permissions::file_permission_intents_allowing_managed_plan_edits;
 use crate::agentic::tools::file_tool_guidance::file_tool_guidance_message;
 use crate::agentic::tools::framework::{
@@ -16,7 +19,7 @@ const EDIT_TOOL_PROMPT: &str = r#"Performs exact string replacements in files.
 
 - Read the target file first. Copy `old_string` verbatim (preserving indentation/whitespace; omit Read's line-number/tab prefix). Never edit from truncated lines or extracted document Markdown.
 - Use the smallest unique `old_string`; add surrounding lines if non-unique, or set `replace_all: true` to replace every occurrence.
-- `file_path` accepts a workspace-relative path, an absolute path inside the workspace, or an exact `openbitfun://...` URI."#;
+- `file_path` accepts a workspace-relative path or an absolute path inside the workspace. Use the session-relative `artifacts/visualizations/v2/<slug>.html` path for inline figures."#;
 
 impl Default for FileEditTool {
     fn default() -> Self {
@@ -148,7 +151,8 @@ impl Tool for FileEditTool {
             .get("file_path")
             .and_then(Value::as_str)
             .ok_or_else(|| OpenBitFunError::validation("file_path is required".to_string()))?;
-        file_permission_intents_allowing_managed_plan_edits("edit", [file_path], context)
+        let file_path = canonical_figure_write_path(file_path);
+        file_permission_intents_allowing_managed_plan_edits("edit", [file_path.as_str()], context)
     }
 
     async fn validate_input(
@@ -276,11 +280,12 @@ impl Tool for FileEditTool {
             return ValidationResult::default();
         };
         let force_requested = input.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let file_path = canonical_figure_write_path(file_path);
         crate::agentic::execution::edit_constraint_guard::check_edit(
             context,
             "Edit",
             "edit",
-            file_path,
+            &file_path,
             force_requested,
         )
         .await
@@ -292,10 +297,11 @@ impl Tool for FileEditTool {
         input: &Value,
         context: &ToolUseContext,
     ) -> OpenBitFunResult<Vec<ToolResult>> {
-        let file_path = input
+        let requested_file_path = input
             .get("file_path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| OpenBitFunError::tool("file_path is required".to_string()))?;
+        let file_path = canonical_figure_write_path(requested_file_path);
 
         let new_string = input
             .get("new_string")
@@ -312,7 +318,7 @@ impl Tool for FileEditTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let resolved = context.resolve_tool_path(file_path)?;
+        let resolved = context.resolve_tool_path(&file_path)?;
         context.enforce_path_operation(ToolPathOperation::Edit, &resolved)?;
         context
             .record_light_checkpoint(
@@ -353,8 +359,9 @@ impl Tool for FileEditTool {
         )
         .await;
 
+        let model_path = model_figure_path(&resolved.logical_path);
         let mut data = json!({
-                "file_path": resolved.logical_path,
+                "file_path": model_path,
                 "old_string": old_string,
                 "new_string": new_string,
                 "success": true,
@@ -365,7 +372,7 @@ impl Tool for FileEditTool {
         });
         // The editor supports normalized and fuzzy matches. Preserve its exact
         // output for inline replay instead of reimplementing those rules in JS.
-        let mut assistant_message = edit_success_message(&resolved.logical_path);
+        let mut assistant_message = edit_success_message(&model_path);
         if let Some(uri) = written_figure_uri(context, &resolved) {
             verify_written_figure(
                 context,
@@ -375,7 +382,7 @@ impl Tool for FileEditTool {
                 &mut assistant_message,
             )
             .await;
-            data["visualization_uri"] = json!(uri);
+            data["visualization_uri"] = json!(model_figure_path(&uri));
             data["content_bytes"] = json!(edit_result.new_content.len());
             if (1..=MAX_SOURCE_BYTES).contains(&edit_result.new_content.len()) {
                 data["visualization_source"] = json!(edit_result.new_content);

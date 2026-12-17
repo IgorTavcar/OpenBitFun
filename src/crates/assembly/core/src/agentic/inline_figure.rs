@@ -10,12 +10,29 @@ pub(crate) use bindings::{refreshed_figure_binding, sealed_figure_bindings};
 
 const URI_PREFIX: &str = "openbitfun://current-session/artifacts/visualizations/v2/";
 const LEGACY_URI_PREFIX: &str = "openbitfun://current-session/artifacts/visualizations/v1/";
+/// Model-facing path. The runtime keeps the URI internally for persistence and
+/// remote routing, while prompts and tool receipts use this session-relative
+/// spelling so models never have to construct an internal protocol URL.
+const MODEL_PATH_PREFIX: &str = "artifacts/visualizations/v2/";
 pub(crate) const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
 /// New writes use the v2 artifact namespace while reads continue to accept v1.
 pub(crate) fn canonical_figure_write_path(path: &str) -> String {
+    if let Some(name) = path.strip_prefix(MODEL_PATH_PREFIX) {
+        return format!("{URI_PREFIX}{name}");
+    }
     path.strip_prefix(LEGACY_URI_PREFIX)
         .map(|name| format!("{URI_PREFIX}{name}"))
+        .unwrap_or_else(|| path.to_owned())
+}
+
+pub(crate) fn model_figure_path(path: &str) -> String {
+    path.strip_prefix(URI_PREFIX)
+        .map(|name| format!("{MODEL_PATH_PREFIX}{name}"))
+        .or_else(|| {
+            path.strip_prefix(LEGACY_URI_PREFIX)
+                .map(|name| format!("{MODEL_PATH_PREFIX}{name}"))
+        })
         .unwrap_or_else(|| path.to_owned())
 }
 
@@ -23,6 +40,8 @@ pub(crate) fn figure_uri(path: &str, session_dir: Option<&Path>) -> Option<Strin
     let filename = if let Some(name) = path.strip_prefix(URI_PREFIX) {
         name
     } else if let Some(name) = path.strip_prefix(LEGACY_URI_PREFIX) {
+        name
+    } else if let Some(name) = path.strip_prefix(MODEL_PATH_PREFIX) {
         name
     } else {
         let path = Path::new(path);
@@ -72,7 +91,7 @@ pub(super) fn written_figure_uri(
 }
 
 pub(super) fn reference_hint(uri: &str) -> String {
-    format!("\nFlowChat attaches this figure to your final reply automatically. Reply in ordinary prose. For explicit placement among several figures, the optional standalone reference is:\nvisualize{}", serde_json::json!({ "path": uri }))
+    format!("\nFlowChat attaches this figure to your final reply automatically. Reply in ordinary prose. For explicit placement among several figures, the optional standalone reference is:\nvisualize{}", serde_json::json!({ "path": model_figure_path(uri) }))
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -268,6 +287,7 @@ pub(super) async fn verify_written_figure(
     data: &mut serde_json::Value,
     message: &mut String,
 ) {
+    let model_uri = model_figure_path(uri);
     if context
         .custom_data
         .get(openbitfun_agent_runtime::remote_file_delivery::TOOL_CONTEXT_REMOTE_FILE_DELIVERY_KEY)
@@ -285,7 +305,7 @@ pub(super) async fn verify_written_figure(
     }
     if !publishable_figure_payload(source) {
         data["visualization_checked"] = false.into();
-        message.push_str(&format!("\nThis figure was not published. Standard cards, grids, tabs, timelines, charts, and architecture views must use native OpenUI (<script type=\"application/json\" data-openbitfun-openui>) or a declarative JSON figure at {uri} so they render natively and follow the host light/dark theme. Only use raw HTML for browser-runtime <canvas>/animation figures explicitly marked with data-openbitfun-renderer=\"webview\" using host CSS variables (var(--background), var(--card), var(--foreground), var(--border))."));
+        message.push_str(&format!("\nThis figure was not published. Standard cards, grids, tabs, timelines, charts, and architecture views must use native OpenUI (<script type=\"application/json\" data-openbitfun-openui>) or a declarative JSON figure at {model_uri} so they render natively and follow the host light/dark theme. Only use raw HTML for browser-runtime <canvas>/animation figures explicitly marked with data-openbitfun-renderer=\"webview\" using host CSS variables (var(--background), var(--card), var(--foreground), var(--border))."));
         return;
     }
     let Some(verifier) = VERIFIER.get() else {
@@ -346,7 +366,9 @@ pub(super) async fn verify_written_figure(
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_figure_write_path, figure_uri, publishable_figure_payload};
+    use super::{
+        canonical_figure_write_path, figure_uri, model_figure_path, publishable_figure_payload,
+    };
     use std::path::Path;
 
     #[test]
@@ -407,6 +429,10 @@ mod tests {
     #[test]
     fn canonicalizes_legacy_figure_paths_for_new_writes() {
         assert_eq!(
+            canonical_figure_write_path("artifacts/visualizations/v2/model.html"),
+            "openbitfun://current-session/artifacts/visualizations/v2/model.html"
+        );
+        assert_eq!(
             canonical_figure_write_path(
                 "openbitfun://current-session/artifacts/visualizations/v1/legacy.html"
             ),
@@ -417,6 +443,18 @@ mod tests {
                 "openbitfun://current-session/artifacts/visualizations/v2/current.html"
             ),
             "openbitfun://current-session/artifacts/visualizations/v2/current.html"
+        );
+    }
+
+    #[test]
+    fn model_receipts_hide_internal_figure_urls() {
+        assert_eq!(
+            model_figure_path("openbitfun://current-session/artifacts/visualizations/v2/demo.html"),
+            "artifacts/visualizations/v2/demo.html"
+        );
+        assert_eq!(
+            figure_uri("artifacts/visualizations/v2/demo.html", None),
+            Some("openbitfun://current-session/artifacts/visualizations/v2/demo.html".into())
         );
     }
 

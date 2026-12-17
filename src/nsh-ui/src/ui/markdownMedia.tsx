@@ -42,6 +42,7 @@ import { activeWorkspace, activeWorkspaceKey, activeWorkspaceRoot, openInAuxPane
 import { layout, palette, radii, space, textStyle } from "../theme";
 import { Icon } from "./icons";
 import { openImageLightbox } from "./ImageLightbox";
+import { resolveOpenBitFunFileUri, type SessionArtifactContext } from "./markdown";
 import { Button } from "./primitives";
 
 export const MARKDOWN_MEDIA_EXTENSION = {
@@ -101,6 +102,7 @@ interface MarkdownMediaOptions {
   documentPath?: string;
   workspaceRoot?: string;
   isRemote?: boolean;
+  sessionContext?: SessionArtifactContext;
   /** Session panes pin reads to their owner. Null means that owner is no longer available. */
   owner?: (WorkspaceKey & { root: string; isRemoteWorkspace: boolean }) | null;
 }
@@ -134,6 +136,11 @@ export function resolveMarkdownMediaTarget(
     const withoutQuery = trimmed.split(/[?#]/)[0] ?? trimmed;
     const localPath = fileUrlToPath(withoutQuery);
     return localPath ? { kind: "workspace", paths: [localPath] } : { kind: "invalid" };
+  }
+
+  if (/^openbitfun:\/\//i.test(trimmed)) {
+    const resolved = resolveOpenBitFunFileUri(trimmed, options.sessionContext);
+    return resolved?.path ? { kind: "workspace", paths: [resolved.path] } : { kind: "invalid" };
   }
 
   let rawPath = trimmed;
@@ -600,6 +607,7 @@ export async function loadWorkspaceImageDataUrl(
 
 export interface MarkdownImageViewProps extends MarkdownMediaOptions {
   image: TextViewImage;
+
   /** Reactive reading column width in points; defaults to `layout.conversationWidth`. */
   containerWidth?: () => number;
 }

@@ -2,7 +2,7 @@ use super::plan_artifact_diagnostics::{
     diagnose_plan_artifact, is_plan_artifact_path, PlanArtifactIssue,
 };
 use crate::agentic::inline_figure::{
-    canonical_figure_write_path, verify_written_figure, written_figure_uri,
+    canonical_figure_write_path, model_figure_path, verify_written_figure, written_figure_uri,
 };
 use crate::agentic::tools::file_permissions::{
     file_permission_intents, file_permission_intents_allowing_managed_plan_edits,
@@ -188,8 +188,10 @@ impl FileWriteTool {
             ..
         } = result
         {
-            if let Some(uri) = data["visualization_uri"].as_str().map(str::to_owned) {
+            if let Some(model_uri) = data["visualization_uri"].as_str().map(str::to_owned) {
+                let uri = canonical_figure_write_path(&model_uri);
                 verify_written_figure(context, &uri, source, data, message).await;
+                data["visualization_uri"] = json!(model_figure_path(&uri));
                 data["message"] = json!(message);
             }
         }
@@ -205,10 +207,11 @@ impl FileWriteTool {
         ignored_parameter_names: &[String],
         plan_artifact_issues: Option<&[PlanArtifactIssue]>,
     ) -> ToolResult {
+        let model_path = model_figure_path(logical_path);
         let mut assistant_message = if missing_path_fallback {
             format!(
                 "The entire payload was saved to {}. Use your shell tool to move this file to the intended path. Do not call Write to resubmit the same content because doing so wastes tokens and time. This happened because the Write payload did not start with the required '+++ {{file_path}}' marker. Future Write calls must follow the required payload format.",
-                logical_path
+                model_path
             )
         } else {
             outcome.assistant_message
@@ -237,8 +240,11 @@ impl FileWriteTool {
             assistant_message
                 .push_str("\nUse Edit on the written file to fix these issues before finishing.");
         }
+        if model_path != logical_path {
+            assistant_message = assistant_message.replace(logical_path, &model_path);
+        }
         let mut data = json!({
-            "file_path": logical_path,
+            "file_path": model_path,
             "bytes_written": outcome.bytes_written,
             "content_bytes": content_bytes,
             "lines_written": outcome.lines_written,
@@ -249,7 +255,7 @@ impl FileWriteTool {
             "message": assistant_message,
         });
         if let Some(uri) = figure_uri {
-            data["visualization_uri"] = json!(uri);
+            data["visualization_uri"] = json!(model_figure_path(uri));
         }
         if let Some(issues) = plan_artifact_issues {
             data["plan_format"] = json!({
@@ -288,7 +294,7 @@ impl FileWriteTool {
                 },
                 "payload": {
                     "type": "string",
-                    "description": "A path-first Write payload in the format `+++ {file_path}\n{file_content}` (workspace-relative path, absolute path inside the workspace, or exact `openbitfun://...` URI). New inline figures must use the `openbitfun://current-session/artifacts/visualizations/v2/` namespace, defaulting to native OpenUI JSON (kind openui-lang with nonempty content) and using self-contained HTML only when browser runtime capabilities (Canvas/animations/games) are needed. Content lines do not need a leading `+`."
+                    "description": "A path-first Write payload in the format `+++ {file_path}\n{file_content}` (workspace-relative path, absolute path inside the workspace, or the session-relative `artifacts/visualizations/v2/<slug>.html` path for inline figures). New inline figures default to native OpenUI JSON (kind openui-lang with nonempty content) and use self-contained HTML only when browser runtime capabilities (Canvas/animations/games) are needed. Content lines do not need a leading `+`."
                 }
             },
             "required": ["payload"],
@@ -301,8 +307,8 @@ impl FileWriteTool {
 
 For text use the `payload` string in format:
 `+++ {file_path}\n{file_content}`
-- Line 1 must start with `+++ ` followed by a workspace-relative path, an absolute path inside the workspace, or an exact `openbitfun://...` URI; everything after the first newline is written verbatim (do NOT add leading `+` or diff headers; do NOT pass `file_path` or `content` as separate keys).
-- New inline figures must use `openbitfun://current-session/artifacts/visualizations/v2/<slug>.html` (native OpenUI JSON by default, or self-contained HTML for free-form browser simulations/animations). The `v1` namespace is read-compatible only and is normalized to `v2` for new writes.
+- Line 1 must start with `+++ ` followed by a workspace-relative path or an absolute path inside the workspace; everything after the first newline is written verbatim (do NOT add leading `+` or diff headers; do NOT pass `file_path` or `content` as separate keys).
+- New inline figures must use `artifacts/visualizations/v2/<slug>.html` (native OpenUI JSON by default, or self-contained HTML for free-form browser simulations/animations). This path is scoped to the current session and is stored by the runtime as a session artifact. Existing v1 figures remain readable when requested for revision.
 - For an MCP binary artifact, set `source_artifact` to its exact current-session URI and use only `+++ {file_path}` as the payload, without any file content.
 - If `+++ {file_path}` is missing, the text payload is saved to `__OPENBITFUN_WRITE_FALLBACK_DIRECTORY__/write_{suffix}.tmp`.
 - Prefer `Edit` for existing files; if overwriting an existing file, use the Read tool first.
@@ -986,6 +992,7 @@ mod tests {
             .custom_data
             .insert("__openbitfun_test_runtime_root".into(), json!(root.path()));
         let uri = "openbitfun://current-session/artifacts/visualizations/v2/map.html";
+        let model_path = "artifacts/visualizations/v2/map.html";
         let write = |content: &str| json!({"payload": format!("+++ {uri}\n{content}")});
         for body in [
             "".into(),
@@ -1002,8 +1009,12 @@ mod tests {
             let ToolResult::Result { data, .. } = &result[0] else {
                 panic!("missing receipt")
             };
-            assert_eq!(data["visualization_uri"], uri);
+            assert_eq!(data["visualization_uri"], model_path);
             assert_eq!(data["visualization_checked"], false);
+            assert!(!data["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("openbitfun://"));
         }
         // Valid native OpenUI (including explicit HtmlView escape hatch) and free-form Canvas HTML publish.
         for valid_body in [
@@ -1018,7 +1029,7 @@ mod tests {
             let ToolResult::Result { data, .. } = &result[0] else {
                 panic!("missing receipt")
             };
-            assert_eq!(data["visualization_uri"], uri);
+            assert_eq!(data["visualization_uri"], model_path);
             assert_ne!(data["visualization_checked"], false);
         }
         context.custom_data.insert(
@@ -1068,6 +1079,7 @@ mod tests {
         let local = local_context(root.path().join("workspace"));
         let remote = remote_context(remote_fs.clone());
         let uri = "openbitfun://current-session/artifacts/visualizations/v2/latency.html";
+        let model_path = "artifacts/visualizations/v2/latency.html";
         for (session, mut context) in [("local", local), ("ssh", remote)] {
             context.session_id = Some(session.into());
             context
@@ -1082,9 +1094,9 @@ mod tests {
             let ToolResult::Result { data, .. } = &result[0] else {
                 panic!("expected Write receipt");
             };
-            assert_eq!(data["file_path"], uri);
+            assert_eq!(data["file_path"], model_path);
             assert_eq!(data["content_bytes"], html.len());
-            let expected_reference = format!("visualize{}", json!({ "path": uri }));
+            let expected_reference = format!("visualize{}", json!({ "path": model_path }));
             assert!(data["message"]
                 .as_str()
                 .unwrap()
@@ -1132,7 +1144,7 @@ mod tests {
                 let ToolResult::Result { data, .. } = &edits[0] else {
                     panic!("missing absolute edit")
                 };
-                assert_eq!(data["visualization_uri"], uri);
+                assert_eq!(data["visualization_uri"], model_path);
                 assert_eq!(data["visualization_source"], html.replace(session, "tick"));
             } else {
                 let resolved = context.resolve_tool_path(file.to_str().unwrap()).unwrap();
@@ -1154,7 +1166,7 @@ mod tests {
             .custom_data
             .insert("__openbitfun_test_runtime_root".into(), json!(root.path()));
         let legacy = "openbitfun://current-session/artifacts/visualizations/v1/legacy.html";
-        let canonical = "openbitfun://current-session/artifacts/visualizations/v2/legacy.html";
+        let model_path = "artifacts/visualizations/v2/legacy.html";
 
         let result = FileWriteTool::new()
             .call_impl(
@@ -1166,8 +1178,8 @@ mod tests {
         let ToolResult::Result { data, .. } = &result[0] else {
             panic!("expected write receipt");
         };
-        assert_eq!(data["file_path"], canonical);
-        assert_eq!(data["visualization_uri"], canonical);
+        assert_eq!(data["file_path"], model_path);
+        assert_eq!(data["visualization_uri"], model_path);
         assert!(root
             .path()
             .join("sessions/legacy-write/artifacts/visualizations/v2/legacy.html")
