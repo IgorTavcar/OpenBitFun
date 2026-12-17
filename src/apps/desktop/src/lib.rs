@@ -1396,7 +1396,8 @@ pub(crate) fn start_backend_services(
     }
 
     let step_started = Instant::now();
-    init_mcp_servers(host.clone());
+    let mcp_service = host.state::<api::AppState>().mcp_service.clone();
+    tokio::spawn(init_mcp_servers(mcp_service));
     startup_trace.record_elapsed_step("native_setup", "init_mcp_servers", step_started);
     let step_started = Instant::now();
     init_acp_clients(host.clone());
@@ -1583,10 +1584,16 @@ async fn init_function_agents(ai_client_factory: Arc<AIClientFactory>) -> anyhow
     Ok(())
 }
 
-fn init_mcp_servers(app_handle: HostHandle) {
-    tokio::spawn(async move {
-        let _ = app_handle;
-    });
+async fn init_mcp_servers(service: Option<Arc<openbitfun_core::service::mcp::MCPService>>) {
+    // The host owns startup even when no settings view or controller attaches.
+    if let Some(service) = service {
+        if let Err(error) = service.server_manager().initialize_non_destructive().await {
+            log::warn!(
+                "Failed to initialize MCP servers during desktop startup: {}",
+                error
+            );
+        }
+    }
 }
 
 fn init_acp_clients(app_handle: HostHandle) {
