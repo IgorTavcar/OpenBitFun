@@ -2,11 +2,12 @@ import { Buffer } from "buffer";
 import { createWorkspaceDirectory, stageControllerAttachments, type WorkspaceRecord } from "./api";
 import type { BackendConnection } from "./backendConnection";
 import { BoundedLruCache } from "./boundedCache";
-import { backendConnection, entryDeviceId, fleetActive, invokeCommand } from "./bridge";
+import { backendConnection, entryDeviceId, fleetActive, invokeCommand, pickLocalFiles } from "./bridge";
 import { primaryComposerDraft, type ComposerDraftTarget } from "./composerDraftStore";
 import { controllerPort } from "./controller/controllerPort";
 import { fleetDeviceById } from "./fleetStore";
 import { basename, formatBytes } from "./format";
+import { isCommandUnavailable } from "./hostCommands";
 import { tr } from "./i18n";
 import { MEDIA_PREVIEW_LIMIT_BYTES, mediaMimeOf } from "./mediaFormats";
 import { promptReferenceParts } from "./promptReferences";
@@ -527,8 +528,9 @@ export async function stageFileBytesToTarget(
       target.onFocus?.();
       return true;
     } catch (error) {
-      // Fall through to legacy UTF-8 text save if the host rejected runtime attachment uploads.
-      if (bytes.byteLength > REMOTE_DROP_TEXT_FALLBACK_MAX_BYTES || bytes.includes(0)) {
+      // Only old hosts may need a text write. Never retry a refused transfer as a write.
+      if (!isCommandUnavailable(error, "workspace_file_upload") ||
+          bytes.byteLength > REMOTE_DROP_TEXT_FALLBACK_MAX_BYTES || bytes.includes(0)) {
         reportTargetNotice(target, error instanceof Error ? error.message : String(error), "error");
         return false;
       }
@@ -586,13 +588,17 @@ export async function intakeBrowserFiles(
 
 /**
  * Unified "+ Attach files" picker for Desktop, Browser, and Phone controllers.
- * Picks any files (images, PDFs, Office docs, logs, archives, code) and routes
- * them through the same staging pipeline as drag-and-drop and paste.
+ * Native local workspaces use the same verified paths as desktop drops.
+ * Other targets pick bytes so controller paths never cross devices.
  */
 export async function attachFilesFromPicker(target: ComposerAttachmentTarget): Promise<number> {
   if (!target.isVisible || target.isVisible()) attachmentNotice.set("");
   let picked: Awaited<ReturnType<typeof Picker.pickFiles>>;
   try {
+    if (target.allowLocalPath && !target.isRemote && target.connection.kind === "native" && isDesktopLocalShell()) {
+      const paths = await pickLocalFiles(tr("chat.attach.pickFiles"));
+      return await intakeControllerFileUris(paths, [], target);
+    }
     picked = await Picker.pickFiles({ multiple: true, maxSize: REMOTE_ATTACHMENT_MAX_BYTES });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -641,7 +647,7 @@ export async function intakeControllerFileUris(
   const canUseNativeStager =
     isDesktopLocalShell() &&
     target.connection.kind === "native" &&
-    cleanedUris.every(uri => /^file:\/\//i.test(uri) || uri.startsWith("/") || /^[A-Za-z]:[\\/]/.test(uri));
+    cleanedUris.every(uri => /^file:\/\//i.test(uri) || uri.startsWith("/") || uri.startsWith("\\\\") || /^[A-Za-z]:[\\/]/.test(uri));
 
   if (canUseNativeStager) {
     const sourcePaths = cleanedUris.map(uri => (uri.startsWith("file://") ? pathOfFileUrl(uri) : uri)).filter(Boolean);

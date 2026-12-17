@@ -710,6 +710,13 @@ export function pickLocalDirectory(options: { title: string; defaultPath?: strin
   return shell.pickDirectory(options);
 }
 
+/** Native desktop selection keeps paths on the controller, including on multi-select. */
+export async function pickLocalFiles(title: string): Promise<string[]> {
+  if (!shell.pickFileDialog) throw new Error("unsupported_in_native_host: pickFileDialog");
+  const paths = await shell.pickFileDialog({ mode: "open", title, multiple: true });
+  return Array.isArray(paths) ? paths : paths ? [paths] : [];
+}
+
 export function localTextFileExport(): TextFileExport | undefined {
   return shell.textFileExport;
 }
