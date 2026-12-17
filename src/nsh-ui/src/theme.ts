@@ -1248,8 +1248,13 @@ export function syncGlobalNativeTheme(family = fontSans()): void {
         entrance: "fade",
         thumbHoverEntrance: "fade",
       },
+      // NSH leaves both tracks' placement inside the viewport to the app.
       vertical: {
         style: {
+          position: "absolute",
+          top: 0,
+          right: 0,
+          bottom: 0,
           width: 10,
           paddingHorizontal: 2,
           paddingVertical: 4,
@@ -1262,7 +1267,6 @@ export function syncGlobalNativeTheme(family = fontSans()): void {
       },
       horizontal: {
         style: {
-          // NSH leaves built-in track placement to the app, inside the viewport.
           position: "absolute",
           left: 0,
           right: 0,
