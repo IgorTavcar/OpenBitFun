@@ -160,11 +160,11 @@ export function acpPlanForSession(sessionId: string | null, deviceId = activeSes
 }
 
 /** Reads `customMetadata.acpLastResumeError` reported by the host on degraded history resume. */
-export function acpResumeErrorForSession(sessionId: string | null): string {
+export function acpResumeErrorForSession(sessionId: string | null, deviceId = activeSessionDevice()): string {
   if (!sessionId) return "";
-  const row = sessionSummaryOnDevice(sessionId, activeSessionDevice());
+  const row = sessionSummaryOnDevice(sessionId, deviceId);
   const fields = row?.customMetadata as Record<string, unknown> | undefined;
-  const client = acpClientIdOf(agentTypeOf(sessionId, activeSessionDevice()));
+  const client = acpClientIdOf(agentTypeOf(sessionId, deviceId));
   if (fields?.acpClientId && fields.acpClientId !== client) return "";
   const raw = fields?.acpLastResumeError;
   return typeof raw === "string" ? raw.trim() : "";

@@ -1,14 +1,8 @@
-import { applySteeringReceipt, dismissSteeringBubble, reconcileSteeringBubbles, showSteeringBubble } from "./steeringBubbles";
-import { midTurnSendPolicy } from "./sendPolicyStore";
 import {
-  beginExternalContinuation,
-  externalSubmissionId,
   promoteSecondaryExternalHistory,
   secondaryExternalHistory,
   swapExternalHistory,
 } from "./externalSessionHistory";
-import { transferComposerDraft } from "./composerDraftStore";
-import { clearAcceptedHandoff, handoffBlockReason, handoffMetadata } from "./acpHandoff";
 // Independent state and operations for the secondary split session pane (Pane 1).
 //
 // Pane 1 releases its loaded transcript and streaming state on close or switch.
@@ -19,22 +13,13 @@ import {
   type BlankSessionPreference,
   createSession,
   getSessionTranscriptView,
-  startDialogTurn,
-  submitUserMessage,
-  type ExternalCommandSubmission,
   type SubmitUserMessageResult,
   type TranscriptTurnView,
   type WorkspaceRecord,
 } from "./api";
-import {
-  buildAttachmentContexts,
-  composerMessage,
-  boardTurnMetadata,
-  type FileAttachment,
-  type ImageAttachment,
-} from "./attachmentStore";
-import { backendConnection, fleetActive, invokeCommand } from "./bridge";
-import { secondaryComposerDraft, stageComposerChange } from "./composerDraftStore";
+import type { FileAttachment, ImageAttachment } from "./attachmentStore";
+import { fleetActive } from "./bridge";
+import { secondaryComposerDraft } from "./composerDraftStore";
 import { requestSideQuestionClose, sideQuestionOpen } from "./btwStore";
 import { fleetDeviceById, fleetSessionRow, fleetWorkspaceByKey } from "./fleetStore";
 import { isCommandUnavailable } from "./hostCommands";
@@ -42,22 +27,18 @@ import { tr } from "./i18n";
 import { noteTranscriptSource } from "./toolDetailStore";
 import { createTranscriptWindow } from "./transcript/windowStore";
 import { reconcilePlanBuildTurns } from "./planBuildStore";
-import { clearPermissionsForSession } from "./permissionStore";
-import { clearPromptSuggestion, hydratePromptSuggestionFromTranscript } from "./promptSuggestionStore";
+import { hydratePromptSuggestionFromTranscript } from "./promptSuggestionStore";
 import { markSessionSeen, markSessionSeenIfViewing } from "./sessionStatusStore";
 import { mergeSessionReferences, sessionReferenceKey, type SessionReferenceCandidate, type SessionReferenceDraft } from "./sessionReferences";
 import { ensureRemoteConnected } from "./sshRemoteStore";
 import {
-  activeSessionDevice,
   activeSessionId,
   activeSessionKey,
   activeWorkspaceId,
   activeWorkspaceKey,
   auxOwnerPane,
   auxPaneOpen,
-  agentTypeOf,
   beginTranscriptMetadataRead,
-  bindAcpTurnAgent,
   chosenAgentType,
   clearSecondaryStreamedText,
   createClientTurnId,
@@ -66,11 +47,10 @@ import {
   focusPane,
   focusedPane,
   isSessionArchived,
-  refreshCreatedSessionRow,
-  refreshSessionsSilently,
   notifySecondaryRunningTurn,
   notifySecondarySessionSwitch,
   notifySessionCreated,
+  refreshCreatedSessionRow,
   registerSecondaryPaneBridge,
   rememberSubagentSession,
   rememberWorkspaceSessionSummaries,
@@ -88,13 +68,18 @@ import {
   sessions,
   setSessionSplitRatio,
   splitPaneOpen,
+  stopSessionTurn,
+  submitSessionTurn,
   workspaceDirectoryUnavailable,
   workspaces,
   type PaneTranscriptSnapshot,
   type PendingTurnState,
+  type SendTurnOptions,
+  type SessionTurnSlot,
   type SplitPaneTransferEvent,
 } from "./state";
-import { clearQuestionsForSession, loadQuestionMailbox } from "./userQuestionStore";
+import { reconcileSteeringBubbles } from "./steeringBubbles";
+import { loadQuestionMailbox } from "./userQuestionStore";
 
 function resolveSecondaryWorkspaceId(sessionId: string, deviceId: string): string | null {
   const explicit = untracked(secondaryWorkspaceId);
@@ -698,220 +683,42 @@ export async function loadSecondaryEarlierTurns(options?: { force?: boolean }): 
   await secondaryTranscriptWindow.loadEarlier(options);
 }
 
+export const stoppingSecondaryTurn = signal<boolean>(false);
+
+const secondaryTurnSlot: SessionTurnSlot = {
+  pane: 1,
+  getSessionId: secondarySessionId,
+  getSessionKey: secondarySessionKey,
+  getDeviceId: secondarySessionDevice,
+  getWorkspaceId: () => secondaryWorkspaceId() || undefined,
+  getFallbackWorkspaceId: () => secondaryWorkspaceId() || activeWorkspaceId() || "",
+  getWorkspaceRecord: secondaryWorkspaceRecord,
+  captureDraft: () => secondaryComposerDraft.capture(),
+  getExternalHistory: () => secondaryExternalHistory.history(),
+  getTurnsLoading: secondaryTurnsLoading,
+  getPendingTurn: secondaryPendingTurnState,
+  setPendingTurn: setSecondaryPendingTurn,
+  bindPendingTurnId: bindSecondaryPendingTurnId,
+  clearPendingTurn: clearSecondaryPendingTurn,
+  getRunningTurnId: secondaryRunningTurnId,
+  setTurnError: message => secondaryTurnError.set(message),
+  setSendNotice: message => secondarySendNotice.set(message),
+  selectSession: (sessionId, deviceId, workspaceId) => selectSecondarySession(sessionId, deviceId, workspaceId),
+  loadTurns: (sessionId, options) => loadSecondaryTurns(sessionId, options),
+  clearStreamedText: clearSecondaryStreamedText,
+  stopping: stoppingSecondaryTurn,
+};
+
 export async function sendSecondaryTurn(
   text: string,
   sendDuringTurn?: "immediate" | "queue",
-  options?: { attachments?: ImageAttachment[]; references?: SessionReferenceCandidate[]; turnId?: string; externalCommand?: ExternalCommandSubmission; useAcpHandoff?: boolean },
+  options?: SendTurnOptions,
 ): Promise<SubmitUserMessageResult["outcome"] | null> {
-  const sessionId = secondarySessionId();
-  const origin = secondarySessionKey();
-  if (!sessionId || !origin) return null;
-  const target = secondaryComposerDraft.capture();
-  const draft = target.read();
-  const retry = options?.attachments !== undefined || options?.references !== undefined;
-  const external = options?.externalCommand;
-  const outgoingImages = options?.attachments ?? draft.images;
-  const outgoingFiles = retry ? [] : draft.files;
-  const fromComposer = !retry && draft.text === (external?.invocation ?? text);
-  if (external && !fromComposer) return null;
-  const references = options?.references ?? (fromComposer ? draft.references : []);
-  const { message, displayBody } = composerMessage(text, outgoingFiles, references, external?.invocation);
-  if (!message.text && outgoingImages.length === 0) return null;
-
-  const device = secondarySessionDevice();
-  const owner = agentTypeOf(sessionId, device);
-  const route = secondaryRouteOptions(device);
-  const workspaceId = secondaryWorkspaceId() || undefined;
-  const attachments = buildAttachmentContexts(outgoingImages, { deviceId: device, workspace: secondaryWorkspaceRecord() });
-  const running = Boolean(secondaryRunningTurnId());
-  if (external?.execution && (running || secondaryPendingTurnState())) {
-    secondarySendNotice.set(tr("chat.externalSlash.freshBusy"));
-    return null;
-  }
-  if (external?.execution && (outgoingImages.length || outgoingFiles.length || references.length)) {
-    secondarySendNotice.set(tr("chat.externalSlash.freshContext"));
-    return null;
-  }
-
-  const history = secondaryExternalHistory.history();
-  const source = history?.kind === "source" ? history : null;
-  const handoff = options?.useAcpHandoff ? draft.acpHandoff : undefined;
-  if (handoff) {
-    const reason = handoffBlockReason(handoff, sessionId, device, workspaceId, owner,
-      Boolean(secondaryPendingTurnState() || running || source || external?.execution));
-    if (reason) {
-      secondarySendNotice.set(reason);
-      return null;
-    }
-  }
-  const agentType = handoff ? "acp:" + handoff.toClientId : owner;
-  if (source && (!source.viewedTurnId || external)) {
-    secondaryTurnError.set(tr("sessions.externalHistoryOpenBeforeSend"));
-    return null;
-  }
-  const continueFromTurnId = source?.viewedTurnId;
-  const finishContinuation = continueFromTurnId ? beginExternalContinuation(origin) : undefined;
-  if (finishContinuation === null) return null;
-  const clientTurnId = continueFromTurnId ? externalSubmissionId(draft, continueFromTurnId, createClientTurnId) : !external?.execution ? (options?.turnId || createClientTurnId()) : options?.turnId;
-  const pendingRefDraft = message.userMessageMetadata && references.length
-    ? { text: displayBody, references }
-    : undefined;
-  const followup = running && !source && !references.length && clientTurnId
-    ? { sessionKey: origin, turnId: clientTurnId, text: message.displayText, images: outgoingImages, createdAt: Date.now() }
-    : null;
-  const previewSteering = followup && (sendDuringTurn ?? midTurnSendPolicy(device || undefined)) === "immediate";
-  let restoreDraft = () => {};
-  batch(() => {
-    secondaryTurnError.set("");
-    secondarySendNotice.set("");
-    clearPromptSuggestion(sessionId, device);
-    restoreDraft = stageComposerChange(target, {
-      ...(fromComposer ? { text: "", references: [] } : {}),
-      ...(!retry && draft.images.length ? { images: [] } : {}),
-      ...(!retry && draft.files.length ? { files: [] } : {}),
-    });
-    if (previewSteering) showSteeringBubble(followup);
-    if (!running && !source) {
-      setSecondaryPendingTurn(sessionId, message.displayText, clientTurnId, outgoingImages, pendingRefDraft, agentType);
-    }
-  });
-
-  let outcome: SubmitUserMessageResult["outcome"] | null = null;
-  await runStep(async () => {
-    try {
-      if (external?.execution) {
-        const result = await startDialogTurn({
-          sessionId,
-          userInput: message.text,
-          originalUserInput: message.displayText,
-          agentType,
-          ...(workspaceId ? { workspaceId } : {}),
-          execution: external.execution,
-        }, route);
-        if (!result.success) throw new Error(result.message);
-        outcome = "started";
-        return;
-      }
-      let metadata = await boardTurnMetadata()?.(1, origin, message.userMessageMetadata) ?? message.userMessageMetadata;
-      if (handoff) metadata = await handoffMetadata(handoff, message.displayText, target, metadata);
-      const result = await submitUserMessage(
-        {
-          sessionId,
-          ...(workspaceId ? { workspaceId } : {}),
-          ...(continueFromTurnId ? { continueFromTurnId } : {}),
-          text: message.text,
-          ...(clientTurnId ? { turnId: clientTurnId } : {}),
-          ...(external || metadata ? { displayText: message.displayText } : {}),
-          ...(metadata ? { userMessageMetadata: metadata } : {}),
-          agentType,
-          ...(attachments.length ? { attachments } : {}),
-          ...(references.length ? { sendDuringTurn: "queue" } : sendDuringTurn ? { sendDuringTurn } : {}),
-        },
-        route,
-      );
-      if (handoff && result.outcome === "started") {
-        clearAcceptedHandoff(target, handoff);
-        if (target.connection === backendConnection() && agentTypeOf(sessionId, device) === owner
-          && (!runningTurns()[origin] || runningTurns()[origin] === result.turnId)) {
-          bindAcpTurnAgent(sessionId, device, agentType);
-        }
-      }
-      if (source) {
-        if (!result.forkedSessionId) throw new Error(tr("sessions.externalHistoryUpdateHost"));
-        if (result.outcome === "failed") restoreDraft();
-        else outcome = result.outcome;
-        if (target.isVisible()) {
-          const forkedKey = `${device}/${result.forkedSessionId}`;
-          if (result.outcome === "started" && result.turnId) {
-            runningTurns.update(current => ({ ...current, [forkedKey]: result.turnId }));
-          }
-          selectSecondarySession(result.forkedSessionId, device, workspaceId);
-          if (result.outcome === "started" && result.turnId) {
-            setSecondaryPendingTurn(result.forkedSessionId, message.displayText, result.turnId, outgoingImages, pendingRefDraft);
-          }
-          if (result.outcome === "failed") {
-            transferComposerDraft(target, secondaryComposerDraft.capture(), draft);
-            secondaryTurnError.set(result.error || tr("sessions.externalHistorySendFailed"));
-          }
-        }
-        return;
-      }
-      outcome = result.outcome;
-      if (followup && applySteeringReceipt(followup, result, Boolean(previewSteering), runningTurns()[origin])) return;
-      if (result.outcome === "failed") throw new Error(result.error || tr("genui.sendFailed"));
-      if (!target.isVisible()) return;
-      if (result.outcome === "started") {
-        bindSecondaryPendingTurnId(sessionId, result.turnId, message.displayText, outgoingImages);
-      } else {
-        if (!running && secondaryRunningTurnId() !== result.turnId) {
-          clearSecondaryPendingTurn(sessionId, origin, clientTurnId);
-        }
-        if (result.outcome === "queued" && references.length && secondarySessionKey() === origin) {
-          secondarySendNotice.set(tr("sessions.sessionReferenceQueues"));
-        }
-        if (result.outcome === "steered" && !result.queueItemId) void loadSecondaryTurns(sessionId, { silent: true });
-      }
-    } catch (error) {
-      if (followup) dismissSteeringBubble(origin, followup.turnId);
-      if (!running) clearSecondaryPendingTurn(sessionId, origin, clientTurnId);
-      restoreDraft();
-      if (target.isVisible()) {
-        secondaryTurnError.set(error instanceof Error ? error.message : String(error));
-      }
-    } finally {
-      finishContinuation?.();
-    }
-  });
-  return outcome;
+  return submitSessionTurn(secondaryTurnSlot, text, sendDuringTurn, options);
 }
 
-export const stoppingSecondaryTurn = signal<boolean>(false);
-
 export async function stopSecondaryTurn(): Promise<void> {
-  if (stoppingSecondaryTurn()) return;
-  const sessionId = secondarySessionId();
-  const key = secondarySessionKey();
-  if (!sessionId || !key) return;
-  const device = secondarySessionDevice();
-  const fleetRunning = fleetActive() && fleetSessionRow(device, sessionId)?.status === "running";
-  const turnId = secondaryRunningTurnId() ?? runningTurns()[key] ?? null;
-  if (!turnId && !fleetRunning) return;
-
-  stoppingSecondaryTurn.set(true);
-  try {
-    await runStep(async () => {
-      try {
-        await invokeCommand<{ turnId: string; method: string }>(
-          "stop_dialog_turn",
-          { sessionId, ...(turnId ? { dialogTurnId: turnId } : {}) },
-          secondaryRouteOptions(device),
-        );
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error ?? "");
-        if (!/no running turn to stop/i.test(message)) throw error;
-      }
-      if (turnId && runningTurns()[key] && runningTurns()[key] !== turnId) return;
-      clearQuestionsForSession(sessionId, device);
-      clearPermissionsForSession(sessionId, device);
-      runningTurns.update(current => {
-        if (turnId && current[key] !== turnId) return current;
-        if (!(key in current)) return current;
-        const next = { ...current };
-        delete next[key];
-        return next;
-      });
-      void refreshSessionsSilently();
-      if (secondarySessionKey() !== key) return;
-      void loadSecondaryTurns(sessionId, { silent: true }).then(loaded => {
-        if (loaded && secondarySessionKey() === key) {
-          clearSecondaryStreamedText();
-          clearSecondaryPendingTurn(sessionId, key, turnId ?? undefined);
-        }
-      });
-    });
-  } finally {
-    stoppingSecondaryTurn.set(false);
-  }
+  return stopSessionTurn(secondaryTurnSlot);
 }
 
 export async function createSecondarySession(

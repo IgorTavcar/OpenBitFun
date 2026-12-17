@@ -14,6 +14,7 @@ import { refreshAttention } from "./attentionStore";
 import { fleetActive, listenEvent } from "./bridge";
 import { fleetDevices, refreshFleetNavigator, refreshFleetPrompts } from "./fleetStore";
 import { resetPermissions } from "./permissionStore";
+import { loadQueueForSession } from "./queueStore";
 import { clearReviewQueueOrigins } from "./reviewQueueStore";
 import {
   activeSessionDevice,
@@ -96,12 +97,18 @@ async function rehydrateDroppedBatch(origins: ReadonlySet<string> | null): Promi
   }
 
   if (openHere && sessionId) {
-    reads.push(loadTurns(sessionId, { silent: true }), loadQuestionMailbox(sessionId));
+    const dev = activeSessionDevice();
+    reads.push(
+      loadTurns(sessionId, { silent: true }),
+      loadQuestionMailbox(sessionId, dev),
+      loadQueueForSession(sessionId, true, dev),
+    );
   }
   if (secOpenHere && secSessionId) {
+    const dev = secondarySessionDevice();
     const bridge = getSecondaryPaneBridge();
     if (bridge) reads.push(bridge.loadTurns(secSessionId, { silent: true }));
-    reads.push(loadQuestionMailbox(secSessionId));
+    reads.push(loadQuestionMailbox(secSessionId, dev), loadQueueForSession(secSessionId, true, dev));
   }
 
   // Re-hydrate Super Agent when the gap is unscoped or names the cloud node.
