@@ -81,10 +81,96 @@ server instead of quitting.
 Upstream `nsh-platform-windows` `0.10.0` switches smoothed text from
 `DWRITE_RENDERING_MODE_DEFAULT` to `DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC` at
 `scale > 1.01` (125% DPI). Keeping `DWRITE_RENDERING_MODE_DEFAULT` through 125%
-(`scale < 1.49`) lets DirectWrite follow the bundled TrueType `Sarasa UI SC`
-font's `gasp` table and Chlorophytum CJK hinting bytecode at both 100% (96 DPI)
-and 125% (120 DPI), switching to symmetric antialiasing at 150%+ (144 DPI and
-above).
+(`scale < 1.49`) lets DirectWrite follow TrueType-hinted UI fonts' `gasp` tables
+and CJK hinting bytecode (such as `Microsoft YaHei UI` / `Microsoft JhengHei UI`)
+at both 100% (96 DPI) and 125% (120 DPI), switching to symmetric antialiasing at
+150%+ (144 DPI and above).
+
+### Windows shader bitmap pixel-snapping & owning-window scale (`windows.patch`)
+
+Upstream `nsh-platform-windows` `0.10.0` blits shader and GPU-view bitmaps in
+`shader::draw_bitmap` onto fractional DIP bounds (`rect_f(-o, -o, w, h)`) under
+an unsnapped world transform with `D2D1_INTERPOLATION_MODE_LINEAR`, and reads
+`surface.scale()` instead of the owning window's scale. Under pure 2D
+translations at 100%, 125%, and 150% DPI, any fractional layout offset or
+rounded pixel dimension (`18 pt × 1.25 = 22.5 px` vs a `23 px` bitmap, or odd
+point coordinates at `1.5×`) bilinearly resamples captured glyphs and crisp
+lines, whereas `200%` lands on exact integers.
+
+`windows.patch` mirrors `render/motion_cache.rs` for 1:1 pure-translation shader
+bitmaps — snapping the destination rect to whole device pixels sized directly to
+`bitmap.GetPixelSize() / scale` and blitting with `Matrix3x2::identity()` and
+`D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR` (keeping linear filtering when scaled,
+rotated, or rendered below native resolution) — and resolves the owning window's
+DPI via `crate::app_window::window_showing(surface, view).1`. This patch can be
+dropped once upstream fixes Windows shader bitmap snapping and secondary-window
+scale resolution.
+
+### Windows DPI-change SVG re-rasterization & 1:1 icon snapping (`windows.patch`)
+
+Upstream `nsh-platform-windows` `0.10.0` rasterizes `<Image>` SVGs at exact icon
+device pixels (`frame * scale`) when mounted, and `<Canvas>` SVGs via
+`image::load_bitmap(..., surface.scale())`, but:
+
+1. Neither `Surface::resized` nor `app_window::resize_to` notifies mounted
+   `<Image>`, `<Canvas>`, or descendant shader views when display DPI changes
+   (`WM_DPICHANGED`, monitor switches, or restore after a DPI change). Fixed-size
+   UI icons keep the same point-space frame, so `mount.rs` never re-runs
+   `image::resized` and every mounted SVG stays stretched from its old DPI
+   bitmap.
+2. `image::resized` only reloads when `longest > current`, so scaling down
+   (e.g. 200% -> 150%/125%/100%) keeps oversized bitmaps and bilinearly resamples
+   thin strokes instead of re-rasterizing 1:1.
+3. `image::want`, `image::load_menu_icon`, and `canvas::set` read
+   `surface.scale()` instead of the owning window's scale, and `tray::refresh`
+   rescales the old template raster instead of reloading the SVG at the new
+   `SM_CXSMICON` pixel size.
+4. `image::draw_one` draws exact 1:1 bitmaps (both `DrawBitmap` and tinted
+   `CLSID_D2D1ColorMatrix` `DrawImage`) at unsnapped fractional device-pixel
+   origins with `D2D1_INTERPOLATION_MODE_LINEAR`, smearing thin SVG strokes at
+   fractional DPIs (125%, 150%).
+
+`windows.patch` adds `Surface::scale_changed_in` (invoked on DPI changes in both
+`Surface::resized` and `app_window::resize_to`, plus a draw-time scale mismatch
+fallback in `image::draw`), resolves owning-window scale via
+`app_window::window_showing`, reloads SVGs and icon-sized images on both
+scale-up and scale-down (cancelling obsolete in-flight reloads and re-rasterizing
+vector `CanvasBitmap`s and SVG tray icons), and snaps 1:1 pure-translation
+unblurred image draws to Direct2D's aliased clip grid (`ceil(edge - 0.5)`) with
+`D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR`. This patch can be dropped once
+upstream fixes Windows dynamic DPI image/SVG rescaling and 1:1 icon snapping.
+
+### Windows DirectWrite UTS #51 emoji presentation & span font collection (`windows.patch`)
+
+Upstream `nsh-platform-windows` `0.10.0` delegates emoji font selection entirely
+to DirectWrite's `IDWriteFontFallback`, which only runs when a span's primary
+font lacks a code point. Because standard Windows UI fonts (`Microsoft YaHei UI`,
+`Segoe UI`, `Arial`, `Segoe UI Symbol`) and custom registered fonts include
+ASCII digits/symbols (`0`–`9`, `#`, `*`) as well as monochrome glyphs for BMP
+and SMP emoji characters (`☺`, `⚠`, `❤`, `⚽`, `🃏`, `🀄`, etc.), DirectWrite:
+
+1. Splits keycap sequences (`1️⃣`, `2️⃣`, `#️⃣`, `*️⃣`) and ZWJ emoji (`❤️‍🔥`,
+   `❤️‍🩹`) across two fonts — leaving the base digit/symbol in the text font
+   and falling back `U+20E3` alone to a hollow combining box (`Segoe UI` /
+   `Segoe UI Symbol`), preventing `Segoe UI Emoji`'s OpenType GSUB ligatures
+   from firing.
+2. Ignores `U+FE0F` (VS16) and Unicode `Emoji_Presentation=Yes` for code points
+   covered by a primary or earlier fallback font (`Arial`, `Segoe UI Symbol`, or
+   a custom font — hijacking them into monochrome glyphs), and fails to map
+   newer Unicode 16/17 emoji supported by `Segoe UI Emoji` when Windows'
+   built-in system fallback table lags behind.
+3. Calls `SetFontCollection(custom, r)` in `DWriteTextEngine::build` only when
+   `face.custom` is true, leaving non-custom (system) inline spans inside a
+   custom-font paragraph looking up their family in the custom collection.
+
+`windows.patch` adds UTS #51 emoji-presentation run segmentation
+(`apply_emoji_presentation_runs`) for both `DWriteTextEngine::build` and
+`canvas::make_layout` — routing keycap, VS16, default `Emoji_Presentation`,
+skin-tone modifier, regional-indicator, tag, and ZWJ sequences to the stack's
+first color font or `Segoe UI Emoji` while preserving plain text and `U+FE0E`
+(VS15) text presentation — and resets `SetFontCollection` explicitly for both
+custom and system inline spans. This patch can be dropped once upstream adds
+Windows DirectWrite emoji segmentation and resets span font collections.
 
 ### macOS `ShaderEffect` / `Shader` / `GpuView` leaf-boxing fix (`macos.patch`)
 

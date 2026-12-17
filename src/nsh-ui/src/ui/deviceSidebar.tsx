@@ -56,7 +56,7 @@ import {
   type DeviceTreeNode,
 } from "../deviceTree";
 import { deviceCanCreateWorkspace, deviceMenuItems, newWorkspaceOn } from "../deviceActions";
-import { compactLayout, componentChromeAppearance, layout, palette, space, textStyle, uiFontWeight } from "../theme";
+import { compactLayout, componentChromeAppearance, layout, palette, space, textStyle, tintedInk, uiFontWeight } from "../theme";
 import { formatCompactRelativeTime, formatPercent, formatRelativeTime } from "../format";
 import { StateMark, deviceException, deviceGlyphIcon, stateColor, type MarkState } from "./fleet";
 import { Icon, type IconName } from "./icons";
@@ -363,9 +363,9 @@ function SessionRow(props: { node: DeviceTreeNode; workspaceId: string; row: Tre
                   tone="muted"
                   style={{
                     ...textRecipe("type.meta"),
+                    color: tintedInk(palette().textMuted, 0.72),
                     fontVariant: ["tabular-nums"],
                     flexShrink: 0,
-                    opacity: 0.72,
                     paddingLeft: space.xs,
                     userSelect: "none",
                   }}

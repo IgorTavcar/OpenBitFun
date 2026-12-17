@@ -17,19 +17,11 @@ window the NSH web target ran in during the migration.
 - **Native desktop.** `src/apps/desktop-nsh/App.tsx` installs the in-process
   connection (`src/jsonWireConnection.ts` over the `openbitfun/native` module) and
   the native window shell (`src/nshDesktopShell.ts`), then mounts this app.
-  Windows and Linux builds enter through `BundledFontsApp.tsx` to register the
-  single unified Pan-CJK `Sarasa UI SC` v1.0.44 font family (Inter Latin +
-  Chlorophytum TrueType-hinted Source Han Sans covering Simplified Chinese,
-  Traditional Chinese, Hong Kong Chinese, Japanese, and Korean via OpenType
-  `locl`, in Regular 400 / SemiBold 600 / Bold 700) and Fira Code (400/500/600)
-  before mount. All UI display text on Windows and Linux uses `Sarasa UI SC`
-  across every locale (`zh-CN`, `en-US`, `zh-TW`); `uiFontWeight` maps `500`
-  to `600` (which carries Source Han Sans Medium's optical weight) so medium
-  emphasis and 13 px titles stay crisp without collapsing to `400` or clogging
-  at `700`. Code blocks, inline code, editors and terminals share the mono
-  stack: Latin uses Fira Code when available, and missing glyphs follow the
-  active locale's UI font. Cached widget styles include that family so changing
-  the display language updates code too.
+  Windows and Linux builds enter through `BundledFontsApp.tsx` to register
+  Fira Code (400/500/600) before mount. Code blocks, inline code, editors and
+  terminals share the mono stack: Latin uses Fira Code when available, and
+  missing glyphs follow the active locale's system UI font. Cached widget styles
+  include that family so changing the display language updates code too.
 - **Browser / phone.** `servedBackend.ts` installs `webSocketConnection.ts` when the
   page was served by a backend's OBP listener (`#nsh-params`).
 - **Other devices.** Every 2.0 backend is a fleet entry: the bridge sends each
@@ -165,16 +157,16 @@ process.
   sizes come from the design-system token sources in `design-system/packages`.
   After changing a shared token, run `node scripts/generate-nsh-design-tokens.mjs`.
   The frontend color audit checks the generated NSH projection.
-- Apple, web, and mobile UI use `system-ui`, while Windows and Linux desktop
-  builds use the single bundled Pan-CJK `Sarasa UI SC` family (TrueType hinted
-  Regular 400 / SemiBold 600 / Bold 700 with `locl` for `ZHS`/`ZHT`/`ZHH`/
-  `JAN`/`KOR` and `Inter` Latin/Greek/Cyrillic) across all locales. On Windows,
-  `patches/nsh-0.10.0/windows.patch` keeps DirectWrite in
+- UI and prose use `system-ui` at every display scale on all surfaces. The
+  display language orders installed Simplified and Traditional Chinese fallback
+  families. Chinese text requires a system font with those glyphs, such as
+  Microsoft YaHei UI / Microsoft JhengHei UI on Windows or Noto Sans CJK on
+  Linux. On Windows, `patches/nsh-0.10.0/windows.patch` keeps DirectWrite in
   `DWRITE_RENDERING_MODE_DEFAULT` through 125% (`scale < 1.49`) so 100% and
-  125% execute `Sarasa UI SC`'s `gasp` and Chlorophytum TrueType bytecode
-  before switching to `DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC` at 150%+.
-  Windows RichEdit takes one face in DirectWrite mode, so Windows `<Input>`
-  requests Microsoft YaHei UI or Microsoft JhengHei UI directly.
+  125% execute each font's `gasp` and TrueType hinting bytecode before
+  switching to `DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC` at 150%+. Windows
+  RichEdit takes one face in DirectWrite mode, so Windows `<Input>` requests
+  Microsoft YaHei UI or Microsoft JhengHei UI directly.
 - Give text controls a minimum height so their content can grow. NSH applies
   the OS text scale to font sizes and line heights. Where an editor, tab
   indicator or virtual list needs a numeric slot height, use `lineBoxHeight`

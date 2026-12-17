@@ -10,7 +10,7 @@ import { FigureWidgetView } from "../ui/FigureWidgetView";
 import { widgetSchema, type Widget } from "./figureSchema";
 import { DatePicker } from "nsh/base";
 import type { DatePickerValue } from "nsh/base";
-import { compactLayout, componentWorkbenchAppearance, fontMono, palette, radii, space, textLineHeight, textSize, typeScale, uiFontWeight } from "../theme";
+import { canvasFont, compactLayout, componentWorkbenchAppearance, fontMono, palette, radii, space, textLineHeight, textSize, typeScale, uiFontWeight } from "../theme";
 import { DesignSystemProvider } from "../../../../design-system/packages/nsh-ui/src/appearance";
 import { CalendarCell, CalendarGrid } from "../../../../design-system/packages/nsh-ui/src/calendar";
 import { Button, SegmentedTabs } from "../ui/primitives";
@@ -244,13 +244,13 @@ function ChartCanvas(props: { spec: Record<string, unknown>; rows: () => RecordR
             const cLbl = text(cfg.centerLabel);
             if (cVal) {
               cx.fillStyle = p.text;
-              cx.font = `600 ${textSize(16)}px sans-serif`;
+              cx.font = canvasFont(16, "600");
               cx.textAlign = "center";
-              cx.fillText(cVal, centerX, cLbl ? centerY - 2 : centerY + 5);
+              cx.fillText(cVal, Math.round(centerX), Math.round(cLbl ? centerY - 2 : centerY + 5));
               if (cLbl) {
                 cx.fillStyle = p.textMuted;
-                cx.font = `${textSize(11)}px sans-serif`;
-                cx.fillText(cLbl, centerX, centerY + 14);
+                cx.font = canvasFont(11);
+                cx.fillText(cLbl, Math.round(centerX), Math.round(centerY + 14));
               }
               cx.textAlign = "left";
             }
@@ -276,7 +276,7 @@ function ChartCanvas(props: { spec: Record<string, unknown>; rows: () => RecordR
         const axis = niceAxisScale(rawMin, rawMax, 4);
         const min = axis.min;
         const max = axis.max;
-        cx.font = `${textSize(11)}px sans-serif`;
+        cx.font = canvasFont(11);
         const yLabels = axis.ticks.map(value => ({ value, text: formatAxisTick(value) }));
         let maxLabelWidth = 24;
         for (const entry of yLabels) {
@@ -312,7 +312,7 @@ function ChartCanvas(props: { spec: Record<string, unknown>; rows: () => RecordR
           cx.stroke();
           cx.fillStyle = p.textMuted;
           cx.textAlign = "right";
-          cx.fillText(entry.text, left - 8, lineY + 3.5);
+          cx.fillText(entry.text, Math.round(left - 8), Math.round(lineY + 4));
         }
         cx.textAlign = "left";
 
@@ -462,7 +462,7 @@ function ChartCanvas(props: { spec: Record<string, unknown>; rows: () => RecordR
           if (lbl) {
             cx.fillStyle = p.warning;
             cx.textAlign = "right";
-            cx.fillText(lbl, size.width - right - 4, ry - 4);
+            cx.fillText(lbl, Math.round(size.width - right - 4), Math.round(ry - 4));
             cx.textAlign = "left";
           }
         }

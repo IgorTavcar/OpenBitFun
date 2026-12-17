@@ -517,6 +517,7 @@ import {
   textSize,
   textStyle,
   textTracking,
+  tintedInk,
   selectedRowFontWeight,
   touchSlop,
   uiFontScale,
@@ -1792,10 +1793,10 @@ function SessionBreadcrumb(props: {
               <Text
                 style={{
                   ...textStyle(isCompact() ? "micro" : "label", {
-                    color: isCompact() ? palette().textMuted : palette().textSecondary,
+                    color: isCompact() ? tintedInk(palette().textMuted, 0.85) : palette().textSecondary,
                   }),
                   fontWeight: uiFontWeight(isCompact() ? "400" : "500"),
-                  ...(isCompact() ? { lineHeight: textLineHeight(11, 1.15), opacity: 0.85 } : {}),
+                  ...(isCompact() ? { lineHeight: textLineHeight(11, 1.15) } : {}),
                   minWidth: 0,
                   numberOfLines: 1,
                   textOverflow: "ellipsis",
@@ -2032,10 +2033,9 @@ function SessionHeaderBar(props: {
                 {sub => (
                   <Text
                     style={{
-                      ...textStyle("micro", { color: palette().textMuted }),
+                      ...textStyle("micro", { color: tintedInk(palette().textMuted, 0.85) }),
                       fontWeight: "400",
                       lineHeight: textLineHeight(11, 1.15),
-                      opacity: 0.85,
                       flex: 1,
                       minWidth: 0,
                       numberOfLines: 1,
@@ -3339,8 +3339,7 @@ function ThinkingBlock(props: {
                 active={() => Boolean(props.live)}
                 minSeconds={2}
                 style={{
-                  ...textStyle("caption", { color: palette().textMuted, tabular: true }),
-                  opacity: 0.72,
+                  ...textStyle("caption", { color: tintedInk(palette().textMuted, 0.72), tabular: true }),
                 }}
               />
             </If>
@@ -3913,8 +3912,7 @@ function TurnWaitingIndicator(props: {
           startedAt={props.startedAt}
           minSeconds={2}
           style={{
-            ...textStyle("caption", { color: palette().textMuted, tabular: true }),
-            opacity: 0.72,
+            ...textStyle("caption", { color: tintedInk(palette().textMuted, 0.72), tabular: true }),
           }}
         />
       </View>
@@ -10461,8 +10459,7 @@ function MentionHitRow(props: {
             style={{
               flex: 1,
               minWidth: 0,
-              color: palette().textMuted,
-              opacity: 0.72,
+              color: tintedInk(palette().textMuted, 0.72),
               fontSize: textSize(12),
               lineHeight: textLineHeight(12, 1.3),
               numberOfLines: 1,
@@ -10777,7 +10774,7 @@ function MentionPopoverSurface(props: { placement: Placement }) {
                 const isLast = () => index() === breadcrumbs().length - 1;
                 return (
                   <View style={{ flexDirection: "row", alignItems: "center", gap: space.hair, flexShrink: 0 }}>
-                    <Text style={{ color: palette().textMuted, opacity: 0.45, fontSize: textSize(11), lineHeight: textLineHeight(11, 1.2) }}>
+                    <Text style={{ color: tintedInk(palette().textMuted, 0.45), fontSize: textSize(11), lineHeight: textLineHeight(11, 1.2) }}>
                       {"›"}
                     </Text>
                     <View
@@ -12891,8 +12888,7 @@ function ModelPickerRow(props: {
             style={{
               flexShrink: 1,
               minWidth: 0,
-              color: palette().textMuted,
-              opacity: 0.8,
+              color: tintedInk(palette().textMuted, 0.8),
               fontSize: textSize(12),
               lineHeight: textLineHeight(12, 1.3),
               numberOfLines: 1,
@@ -13360,8 +13356,7 @@ function ModelConfigPanelContent(props: {
             </Text>
             <Text
               style={{
-                color: palette().textMuted,
-                opacity: 0.5,
+                color: tintedInk(palette().textMuted, 0.5),
                 fontSize: textSize(11),
                 lineHeight: textLineHeight(11, 1.3),
               }}

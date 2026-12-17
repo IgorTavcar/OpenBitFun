@@ -46,7 +46,7 @@ export function VoiceCallTranscript(props: Pick<VoiceCallPanelProps, "status" | 
   const foreground = () => token("color.content.onDark");
   return <ScrollArea style={{ flex: 1, minHeight: 0 }} contentStyle={{ paddingLeft: space(10), paddingRight: space(6), paddingVertical: space(2) }}>
       <View accessibilityLiveRegion="polite" style={{ gap: space(8) + space(1), minWidth: 0 }}>
-        <If when={props.status != null}><TextLabel style={{ color: foreground(), opacity: 0.75 }}>{props.status}</TextLabel></If>
+        <If when={props.status != null}><TextLabel style={{ color: alpha(foreground(), 0.75) }}>{props.status}</TextLabel></If>
         <If when={props.userTranscript}>{text => <View style={{ alignSelf: "flex-end", padding: space(3), borderRadius: sizeToken("radius.lg"),
           backgroundColor: alpha(foreground(), 0.12) }}><TextLabel size={sizeToken("type.body.lg.fontSize")} style={{ color: foreground() }}>{text()}</TextLabel></View>}</If>
         <If when={props.assistantTranscript}>{text => <TextLabel size={sizeToken("type.body.lg.fontSize")} style={{ color: foreground() }}>{text()}</TextLabel>}</If>

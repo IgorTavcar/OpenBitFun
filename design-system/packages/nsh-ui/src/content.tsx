@@ -1,6 +1,6 @@
-import { cleanup, createAnimatedValue, effect, Image, lifecycle, reduceMotion, Scroll, signal, Text, View,
-  type ImageProps, type JSX, type ScrollProps, type ScrollRef, type StyleProp, type TextStyle, type ViewProps, type ViewStyle } from "nsh";
-import { sizeToken, space, TextLabel, token, useAppearance, uiFontWeight } from "./appearance";
+import { cleanup, computed, createAnimatedValue, effect, Image, lifecycle, reduceMotion, Scroll, signal, Text, View,
+  type AnimatedNode, type ImageProps, type JSX, type ScrollProps, type ScrollRef, type StyleProp, type TextStyle, type ViewProps, type ViewStyle } from "nsh";
+import { ink, sizeToken, space, TextLabel, token, useAppearance, uiFontWeight } from "./appearance";
 import { desktopWheelLineHeight } from "./motion";
 import { cardFrameStyle } from "./surfaces";
 
@@ -348,24 +348,26 @@ export function OverflowText(props: { children: string; title?: string; lines?: 
 
 export function ShimmerText(props: { text: string; active?: boolean; size?: number; style?: SurfaceStyle }) {
   const phase = createAnimatedValue(0);
-  const width = signal(0);
-  const active = () => props.active !== false && lifecycle() !== "background" && !reduceMotion();
+  const active = computed(() => props.active !== false && lifecycle() !== "background" && !reduceMotion());
   effect(() => {
-    if (!active()) return;
+    if (!active()) {
+      void phase.stop();
+      phase.set(0);
+      return;
+    }
     phase.set(0);
     void phase.keyframes([0, 1], { duration: 1600, iterations: "infinite", easing: "linear" });
     cleanup(() => { void phase.stop(); });
   });
-  return <View style={[{ alignSelf: "flex-start", minWidth: 0, overflow: "hidden" }, props.style]}
-    onLayout={event => width.set(event.bounds.size.width)}>
-    <TextLabel size={props.size} tone="muted">{props.text}</TextLabel>
-    <If when={active()}>
-      <View accessibilityElementsHidden style={{ position: "absolute", pointerEvents: "none", width: 44, top: 0, bottom: 0,
-        overflow: "hidden", transform: [{ translateX: phase.mul(width() + 44).sub(44) }] }}>
-        <TextLabel size={props.size} style={{ width: width(), transform: [{ translateX: phase.mul(-(width() + 44)).add(44) }] }}>
-          {props.text}
-        </TextLabel>
-      </View>
-    </If>
-  </View>;
+  const animatedColor = computed<string | AnimatedNode>(() => {
+    const low = token(ink.muted);
+    if (!active()) return low;
+    const high = token(ink.default);
+    return phase.interpolate({ inputRange: [0, 0.5, 1], outputRange: [low, high, low] });
+  });
+  return (
+    <View style={[{ alignSelf: "flex-start", minWidth: 0, overflow: "hidden" }, props.style]}>
+      <TextLabel size={props.size} style={{ color: animatedColor() }}>{props.text}</TextLabel>
+    </View>
+  );
 }

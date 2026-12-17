@@ -62,41 +62,24 @@ export function lineBoxHeight(lineHeight: number, scale = fontScale(), density =
 
 export type UiFontWeight = "400" | "500" | "600" | "700";
 
-export type UiFontWeightMapper = (
-  normalized: UiFontWeight,
-  targetOs: string,
-) => UiFontWeight | undefined;
-
-let uiFontWeightOverride: UiFontWeightMapper | undefined;
-
-/**
- * Registers an optional sans-serif weight mapper for bundled desktop UI fonts
- * (for example Sarasa UI SC on Windows/Linux, which ships 400 Regular,
- * 600 SemiBold, and 700 Bold — where SemiBold carries Source Han Sans Medium's
- * stroke weight — so 500 maps cleanly to 600 instead of collapsing to 400).
- */
-export function setUiFontWeightOverride(mapper: UiFontWeightMapper | undefined): void {
-  uiFontWeightOverride = mapper;
-}
-
 /**
  * Normalizes a sans-serif UI font weight for the active OS font stack.
  *
  * Windows' built-in CJK UI faces (`Microsoft YaHei UI` / `Microsoft JhengHei UI`)
  * only ship `400` (Regular) and `700` (Bold), whereas `Segoe UI` / `Segoe UI Variable`
- * also render `500` (Medium) and `600` (Semibold). When no bundled desktop UI
- * weight mapper is active on Windows, snapping non-mono UI weights (`500 -> 400`,
- * `600 -> 700`) keeps mixed Latin and CJK balanced while leaving macOS, Linux,
- * mobile, web, and monospace (`Fira Code`) unchanged.
+ * also render `500` (Medium) and `600` (Semibold). Requesting `500` or `600` on
+ * Windows splits mixed Latin + Chinese text onto mismatched stroke weights
+ * (`500` vs `400`, or `600` vs `700`). Snapping non-mono UI weights to Windows'
+ * two optically matched weights (`500 -> 400`, `600 -> 700`) keeps mixed Latin
+ * and CJK balanced while leaving macOS, Linux, mobile, web, and monospace
+ * (`Fira Code`) unchanged.
  */
 export function uiFontWeight(
   weight: TextStyle["fontWeight"] | number | undefined,
   targetOs: string = platform.os,
 ): TextStyle["fontWeight"] {
   const raw = weight == null ? "400" : String(weight);
-  const normalized = (raw === "normal" ? "400" : raw === "bold" ? "700" : raw) as UiFontWeight;
-  const overridden = uiFontWeightOverride?.(normalized, targetOs);
-  if (overridden !== undefined) return overridden;
+  const normalized = raw === "normal" ? "400" : raw === "bold" ? "700" : raw;
   if (targetOs !== "windows") return normalized as TextStyle["fontWeight"];
   if (normalized === "500") return "400";
   if (normalized === "600") return "700";
@@ -105,13 +88,11 @@ export function uiFontWeight(
 
 /**
  * Font weight for selected/active rows in menus, pickers, and choice lists that
- * distinguish selection by weight (`"500"` vs `"400"` on Apple/system Linux,
- * `"600"` with bundled Sarasa UI SC, and `"700"` on Windows system CJK fonts
- * which lack both 500 and 600 faces).
+ * distinguish selection by weight (`"500"` vs `"400"` on Apple/Linux). Promotes
+ * to `"700"` on Windows so CJK labels (which lack a `500` face) keep a clear
+ * weight distinction against `"400"` unselected rows.
  */
 export function selectedRowFontWeight(targetOs: string = platform.os): UiFontWeight {
-  const overridden = uiFontWeightOverride?.("500", targetOs);
-  if (overridden !== undefined) return overridden;
   return targetOs === "windows" ? "700" : "500";
 }
 
@@ -159,7 +140,7 @@ export function TextLabel(props: {
         fontFamily: props.mono ? useAppearance().monospace : useAppearance().fontFamily,
         color: token(ink[props.tone ?? "default"]), fontSize: props.size ?? 14,
         fontWeight: props.mono ? (props.weight ?? "400") : uiFontWeight(props.weight ?? "400"),
-        lineHeight: props.lineHeight ?? (props.size ?? 14) * 1.5,
+        lineHeight: props.lineHeight ?? Math.round((props.size ?? 14) * 1.5),
         flexShrink: 0, userSelect: "text",
       }, props.style]}>
       {props.children}

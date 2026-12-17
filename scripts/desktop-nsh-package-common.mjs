@@ -73,8 +73,8 @@ export const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DSH_PROFILE_DIR = join(root, "packages/dsh-acp/dist-profile");
 const DSH_PROFILE_STAMP = ".openbitfun-bridge.json";
 // Prebuilt UI skips source hashing. Invalidate bundles from before the font asset change.
-const NATIVE_UI_STAMP_SCHEMA = 5;
-const BUNDLED_FONT_FAMILIES = ["sarasa-ui", "fira-code"];
+const NATIVE_UI_STAMP_SCHEMA = 6;
+const BUNDLED_FONT_FAMILIES = ["fira-code"];
 const DESKTOP_NSH_SKIP_DIRS = new Set([".nsh", "native", "target", "node_modules", "test", "vendor"]);
 const PARALLEL_RELEASE_MIN_RAM_BYTES = 24 * 1024 * 1024 * 1024;
 

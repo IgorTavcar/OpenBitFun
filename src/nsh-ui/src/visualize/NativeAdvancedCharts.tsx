@@ -5,7 +5,7 @@
 
 import { Canvas, computed, Path2D, Scroll, signal, Text, View } from "nsh";
 import type { Signal } from "nsh";
-import { fontMono, palette, radii, space, textLineHeight, textSize, typeScale, uiFontWeight } from "../theme";
+import { canvasFont, fontMono, palette, radii, space, textLineHeight, textSize, typeScale, uiFontWeight } from "../theme";
 import { Button } from "../ui/primitives";
 import { formatAxisTick, niceAxisScale } from "./chartScale";
 
@@ -380,7 +380,7 @@ function NativeCartesianAdvanced(props: {
           if (!rows.length || !keys.length) return;
 
           if (isHorizontal) {
-            cx.font = "11px system-ui";
+            cx.font = canvasFont(11);
             const maxLbl = rows.reduce((m, row) => {
               const s = text(row[props.xKey]).slice(0, 16);
               const wMeasure = typeof cx.measureText === "function" ? cx.measureText(s).width : s.length * 6.5;
@@ -404,7 +404,7 @@ function NativeCartesianAdvanced(props: {
             const scale = isPercent ? { min: 0, max: 100, ticks: [0, 25, 50, 75, 100] } : niceAxisScale(0, maxVal, 4);
             const xOf = (v: number) => left + ((v - scale.min) / (scale.max - scale.min || 1)) * w;
 
-            cx.font = "11px system-ui";
+            cx.font = canvasFont(11);
             for (const tick of scale.ticks) {
               const px = xOf(tick);
               cx.strokeStyle = p.borderSubtle;
@@ -415,7 +415,7 @@ function NativeCartesianAdvanced(props: {
               cx.stroke();
               cx.fillStyle = p.textMuted;
               cx.textAlign = "center";
-              cx.fillText(isPercent ? `${tick}%` : formatAxisTick(tick), px, size.height - 8);
+              cx.fillText(isPercent ? `${tick}%` : formatAxisTick(tick), Math.round(px), Math.round(size.height - 8));
             }
 
             const slot = h / rows.length;
@@ -423,7 +423,7 @@ function NativeCartesianAdvanced(props: {
               const cy = top + rIdx * slot + slot / 2;
               cx.fillStyle = p.textSecondary;
               cx.textAlign = "right";
-              cx.fillText(text(row[props.xKey]).slice(0, 14), left - 10, cy + 4);
+              cx.fillText(text(row[props.xKey]).slice(0, 14), Math.round(left - 10), Math.round(cy + 4));
 
               if (isStacked) {
                 const barH = Math.max(8, Math.min(22, slot * 0.6));
@@ -472,7 +472,7 @@ function NativeCartesianAdvanced(props: {
           const scale = isPercent ? { min: 0, max: 100, ticks: [0, 25, 50, 75, 100] } : niceAxisScale(0, maxSum, 4);
           const yOf = (v: number) => top + h - ((v - scale.min) / (scale.max - scale.min || 1)) * h;
 
-          cx.font = "11px system-ui";
+          cx.font = canvasFont(11);
           for (const tick of scale.ticks) {
             const py = yOf(tick);
             cx.strokeStyle = p.borderSubtle;
@@ -483,7 +483,7 @@ function NativeCartesianAdvanced(props: {
             cx.stroke();
             cx.fillStyle = p.textMuted;
             cx.textAlign = "right";
-            cx.fillText(isPercent ? `${tick}%` : formatAxisTick(tick), left - 8, py + 4);
+            cx.fillText(isPercent ? `${tick}%` : formatAxisTick(tick), Math.round(left - 8), Math.round(py + 4));
           }
 
           const slot = w / Math.max(1, rows.length);
@@ -554,7 +554,7 @@ function NativeCartesianAdvanced(props: {
           const step = Math.max(1, Math.ceil(rows.length / Math.max(1, Math.floor(w / 56))));
           rows.forEach((row, i) => {
             if (i % step === 0 || i === rows.length - 1) {
-              cx.fillText(text(row[props.xKey]).slice(0, 10), left + i * slot + slot / 2, size.height - 8);
+              cx.fillText(text(row[props.xKey]).slice(0, 10), Math.round(left + i * slot + slot / 2), Math.round(size.height - 8));
             }
           });
           cx.textAlign = "left";
@@ -643,7 +643,7 @@ function NativeWaterfall(props: { rows: RecordRow[]; labelKey: string; valueKey:
         const yOf = (v: number) => top + h - ((v - scale.min) / (scale.max - scale.min || 1)) * h;
 
         cx.clearRect(0, 0, size.width, size.height);
-        cx.font = "11px system-ui";
+        cx.font = canvasFont(11);
         for (const tick of scale.ticks) {
           const py = yOf(tick);
           cx.strokeStyle = p.borderSubtle;
@@ -654,7 +654,7 @@ function NativeWaterfall(props: { rows: RecordRow[]; labelKey: string; valueKey:
           cx.stroke();
           cx.fillStyle = p.textMuted;
           cx.textAlign = "right";
-          cx.fillText(formatAxisTick(tick), left - 8, py + 4);
+          cx.fillText(formatAxisTick(tick), Math.round(left - 8), Math.round(py + 4));
         }
 
         const slot = w / Math.max(1, steps.length);
@@ -682,7 +682,7 @@ function NativeWaterfall(props: { rows: RecordRow[]; labelKey: string; valueKey:
 
           cx.fillStyle = p.textMuted;
           cx.textAlign = "center";
-          cx.fillText(step.label.slice(0, 9), left + idx * slot + slot / 2, size.height - 8);
+          cx.fillText(step.label.slice(0, 9), Math.round(left + idx * slot + slot / 2), Math.round(size.height - 8));
         });
         cx.textAlign = "left";
       }}
@@ -751,7 +751,7 @@ function NativeHistogram(props: { spec: RecordRow; rows: RecordRow[]; columns: s
         const yOf = (v: number) => top + h - ((v - scale.min) / (scale.max - scale.min || 1)) * h;
 
         cx.clearRect(0, 0, size.width, size.height);
-        cx.font = "11px system-ui";
+        cx.font = canvasFont(11);
         for (const tick of scale.ticks) {
           const py = yOf(tick);
           cx.strokeStyle = p.borderSubtle;
@@ -762,7 +762,7 @@ function NativeHistogram(props: { spec: RecordRow; rows: RecordRow[]; columns: s
           cx.stroke();
           cx.fillStyle = p.textMuted;
           cx.textAlign = "right";
-          cx.fillText(formatAxisTick(tick), left - 8, py + 4);
+          cx.fillText(formatAxisTick(tick), Math.round(left - 8), Math.round(py + 4));
         }
 
         const slot = w / Math.max(1, bins.length);
@@ -777,7 +777,7 @@ function NativeHistogram(props: { spec: RecordRow; rows: RecordRow[]; columns: s
           if (i % Math.max(1, Math.ceil(bins.length / 7)) === 0) {
             cx.fillStyle = p.textMuted;
             cx.textAlign = "center";
-            cx.fillText(bin.label.slice(0, 8), left + i * slot + slot / 2, size.height - 8);
+            cx.fillText(bin.label.slice(0, 8), Math.round(left + i * slot + slot / 2), Math.round(size.height - 8));
           }
         });
         cx.textAlign = "left";
@@ -824,13 +824,13 @@ function NativeHeatmap(props: { spec: RecordRow; rows: RecordRow[]; columns: str
           const cellH = h / Math.max(1, yCats.length);
 
           cx.clearRect(0, 0, size.width, size.height);
-          cx.font = "11px system-ui";
+          cx.font = canvasFont(11);
 
           yCats.forEach((yc, yi) => {
             const cy = top + yi * cellH;
             cx.fillStyle = p.textSecondary;
             cx.textAlign = "right";
-            cx.fillText(yc.slice(0, 10), left - 8, cy + cellH / 2 + 4);
+            cx.fillText(yc.slice(0, 10), Math.round(left - 8), Math.round(cy + cellH / 2 + 4));
             xCats.forEach((xc, xi) => {
               const cxPos = left + xi * cellW;
               const val = grid.get(`${xc}\u0000${yc}`);
@@ -851,7 +851,7 @@ function NativeHeatmap(props: { spec: RecordRow; rows: RecordRow[]; columns: str
                 if (cellW >= 32 && cellH >= 20) {
                   cx.fillStyle = ratio > 0.55 ? p.actionSolidFg : p.text;
                   cx.textAlign = "center";
-                  cx.fillText(formatAxisTick(Math.round(val * 10) / 10), cxPos + cellW / 2, cy + cellH / 2 + 4);
+                  cx.fillText(formatAxisTick(Math.round(val * 10) / 10), Math.round(cxPos + cellW / 2), Math.round(cy + cellH / 2 + 4));
                 }
               }
             });
@@ -862,7 +862,7 @@ function NativeHeatmap(props: { spec: RecordRow; rows: RecordRow[]; columns: str
           const xStep = Math.max(1, Math.ceil(42 / Math.max(1, cellW)));
           xCats.forEach((xc, xi) => {
             if (xi % xStep === 0 || xi === xCats.length - 1) {
-              cx.fillText(xc.slice(0, 8), left + xi * cellW + cellW / 2, size.height - 8);
+              cx.fillText(xc.slice(0, 8), Math.round(left + xi * cellW + cellW / 2), Math.round(size.height - 8));
             }
           });
           cx.textAlign = "left";
@@ -969,7 +969,7 @@ function NativeBoxPlot(props: { spec: RecordRow; rows: RecordRow[]; columns: str
         const yOf = (v: number) => top + h - ((v - scale.min) / (scale.max - scale.min || 1)) * h;
 
         cx.clearRect(0, 0, size.width, size.height);
-        cx.font = "11px system-ui";
+        cx.font = canvasFont(11);
         for (const tick of scale.ticks) {
           const py = yOf(tick);
           cx.strokeStyle = p.borderSubtle;
@@ -980,7 +980,7 @@ function NativeBoxPlot(props: { spec: RecordRow; rows: RecordRow[]; columns: str
           cx.stroke();
           cx.fillStyle = p.textMuted;
           cx.textAlign = "right";
-          cx.fillText(formatAxisTick(tick), left - 8, py + 4);
+          cx.fillText(formatAxisTick(tick), Math.round(left - 8), Math.round(py + 4));
         }
 
         const slot = w / Math.max(1, boxes.length);
@@ -1034,7 +1034,7 @@ function NativeBoxPlot(props: { spec: RecordRow; rows: RecordRow[]; columns: str
 
           cx.fillStyle = p.textMuted;
           cx.textAlign = "center";
-          cx.fillText(b.label.slice(0, 10), centerX, size.height - 8);
+          cx.fillText(b.label.slice(0, 10), Math.round(centerX), Math.round(size.height - 8));
         });
         cx.textAlign = "left";
       }}
@@ -1178,7 +1178,7 @@ function NativeSankey(props: { spec: RecordRow; rows: RecordRow[]; columns: stri
         }
 
         // Draw nodes & labels
-        cx.font = "500 11px system-ui";
+        cx.font = canvasFont(11, "500");
         const colStep = availW / Math.max(1, maxDepth);
         const maxLabelChars = Math.max(6, Math.floor((colStep - nodeW - 14) / 6.5));
         for (const [id, box] of layout.entries()) {
@@ -1194,8 +1194,8 @@ function NativeSankey(props: { spec: RecordRow; rows: RecordRow[]; columns: stri
           cx.textAlign = isRightmost ? "right" : "left";
           cx.fillText(
             label,
-            isRightmost ? box.x - 6 : box.x + nodeW + 6,
-            box.y + box.h / 2 + 4,
+            Math.round(isRightmost ? box.x - 6 : box.x + nodeW + 6),
+            Math.round(box.y + box.h / 2 + 4),
           );
         }
         cx.textAlign = "left";

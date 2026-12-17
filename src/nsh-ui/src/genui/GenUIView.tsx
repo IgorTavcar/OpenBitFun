@@ -32,7 +32,7 @@ import {
   type RendererCapabilities,
 } from "../visualize/figureSpec";
 import { documentWebViewsAvailable } from "../ui/markdownEditor";
-import { compactLayout, componentAppearance, controlHeight, fontMono, inputFontSans, layout, palette, radii, space as themeSpace, textLineHeight, textSize, typeScale, uiFontWeight } from "../theme";
+import { canvasFont, compactLayout, componentAppearance, controlHeight, fontMono, inputFontSans, layout, palette, radii, space as themeSpace, textLineHeight, textSize, typeScale, uiFontWeight } from "../theme";
 import { Icon, isIconName, type IconName } from "../ui/icons";
 import { ChoiceIndicator } from "../ui/ChoiceIndicator";
 import { createMarkdownStyles } from "../ui/markdown";
@@ -1868,7 +1868,7 @@ function GenChart(props: { node: GenElement; onRegenerate: () => void }) {
             const axis = niceAxisScale(rawMin, rawMax, 4);
             const minValue = axis.min;
             const maxValue = axis.max;
-            cx.font = `${textSize(11)}px sans-serif`;
+            cx.font = canvasFont(11);
             const yLabels = axis.ticks.map(value => ({
               value,
               text: formatChartValue(value, p().format, p().currency),
@@ -1896,7 +1896,7 @@ function GenChart(props: { node: GenElement; onRegenerate: () => void }) {
               cx.stroke();
               cx.fillStyle = pal.textMuted;
               cx.textAlign = "right";
-              cx.fillText(entry.text, left - 8, y + 3.5);
+              cx.fillText(entry.text, Math.round(left - 8), Math.round(y + 4));
             }
             cx.textAlign = "left";
             const slot = plotWidth / rows.length;
@@ -1907,7 +1907,7 @@ function GenChart(props: { node: GenElement; onRegenerate: () => void }) {
               if (index % xStep === 0) {
                 cx.fillStyle = pal.textMuted;
                 cx.textAlign = "center";
-                cx.fillText(label.slice(0, 10), left + index * slot + slot / 2, size.height - 6);
+                cx.fillText(label.slice(0, 10), Math.round(left + index * slot + slot / 2), Math.round(size.height - 6));
               }
             });
             cx.textAlign = "left";
@@ -2136,9 +2136,9 @@ function paint(cx: CanvasRenderingContext2DLike, shape: GenElement, fallbackColo
     }
     case "SvgText": {
       cx.fillStyle = fill ?? fallbackColor;
-      cx.font = `${p.weight === "semibold" ? "600 " : p.weight === "medium" ? "500 " : ""}${toNumber(p.size) || 12}px sans-serif`;
+      cx.font = canvasFont(toNumber(p.size) || 12, p.weight === "semibold" ? "600" : p.weight === "medium" ? "500" : "400");
       cx.textAlign = p.anchor === "middle" ? "center" : p.anchor === "end" ? "right" : "left";
-      cx.fillText(display(p.text), toNumber(p.x), toNumber(p.y));
+      cx.fillText(display(p.text), Math.round(toNumber(p.x)), Math.round(toNumber(p.y)));
       break;
     }
   }
