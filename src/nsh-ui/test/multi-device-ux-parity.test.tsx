@@ -979,6 +979,79 @@ test("Native Desktop dropping/pasting files, folders, and images into a peer ses
   ).toBe(true);
 });
 
+test("Native Attach files uses local paths without signing in or uploading", async () => {
+  const backend = createBackend();
+  const baseInvoke = backend.handlers["openbitfun.invoke"];
+  const paths = ["/repo/design.pdf", "/tmp/budget.xlsx"];
+  backend.handlers["openbitfun.invoke"] = (data: unknown) => {
+    const { action } = asRecord(data);
+    if (action === "account_status") return { ok: true, value: { logged_in: false, user_id: null } };
+    if (action === "workspace_file_upload") return { ok: false, error: "Sign in to use workspace transfers" };
+    if (action === "stage_controller_attachments") {
+      return {
+        ok: true,
+        value: {
+          files: [
+            { name: "design.pdf", path: paths[0], relativePath: "design.pdf", isDirectory: false, sizeBytes: 2048 },
+            { name: "budget.xlsx", path: paths[1], isDirectory: false, sizeBytes: 4096 },
+          ],
+          images: [], failed: [],
+        },
+      };
+    }
+    return baseInvoke(data);
+  };
+  const wire = nativeFleetWire(backend, createPeerFleetNavigator());
+  const dialogs: unknown[] = [];
+  wire.handlers["openbitfun.wirePickFileDialog"] = options => {
+    dialogs.push(options);
+    return JSON.stringify(paths);
+  };
+  const app = await open(NATIVE_HARNESS, { ...DESKTOP, host: { handlers: wire.handlers } });
+  await app.waitFor("id:sidebar-session-session-1");
+  await app.press("id:sidebar-session-session-1");
+  await app.waitFor("composer-plus");
+  await app.press("composer-plus");
+  await app.waitFor("attach-file");
+  await app.press("attach-file");
+  await app.waitUntil(() => wire.calls.some(call => call.command === "stage_controller_attachments"));
+  expect(dialogs).toMatchObject([{ mode: "open", multiple: true }]);
+  expect(wire.calls.find(call => call.command === "stage_controller_attachments")!.args.request)
+    .toEqual({ workspaceId: "workspace-1", sourcePaths: paths });
+  expect([...wire.calls, ...wire.fleetCalls].some(call => call.command === "workspace_file_upload")).toBe(false);
+
+  await app.type("composer", "Review both");
+  await app.press("Send");
+  await app.waitUntil(() => backend.actions().includes("submit_user_message"));
+  const request = asRecord(backend.calls.find(call => call.action === "submit_user_message")?.request);
+  expect(asRecord(request.userMessageMetadata).fileAttachments).toMatchObject([
+    { name: "design.pdf", path: paths[0], relativePath: "design.pdf" },
+    { name: "budget.xlsx", path: paths[1] },
+  ]);
+});
+
+test("Native Attach files on a peer preserves upload sign-in errors even for small text files", async () => {
+  const backend = createBackend();
+  const baseInvoke = backend.handlers["openbitfun.invoke"];
+  const error = "Sign in to use workspace transfers";
+  backend.handlers["openbitfun.invoke"] = (data: unknown) =>
+    asRecord(data).action === "workspace_file_upload" ? { ok: false, error } : baseInvoke(data);
+  const wire = nativeFleetWire(backend, createPeerFleetNavigator());
+  const app = await open(NATIVE_HARNESS, { ...DESKTOP, host: { handlers: wire.handlers } });
+  await app.waitFor("id:sidebar-session-session-peer-1");
+  await app.press("id:sidebar-session-session-peer-1");
+  await app.waitFor("composer-plus");
+  app.onPick(() => [{ name: "notes.txt", data: new TextEncoder().encode("hello") }]);
+  await app.press("composer-plus");
+  await app.waitFor("attach-file");
+  await app.press("attach-file");
+  await app.waitFor(error);
+  expect(wire.fleetCalls.some(call => call.target === "dev-b" && call.command === "workspace_file_upload")).toBe(true);
+  expect([...wire.calls, ...wire.fleetCalls].some(call =>
+    call.command === "stage_controller_attachments" || call.command === "write_file_content",
+  )).toBe(false);
+});
+
 test("Composer + Attach files on Browser/OBP uploads non-image files to peer runtime and keeps images inline", async () => {
   const uploaded: Array<Record<string, unknown>> = [];
   const uploadTotals = new Map<string, number>();
