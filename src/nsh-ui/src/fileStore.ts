@@ -693,8 +693,9 @@ export async function reopenWithEncoding(encoding: EditorFileEncoding): Promise<
 let openingFile: { path: string; ticket: number; promise: Promise<void> } | null = null;
 
 export async function openFileAt(path: string): Promise<void> {
-  const workspaceId = activeWorkspaceId();
-  if (!workspaceId) return;
+  const workspaceId = activeWorkspaceId() ?? "";
+  const isAbsolute = path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\");
+  if (!workspaceId && !isAbsolute) return;
   if (openingFile?.path === path && openingFile.ticket === openTicket) return openingFile.promise;
   const ticket = ++openTicket;
   const promise = readFileForTab(workspaceId, path, ticket);
@@ -1473,21 +1474,27 @@ export function cancelFileDownload(id: string): void {
     .catch(error => pushToast(localizeHostError(error), "error"));
 }
 
-/** Saves a workspace file into this device's Downloads folder (or shares it on a phone). */
-export async function downloadWorkspaceFile(path: string): Promise<void> {
-  const workspaceId = activeWorkspaceId();
+/** Saves a workspace or host file into this device's Downloads folder (or shares it on a phone). */
+export async function downloadWorkspaceFile(
+  path: string,
+  owner?: { workspaceId?: string | null; deviceId?: string | null },
+): Promise<void> {
+  const workspaceId = (owner && "workspaceId" in owner ? owner.workspaceId : activeWorkspaceId()) ?? "";
+  const targetDevice = (owner && "deviceId" in owner ? owner.deviceId : deviceContext()) ?? "";
+  const route = targetDevice ? toolFleetRoute(targetDevice) : toolFleetRoute();
   const mode = fileDownloadMode();
-  if (!workspaceId || !path) return;
+  if (!path) return;
   if (!mode) {
     pushToast(tr("files.downloadUnavailable"), "error");
     return;
   }
   const fileName = basename(path) || "download";
   const id = newFileTransferId("download");
-  const direct = mode === "backend" && !isRemotePeerContext(deviceContext());
+  const direct = mode === "backend" && !isRemotePeerContext(targetDevice);
+  const usesActiveWorkspaceCache = Boolean(workspaceId && workspaceId === activeWorkspaceId() && (!targetDevice || targetDevice === deviceContext()));
   fileTransfers.update(list => [
     ...list,
-    { id, direction: "download", name: fileName, done: 0, total: direct ? knownSizeOf(path) ?? 0 : 0, cancellable: direct },
+    { id, direction: "download", name: fileName, done: 0, total: direct && usesActiveWorkspaceCache ? knownSizeOf(path) ?? 0 : 0, cancellable: direct },
   ]);
   const stopProgress = listenEvent<Record<string, unknown> | null>("download_progress", payload => {
     if (!payload || payload.transferId !== id) return;
@@ -1497,19 +1504,30 @@ export async function downloadWorkspaceFile(path: string): Promise<void> {
   });
   try {
     if (direct) {
-      // Local or SSH workspace: the backend copies or streams it without the UI holding the bytes.
-      const saved = await invokeCommand<SavedDownload>("save_file_to_downloads", { workspaceId, path, transferId: id });
+      // Local or SSH workspace (or any host-local path): the backend copies or streams it without the UI holding the bytes.
+      const saved = await invokeCommand<SavedDownload>("save_file_to_downloads", {
+        ...(workspaceId ? { workspaceId } : {}),
+        path,
+        transferId: id,
+      });
       pushToast(tr("files.downloadSaved", { path: saved?.savedPath ?? fileName }), "success");
       return;
     }
-    let size = knownSizeOf(path);
-    if (size === undefined) size = (await readDiskVersion(workspaceId, path))?.size;
+    let size = usesActiveWorkspaceCache ? knownSizeOf(path) : undefined;
+    if (size === undefined) {
+      const meta = await invokeCommand<{ size?: number }>(
+        "get_file_metadata",
+        workspaceId ? { workspaceId, path } : { path },
+        route,
+      ).catch(() => null);
+      if (typeof meta?.size === "number") size = meta.size;
+    }
     if (size !== undefined && size > INLINE_DOWNLOAD_LIMIT_BYTES) {
       pushToast(tr("files.downloadTooLarge", { size: formatBytes(size) }), "error");
       return;
     }
-    // Read on the device that owns the workspace (one reply, so no byte progress), then saved here.
-    const base64 = (await readFileContent(workspaceId, path, "base64", toolFleetRoute())) ?? "";
+    // Read on the device that owns the file (one reply, so no byte progress), then save here.
+    const base64 = (await readFileContent(workspaceId, path, "base64", route)) ?? "";
     if (mode === "backend") {
       const saved = await invokeCommand<SavedDownload>("save_file_to_downloads", {
         fileName,
@@ -1541,29 +1559,34 @@ export async function downloadWorkspaceFile(path: string): Promise<void> {
 }
 
 /**
- * Delivers an arbitrary host-local file (such as an exported session Markdown
- * transcript or diagnostics zip on a peer host) to the controller device's
- * Downloads folder, browser download, or phone share sheet.
+ * Delivers an arbitrary host-local or workspace-scoped file (such as an exported
+ * session Markdown transcript or diagnostics zip on a peer host) to the controller
+ * device's Downloads folder, browser download, or phone share sheet.
  */
 export async function downloadHostFileToController(
   hostPath: string,
   route?: { target: string },
+  options?: { workspaceId?: string | null },
 ): Promise<{ savedPath?: string; fileName: string; mode: "backend" | "save" | "share" } | null> {
   const mode = fileDownloadMode();
   if (!mode || !hostPath) return null;
   const fileName = basename(hostPath) || "download";
+  const scope = options?.workspaceId
+    ? { workspaceId: options.workspaceId }
+    : { remoteConnectionId: "" };
   try {
     const meta = await invokeCommand<{ size?: number }>(
       "get_file_metadata",
-      { path: hostPath, remoteConnectionId: "" },
+      { path: hostPath, ...scope },
       route,
     ).catch(() => null);
     if (typeof meta?.size === "number" && meta.size > INLINE_DOWNLOAD_LIMIT_BYTES) {
+      pushToast(tr("files.downloadTooLarge", { size: formatBytes(meta.size) }), "error");
       return null;
     }
     const base64 = await invokeCommand<string>(
       "read_file_content",
-      { filePath: hostPath, encoding: "base64", remoteConnectionId: "" },
+      { filePath: hostPath, encoding: "base64", ...scope },
       route,
     );
     if (typeof base64 !== "string") return null;
@@ -1591,10 +1614,9 @@ export async function downloadHostFileToController(
 
 let revealTicket = 0;
 
-/** Expands every ancestor, then returns the path if it is still the current open file. */
+/** Expands every ancestor when inside the workspace root, then opens the file. */
 export async function revealPath(path: string): Promise<string | undefined> {
   const root = activeWorkspaceRoot();
-  if (!root) return;
   const workspace = currentWorkspaceKey();
   const reveal = ++revealTicket;
   const opening = openTicket;
@@ -1604,19 +1626,21 @@ export async function revealPath(path: string): Promise<string | undefined> {
   const resolvedLink = resolveWorkspaceMarkdownLink(path, root, remote);
   const target = resolvedLink.kind === "workspace" ? resolvedLink.target : path;
   if (!target) return;
-  const expanded = new Set(expandedDirs());
-  expanded.add(root);
-  let current = target;
-  while (current.length > root.length) {
-    const parent = dirnameOf(current);
-    if (!parent || parent === current) break;
-    expanded.add(parent);
-    current = parent;
-  }
-  expandedDirs.set([...expanded]);
-  for (const directory of expanded) {
-    if (!dirChildren()[directory]) await loadDirectory(directory);
-    if (!isCurrent(opening)) return;
+  if (root && isPathAtOrUnder(target, root, remote)) {
+    const expanded = new Set(expandedDirs());
+    expanded.add(root);
+    let current = target;
+    while (current.length > root.length) {
+      const parent = dirnameOf(current);
+      if (!parent || parent === current) break;
+      expanded.add(parent);
+      current = parent;
+    }
+    expandedDirs.set([...expanded]);
+    for (const directory of expanded) {
+      if (!dirChildren()[directory]) await loadDirectory(directory);
+      if (!isCurrent(opening)) return;
+    }
   }
   await openFileAt(target);
   if (isCurrent(opening + 1) && selectedPath() === target && openFile()?.path === target) return target;

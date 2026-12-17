@@ -37,7 +37,7 @@ impl Tool for DeleteFileTool {
 
     async fn description(&self) -> OpenBitFunResult<String> {
         Ok(r#"Delete a file or directory (prefer over shell `rm`). Records a lightweight checkpoint when session context is available (rollback is not automatic).
-- `path`: workspace-relative path, absolute path inside the workspace, or exact `openbitfun://...` URI.
+- `path`: workspace-relative path, absolute path on the workspace host, or exact `openbitfun://...` URI.
 - Set `recursive: true` to delete non-empty directories. Verify contents with `Read`/`Glob` before deleting."#
             .to_string())
     }
@@ -53,7 +53,7 @@ impl Tool for DeleteFileTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "File or directory path (workspace-relative, absolute inside workspace, or exact openbitfun:// URI)."
+                    "description": "File or directory path (workspace-relative, absolute on the workspace host, or exact openbitfun:// URI)."
                 },
                 "recursive": {
                     "type": "boolean",

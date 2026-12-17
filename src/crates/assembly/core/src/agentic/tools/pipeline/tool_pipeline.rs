@@ -693,6 +693,8 @@ fn permission_project_path(context: &ToolUseContext) -> OpenBitFunResult<String>
 const ACCOUNT_PERMISSION_SCOPE: &str = "account";
 const ACCOUNT_PERMISSION_PROJECT_ID: &str = "__openbitfun_account_actions__";
 const ACCOUNT_PERMISSION_PROJECT_PATH: &str = "GitHub account";
+const HOST_GLOBAL_PERMISSION_PROJECT_ID: &str = "__openbitfun_host_global__";
+const HOST_GLOBAL_PERMISSION_PROJECT_PATH: &str = "Host global";
 
 fn permission_scope(
     context: &ToolUseContext,
@@ -719,8 +721,9 @@ fn permission_scope(
         ));
     }
 
-    Err(OpenBitFunError::validation(
-        "A workspace is required for file permissions".to_string(),
+    Ok((
+        HOST_GLOBAL_PERMISSION_PROJECT_ID.to_string(),
+        HOST_GLOBAL_PERMISSION_PROJECT_PATH.to_string(),
     ))
 }
 
@@ -4354,10 +4357,22 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_permission_intents_still_require_a_workspace() {
+    fn ordinary_permission_intents_without_a_workspace_use_the_host_global_scope() {
         let context = ToolUseContext::for_tool_listing(None, None);
-        let intent = PermissionIntent::new("edit", vec!["src/main.rs".to_string()]);
-        assert!(permission_scope(&context, &[intent]).is_err());
+        let intent = PermissionIntent::new("edit", vec!["/tmp/outside/main.rs".to_string()]);
+        // Host-global grants stay separate from every project and account scope,
+        // so an approval given here never leaks into a bound workspace.
+        assert_eq!(
+            permission_scope(&context, &[intent]).expect("host global scope"),
+            (
+                HOST_GLOBAL_PERMISSION_PROJECT_ID.to_string(),
+                HOST_GLOBAL_PERMISSION_PROJECT_PATH.to_string(),
+            )
+        );
+        assert_ne!(
+            HOST_GLOBAL_PERMISSION_PROJECT_ID,
+            ACCOUNT_PERMISSION_PROJECT_ID
+        );
     }
 
     struct StaticTestTool {

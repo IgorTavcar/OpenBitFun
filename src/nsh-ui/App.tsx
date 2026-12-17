@@ -1956,41 +1956,24 @@ function pathFromFileUri(uri: string): string | null {
 
 /**
  * A file dropped on a scene outside the composer (which attaches drops itself)
- * opens in Files when it lives in the active local workspace on this machine.
- * A dropped local file cannot be opened in a remote workspace or on another
- * peer device, which is said rather than forwarded to a remote disk.
+ * opens in Files on this machine — even when it lives outside the active
+ * workspace root. Dropping local paths into a remote workspace or peer device
+ * still degrades explicitly rather than misrouting local paths to a remote disk.
  */
 async function handleSceneFileDrop(uris: string[]): Promise<void> {
   const paths = uris.map(pathFromFileUri).filter((p): p is string => Boolean(p));
   if (paths.length === 0) return;
   const ws = activeWorkspace();
-  if (!ws) {
-    pushToast(tr("shell.drop.noWorkspace"), "warning");
-    return;
-  }
   const onRemotePeer =
     Boolean(controllerPort()) ||
     (fleetActive() && Boolean(deviceContext()) && Boolean(entryDeviceId()) && deviceContext() !== entryDeviceId());
-  if (isRemoteWorkspaceRecord(ws) || onRemotePeer) {
+  if ((ws && isRemoteWorkspaceRecord(ws)) || onRemotePeer) {
     pushToast(tr("shell.drop.remoteUnsupported"), "warning");
     return;
   }
-  const isWindowsRoot = /^[A-Za-z]:[\\/]/.test(ws.rootPath) || ws.rootPath.startsWith("\\\\");
-  const normalizeForCompare = (value: string) =>
-    isWindowsRoot ? value.replace(/\//g, "\\").toLowerCase() : value;
-  const rootRaw = ws.rootPath === "/" ? "/" : ws.rootPath.replace(/[\\/]+$/, "");
-  const rootCmp = normalizeForCompare(rootRaw);
-  const sep = isWindowsRoot ? "\\" : "/";
-  const inside = paths.find(path => {
-    const cmp = normalizeForCompare(path);
-    if (rootCmp === "/") return cmp.startsWith("/");
-    return cmp === rootCmp || cmp.startsWith(`${rootCmp}${sep}`);
-  });
-  if (!inside) {
-    pushToast(tr("shell.drop.outsideWorkspace", { name: basenameLabel(ws.rootPath, ws.name) }), "warning");
-    return;
-  }
-  const openPath = isWindowsRoot ? inside.replace(/\//g, "\\") : inside;
+  const first = paths[0];
+  const isWindowsRoot = Boolean(ws && (/^[A-Za-z]:[\\/]/.test(ws.rootPath) || ws.rootPath.startsWith("\\\\")));
+  const openPath = isWindowsRoot ? first.replace(/\//g, "\\") : first;
   navigateScene("files");
   await openFileAt(openPath);
 }

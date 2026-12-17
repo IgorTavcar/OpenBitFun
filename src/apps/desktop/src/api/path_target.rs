@@ -160,6 +160,7 @@ pub async fn resolve_desktop_path_target(
         return Err(unresolved_openbitfun_uri_error(raw_path));
     }
 
+    let workspace_id = workspace_id.map(str::trim).filter(|id| !id.is_empty());
     let connection = match workspace_id {
         Some(id) => app_state
             .workspace_service

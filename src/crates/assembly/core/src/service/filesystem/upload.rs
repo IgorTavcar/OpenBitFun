@@ -108,15 +108,47 @@ pub async fn workspace_file_upload(
 ) -> Result<UploadStatus, String> {
     use crate::service_agent_runtime::CoreServiceAgentRuntime;
     use base64::Engine;
-    let (target, target_id) = CoreServiceAgentRuntime::scoped_remote_file_target_with_identity(
-        &request.path,
-        request.session_id.as_deref(),
-        request.workspace_id.as_deref(),
-        request.workspace_path.as_deref(),
-        request.remote_connection_id.as_deref(),
-    )
-    .await?;
-    if request.action == "begin" && is_runtime_attachment_uri(&request.path) {
+    let is_runtime_attachment = is_runtime_attachment_uri(&request.path);
+    let has_explicit_scope = request.session_id.is_some()
+        || request
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+        || request
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+        || request
+            .remote_connection_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty());
+    let (target, target_id) = if !has_explicit_scope
+        && !request.path.starts_with("openbitfun://")
+        && std::path::Path::new(&request.path).is_absolute()
+    {
+        (
+            openbitfun_services_integrations::remote_connect::file_projection::SessionFileTarget {
+                fs: std::sync::Arc::new(openbitfun_services_core::workspace::LocalWorkspaceFs),
+                path: request.path.clone(),
+                root: String::new(),
+                remote: false,
+            },
+            "local".to_string(),
+        )
+    } else {
+        CoreServiceAgentRuntime::scoped_remote_file_target_with_identity(
+            &request.path,
+            request.session_id.as_deref(),
+            request.workspace_id.as_deref(),
+            request.workspace_path.as_deref(),
+            request.remote_connection_id.as_deref(),
+        )
+        .await?
+    };
+    if request.action == "begin" && is_runtime_attachment {
         ensure_runtime_attachment_parent(&target).await?;
     }
     let scope = TransferScope {
@@ -135,6 +167,7 @@ pub async fn workspace_file_upload(
                         fs: target.fs,
                         path: target.path,
                         remote: target.remote,
+                        confine_to_root: is_runtime_attachment,
                     },
                     request.total_bytes.ok_or("Upload totalBytes is required")?,
                     request.sha256.ok_or("Upload sha256 is required")?,
@@ -228,15 +261,54 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn upload_requires_explicit_workspace_without_session() {
+    async fn upload_requires_explicit_workspace_for_relative_path_without_session() {
         let request = serde_json::from_value(
-            json!({"action":"begin","transferId":"unused","path":"/tmp/file"}),
+            json!({"action":"begin","transferId":"unused","path":"relative/file.txt"}),
         )
         .unwrap();
         let error = workspace_file_upload("scope-test".into(), request)
             .await
             .unwrap_err();
         assert!(error.contains("workspace identity is required"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn upload_allows_absolute_local_path_without_workspace_or_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let dest = directory.path().join("pushed.txt");
+        let transfer = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let account = format!("host-push-{}", uuid::Uuid::new_v4());
+        let make = |action: &str| {
+            json!({
+                "action": action,
+                "transferId": transfer,
+                "path": dest,
+                "totalBytes": 5,
+                "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+                "offset": 0,
+                "contentBase64": "aGVsbG8="
+            })
+        };
+        workspace_file_upload(
+            account.clone(),
+            serde_json::from_value(make("begin")).unwrap(),
+        )
+        .await
+        .unwrap();
+        workspace_file_upload(
+            account.clone(),
+            serde_json::from_value(make("append")).unwrap(),
+        )
+        .await
+        .unwrap();
+        workspace_file_upload(account, serde_json::from_value(make("finish")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
     }
 
     #[test]

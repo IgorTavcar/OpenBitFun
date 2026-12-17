@@ -365,7 +365,7 @@ impl Tool for FileReadTool {
         let document_guidance = "";
 
         Ok(format!(
-            "Read a file from the active workspace (local or remote). Use Glob for directories and view_image for images when available.\n\
+            "Read a file on the active workspace host (local or remote). Use Glob for directories and view_image for images when available.\n\
 Returns numbered lines (`line\\ttext`). Omit `limit` to read up to {max_lines} lines / {max_total_chars} chars in one call; pass `offset`/`limit` only for known ranges or after searching locates a section in a larger file. Lines longer than {max_line_chars} chars end with `[truncated]` and cannot be used verbatim for Edit.{document_guidance}",
             max_lines = self.default_max_lines_to_read,
             max_total_chars = self.max_total_chars,
@@ -392,7 +392,7 @@ Returns numbered lines (`line\\ttext`). Omit `limit` to read up to {max_lines} l
             "properties": {
                 "file_path": {
                     "type": "string",
-                    "description": "Workspace-relative path, absolute path inside the workspace, or exact openbitfun:// URI."
+                    "description": "Workspace-relative path, absolute path on the workspace host, or exact openbitfun:// URI."
                 },
                 "offset": {
                     "type": "integer",

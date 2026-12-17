@@ -11,6 +11,7 @@ import { readAgentToolMetadata, selectableToolNames as visibleToolNames, type To
 import { getConfig, setConfig } from "./api";
 import { fleetDeviceContext, invokeCommand, invokeRawCommand } from "./bridge";
 import { tr } from "./i18n";
+import { isRemoteWorkspace } from "./shared/workspaceUtils";
 import { skillsCatalogContextKey } from "./skillsCatalogStore";
 import { activeWorkspace, activeWorkspaceId, activeWorkspaceRoot, startQuickPromptInSession } from "./state";
 
@@ -240,11 +241,15 @@ export const filteredAgents = computed<AgentCatalogItem[]>(() => {
 export const selectableToolNames = computed(() => visibleToolNames([...agentToolNames(), ...builderDraft().tools]));
 
 export function isRemoteAgentWorkspace(): boolean {
-  return activeWorkspace()?.workspaceKind === "remote";
+  return isRemoteWorkspace(activeWorkspace());
 }
 
 export function canMutateCustomAgents(): boolean {
-  return !isRemoteAgentWorkspace();
+  return true;
+}
+
+function localAgentWorkspaceId(): string | undefined {
+  return isRemoteAgentWorkspace() ? undefined : (activeWorkspaceId() ?? undefined);
 }
 
 export function isCustomSource(source: AgentSource): boolean {
@@ -368,20 +373,17 @@ export async function loadAgentsCatalog(contextKey?: string): Promise<void> {
 }
 
 export async function reloadAgentsCatalog(): Promise<void> {
-  const workspace = activeWorkspace();
-  const workspaceId = workspace?.id ?? activeWorkspaceId() ?? undefined;
+  const localWorkspaceId = localAgentWorkspaceId();
   agentsNotice.set(null);
 
-  if (workspace?.workspaceKind !== "remote") {
-    await Promise.allSettled([
-      invokeCommand<unknown>("reload_custom_agents", {
-        ...(workspaceId ? { workspaceId } : {}),
-      }),
-      ...(workspaceId
-        ? [invokeCommand<unknown>("reload_subagents", { workspaceId })]
-        : []),
-    ]);
-  }
+  await Promise.allSettled([
+    invokeCommand<unknown>("reload_custom_agents", {
+      ...(localWorkspaceId ? { workspaceId: localWorkspaceId } : {}),
+    }),
+    ...(localWorkspaceId
+      ? [invokeCommand<unknown>("reload_subagents", { workspaceId: localWorkspaceId })]
+      : []),
+  ]);
   await loadAgentsCatalog();
   reloadAgentModes();
   if (!agentsCatalogError()) {
@@ -401,10 +403,6 @@ export function closeBuilder(): void {
 }
 
 export function openCreateBotBuilder(defaultKind: AgentKind = "mode"): void {
-  if (isRemoteAgentWorkspace()) {
-    agentsNotice.set(tr("agents.store.createRemote"));
-    return;
-  }
   inspectorScope.set(skillsCatalogContextKey());
   confirmDeleteAgentUid.set(null);
   const availableTools = agentToolNames();
@@ -442,7 +440,7 @@ export function updateBuilderDraft(patch: Partial<AgentBuilderDraft>): void {
 }
 
 export async function openAgentInspector(item: AgentCatalogItem): Promise<void> {
-  const workspaceId = activeWorkspaceId() ?? undefined;
+  const workspaceId = localAgentWorkspaceId();
   inspectorScope.set(skillsCatalogContextKey());
   confirmDeleteAgentUid.set(null);
   builderError.set(null);
@@ -536,12 +534,12 @@ export async function openAgentInspector(item: AgentCatalogItem): Promise<void> 
     return;
   }
 
-  if (isRemoteAgentWorkspace()) {
+  if (item.source === "project" && isRemoteAgentWorkspace()) {
     builderLoading.set(false);
     builderDraft.set({
       mode: "inspect-external",
       kind: item.kind,
-      level: item.source === "project" ? "project" : "user",
+      level: "project",
       id: item.id,
       name: item.name,
       description: item.description,
@@ -622,10 +620,10 @@ export async function openAgentInspector(item: AgentCatalogItem): Promise<void> 
 
 export async function saveBuilderBot(): Promise<void> {
   const draft = builderDraft();
-  const workspaceId = activeWorkspaceId() ?? undefined;
+  const workspaceId = localAgentWorkspaceId();
   builderError.set(null);
 
-  if (isRemoteAgentWorkspace()) {
+  if (draft.level === "project" && isRemoteAgentWorkspace()) {
     builderError.set(tr("agents.store.manageRemote"));
     return;
   }
@@ -754,7 +752,7 @@ export async function saveBuilderBot(): Promise<void> {
 
 function canWriteProfileTools(): boolean {
   return builderDraft().mode === "configure-profile" && agentInspectorScopeCurrent() &&
-    !builderSaving() && !isRemoteAgentWorkspace() && !toolCatalogError();
+    !builderSaving() && !toolCatalogError();
 }
 
 async function refreshProfileTools(agentId: string, scope: string): Promise<void> {
@@ -853,10 +851,6 @@ export async function resetProfileConfig(): Promise<void> {
 export async function saveBuiltinSubagentModel(): Promise<void> {
   const draft = builderDraft();
   if (draft.mode !== "configure-subagent") return;
-  if (isRemoteAgentWorkspace()) {
-    builderError.set(tr("agents.subagentRemoteUnsupported"));
-    return;
-  }
   const token = draft.model.trim();
   if (token === initialBuiltinSubagentModel) {
     agentsNotice.set(tr("agents.runtimeNothingChanged"));
@@ -885,7 +879,7 @@ export async function deleteCatalogAgent(item: AgentCatalogItem): Promise<void> 
     agentsNotice.set(tr("agents.store.deleteRemote"));
     return;
   }
-  const workspaceId = activeWorkspaceId() ?? undefined;
+  const workspaceId = localAgentWorkspaceId();
   agentsNotice.set(null);
   try {
     if (item.kind === "mode") {
@@ -970,10 +964,10 @@ export async function saveParentSubagentSelection(
   changes: ReadonlyMap<string, boolean>,
 ): Promise<ReadonlyMap<string, boolean> | null> {
   if (parentSubagentsSaving() || parentSubagentsLoading() || !parentSubagentsScopeCurrent() ||
-    parentSubagentsFor() !== parentAgentType || isRemoteAgentWorkspace()) return null;
+    parentSubagentsFor() !== parentAgentType) return null;
   const scope = skillsCatalogContextKey();
   const target = fleetDeviceContext();
-  const workspaceId = activeWorkspaceId() ?? undefined;
+  const workspaceId = localAgentWorkspaceId();
   const current = () => scope === skillsCatalogContextKey() && parentSubagentsFor() === parentAgentType;
   const remaining = new Map(changes);
   parentSubagentsSaving.set(true);
@@ -1086,7 +1080,7 @@ export async function loadModeSkills(modeId: string): Promise<void> {
 
 /** Applies the draft to the current host selection and submits one replacement. */
 export async function saveModeSkillSelection(modeId: string, changes: ReadonlyMap<string, boolean>): Promise<boolean> {
-  if (modeSkillsSaving() || modeSkillsLoading() || !modeSkillsScopeCurrent() || modeSkillsFor() !== modeId || isRemoteAgentWorkspace()) return false;
+  if (modeSkillsSaving() || modeSkillsLoading() || !modeSkillsScopeCurrent() || modeSkillsFor() !== modeId) return false;
   const scope = skillsCatalogContextKey();
   const target = fleetDeviceContext();
   const workspace = activeWorkspace();
@@ -1126,7 +1120,7 @@ export async function saveModeSkillSelection(modeId: string, changes: ReadonlyMa
 }
 
 export async function resetModeSkills(modeId: string): Promise<void> {
-  if (modeSkillsSaving() || !modeSkillsScopeCurrent() || modeSkillsFor() !== modeId || isRemoteAgentWorkspace()) return;
+  if (modeSkillsSaving() || !modeSkillsScopeCurrent() || modeSkillsFor() !== modeId) return;
   const scope = skillsCatalogContextKey();
   const target = fleetDeviceContext();
   const workspaceId = activeWorkspaceId() ?? undefined;

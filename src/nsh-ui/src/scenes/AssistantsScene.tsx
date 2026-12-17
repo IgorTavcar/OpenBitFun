@@ -1482,7 +1482,7 @@ function PersonaStudioPane() {
                                     const resolved = resolveWorkspaceMarkdownLink(
                                       event.url,
                                       baseDir,
-                                      isRemoteWorkspace(activeWorkspace()),
+                                      false,
                                     );
                                     if (resolved.kind === "external") {
                                       void openUrl(resolved.target).catch(() => undefined);

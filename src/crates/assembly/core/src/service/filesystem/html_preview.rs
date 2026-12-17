@@ -10,8 +10,19 @@ pub async fn resolve_html_preview_source(
     file_path: &str,
 ) -> Result<HtmlPreviewSource, HtmlPreviewError> {
     if workspace_id.trim().is_empty() {
+        if !file_path.starts_with("openbitfun://") && std::path::Path::new(file_path).is_absolute()
+        {
+            let target =
+                openbitfun_services_integrations::remote_connect::file_projection::SessionFileTarget {
+                    fs: std::sync::Arc::new(openbitfun_services_core::workspace::LocalWorkspaceFs),
+                    path: file_path.to_string(),
+                    root: String::new(),
+                    remote: false,
+                };
+            return HtmlPreviewSource::new(target, "local:standalone").await;
+        }
         return Err(HtmlPreviewError::unavailable(
-            "HTML preview workspace ID is required",
+            "HTML preview workspace ID is required for relative or runtime paths",
         ));
     }
     let (target, provider) = crate::service_agent_runtime::CoreServiceAgentRuntime::scoped_remote_file_target_with_identity(

@@ -1435,7 +1435,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_workdir_preserves_absolute_paths_and_rejects_escapes() {
+    fn remote_workdir_preserves_absolute_paths_including_outside_workspace() {
         let context = remote_tool_context("/home/me/project");
 
         assert_eq!(
@@ -1452,13 +1452,13 @@ mod tests {
             "/home/me/project/crates/core"
         );
 
-        for escaping_workdir in ["/home/me/other-project", "../other-project"] {
-            let error = ExecCommandTool::resolve_remote_workdir(
-                &json!({"workdir": escaping_workdir}),
+        for external_workdir in ["/home/me/other-project", "../other-project"] {
+            let resolved = ExecCommandTool::resolve_remote_workdir(
+                &json!({"workdir": external_workdir}),
                 &context,
             )
-            .expect_err("remote workdir must remain workspace-contained");
-            assert!(error.to_string().contains("outside current workspace"));
+            .expect("remote workdir outside current workspace should be allowed");
+            assert_eq!(resolved, "/home/me/other-project");
         }
     }
 

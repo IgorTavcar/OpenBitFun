@@ -238,6 +238,10 @@ export function resolveWorkspaceMarkdownLink(
     const strippedLine = stripLineSuffix(fileUrlToPath(withoutFragment));
     return strippedLine ? { kind: "workspace", target: strippedLine } : { kind: "ignore", target: "" };
   }
+  if (/^openbitfun:\/\//i.test(trimmed)) {
+    const withoutFragment = (trimmed.split(/[?#]/)[0] ?? trimmed).trim();
+    return withoutFragment ? { kind: "workspace", target: withoutFragment } : { kind: "ignore", target: "" };
+  }
   let rawPath = trimmed;
   if (/^computer:\/\//i.test(rawPath)) {
     rawPath = rawPath.replace(/^computer:\/\//i, "");

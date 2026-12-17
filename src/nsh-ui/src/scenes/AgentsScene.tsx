@@ -340,7 +340,7 @@ function AgentBuilderModal() {
   const saving = () => builderSaving() || modeSkillsSaving() || parentSubagentsSaving();
   const busy = () => saving() || capabilityLoading(capability() ?? "skills");
   const canManageCapability = (active: AgentCapability | null) => {
-    if (!active || isRemoteAgentWorkspace()) return false;
+    if (!active) return false;
     if (active === "tools") return !toolCatalogError() && selectableToolNames().length > 0;
     if (active === "skills") return modeSkills().some(skill => skill.globallyEnabled);
     return parentSubagents().some(agent => agent.source !== "external");
@@ -408,7 +408,7 @@ function AgentBuilderModal() {
     .filter(agent => agent.source !== "external" && agent.defaultEnabled !== undefined && agent.defaultEnabled !== agent.effectiveEnabled);
   const reset = async () => {
     const active = capability();
-    if (!active || busy() || !capabilityAvailable(active) || isRemoteAgentWorkspace()) return;
+    if (!active || busy() || !capabilityAvailable(active)) return;
     if (active === "tools") {
       await resetProfileConfig();
       if (capability() === active) selectionDraft.set(new Map());
@@ -459,7 +459,10 @@ function AgentBuilderModal() {
   };
 
   const showScopeSwitcher = () =>
-    builderDraft().mode === "create" && builderDraft().kind === "subagent" && Boolean(activeWorkspaceId());
+    builderDraft().mode === "create" &&
+    builderDraft().kind === "subagent" &&
+    Boolean(activeWorkspaceId()) &&
+    !isRemoteAgentWorkspace();
 
   return (
     <ModalDialog
@@ -541,7 +544,6 @@ function AgentBuilderModal() {
                     accessibilityLabel={`${copy().id}-reset`}
                     disabled={
                       busy() ||
-                      isRemoteAgentWorkspace() ||
                       (capability() === "tools" && Boolean(toolCatalogError())) ||
                       (capability() === "subagents" && subagentDefaults().length === 0)
                     }
@@ -905,7 +907,7 @@ function ModeSkillsPanel(props: {
         <AgentSkillGroups
           skills={modeSkills()}
           changes={props.changes}
-          disabled={modeSkillsSaving() || modeSkillsLoading() || isRemoteAgentWorkspace()}
+          disabled={modeSkillsSaving() || modeSkillsLoading()}
           onChange={props.onChange}
         />
       </If>
@@ -1131,8 +1133,6 @@ export function AgentsScene(props: { embedded?: boolean }) {
       label={tr("agents.newAgent")}
       leadingIcon="plus"
       accessibilityLabel="agents-create-bot"
-      disabled={isRemoteAgentWorkspace()}
-      tooltip={isRemoteAgentWorkspace() ? tr("agents.unavailableRemote") : undefined}
       onPress={openCreate}
     />
   );
@@ -1192,10 +1192,6 @@ export function AgentsScene(props: { embedded?: boolean }) {
         </If>
 
         <StudioBody style={props.embedded ? libraryBodyStyle() : undefined}>
-          <If when={isRemoteAgentWorkspace()}>
-            <InlineBanner tone="warning" message={tr("agents.remoteUnsupportedBanner")} />
-          </If>
-
           <If when={agentsCatalogError() ?? ""}>
             {err => <FloatingNotice tone="danger" message={localizeHostError(err())} />}
           </If>
@@ -1229,7 +1225,7 @@ export function AgentsScene(props: { embedded?: boolean }) {
                     pill={false}
                     onPress={resetCatalogFilters}
                   />
-                ) : isRemoteAgentWorkspace() ? undefined : (
+                ) : (
                   <Button
                     label={tr("agents.newAgent")}
                     variant="secondary"

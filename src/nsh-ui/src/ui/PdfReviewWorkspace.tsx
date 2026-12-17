@@ -6,9 +6,9 @@ import { localizeHostError, tr } from "../i18n";
 import { annotatedPdfPath, isPdfReviewAnnotation, MAX_REVIEW_PDF,
   type PdfReviewAnnotation, type PdfReviewColor, type PdfReviewTool } from "../pdfReviewData";
 import { pdfReviewId, PdfReviewSession } from "../pdfReviewSession";
-import { basenameOfPath, isRemoteWorkspace } from "../shared/workspaceUtils";
+import { basenameOfPath } from "../shared/workspaceUtils";
 import { binaryFileHash, workspaceBinaryHash, writeWorkspaceBinary } from "../workspaceBinaryFile";
-import { activeWorkspace, activeWorkspaceKey } from "../state";
+import { toolIsRemote, toolWorkspaceKey } from "../auxScope";
 import { palette, space, textStyle } from "../theme";
 import { PdfDocumentViewer, type PdfCopyBlock, type PdfCopyFactory } from "./PdfDocumentViewer";
 import { FloatingNotice, DropdownMenu, ModalDialog, pushToast } from "./overlays";
@@ -23,12 +23,12 @@ const colorKeys = { yellow: "pdfReview.yellow", green: "pdfReview.green", blue: 
 const colors = Object.keys(colorKeys) as PdfReviewColor[];
 
 export function PdfReviewWorkspace(props: { path: string; name: string; base64: string; blockInput?: boolean }) {
-  const workspace = untracked(activeWorkspaceKey);
+  const workspace = untracked(toolWorkspaceKey);
   if (!workspace) return <PdfDocumentViewer name={props.name} base64={props.base64} blockInput={props.blockInput} />;
   const path = untracked(() => props.path);
   const tabPath = untracked(() => openFile()?.path);
   const outputPath = annotatedPdfPath(path);
-  const outputName = basenameOfPath(outputPath, untracked(() => isRemoteWorkspace(activeWorkspace())));
+  const outputName = basenameOfPath(outputPath, untracked(toolIsRemote));
   const localExport = localBinaryFileExport();
   let disposed = false;
   cleanup(() => { disposed = true; });
@@ -70,7 +70,7 @@ export function PdfReviewWorkspace(props: { path: string; name: string; base64: 
   const canExport = () => editable() && ready() && Boolean(copyFactory()) && !copying();
 
   function assertCurrent() {
-    const current = activeWorkspaceKey();
+    const current = toolWorkspaceKey();
     if (disposed || current?.deviceId !== workspace?.deviceId || current?.workspaceId !== workspace?.workspaceId ||
         openFile()?.path !== tabPath) throw new Error("closed");
   }

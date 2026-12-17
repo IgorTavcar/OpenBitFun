@@ -8,16 +8,13 @@
 // Two rules matter here: typing is debounced because the message and file reads
 // are host round trips, and every run takes a ticket so a late answer from an
 // older query cannot overwrite a newer one. A failing source is collected into
-// `searchNotice` and the other groups still render. A remote workspace's files
-// are not searched (the host's file search walks this machine's disk); that is
-// said in the notice instead of returning an empty group.
+// `searchNotice` and the other groups still render.
 
 import { basename } from "./format";
 import { searchWorkspaceFiles, type WorkspaceRecord } from "./api";
 import { invokeCommand } from "./bridge";
 import type { ControlDestination } from "./controlPresenter";
 import { tr } from "./i18n";
-import { isRemoteWorkspace } from "./shared/workspaceUtils";
 import { measureViewRect, motionReduced, type MeasuredRect } from "./ui/motion";
 import type { ViewRef } from "nsh";
 import {
@@ -203,7 +200,6 @@ async function runGlobalSearch(text: string): Promise<void> {
     ...(active ? [active] : []),
     ...workspaces().filter(ws => ws.id !== active?.id),
   ].slice(0, 6);
-  const remote = isRemoteWorkspace(active);
   const messages: SearchItem[][] = targets.map(() => []);
   let files: SearchItem[] = [];
   const publish = async (read: Promise<SearchItem[]>, assign: (rows: SearchItem[]) => void) => {
@@ -218,11 +214,10 @@ async function runGlobalSearch(text: string): Promise<void> {
   };
   await Promise.all([
     ...targets.map((ws, index) => publish(messageItems(text, ws, active?.id ?? null), rows => { messages[index] = rows; })),
-    ...(remote ? [] : [publish(fileItems(text), rows => { files = rows; })]),
+    publish(fileItems(text), rows => { files = rows; }),
   ]);
   if (ticket !== runTicket) return;
   const notices: string[] = [];
-  if (remote) notices.push(tr("search.remoteFilesUnsupported"));
   if (failures.length) notices.push(tr("search.someSourcesFailed", { error: failures[0] }));
   searchNotice.set(notices.join(" "));
   searchBusy.set(false);
