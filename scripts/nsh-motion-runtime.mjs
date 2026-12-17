@@ -2,7 +2,7 @@
 // builds stay isolated. Rendering and accessibility follow each native host.
 // When upgrading NSH, update `patches/nsh-<version>/` and the crate
 // `checksum` table below per `docs/architecture/nsh-frontend.md#upgrading-nsh`.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
@@ -98,11 +98,161 @@ function pinnedNsh(env) {
   return nsh.binary;
 }
 
-function installedComponent(component, env) {
+function sleepSync(ms) {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function sleepAsync(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(new Error('Aborted'));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function runAsync(tool, args, cwd, env = process.env, signal) {
+  if (signal?.aborted) return Promise.reject(new Error('Aborted'));
+  return new Promise((resolve, reject) => {
+    const child = spawn(tool, args, { cwd, env, windowsHide: true, stdio: 'inherit' });
+    const onAbort = () => {
+      if (!child.killed && child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGTERM');
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    child.once('error', (error) => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(error);
+    });
+    child.once('close', (code, exitSignal) => {
+      signal?.removeEventListener('abort', onAbort);
+      if (code === 0) resolve();
+      else reject(new Error(`${tool} ${args.join(' ')} failed (${exitSignal ?? `status ${code ?? 'unknown'}`})`));
+    });
+  });
+}
+
+function componentInstallHint(component) {
+  return component === 'web'
+    ? ' Retry "nsh component add web", or pass --no-web / set OPENBITFUN_DESKTOP_WEB_UI=off to skip the desktop web bundle.'
+    : ` Retry "nsh component add ${component}".`;
+}
+
+export function isInstalledComponentCurrent(runtimeDir, component, expectedVersion = version) {
+  const dir = path.join(runtimeDir, component);
+  if (!existsSync(dir)) return false;
+  const recordPath = path.resolve(runtimeDir, '..', 'components', `${component}.json`);
+  if (!existsSync(recordPath)) return true;
+  try {
+    const record = JSON.parse(readFileSync(recordPath, 'utf8'));
+    return typeof record?.version === 'string' && record.version === expectedVersion;
+  } catch {
+    return false;
+  }
+}
+
+export function addComponentWithRetry(
+  binary,
+  component,
+  env = process.env,
+  {
+    attempts = 3,
+    delayMs = 3000,
+    runtimeDir,
+    runCommand = (cmd, args, cwd, childEnv) => run(cmd, args, cwd, childEnv),
+    sleep = sleepSync,
+  } = {},
+) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    if (runtimeDir && isInstalledComponentCurrent(runtimeDir, component)) return;
+    try {
+      runCommand(binary, ['component', 'add', component], root, env);
+      return;
+    } catch (error) {
+      lastError = error;
+      if (attempt < attempts) {
+        const waitMs = attempt * delayMs;
+        console.warn(
+          `[nsh-runtime] Installing NSH component "${component}" failed (attempt ${attempt}/${attempts}): ${error instanceof Error ? error.message : String(error)}. Retrying in ${(waitMs / 1000).toFixed(0)}s...`,
+        );
+        sleep(waitMs);
+      }
+    }
+  }
+  throw new Error(
+    `Failed to install NSH component "${component}" after ${attempts} attempts: ${lastError instanceof Error ? lastError.message : String(lastError)}.${componentInstallHint(component)}`,
+    { cause: lastError },
+  );
+}
+
+export async function addComponentWithRetryAsync(
+  binary,
+  component,
+  env = process.env,
+  {
+    attempts = 3,
+    delayMs = 3000,
+    runtimeDir,
+    signal,
+    runCommand = (cmd, args, cwd, childEnv, abortSignal) => runAsync(cmd, args, cwd, childEnv, abortSignal),
+    sleep = sleepAsync,
+  } = {},
+) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    if (signal?.aborted) throw new Error('Aborted');
+    if (runtimeDir && isInstalledComponentCurrent(runtimeDir, component)) return;
+    try {
+      await runCommand(binary, ['component', 'add', component], root, env, signal);
+      return;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      lastError = error;
+      if (attempt < attempts) {
+        const waitMs = attempt * delayMs;
+        console.warn(
+          `[nsh-runtime] Installing NSH component "${component}" failed (attempt ${attempt}/${attempts}): ${error instanceof Error ? error.message : String(error)}. Retrying in ${(waitMs / 1000).toFixed(0)}s...`,
+        );
+        await sleep(waitMs, signal);
+      }
+    }
+  }
+  throw new Error(
+    `Failed to install NSH component "${component}" after ${attempts} attempts: ${lastError instanceof Error ? lastError.message : String(lastError)}.${componentInstallHint(component)}`,
+    { cause: lastError },
+  );
+}
+
+function resolveComponentRuntime(component, env) {
   const binary = pinnedNsh(env);
   const runtime = env.NSH_RUNTIME || path.resolve(path.dirname(realpathSync(binary)), '../runtime');
   const dir = path.join(runtime, component);
-  if (!existsSync(dir) && !env.NSH_RUNTIME) run(binary, ['component', 'add', component], root, env);
+  return { binary, runtime, dir };
+}
+
+function installedComponent(component, env) {
+  const { binary, runtime, dir } = resolveComponentRuntime(component, env);
+  if (!env.NSH_RUNTIME && !isInstalledComponentCurrent(runtime, component)) {
+    addComponentWithRetry(binary, component, env, { runtimeDir: runtime });
+  }
+  return dir;
+}
+
+async function installedComponentAsync(component, env, { signal } = {}) {
+  const { binary, runtime, dir } = resolveComponentRuntime(component, env);
+  if (!env.NSH_RUNTIME && !isInstalledComponentCurrent(runtime, component)) {
+    await addComponentWithRetryAsync(binary, component, env, { runtimeDir: runtime, signal });
+  }
   return dir;
 }
 
@@ -116,8 +266,7 @@ function patchWebUuid(file) {
   writeFileSync(file, source.replace(lookup, 'randomUUID: nativeCrypto.randomUUID?.bind(nativeCrypto) ?? randomUUID,'));
 }
 
-export function webRuntimeEnv(env = process.env, development = false) {
-  const source = installedComponent('web', env);
+function stageWebRuntime(source, env, development) {
   const patch = path.join(patches, 'web.patch');
   const wasmFile = development ? 'nsh-dev.wasm' : 'nsh-browser.wasm';
   const inputs = ['nsh.js', 'browser/standard.js', 'browser/bootstrap.js', wasmFile].map(file => path.join(source, file));
@@ -131,8 +280,14 @@ export function webRuntimeEnv(env = process.env, development = false) {
   return { ...env, NSH_RUNTIME: runtime };
 }
 
-export async function webRuntimeEnvAsync(env = process.env, development = false) {
-  return webRuntimeEnv(env, development);
+export function webRuntimeEnv(env = process.env, development = false) {
+  const source = installedComponent('web', env);
+  return stageWebRuntime(source, env, development);
+}
+
+export async function webRuntimeEnvAsync(env = process.env, development = false, { signal } = {}) {
+  const source = await installedComponentAsync('web', env, { signal });
+  return stageWebRuntime(source, env, development);
 }
 
 // Upstream NSH 0.10.0 covers all previous iOS and Android patches.

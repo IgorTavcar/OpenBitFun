@@ -34,6 +34,8 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   readlinkSync,
   renameSync,
   rmSync,
@@ -43,10 +45,15 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isManagedBuildDirCargo } from '../cargo-build-inventory.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export const NSH_VERSION = 'v0.10.0';
+
+export const NSH_RUST_APPS = ['src/apps/desktop-nsh', 'src/apps/mobile-nsh'];
+
+const DESCRIBE_BINARY_PATTERN = /^nsh-app-.*-describe(?:\.exe)?$/i;
 
 export const NSH_ASSETS = {
   'darwin-arm64': { asset: 'nsh-macos-arm64.tar.gz', sha256: '023f7b2d5c6fa2cc8d4bfe7e65810424234bdd0b3eb4f2f7d0f4dfec96026301' },
@@ -263,6 +270,154 @@ export async function installNsh({
   return { bin, version };
 }
 
+function readDescribedNshVersion(descriptionFile) {
+  try {
+    const outer = JSON.parse(readFileSync(descriptionFile, 'utf8'));
+    const inner = typeof outer?.description === 'string' ? JSON.parse(outer.description) : null;
+    return typeof inner?.nsh === 'string' ? inner.nsh : null;
+  } catch {
+    return null;
+  }
+}
+
+function removeDescribeBinariesIn(dir, cleaned) {
+  if (!existsSync(dir)) return false;
+  let entries;
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return false;
+  }
+  let removed = false;
+  for (const name of entries) {
+    if (!DESCRIBE_BINARY_PATTERN.test(name)) continue;
+    const candidate = path.join(dir, name);
+    rmSync(candidate, { force: true });
+    cleaned.push(candidate);
+    removed = true;
+  }
+  return removed;
+}
+
+/**
+ * Removes stale NSH Rust-describe caches that break `nsh build`, `nsh dev`, or
+ * `nsh package` after an NSH upgrade or after switching to a managed-build-dir
+ * Cargo (such as `huacnlee/cargo`):
+ *
+ * 1. If a workspace's `description.json` records a different NSH version (or is
+ *    unreadable), remove `description.json`, `.built/`, and stale describe
+ *    binaries under `<app>/target/{describe,debug}`.
+ * 2. Under a managed-build-dir Cargo that ignores `CARGO_TARGET_DIR`, Cargo
+ *    writes fresh outputs to `<app>/.nsh/<ws>/target` while `nsh` probes
+ *    `CARGO_TARGET_DIR` (default `<app>/target`) first and picks up any
+ *    leftover binary there instead. Remove the orphaned `<app>/target`
+ *    directory, any shadowed describe binary in an explicit `CARGO_TARGET_DIR`,
+ *    and `.built/` records pointing outside `$WORKSPACE/`.
+ */
+export function pruneStaleNshRustCaches({
+  repoRoot = REPO_ROOT,
+  nshVersion = NSH_VERSION,
+  apps = NSH_RUST_APPS,
+  env = process.env,
+  managedBuildDir,
+} = {}) {
+  const expectedVersion = String(nshVersion ?? '').replace(/^v/i, '').trim();
+  const hasValidVersion = /^\d+\.\d+\.\d+/.test(expectedVersion);
+  const useManagedBuildDir = managedBuildDir ?? isManagedBuildDirCargo();
+  const explicitTarget = String(env.CARGO_TARGET_DIR ?? '').trim();
+  const explicitTargetDir = explicitTarget ? path.resolve(repoRoot, explicitTarget) : null;
+  const cleaned = [];
+
+  for (const appRel of apps) {
+    const appDir = path.resolve(repoRoot, appRel);
+    if (!existsSync(appDir)) continue;
+    const nshDir = path.join(appDir, '.nsh');
+    const appTargetDir = path.join(appDir, 'target');
+    let removedShadowTarget = false;
+
+    if (useManagedBuildDir && existsSync(appTargetDir)) {
+      rmSync(appTargetDir, { recursive: true, force: true });
+      cleaned.push(appTargetDir);
+      removedShadowTarget = true;
+    }
+
+    if (useManagedBuildDir && explicitTargetDir) {
+      if (removeDescribeBinariesIn(path.join(explicitTargetDir, 'describe'), cleaned)) {
+        removedShadowTarget = true;
+      }
+      if (removeDescribeBinariesIn(path.join(explicitTargetDir, 'debug'), cleaned)) {
+        removedShadowTarget = true;
+      }
+    }
+
+    for (const wsName of ['rust-describe', 'rust']) {
+      const wsDir = path.join(nshDir, wsName);
+      if (!existsSync(wsDir)) continue;
+      const descPath = path.join(wsDir, 'description.json');
+      const builtDir = path.join(wsDir, '.built');
+      let invalidateWorkspace = removedShadowTarget;
+
+      if (hasValidVersion && existsSync(descPath)) {
+        const describedVersion = readDescribedNshVersion(descPath);
+        if (describedVersion !== expectedVersion) {
+          invalidateWorkspace = true;
+          if (existsSync(appTargetDir)) {
+            removeDescribeBinariesIn(path.join(appTargetDir, 'describe'), cleaned);
+            removeDescribeBinariesIn(path.join(appTargetDir, 'debug'), cleaned);
+          }
+        }
+      }
+
+      if (useManagedBuildDir && existsSync(builtDir)) {
+        let entries = [];
+        try {
+          entries = readdirSync(builtDir);
+        } catch {
+          entries = [];
+        }
+        for (const name of entries) {
+          if (!name.endsWith('.json')) continue;
+          const recordPath = path.join(builtDir, name);
+          try {
+            const record = JSON.parse(readFileSync(recordPath, 'utf8'));
+            const binary = typeof record?.binary === 'string' ? record.binary : '';
+            if (binary && !binary.startsWith('$WORKSPACE/') && !binary.startsWith('$WORKSPACE\\')) {
+              invalidateWorkspace = true;
+              if (DESCRIBE_BINARY_PATTERN.test(path.basename(binary)) && existsSync(binary)) {
+                rmSync(binary, { force: true });
+                cleaned.push(binary);
+              }
+            }
+          } catch {
+            invalidateWorkspace = true;
+          }
+        }
+      }
+
+      if (invalidateWorkspace) {
+        if (existsSync(descPath)) {
+          rmSync(descPath, { force: true });
+          cleaned.push(descPath);
+        }
+        if (existsSync(builtDir)) {
+          rmSync(builtDir, { recursive: true, force: true });
+          cleaned.push(builtDir);
+        }
+      }
+    }
+  }
+
+  if (cleaned.length > 0) {
+    const sample = cleaned
+      .slice(0, 4)
+      .map((entry) => path.relative(repoRoot, entry) || entry)
+      .join(', ');
+    const more = cleaned.length > 4 ? ` (+${cleaned.length - 4} more)` : '';
+    console.log(`[install-nsh] Pruned stale NSH Rust describe cache(s): ${sample}${more}`);
+  }
+  return { cleaned };
+}
+
 export async function ensureNsh({
   dir,
   repoRoot = REPO_ROOT,
@@ -273,6 +428,7 @@ export async function ensureNsh({
   install = installNsh,
   find = findMatchingNsh,
   link = linkNshIntoNodeModulesBin,
+  pruneCaches = pruneStaleNshRustCaches,
 } = {}) {
   const installDir = dir ?? env.OPENBITFUN_NSH_DIR ?? path.join(homedir(), '.nsh');
   if (env.OPENBITFUN_SKIP_NSH_INSTALL === '1') {
@@ -282,6 +438,7 @@ export async function ensureNsh({
   const existing = find({ dir: installDir, env, platform, repoRoot });
   if (existing) {
     const linked = link(existing.binary, { repoRoot, platform });
+    pruneCaches({ repoRoot, nshVersion: NSH_VERSION, env });
     console.log(`[install-nsh] Using existing ${existing.version} (${existing.binary})`);
     return { ...existing, linked, installed: false };
   }
@@ -306,6 +463,7 @@ export async function ensureNsh({
   }
   const binary = path.join(installed.bin, nshBinaryName(platform));
   const linked = link(binary, { repoRoot, platform });
+  pruneCaches({ repoRoot, nshVersion: NSH_VERSION, env });
   if (!env.GITHUB_PATH && !isDirOnPath(installed.bin, env, platform)) {
     console.log(
       `[install-nsh] Linked into node_modules/.bin/nsh for pnpm scripts. To run "nsh" directly in your shell, add ${installed.bin} to PATH.`,
@@ -327,6 +485,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         const result = await installNsh({ ...(dir ? { dir } : {}), force });
         const binary = path.join(result.bin, nshBinaryName());
         linkNshIntoNodeModulesBin(binary);
+        pruneStaleNshRustCaches({ repoRoot: REPO_ROOT, nshVersion: NSH_VERSION, env: process.env });
         if (!process.env.GITHUB_PATH && !isDirOnPath(result.bin)) {
           console.log(
             `[install-nsh] To run "nsh" directly in your shell, add ${result.bin} to PATH (or use "pnpm exec nsh").`,

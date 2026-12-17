@@ -13,6 +13,7 @@
 //                  a JDK and the aarch64-unknown-linux-ohos Rust target
 // Output: target/mobile-nsh/<target>/, or `-o <dir>`. NSH needs Rust 1.97 or newer.
 import { spawnSync } from 'node:child_process';
+import { pruneStaleNshRustCaches } from './ci/install-nsh.mjs';
 import { runtimeEnv } from './nsh-motion-runtime.mjs';
 import { syncVendorAssets } from './sync-nsh-vendor-assets.mjs';
 import path from 'node:path';
@@ -47,6 +48,7 @@ export function mobilePackageCommand(args, env = process.env) {
 
 function main(args) {
   const { command, args: nshArgs, env, out } = mobilePackageCommand(args);
+  pruneStaleNshRustCaches({ repoRoot: ROOT, apps: ['src/apps/mobile-nsh'], env });
   // The app ships its own copy of the shared UI's document renderers.
   syncVendorAssets();
   console.log(`[mobile-nsh] nsh ${nshArgs.join(' ')}`);

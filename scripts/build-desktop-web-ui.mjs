@@ -24,7 +24,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { webRuntimeEnv, webRuntimeEnvAsync } from './nsh-motion-runtime.mjs';
-import { NSH_VERSION, parseNshVersion } from './ci/install-nsh.mjs';
+import { findMatchingNsh, NSH_VERSION, parseNshVersion } from './ci/install-nsh.mjs';
 import { MANIFEST_FILE, readUiBundleManifest, writeUiBundleManifest } from './write-ui-bundle-manifest.mjs';
 import { prepareFigureMapAssets, prepareFigureRendererAsset, preparePdfRendererAsset, prepareWhiteboardRendererAsset } from './sync-nsh-vendor-assets.mjs';
 
@@ -34,14 +34,39 @@ const STAMP_FILE = '.build-stamp.json';
 const STAMP_SCHEMA = 1;
 const SKIP_DIRS = new Set(['.nsh', 'node_modules', 'test']);
 
-export function resolveNshEnvironment(env = process.env, home = homedir()) {
-  const nshBin = path.join(home, '.nsh', 'bin');
+export function resolveNshEnvironment(
+  env = process.env,
+  home = homedir(),
+  { find = findMatchingNsh, platform = process.platform } = {},
+) {
+  const defaultDir = env.OPENBITFUN_NSH_DIR || path.join(home, '.nsh');
+  const matched = find({ dir: defaultDir, env, platform });
+  const preferredBin = matched?.bin ?? path.join(defaultDir, 'bin');
   const currentPath = env.PATH ?? env.Path ?? '';
-  const segments = currentPath.split(path.delimiter).filter(Boolean);
-  if (!existsSync(nshBin) || segments.includes(nshBin)) {
+  const sep = platform === 'win32' ? ';' : ':';
+  const segments = currentPath.split(sep).filter(Boolean);
+  if (!matched && !existsSync(preferredBin)) {
     return { ...env };
   }
-  const nextPath = [nshBin, ...segments].join(path.delimiter);
+  const normalize = (entry) => (platform === 'win32' ? path.resolve(entry).toLowerCase() : path.resolve(entry));
+  const target = normalize(preferredBin);
+  if (segments.length > 0) {
+    try {
+      if (normalize(segments[0]) === target) {
+        return { ...env };
+      }
+    } catch {
+      // Fall through and prepend preferredBin.
+    }
+  }
+  const rest = segments.filter((entry) => {
+    try {
+      return normalize(entry) !== target;
+    } catch {
+      return true;
+    }
+  });
+  const nextPath = [preferredBin, ...rest].join(sep);
   return {
     ...env,
     PATH: nextPath,
@@ -307,6 +332,7 @@ export async function buildDesktopWebUiAsync({
   force = false,
   product = undefined,
   env = process.env,
+  signal = undefined,
 } = {}) {
   if (!force && env.OPENBITFUN_PREBUILT_UI === '1') {
     const verified = verifyPrebuiltWebBundle(outDir);
@@ -334,7 +360,8 @@ export async function buildDesktopWebUiAsync({
   const stagingDir = `${outDir}.staging-${process.pid}-${Date.now()}`;
   rmSync(stagingDir, { recursive: true, force: true });
   try {
-    const runtimeEnv = await webRuntimeEnvAsync(nshEnv);
+    const runtimeEnv = await webRuntimeEnvAsync(nshEnv, false, { signal });
+    if (signal?.aborted) throw new Error('Aborted');
     await new Promise((resolvePromise, rejectPromise) => {
       const child = spawn('nsh', ['package', 'src/nsh-ui/WebApp.tsx', '--target', 'web', '-o', stagingDir], {
         cwd: rootDir,
@@ -343,12 +370,22 @@ export async function buildDesktopWebUiAsync({
         windowsHide: true,
         shell: process.platform === 'win32',
       });
-      child.on('error', rejectPromise);
-      child.on('close', (code, signal) => {
+      const onAbort = () => {
+        if (!child.killed && child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGTERM');
+        }
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      child.on('error', (error) => {
+        signal?.removeEventListener('abort', onAbort);
+        rejectPromise(error);
+      });
+      child.on('close', (code, exitSignal) => {
+        signal?.removeEventListener('abort', onAbort);
         if (code === 0) resolvePromise();
         else {
           rejectPromise(
-            new Error(`nsh package src/nsh-ui/WebApp.tsx --target web failed (status ${code ?? signal ?? 'unknown'})`),
+            new Error(`nsh package src/nsh-ui/WebApp.tsx --target web failed (status ${code ?? exitSignal ?? 'unknown'})`),
           );
         }
       });
@@ -375,11 +412,22 @@ function parseCliArgs(argv) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    const { force, outDir } = parseCliArgs(process.argv.slice(2));
-    buildDesktopWebUi({ force, outDir });
-  } catch (error) {
-    console.error(`[desktop-web] ${error instanceof Error ? error.message : String(error)}`);
-    process.exit(1);
-  }
+  const controller = new AbortController();
+  const onSignal = () => controller.abort();
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+  const { force, outDir } = parseCliArgs(process.argv.slice(2));
+  buildDesktopWebUiAsync({ force, outDir, signal: controller.signal })
+    .catch((error) => {
+      if (controller.signal.aborted) {
+        process.exitCode = 1;
+        return;
+      }
+      console.error(`[desktop-web] ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    })
+    .finally(() => {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+    });
 }

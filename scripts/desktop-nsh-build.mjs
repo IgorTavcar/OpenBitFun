@@ -18,6 +18,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { buildDesktopWebUiAsync } from './build-desktop-web-ui.mjs';
+import { ensureNsh, findMatchingNsh } from './ci/install-nsh.mjs';
 import {
   buildDesktopCargo,
   buildNativeUiAsync,
@@ -65,8 +66,13 @@ export async function runDesktopNshBuild(options = {}) {
     return result;
   };
 
+  if (env.OPENBITFUN_PREBUILT_UI !== '1' && !findMatchingNsh({ env })) {
+    await ensureNsh({ env });
+  }
+
   const appDir = path.join(root, 'target', 'desktop-nsh', 'nsh');
   const parallelCargo = shouldParallelizeCargo({ profile, env });
+  const abortController = new AbortController();
 
   const nativeUiTask = timed('native-ui', async () => {
     await buildNativeUiAsync({ nshOut: appDir, target, release: false, force, env });
@@ -75,7 +81,7 @@ export async function runDesktopNshBuild(options = {}) {
 
   const webUiTask = skipWeb
     ? Promise.resolve()
-    : timed('web-ui', () => buildDesktopWebUiAsync({ force, env }));
+    : timed('web-ui', () => buildDesktopWebUiAsync({ force, env, signal: abortController.signal }));
 
   const backendTask = () =>
     timed('backend', () => buildDesktopCargo({ profile, target, env }));
@@ -86,11 +92,16 @@ export async function runDesktopNshBuild(options = {}) {
       stageRunnerBinary({ profileDir, target, env, src: result?.executables?.get('openbitfun-nsh') });
     });
 
-  if (parallelCargo) {
-    await Promise.all([nativeUiTask, webUiTask, backendTask(), runnerTask()]);
-  } else {
-    await Promise.all([nativeUiTask, webUiTask, backendTask()]);
-    await runnerTask();
+  try {
+    if (parallelCargo) {
+      await Promise.all([nativeUiTask, webUiTask, backendTask(), runnerTask()]);
+    } else {
+      await Promise.all([nativeUiTask, webUiTask, backendTask()]);
+      await runnerTask();
+    }
+  } catch (error) {
+    abortController.abort();
+    throw error;
   }
 
   const elapsed = ((performance.now() - startedAt) / 1000).toFixed(2);

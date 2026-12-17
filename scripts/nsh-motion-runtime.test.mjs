@@ -8,7 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
 import { findMatchingNsh, NSH_VERSION } from './ci/install-nsh.mjs';
-import { applyPatch, webRuntimeEnv } from './nsh-motion-runtime.mjs';
+import {
+  addComponentWithRetry,
+  addComponentWithRetryAsync,
+  applyPatch,
+  isInstalledComponentCurrent,
+  webRuntimeEnv,
+} from './nsh-motion-runtime.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PATCH_DIR = `patches/nsh-${NSH_VERSION.slice(1)}`;
@@ -63,6 +69,91 @@ test('applyPatch reports the failing patch path on mismatch', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('isInstalledComponentCurrent detects missing, stale, corrupt, and matching NSH components', (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'openbitfun-nsh-component-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runtimeDir = path.join(dir, 'runtime');
+  const componentsDir = path.join(dir, 'components');
+  mkdirSync(runtimeDir, { recursive: true });
+
+  assert.equal(isInstalledComponentCurrent(runtimeDir, 'web', '0.10.0'), false);
+
+  // Present runtime without components/<name>.json (source build or custom NSH_RUNTIME).
+  mkdirSync(path.join(runtimeDir, 'web'), { recursive: true });
+  assert.equal(isInstalledComponentCurrent(runtimeDir, 'web', '0.10.0'), true);
+
+  // Matching release record.
+  mkdirSync(componentsDir, { recursive: true });
+  writeFileSync(path.join(componentsDir, 'web.json'), JSON.stringify({ version: '0.10.0', commit: 'abc' }));
+  assert.equal(isInstalledComponentCurrent(runtimeDir, 'web', '0.10.0'), true);
+
+  // Stale release record from previous NSH version.
+  writeFileSync(path.join(componentsDir, 'web.json'), JSON.stringify({ version: '0.9.0', commit: 'old' }));
+  assert.equal(isInstalledComponentCurrent(runtimeDir, 'web', '0.10.0'), false);
+
+  // Corrupt record.
+  writeFileSync(path.join(componentsDir, 'web.json'), '{invalid');
+  assert.equal(isInstalledComponentCurrent(runtimeDir, 'web', '0.10.0'), false);
+});
+
+test('addComponentWithRetry and addComponentWithRetryAsync retry transient download failures and honor abort', async () => {
+  const syncSleeps = [];
+  let syncCalls = 0;
+  addComponentWithRetry('/fake/nsh', 'web', {}, {
+    attempts: 3,
+    delayMs: 1000,
+    runCommand: () => {
+      syncCalls += 1;
+      if (syncCalls < 3) throw new Error('timeout: per read');
+    },
+    sleep: (ms) => syncSleeps.push(ms),
+  });
+  assert.equal(syncCalls, 3);
+  assert.deepEqual(syncSleeps, [1000, 2000]);
+
+  assert.throws(
+    () => addComponentWithRetry('/fake/nsh', 'web', {}, {
+      attempts: 2,
+      delayMs: 10,
+      runCommand: () => { throw new Error('timeout: per read'); },
+      sleep: () => {},
+    }),
+    /nsh component add web.*--no-web/,
+  );
+
+  const asyncSleeps = [];
+  let asyncCalls = 0;
+  await addComponentWithRetryAsync('/fake/nsh', 'web', {}, {
+    attempts: 3,
+    delayMs: 500,
+    runCommand: async () => {
+      asyncCalls += 1;
+      if (asyncCalls < 2) throw new Error('timeout: per read');
+    },
+    sleep: async (ms) => asyncSleeps.push(ms),
+  });
+  assert.equal(asyncCalls, 2);
+  assert.deepEqual(asyncSleeps, [500]);
+
+  const abortController = new AbortController();
+  let abortedCalls = 0;
+  await assert.rejects(
+    () => addComponentWithRetryAsync('/fake/nsh', 'web', {}, {
+      attempts: 3,
+      delayMs: 500,
+      signal: abortController.signal,
+      runCommand: async () => {
+        abortedCalls += 1;
+        abortController.abort();
+        throw new Error('Aborted');
+      },
+      sleep: async () => { throw new Error('must not sleep after abort'); },
+    }),
+    /Aborted/,
+  );
+  assert.equal(abortedCalls, 1);
 });
 
 test('.gitattributes pins patch files and patches/ assets to LF', () => {

@@ -52,6 +52,7 @@ import {
   readNshVersion,
   resolveNshEnvironment,
 } from "./build-desktop-web-ui.mjs";
+import { ensureNsh, findMatchingNsh, pruneStaleNshRustCaches } from "./ci/install-nsh.mjs";
 import { baseSource, platformSource } from "./nsh-motion-runtime.mjs";
 import { buildWithCargoInventory, isManagedBuildDirCargo } from "./cargo-build-inventory.mjs";
 import { runGcBestEffort } from "./cargo-target-gc.mjs";
@@ -373,6 +374,7 @@ export function stampDevAppIdentity(appDir, rootDir = root, platform = process.p
 export function buildNativeUi({ nshOut, target, release = false, force = false, env = process.env }) {
   const nshEnv = resolveNshEnvironment(env);
   const nshVersion = readNshVersion(nshEnv);
+  pruneStaleNshRustCaches({ repoRoot: root, nshVersion, apps: ["src/apps/desktop-nsh"], env: nshEnv });
   prepareWhiteboardRendererAsset();
   const { fingerprint, apple } = computeNativeUiFingerprint({ rootDir: root, target, release, nshVersion });
   const plan = planNativeUiBuild({ nshOut, fingerprint, apple, force });
@@ -422,6 +424,7 @@ export async function buildNativeUiAsync({ nshOut, target, release = false, forc
   }
   const nshEnv = resolveNshEnvironment(env);
   const nshVersion = readNshVersion(nshEnv);
+  pruneStaleNshRustCaches({ repoRoot: root, nshVersion, apps: ["src/apps/desktop-nsh"], env: nshEnv });
   prepareWhiteboardRendererAsset();
   const { fingerprint, apple } = computeNativeUiFingerprint({ rootDir: root, target, release, nshVersion });
   const plan = planNativeUiBuild({ nshOut, fingerprint, apple, force });
@@ -486,6 +489,9 @@ export function buildDesktopCargo({ runner = false, profile, target, devServer =
  * `target/.cargo-lock`.
  */
 export async function buildAll({ profile, target, nshOut, webOut, productEnv = {}, identity = null }) {
+  if (process.env.OPENBITFUN_PREBUILT_UI !== "1" && !findMatchingNsh({ env: process.env })) {
+    await ensureNsh({ env: process.env });
+  }
   const profileDir = profile === "dev" ? "debug" : profile;
   const parallelCargo = shouldParallelizeCargo({ profile });
   const startedAt = performance.now();

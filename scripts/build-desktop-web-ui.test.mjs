@@ -7,6 +7,7 @@ import test from 'node:test';
 import {
   computeDesktopWebSourceFingerprint,
   planDesktopWebBuild,
+  resolveNshEnvironment,
   swapBundleDirectory,
 } from './build-desktop-web-ui.mjs';
 import { writeUiBundleManifest } from './write-ui-bundle-manifest.mjs';
@@ -172,4 +173,24 @@ test('desktop-nsh:build keeps the web UI bundle in lockstep with the native bund
   assert.match(pkg.scripts['desktop-nsh:build:dev'], /desktop-nsh-build\.mjs.*--profile desktop-dev/);
   assert.match(buildScript, /buildNativeUiAsync/);
   assert.match(buildScript, /buildDesktopWebUiAsync/);
+});
+
+test('resolveNshEnvironment promotes the matching pinned NSH bin ahead of older PATH entries', () => {
+  const work = mkdtempSync(path.join(tmpdir(), 'openbitfun-nsh-path-'));
+  try {
+    const customDir = path.join(work, 'custom-nsh');
+    const customBin = path.join(customDir, 'bin');
+    const olderBin = path.join(work, 'older-bin');
+    const sysBin = path.join(work, 'sys-bin');
+    const env = {
+      OPENBITFUN_NSH_DIR: customDir,
+      PATH: [olderBin, customBin, sysBin].join(path.delimiter),
+    };
+    const resolved = resolveNshEnvironment(env, work, {
+      find: () => ({ binary: path.join(customBin, 'nsh'), bin: customBin, version: `nsh ${NSH_VERSION.slice(1)}`, source: 'dir' }),
+    });
+    assert.deepEqual(resolved.PATH.split(path.delimiter), [customBin, olderBin, sysBin]);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
 });

@@ -23,7 +23,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-import { ensureNsh, findMatchingNsh, NSH_VERSION } from './ci/install-nsh.mjs';
+import { ensureNsh, findMatchingNsh, NSH_VERSION, parseNshVersion, pruneStaleNshRustCaches } from './ci/install-nsh.mjs';
 import { stampDevAppIdentity } from './desktop-nsh-package-common.mjs';
 
 export { stampDevAppIdentity };
@@ -115,7 +115,8 @@ async function main(args) {
   const dataMode = resolveDesktopDevDataMode(args);
   const noBuild = args.includes('--no-build');
   const hmr = !noBuild && !args.includes('--no-hmr');
-  const nsh = hmr ? await ensureDesktopDevNsh() : null;
+  const ensuredNsh = !noBuild ? await ensureDesktopDevNsh() : null;
+  const nsh = hmr ? ensuredNsh : null;
   const webOutDir = path.join(ROOT, 'target', 'desktop-nsh', 'web');
   const hasExistingWebBundle = existsSync(path.join(webOutDir, 'OpenBitFun', 'index.html'));
   const webMode = resolveDesktopDevWebMode(args, process.env, hasExistingWebBundle);
@@ -186,6 +187,12 @@ async function main(args) {
     let devUrl;
     let devExit;
     if (nsh) {
+      pruneStaleNshRustCaches({
+        repoRoot: ROOT,
+        nshVersion: parseNshVersion(nsh.version) ?? NSH_VERSION,
+        apps: ['src/apps/desktop-nsh'],
+        env: process.env,
+      });
       const server = start(nsh.binary, desktopDevServerArgs(), { stdio: ['ignore', 'pipe', 'pipe'] });
       devExit = once(server, 'exit').then(([code, signal]) => {
         throw new Error(`NSH development server stopped (${signal ?? code}).`);

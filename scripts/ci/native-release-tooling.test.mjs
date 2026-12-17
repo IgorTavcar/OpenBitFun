@@ -14,6 +14,7 @@ import {
   NSH_VERSION,
   nshAsset,
   parseNshVersion,
+  pruneStaleNshRustCaches,
 } from './install-nsh.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -250,6 +251,121 @@ test('install-nsh ensure/postinstall reuses existing versions, skips in CI/opt-o
     readVersion: (candidate) => (existsSync(candidate) ? { raw: `nsh ${NSH_VERSION.slice(1)}`, version: NSH_VERSION } : null),
   });
   assert.equal(skippedSelf, null, 'must ignore repo node_modules/.bin when probing existing nsh');
+});
+
+test('pruneStaleNshRustCaches clears version-mismatched and managed-build-dir shadowed caches', (t) => {
+  const repo = mkdtempSync(path.join(tmpdir(), 'openbitfun-nsh-prune-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+
+  const appDir = path.join(repo, 'src', 'apps', 'desktop-nsh');
+  const wsDir = path.join(appDir, '.nsh', 'rust-describe');
+  const writeDesc = (nshVer) => {
+    mkdirSync(wsDir, { recursive: true });
+    writeFileSync(
+      path.join(wsDir, 'description.json'),
+      JSON.stringify({ stamp: '1:1', description: JSON.stringify({ format: 2, nsh: nshVer, sets: [] }) }),
+    );
+  };
+  const writeBuilt = (binary) => {
+    mkdirSync(path.join(wsDir, '.built'), { recursive: true });
+    writeFileSync(
+      path.join(wsDir, '.built', 'build-describe.json'),
+      JSON.stringify({ fingerprint: 'abc', binary, stamp: '1:1', hash: 'def' }),
+    );
+  };
+
+  // Managed-build-dir Cargo (e.g. huacnlee/cargo): removes orphaned <app>/target
+  // that shadows .nsh/rust-describe/target, while keeping .nsh/rust-describe/target intact.
+  const staleBin = path.join(appDir, 'target', 'describe', 'nsh-app-openbitfun-nsh-native-describe');
+  const freshBin = path.join(wsDir, 'target', 'describe', 'nsh-app-openbitfun-nsh-native-describe');
+  mkdirSync(path.dirname(staleBin), { recursive: true });
+  mkdirSync(path.dirname(freshBin), { recursive: true });
+  writeFileSync(staleBin, 'old-0.9.0');
+  writeFileSync(freshBin, 'new-0.10.0');
+  writeDesc('0.9.0');
+  writeBuilt(staleBin);
+
+  const managed = pruneStaleNshRustCaches({
+    repoRoot: repo,
+    nshVersion: 'v0.10.0',
+    apps: ['src/apps/desktop-nsh'],
+    env: {},
+    managedBuildDir: true,
+  });
+  assert.ok(managed.cleaned.length >= 3);
+  assert.equal(existsSync(path.join(appDir, 'target')), false);
+  assert.equal(existsSync(path.join(wsDir, 'description.json')), false);
+  assert.equal(existsSync(path.join(wsDir, '.built')), false);
+  assert.equal(existsSync(freshBin), true, 'fresh workspace target binary must be preserved');
+
+  // Once clean on 0.10.0 under managed-build-dir Cargo, pruning is a no-op.
+  writeDesc('0.10.0');
+  writeBuilt('$WORKSPACE/target/describe/nsh-app-openbitfun-nsh-native-describe');
+  const cleanManaged = pruneStaleNshRustCaches({
+    repoRoot: repo,
+    nshVersion: 'v0.10.0',
+    apps: ['src/apps/desktop-nsh'],
+    env: {},
+    managedBuildDir: true,
+  });
+  assert.deepEqual(cleanManaged.cleaned, []);
+  assert.equal(existsSync(path.join(wsDir, 'description.json')), true);
+
+  // Explicit CARGO_TARGET_DIR under managed-build-dir Cargo: removes only describe binary,
+  // never the unrelated contents of the user's shared target directory.
+  const sharedTarget = path.join(repo, 'shared-target');
+  const sharedDescribe = path.join(sharedTarget, 'describe', 'nsh-app-openbitfun-nsh-native-describe');
+  const sharedKeep = path.join(sharedTarget, 'debug', 'other-app');
+  mkdirSync(path.dirname(sharedDescribe), { recursive: true });
+  mkdirSync(path.dirname(sharedKeep), { recursive: true });
+  writeFileSync(sharedDescribe, 'shadow');
+  writeFileSync(sharedKeep, 'keep');
+  const explicitRes = pruneStaleNshRustCaches({
+    repoRoot: repo,
+    nshVersion: 'v0.10.0',
+    apps: ['src/apps/desktop-nsh'],
+    env: { CARGO_TARGET_DIR: sharedTarget },
+    managedBuildDir: true,
+  });
+  assert.ok(explicitRes.cleaned.includes(sharedDescribe));
+  assert.equal(existsSync(sharedDescribe), false);
+  assert.equal(existsSync(sharedKeep), true);
+
+  // Stock Cargo: removes mismatched-version description.json, .built, and stale describe binary,
+  // while preserving compiled deps under <app>/target/deps.
+  const stockDeps = path.join(appDir, 'target', 'deps', 'libfoo.rlib');
+  mkdirSync(path.dirname(staleBin), { recursive: true });
+  mkdirSync(path.dirname(stockDeps), { recursive: true });
+  writeFileSync(staleBin, 'old-0.9.0');
+  writeFileSync(stockDeps, 'deps');
+  writeDesc('0.9.0');
+  writeBuilt(staleBin);
+
+  const stockMismatch = pruneStaleNshRustCaches({
+    repoRoot: repo,
+    nshVersion: 'v0.10.0',
+    apps: ['src/apps/desktop-nsh'],
+    env: {},
+    managedBuildDir: false,
+  });
+  assert.ok(stockMismatch.cleaned.includes(staleBin));
+  assert.equal(existsSync(staleBin), false);
+  assert.equal(existsSync(path.join(wsDir, 'description.json')), false);
+  assert.equal(existsSync(stockDeps), true);
+
+  // Stock Cargo on matching version is a no-op.
+  writeFileSync(staleBin, 'current-0.10.0');
+  writeDesc('0.10.0');
+  writeBuilt(staleBin);
+  const stockClean = pruneStaleNshRustCaches({
+    repoRoot: repo,
+    nshVersion: 'v0.10.0',
+    apps: ['src/apps/desktop-nsh'],
+    env: {},
+    managedBuildDir: false,
+  });
+  assert.deepEqual(stockClean.cleaned, []);
+  assert.equal(existsSync(staleBin), true);
 });
 
 test('mobile NSH commands use the active Rust toolchain', async () => {
