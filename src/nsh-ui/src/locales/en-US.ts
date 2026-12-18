@@ -3014,6 +3014,8 @@ export const enUSMessages = {
   "chat.context.loadingBreakdown": "Reading context breakdown…",
   "chat.context.compactAction": "Compact conversation",
   "chat.context.compactBusy": "Wait for the current turn to compact",
+  "chat.resizeLeft": "Resize conversation from the left edge",
+  "chat.resizeRight": "Resize conversation from the right edge",
   "chat.loadEarlier": "Load earlier turns",
   "chat.loadingEarlier": "Loading earlier turns…",
   "chat.slash.prune": "Prune context without a model call (keeps 3 recent turns by default)",
