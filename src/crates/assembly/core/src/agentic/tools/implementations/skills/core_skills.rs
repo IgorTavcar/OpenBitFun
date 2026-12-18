@@ -16,8 +16,19 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) const WHITEBOARD_KEY: &str = "user::openbitfun-system::whiteboard";
 
-const GUIDANCE_START: &str = "<whiteboard_instructions>\n";
-const GUIDANCE_END: &str = "\n</whiteboard_instructions>";
+pub(crate) struct SkillInstructions {
+    start: &'static str,
+    end: &'static str,
+}
+
+pub(crate) const WHITEBOARD_INSTRUCTIONS: SkillInstructions = SkillInstructions {
+    start: "<whiteboard_instructions>\n",
+    end: "\n</whiteboard_instructions>",
+};
+pub(crate) const VISUALIZE_INSTRUCTIONS: SkillInstructions = SkillInstructions {
+    start: "<visualize_instructions>\n",
+    end: "\n</visualize_instructions>",
+};
 
 /// Rebuilt from the actual model request, never persisted as a session flag.
 /// Clones share successful loads within this one tool batch.
@@ -32,7 +43,8 @@ impl VisibleSkillContents {
     pub(crate) fn from_messages(messages: &[crate::util::types::Message]) -> Self {
         // RunCode can print the Skill payload's content without the native
         // Skill wrapper. Only the instructions actually printed count.
-        let digests = messages
+        let mut digests = HashSet::new();
+        for text in messages
             .iter()
             .filter(|m| {
                 m.role == "tool"
@@ -40,19 +52,34 @@ impl VisibleSkillContents {
                     && m.is_error != Some(true)
             })
             .filter_map(|m| m.content.as_deref())
-            .flat_map(|text| text.split(GUIDANCE_START).skip(1))
-            .filter_map(|body| body.split_once(GUIDANCE_END))
-            .map(|(content, _)| Sha256::digest(content.as_bytes()).into())
-            .collect();
+        {
+            for instructions in [WHITEBOARD_INSTRUCTIONS, VISUALIZE_INSTRUCTIONS] {
+                for body in text.split(instructions.start).skip(1) {
+                    if let Some((content, _)) = body.split_once(instructions.end) {
+                        digests.insert(instructions.digest(content));
+                    }
+                }
+            }
+        }
         Self(Arc::new(Mutex::new(digests)))
+    }
+}
+
+impl SkillInstructions {
+    fn digest(&self, content: &str) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(self.start)
+            .chain_update(content)
+            .finalize()
+            .into()
     }
 
     /// Only reuse a complete, identical body. A truncated result or a change
     /// in the permitted tool catalog must allow a fresh load.
-    pub(crate) fn reuse_or_wrap(content: &mut String) -> bool {
+    pub(crate) fn reuse_or_wrap(&self, content: &mut String) -> bool {
         let reused = VISIBLE_SKILLS
             .try_with(|visible| {
-                let digest = Sha256::digest(content.as_bytes()).into();
+                let digest = self.digest(content);
                 visible
                     .0
                     .lock()
@@ -60,8 +87,8 @@ impl VisibleSkillContents {
             })
             .unwrap_or(false);
         if !reused {
-            content.insert_str(0, GUIDANCE_START);
-            content.push_str(GUIDANCE_END);
+            content.insert_str(0, self.start);
+            content.push_str(self.end);
         }
         reused
     }

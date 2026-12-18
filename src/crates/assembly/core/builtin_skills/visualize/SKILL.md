@@ -5,6 +5,8 @@ description: "Show a visual or an interactive tool in the conversation. Use for 
 
 # Visual answers in FlowChat
 
+Reuse these instructions for follow-up requests while they remain visible. If the instructions have been removed or truncated by context compaction, load this skill again. Follow the current request when choosing the output format.
+
 ## Output contract
 
 Use the current artifact and reference formats in every new response. Write figures under the session-relative path `artifacts/visualizations/v2/<slug>.html`. Put an inline reference on its own line as `visualize{"path":"artifacts/visualizations/v2/<slug>.html"}`. Do not construct internal runtime URLs or use the legacy `visualizations/v1/` namespace. Existing v1 figures remain readable when a user asks to revise or reuse one, but new writes and new references must use v2.

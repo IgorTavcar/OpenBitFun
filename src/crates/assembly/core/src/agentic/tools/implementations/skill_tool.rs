@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 // Use skills module
 use super::skills::core_skills::{
-    append_whiteboard_guidance, VisibleSkillContents, WHITEBOARD_KEY,
+    append_whiteboard_guidance, VISUALIZE_INSTRUCTIONS, WHITEBOARD_INSTRUCTIONS, WHITEBOARD_KEY,
 };
 use super::skills::{get_skill_registry, render_loaded_skill_for_assistant};
 
@@ -142,7 +142,7 @@ impl SkillTool {
         openbitfun_agent_runtime::skill_agent_snapshot::SkillSnapshotEntry {
             name: "visualize".into(),
             description: format!(
-                r#"Show charts, maps, diagrams, mockups and interactive explanations inline in the conversation. Load with Skill(command: "{VISUALIZE_KEY}")."#
+                r#"Show charts, maps, diagrams, mockups and interactive explanations inline in the conversation. Load with Skill(command: "{VISUALIZE_KEY}") unless its instructions are still visible."#
             ),
             location: VISUALIZE_KEY.into(),
         }
@@ -364,21 +364,6 @@ impl Tool for SkillTool {
             }
         };
 
-        if skill_data.key == WHITEBOARD_KEY {
-            append_whiteboard_guidance(&mut skill_data.content, context).await?;
-            if VisibleSkillContents::reuse_or_wrap(&mut skill_data.content) {
-                let reminder = "Reuse the whiteboard instructions already in context. Check the current board or selection before editing.";
-                return Ok(vec![ToolResult::ok(
-                    json!({
-                        "skill_name": skill_data.name, "skill_key": skill_data.key,
-                        "success": true, "content": reminder,
-                    }),
-                    Some(reminder.into()),
-                )]);
-            }
-        }
-        crate::native_hooks::activate_skill_hooks(&skill_data, context).await?;
-
         // The caller can propose implementation details in arguments. A design
         // skill should receive the user's actual brief before it chooses a surface.
         let arguments = input.get("arguments").and_then(Value::as_str);
@@ -388,30 +373,55 @@ impl Tool for SkillTool {
             .custom_data
             .get(crate::agentic::tools::tool_context_runtime::TURN_USER_REQUEST)
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty());
+            .filter(|s| delivery_brief && !s.trim().is_empty());
         let file_delivery = context.custom_data
             .get(openbitfun_agent_runtime::remote_file_delivery::TOOL_CONTEXT_REMOTE_FILE_DELIVERY_KEY)
             .and_then(Value::as_bool) == Some(true);
-        if file_delivery && skill_data.key == VISUALIZE_KEY {
+        if skill_data.key == WHITEBOARD_KEY {
+            append_whiteboard_guidance(&mut skill_data.content, context).await?;
+        } else if file_delivery && skill_data.key == VISUALIZE_KEY {
             skill_data.content =
                 openbitfun_agent_runtime::remote_file_delivery::remote_file_delivery_reminder()
                     .to_owned();
-        }
-        if let Some(request) = user_request.filter(|_| delivery_brief) {
+        } else if user_request.is_some() || skill_data.key == VISUALIZE_KEY {
             if file_delivery {
-                if skill_data.key != VISUALIZE_KEY {
-                    skill_data.content.push_str("\n\n");
-                    skill_data.content.push_str(openbitfun_agent_runtime::remote_file_delivery::remote_file_delivery_reminder());
-                }
+                skill_data.content.push_str("\n\n");
+                skill_data.content.push_str(
+                    openbitfun_agent_runtime::remote_file_delivery::remote_file_delivery_reminder(),
+                );
             } else {
                 skill_data.content.push_str("\n\nDelivery in this conversation: follow the format the user actually requested. A request for a working visual object alone, e.g. ‘做一个沙漏吧’, is an inline simulation: use visualize when available. A request for a webpage of that object, e.g. ‘做一个沙漏网页’, requires an independently openable webpage and its file link. Delivering a webpage does not request opening the user’s browser. When you need to check a standalone file, use a private headless check, never a visible ControlHub browser, foreground window, or persistent preview server unless the user asks to open it. A design skill supplies styling; choosing it does not turn the request into a website. Continue an existing project change when the conversation supplies that target.");
             }
-            skill_data.content = expand_prompt_template_arguments_with_names(
-                &skill_data.content,
-                request,
-                &skill_data.argument_names,
-            );
-        } else if let Some(arguments) = arguments.filter(|_| skill_data.key != WHITEBOARD_KEY) {
+        }
+
+        // Match the effective instructions (including the delivery channel) before
+        // appending this turn's brief. Only the two built-in keys opt into reuse.
+        let reminder = match skill_data.key.as_str() {
+            WHITEBOARD_KEY if WHITEBOARD_INSTRUCTIONS.reuse_or_wrap(&mut skill_data.content) =>
+                Some("Reuse the whiteboard instructions already in context. Check the current board or selection before editing."),
+            VISUALIZE_KEY if VISUALIZE_INSTRUCTIONS.reuse_or_wrap(&mut skill_data.content) =>
+                Some(if file_delivery {
+                    "Reuse the visualize file delivery instructions already in context. Link the downloadable file with computer://."
+                } else {
+                    "Reuse the visualize instructions already in context. Follow the current request when choosing the output format."
+                }),
+            _ => None,
+        };
+        if let Some(reminder) = reminder {
+            return Ok(vec![ToolResult::ok(
+                json!({
+                    "skill_name": skill_data.name, "skill_key": skill_data.key,
+                    "success": true, "content": reminder,
+                }),
+                Some(reminder.into()),
+            )]);
+        }
+        crate::native_hooks::activate_skill_hooks(&skill_data, context).await?;
+
+        if let Some(arguments) = user_request
+            .or(arguments)
+            .filter(|_| skill_data.key != WHITEBOARD_KEY)
+        {
             skill_data.content = expand_prompt_template_arguments_with_names(
                 &skill_data.content,
                 arguments,
@@ -679,6 +689,115 @@ Use the remote project skill.
 
         assert_eq!(schema["properties"]["arguments"]["type"], "string");
         assert_eq!(schema["required"], json!(["command"]));
+    }
+
+    #[tokio::test]
+    async fn visualize_reuses_only_complete_visible_instructions_across_requests() {
+        use super::super::skills::core_skills::{VisibleSkillContents, VISIBLE_SKILLS};
+        use crate::agentic::core::Message;
+        use crate::agentic::tools::tool_context_runtime::TURN_USER_REQUEST;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut context = local_context(temp.path().into());
+        context.agent_type = Some("Standard".into());
+        context
+            .custom_data
+            .insert(TURN_USER_REQUEST.into(), "Draw a clock".into());
+        let tool = SkillTool::new();
+        let input = json!({"command": super::VISUALIZE_KEY, "arguments": "Build a website"});
+        let visible = VisibleSkillContents::default();
+        let first = VISIBLE_SKILLS
+            .scope(visible.clone(), tool.call_impl(&input, &context))
+            .await
+            .unwrap();
+        let ToolResult::Result {
+            data,
+            result_for_assistant: Some(body),
+            ..
+        } = &first[0]
+        else {
+            panic!("missing visualize instructions");
+        };
+        assert!(body.contains("# Visual answers in FlowChat"));
+        assert!(body.contains("Draw a clock"));
+        assert!(!body.contains("Build a website"));
+        let previous = Message::ai_tool_result(
+            "first".into(),
+            "Skill".into(),
+            &json!({}),
+            Some(body.clone()),
+            false,
+            None,
+            None,
+        );
+        let mut printed = previous.clone();
+        printed.name = Some("RunCode".into());
+        printed.content = Some(data["content"].as_str().unwrap().into());
+        let followup = VisibleSkillContents::from_messages(std::slice::from_ref(&previous));
+        for contents in [
+            visible,
+            followup.clone(),
+            VisibleSkillContents::from_messages(&[printed]),
+        ] {
+            let repeated = VISIBLE_SKILLS
+                .scope(
+                    contents,
+                    tool.call_impl(&json!({"command":"visualize"}), &context),
+                )
+                .await
+                .unwrap();
+            let ToolResult::Result {
+                data,
+                result_for_assistant: Some(text),
+                ..
+            } = &repeated[0]
+            else {
+                panic!("missing reuse reminder");
+            };
+            assert!(text.contains("Reuse the visualize"));
+            assert!(!text.contains("# Visual answers in FlowChat"));
+            assert!(!data["content"]
+                .as_str()
+                .unwrap()
+                .contains("# Visual answers in FlowChat"));
+            // The next request changes the brief but can reuse the same delivery rules.
+            context
+                .custom_data
+                .insert(TURN_USER_REQUEST.into(), "Change its colors".into());
+        }
+        let mut truncated = previous.clone();
+        truncated.content = Some(body.replace("Output contract", "…"));
+        let mut quoted = previous.clone();
+        quoted.role = "user".into();
+        let mut failed = previous.clone();
+        failed.is_error = Some(true);
+        for history in [vec![], vec![truncated], vec![quoted], vec![failed]] {
+            let reloaded = VISIBLE_SKILLS
+                .scope(
+                    VisibleSkillContents::from_messages(&history),
+                    tool.call_impl(&input, &context),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(&reloaded[0], ToolResult::Result { result_for_assistant: Some(text), .. }
+                if text.contains("# Visual answers in FlowChat") && text.contains("Change its colors")
+                    && !text.contains("Draw a clock"))
+            );
+        }
+        context.custom_data.insert(
+            openbitfun_agent_runtime::remote_file_delivery::TOOL_CONTEXT_REMOTE_FILE_DELIVERY_KEY
+                .into(),
+            true.into(),
+        );
+        let remote = VISIBLE_SKILLS
+            .scope(followup, tool.call_impl(&input, &context))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&remote[0], ToolResult::Result { result_for_assistant: Some(text), .. }
+            if text.contains("computer://") && !text.contains("# Visual answers in FlowChat"))
+        );
     }
 
     #[tokio::test]
