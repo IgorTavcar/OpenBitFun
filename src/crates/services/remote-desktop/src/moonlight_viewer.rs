@@ -143,7 +143,7 @@ impl MoonlightViewerManager {
         session_id: String,
         target_device_id: String,
         sunshine_base_port: u16,
-        _config: &RemoteDesktopSessionConfig,
+        config: &RemoteDesktopSessionConfig,
         data_transport: &str,
         submit_pin: F,
     ) -> Result<(String, u16, String), String>
@@ -201,10 +201,26 @@ impl MoonlightViewerManager {
         }
 
         // 4. Build the direct zero-login stream path (sets HttpOnly cookie via /api/session-login).
-        // Let Moonlight-Web manage FPS and bitrate automatically instead of forcing overrides.
+        // Default profile: 1080p / 30fps / 4000 kbps (4 Mbps) with HEVC preferred via role defaults.
+        let video_size = match (config.max_width, config.max_height) {
+            (w, h) if w <= 1280 && h <= 720 => "720p",
+            (w, h) if w >= 3840 || h >= 2160 => "4k",
+            (w, h) if w >= 2560 || h >= 1440 => "1440p",
+            _ => "1080p",
+        };
+        let fps = if config.target_fps > 0 {
+            config.target_fps
+        } else {
+            30
+        };
+        let bitrate = if config.bitrate_kbps > 0 {
+            config.bitrate_kbps
+        } else {
+            4000
+        };
         let stream_path = format!(
-            "/stream.html?hostId={}&appId={}&dataTransport={}",
-            host.host_id, app_id, data_transport
+            "/stream.html?hostId={}&appId={}&videoSize={}&fps={}&bitrate={}&dataTransport={}",
+            host.host_id, app_id, video_size, fps, bitrate, data_transport
         );
         let login_path = format!(
             "/api/session-login?token={}&redirect={}",
@@ -341,6 +357,17 @@ impl MoonlightViewerManager {
             ));
         };
 
+        // Configure Moonlight-Web's role defaults so streams prefer HEVC (with seamless H.264
+        // fallback when host/WebView lacks HEVC), default to 1080p / 30fps / 4 Mbps, and allow
+        // user-selected high bitrates (15/30 Mbps) without an artificial 10 Mbps role cap.
+        let base_url = format!("http://127.0.0.1:{web_port}");
+        if let Err(err) = self
+            .configure_hevc_preferred_defaults(&base_url, &token)
+            .await
+        {
+            log::warn!("Failed to apply HEVC-preferred role defaults on moonlight-web: {err}");
+        }
+
         log::info!("Moonlight-Web local bridge ready on 127.0.0.1:{web_port}");
         *guard = Some(ManagedMoonlightWeb {
             web_port,
@@ -349,6 +376,88 @@ impl MoonlightViewerManager {
             _state_dir: state_dir,
         });
         Ok((web_port, token))
+    }
+
+    async fn configure_hevc_preferred_defaults(
+        &self,
+        base_url: &str,
+        token: &str,
+    ) -> Result<(), String> {
+        let auth = format!("Bearer {token}");
+        let role_resp = self
+            .http
+            .get(format!("{base_url}/api/role"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .map_err(|e| format!("GET /api/role failed: {e}"))?;
+        if !role_resp.status().is_success() {
+            return Err(format!(
+                "GET /api/role returned HTTP {}",
+                role_resp.status()
+            ));
+        }
+        let body: serde_json::Value = role_resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid GET /api/role json: {e}"))?;
+        let Some(role) = body.get("role") else {
+            return Err("GET /api/role response missing role object".to_string());
+        };
+        let Some(role_id) = role.get("id").and_then(|v| v.as_u64()) else {
+            return Err("GET /api/role response missing role.id".to_string());
+        };
+        let role_ty = role.get("ty").cloned().unwrap_or_else(|| json!("Admin"));
+
+        let mut default_settings = role
+            .get("default_settings")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        // `videoCodec: "auto"` + `allow_codec_h265: true` + `allow_codec_h264: true` +
+        // `allow_codec_av1: false` makes moonlight-common-rust's `select_video_format()` pick
+        // HEVC first whenever both host GPU and client WebView support HEVC, while falling back
+        // cleanly to H.264 if either side lacks HEVC.
+        default_settings.insert("videoCodec".to_string(), json!("auto"));
+        default_settings.insert("videoSize".to_string(), json!("1080p"));
+        default_settings.insert("fps".to_string(), json!(30));
+        default_settings.insert("bitrate".to_string(), json!(4000));
+
+        let mut permissions = role
+            .get("permissions")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        permissions.insert("allow_add_hosts".to_string(), json!(true));
+        permissions.insert("maximum_bitrate_kbps".to_string(), serde_json::Value::Null);
+        permissions.insert("allow_codec_h264".to_string(), json!(true));
+        permissions.insert("allow_codec_h265".to_string(), json!(true));
+        permissions.insert("allow_codec_av1".to_string(), json!(false));
+        permissions.insert("allow_hdr".to_string(), json!(true));
+        permissions.insert("allow_transport_webrtc".to_string(), json!(true));
+        permissions.insert("allow_transport_websockets".to_string(), json!(true));
+
+        let patch_body = json!({
+            "id": role_id,
+            "name": serde_json::Value::Null,
+            "ty": role_ty,
+            "default_settings": default_settings,
+            "permissions": permissions,
+        });
+        let patch_resp = self
+            .http
+            .patch(format!("{base_url}/api/role"))
+            .header("Authorization", &auth)
+            .json(&patch_body)
+            .send()
+            .await
+            .map_err(|e| format!("PATCH /api/role failed: {e}"))?;
+        if !patch_resp.status().is_success() {
+            let status = patch_resp.status();
+            let text = patch_resp.text().await.unwrap_or_default();
+            return Err(format!("PATCH /api/role returned HTTP {status}: {text}"));
+        }
+        Ok(())
     }
 
     async fn delete_host(&self, base_url: &str, token: &str, host_id: u32) {

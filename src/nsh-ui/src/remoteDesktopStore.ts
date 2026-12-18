@@ -10,7 +10,7 @@
 //   by `controllerPort().remoteDesktopTunnel` into the full-viewport `<WebView>`.
 // - Browser controllers degrade loudly with `unsupported_controller`.
 
-import { cleanup, computed, platform, signal } from "nsh";
+import { cleanup, Clipboard, computed, platform, signal } from "nsh";
 import { entryDeviceId, invokeCommand, invokeRawCommand, listenEvent } from "./bridge";
 import { controllerPort } from "./controller/controllerPort";
 import { controllerAccount } from "./controller/controllerStore";
@@ -28,6 +28,8 @@ export type RemoteDesktopRouteTier =
   | "unknown";
 
 export type RemoteDesktopResolution = "window" | "720p" | "1080p" | "1440p" | "4k";
+export type RemoteDesktopFps = 30 | 60 | 120;
+export type RemoteDesktopBitrateKbps = 2000 | 4000 | 8000 | 15000 | 30000;
 export type RemoteDesktopMouseMode = "follow" | "relative" | "localCursor";
 export type RemoteDesktopTouchMode = "pointAndDrag" | "mouseRelative" | "touch" | "localCursor";
 export type RemoteDesktopShortcutId = "win" | "task_manager" | "alt_tab" | "print_screen";
@@ -128,10 +130,15 @@ interface ControlResponse {
   displays?: RemoteDesktopDisplayInfo[] | null;
   stats?: RemoteDesktopStats | null;
   notice?: string | null;
+  clipboardText?: string | null;
+  clipboardSeq?: number | null;
+  clipboardChanged?: boolean;
 }
 
 export interface RemoteDesktopStreamPreferences {
   resolution: RemoteDesktopResolution;
+  fps: RemoteDesktopFps;
+  bitrateKbps: RemoteDesktopBitrateKbps;
   language: "zh-CN" | "en";
   dataTransport?: RemoteDesktopDataTransport;
 }
@@ -158,14 +165,18 @@ export const remoteDesktopDisplays = signal<RemoteDesktopDisplayInfo[]>([]);
 export const remoteDesktopRouteTier = signal<RemoteDesktopRouteTier>("unknown");
 export const remoteDesktopTransportMode = signal<RemoteDesktopTransportMode>("sunshine_moonlight");
 export const remoteDesktopDataTransport = signal<RemoteDesktopDataTransport>("auto");
-export const remoteDesktopCodec = signal<RemoteDesktopCodec>("h264");
+export const remoteDesktopCodec = signal<RemoteDesktopCodec>("hevc");
 export const remoteDesktopStats = signal<RemoteDesktopStats | null>(null);
 export const remoteDesktopHostAllowUnlock = signal(false);
 export const remoteDesktopHostScreenLocked = signal(false);
 export const remoteDesktopUnlocking = signal(false);
 
 // Ephemeral viewer display & input controls owned by the desktop / mobile toolbar.
+// Default profile: HEVC preferred + 1080p + 30 fps + 4 Mbps (4000 kbps).
 export const remoteDesktopResolution = signal<RemoteDesktopResolution>("1080p");
+export const remoteDesktopFps = signal<RemoteDesktopFps>(30);
+export const remoteDesktopBitrateKbps = signal<RemoteDesktopBitrateKbps>(4000);
+export const remoteDesktopClipboardSync = signal(true);
 export const remoteDesktopMouseMode = signal<RemoteDesktopMouseMode>("follow");
 export const remoteDesktopTouchMode = signal<RemoteDesktopTouchMode>("pointAndDrag");
 export const remoteDesktopShowStats = signal(false);
@@ -185,6 +196,28 @@ export interface RemoteDesktopWindowHost {
 const remoteDesktopWindowHost = signal<RemoteDesktopWindowHost | null>(null);
 export const remoteDesktopNativeWindowAvailable = computed(() => remoteDesktopWindowHost() !== null);
 
+export interface RemoteDesktopClipboardAdapter {
+  readText(): Promise<string>;
+  writeText(text: string): Promise<void>;
+}
+
+const defaultClipboardAdapter: RemoteDesktopClipboardAdapter = {
+  readText: () => Clipboard.readText(),
+  writeText: async text => {
+    await Clipboard.writeText(text);
+  },
+};
+
+let activeClipboardAdapter: RemoteDesktopClipboardAdapter = defaultClipboardAdapter;
+
+export function installRemoteDesktopClipboardAdapter(
+  adapter: RemoteDesktopClipboardAdapter | null,
+): RemoteDesktopClipboardAdapter {
+  const prev = activeClipboardAdapter;
+  activeClipboardAdapter = adapter ?? defaultClipboardAdapter;
+  return prev;
+}
+
 let activeWebViewBridge: RemoteDesktopWebViewBridge | null = null;
 
 export function installRemoteDesktopWindowHost(host: RemoteDesktopWindowHost | null): void {
@@ -203,16 +236,153 @@ export function installRemoteDesktopWebViewBridge(
 export const remoteDesktopHostSessions = signal<RemoteDesktopHostSessionInfo[]>([]);
 
 let statsTimer: ReturnType<typeof setInterval> | null = null;
+let clipboardTimer: ReturnType<typeof setInterval> | null = null;
+let clipboardInFlight = false;
+let clipboardInitialized = false;
+let lastLocalClipboardText: string | null = null;
+let remoteClipboardSeq = 0;
 let openSeq = 0;
 let indicatorInitialized = false;
 let activeMobileTunnelId: number | null = null;
 let pendingClosePromise: Promise<void> | null = null;
+
+const MAX_CLIPBOARD_SYNC_CHARS = 512 * 1024;
 
 function stopStatsPolling(): void {
   if (statsTimer !== null) {
     clearInterval(statsTimer);
     statsTimer = null;
   }
+}
+
+function stopClipboardSync(): void {
+  if (clipboardTimer !== null) {
+    clearInterval(clipboardTimer);
+    clipboardTimer = null;
+  }
+  clipboardInFlight = false;
+  clipboardInitialized = false;
+  lastLocalClipboardText = null;
+  remoteClipboardSeq = 0;
+}
+
+function isUnsupportedClipboardError(error: unknown): boolean {
+  const msg = (error instanceof Error ? error.message : String(error ?? "")).toLowerCase();
+  return (
+    msg.includes("unknown variant") ||
+    msg.includes("get_clipboard") ||
+    msg.includes("set_clipboard") ||
+    msg.includes("unknown remote desktop session")
+  );
+}
+
+/**
+ * Runs one bidirectional clipboard sync tick between the local controller OS clipboard
+ * (`Clipboard.readText` / `Clipboard.writeText`) and the controlled host's OS clipboard
+ * (`remote_desktop_control` `get_clipboard` / `set_clipboard`).
+ *
+ * Returns `false` if the target host does not support clipboard actions (older 2.0 build).
+ */
+export async function syncRemoteDesktopClipboardOnce(
+  deviceId: string,
+  sessionId: string,
+): Promise<boolean> {
+  if (
+    !remoteDesktopClipboardSync() ||
+    !remoteDesktopOpen() ||
+    remoteDesktopSessionId() !== sessionId ||
+    clipboardInFlight
+  ) {
+    return true;
+  }
+  clipboardInFlight = true;
+  const target = deviceId === "local" ? undefined : deviceId;
+  try {
+    let localText: string | null = null;
+    try {
+      const raw = await activeClipboardAdapter.readText();
+      if (typeof raw === "string") {
+        localText = raw.length > MAX_CLIPBOARD_SYNC_CHARS ? raw.slice(0, MAX_CLIPBOARD_SYNC_CHARS) : raw;
+      }
+    } catch {
+      localText = null;
+    }
+
+    if (!clipboardInitialized) {
+      clipboardInitialized = true;
+      if (localText && localText.length > 0) {
+        // Push pre-copied controller clipboard on connect so immediate Ctrl+V / Cmd+V works.
+        const setRes = await invokeCommand<ControlResponse>(
+          "remote_desktop_control",
+          { sessionId, control: { action: "set_clipboard", text: localText } },
+          { target },
+        );
+        if (remoteDesktopSessionId() !== sessionId) return false;
+        lastLocalClipboardText = localText;
+        if (typeof setRes?.clipboardSeq === "number") {
+          remoteClipboardSeq = setRes.clipboardSeq;
+        }
+        return true;
+      }
+      lastLocalClipboardText = localText ?? "";
+    }
+
+    // 1. Controller -> Host: push whenever controller's local clipboard text changed.
+    if (localText !== null && localText.length > 0 && localText !== lastLocalClipboardText) {
+      const setRes = await invokeCommand<ControlResponse>(
+        "remote_desktop_control",
+        { sessionId, control: { action: "set_clipboard", text: localText } },
+        { target },
+      );
+      if (remoteDesktopSessionId() !== sessionId) return false;
+      lastLocalClipboardText = localText;
+      if (typeof setRes?.clipboardSeq === "number") {
+        remoteClipboardSeq = setRes.clipboardSeq;
+      }
+      return true;
+    }
+
+    // 2. Host -> Controller: pull whenever host clipboard sequence advanced.
+    const getRes = await invokeCommand<ControlResponse>(
+      "remote_desktop_control",
+      { sessionId, control: { action: "get_clipboard", sinceSeq: remoteClipboardSeq } },
+      { target },
+    );
+    if (remoteDesktopSessionId() !== sessionId) return false;
+    if (typeof getRes?.clipboardSeq === "number") {
+      remoteClipboardSeq = getRes.clipboardSeq;
+    }
+    if (getRes?.clipboardChanged && typeof getRes.clipboardText === "string") {
+      if (getRes.clipboardText !== lastLocalClipboardText) {
+        lastLocalClipboardText = getRes.clipboardText;
+        await activeClipboardAdapter.writeText(getRes.clipboardText).catch(() => undefined);
+      }
+    }
+    return true;
+  } catch (error) {
+    if (isUnsupportedClipboardError(error)) {
+      return false;
+    }
+    return true;
+  } finally {
+    clipboardInFlight = false;
+  }
+}
+
+function startClipboardSync(deviceId: string, sessionId: string): void {
+  stopClipboardSync();
+  void syncRemoteDesktopClipboardOnce(deviceId, sessionId).then(supported => {
+    if (!supported) stopClipboardSync();
+  });
+  clipboardTimer = setInterval(() => {
+    if (!remoteDesktopOpen() || remoteDesktopSessionId() !== sessionId) {
+      stopClipboardSync();
+      return;
+    }
+    void syncRemoteDesktopClipboardOnce(deviceId, sessionId).then(supported => {
+      if (!supported) stopClipboardSync();
+    });
+  }, 650);
 }
 
 function startStatsPolling(deviceId: string, sessionId: string): void {
@@ -250,6 +420,8 @@ export function currentMoonlightLanguage(): "zh-CN" | "en" {
 export function currentStreamPreferences(): RemoteDesktopStreamPreferences {
   return {
     resolution: remoteDesktopResolution(),
+    fps: remoteDesktopFps(),
+    bitrateKbps: remoteDesktopBitrateKbps(),
     language: currentMoonlightLanguage(),
     dataTransport: remoteDesktopDataTransport(),
   };
@@ -258,7 +430,7 @@ export function currentStreamPreferences(): RemoteDesktopStreamPreferences {
 /**
  * Rewrites the `stream.html` query parameters inside either `/api/session-login?token=...&redirect=...`
  * or a direct `/stream.html?...` URL so initial connects honor the user's chosen resolution,
- * transport, and UI language while letting Moonlight-Web manage frame rate and bitrate automatically.
+ * frame rate, bitrate, transport, and UI language (while Moonlight-Web role defaults prefer HEVC).
  */
 export function applyStreamPreferencesToViewerUrl(
   viewerUrl: string,
@@ -272,8 +444,8 @@ export function applyStreamPreferencesToViewerUrl(
       params.set("videoSize", videoSize);
       params.delete("videoSizeCustom.width");
       params.delete("videoSizeCustom.height");
-      params.delete("fps");
-      params.delete("bitrate");
+      params.set("fps", String(prefs.fps));
+      params.set("bitrate", String(prefs.bitrateKbps));
       params.set("dataTransport", transport);
       params.set("language", prefs.language);
     };
@@ -313,6 +485,22 @@ export function setRemoteDesktopResolution(resolution: RemoteDesktopResolution):
   if (!same || resolution === "window") {
     reloadActiveStreamIfConnected();
   }
+}
+
+export function setRemoteDesktopFps(fps: RemoteDesktopFps): void {
+  if (remoteDesktopFps() === fps) return;
+  remoteDesktopFps.set(fps);
+  reloadActiveStreamIfConnected();
+}
+
+export function setRemoteDesktopBitrateKbps(bitrateKbps: RemoteDesktopBitrateKbps): void {
+  if (remoteDesktopBitrateKbps() === bitrateKbps) return;
+  remoteDesktopBitrateKbps.set(bitrateKbps);
+  reloadActiveStreamIfConnected();
+}
+
+export function toggleRemoteDesktopClipboardSync(): void {
+  remoteDesktopClipboardSync.update(v => !v);
 }
 
 export function setRemoteDesktopMouseMode(mode: RemoteDesktopMouseMode): void {
@@ -444,8 +632,21 @@ export function formatRemoteDesktopError(error: unknown): string {
   if (raw.includes("unlock_invalid_password")) {
     return tr("remoteDesktop.error.unlockInvalidPassword");
   }
+  if (raw.includes("unlock_macos_service_required")) {
+    return tr("remoteDesktop.error.unlockMacosService");
+  }
+  if (raw.includes("unlock_macos_accessibility_required")) {
+    return tr("remoteDesktop.error.unlockMacosAccessibility");
+  }
   if (raw.includes("unlock_macos_screen_sharing_required")) {
     return tr("remoteDesktop.error.unlockMacosScreenSharing");
+  }
+  if (raw.includes("unlock_windows_install_failed")) {
+    const idx = raw.indexOf("unlock_windows_install_failed:");
+    const detail = idx >= 0 ? raw.slice(idx + "unlock_windows_install_failed:".length).trim() : "";
+    return detail
+      ? tr("remoteDesktop.error.unlockWindowsInstallFailed", { detail })
+      : tr("remoteDesktop.error.unlockWindowsSetup");
   }
   if (raw.includes("unlock_windows_setup_required")) {
     return tr("remoteDesktop.error.unlockWindowsSetup");
@@ -499,11 +700,12 @@ function defaultSessionConfig() {
     displayId: null,
     maxWidth,
     maxHeight,
-    targetFps: 60,
-    codec: "h264" as RemoteDesktopCodec,
+    targetFps: remoteDesktopFps(),
+    bitrateKbps: remoteDesktopBitrateKbps(),
+    codec: "hevc" as RemoteDesktopCodec,
     chroma444: false,
     enableAudio: true,
-    enableClipboard: true,
+    enableClipboard: remoteDesktopClipboardSync(),
     privacyScreen: false,
     virtualDisplay: false,
     transportMode: "sunshine_moonlight" as RemoteDesktopTransportMode,
@@ -624,6 +826,7 @@ export async function openRemoteDesktop(
       );
       remoteDesktopPhase.set("connected");
       startStatsPolling(deviceId, opened.sessionId);
+      startClipboardSync(deviceId, opened.sessionId);
 
       if (opened.unlockedAutomatically) {
         pushToast(tr("remoteDesktop.unlockedAutomatically"), "success");
@@ -658,6 +861,7 @@ export async function openRemoteDesktop(
     remoteDesktopHostAllowUnlock.set(Boolean(res.allowUnlockDevice));
     remoteDesktopPhase.set("connected");
     startStatsPolling(deviceId, res.sessionId);
+    startClipboardSync(deviceId, res.sessionId);
     if (res.unlockedAutomatically) {
       pushToast(tr("remoteDesktop.unlockedAutomatically"), "success");
     }
@@ -672,6 +876,7 @@ export async function openRemoteDesktop(
 export async function closeRemoteDesktop(options?: { keepWindow?: boolean }): Promise<void> {
   openSeq++;
   stopStatsPolling();
+  stopClipboardSync();
   const viewerId = remoteDesktopViewerId();
   const sessionId = remoteDesktopSessionId();
   const target = remoteDesktopTarget();

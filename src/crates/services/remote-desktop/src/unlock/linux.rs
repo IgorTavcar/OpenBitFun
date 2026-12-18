@@ -79,17 +79,39 @@ pub(super) fn setup_reason() -> Option<String> {
     }
 }
 
-pub(super) async fn ensure_helper_ready(_username: &str) -> Result<(), String> {
-    if is_helper_ready() {
-        Ok(())
-    } else {
-        Err("unlock_linux_loginctl_required: systemd-logind (`loginctl`) is required to unlock Linux sessions remotely".to_string())
+pub(super) async fn ensure_helper_ready(username: &str) -> Result<(), String> {
+    if !is_helper_ready() {
+        return Err(
+            "unlock_linux_loginctl_required: systemd-logind (`loginctl`) is required to unlock Linux sessions remotely"
+                .to_string(),
+        );
     }
+    // Best-effort: install root systemd daemon so unlocking needs no sudo password pipe.
+    if let Err(err) = crate::system_service::ensure_service_installed(username).await {
+        log::warn!(
+            "Linux systemd remote desktop service not installed ({err}); falling back to loginctl"
+        );
+    }
+    Ok(())
 }
 
-pub(super) async fn unlock_screen(_username: &str, password: &str) -> Result<(), String> {
+pub(super) async fn unlock_screen(username: &str, password: &str) -> Result<(), String> {
     if !is_screen_locked() {
         return Ok(());
+    }
+    // 0. Prefer the root systemd daemon when installed.
+    if crate::system_service::is_service_running() {
+        if crate::system_service::unlock_via_service(username, password)
+            .await
+            .is_ok()
+        {
+            for _ in 0..12 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if !is_screen_locked() {
+                    return Ok(());
+                }
+            }
+        }
     }
     let session_id = current_session_id().ok_or_else(|| {
         "unlock_linux_loginctl_required: could not resolve active logind session".to_string()

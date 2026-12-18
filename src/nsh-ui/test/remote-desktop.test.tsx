@@ -11,15 +11,19 @@ import {
   applyStreamPreferencesToViewerUrl,
   closeRemoteDesktop,
   formatRemoteDesktopError,
+  installRemoteDesktopClipboardAdapter,
   installRemoteDesktopWebViewBridge,
   loadRemoteDesktopUnlockStatus,
   lockRemoteDesktopMouse,
   openRemoteDesktop,
   openRemoteDesktopKeyboard,
+  remoteDesktopBitrateKbps,
+  remoteDesktopClipboardSync,
   remoteDesktopCodec,
   remoteDesktopDataTransport,
   remoteDesktopDisplays,
   remoteDesktopError,
+  remoteDesktopFps,
   remoteDesktopHostAllowUnlock,
   remoteDesktopMouseMode,
   remoteDesktopNativeWindowAvailable,
@@ -33,9 +37,13 @@ import {
   remoteDesktopViewerUrl,
   saveRemoteDesktopUnlock,
   sendRemoteDesktopShortcut,
+  setRemoteDesktopBitrateKbps,
+  setRemoteDesktopFps,
   setRemoteDesktopMouseMode,
   setRemoteDesktopResolution,
   setRemoteDesktopTouchMode,
+  syncRemoteDesktopClipboardOnce,
+  toggleRemoteDesktopClipboardSync,
   toggleRemoteDesktopStats,
   unlockRemoteDesktop,
   type RemoteDesktopMouseMode,
@@ -48,7 +56,7 @@ import {
   REMOTE_DESKTOP_WINDOW_ID,
   startRemoteDesktopWindow,
 } from "../src/remoteDesktopWindow";
-import { buildMoonlightThemeScript } from "../src/ui/RemoteDesktopOverlay";
+import { buildMoonlightThemeScript, buildStreamReloadScript } from "../src/ui/RemoteDesktopOverlay";
 
 function mockNode(overrides: Partial<DeviceTreeNode> = {}): DeviceTreeNode {
   return {
@@ -251,11 +259,17 @@ describe("Remote Desktop UI integration", () => {
     expect(app.layout("id:remote-desktop-controls-menu")).not.toBeNull();
   });
 
-  test("rewrites stream resolution and language in session-login URLs while leaving FPS/bitrate automatic", () => {
+  test("rewrites stream resolution, FPS, bitrate, and language with 1080p/30fps/4Mbps defaults", () => {
+    expect(remoteDesktopResolution()).toBe("1080p");
+    expect(remoteDesktopFps()).toBe(30);
+    expect(remoteDesktopBitrateKbps()).toBe(4000);
+
     const base =
       "http://127.0.0.1:51234/api/session-login?token=abc&redirect=%2Fstream.html%3FhostId%3D7%26appId%3D9%26bitrate%3D15000%26fps%3D60";
     const rewritten = applyStreamPreferencesToViewerUrl(base, {
       resolution: "1440p",
+      fps: 30,
+      bitrateKbps: 4000,
       language: "zh-CN",
     });
     const outer = new URL(rewritten);
@@ -265,19 +279,36 @@ describe("Remote Desktop UI integration", () => {
     expect(inner.searchParams.get("hostId")).toBe("7");
     expect(inner.searchParams.get("appId")).toBe("9");
     expect(inner.searchParams.get("videoSize")).toBe("1440p");
-    expect(inner.searchParams.get("fps")).toBeNull();
-    expect(inner.searchParams.get("bitrate")).toBeNull();
+    expect(inner.searchParams.get("fps")).toBe("30");
+    expect(inner.searchParams.get("bitrate")).toBe("4000");
     expect(inner.searchParams.get("language")).toBe("zh-CN");
 
     const fit = applyStreamPreferencesToViewerUrl(base, {
       resolution: "window",
+      fps: 60,
+      bitrateKbps: 8000,
       language: "en",
     });
     const fitInner = new URL(new URL(fit).searchParams.get("redirect") ?? "", "http://127.0.0.1:51234");
     expect(fitInner.searchParams.get("videoSize")).toBe("native");
+    expect(fitInner.searchParams.get("fps")).toBe("60");
+    expect(fitInner.searchParams.get("bitrate")).toBe("8000");
+
+    // Reload script cancels the active Sunshine session cleanly before replacing location so
+    // switching FPS / bitrate / resolution never freezes on a stale /resume.
+    const reloadJs = buildStreamReloadScript({
+      resolution: "1080p",
+      fps: 60,
+      bitrateKbps: 8000,
+      language: "zh-CN",
+      dataTransport: "auto",
+    });
+    expect(reloadJs).toContain("/api/host/cancel");
+    expect(reloadJs).toContain('url.searchParams.set("fps", String(60))');
+    expect(reloadJs).toContain('url.searchParams.set("bitrate", String(8000))');
   });
 
-  test("dispatches live resolution, mouse mode, stats, lock, and shortcut commands to the WebView bridge", async () => {
+  test("dispatches live resolution, FPS, bitrate, mouse mode, stats, lock, and shortcut commands to the WebView bridge", async () => {
     const reloads: RemoteDesktopStreamPreferences[] = [];
     const mouseModes: RemoteDesktopMouseMode[] = [];
     const statsFlags: boolean[] = [];
@@ -299,9 +330,15 @@ describe("Remote Desktop UI integration", () => {
       expect(remoteDesktopPhase()).toBe("connected");
 
       setRemoteDesktopResolution("1440p");
+      setRemoteDesktopFps(60);
+      setRemoteDesktopBitrateKbps(8000);
       expect(remoteDesktopResolution()).toBe("1440p");
-      expect(reloads.length).toBe(1);
+      expect(remoteDesktopFps()).toBe(60);
+      expect(remoteDesktopBitrateKbps()).toBe(8000);
+      expect(reloads.length).toBe(3);
       expect(reloads[0]?.resolution).toBe("1440p");
+      expect(reloads[1]?.fps).toBe(60);
+      expect(reloads[2]?.bitrateKbps).toBe(8000);
 
       setRemoteDesktopMouseMode("relative");
       toggleRemoteDesktopStats();
@@ -316,6 +353,8 @@ describe("Remote Desktop UI integration", () => {
 
       // Reset preferences cleanly for other tests.
       setRemoteDesktopResolution("1080p");
+      setRemoteDesktopFps(30);
+      setRemoteDesktopBitrateKbps(4000);
       setRemoteDesktopMouseMode("follow");
       toggleRemoteDesktopStats();
       await closeRemoteDesktop();
@@ -542,6 +581,8 @@ describe("Remote Desktop UI integration", () => {
     for (const code of [
       "unlock_password_required",
       "unlock_invalid_password",
+      "unlock_macos_service_required",
+      "unlock_macos_accessibility_required",
       "unlock_macos_screen_sharing_required",
       "unlock_windows_setup_required",
       "unlock_auth_failed",
@@ -549,6 +590,102 @@ describe("Remote Desktop UI integration", () => {
       "unlock_disabled",
     ]) {
       expect(formatRemoteDesktopError(new Error(code))).not.toContain(code);
+    }
+    const installErr = formatRemoteDesktopError(
+      new Error("unlock_windows_install_failed: StartServiceW failed (code 5)"),
+    );
+    expect(installErr).toContain("StartServiceW failed");
+    expect(installErr).not.toContain("unlock_windows_install_failed");
+  });
+
+  test("syncs UTF-8 clipboard bidirectionally between controller and controlled host without echo loops", async () => {
+    let localClipboard = "来自控制端的中文内容";
+    let hostClipboard = "";
+    let hostSeq = 0;
+    const setCalls: string[] = [];
+
+    const prevClipboard = installRemoteDesktopClipboardAdapter({
+      readText: async () => localClipboard,
+      writeText: async text => {
+        localClipboard = text;
+      },
+    });
+
+    const fakeConn: BackendConnection = {
+      kind: "native",
+      state: () => "connected",
+      error: () => "",
+      lastSeq: () => 0,
+      async ready() {
+        return { version: "2.0.0", platform: "macos", dataDir: "/tmp" };
+      },
+      async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+        if (command === "remote_desktop_local_viewer_open") {
+          return {
+            viewerId: "rdv-clip",
+            sessionId: "rd-clip",
+            viewerUrl:
+              "http://127.0.0.1:49999/api/session-login?token=t&redirect=%2Fstream.html%3FhostId%3D0%26appId%3D1",
+            transportMode: "sunshine_moonlight",
+            routeTier: "direct_lan",
+            codec: "hevc",
+            chroma444: false,
+            displays: [],
+          } as T;
+        }
+        if (command === "remote_desktop_control") {
+          const ctrl = (args?.request as { control?: { action?: string; text?: string; sinceSeq?: number } })?.control;
+          if (ctrl?.action === "set_clipboard") {
+            hostClipboard = ctrl.text ?? "";
+            hostSeq += 1;
+            setCalls.push(hostClipboard);
+            return { ok: true, clipboardSeq: hostSeq, clipboardChanged: false } as T;
+          }
+          if (ctrl?.action === "get_clipboard") {
+            const changed = hostSeq > (ctrl.sinceSeq ?? 0);
+            return {
+              ok: true,
+              clipboardSeq: hostSeq,
+              clipboardChanged: changed,
+              clipboardText: changed ? hostClipboard : null,
+            } as T;
+          }
+        }
+        return { closed: true } as T;
+      },
+      subscribe() {
+        return () => undefined;
+      },
+    };
+
+    installControllerPort(null);
+    installBackendConnection(fakeConn);
+    if (!remoteDesktopClipboardSync()) toggleRemoteDesktopClipboardSync();
+
+    try {
+      // 1. Controller copies text before connecting -> pushed to host on connect.
+      await openRemoteDesktop("dev-remote-1", "HP-PC");
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect(hostClipboard).toBe("来自控制端的中文内容");
+
+      // 2. Host copies new text -> pulled into controller's local clipboard.
+      hostClipboard = "copied-on-remote-host-你好";
+      hostSeq += 1;
+      await syncRemoteDesktopClipboardOnce("dev-remote-1", "rd-clip");
+      expect(localClipboard).toBe("copied-on-remote-host-你好");
+
+      // 3. Subsequent tick must NOT echo the remote text back as a controller set_clipboard.
+      const countBefore = setCalls.length;
+      await syncRemoteDesktopClipboardOnce("dev-remote-1", "rd-clip");
+      expect(setCalls.length).toBe(countBefore);
+
+      // 4. Controller copies new text -> pushed cleanly to host.
+      localClipboard = "controller-second-copy";
+      await syncRemoteDesktopClipboardOnce("dev-remote-1", "rd-clip");
+      expect(hostClipboard).toBe("controller-second-copy");
+    } finally {
+      await closeRemoteDesktop();
+      installRemoteDesktopClipboardAdapter(prevClipboard);
     }
   });
 

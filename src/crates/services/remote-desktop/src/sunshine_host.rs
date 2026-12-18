@@ -31,8 +31,10 @@ use serde_json::json;
 use tokio::process::Child;
 
 use crate::binaries::{find_moonlight_web_binary, find_sunshine_binary, runtime_state_dir};
+use crate::clipboard::HostClipboardManager;
 use crate::moonlight_viewer::MoonlightViewerManager;
 use crate::ports::{is_local_slot_free, route_tier_from_mesh, SunshinePorts, SUNSHINE_BASE_SLOTS};
+use crate::system_service;
 use crate::tunnel::{HostSunshineTunnel, HostViewerTcpTunnel};
 use crate::unlock::RemoteUnlockManager;
 
@@ -52,7 +54,8 @@ struct ManagedSunshine {
     ports: SunshinePorts,
     user: String,
     pass: String,
-    child: Child,
+    child: Option<Child>,
+    managed_by_system_service: bool,
     tunnel: Option<HostSunshineTunnel>,
     host_viewer_tunnel: Option<HostViewerTcpTunnel>,
     _state_dir: PathBuf,
@@ -68,8 +71,13 @@ impl ManagedSunshine {
         if let Some(t) = self.tunnel.take() {
             t.shutdown().await;
         }
-        let _ = self.child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        if self.managed_by_system_service {
+            let _ = system_service::stop_sunshine_via_service().await;
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        }
     }
 }
 
@@ -77,7 +85,9 @@ impl Drop for ManagedSunshine {
     fn drop(&mut self) {
         self.host_viewer_tunnel.take();
         self.tunnel.take();
-        let _ = self.child.start_kill();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
     }
 }
 
@@ -94,6 +104,7 @@ pub struct RemoteDesktopHostManager {
     sunshine: tokio::sync::Mutex<Option<ManagedSunshine>>,
     host_viewer: Arc<MoonlightViewerManager>,
     unlock: Arc<RemoteUnlockManager>,
+    clipboard: HostClipboardManager,
     indicator_cb: Mutex<Option<HostIndicatorCallback>>,
     loopback_http: reqwest::Client,
 }
@@ -119,6 +130,7 @@ impl RemoteDesktopHostManager {
             sunshine: tokio::sync::Mutex::new(None),
             host_viewer: Arc::new(MoonlightViewerManager::new()),
             unlock: Arc::new(RemoteUnlockManager::new()),
+            clipboard: HostClipboardManager::new(),
             indicator_cb: Mutex::new(None),
             loopback_http,
         }
@@ -252,10 +264,16 @@ impl RemoteDesktopHostManager {
         let ports = {
             let mut guard = self.sunshine.lock().await;
             let need_spawn = match guard.as_mut() {
-                Some(running) => match running.child.try_wait() {
-                    Ok(None) => false,
-                    _ => true,
-                },
+                Some(running) => {
+                    if running.managed_by_system_service {
+                        !system_service::is_service_running()
+                    } else {
+                        match running.child.as_mut().map(|c| c.try_wait()) {
+                            Some(Ok(None)) => false,
+                            _ => true,
+                        }
+                    }
+                }
                 None => true,
             };
             if need_spawn {
@@ -457,6 +475,7 @@ impl RemoteDesktopHostManager {
              notify_pre_releases = disabled\n\
              upnp = disabled\n\
              lan_encryption_mode = 1\n\
+             hevc_mode = 0\n\
              min_log_level = warning\n\
              sunshine_name = OpenBitFun\n\
              file_state = {state}\n\
@@ -478,40 +497,69 @@ impl RemoteDesktopHostManager {
         let user = "openbitfun".to_string();
         let pass = random_hex(16);
 
-        // Programmatically set ephemeral WebUI credentials (`sunshine <conf> --creds <user> <pass>`).
-        let mut creds_cmd = create_tokio_command(executable);
-        creds_cmd
-            .current_dir(work_dir)
-            .arg(&conf_path)
-            .arg("--creds")
-            .arg(&user)
-            .arg(&pass);
-        let creds_status = tokio::time::timeout(Duration::from_secs(15), creds_cmd.output())
+        // On Windows, when OpenBitFun's native SYSTEM service is running, launch Sunshine in
+        // the active console session as `NT AUTHORITY\SYSTEM` (matching official SunshineService)
+        // so it can capture and control lock screens and UAC prompts directly.
+        let mut child: Option<Child> = None;
+        let mut managed_by_system_service = false;
+        if cfg!(target_os = "windows") && system_service::is_service_running() {
+            match system_service::spawn_sunshine_via_service(
+                executable, work_dir, &conf_path, &user, &pass,
+            )
             .await
-            .map_err(|_| "timed out configuring Sunshine credentials".to_string())?
-            .map_err(|e| format!("failed to run Sunshine --creds: {e}"))?;
-        if !creds_status.status.success() {
-            let stderr = String::from_utf8_lossy(&creds_status.stderr);
-            return Err(format!("Sunshine --creds failed: {}", stderr.trim()));
+            {
+                Ok(pid) => {
+                    log::info!("Spawned Sunshine via Windows SYSTEM service (pid={pid})");
+                    managed_by_system_service = true;
+                }
+                Err(err) => {
+                    log::warn!(
+                        "Failed to spawn Sunshine via Windows SYSTEM service ({err}); falling back to user session"
+                    );
+                }
+            }
         }
 
-        // Launch managed Sunshine child process.
-        let mut run_cmd = create_tokio_command(executable);
-        run_cmd
-            .current_dir(work_dir)
-            .arg(&conf_path)
-            .kill_on_drop(true);
-        let mut child = run_cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn Sunshine host process: {e}"))?;
+        if !managed_by_system_service {
+            // Programmatically set ephemeral WebUI credentials (`sunshine <conf> --creds <user> <pass>`).
+            let mut creds_cmd = create_tokio_command(executable);
+            creds_cmd
+                .current_dir(work_dir)
+                .arg(&conf_path)
+                .arg("--creds")
+                .arg(&user)
+                .arg(&pass);
+            let creds_status = tokio::time::timeout(Duration::from_secs(15), creds_cmd.output())
+                .await
+                .map_err(|_| "timed out configuring Sunshine credentials".to_string())?
+                .map_err(|e| format!("failed to run Sunshine --creds: {e}"))?;
+            if !creds_status.status.success() {
+                let stderr = String::from_utf8_lossy(&creds_status.stderr);
+                return Err(format!("Sunshine --creds failed: {}", stderr.trim()));
+            }
+
+            // Launch managed Sunshine child process.
+            let mut run_cmd = create_tokio_command(executable);
+            run_cmd
+                .current_dir(work_dir)
+                .arg(&conf_path)
+                .kill_on_drop(true);
+            child = Some(
+                run_cmd
+                    .spawn()
+                    .map_err(|e| format!("failed to spawn Sunshine host process: {e}"))?,
+            );
+        }
 
         // Wait for Sunshine's local HTTPS WebUI to become ready.
         let ready_url = format!("https://127.0.0.1:{}/api/pin", ports.webui_https_tcp);
         let auth_hdr = basic_auth_header(&user, &pass);
         let mut ready = false;
         for _ in 0..40 {
-            if let Ok(Some(exit)) = child.try_wait() {
-                return Err(format!("Sunshine exited prematurely with status {exit}"));
+            if let Some(c) = child.as_mut() {
+                if let Ok(Some(exit)) = c.try_wait() {
+                    return Err(format!("Sunshine exited prematurely with status {exit}"));
+                }
             }
             if let Ok(resp) = self
                 .loopback_http
@@ -528,8 +576,13 @@ impl RemoteDesktopHostManager {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         if !ready {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            if managed_by_system_service {
+                let _ = system_service::stop_sunshine_via_service().await;
+            }
+            if let Some(mut c) = child.take() {
+                let _ = c.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), c.wait()).await;
+            }
             return Err(format!(
                 "Sunshine did not become ready on 127.0.0.1:{}",
                 ports.webui_https_tcp
@@ -537,9 +590,10 @@ impl RemoteDesktopHostManager {
         }
 
         log::info!(
-            "Sunshine host ready: base_port={}, webui_port={}",
+            "Sunshine host ready: base_port={}, webui_port={}, system_service={}",
             ports.base,
-            ports.webui_https_tcp
+            ports.webui_https_tcp,
+            managed_by_system_service
         );
 
         Ok(ManagedSunshine {
@@ -547,6 +601,7 @@ impl RemoteDesktopHostManager {
             user,
             pass,
             child,
+            managed_by_system_service,
             tunnel: None,
             host_viewer_tunnel: None,
             _state_dir: state_dir,
@@ -604,6 +659,35 @@ impl RemoteDesktopHostManager {
                     } else {
                         "already_unlocked".to_string()
                     }),
+                    ..Default::default()
+                })
+            }
+            RemoteDesktopControlAction::GetClipboard { since_seq } => {
+                match self.clipboard.read_if_changed(since_seq).await {
+                    Ok(poll) => Ok(RemoteDesktopControlResponse {
+                        ok: true,
+                        clipboard_text: poll.text,
+                        clipboard_seq: Some(poll.seq),
+                        clipboard_changed: poll.changed,
+                        ..Default::default()
+                    }),
+                    Err(err) => {
+                        log::debug!("Host clipboard read skipped: {err}");
+                        Ok(RemoteDesktopControlResponse {
+                            ok: false,
+                            clipboard_changed: false,
+                            notice: Some(err),
+                            ..Default::default()
+                        })
+                    }
+                }
+            }
+            RemoteDesktopControlAction::SetClipboard { text } => {
+                let seq = self.clipboard.write_from_controller(text).await?;
+                Ok(RemoteDesktopControlResponse {
+                    ok: true,
+                    clipboard_seq: Some(seq),
+                    clipboard_changed: false,
                     ..Default::default()
                 })
             }

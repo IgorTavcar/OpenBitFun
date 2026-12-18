@@ -1,8 +1,7 @@
 //! macOS lock-screen detection, in-process OpenDirectory password verification,
-//! Screen Sharing setup check, and loopback ARD Type-30 automatic unlock.
+//! and native `LaunchDaemon` + `LaunchAgent` (`LoginWindow` + `Aqua`) automatic unlock.
 
 use std::ffi::c_void;
-use std::net::{Ipv4Addr, SocketAddr};
 use std::ptr;
 use std::time::Duration;
 
@@ -11,20 +10,13 @@ use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::error::CFErrorRef;
 use core_foundation::string::{CFString, CFStringRef};
-use openbitfun_services_core::process_manager::create_tokio_command;
 
-use super::rfb_ard;
+use crate::system_service;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
 }
-
-// ---------------------------------------------------------------------------
-// macOS OpenDirectory (`OpenDirectory.framework` / CFOpenDirectory) FFI for
-// in-process login password verification (never passes passwords via argv,
-// and avoids `/etc/pam.d/checkpw` `use_first_pass` conversation quirks).
-// ---------------------------------------------------------------------------
 
 const OD_NODE_TYPE_LOCAL_NODES: u32 = 0x2200;
 const OD_NODE_TYPE_AUTHENTICATION: u32 = 0x2201;
@@ -81,7 +73,7 @@ pub(super) fn current_username() -> String {
 }
 
 /// Returns `true` when macOS reports the current GUI session screen is locked or at LoginWindow.
-pub(super) fn is_screen_locked() -> bool {
+pub(crate) fn is_screen_locked() -> bool {
     unsafe {
         let raw = CGSessionCopyCurrentDictionary();
         if raw.is_null() {
@@ -177,108 +169,50 @@ pub(super) fn verify_local_password(username: &str, password: &str) -> Result<()
     }
 }
 
-/// Returns `true` when macOS Screen Sharing (`screensharingd`) is listening on `127.0.0.1:5900`.
+/// Returns `true` when the macOS `LaunchDaemon` (`com.openbitfun.remote-desktop`) is running.
 pub(super) fn is_helper_ready() -> bool {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 5900));
-    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+    system_service::is_service_running()
 }
 
 pub(super) fn setup_reason() -> Option<String> {
     if is_helper_ready() {
         None
     } else {
-        Some("unlock_macos_screen_sharing_required".to_string())
+        Some("unlock_macos_service_required".to_string())
     }
 }
 
-/// Ensures macOS Screen Sharing is listening on `127.0.0.1:5900`. If not yet enabled,
-/// requests one standard macOS administrator authorization to enable Apple Screen Sharing.
-pub(super) async fn ensure_helper_ready(_username: &str) -> Result<(), String> {
-    if is_helper_ready() {
-        return Ok(());
-    }
-
-    // Standard Apple launchd enablement of built-in com.apple.screensharing via macOS admin dialog.
-    let shell_cmd = "launchctl enable system/com.apple.screensharing >/dev/null 2>&1 || true; \
-        launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist >/dev/null 2>&1 \
-        || launchctl load -w /System/Library/LaunchDaemons/com.apple.screensharing.plist >/dev/null 2>&1";
-    let script = format!(
-        "do shell script \"{}\" with administrator privileges",
-        shell_cmd.replace('\\', "\\\\").replace('"', "\\\"")
-    );
-
-    let mut cmd = create_tokio_command("/usr/bin/osascript");
-    cmd.arg("-e").arg(script);
-    let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
-        .await
-        .map_err(|_| {
-            "unlock_macos_screen_sharing_required: timed out waiting for macOS Screen Sharing authorization"
-                .to_string()
-        })?
-        .map_err(|e| format!("unlock_macos_screen_sharing_required: {e}"))?;
-
-    if !output.status.success() {
-        // Open macOS Sharing settings so the user can toggle Screen Sharing manually if preferred.
-        let mut open_cmd = create_tokio_command("/usr/bin/open");
-        open_cmd.arg("x-apple.systempreferences:com.apple.Sharing-Settings.extension");
-        let _ = open_cmd.spawn();
-        return Err(
-            "unlock_macos_screen_sharing_required: enable macOS Screen Sharing (System Settings -> General -> Sharing -> Screen Sharing) to unlock this Mac remotely"
-                .to_string(),
-        );
-    }
-
-    for _ in 0..15 {
-        if is_helper_ready() {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-
-    let mut open_cmd = create_tokio_command("/usr/bin/open");
-    open_cmd.arg("x-apple.systempreferences:com.apple.Sharing-Settings.extension");
-    let _ = open_cmd.spawn();
-    Err(
-        "unlock_macos_screen_sharing_required: enable macOS Screen Sharing (System Settings -> General -> Sharing -> Screen Sharing) to unlock this Mac remotely"
-            .to_string(),
-    )
+/// Installs and starts OpenBitFun's native macOS `LaunchDaemon` + `LaunchAgent` (`LoginWindow` &
+/// `Aqua`) via one standard macOS administrator authorization prompt.
+pub(super) async fn ensure_helper_ready(username: &str) -> Result<(), String> {
+    system_service::ensure_service_installed(username).await
 }
 
-/// Wakes the display and unlocks macOS LoginWindow via loopback Apple Remote Desktop (Type 30).
+/// Requests the native macOS `LaunchDaemon` + `LoginWindow`/`Aqua` `LaunchAgent` to unlock the
+/// locked Mac with strict bounded timeout (never hangs in "Connecting").
 pub(super) async fn unlock_screen(username: &str, password: &str) -> Result<(), String> {
     if !is_screen_locked() {
         return Ok(());
     }
     if !is_helper_ready() {
         return Err(
-            "unlock_macos_screen_sharing_required: macOS Screen Sharing is not enabled on this Mac"
+            "unlock_macos_service_required: OpenBitFun macOS system service is not running; re-enable Allow unlocking this device in Settings"
                 .to_string(),
         );
     }
 
-    // Wake display and LoginWindow before delivering credentials.
-    let mut wake = create_tokio_command("/usr/bin/caffeinate");
-    wake.args(["-u", "-t", "5"]);
-    let _ = wake.spawn();
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    system_service::unlock_via_service(username, password).await?;
 
-    for attempt in 0..2 {
-        rfb_ard::unlock_via_loopback_ard(username, password).await?;
-        for _ in 0..25 {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            if !is_screen_locked() {
-                log::info!("macOS remote unlock succeeded on attempt {}", attempt + 1);
-                return Ok(());
-            }
+    for _ in 0..20 {
+        if !is_screen_locked() {
+            log::info!("macOS remote unlock succeeded via system LaunchDaemon/LaunchAgent");
+            return Ok(());
         }
-        if attempt == 0 {
-            log::warn!("macOS screen still locked after first unlock attempt; retrying once");
-            tokio::time::sleep(Duration::from_millis(400)).await;
-        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
     Err(
-        "unlock_still_locked: macOS did not unlock after submitting the saved device password; verify the password in Settings"
+        "unlock_still_locked: macOS did not unlock after submitting the saved password; check Accessibility permission for openbitfun-rd-service and verify your password in Settings"
             .to_string(),
     )
 }
@@ -290,7 +224,6 @@ mod tests {
     #[test]
     fn resolves_current_username_and_queries_lock_state() {
         assert!(!current_username().is_empty());
-        // Should execute CoreGraphics session probe cleanly without crashing.
         let _locked = is_screen_locked();
     }
 

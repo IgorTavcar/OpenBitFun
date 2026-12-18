@@ -19,7 +19,10 @@ import {
   lockRemoteDesktopMouse,
   openRemoteDesktop,
   openRemoteDesktopKeyboard,
+  remoteDesktopBitrateKbps,
+  remoteDesktopClipboardSync,
   remoteDesktopError,
+  remoteDesktopFps,
   remoteDesktopHostAllowUnlock,
   remoteDesktopHostScreenLocked,
   remoteDesktopHostSessions,
@@ -35,11 +38,16 @@ import {
   remoteDesktopUnlocking,
   remoteDesktopViewerUrl,
   sendRemoteDesktopShortcut,
+  setRemoteDesktopBitrateKbps,
+  setRemoteDesktopFps,
   setRemoteDesktopMouseMode,
   setRemoteDesktopResolution,
   setRemoteDesktopTouchMode,
+  toggleRemoteDesktopClipboardSync,
   toggleRemoteDesktopStats,
   unlockRemoteDesktop,
+  type RemoteDesktopBitrateKbps,
+  type RemoteDesktopFps,
   type RemoteDesktopMouseMode,
   type RemoteDesktopResolution,
   type RemoteDesktopRouteTier,
@@ -110,6 +118,14 @@ function resolutionMenuLabel(res: RemoteDesktopResolution): string {
     case "4k":
       return "4K (3840×2160)";
   }
+}
+
+function bitrateShortLabel(kbps: RemoteDesktopBitrateKbps): string {
+  return `${Math.round(kbps / 1000)}M`;
+}
+
+function bitrateMenuLabel(kbps: RemoteDesktopBitrateKbps): string {
+  return `${Math.round(kbps / 1000)} Mbps`;
 }
 
 function mouseModeLabel(mode: RemoteDesktopMouseMode): string {
@@ -285,6 +301,16 @@ export function buildMoonlightThemeScript(
     : "";
 
   return `(function () {
+    try {
+      var rawSettings = window.localStorage && window.localStorage.getItem("mlSettings");
+      if (rawSettings) {
+        var parsed = JSON.parse(rawSettings);
+        if (parsed && parsed.videoCodec === "h264") {
+          delete parsed.videoCodec;
+          window.localStorage.setItem("mlSettings", JSON.stringify(parsed));
+        }
+      }
+    } catch (_e) {}
     var css = ${JSON.stringify(css)};
     function applyStyle() {
       var target = document.head || document.documentElement;
@@ -305,7 +331,7 @@ export function buildMoonlightThemeScript(
   })();`;
 }
 
-function buildStreamReloadScript(prefs: RemoteDesktopStreamPreferences): string {
+export function buildStreamReloadScript(prefs: RemoteDesktopStreamPreferences): string {
   return `(async function () {
     try {
       var url = new URL(window.location.href);
@@ -322,20 +348,46 @@ function buildStreamReloadScript(prefs: RemoteDesktopStreamPreferences): string 
         url.searchParams.delete("videoSizeCustom.width");
         url.searchParams.delete("videoSizeCustom.height");
       }
-      url.searchParams.delete("fps");
-      url.searchParams.delete("bitrate");
+      url.searchParams.set("fps", String(${prefs.fps}));
+      url.searchParams.set("bitrate", String(${prefs.bitrateKbps}));
       url.searchParams.set("dataTransport", ${JSON.stringify(prefs.dataTransport ?? "auto")});
       url.searchParams.set("language", ${JSON.stringify(prefs.language)});
+
+      // Coalesce rapid resolution / FPS / bitrate picks so two reloads never race each other.
+      window.__obfPendingReloadUrl = url.toString();
+      if (window.__obfStreamReloading) return;
+      window.__obfStreamReloading = true;
+
       var app = window.app;
       var stream = app && typeof app.getStream === "function" ? app.getStream() : null;
       if (stream && typeof stream.stop === "function") {
         await Promise.race([
           stream.stop().catch(function () {}),
+          new Promise(function (resolve) { window.setTimeout(resolve, 1200); }),
+        ]);
+      }
+
+      // Explicitly cancel the active Sunshine session so the reload triggers a fresh /launch
+      // with the updated resolution / FPS / bitrate instead of stalling on /resume.
+      var hostIdRaw = url.searchParams.get("hostId");
+      var hostId = hostIdRaw !== null ? Number(hostIdRaw) : NaN;
+      if (Number.isFinite(hostId)) {
+        await Promise.race([
+          fetch("/api/host/cancel", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ host_id: hostId }),
+          }).catch(function () {}),
           new Promise(function (resolve) { window.setTimeout(resolve, 1500); }),
         ]);
       }
-      window.location.replace(url.toString());
-    } catch (_e) {}
+
+      await new Promise(function (resolve) { window.setTimeout(resolve, 250); });
+      window.location.replace(window.__obfPendingReloadUrl || url.toString());
+    } catch (_e) {
+      window.__obfStreamReloading = false;
+    }
   })();`;
 }
 
@@ -441,6 +493,8 @@ function buildShortcutScript(shortcut: RemoteDesktopShortcutId): string {
 }
 
 const RESOLUTIONS: readonly RemoteDesktopResolution[] = ["window", "720p", "1080p", "1440p", "4k"];
+const FPS_OPTIONS: readonly RemoteDesktopFps[] = [30, 60, 120];
+const BITRATE_OPTIONS: readonly RemoteDesktopBitrateKbps[] = [2000, 4000, 8000, 15000, 30000];
 const MOUSE_MODES: readonly RemoteDesktopMouseMode[] = ["follow", "relative", "localCursor"];
 const TOUCH_MODES: readonly RemoteDesktopTouchMode[] = ["pointAndDrag", "mouseRelative", "touch", "localCursor"];
 
@@ -547,7 +601,14 @@ export function RemoteDesktopSurface(props: {
     if (t) void openRemoteDesktop(t.deviceId, t.deviceName, { forceReconnect: true });
   };
 
-  const displayTriggerLabel = () => resolutionShortLabel(remoteDesktopResolution());
+  const displayTriggerLabel = () => {
+    const res = resolutionShortLabel(remoteDesktopResolution());
+    const fps = remoteDesktopFps();
+    if (isMobileSurface()) {
+      return `${res} · ${fps}`;
+    }
+    return `${res} · ${fps}fps · ${bitrateShortLabel(remoteDesktopBitrateKbps())}`;
+  };
 
   const displayNativeMenuItems = (): MenuItem[] => [
     { label: tr("remoteDesktop.resolution"), disabled: true },
@@ -555,6 +616,20 @@ export function RemoteDesktopSurface(props: {
       label: resolutionMenuLabel(res),
       checked: remoteDesktopResolution() === res,
       onSelect: () => setRemoteDesktopResolution(res),
+    })),
+    { type: "separator" },
+    { label: tr("remoteDesktop.fps"), disabled: true },
+    ...FPS_OPTIONS.map(fps => ({
+      label: `${fps} fps`,
+      checked: remoteDesktopFps() === fps,
+      onSelect: () => setRemoteDesktopFps(fps),
+    })),
+    { type: "separator" },
+    { label: tr("remoteDesktop.bitrate"), disabled: true },
+    ...BITRATE_OPTIONS.map(kbps => ({
+      label: bitrateMenuLabel(kbps),
+      checked: remoteDesktopBitrateKbps() === kbps,
+      onSelect: () => setRemoteDesktopBitrateKbps(kbps),
     })),
   ];
 
@@ -570,6 +645,28 @@ export function RemoteDesktopSurface(props: {
         setRemoteDesktopResolution(res);
       },
     })),
+    { id: "rd-hdr-fps", label: tr("remoteDesktop.fps"), header: true, separator: true },
+    ...FPS_OPTIONS.map(fps => ({
+      id: `rd-fps-${fps}`,
+      label: `${fps} fps`,
+      icon: remoteDesktopFps() === fps ? ("check" as const) : undefined,
+      active: remoteDesktopFps() === fps,
+      onSelect: () => {
+        displayMenuOpen.set(false);
+        setRemoteDesktopFps(fps);
+      },
+    })),
+    { id: "rd-hdr-bitrate", label: tr("remoteDesktop.bitrate"), header: true, separator: true },
+    ...BITRATE_OPTIONS.map(kbps => ({
+      id: `rd-bitrate-${kbps}`,
+      label: bitrateMenuLabel(kbps),
+      icon: remoteDesktopBitrateKbps() === kbps ? ("check" as const) : undefined,
+      active: remoteDesktopBitrateKbps() === kbps,
+      onSelect: () => {
+        displayMenuOpen.set(false);
+        setRemoteDesktopBitrateKbps(kbps);
+      },
+    })),
   ];
 
   const controlsNativeMenuItems = (): MenuItem[] => [
@@ -583,6 +680,11 @@ export function RemoteDesktopSurface(props: {
     {
       label: tr("remoteDesktop.lockMouse"),
       onSelect: () => lockRemoteDesktopMouse(),
+    },
+    {
+      label: tr("remoteDesktop.clipboardSync"),
+      checked: remoteDesktopClipboardSync(),
+      onSelect: () => toggleRemoteDesktopClipboardSync(),
     },
     {
       label: tr("remoteDesktop.showStats"),
@@ -689,6 +791,16 @@ export function RemoteDesktopSurface(props: {
     }
 
     items.push(
+      {
+        id: "rd-clipboard-sync",
+        label: tr("remoteDesktop.clipboardSync"),
+        icon: remoteDesktopClipboardSync() ? "check" : undefined,
+        active: remoteDesktopClipboardSync(),
+        onSelect: () => {
+          controlsMenuOpen.set(false);
+          toggleRemoteDesktopClipboardSync();
+        },
+      },
       {
         id: "rd-show-stats",
         label: tr("remoteDesktop.showStats"),

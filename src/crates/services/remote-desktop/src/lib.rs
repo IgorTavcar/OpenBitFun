@@ -11,9 +11,13 @@ pub mod ports;
 pub mod tunnel;
 
 #[cfg(feature = "host")]
+pub mod clipboard;
+#[cfg(feature = "host")]
 pub mod sunshine_host;
 #[cfg(feature = "host")]
 pub use sunshine_host as host;
+#[cfg(feature = "host")]
+pub mod system_service;
 #[cfg(feature = "host")]
 pub mod unlock;
 

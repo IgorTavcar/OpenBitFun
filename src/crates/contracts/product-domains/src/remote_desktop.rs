@@ -18,8 +18,8 @@ pub const REMOTE_DESKTOP_HOST_INDICATOR_EVENT: &str = "remote-desktop://host-ind
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum RemoteDesktopCodec {
-    #[default]
     H264,
+    #[default]
     Hevc,
     Av1,
 }
@@ -111,6 +111,10 @@ pub struct RemoteDesktopCapabilitiesRequest {
     pub include_displays: bool,
 }
 
+fn default_bitrate_kbps() -> u32 {
+    4000
+}
+
 /// Session configuration sent by the viewer when opening a session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -119,6 +123,8 @@ pub struct RemoteDesktopSessionConfig {
     pub max_width: u32,
     pub max_height: u32,
     pub target_fps: u32,
+    #[serde(default = "default_bitrate_kbps")]
+    pub bitrate_kbps: u32,
     pub codec: RemoteDesktopCodec,
     pub chroma_444: bool,
     pub enable_audio: bool,
@@ -136,8 +142,9 @@ impl Default for RemoteDesktopSessionConfig {
             display_id: None,
             max_width: 1920,
             max_height: 1080,
-            target_fps: 60,
-            codec: RemoteDesktopCodec::H264,
+            target_fps: 30,
+            bitrate_kbps: default_bitrate_kbps(),
+            codec: RemoteDesktopCodec::Hevc,
             chroma_444: false,
             enable_audio: true,
             enable_clipboard: true,
@@ -205,6 +212,13 @@ pub enum RemoteDesktopControlAction {
     /// Unlocks the controlled host using its locally stored device password (only when the
     /// host has opted in to "Allow unlocking this device").
     Unlock,
+    /// Reads the controlled host's OS clipboard text if its change sequence is newer than `since_seq`.
+    GetClipboard {
+        #[serde(default, rename = "sinceSeq")]
+        since_seq: u64,
+    },
+    /// Writes UTF-8 text from the controller onto the controlled host's OS clipboard.
+    SetClipboard { text: String },
 }
 
 /// Request for `remote_desktop_control`.
@@ -224,6 +238,9 @@ pub struct RemoteDesktopControlResponse {
     pub displays: Option<Vec<RemoteDesktopDisplayInfo>>,
     pub stats: Option<RemoteDesktopStats>,
     pub notice: Option<String>,
+    pub clipboard_text: Option<String>,
+    pub clipboard_seq: Option<u64>,
+    pub clipboard_changed: bool,
 }
 
 /// Request for `remote_desktop_close`.
@@ -386,13 +403,23 @@ mod tests {
     #[test]
     fn open_request_deserializes_tolerantly_with_defaults() {
         let parsed: RemoteDesktopOpenRequest = serde_json::from_str("{}").unwrap();
-        assert_eq!(parsed.config.target_fps, 60);
-        assert_eq!(parsed.config.codec, RemoteDesktopCodec::H264);
+        assert_eq!(parsed.config.max_width, 1920);
+        assert_eq!(parsed.config.max_height, 1080);
+        assert_eq!(parsed.config.target_fps, 30);
+        assert_eq!(parsed.config.bitrate_kbps, 4000);
+        assert_eq!(parsed.config.codec, RemoteDesktopCodec::Hevc);
         assert_eq!(
             parsed.config.transport_mode,
             RemoteDesktopTransportMode::SunshineMoonlight
         );
         assert!(parsed.config.enable_clipboard);
+
+        // Legacy 2.0 payloads without bitrateKbps still deserialize cleanly with default 4000 kbps.
+        let legacy: RemoteDesktopSessionConfig =
+            serde_json::from_str(r#"{"targetFps":60,"codec":"h264"}"#).unwrap();
+        assert_eq!(legacy.target_fps, 60);
+        assert_eq!(legacy.bitrate_kbps, 4000);
+        assert_eq!(legacy.codec, RemoteDesktopCodec::H264);
     }
 
     #[test]
@@ -423,6 +450,26 @@ mod tests {
         let unlock_json = serde_json::to_string(&unlock_req).unwrap();
         let unlock_back: RemoteDesktopControlRequest = serde_json::from_str(&unlock_json).unwrap();
         assert_eq!(unlock_back, unlock_req);
+
+        let get_clip = RemoteDesktopControlRequest {
+            session_id: "rd-1".to_string(),
+            control: RemoteDesktopControlAction::GetClipboard { since_seq: 42 },
+        };
+        let get_clip_json = serde_json::to_string(&get_clip).unwrap();
+        let get_clip_back: RemoteDesktopControlRequest =
+            serde_json::from_str(&get_clip_json).unwrap();
+        assert_eq!(get_clip_back, get_clip);
+
+        let set_clip = RemoteDesktopControlRequest {
+            session_id: "rd-1".to_string(),
+            control: RemoteDesktopControlAction::SetClipboard {
+                text: "hello 中文".to_string(),
+            },
+        };
+        let set_clip_json = serde_json::to_string(&set_clip).unwrap();
+        let set_clip_back: RemoteDesktopControlRequest =
+            serde_json::from_str(&set_clip_json).unwrap();
+        assert_eq!(set_clip_back, set_clip);
     }
 
     #[test]
