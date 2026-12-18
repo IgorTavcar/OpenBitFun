@@ -6,7 +6,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
-  realpathSync, renameSync, rmSync, writeFileSync,
+  realpathSync, renameSync, rmSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -18,10 +18,10 @@ const version = NSH_VERSION.slice(1);
 const patches = path.join(root, 'patches', `nsh-${version}`);
 const cache = path.join(root, 'target', 'nsh-runtime', version);
 const checksum = {
-  base: 'd5e582977347326a1ef67b09d8311a6fe4473e10c4163370d74d6add97eb5867',
-  macos: 'c9b1b33e28ab9c890b037bb5c22523b97db14ae32401e34f2917a610847cb1a5',
-  windows: 'aa9c034ca5fdfe3f6316ee28d6ccb55c71decd9761be2630b4ca78aba1452420',
-  linux: 'fc0685b642b834bca957727c199a140ec4c5a13d0bc18e804f039554ae353ba4',
+  base: '265ec0e2f37cf71719f59a79d64e295cdf4e4adfbb34c2911d938d3713ee2059',
+  macos: 'f2e187e48d44cab9f73ca41b2f68c8f531d268358be4c1ccd54adc73a6d12fe0',
+  windows: '284c5b95833ae3dc81a8bd19579da5c2649fe59919dad9bd1fdc3e84cf9efe8f',
+  linux: 'f5eee2b4d013b1859e8ba19232bda05c1e4c22b3f7b91b622d1830ffd5a3aa8a',
 };
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -298,16 +298,8 @@ async function installedComponentAsync(component, env, { signal } = {}) {
   return dir;
 }
 
-// NSH 0.10.0 realm.js installs the shim on the same Crypto object on HTTP LAN
-// pages. Resolve the browser method before installation to avoid self-recursion.
-// Apply the same fix to the source and the prebuilt copy used by nsh package.
-function patchWebUuid(file) {
-  const source = readFileSync(file, 'utf8');
-  const lookup = 'randomUUID: () => nativeCrypto.randomUUID ? nativeCrypto.randomUUID() : randomUUID(),';
-  if (!source.includes(lookup)) throw new Error(`Recheck the NSH LAN UUID workaround in ${file}`);
-  writeFileSync(file, source.replace(lookup, 'randomUUID: nativeCrypto.randomUUID?.bind(nativeCrypto) ?? randomUUID,'));
-}
-
+// Upstream NSH 0.10.1 includes the HTTP LAN `crypto.randomUUID` fix (#6483);
+// only `web.patch` (native input duplicate text run guard) remains staged.
 function stageWebRuntime(source, env, development) {
   const patch = path.join(patches, 'web.patch');
   const wasmFile = development ? 'nsh-dev.wasm' : 'nsh-browser.wasm';
@@ -316,8 +308,6 @@ function stageWebRuntime(source, env, development) {
     const web = path.join(stage, 'web');
     cpSync(source, web, { recursive: true });
     applyPatch(web, patch);
-    patchWebUuid(path.join(web, 'browser', 'standard.js'));
-    patchWebUuid(path.join(web, 'browser', 'bootstrap.js'));
   });
   return { ...env, NSH_RUNTIME: runtime };
 }
@@ -332,7 +322,7 @@ export async function webRuntimeEnvAsync(env = process.env, development = false,
   return stageWebRuntime(source, env, development);
 }
 
-// Upstream NSH 0.10.0 covers all previous iOS and Android patches.
+// Upstream NSH 0.10.1 covers all previous iOS and Android patches.
 export function iosRuntimeEnv(env = process.env) {
   return { ...env };
 }

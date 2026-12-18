@@ -38,6 +38,6 @@ export { SelectDropdown, type SelectDropdownOption, type SelectDropdownProps, ty
 export { ModalBody, ModalDialog, ModalFooter, ModalHeader, type ModalBodyProps, type ModalDialogProps, type ModalFooterProps, type ModalHeaderProps, type ModalSize } from "./modalDialog";
 export { SearchInput, TextField, type SearchInputProps, type TextFieldProps } from "./nativeFields";
 export { IconCircleButton, type IconCircleButtonProps, type IconCircleVariant } from "./iconCircleButton";
-export { TooltipBubble, type TooltipBubbleProps } from "./tooltipBubble";
+export { resolveTooltipElement, TooltipBubble, type TooltipBubbleProps } from "./tooltipBubble";
 export { InlineConfirmBar, InlineDeleteConfirm, type InlineConfirmBarProps, type InlineDeleteConfirmProps } from "./inlineConfirmation";
 export { UnderlineTabs, type UnderlineTabsProps } from "./underlineTabs";

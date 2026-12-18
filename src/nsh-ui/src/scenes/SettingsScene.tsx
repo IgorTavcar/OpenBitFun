@@ -4080,7 +4080,7 @@ function AcpSection() {
                       onPress={() => void downloadAcpAdapter(client().id)} />
                   </If>
                   <View
-                    tooltip={tr("settings.acp.permissions")}
+                    tooltip={resolveTooltip(tr("settings.acp.permissions"))}
                     style={{
                       width: settingsCompact() ? undefined : textSize(176),
                       flexGrow: settingsCompact() ? 1 : 0,
@@ -4396,7 +4396,7 @@ function ActivityCalendar(props: { activity: UsageActivityView }) {
       </View>
       <UsageCalendar compact activity={props.activity} label="usage-activity-heatmap" onHoverDay={day.set} />
       <View style={{ ...configInlineRowStyle, flexWrap: "wrap", justifyContent: "space-between", gap: space.sm }}>
-        <Text tooltip={props.activity.timeZone ? tr("settings.usage.activityPeriod", { zone: props.activity.timeZone }) : undefined}
+        <Text tooltip={resolveTooltip(props.activity.timeZone ? tr("settings.usage.activityPeriod", { zone: props.activity.timeZone }) : undefined)}
           style={textStyle("caption", { color: day() ? palette().text : palette().textSecondary, tabular: true })}>
           {day() ? tr("settings.usage.dayTokens", { date: day()!.key, tokens: formatCount(day()!.tokens) }) : span()}
         </Text>

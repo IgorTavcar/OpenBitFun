@@ -6,6 +6,7 @@ import { Button } from "./controls";
 import { MOTION_DURATION } from "./motion";
 import { KeyHint } from "./selection";
 import { overlayFrameStyle } from "./surfaces";
+import { resolveTooltipElement } from "./tooltipBubble";
 
 type Action = { id: string; label: string; icon?: GlyphArtwork; disabled?: boolean; shortcut?: string };
 export type MenuEntry =
@@ -27,7 +28,7 @@ function PopupRow(props: RowProps & { role: "menuitem" | "option" }) {
   return <View role={props.role} ref={node => { if (typeof props.ref === "function") props.ref(node); }}
     testID={props.testID} accessibilityLabel={props.label} accessibilityHint={props.accessibilityHint}
     accessibilityState={{ disabled: Boolean(props.disabled), selected: props.selected }} disabled={props.disabled}
-    focusable={props.focusable} tooltip={props.tooltip} onLayout={props.onLayout} onMouseEnter={props.onMouseEnter} onPress={props.onPress}
+    focusable={props.focusable} tooltip={resolveTooltipElement(props.tooltip)} onLayout={props.onLayout} onMouseEnter={props.onMouseEnter} onPress={props.onPress}
     style={[{ flexDirection: "row", alignItems: "center", minWidth: 0,
       minHeight: props.compact ? space(12) : menuSize("itemHeight"),
       paddingHorizontal: menuSize("itemPaddingInline"), paddingVertical: space(1),

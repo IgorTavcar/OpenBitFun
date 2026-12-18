@@ -319,6 +319,7 @@ import {
   TooltipBubble,
   dismissAllTooltips,
   focusRingStyle,
+  resolveTooltip,
   type ControlSurface,
 } from "./src/ui/primitives";
 import { SidebarCapsule, UpdateAction, UpdateProgress } from "./src/ui/UpdateCapsule";
@@ -3266,7 +3267,7 @@ function PhoneTopBar() {
           <If when={isTab()}>
             <NativeButton
               accessibilityLabel="phone-account"
-              tooltip={tr("nav.settings")}
+              tooltip={resolveTooltip(tr("nav.settings"))}
               onPress={() => navigateScene("settings")}
               hoverStyle={{ backgroundColor: palette().panelHover }}
               activeStyle={tactileActiveStyle(0.96)}
