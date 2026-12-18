@@ -2,6 +2,9 @@ import { newId } from './id';
 import { convertToExcalidrawElements } from '@excalidraw/excalidraw';
 import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types';
 import type { AssistBoardEdit, AssistBoardNewNote, AssistBoardNote } from './types';
+import { normalizeLineBreaks } from './textWidths';
+
+type ElementSkeleton = NonNullable<Parameters<typeof convertToExcalidrawElements>[0]>[number];
 
 export const NEW_NOTE_SIZE = { width: 200, height: 136 } as const;
 const COLUMN_GAP = 48;
@@ -105,7 +108,7 @@ export function planLayout(input: {
   });
   const notes = input.newNotes.map(note => {
     const id = ids.get(note.ref)!;
-    return { id, ref: note.ref, text: note.text, ...(note.group ? { group: note.group } : {}), ...positions.get(id)!, ...NEW_NOTE_SIZE };
+    return { id, ref: note.ref, text: normalizeLineBreaks(note.text), ...(note.group ? { group: note.group } : {}), ...positions.get(id)!, ...NEW_NOTE_SIZE };
   });
   return { patches, notes, area };
 }
@@ -132,8 +135,8 @@ export function arrowElements(arrows: readonly PlannedArrow[], rectOf: (id: stri
     const converted = convertToExcalidrawElements([{
       type: 'arrow', x: start.x, y: start.y, width: end.x - start.x, height: end.y - start.y,
       points: [[0, 0], [end.x - start.x, end.y - start.y]], endArrowhead: 'arrow',
-      ...(arrow.label ? { label: { text: arrow.label } } : {}),
-    } as NonNullable<Parameters<typeof convertToExcalidrawElements>[0]>[number]], { regenerateIds: true });
+      ...(arrow.label ? { label: { text: normalizeLineBreaks(arrow.label) } } : {}),
+    } as ElementSkeleton], { regenerateIds: true });
     return converted.map(element => element.type === 'arrow' ? {
       ...element,
       startBinding: { elementId: arrow.from, focus: 0, gap: 4 },
@@ -144,11 +147,24 @@ export function arrowElements(arrows: readonly PlannedArrow[], rectOf: (id: stri
 
 const mermaidDrawingTypes = new Set(['freedraw', 'text', 'line', 'arrow', 'rectangle', 'ellipse', 'diamond', 'frame', 'iframe', 'embeddable', 'magicframe']);
 
+// Mermaid has already spaced the nodes and edges for the breaks. Its adapter
+// can still return literal tags in the labels passed to Excalidraw.
+export function convertMermaidElements(source: string, elements: ElementSkeleton[]) {
+  // The adapter also decodes entities. Leave diagrams with only escaped tags alone.
+  if (/<br\b/i.test(source)) {
+    for (const el of elements) {
+      if (el.type === 'text') el.text = normalizeLineBreaks(el.text);
+      if ('label' in el && el.label) el.label.text = normalizeLineBreaks(el.label.text);
+    }
+  }
+  return convertToExcalidrawElements(elements, { regenerateIds: true });
+}
+
 /** Convert Mermaid source into board drawings, placed at `at`. Unsupported pieces are dropped. */
 export async function mermaidElements(source: string, at: { x: number; y: number }): Promise<ExcalidrawElement[]> {
   const { parseMermaidToExcalidraw } = await import('@excalidraw/mermaid-to-excalidraw');
   const { elements } = await parseMermaidToExcalidraw(source, { themeVariables: { fontSize: '16px' } });
-  const converted = convertToExcalidrawElements(elements, { regenerateIds: true })
+  const converted = convertMermaidElements(source, elements)
     .filter(element => mermaidDrawingTypes.has(element.type));
   const box = boundsOf(converted);
   if (!box) return [];

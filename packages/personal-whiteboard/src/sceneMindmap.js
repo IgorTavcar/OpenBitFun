@@ -1,5 +1,6 @@
 // Use Mermaid's own indentation and node-shape parser, then lay its tree out as editable objects.
 import mermaid from 'mermaid';
+import { minimumLabelBox, normalizeLineBreaks } from './textWidths';
 
 export async function mindmapSkeletons(source, colors) {
   mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });
@@ -10,16 +11,20 @@ export async function mindmapSkeletons(source, colors) {
   measure.font = '20px sans-serif';
   const dimensions = new Map();
   function measureTree(node) {
-    const label = node.descr.replace(/<br\s*\/?\s*>/gi, '\n');
+    const label = normalizeLineBreaks(node.descr);
     const lines = label.split('\n');
-    const width = Math.max(120, ...lines.map((line) => measure.measureText(line).width + 60));
-    const height = Math.max(72, lines.length * 28 + 32);
+    const type = node.type === 3 ? 'ellipse' : 'rectangle';
+    const textWidth = Math.max(...lines.map((line) => measure.measureText(line).width));
+    const textHeight = lines.length * 28;
+    const min = minimumLabelBox(type, textWidth, textHeight);
+    const width = Math.max(120, textWidth + 60, min.width);
+    const height = Math.max(72, textHeight + 32, min.height);
     const children = node.children.map(measureTree);
     const span = Math.max(
       height,
       children.reduce((total, child) => total + child.span + 24, -24),
     );
-    const rect = { label, width, height, span };
+    const rect = { type, label, width, height, span };
     dimensions.set(node, rect);
     return rect;
   }
@@ -27,10 +32,10 @@ export async function mindmapSkeletons(source, colors) {
   const elements = [],
     arrows = [];
   function place(node, centerX, centerY, side, color) {
-    const { label, width, height } = dimensions.get(node),
+    const { type, label, width, height } = dimensions.get(node),
       tempId = 'mindmap-' + node.id;
     elements.push({
-      type: node.type === 3 ? 'ellipse' : 'rectangle',
+      type,
       tempId,
       x: centerX - width / 2,
       y: centerY - height / 2,
