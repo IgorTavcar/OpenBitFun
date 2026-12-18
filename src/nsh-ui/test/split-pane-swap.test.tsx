@@ -4,6 +4,7 @@
 // turn settlement on its new pane.
 
 import { expect, open, test } from "nsh/test";
+import { resolveSubagentAvatarId, resolveSubagentName } from "../src/subagentIdentity";
 import { createBackend, fleetDeviceRow, fleetObpHost, fleetSessionRow, openSession } from "./support";
 
 const DESKTOP = { width: 1440, height: 900, platform: "macos" as const };
@@ -419,6 +420,12 @@ test("agent tool cards open their child in the right pane on the parent's device
   await app.waitFor("permission-mode-ask");
   await app.keyboard.press("escape");
   await app.waitFor("label:subagent-card-followup >> text:GeneralPurpose");
+  // This older host only connects the launch's child id to the follow-up alias through lineage.
+  for (const call of ["spawn", "followup"]) {
+    const card = "label:subagent-card-" + call;
+    expect(app.shows(card + " >> text:" + resolveSubagentName("spawn"))).toBe(true);
+    expect(app.shows(card + " >> id:subagent-avatar-" + resolveSubagentAvatarId("spawn"))).toBe(true);
+  }
   await app.press("label:subagent-card-followup");
   await app.waitFor(`${SECONDARY} >> text:Spawned child transcript`);
   await app.waitFor("label:secondary-agent-picker >> text:GeneralPurpose");

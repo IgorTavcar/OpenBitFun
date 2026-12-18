@@ -90,6 +90,8 @@ export interface ToolCallView {
   startedAt?: number;
   /** Persisted child session id linked to a subagent launch call. */
   subagentSessionId?: string;
+  /** Original launch card for a continuation in the same transcript. Display only. */
+  subagentLaunchId?: string;
   /** Model id recorded for the launched subagent session. */
   subagentModelId?: string;
   /** Human-readable model display name recorded for the launched subagent session. */

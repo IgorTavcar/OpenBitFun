@@ -1,10 +1,61 @@
 // Deterministic subagent character & localized name identity resolver.
-// Preserves the versioned v1 FNV-1a pool so persisted sessions keep identical
-// robots and names across locales, reloads, and upgrades.
+// Use the same versioned v1 FNV-1a pool for live cards and saved turns.
 
 import { characterIds, type CharacterId } from "../../../design-system/packages/nsh-ui/src/brandArtwork";
+import type { SubagentCardGroup, ToolCallView } from "./format";
 import { tr } from "./i18n";
 import { acpClientIdOf } from "./shared/acpIdentity";
+import { lineageEntryForSubagent } from "./subagentLinkStore";
+import { normalizeToolName, toolInputRecord } from "./toolPresentation";
+
+/** Codex keeps the MCP argument envelope in both live and saved calls. */
+export function subagentArguments(call: ToolCallView) {
+  const raw = toolInputRecord(call.input);
+  const input = raw.arguments ? { ...raw, ...toolInputRecord(raw.arguments) } : raw;
+  const result = typeof call.result === "object" && call.result ? call.result as Record<string, unknown> : {};
+  const agentId = [input.agent_id, input.agentId, result.agent_id, result.agentId]
+    .find((value): value is string => typeof value === "string" && !!value.trim())?.trim() ?? "";
+  const normalized = normalizeToolName(call.name);
+  const isFollowup = normalized === "agentsendinput" || (normalized === "task" && input.action === "send_input");
+  return { input, agentId, normalized, isFollowup };
+}
+
+/**
+ * Track launch cards while walking one parent's transcript in display order.
+ * A continuation has its own call id and can become the latest lineage link.
+ * Never mutate cached rows or share aliases across transcripts.
+ */
+export function createSubagentCharacterIndex() {
+  const bySession = new Map<string, string>();
+  const byAlias = new Map<string, ToolCallView>();
+  return (group: SubagentCardGroup, parentKey: string | null): SubagentCardGroup => {
+    let updated: ToolCallView[] | undefined;
+    for (const [index, call] of group.calls.entries()) {
+      const id = call.id?.trim();
+      if (!id) continue;
+      const { agentId, isFollowup } = subagentArguments(call);
+      const session = call.subagentSessionId?.trim();
+      if (isFollowup) {
+        // Older transcripts can have only a child id on the launch and only an
+        // alias on the continuation. Use the parent's existing lineage snapshot.
+        const child = session || (bySession.size > 0
+          ? lineageEntryForSubagent(parentKey, id, undefined, agentId)?.sessionId
+          : undefined);
+        const alias = byAlias.get(agentId);
+        const launch = (child && bySession.get(child))
+          || ((!child || !alias?.subagentSessionId) && alias?.id?.trim());
+        if (launch) {
+          updated ??= group.calls.slice();
+          updated[index] = { ...call, subagentLaunchId: launch };
+        }
+      } else if (!call.streamingParams && call.success !== false && !call.error && call.status !== "failed") {
+        if (session) bySession.set(session, id);
+        if (agentId) byAlias.set(agentId, call);
+      }
+    }
+    return updated ? { ...group, calls: updated } : group;
+  };
+}
 
 const ACP_SUBAGENT_BRANDS = new Map([
   ["codex", "Codex"],
