@@ -339,6 +339,7 @@ function reconcilePet(actions: DesktopPresenceActions): void {
       <>
         {selectedPet() ? (
           <PetWindowContent
+            readPointer={actions.readPointer}
             pet={selectedPet()!}
             height={petHeight()}
             onOpen={() => actions.showMain()}
@@ -409,6 +410,7 @@ export const PET_SHELL_OPERATIONS: Record<string, (args: Record<string, unknown>
 // ── Install ──────────────────────────────────────────────────────────────────
 
 export interface DesktopPresenceActions {
+  readPointer?: import("./windowShell").ReadDesktopPointer;
   /** Shows a specific session or conversation from a pet bubble. */
   openSession?(target: Pick<PetSessionBubble, "deviceId" | "workspaceId" | "sessionId" | "conversationId">): void;
   /** Shows the main window and opens Settings › Pet. */

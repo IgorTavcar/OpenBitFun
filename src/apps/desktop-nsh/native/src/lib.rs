@@ -15,6 +15,9 @@ use std::time::Duration;
 use nsh_core::prelude::*;
 use tokio::sync::watch;
 
+#[cfg(feature = "runner")]
+mod desktop_pointer;
+
 /// A boxed, sendable future.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
@@ -198,6 +201,16 @@ pub struct Backend;
 
 #[module]
 impl Backend {
+    /// Controller-local pointer sample. Never forwarded through the backend wire.
+    pub async fn desktop_pointer(title: String) -> Result<String, String> {
+        #[cfg(feature = "runner")]
+        if let Some(sample) = desktop_pointer::sample(&title) {
+            return Ok(sample.to_string());
+        }
+        let _ = title;
+        Err(format!("{UNSUPPORTED_IN_NATIVE_HOST}: desktop_pointer"))
+    }
+
     /// Runs one backend command. `argsJson` is the JSON of the args object
     /// Tauri's `invoke(command, args)` received. Resolves with the JSON of the
     /// command's result (`null` for none); rejects with its error text, or

@@ -1,6 +1,6 @@
 // The companion pet as the desktop draws it (tauri-gap §1.5, §4.4): one
-// sprite cell of a Petdex spritesheet, animated along the row of the fleet's
-// attention state, in its own transparent floating window
+// sprite cell of a Petdex spritesheet, following live activity and local
+// interaction in its own transparent floating window
 // (`desktopPresence.ts`), and every pet as a still in Settings › Pet. The
 // stills come from the backend, so the picker never decodes a spritesheet.
 //
@@ -20,9 +20,7 @@ import {
   markPetBubbleRead,
   MAX_PET_BUBBLES,
   PET_COLUMNS,
-  PET_FRAME_MS,
   PET_ROW_FRAMES,
-  petRowFor,
   petRows,
   petSessionBubbles,
   petSheetErrors,
@@ -41,6 +39,8 @@ import { compactLayout, lineBoxHeight, palette, radii, space, textLineHeight, te
 import { StateMark, stateBorderColor, stateColor, stateWord, type MarkState } from "./fleet";
 import { Icon } from "./icons";
 import { motionReduced, pressTransition, tactileActiveStyle, wheelDeltaPoints, desktopWheelLineHeight } from "./motion";
+import { createPetMotion, petCycleMs, petTransforms, type PetMotion } from "./petMotion";
+import type { ReadDesktopPointer } from "../windowShell";
 import { focusRingStyle, SkeletonBlock, TooltipBubble } from "./primitives";
 import { MoreMenu } from "./studio";
 
@@ -142,6 +142,7 @@ function PetStill(props: { pet: CompanionPet; height: number }) {
 
 export interface PetSpriteProps {
   pet: CompanionPet;
+  motion: PetMotion;
   /** The row's state. */
   state: MarkState;
   /** The cell's height in points. */
@@ -154,7 +155,8 @@ export function PetSprite(props: PetSpriteProps) {
   const aspect = signal(DEFAULT_CELL_ASPECT);
   const frame = signal(0);
   const rows = () => petRows(props.pet.spriteVersionNumber);
-  const row = () => petRowFor(props.state);
+  const row = props.motion.row;
+  const transform = petTransforms(props.pet, props.motion);
   const width = () => Math.round(props.height * aspect());
 
   effect(() => {
@@ -173,11 +175,20 @@ export function PetSprite(props: PetSpriteProps) {
   // Animate every state row (including row 0 idle breathing/blinking) even when
   // the main window is in the background.
   effect(() => {
-    const frames = PET_ROW_FRAMES[row()] ?? 1;
+    const currentRow = row();
+    const frames = PET_ROW_FRAMES[currentRow] ?? 1;
     frame.set(0);
-    if (frames <= 1) return;
-    const timer = setInterval(() => frame.update(current => (current + 1) % frames), PET_FRAME_MS);
-    cleanup(() => clearInterval(timer));
+    if (frames <= 1 || motionReduced()) return;
+    const cycle = petCycleMs(currentRow, currentRow === 0 && props.motion.hover());
+    const start = Date.now();
+    const step = () => {
+      const elapsed = Math.max(0, Date.now() - start);
+      const index = Math.floor(elapsed * frames / cycle);
+      frame.set(index % frames);
+      timer = setTimeout(step, Math.ceil((index + 1) * cycle / frames - elapsed));
+    };
+    let timer = setTimeout(step, Math.ceil(cycle / frames));
+    cleanup(() => clearTimeout(timer));
   });
 
   return (
@@ -185,11 +196,12 @@ export function PetSprite(props: PetSpriteProps) {
       testID={`pet-${props.pet.id}-${props.state}`}
       accessibilityLabel={`pet-sprite-${props.pet.id}`}
       accessibilityValue={{ text: stateWord(props.state) }}
-      style={{ width: width(), height: props.height, overflow: "hidden" }}
+      style={{ width: width(), height: props.height, overflow: "hidden", transform: transform() }}
     >
       <If when={sheet()}>
         {src => (
           <Image
+            testID={row() >= 9 ? `pet-look-${row()}-${props.motion.column()}` : `pet-row-${row()}`}
             src={src()}
             style={{
               position: "absolute",
@@ -197,8 +209,11 @@ export function PetSprite(props: PetSpriteProps) {
               top: 0,
               width: width() * PET_COLUMNS,
               height: props.height * rows(),
+              // Fit the rounded cell grid exactly, including the last two
+              // gaze rows. Letterboxing the whole atlas shifts later cells.
+              objectFit: "fill",
               transform: [
-                { translateX: -frame() * width() },
+                { translateX: -(row() >= 9 ? props.motion.column() : frame()) * width() },
                 { translateY: -row() * props.height },
               ],
             }}
@@ -217,6 +232,7 @@ export function PetSprite(props: PetSpriteProps) {
 }
 
 export interface PetWindowContentProps {
+  readPointer?: ReadDesktopPointer;
   pet: CompanionPet;
   height: number;
   /** A press on the pet: shows the main window. */
@@ -359,6 +375,7 @@ function PetSessionBubbleCard(props: {
  * right-click.
  */
 export function PetWindowContent(props: PetWindowContentProps) {
+  const motion = createPetMotion(props);
   const bubbles = () => petSessionBubbles();
   const maxScrollY = computed(() => petBubbleMaxScrollY(bubbles()));
   const isWindows = platform.os === "windows";
@@ -382,6 +399,7 @@ export function PetWindowContent(props: PetWindowContentProps) {
   return (
     <View
       accessibilityLabel="pet-window"
+      onMouseMove={motion.onWindowMove}
       style={{
         flex: 1,
         flexDirection: "row",
@@ -434,10 +452,18 @@ export function PetWindowContent(props: PetWindowContentProps) {
         desktop={{ windowDrag: true }}
         role="button"
         accessibilityLabel="pet-show-main"
+        onLayout={motion.onLayout}
+        onMouseEnter={motion.onEnter}
+        onMouseMove={motion.onMove}
+        onPressDown={motion.onDown}
+        onPressUp={motion.onUp}
         hitSlop={touchSlop(props.height)}
         onPress={() => props.onOpen()}
         onWheel={handlePetWheel}
-        onMouseLeave={() => { destination = undefined; }}
+        onMouseLeave={() => {
+          motion.onLeave();
+          destination = undefined;
+        }}
         onContextMenu={event =>
           void Menu.popup(
             [
@@ -464,7 +490,7 @@ export function PetWindowContent(props: PetWindowContentProps) {
           ...pressTransition(),
         }}
       >
-        <PetSprite pet={props.pet} state={petState()} height={props.height} />
+        <PetSprite pet={props.pet} state={petState()} motion={motion} height={props.height} />
       </View>
     </View>
   );

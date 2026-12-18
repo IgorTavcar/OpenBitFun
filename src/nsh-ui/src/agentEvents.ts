@@ -25,6 +25,7 @@ import {
   type Signal,
 } from "nsh";
 import { admitRuntimeEvent, runtimeEventCursor } from "./runtimeEventReplay";
+import { showToolPhase, showTurnPhase, turnCue, turnVisuals } from "./turnVisuals";
 import { isAcpAgentType } from "./shared/acpIdentity";
 import { applyToolEvent, replayStepStartTime, type StepStartTime, type LiveRoundMeta, type LiveToolItem } from "./liveToolEvents";
 export { liveToolToCallView, type LiveToolItem } from "./liveToolEvents";
@@ -831,6 +832,7 @@ export function turnStartedAt(sessionId: string): number | undefined {
 
 export function resetParkedTurns(): void {
   parkedTurns.clear();
+  turnVisuals.set(new Map());
 }
 
 export function resetLiveTurn(sessionKeyToClear?: string): void {
@@ -1142,6 +1144,7 @@ function parkEvent(
       if (!rawTool || typeof rawTool !== "object") return;
       const round = parkedRoundFor(turn, roundId, { attemptId: attemptOf(envelope) });
       round.meta = applyToolEvent(round.meta, rawTool, round.text.length);
+      showToolPhase(keyOf(sessionId), turnId, round.meta.tools);
       return;
     }
     case "steering": {
@@ -1657,6 +1660,7 @@ function applyToolEventToSlot(slot: LivePaneSlot, sessionId: string, payload: To
       roundId,
       meta => {
         const nextMeta = applyToolEvent(meta, rawTool, stream.text.target.length, snapshotStepStart);
+        showToolPhase(keyOf(sessionId), turnId, nextMeta.tools);
         setChannelTailOffset(stream.text, maxToolTextOffset(nextMeta.tools));
         return nextMeta;
       },
@@ -1783,6 +1787,13 @@ export function subscribeAgentEvents(): void {
     const rawSession = explicitSession || activeSessionId() || "";
     if (isStaleTurnStreamEvent(rawSession, turnOf(payload))) return;
 
+    if (rawSession) {
+      const key = keyOf(rawSession);
+      const thinking = payload.contentType === "thinking" && !payload.isThinkingEnd;
+      if (thinking || untracked(turnVisuals).get(key)?.phase === "thinking") {
+        showTurnPhase(key, turnOf(payload) ?? untracked(runningTurns)[key], thinking ? "thinking" : undefined);
+      }
+    }
     const slot = explicitSession ? slotForSession(explicitSession) : primarySlot;
     if (slot) {
       applyTextChunkToSlot(slot, rawSession, payload);
@@ -1797,6 +1808,7 @@ export function subscribeAgentEvents(): void {
     const rawSession = explicitSession || activeSessionId() || "";
     if (isStaleTurnStreamEvent(rawSession, turnOf(payload))) return;
 
+    if (rawSession) showTurnPhase(keyOf(rawSession), null);
     const slot = explicitSession ? slotForSession(explicitSession) : primarySlot;
     if (slot) {
       applyRoundStartedToSlot(slot, rawSession, payload);
@@ -1811,6 +1823,9 @@ export function subscribeAgentEvents(): void {
     const rawSession = explicitSession || activeSessionId() || "";
     if (isStaleTurnStreamEvent(rawSession, turnOf(payload))) return;
 
+    if (rawSession && untracked(turnVisuals).get(keyOf(rawSession))?.phase === "thinking") {
+      showTurnPhase(keyOf(rawSession), null);
+    }
     const slot = explicitSession ? slotForSession(explicitSession) : primarySlot;
     if (slot) {
       applyRoundCompletedToSlot(slot, payload);
@@ -1824,6 +1839,8 @@ export function subscribeAgentEvents(): void {
     const failedAttempt = payload.diagnostic?.attemptId ?? payload.diagnostic?.attempt_id;
     if (typeof failedAttempt === "string" && failedAttempt) recordSupersededAttempt(failedAttempt);
     const explicitSession = sessionOf(payload);
+    const session = explicitSession || activeSessionId();
+    if (session && !isStaleTurnStreamEvent(session, turnOf(payload))) showTurnPhase(keyOf(session), null);
     const slot = explicitSession ? slotForSession(explicitSession) : primarySlot;
     if (slot) {
       applyAttemptSupersededToSlot(slot, payload);
@@ -1917,9 +1934,13 @@ export function subscribeAgentEvents(): void {
       if (hadQueued) void loadQueueForSession(queueSession, true, queueDevice);
     }
 
+    if (sessionId && running && !snapshotStepStart && !followedTurns.has(followedTurnKey(key, running))) {
+      turnCue.set({ key, kind: "started" });
+    }
     if (running && !snapshotStepStart) rememberFollowedTurn(key, running);
 
     if (sessionId) {
+      showTurnPhase(key, null);
       turnStarts.set(key, Date.now());
       clearReviewQueue(key);
       clearSessionFailed(sessionId, eventOrigin);
@@ -1999,6 +2020,13 @@ export function subscribeAgentEvents(): void {
       return;
     }
 
+    if (sessionId) {
+      const key = keyOf(sessionId);
+      if (!snapshotStepStart && untracked(runningTurns)[key]) {
+        turnCue.set({ key, kind: kind === "completed" && payload?.success === false ? "failed" : kind });
+      }
+      showTurnPhase(key, null);
+    }
     endTurn(payload);
     if (sessionId) {
       recordSubagentTurnEnded(keyOf(sessionId), kind);

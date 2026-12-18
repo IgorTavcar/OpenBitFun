@@ -13,6 +13,7 @@ import {
   PET_BUBBLE_STRIDE,
 } from "../src/ui/companion";
 import { stateBorderColorToken } from "../src/ui/fleet";
+import { lookDirection, petCycleMs } from "../src/ui/petMotion";
 import { createBackend, fleetDeviceRow, fleetObpHost, fleetSessionRow, type Backend } from "./support";
 
 const DESKTOP = { width: 1440, height: 900, platform: "macos" as const };
@@ -43,6 +44,7 @@ const CAPY = {
 };
 
 interface PresenceState {
+  pet?: typeof BITBLOB;
   cards: Array<Record<string, unknown>>;
   petEnabled: boolean;
   attention: { revision: number; groups: Array<{ id: string; items: unknown[] }>; badge: number };
@@ -106,7 +108,7 @@ function withPresence(backend: Backend, state: PresenceState): Backend {
       case "get_config": {
         const path = String(request?.path ?? "");
         if (path === "app.ai_experience.enable_agent_companion") return { ok: true, value: state.petEnabled };
-        if (path === "app.ai_experience.agent_companion_pet") return { ok: true, value: BITBLOB };
+        if (path === "app.ai_experience.agent_companion_pet") return { ok: true, value: state.pet ?? BITBLOB };
         if (path === "app.ai_experience.enable_desktop_cards") return { ok: true, value: true };
         return original(data);
       }
@@ -308,6 +310,114 @@ test("pet bubbles show the pending action, keep the session target, and shrink a
   expect(app.layout("id:pet-bubble-checks")!.height).toBe(PET_BUBBLE_HEIGHT);
   expect(app.layout("id:pet-bubble-checks")!.clipped).toBe(false);
   expect(app.shows("id:pet-bubble-prompt-login")).toBe(true);
+});
+
+test("Petdex directions are clockwise from north and each strip keeps its own cycle", async () => {
+  for (let i = 0; i < 16; i++) {
+    const angle = i * Math.PI / 8;
+    expect(lookDirection(100 * Math.sin(angle), -100 * Math.cos(angle))).toBe(i);
+  }
+  expect(lookDirection(0, 0)).toBe(null);
+  expect(lookDirection(NaN, 1)).toBe(null);
+  expect(Array.from({ length: 9 }, (_, row) => petCycleMs(row))).toEqual([2400, 960, 960, 1200, 1200, 1200, 1800, 1160, 1800]);
+  expect(petCycleMs(0, true)).toBe(1440);
+});
+
+test("the pet plays a start and completion once and follows admitted thinking and parallel tools", async () => {
+  const { host } = presenceHost(freshState(true));
+  const app = await open(PRESENCE, { ...DESKTOP, host: { handlers: host.handlers } });
+  const send = (name: string, more = {}) => app.host.send("openbitfun.obpFrames", [
+    eventFrame("agentic://" + name, { sessionId: "s-motion", turnId: "t1", roundId: "r1", ...more }),
+  ]);
+  const tool = (id: string, event: string) => send("tool-event", {
+    toolEvent: { tool_id: id, tool_name: "Read", event_type: event },
+  });
+  await app.waitFor("id:pet-row-0");
+  await send("dialog-turn-started");
+  await app.waitFor("id:pet-row-4");
+  await app.waitFor("id:pet-row-7");
+  await send("text-chunk", { text: "plan", contentType: "thinking" });
+  await app.waitFor("id:pet-row-8");
+  await send("text-chunk", { text: "", isThinkingEnd: true, contentType: "thinking" });
+  await app.waitFor("id:pet-row-7");
+  await tool("a", "Started");
+  await tool("b", "Started");
+  await app.waitFor("id:pet-row-6");
+  await tool("a", "Completed");
+  await send("dialog-turn-completed", { turnId: "stale" });
+  expect(app.shows("id:pet-row-6")).toBe(true);
+  await tool("b", "Completed");
+  await app.waitFor("id:pet-row-7");
+  await send("dialog-turn-completed");
+  await app.waitFor("id:pet-row-3");
+  await app.waitFor("id:pet-row-0");
+  await send("dialog-turn-started", { turnId: "t2" });
+  await app.waitFor("id:pet-row-4");
+  await send("dialog-turn-failed", { turnId: "t2" });
+  await app.waitFor("id:pet-row-5");
+});
+
+test("v2 gaze expires, dragging reverses direction and releasing waves once", async () => {
+  const { host, posts } = presenceHost(freshState(true));
+  const app = await open(PRESENCE, { ...DESKTOP, host: { handlers: host.handlers } });
+  await app.waitFor("id:pet-row-0");
+  const move = async (x: number, localX: number, down = false) => {
+    await app.host.send("openbitfun.testPointer", { x, y: 40, localX, localY: 40, down });
+    await app.wait(160);
+  };
+  // The first sample after layout is a baseline, not movement.
+  await move(400, 400);
+  for (let i = 0; i < 16; i++) {
+    const angle = i * Math.PI / 8;
+    const x = Math.round(500 * Math.sin(angle));
+    const y = Math.round(-500 * Math.cos(angle));
+    await app.host.send("openbitfun.testPointer", { x, y, localX: x + 56, localY: y + 56, down: false });
+    await app.waitFor(`id:pet-look-${9 + Math.floor(i / 8)}-${i % 8}`);
+  }
+  await app.waitFor("id:pet-row-0");
+  await move(40, 40, true);
+  await move(60, 40, true);
+  await app.waitFor("id:pet-row-1");
+  await move(20, 40, true);
+  await app.waitFor("id:pet-row-2");
+  await move(20, 40);
+  await app.waitFor("id:pet-row-3");
+  await app.waitFor("id:pet-row-0");
+  expect(posts.some(post => post.action === "showMain")).toBe(false);
+});
+
+test("v1 and reduced motion keep a neutral idle pose instead of reading look rows", async () => {
+  for (const pet of [CAPY, BITBLOB]) {
+    const { host } = presenceHost({ ...freshState(true), pet });
+    const app = await open(PRESENCE, { ...DESKTOP, reducedMotion: pet === BITBLOB, host: { handlers: host.handlers } });
+    await app.waitFor("id:pet-row-0");
+    await app.wait(160);
+    await app.host.send("openbitfun.testPointer", { x: 500, y: 40, localX: 500, localY: 40, down: false });
+    await app.wait(250);
+    expect(app.shows("id:pet-row-0")).toBe(true);
+  }
+});
+
+test("a remote approval finishing waves once even while the result stays unread", async () => {
+  const state = freshState(true);
+  const source = { deviceId: "dev-b", sessionId: "remote-task" };
+  state.attention = { revision: 1, groups: [{ id: "needs_you", items: [
+    { itemId: "request", kind: "permission", source, title: "Approval" },
+  ] }], badge: 1 };
+  const { host } = presenceHost(state);
+  const app = await open(PRESENCE, { ...DESKTOP, host: { handlers: host.handlers } });
+  await app.waitFor("id:pet-row-6");
+  state.attention = { revision: 2, groups: [{ id: "done", items: [
+    { itemId: "result", kind: "done", source, title: "Finished", unread: true },
+  ] }], badge: 1 };
+  await app.host.send("openbitfun.obpFrames", [eventFrame("fleet://attention-changed", { revision: 2 })]);
+  await app.waitFor("id:pet-row-3");
+  await app.waitFor("id:pet-row-0");
+  expect(app.shows("id:pet-bubble-remote-task")).toBe(true);
+  state.attention.revision++;
+  await app.host.send("openbitfun.obpFrames", [eventFrame("fleet://attention-changed", { revision: 3 })]);
+  await app.wait(200);
+  expect(app.shows("id:pet-row-0")).toBe(true);
 });
 
 test("turning the pet off elsewhere closes its window", async () => {
