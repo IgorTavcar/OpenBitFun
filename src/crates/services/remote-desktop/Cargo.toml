@@ -8,8 +8,20 @@ description = "Multi-device Remote Desktop orchestration: Sunshine host + Moonli
 
 [features]
 default = []
-# Controlled desktop host: manages isolated Sunshine sidecar + EasyTier TCP/UDP tunnel + zero-PIN pairing.
-host = []
+# Controlled desktop host: manages isolated Sunshine sidecar + EasyTier TCP/UDP tunnel + zero-PIN pairing + optional local-only lock-screen unlock.
+host = [
+    "openbitfun-services-core/credential-vault",
+    "dep:aes",
+    "dep:md5",
+    "dep:core-foundation",
+    "dep:libc",
+    "dep:windows",
+    "windows/Win32_Foundation",
+    "windows/Win32_Security",
+    "windows/Win32_Security_Authorization",
+    "windows/Win32_System_RemoteDesktop",
+    "windows/Win32_System_StationsAndDesktops",
+]
 # Controller viewer: manages EasyTier TCP/UDP loopback proxy + Moonlight-Web sidecar for NSH WebView.
 viewer = []
 
@@ -26,6 +38,15 @@ rand = { workspace = true }
 uuid = { workspace = true }
 dirs = { workspace = true }
 log = { workspace = true }
+aes = { workspace = true, optional = true }
+md5 = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

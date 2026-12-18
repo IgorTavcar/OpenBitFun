@@ -86,9 +86,67 @@ impl MoonlightViewerManager {
         session_id: String,
         target_device_id: String,
         sunshine_base_port: u16,
-        _config: &RemoteDesktopSessionConfig,
+        config: &RemoteDesktopSessionConfig,
         submit_pin: F,
     ) -> Result<(String, String), String>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<(), String>>,
+    {
+        let (viewer_id, web_port, login_path) = self
+            .open_viewer_inner(
+                link,
+                session_id,
+                target_device_id,
+                sunshine_base_port,
+                config,
+                "auto",
+                submit_pin,
+            )
+            .await?;
+        let viewer_url = format!("http://127.0.0.1:{web_port}{login_path}");
+        Ok((viewer_id, viewer_url))
+    }
+
+    /// Starts `moonlight-web` on the controlled host itself against its own loopback Sunshine
+    /// slot (zero Link UDP proxy needed), pairs in-process, and returns
+    /// `(viewer_id, local_web_port, relative_login_path)` with `dataTransport=websocket` so
+    /// mobile controllers (iOS / Android / HarmonyOS) connect smoothly over a single Link TCP tunnel.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_host_viewer<F, Fut>(
+        &self,
+        session_id: String,
+        sunshine_base_port: u16,
+        config: &RemoteDesktopSessionConfig,
+        submit_pin: F,
+    ) -> Result<(String, u16, String), String>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<(), String>>,
+    {
+        self.open_viewer_inner(
+            None,
+            session_id,
+            "__self_host__".to_string(),
+            sunshine_base_port,
+            config,
+            "websocket",
+            submit_pin,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_viewer_inner<F, Fut>(
+        &self,
+        link: Option<Arc<Link>>,
+        session_id: String,
+        target_device_id: String,
+        sunshine_base_port: u16,
+        _config: &RemoteDesktopSessionConfig,
+        data_transport: &str,
+        submit_pin: F,
+    ) -> Result<(String, u16, String), String>
     where
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<(), String>>,
@@ -142,14 +200,14 @@ impl MoonlightViewerManager {
             owners.insert(sunshine_base_port, (target_device_id.clone(), host.host_id));
         }
 
-        // 4. Build the direct zero-login stream URL (sets HttpOnly cookie via /api/session-login).
+        // 4. Build the direct zero-login stream path (sets HttpOnly cookie via /api/session-login).
         // Let Moonlight-Web manage FPS and bitrate automatically instead of forcing overrides.
         let stream_path = format!(
-            "/stream.html?hostId={}&appId={}&dataTransport=auto",
-            host.host_id, app_id
+            "/stream.html?hostId={}&appId={}&dataTransport={}",
+            host.host_id, app_id, data_transport
         );
-        let viewer_url = format!(
-            "{base_url}/api/session-login?token={}&redirect={}",
+        let login_path = format!(
+            "/api/session-login?token={}&redirect={}",
             percent_encode(&token),
             percent_encode(&stream_path),
         );
@@ -166,7 +224,7 @@ impl MoonlightViewerManager {
             );
         }
 
-        Ok((viewer_id, viewer_url))
+        Ok((viewer_id, web_port, login_path))
     }
 
     async fn ensure_moonlight_web(&self) -> Result<(u16, String), String> {

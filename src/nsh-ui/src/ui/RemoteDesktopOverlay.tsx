@@ -8,8 +8,9 @@
 // `palette()` tokens; resolution, frame rate, bitrate, mouse mode, stats, and remote
 // shortcuts live directly in OpenBitFun's native window toolbar.
 
-import { cleanup, effect, platform, signal, Text, untracked, View, WebView, type JSX, type ViewRef, type WebViewRef } from "nsh";
+import { cleanup, effect, platform, safeArea, signal, Text, untracked, View, WebView, type JSX, type ViewRef, type WebViewRef } from "nsh";
 import { isAvailable as desktopMenusAvailable, Menu, type MenuItem } from "nsh/desktop";
+import { controllerPort } from "../controller/controllerPort";
 import { tr } from "../i18n";
 import {
   closeRemoteDesktop,
@@ -17,7 +18,10 @@ import {
   installRemoteDesktopWebViewBridge,
   lockRemoteDesktopMouse,
   openRemoteDesktop,
+  openRemoteDesktopKeyboard,
   remoteDesktopError,
+  remoteDesktopHostAllowUnlock,
+  remoteDesktopHostScreenLocked,
   remoteDesktopHostSessions,
   remoteDesktopMouseMode,
   remoteDesktopNativeWindowAvailable,
@@ -27,18 +31,23 @@ import {
   remoteDesktopRouteTier,
   remoteDesktopShowStats,
   remoteDesktopTarget,
+  remoteDesktopTouchMode,
+  remoteDesktopUnlocking,
   remoteDesktopViewerUrl,
   sendRemoteDesktopShortcut,
   setRemoteDesktopMouseMode,
   setRemoteDesktopResolution,
+  setRemoteDesktopTouchMode,
   toggleRemoteDesktopStats,
+  unlockRemoteDesktop,
   type RemoteDesktopMouseMode,
   type RemoteDesktopResolution,
   type RemoteDesktopRouteTier,
   type RemoteDesktopShortcutId,
   type RemoteDesktopStreamPreferences,
+  type RemoteDesktopTouchMode,
 } from "../remoteDesktopStore";
-import { elevationShadow, layout, palette, radii, space, textStyle, uiFontWeight, type Palette } from "../theme";
+import { compactLayout, elevationShadow, layout, palette, radii, space, textStyle, uiFontWeight, type Palette } from "../theme";
 import { Icon } from "./icons";
 import { Spinner } from "./motion";
 import { DropdownMenu, registerEscapeDismiss, type DropdownMenuItem } from "./overlays";
@@ -114,6 +123,19 @@ function mouseModeLabel(mode: RemoteDesktopMouseMode): string {
   }
 }
 
+function touchModeLabel(mode: RemoteDesktopTouchMode): string {
+  switch (mode) {
+    case "pointAndDrag":
+      return tr("remoteDesktop.touchMode.pointAndDrag");
+    case "mouseRelative":
+      return tr("remoteDesktop.touchMode.mouseRelative");
+    case "touch":
+      return tr("remoteDesktop.touchMode.touch");
+    case "localCursor":
+      return tr("remoteDesktop.touchMode.localCursor");
+  }
+}
+
 /**
  * Builds the theme & chrome-override script injected into Moonlight-Web's `<WebView>`.
  * Hides Moonlight's neon-blue sidebar drawer before first paint and styles remaining
@@ -121,7 +143,7 @@ function mouseModeLabel(mode: RemoteDesktopMouseMode): string {
  */
 export function buildMoonlightThemeScript(
   p: Palette,
-  sync?: { mouseMode: RemoteDesktopMouseMode; showStats: boolean },
+  sync?: { mouseMode: RemoteDesktopMouseMode; touchMode?: RemoteDesktopTouchMode; showStats: boolean },
 ): string {
   const css = [
     `:root {`,
@@ -232,9 +254,21 @@ export function buildMoonlightThemeScript(
         try {
           if (typeof app.getInputConfig === "function" && typeof app.setInputConfig === "function") {
             var cfg = app.getInputConfig();
-            if (cfg && cfg.mouseMode !== ${JSON.stringify(sync.mouseMode)}) {
-              cfg.mouseMode = ${JSON.stringify(sync.mouseMode)};
-              app.setInputConfig(cfg);
+            if (cfg) {
+              var changed = false;
+              if (cfg.mouseMode !== ${JSON.stringify(sync.mouseMode)}) {
+                cfg.mouseMode = ${JSON.stringify(sync.mouseMode)};
+                changed = true;
+              }
+              ${
+                sync.touchMode
+                  ? `if (cfg.touchMode !== ${JSON.stringify(sync.touchMode)}) {
+                cfg.touchMode = ${JSON.stringify(sync.touchMode)};
+                changed = true;
+              }`
+                  : ""
+              }
+              if (changed) app.setInputConfig(cfg);
             }
           }
           var stats = typeof stream.getStats === "function" ? stream.getStats() : null;
@@ -290,7 +324,7 @@ function buildStreamReloadScript(prefs: RemoteDesktopStreamPreferences): string 
       }
       url.searchParams.delete("fps");
       url.searchParams.delete("bitrate");
-      url.searchParams.set("dataTransport", "auto");
+      url.searchParams.set("dataTransport", ${JSON.stringify(prefs.dataTransport ?? "auto")});
       url.searchParams.set("language", ${JSON.stringify(prefs.language)});
       var app = window.app;
       var stream = app && typeof app.getStream === "function" ? app.getStream() : null;
@@ -313,6 +347,26 @@ function buildMouseModeScript(mode: RemoteDesktopMouseMode): string {
     if (!cfg) return;
     cfg.mouseMode = ${JSON.stringify(mode)};
     app.setInputConfig(cfg);
+  })();`;
+}
+
+function buildTouchModeScript(mode: RemoteDesktopTouchMode): string {
+  return `(function () {
+    var app = window.app;
+    if (!app || typeof app.getInputConfig !== "function" || typeof app.setInputConfig !== "function") return;
+    var cfg = app.getInputConfig();
+    if (!cfg) return;
+    cfg.touchMode = ${JSON.stringify(mode)};
+    app.setInputConfig(cfg);
+  })();`;
+}
+
+function buildOpenKeyboardScript(): string {
+  return `(function () {
+    var kb = window.app && typeof window.app.getScreenKeyboard === "function" ? window.app.getScreenKeyboard() : null;
+    if (kb && typeof kb.setVisible === "function") {
+      kb.setVisible(true);
+    }
   })();`;
 }
 
@@ -388,6 +442,7 @@ function buildShortcutScript(shortcut: RemoteDesktopShortcutId): string {
 
 const RESOLUTIONS: readonly RemoteDesktopResolution[] = ["window", "720p", "1080p", "1440p", "4k"];
 const MOUSE_MODES: readonly RemoteDesktopMouseMode[] = ["follow", "relative", "localCursor"];
+const TOUCH_MODES: readonly RemoteDesktopTouchMode[] = ["pointAndDrag", "mouseRelative", "touch", "localCursor"];
 
 export function RemoteDesktopSurface(props: {
   nativeWindow?: boolean;
@@ -399,9 +454,13 @@ export function RemoteDesktopSurface(props: {
 
   const displayMenuOpen = signal(false);
   const controlsMenuOpen = signal(false);
+  const toolbarCollapsed = signal(false);
   const displayAnchor = signal<ViewRef | null>(null);
   const controlsAnchor = signal<ViewRef | null>(null);
 
+  const isMobileSurface = () =>
+    !props.nativeWindow &&
+    (compactLayout() || controllerPort()?.kind === "native" || os === "ios" || os === "android" || platform.name === "harmonyos");
   const useNativeWindowMenu = () => Boolean(props.nativeWindow) && desktopMenusAvailable;
 
   const unregisterEsc = registerEscapeDismiss(() => {
@@ -422,6 +481,12 @@ export function RemoteDesktopSurface(props: {
     },
     setMouseMode: mode => {
       webViewRef?.injectJavaScript(buildMouseModeScript(mode));
+    },
+    setTouchMode: mode => {
+      webViewRef?.injectJavaScript(buildTouchModeScript(mode));
+    },
+    openKeyboard: () => {
+      webViewRef?.injectJavaScript(buildOpenKeyboardScript());
     },
     setShowStats: enabled => {
       webViewRef?.injectJavaScript(buildStatsToggleScript(enabled));
@@ -450,15 +515,19 @@ export function RemoteDesktopSurface(props: {
   const isFullscreen = () => props.getHandle?.()?.isFullscreen() ?? false;
   const hasWindowsTitleBar = () => Boolean(props.nativeWindow) && os === "windows" && !isFullscreen();
   const leftInset = () => {
+    if (isMobileSurface()) return Math.max(space.sm, safeArea().left + space.xs);
     if (!props.nativeWindow || os !== "macos" || isFullscreen()) return space.md;
     const left = props.getHandle?.()?.titleBarLeft() ?? 0;
     return left > 0 ? Math.max(layout.trafficLightInset, Math.ceil(left) + space.sm) : layout.trafficLightInset;
   };
   const rightInset = () => {
+    if (isMobileSurface()) return Math.max(space.sm, safeArea().right + space.xs);
     if (!props.nativeWindow || os === "macos" || hasWindowsTitleBar()) return space.md;
     const right = props.getHandle?.()?.titleBarRight() ?? 0;
     return right > 0 ? Math.max(space.md, Math.ceil(right) + space.sm) : space.md;
   };
+  const topSafeInset = () => (isMobileSurface() ? safeArea().top : 0);
+  const bottomSafeInset = () => (isMobileSurface() && platform.name === "harmonyos" ? safeArea().bottom : 0);
 
   const windowTitle = () => {
     const name = remoteDesktopTarget()?.deviceName?.trim();
@@ -538,6 +607,15 @@ export function RemoteDesktopSurface(props: {
         },
       ],
     },
+    ...(remoteDesktopHostAllowUnlock()
+      ? [
+          { type: "separator" as const },
+          {
+            label: tr("remoteDesktop.unlockDevice"),
+            onSelect: () => void unlockRemoteDesktop(),
+          },
+        ]
+      : []),
     { type: "separator" },
     {
       label: tr("remoteDesktop.reconnect"),
@@ -545,81 +623,142 @@ export function RemoteDesktopSurface(props: {
     },
   ];
 
-  const controlsDropdownItems = (): DropdownMenuItem[] => [
-    { id: "rd-hdr-mouse", label: tr("remoteDesktop.mouseMode"), header: true },
-    ...MOUSE_MODES.map(mode => ({
-      id: `rd-mouse-${mode}`,
-      label: mouseModeLabel(mode),
-      icon: remoteDesktopMouseMode() === mode ? ("check" as const) : undefined,
-      active: remoteDesktopMouseMode() === mode,
-      onSelect: () => {
-        controlsMenuOpen.set(false);
-        setRemoteDesktopMouseMode(mode);
+  const controlsDropdownItems = (): DropdownMenuItem[] => {
+    const mobile = isMobileSurface();
+    const items: DropdownMenuItem[] = [];
+    if (mobile) {
+      items.push(
+        { id: "rd-hdr-touch", label: tr("remoteDesktop.touchMode"), header: true },
+        ...TOUCH_MODES.map(mode => ({
+          id: `rd-touch-${mode}`,
+          label: touchModeLabel(mode),
+          icon: remoteDesktopTouchMode() === mode ? ("check" as const) : undefined,
+          active: remoteDesktopTouchMode() === mode,
+          onSelect: () => {
+            controlsMenuOpen.set(false);
+            setRemoteDesktopTouchMode(mode);
+          },
+        })),
+        {
+          id: "rd-open-keyboard",
+          label: tr("remoteDesktop.keyboard"),
+          icon: "keyboard",
+          separator: true,
+          onSelect: () => {
+            controlsMenuOpen.set(false);
+            openRemoteDesktopKeyboard();
+          },
+        },
+      );
+    } else {
+      items.push(
+        { id: "rd-hdr-mouse", label: tr("remoteDesktop.mouseMode"), header: true },
+        ...MOUSE_MODES.map(mode => ({
+          id: `rd-mouse-${mode}`,
+          label: mouseModeLabel(mode),
+          icon: remoteDesktopMouseMode() === mode ? ("check" as const) : undefined,
+          active: remoteDesktopMouseMode() === mode,
+          onSelect: () => {
+            controlsMenuOpen.set(false);
+            setRemoteDesktopMouseMode(mode);
+          },
+        })),
+        {
+          id: "rd-lock-mouse",
+          label: tr("remoteDesktop.lockMouse"),
+          separator: true,
+          onSelect: () => {
+            controlsMenuOpen.set(false);
+            lockRemoteDesktopMouse();
+          },
+        },
+      );
+    }
+
+    if (remoteDesktopHostAllowUnlock()) {
+      items.push({
+        id: "rd-unlock-device",
+        label: tr("remoteDesktop.unlockDevice"),
+        icon: "key",
+        separator: mobile,
+        onSelect: () => {
+          controlsMenuOpen.set(false);
+          void unlockRemoteDesktop();
+        },
+      });
+    }
+
+    items.push(
+      {
+        id: "rd-show-stats",
+        label: tr("remoteDesktop.showStats"),
+        icon: remoteDesktopShowStats() ? "check" : undefined,
+        active: remoteDesktopShowStats(),
+        onSelect: () => {
+          controlsMenuOpen.set(false);
+          toggleRemoteDesktopStats();
+        },
       },
-    })),
-    {
-      id: "rd-lock-mouse",
-      label: tr("remoteDesktop.lockMouse"),
-      separator: true,
-      onSelect: () => {
-        controlsMenuOpen.set(false);
-        lockRemoteDesktopMouse();
+      { id: "rd-hdr-shortcuts", label: tr("remoteDesktop.shortcuts"), header: true, separator: true },
+      {
+        id: "rd-key-win",
+        label: tr("remoteDesktop.shortcut.win"),
+        onSelect: () => {
+          controlsMenuOpen.set(false);
+          sendRemoteDesktopShortcut("win");
+        },
       },
-    },
-    {
-      id: "rd-show-stats",
-      label: tr("remoteDesktop.showStats"),
-      icon: remoteDesktopShowStats() ? "check" : undefined,
-      active: remoteDesktopShowStats(),
-      onSelect: () => {
-        controlsMenuOpen.set(false);
-        toggleRemoteDesktopStats();
+      {
+        id: "rd-key-taskmgr",
+        label: tr("remoteDesktop.shortcut.taskManager"),
+        onSelect: () => {
+          controlsMenuOpen.set(false);
+          sendRemoteDesktopShortcut("task_manager");
+        },
       },
-    },
-    { id: "rd-hdr-shortcuts", label: tr("remoteDesktop.shortcuts"), header: true, separator: true },
-    {
-      id: "rd-key-win",
-      label: tr("remoteDesktop.shortcut.win"),
-      onSelect: () => {
-        controlsMenuOpen.set(false);
-        sendRemoteDesktopShortcut("win");
+      {
+        id: "rd-key-alttab",
+        label: tr("remoteDesktop.shortcut.altTab"),
+        onSelect: () => {
+          controlsMenuOpen.set(false);
+          sendRemoteDesktopShortcut("alt_tab");
+        },
       },
-    },
-    {
-      id: "rd-key-taskmgr",
-      label: tr("remoteDesktop.shortcut.taskManager"),
-      onSelect: () => {
-        controlsMenuOpen.set(false);
-        sendRemoteDesktopShortcut("task_manager");
+      {
+        id: "rd-key-prtsc",
+        label: tr("remoteDesktop.shortcut.printScreen"),
+        onSelect: () => {
+          controlsMenuOpen.set(false);
+          sendRemoteDesktopShortcut("print_screen");
+        },
       },
-    },
-    {
-      id: "rd-key-alttab",
-      label: tr("remoteDesktop.shortcut.altTab"),
-      onSelect: () => {
-        controlsMenuOpen.set(false);
-        sendRemoteDesktopShortcut("alt_tab");
-      },
-    },
-    {
-      id: "rd-key-prtsc",
-      label: tr("remoteDesktop.shortcut.printScreen"),
-      onSelect: () => {
-        controlsMenuOpen.set(false);
-        sendRemoteDesktopShortcut("print_screen");
-      },
-    },
-    {
+    );
+
+    if (mobile) {
+      items.push({
+        id: "rd-hide-toolbar",
+        label: tr("remoteDesktop.hideToolbar"),
+        icon: "chevron-up",
+        separator: true,
+        onSelect: () => {
+          controlsMenuOpen.set(false);
+          toolbarCollapsed.set(true);
+        },
+      });
+    }
+
+    items.push({
       id: "rd-reconnect",
       label: tr("remoteDesktop.reconnect"),
       icon: "refresh",
-      separator: true,
+      separator: !mobile,
       onSelect: () => {
         controlsMenuOpen.set(false);
         handleReconnect();
       },
-    },
-  ];
+    });
+    return items;
+  };
 
   const openDisplayMenu = () => {
     if (useNativeWindowMenu()) {
@@ -642,6 +781,7 @@ export function RemoteDesktopSurface(props: {
   const initialShim = () =>
     buildMoonlightThemeScript(untracked(palette), {
       mouseMode: untracked(remoteDesktopMouseMode),
+      touchMode: untracked(remoteDesktopTouchMode),
       showStats: untracked(remoteDesktopShowStats),
     });
 
@@ -654,6 +794,7 @@ export function RemoteDesktopSurface(props: {
         minWidth: 0,
         minHeight: 0,
         flexDirection: "column",
+        paddingBottom: bottomSafeInset(),
         backgroundColor: palette().canvas,
       }}
     >
@@ -664,104 +805,133 @@ export function RemoteDesktopSurface(props: {
         />
       </If>
 
-      {/* Compact top control toolbar (also acts as macOS window drag strip) */}
-      <View
-        testID="remote-desktop-toolbar"
-        desktop={props.nativeWindow && !hasWindowsTitleBar() ? { windowDrag: true } : undefined}
-        style={{
-          height: layout.topBarHeight,
-          flexShrink: 0,
-          paddingLeft: leftInset(),
-          paddingRight: rightInset(),
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          backgroundColor: palette().chromeBg,
-          borderBottomWidth: 1,
-          borderBottomColor: palette().borderSubtle,
-          gap: space.sm,
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 1, minWidth: 0 }}>
-          <Icon name="monitor" size={14} color={palette().textSecondary} />
-          <Text
-            style={{
-              ...textStyle("label", { color: palette().text }),
-              fontWeight: uiFontWeight("600"),
-              flexShrink: 1,
-              minWidth: 0,
-              numberOfLines: 1,
-              textOverflow: "ellipsis",
-            }}
-          >
-            {remoteDesktopTarget()?.deviceName ?? tr("device.remoteDesktop")}
-          </Text>
-          <Badge
-            label={routeTierLabel(remoteDesktopRouteTier())}
-            tone={routeTierTone(remoteDesktopRouteTier())}
-          />
-        </View>
+      {/* Compact top control toolbar (also acts as macOS window drag strip; collapsible on mobile) */}
+      <If when={!toolbarCollapsed() || remoteDesktopPhase() !== "connected"}>
+        <View
+          testID="remote-desktop-toolbar"
+          desktop={props.nativeWindow && !hasWindowsTitleBar() ? { windowDrag: true } : undefined}
+          style={{
+            minHeight: layout.topBarHeight + topSafeInset(),
+            flexShrink: 0,
+            paddingTop: topSafeInset(),
+            paddingLeft: leftInset(),
+            paddingRight: rightInset(),
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            backgroundColor: palette().chromeBg,
+            borderBottomWidth: 1,
+            borderBottomColor: palette().borderSubtle,
+            gap: space.xs,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 1, minWidth: 0 }}>
+            <Icon name="monitor" size={14} color={palette().textSecondary} />
+            <Text
+              style={{
+                ...textStyle("label", { color: palette().text }),
+                fontWeight: uiFontWeight("600"),
+                flexShrink: 1,
+                minWidth: 0,
+                numberOfLines: 1,
+                textOverflow: "ellipsis",
+              }}
+            >
+              {remoteDesktopTarget()?.deviceName ?? tr("device.remoteDesktop")}
+            </Text>
+            <If when={!isMobileSurface() || remoteDesktopRouteTier() !== "unknown"}>
+              <Badge
+                label={routeTierLabel(remoteDesktopRouteTier())}
+                tone={routeTierTone(remoteDesktopRouteTier())}
+                size={isMobileSurface() ? "xs" : "sm"}
+              />
+            </If>
+          </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
-          <View ref={node => displayAnchor.set(node)}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
+            <If when={remoteDesktopPhase() === "connected" && remoteDesktopHostAllowUnlock() && remoteDesktopHostScreenLocked()}>
+              <Button
+                testID="remote-desktop-unlock-button"
+                label={tr("remoteDesktop.unlockDevice")}
+                leadingIcon="key"
+                variant="secondary"
+                size="sm"
+                loading={remoteDesktopUnlocking()}
+                onPress={() => void unlockRemoteDesktop()}
+              />
+            </If>
+
+            <If when={isMobileSurface() && remoteDesktopPhase() === "connected"}>
+              <IconButton
+                testID="remote-desktop-keyboard-button"
+                icon="keyboard"
+                size="sm"
+                accessibilityLabel={tr("remoteDesktop.keyboard")}
+                tooltip={tr("remoteDesktop.keyboard")}
+                onPress={() => openRemoteDesktopKeyboard()}
+              />
+            </If>
+
+            <View ref={node => displayAnchor.set(node)}>
+              <Button
+                testID="remote-desktop-display-menu"
+                label={displayTriggerLabel()}
+                variant="ghost"
+                size="sm"
+                trailingIcon="chevron-down"
+                tooltip={tr("remoteDesktop.displaySettings")}
+                accessibilityLabel={tr("remoteDesktop.displaySettings")}
+                onPress={openDisplayMenu}
+              />
+            </View>
+            <If when={!useNativeWindowMenu()}>
+              <DropdownMenu
+                open={displayMenuOpen()}
+                anchor={displayAnchor()}
+                align="end"
+                onClose={() => displayMenuOpen.set(false)}
+                items={displayDropdownItems()}
+              />
+            </If>
+
+            <View ref={node => controlsAnchor.set(node)}>
+              <IconButton
+                testID="remote-desktop-controls-menu"
+                icon="sliders"
+                size="sm"
+                accessibilityLabel={tr("remoteDesktop.controls")}
+                tooltip={tr("remoteDesktop.controls")}
+                onPress={openControlsMenu}
+              />
+            </View>
+            <If when={!useNativeWindowMenu()}>
+              <DropdownMenu
+                open={controlsMenuOpen()}
+                anchor={controlsAnchor()}
+                align="end"
+                onClose={() => controlsMenuOpen.set(false)}
+                items={controlsDropdownItems()}
+              />
+            </If>
+
+            <If when={Boolean(props.nativeWindow)}>
+              <IconButton
+                icon="maximize"
+                size="sm"
+                accessibilityLabel={tr("shell.menu.zoom")}
+                onPress={() => props.getHandle?.()?.toggleFullscreen()}
+              />
+            </If>
+
             <Button
-              testID="remote-desktop-display-menu"
-              label={displayTriggerLabel()}
-              variant="ghost"
+              label={tr("remoteDesktop.disconnect")}
+              variant="danger"
               size="sm"
-              trailingIcon="chevron-down"
-              tooltip={tr("remoteDesktop.displaySettings")}
-              accessibilityLabel={tr("remoteDesktop.displaySettings")}
-              onPress={openDisplayMenu}
+              onPress={handleClose}
             />
           </View>
-          <If when={!useNativeWindowMenu()}>
-            <DropdownMenu
-              open={displayMenuOpen()}
-              anchor={displayAnchor()}
-              align="end"
-              onClose={() => displayMenuOpen.set(false)}
-              items={displayDropdownItems()}
-            />
-          </If>
-
-          <View ref={node => controlsAnchor.set(node)}>
-            <IconButton
-              testID="remote-desktop-controls-menu"
-              icon="sliders"
-              size="sm"
-              accessibilityLabel={tr("remoteDesktop.controls")}
-              tooltip={tr("remoteDesktop.controls")}
-              onPress={openControlsMenu}
-            />
-          </View>
-          <If when={!useNativeWindowMenu()}>
-            <DropdownMenu
-              open={controlsMenuOpen()}
-              anchor={controlsAnchor()}
-              align="end"
-              onClose={() => controlsMenuOpen.set(false)}
-              items={controlsDropdownItems()}
-            />
-          </If>
-
-          <If when={Boolean(props.nativeWindow)}>
-            <IconButton
-              icon="maximize"
-              size="sm"
-              accessibilityLabel={tr("shell.menu.zoom")}
-              onPress={() => props.getHandle?.()?.toggleFullscreen()}
-            />
-          </If>
-
-          <Button
-            label={tr("remoteDesktop.disconnect")}
-            variant="danger"
-            size="sm"
-            onPress={handleClose}
-          />
         </View>
-      </View>
+      </If>
 
       {/* Relayed-server notice strip so user knows bandwidth is capped while P2P probes */}
       <If when={remoteDesktopPhase() === "connected" && remoteDesktopRouteTier() === "relayed_server"}>
@@ -809,6 +979,7 @@ export function RemoteDesktopSurface(props: {
                 webViewRef?.injectJavaScript(
                   buildMoonlightThemeScript(untracked(palette), {
                     mouseMode: untracked(remoteDesktopMouseMode),
+                    touchMode: untracked(remoteDesktopTouchMode),
                     showStats: untracked(remoteDesktopShowStats),
                   }),
                 );
@@ -822,6 +993,41 @@ export function RemoteDesktopSurface(props: {
               }}
             />
           )}
+        </If>
+
+        {/* Floating restore pill when mobile user collapses the top toolbar for full-screen landscape control */}
+        <If when={toolbarCollapsed() && remoteDesktopPhase() === "connected"}>
+          <View
+            style={{
+              position: "absolute",
+              top: topSafeInset() + space.xs,
+              right: rightInset(),
+              zIndex: 10,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: space.xs,
+              padding: space.xs,
+              borderRadius: radii.pill,
+              backgroundColor: palette().glassOverlayBg,
+              borderWidth: 1,
+              borderColor: palette().borderSubtle,
+              boxShadow: elevationShadow(2),
+            }}
+          >
+            <IconButton
+              icon="keyboard"
+              size="sm"
+              accessibilityLabel={tr("remoteDesktop.keyboard")}
+              onPress={() => openRemoteDesktopKeyboard()}
+            />
+            <IconButton
+              testID="remote-desktop-show-toolbar"
+              icon="chevron-down"
+              size="sm"
+              accessibilityLabel={tr("remoteDesktop.showToolbar")}
+              onPress={() => toolbarCollapsed.set(false)}
+            />
+          </View>
         </If>
 
         <If when={remoteDesktopPhase() === "connecting" || remoteDesktopPhase() === "error"}>

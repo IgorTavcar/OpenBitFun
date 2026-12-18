@@ -94,6 +94,14 @@ pub struct RemoteDesktopCapabilities {
     pub engine: String,
     pub sunshine_installed: bool,
     pub moonlight_installed: bool,
+    /// `true` when this host can run `moonlight-web` locally and expose it over Link
+    /// for mobile controllers (iOS / Android / HarmonyOS).
+    pub supports_host_viewer: bool,
+    /// `true` when the user opted in to "Allow unlocking this device" with a locally stored
+    /// login password on this host.
+    pub allow_unlock_device: bool,
+    /// `true` when the host OS currently reports an active lock screen / secure desktop.
+    pub screen_locked: bool,
 }
 
 /// Request for `remote_desktop_capabilities`.
@@ -151,6 +159,10 @@ pub struct RemoteDesktopOpenRequest {
     pub controller_device_id: Option<String>,
     /// Preferred Sunshine base port slot requested by controller (`47989`, `48029`, ...).
     pub sunshine_base_port: Option<u16>,
+    /// When `true` (used by mobile controllers on iOS / Android / HarmonyOS), the host also
+    /// runs `moonlight-web` against its own loopback Sunshine and exposes it on Link virtual
+    /// TCP port `host_viewer_port`.
+    pub host_viewer: bool,
     pub config: RemoteDesktopSessionConfig,
 }
 
@@ -162,6 +174,13 @@ pub struct RemoteDesktopOpenResponse {
     pub transport_mode: RemoteDesktopTransportMode,
     /// Active Sunshine base HTTP port on the host (offsets: HTTPS `-5`, WebUI `+1`, Video `+9`, Control `+10`, Audio `+11`, RTSP `+21`).
     pub sunshine_base_port: Option<u16>,
+    /// EasyTier virtual TCP port serving host-side `moonlight-web` when `host_viewer` was requested.
+    pub host_viewer_port: Option<u16>,
+    /// Authenticated path (`/api/session-login?token=...&redirect=...`) to open on the
+    /// controller's local TCP tunnel mapped to `host_viewer_port`.
+    pub host_viewer_path: Option<String>,
+    /// `true` when the host was locked and unlocked automatically during session setup.
+    pub unlocked_automatically: bool,
     /// Effective negotiated codec & display info.
     pub codec: RemoteDesktopCodec,
     pub chroma_444: bool,
@@ -183,6 +202,9 @@ pub enum RemoteDesktopControlAction {
     },
     /// Queries live Link route tier and session telemetry.
     GetStats,
+    /// Unlocks the controlled host using its locally stored device password (only when the
+    /// host has opted in to "Allow unlocking this device").
+    Unlock,
 }
 
 /// Request for `remote_desktop_control`.
@@ -288,6 +310,59 @@ pub struct RemoteDesktopLocalViewerOpenResponse {
     pub chroma_444: bool,
     pub active_display: Option<RemoteDesktopDisplayInfo>,
     pub displays: Vec<RemoteDesktopDisplayInfo>,
+    /// `true` when the controlled host was locked and unlocked automatically during connect.
+    pub unlocked_automatically: bool,
+    /// `true` when the controlled host allows remote unlocking during this session.
+    pub allow_unlock_device: bool,
+}
+
+/// Response from `remote_desktop_unlock_status` (`ControllerLocal`).
+///
+/// Never exposes the stored password — only non-sensitive readiness flags.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RemoteDesktopUnlockStatusResponse {
+    /// Whether "Allow unlocking this device" is enabled (defaults to `false`).
+    pub enabled: bool,
+    /// Whether an encrypted local device password is currently stored on this machine.
+    pub has_password: bool,
+    /// Whether this OS supports remote lock-screen unlocking.
+    pub supported: bool,
+    /// Whether the OS unlock prerequisite is ready (e.g., macOS Screen Sharing or Windows unlock helper).
+    pub helper_ready: bool,
+    /// Machine-readable reason when `supported == false` or `helper_ready == false`.
+    pub setup_reason: Option<String>,
+    /// Local OS username that will be unlocked.
+    pub username: String,
+    /// Host OS identifier (`macos`, `windows`, `linux`).
+    pub platform: String,
+    /// Whether this device's screen is currently locked.
+    pub screen_locked: bool,
+}
+
+/// Request for `remote_desktop_set_unlock` (`ControllerLocal`).
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RemoteDesktopSetUnlockRequest {
+    pub enabled: bool,
+    /// Local OS login password/PIN. Stored strictly encrypted on this machine; cleared
+    /// immediately when `enabled == false`.
+    pub password: Option<String>,
+    /// Optional OS account username override (defaults to current OS user).
+    pub username: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteDesktopSetUnlockRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteDesktopSetUnlockRequest")
+            .field("enabled", &self.enabled)
+            .field(
+                "has_password",
+                &self.password.as_ref().is_some_and(|p| !p.is_empty()),
+            )
+            .field("username", &self.username)
+            .finish()
+    }
 }
 
 /// Request for `remote_desktop_local_viewer_close` (`ControllerLocal`).
@@ -340,5 +415,31 @@ mod tests {
         let stats_json = serde_json::to_string(&stats_req).unwrap();
         let stats_back: RemoteDesktopControlRequest = serde_json::from_str(&stats_json).unwrap();
         assert_eq!(stats_back, stats_req);
+
+        let unlock_req = RemoteDesktopControlRequest {
+            session_id: "rd-1".to_string(),
+            control: RemoteDesktopControlAction::Unlock,
+        };
+        let unlock_json = serde_json::to_string(&unlock_req).unwrap();
+        let unlock_back: RemoteDesktopControlRequest = serde_json::from_str(&unlock_json).unwrap();
+        assert_eq!(unlock_back, unlock_req);
+    }
+
+    #[test]
+    fn legacy_open_response_and_unlock_request_redact_password() {
+        let legacy: RemoteDesktopOpenResponse =
+            serde_json::from_str(r#"{"sessionId":"rd-old"}"#).unwrap();
+        assert!(!legacy.unlocked_automatically);
+        assert_eq!(legacy.host_viewer_port, None);
+        assert_eq!(legacy.host_viewer_path, None);
+
+        let req = RemoteDesktopSetUnlockRequest {
+            enabled: true,
+            password: Some("super-secret-pass".to_string()),
+            username: Some("alice".to_string()),
+        };
+        let debug_str = format!("{req:?}");
+        assert!(!debug_str.contains("super-secret-pass"));
+        assert!(debug_str.contains("has_password: true"));
     }
 }

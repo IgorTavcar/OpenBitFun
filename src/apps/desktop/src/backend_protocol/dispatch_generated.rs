@@ -545,6 +545,8 @@ pub const NATIVE_COMMANDS: &[(&str, NativeCommandSupport)] = &[
     ("remote_desktop_local_viewer_close", NativeCommandSupport::Native),
     ("remote_desktop_local_viewer_open", NativeCommandSupport::Native),
     ("remote_desktop_open", NativeCommandSupport::Native),
+    ("remote_desktop_set_unlock", NativeCommandSupport::Native),
+    ("remote_desktop_unlock_status", NativeCommandSupport::Native),
     ("remote_download_to_local_path", NativeCommandSupport::Native),
     ("remote_execute", NativeCommandSupport::Native),
     ("remote_exists", NativeCommandSupport::Native),
@@ -1305,6 +1307,8 @@ pub(super) fn dispatch<'a>(
         "remote_desktop_local_viewer_close" => command_remote_desktop_local_viewer_close(host, args),
         "remote_desktop_local_viewer_open" => command_remote_desktop_local_viewer_open(host, args),
         "remote_desktop_open" => command_remote_desktop_open(host, args),
+        "remote_desktop_set_unlock" => command_remote_desktop_set_unlock(host, args),
+        "remote_desktop_unlock_status" => command_remote_desktop_unlock_status(host, args),
         "remote_download_to_local_path" => command_remote_download_to_local_path(host, args),
         "remote_execute" => command_remote_execute(host, args),
         "remote_exists" => command_remote_exists(host, args),
@@ -6841,6 +6845,24 @@ fn command_remote_desktop_open(host: &Arc<NativeHost>, args: Value) -> DispatchF
         let result = crate::api::remote_desktop_api::remote_desktop_open(
             arg(&args, "request", "remote_desktop_open")?,
         ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_remote_desktop_set_unlock(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::api::remote_desktop_api::remote_desktop_set_unlock(
+            arg(&args, "request", "remote_desktop_set_unlock")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_remote_desktop_unlock_status(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::api::remote_desktop_api::remote_desktop_unlock_status().await;
         CommandResponse(result).finish()
     })
 }

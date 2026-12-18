@@ -5,17 +5,21 @@
 // - Native Desktop: `remote_desktop_local_viewer_open` (ControllerLocal) opens a managed
 //   `127.0.0.1` Moonlight-Web stream session auto-paired with the target device's Sunshine
 //   sidecar over EasyTier Link, displayed inside a dedicated standalone OS window.
-// - Mobile / Browser controllers degrade loudly until host-hosted Moonlight-Web gateway
-//   routing is enabled.
+// - Native Mobile (iOS / Android / HarmonyOS): `remote_desktop_open({ hostViewer: true })`
+//   runs `moonlight-web` on the controlled host and streams over a Link TCP tunnel opened
+//   by `controllerPort().remoteDesktopTunnel` into the full-viewport `<WebView>`.
+// - Browser controllers degrade loudly with `unsupported_controller`.
 
-import { cleanup, computed, signal } from "nsh";
-import { invokeCommand, listenEvent } from "./bridge";
+import { cleanup, computed, platform, signal } from "nsh";
+import { entryDeviceId, invokeCommand, invokeRawCommand, listenEvent } from "./bridge";
 import { controllerPort } from "./controller/controllerPort";
+import { controllerAccount } from "./controller/controllerStore";
 import { currentLocale, localizeHostError, tr } from "./i18n";
 import { pushToast } from "./ui/overlays";
 
 export type RemoteDesktopCodec = "h264" | "hevc" | "av1";
 export type RemoteDesktopTransportMode = "sunshine_moonlight";
+export type RemoteDesktopDataTransport = "auto" | "websocket";
 export type RemoteDesktopRouteTier =
   | "direct_lan"
   | "direct_wan"
@@ -25,6 +29,7 @@ export type RemoteDesktopRouteTier =
 
 export type RemoteDesktopResolution = "window" | "720p" | "1080p" | "1440p" | "4k";
 export type RemoteDesktopMouseMode = "follow" | "relative" | "localCursor";
+export type RemoteDesktopTouchMode = "pointAndDrag" | "mouseRelative" | "touch" | "localCursor";
 export type RemoteDesktopShortcutId = "win" | "task_manager" | "alt_tab" | "print_screen";
 
 export interface RemoteDesktopDisplayInfo {
@@ -71,6 +76,38 @@ export interface RemoteDesktopHostSessionInfo {
   privacyScreenActive: boolean;
 }
 
+export interface RemoteDesktopUnlockStatus {
+  enabled: boolean;
+  hasPassword: boolean;
+  supported: boolean;
+  helperReady: boolean;
+  setupReason: string | null;
+  username: string;
+  platform: string;
+  screenLocked: boolean;
+}
+
+interface HostCapabilities {
+  supportsHostViewer?: boolean;
+  allowUnlockDevice?: boolean;
+  screenLocked?: boolean;
+}
+
+interface RemoteOpenResponse {
+  sessionId: string;
+  transportMode: RemoteDesktopTransportMode;
+  sunshineBasePort?: number | null;
+  hostViewerPort?: number | null;
+  hostViewerPath?: string | null;
+  unlockedAutomatically?: boolean;
+  routeTier: RemoteDesktopRouteTier;
+  codec: RemoteDesktopCodec;
+  chroma444: boolean;
+  activeDisplay?: RemoteDesktopDisplayInfo | null;
+  displays?: RemoteDesktopDisplayInfo[];
+  capabilities?: HostCapabilities | null;
+}
+
 interface LocalViewerOpenResponse {
   viewerId: string;
   sessionId: string;
@@ -81,6 +118,8 @@ interface LocalViewerOpenResponse {
   chroma444: boolean;
   activeDisplay?: RemoteDesktopDisplayInfo | null;
   displays?: RemoteDesktopDisplayInfo[];
+  unlockedAutomatically?: boolean;
+  allowUnlockDevice?: boolean;
 }
 
 interface ControlResponse {
@@ -94,11 +133,14 @@ interface ControlResponse {
 export interface RemoteDesktopStreamPreferences {
   resolution: RemoteDesktopResolution;
   language: "zh-CN" | "en";
+  dataTransport?: RemoteDesktopDataTransport;
 }
 
 export interface RemoteDesktopWebViewBridge {
   reloadStream(prefs: RemoteDesktopStreamPreferences): void;
   setMouseMode(mode: RemoteDesktopMouseMode): void;
+  setTouchMode?(mode: RemoteDesktopTouchMode): void;
+  openKeyboard?(): void;
   setShowStats(enabled: boolean): void;
   lockMouse(): void;
   sendShortcut(shortcut: RemoteDesktopShortcutId): void;
@@ -115,13 +157,23 @@ export const remoteDesktopViewerId = signal<string | null>(null);
 export const remoteDesktopDisplays = signal<RemoteDesktopDisplayInfo[]>([]);
 export const remoteDesktopRouteTier = signal<RemoteDesktopRouteTier>("unknown");
 export const remoteDesktopTransportMode = signal<RemoteDesktopTransportMode>("sunshine_moonlight");
+export const remoteDesktopDataTransport = signal<RemoteDesktopDataTransport>("auto");
 export const remoteDesktopCodec = signal<RemoteDesktopCodec>("h264");
 export const remoteDesktopStats = signal<RemoteDesktopStats | null>(null);
+export const remoteDesktopHostAllowUnlock = signal(false);
+export const remoteDesktopHostScreenLocked = signal(false);
+export const remoteDesktopUnlocking = signal(false);
 
-// Ephemeral viewer display & input controls owned by the desktop window toolbar.
+// Ephemeral viewer display & input controls owned by the desktop / mobile toolbar.
 export const remoteDesktopResolution = signal<RemoteDesktopResolution>("1080p");
 export const remoteDesktopMouseMode = signal<RemoteDesktopMouseMode>("follow");
+export const remoteDesktopTouchMode = signal<RemoteDesktopTouchMode>("pointAndDrag");
 export const remoteDesktopShowStats = signal(false);
+
+// Local-only host setting ("Allow unlocking this device") in Settings -> Account -> Devices.
+export const remoteDesktopUnlockStatus = signal<RemoteDesktopUnlockStatus | null>(null);
+export const remoteDesktopUnlockLoaded = signal(false);
+export const remoteDesktopUnlockSaving = signal(false);
 
 export interface RemoteDesktopWindowHost {
   open(title: string): void;
@@ -153,6 +205,7 @@ export const remoteDesktopHostSessions = signal<RemoteDesktopHostSessionInfo[]>(
 let statsTimer: ReturnType<typeof setInterval> | null = null;
 let openSeq = 0;
 let indicatorInitialized = false;
+let activeMobileTunnelId: number | null = null;
 
 function stopStatsPolling(): void {
   if (statsTimer !== null) {
@@ -171,7 +224,7 @@ function startStatsPolling(deviceId: string, sessionId: string): void {
     void invokeCommand<ControlResponse>(
       "remote_desktop_control",
       { sessionId, control: { action: "get_stats" } },
-      { target: deviceId },
+      { target: deviceId === "local" ? undefined : deviceId },
     )
       .then(res => {
         if (remoteDesktopSessionId() !== sessionId) return;
@@ -179,6 +232,7 @@ function startStatsPolling(deviceId: string, sessionId: string): void {
           remoteDesktopStats.set(res.stats);
           remoteDesktopRouteTier.set(res.stats.routeTier);
           remoteDesktopCodec.set(res.stats.codec);
+          remoteDesktopHostScreenLocked.set(Boolean(res.stats.secureDesktopActive));
         }
         if (Array.isArray(res?.displays) && res.displays.length > 0) {
           remoteDesktopDisplays.set(res.displays);
@@ -196,13 +250,14 @@ export function currentStreamPreferences(): RemoteDesktopStreamPreferences {
   return {
     resolution: remoteDesktopResolution(),
     language: currentMoonlightLanguage(),
+    dataTransport: remoteDesktopDataTransport(),
   };
 }
 
 /**
  * Rewrites the `stream.html` query parameters inside either `/api/session-login?token=...&redirect=...`
- * or a direct `/stream.html?...` URL so initial connects honor the user's chosen resolution and UI
- * language while letting Moonlight-Web manage frame rate and bitrate automatically.
+ * or a direct `/stream.html?...` URL so initial connects honor the user's chosen resolution,
+ * transport, and UI language while letting Moonlight-Web manage frame rate and bitrate automatically.
  */
 export function applyStreamPreferencesToViewerUrl(
   viewerUrl: string,
@@ -210,6 +265,7 @@ export function applyStreamPreferencesToViewerUrl(
 ): string {
   try {
     const outer = new URL(viewerUrl);
+    const transport = prefs.dataTransport ?? "auto";
     const applyParams = (params: URLSearchParams) => {
       const videoSize = prefs.resolution === "window" ? "native" : prefs.resolution;
       params.set("videoSize", videoSize);
@@ -217,7 +273,7 @@ export function applyStreamPreferencesToViewerUrl(
       params.delete("videoSizeCustom.height");
       params.delete("fps");
       params.delete("bitrate");
-      params.set("dataTransport", "auto");
+      params.set("dataTransport", transport);
       params.set("language", prefs.language);
     };
 
@@ -263,6 +319,15 @@ export function setRemoteDesktopMouseMode(mode: RemoteDesktopMouseMode): void {
   activeWebViewBridge?.setMouseMode(mode);
 }
 
+export function setRemoteDesktopTouchMode(mode: RemoteDesktopTouchMode): void {
+  remoteDesktopTouchMode.set(mode);
+  activeWebViewBridge?.setTouchMode?.(mode);
+}
+
+export function openRemoteDesktopKeyboard(): void {
+  activeWebViewBridge?.openKeyboard?.();
+}
+
 export function toggleRemoteDesktopStats(): void {
   const next = !remoteDesktopShowStats();
   remoteDesktopShowStats.set(next);
@@ -277,7 +342,88 @@ export function sendRemoteDesktopShortcut(shortcut: RemoteDesktopShortcutId): vo
   activeWebViewBridge?.sendShortcut(shortcut);
 }
 
-/** Human-readable error mapping for explicit host refusal, sidecar, and permission codes. */
+/** Sends an explicit unlock request to the controlled host during an active session. */
+export async function unlockRemoteDesktop(): Promise<void> {
+  const sessionId = remoteDesktopSessionId();
+  const target = remoteDesktopTarget();
+  if (!sessionId || !target?.deviceId || remoteDesktopUnlocking()) return;
+  remoteDesktopUnlocking.set(true);
+  try {
+    const res = await invokeCommand<ControlResponse>(
+      "remote_desktop_control",
+      { sessionId, control: { action: "unlock" } },
+      { target: target.deviceId === "local" ? undefined : target.deviceId },
+    );
+    remoteDesktopHostScreenLocked.set(false);
+    pushToast(
+      res?.notice === "already_unlocked"
+        ? tr("remoteDesktop.alreadyUnlockedToast")
+        : tr("remoteDesktop.unlockedToast"),
+      "success",
+    );
+  } catch (error) {
+    pushToast(formatRemoteDesktopError(error), "error");
+  } finally {
+    remoteDesktopUnlocking.set(false);
+  }
+}
+
+/** Loads this device's local-only "Allow unlocking this device" status (`ControllerLocal`). */
+export async function loadRemoteDesktopUnlockStatus(): Promise<void> {
+  if (controllerPort()) return;
+  try {
+    const status = await invokeRawCommand<RemoteDesktopUnlockStatus>("remote_desktop_unlock_status", {});
+    if (status && typeof status === "object") {
+      remoteDesktopUnlockStatus.set({
+        enabled: status.enabled === true,
+        hasPassword: status.hasPassword === true,
+        supported: status.supported !== false,
+        helperReady: status.helperReady === true,
+        setupReason: typeof status.setupReason === "string" ? status.setupReason : null,
+        username: typeof status.username === "string" ? status.username : "",
+        platform: typeof status.platform === "string" ? status.platform : platform.os,
+        screenLocked: status.screenLocked === true,
+      });
+    }
+  } catch {
+    // Older desktop builds or minimal test backends may not expose unlock status yet.
+  } finally {
+    remoteDesktopUnlockLoaded.set(true);
+  }
+}
+
+/** Updates local-only "Allow unlocking this device" settings (encrypts locally or wipes on disable). */
+export async function saveRemoteDesktopUnlock(input: {
+  enabled: boolean;
+  password?: string;
+  username?: string;
+}): Promise<RemoteDesktopUnlockStatus> {
+  remoteDesktopUnlockSaving.set(true);
+  try {
+    const next = await invokeCommand<RemoteDesktopUnlockStatus>("remote_desktop_set_unlock", {
+      enabled: input.enabled,
+      password: input.password ?? null,
+      username: input.username ?? null,
+    });
+    const normalized: RemoteDesktopUnlockStatus = {
+      enabled: next?.enabled === true,
+      hasPassword: next?.hasPassword === true,
+      supported: next?.supported !== false,
+      helperReady: next?.helperReady === true,
+      setupReason: typeof next?.setupReason === "string" ? next.setupReason : null,
+      username: typeof next?.username === "string" ? next.username : "",
+      platform: typeof next?.platform === "string" ? next.platform : platform.os,
+      screenLocked: next?.screenLocked === true,
+    };
+    remoteDesktopUnlockStatus.set(normalized);
+    remoteDesktopUnlockLoaded.set(true);
+    return normalized;
+  } finally {
+    remoteDesktopUnlockSaving.set(false);
+  }
+}
+
+/** Human-readable error mapping for explicit host refusal, sidecar, unlock, and permission codes. */
 export function formatRemoteDesktopError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error ?? "");
   if (raw.includes("remote_control_disabled")) return tr("remoteDesktop.error.controlDisabled");
@@ -290,6 +436,33 @@ export function formatRemoteDesktopError(error: unknown): string {
   }
   if (raw.includes("mobile_unsupported") || raw.includes("unsupported_controller")) {
     return tr("remoteDesktop.error.desktopControllerRequired");
+  }
+  if (raw.includes("unlock_password_required")) {
+    return tr("remoteDesktop.error.unlockPasswordRequired");
+  }
+  if (raw.includes("unlock_invalid_password")) {
+    return tr("remoteDesktop.error.unlockInvalidPassword");
+  }
+  if (raw.includes("unlock_macos_screen_sharing_required")) {
+    return tr("remoteDesktop.error.unlockMacosScreenSharing");
+  }
+  if (raw.includes("unlock_windows_setup_required")) {
+    return tr("remoteDesktop.error.unlockWindowsSetup");
+  }
+  if (raw.includes("unlock_linux_loginctl_required")) {
+    return tr("remoteDesktop.error.unlockLinuxLoginctl");
+  }
+  if (raw.includes("unlock_auth_failed")) {
+    return tr("remoteDesktop.error.unlockAuthFailed");
+  }
+  if (raw.includes("unlock_still_locked")) {
+    return tr("remoteDesktop.error.unlockStillLocked");
+  }
+  if (raw.includes("unlock_disabled")) {
+    return tr("remoteDesktop.error.unlockDisabled");
+  }
+  if (raw.includes("unlock_unsupported_platform")) {
+    return tr("remoteDesktop.error.unlockUnsupported");
   }
   if (raw.includes("macos_screen_recording_permission_required")) {
     return tr("remoteDesktop.error.screenRecordingPermission");
@@ -372,13 +545,84 @@ export async function openRemoteDesktop(
   remoteDesktopViewerUrl.set(null);
   remoteDesktopStats.set(null);
   remoteDesktopRouteTier.set("unknown");
+  remoteDesktopHostAllowUnlock.set(false);
+  remoteDesktopHostScreenLocked.set(false);
   remoteDesktopWindowHost()?.open(formatWindowTitle(deviceName));
 
   const port = controllerPort();
   try {
     if (port) {
-      // Mobile and browser controllers cannot spawn desktop Moonlight-Web sidecars locally.
-      throw new Error("unsupported_controller");
+      if (!port.remoteDesktopTunnel) {
+        // Browser controllers cannot open raw EasyTier TCP tunnels directly.
+        throw new Error("unsupported_controller");
+      }
+
+      const linkTargetId = deviceId === "local" ? (entryDeviceId() ?? "") : deviceId;
+      if (!linkTargetId) {
+        throw new Error("unreachable");
+      }
+      const mobileName =
+        platform.name === "harmonyos"
+          ? "HarmonyOS"
+          : platform.os === "ios"
+            ? "iOS"
+            : platform.os === "android"
+              ? "Android"
+              : "Mobile";
+      const opened = await invokeCommand<RemoteOpenResponse>(
+        "remote_desktop_open",
+        {
+          controllerName: mobileName,
+          controllerDeviceId: controllerAccount()?.deviceId ?? null,
+          hostViewer: true,
+          config: defaultSessionConfig(),
+        },
+        { target: deviceId === "local" ? undefined : deviceId },
+      );
+
+      if (!opened.hostViewerPort || !opened.hostViewerPath) {
+        void invokeCommand(
+          "remote_desktop_close",
+          { sessionId: opened.sessionId, reason: "upgrade_required" },
+          { target: deviceId === "local" ? undefined : deviceId },
+        ).catch(() => undefined);
+        throw new Error("remote_desktop_upgrade_required");
+      }
+
+      const tunnel = await port.remoteDesktopTunnel.open(linkTargetId, opened.hostViewerPort);
+      if (seq !== openSeq) {
+        void port.remoteDesktopTunnel.close(tunnel.tunnelId);
+        void invokeCommand(
+          "remote_desktop_close",
+          { sessionId: opened.sessionId, reason: "cancelled" },
+          { target: deviceId === "local" ? undefined : deviceId },
+        ).catch(() => undefined);
+        return;
+      }
+
+      activeMobileTunnelId = tunnel.tunnelId;
+      remoteDesktopDataTransport.set("websocket");
+      remoteDesktopViewerId.set(null);
+      remoteDesktopSessionId.set(opened.sessionId);
+      remoteDesktopTransportMode.set(opened.transportMode);
+      remoteDesktopRouteTier.set(opened.routeTier);
+      remoteDesktopCodec.set(opened.codec);
+      remoteDesktopDisplays.set(opened.displays ?? []);
+      remoteDesktopHostAllowUnlock.set(Boolean(opened.capabilities?.allowUnlockDevice));
+      remoteDesktopHostScreenLocked.set(Boolean(opened.capabilities?.screenLocked));
+      const baseUrl = `http://127.0.0.1:${tunnel.localPort}${opened.hostViewerPath}`;
+      remoteDesktopViewerUrl.set(
+        applyStreamPreferencesToViewerUrl(baseUrl, currentStreamPreferences()),
+      );
+      remoteDesktopPhase.set("connected");
+      startStatsPolling(deviceId, opened.sessionId);
+
+      if (opened.unlockedAutomatically) {
+        pushToast(tr("remoteDesktop.unlockedAutomatically"), "success");
+      } else if (opened.capabilities?.screenLocked && !opened.capabilities?.allowUnlockDevice) {
+        pushToast(tr("remoteDesktop.lockedHint"), "info");
+      }
+      return;
     }
 
     const res = await invokeCommand<LocalViewerOpenResponse>(
@@ -393,6 +637,7 @@ export async function openRemoteDesktop(
       void invokeCommand("remote_desktop_local_viewer_close", { viewerId: res.viewerId }).catch(() => undefined);
       return;
     }
+    remoteDesktopDataTransport.set("auto");
     remoteDesktopViewerId.set(res.viewerId);
     remoteDesktopSessionId.set(res.sessionId);
     remoteDesktopViewerUrl.set(
@@ -402,8 +647,12 @@ export async function openRemoteDesktop(
     remoteDesktopRouteTier.set(res.routeTier);
     remoteDesktopCodec.set(res.codec);
     remoteDesktopDisplays.set(res.displays ?? []);
+    remoteDesktopHostAllowUnlock.set(Boolean(res.allowUnlockDevice));
     remoteDesktopPhase.set("connected");
     startStatsPolling(deviceId, res.sessionId);
+    if (res.unlockedAutomatically) {
+      pushToast(tr("remoteDesktop.unlockedAutomatically"), "success");
+    }
   } catch (error) {
     if (seq !== openSeq) return;
     remoteDesktopError.set(formatRemoteDesktopError(error));
@@ -411,13 +660,15 @@ export async function openRemoteDesktop(
   }
 }
 
-/** Closes the active remote desktop session cleanly across local Moonlight bridge and remote host. */
+/** Closes the active remote desktop session cleanly across local Moonlight bridge, mobile tunnel, and remote host. */
 export async function closeRemoteDesktop(options?: { keepWindow?: boolean }): Promise<void> {
   openSeq++;
   stopStatsPolling();
   const viewerId = remoteDesktopViewerId();
   const sessionId = remoteDesktopSessionId();
   const target = remoteDesktopTarget();
+  const tunnelId = activeMobileTunnelId;
+  activeMobileTunnelId = null;
 
   remoteDesktopOpen.set(false);
   remoteDesktopPhase.set("idle");
@@ -426,19 +677,24 @@ export async function closeRemoteDesktop(options?: { keepWindow?: boolean }): Pr
   remoteDesktopViewerId.set(null);
   remoteDesktopSessionId.set(null);
   remoteDesktopStats.set(null);
+  remoteDesktopHostAllowUnlock.set(false);
+  remoteDesktopHostScreenLocked.set(false);
 
   if (!options?.keepWindow) {
     remoteDesktopWindowHost()?.close();
   }
 
   const port = controllerPort();
+  if (tunnelId !== null && port?.remoteDesktopTunnel) {
+    void port.remoteDesktopTunnel.close(tunnelId);
+  }
   if (viewerId && !port) {
     void invokeCommand("remote_desktop_local_viewer_close", { viewerId }).catch(() => undefined);
   } else if (sessionId && target?.deviceId) {
     void invokeCommand(
       "remote_desktop_close",
       { sessionId, reason: "viewer_closed" },
-      { target: target.deviceId },
+      { target: target.deviceId === "local" ? undefined : target.deviceId },
     ).catch(() => undefined);
   }
 }

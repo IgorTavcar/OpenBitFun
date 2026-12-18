@@ -8,7 +8,8 @@
 // E2E peer migration, and live/offline unbind actions. Older 2.0 hosts fall
 // back cleanly to local status.
 
-import { cleanup, computed, signal, Text, View } from "nsh";
+import { cleanup, computed, platform, signal, Text, View } from "nsh";
+import { controllerPort } from "../controller/controllerPort";
 import { formatCount } from "../format";
 import {
   connectorBusy,
@@ -50,6 +51,14 @@ import type { FleetDevice } from "../fleetTypes";
 import { localizeHostError, tr } from "../i18n";
 import { loadObpStatus, obpStatus } from "../obpStore";
 import { superAgentUi } from "../productGates";
+import {
+  formatRemoteDesktopError,
+  loadRemoteDesktopUnlockStatus,
+  remoteDesktopUnlockLoaded,
+  remoteDesktopUnlockSaving,
+  remoteDesktopUnlockStatus,
+  saveRemoteDesktopUnlock,
+} from "../remoteDesktopStore";
 import { compactLayout, layout, palette, space, textStyle } from "../theme";
 import { deviceException, stateColor, StateMark } from "../ui/fleet";
 import { Icon, type IconName } from "../ui/icons";
@@ -1074,6 +1083,181 @@ function AllowControlRow() {
   );
 }
 
+/**
+ * Local-only "Allow unlocking this device" sub-option directly under "Allow other devices to
+ * control this device". Defaults to OFF; turning it ON opens a single direct password dialog
+ * stating clearly that the password is stored strictly encrypted on this device only.
+ */
+function AllowUnlockRow() {
+  if (!controllerPort() && !remoteDesktopUnlockLoaded()) {
+    void loadRemoteDesktopUnlockStatus();
+  }
+  const modalOpen = signal(false);
+  const updatingPassword = signal(false);
+  const passwordDraft = signal("");
+  const showPassword = signal(false);
+  const modalError = signal<string | null>(null);
+
+  const remoteControlEnabled = () => connectorStatus()?.remoteControlAllowed === true;
+  const unlockEnabled = () => remoteDesktopUnlockStatus()?.enabled === true;
+  const hostPlatform = () => remoteDesktopUnlockStatus()?.platform || platform.os;
+  const helperReady = () => remoteDesktopUnlockStatus()?.helperReady === true;
+
+  const openModal = (isUpdate: boolean) => {
+    updatingPassword.set(isUpdate);
+    passwordDraft.set("");
+    showPassword.set(false);
+    modalError.set(null);
+    modalOpen.set(true);
+  };
+
+  const closeModal = () => {
+    if (remoteDesktopUnlockSaving()) return;
+    modalOpen.set(false);
+    passwordDraft.set("");
+    modalError.set(null);
+  };
+
+  const submitUnlock = async () => {
+    const pw = passwordDraft();
+    if (!pw) {
+      modalError.set(tr("remoteDesktop.error.unlockPasswordRequired"));
+      return;
+    }
+    modalError.set(null);
+    try {
+      await saveRemoteDesktopUnlock({ enabled: true, password: pw });
+      modalOpen.set(false);
+      passwordDraft.set("");
+      pushToast(tr("devices.remoteUnlockEnabledToast"), "success");
+    } catch (error) {
+      modalError.set(formatRemoteDesktopError(error));
+    }
+  };
+
+  const handleToggle = (next: boolean) => {
+    if (next) {
+      openModal(false);
+      return;
+    }
+    void (async () => {
+      try {
+        await saveRemoteDesktopUnlock({ enabled: false });
+        pushToast(tr("devices.remoteUnlockDisabledToast"), "info");
+      } catch (error) {
+        pushToast(formatRemoteDesktopError(error), "error");
+      }
+    })();
+  };
+
+  const setupHint = () => {
+    if (helperReady()) return "";
+    if (hostPlatform() === "macos") return tr("devices.remoteUnlockMacosSetupHint");
+    if (hostPlatform() === "windows") return tr("devices.remoteUnlockWindowsSetupHint");
+    return "";
+  };
+
+  return (
+    <If when={!controllerPort() && connectorStatus()?.remoteControlAllowed !== undefined}>
+      <ConfigRow
+        label={tr("devices.remoteUnlockAllowed")}
+        description={tr("devices.remoteUnlockAllowedHint")}
+        topDivider
+        divider={false}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+          <If when={unlockEnabled() && remoteControlEnabled()}>
+            <Button
+              testID="remote-unlock-change-password"
+              label={tr("devices.remoteUnlockChangePassword")}
+              variant="ghost"
+              size="sm"
+              disabled={remoteDesktopUnlockSaving()}
+              onPress={() => openModal(true)}
+            />
+          </If>
+          <ToggleSwitch
+            value={unlockEnabled()}
+            disabled={!remoteControlEnabled() || remoteDesktopUnlockSaving()}
+            accessibilityLabel="remote-unlock-allowed"
+            onChange={handleToggle}
+          />
+        </View>
+      </ConfigRow>
+
+      <ModalDialog
+        open={modalOpen()}
+        title={updatingPassword() ? tr("devices.remoteUnlockUpdateTitle") : tr("devices.remoteUnlockModalTitle")}
+        size="sm"
+        accessibilityLabel="remote-unlock-password-modal"
+        onClose={closeModal}
+        footer={
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: space.sm, flex: 1 }}>
+            <Button
+              testID="remote-unlock-submit"
+              label={updatingPassword() ? tr("devices.remoteUnlockUpdateSave") : tr("devices.remoteUnlockSave")}
+              variant="primary"
+              size="sm"
+              accessibilityLabel="remote-unlock-submit"
+              loading={remoteDesktopUnlockSaving()}
+              disabled={remoteDesktopUnlockSaving() || !passwordDraft()}
+              onPress={() => void submitUnlock()}
+            />
+          </View>
+        }
+      >
+        <View style={{ gap: space.md }}>
+          <InputBox
+            variant="soft"
+            label={tr("devices.remoteUnlockPasswordLabel")}
+            leadingIcon="key"
+            masked={!showPassword()}
+            value={passwordDraft()}
+            placeholder={
+              hostPlatform() === "windows"
+                ? tr("devices.remoteUnlockPasswordPlaceholderWindows")
+                : tr("devices.remoteUnlockPasswordPlaceholder")
+            }
+            accessibilityLabel="remote-unlock-password-input"
+            testID="remote-unlock-password-input"
+            trailing={
+              <IconButton
+                icon={showPassword() ? "eye-off" : "eye"}
+                size="xs"
+                accessibilityLabel="remote-unlock-toggle-password"
+                onPress={() => showPassword.update(v => !v)}
+              />
+            }
+            onChange={v => {
+              passwordDraft.set(v);
+              if (modalError()) modalError.set(null);
+            }}
+            onSubmit={() => void submitUnlock()}
+          />
+          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: space.xs }}>
+            <View style={{ paddingTop: 2 }}>
+              <Icon name="shield-check" size={14} color={palette().textSecondary} />
+            </View>
+            <Text style={{ ...textStyle("caption", { color: palette().textSecondary }), flex: 1 }}>
+              {tr("devices.remoteUnlockLocalOnlyNotice")}
+            </Text>
+          </View>
+          <If when={setupHint()}>
+            {hint => (
+              <Text style={textStyle("caption", { color: palette().textMuted })}>
+                {hint()}
+              </Text>
+            )}
+          </If>
+          <If when={modalError()}>
+            {err => <FloatingNotice tone="danger" message={err()} />}
+          </If>
+        </View>
+      </ModalDialog>
+    </If>
+  );
+}
+
 const DEVICE_ROWS_PER_PAGE = 5;
 
 /** Keep the navigator's display order. Only mount the visible page of each disclosure. */
@@ -1165,6 +1349,7 @@ function AccountDevicesSection() {
       </ConfigSection>
       <ConfigSection title={tr("settings.devicesPage.access")} accessibilityLabel="account-this-device-group" flush notice={<PageError owner="device" />}>
         <AllowControlRow />
+        <AllowUnlockRow />
         <ConfigRow
           label={tr("settings.devicesPage.phone")}
           accessibilityLabel="account-open-on-phone"

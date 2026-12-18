@@ -689,6 +689,8 @@ const FLEET_ROUTES: &[FleetRouting] = &[
     local("remote_desktop_local_viewer_close"),
     local("remote_desktop_local_viewer_open"),
     target("remote_desktop_open"),
+    local("remote_desktop_set_unlock"),
+    local("remote_desktop_unlock_status"),
     target("remote_download_to_local_path"),
     target("remote_execute"),
     target("remote_exists"),

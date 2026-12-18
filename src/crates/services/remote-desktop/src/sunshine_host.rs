@@ -31,8 +31,10 @@ use serde_json::json;
 use tokio::process::Child;
 
 use crate::binaries::{find_moonlight_web_binary, find_sunshine_binary, runtime_state_dir};
+use crate::moonlight_viewer::MoonlightViewerManager;
 use crate::ports::{pick_free_local_slot, route_tier_from_mesh, SunshinePorts};
-use crate::tunnel::HostSunshineTunnel;
+use crate::tunnel::{HostSunshineTunnel, HostViewerTcpTunnel};
+use crate::unlock::RemoteUnlockManager;
 
 /// Callback invoked whenever incoming host sessions start or end so the controlled
 /// desktop UI can display a live indicator banner with one-click disconnect.
@@ -52,11 +54,13 @@ struct ManagedSunshine {
     pass: String,
     child: Child,
     tunnel: Option<HostSunshineTunnel>,
+    host_viewer_tunnel: Option<HostViewerTcpTunnel>,
     _state_dir: PathBuf,
 }
 
 impl Drop for ManagedSunshine {
     fn drop(&mut self) {
+        self.host_viewer_tunnel.take();
         self.tunnel.take();
         let _ = self.child.start_kill();
     }
@@ -65,12 +69,16 @@ impl Drop for ManagedSunshine {
 struct ActiveSession {
     info: RemoteDesktopHostSessionInfo,
     controller_device_id: Option<String>,
+    host_viewer_id: Option<String>,
 }
 
-/// Manages the host-side Sunshine sidecar, Link tunnels, and active remote sessions.
+/// Manages the host-side Sunshine sidecar, Link tunnels, optional host-hosted Moonlight-Web
+/// proxy (for mobile controllers), local-only lock-screen unlock, and active remote sessions.
 pub struct RemoteDesktopHostManager {
     sessions: Mutex<HashMap<String, ActiveSession>>,
     sunshine: tokio::sync::Mutex<Option<ManagedSunshine>>,
+    host_viewer: Arc<MoonlightViewerManager>,
+    unlock: Arc<RemoteUnlockManager>,
     indicator_cb: Mutex<Option<HostIndicatorCallback>>,
     loopback_http: reqwest::Client,
 }
@@ -94,9 +102,15 @@ impl RemoteDesktopHostManager {
         Self {
             sessions: Mutex::new(HashMap::new()),
             sunshine: tokio::sync::Mutex::new(None),
+            host_viewer: Arc::new(MoonlightViewerManager::new()),
+            unlock: Arc::new(RemoteUnlockManager::new()),
             indicator_cb: Mutex::new(None),
             loopback_http,
         }
+    }
+
+    pub fn unlock_manager(&self) -> &Arc<RemoteUnlockManager> {
+        &self.unlock
     }
 
     pub fn set_indicator_callback(&self, cb: HostIndicatorCallback) {
@@ -165,11 +179,15 @@ impl RemoteDesktopHostManager {
             engine: "sunshine_moonlight".to_string(),
             sunshine_installed,
             moonlight_installed,
+            supports_host_viewer: sunshine_installed && moonlight_installed,
+            allow_unlock_device: self.unlock.is_enabled(),
+            screen_locked: self.unlock.is_screen_locked(),
         }
     }
 
-    /// Starts Sunshine (if not already running), opens Link TCP/UDP tunnels, and registers
-    /// the incoming session.
+    /// Starts Sunshine (if not already running), unlocks the device automatically when opted in
+    /// and locked, opens Link TCP/UDP tunnels (and host-side Moonlight-Web proxy when requested
+    /// by mobile controllers), and registers the incoming session.
     pub async fn open_session(
         &self,
         request: RemoteDesktopOpenRequest,
@@ -188,6 +206,24 @@ impl RemoteDesktopHostManager {
                 .to_string()
         })?;
 
+        if request.host_viewer && find_moonlight_web_binary().is_none() {
+            return Err(
+                "moonlight_web_not_installed: Moonlight-Web binary is not installed on the target device; run `pnpm run remote-desktop:install`"
+                    .to_string(),
+            );
+        }
+
+        // If this host is currently locked and the user explicitly opted in to
+        // "Allow unlocking this device", unlock before capturing so the remote
+        // controller lands straight into the active desktop session.
+        let mut unlocked_automatically = false;
+        if self.unlock.is_screen_locked() && self.unlock.is_enabled() {
+            unlocked_automatically = self.unlock.unlock_if_locked(remote_control_allowed).await?;
+            if unlocked_automatically {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+        }
+
         let route_tier = request
             .controller_device_id
             .as_deref()
@@ -198,7 +234,7 @@ impl RemoteDesktopHostManager {
         let link = link_provider.and_then(|lp| lp.link());
 
         // Ensure Sunshine sidecar + Link tunnel are running.
-        let base_port = {
+        let ports = {
             let mut guard = self.sunshine.lock().await;
             let need_spawn = match guard.as_mut() {
                 Some(running) => match running.child.try_wait() {
@@ -217,13 +253,13 @@ impl RemoteDesktopHostManager {
                         &sunshine_bin.executable,
                         &sunshine_bin.work_dir,
                         ports,
-                        link,
+                        link.clone(),
                     )
                     .await?;
                 *guard = Some(spawned);
             } else if let Some(running) = guard.as_mut() {
                 if running.tunnel.is_none() {
-                    if let Some(link) = link {
+                    if let Some(link) = link.clone() {
                         running.tunnel =
                             Some(HostSunshineTunnel::start(link, running.ports).await?);
                     }
@@ -231,16 +267,61 @@ impl RemoteDesktopHostManager {
             }
             guard
                 .as_ref()
-                .map(|s| s.ports.base)
+                .map(|s| s.ports)
                 .ok_or_else(|| "Sunshine sidecar failed to stay running".to_string())?
         };
 
         let session_id = format!("rd-{}", uuid::Uuid::new_v4().simple());
+        let controller_name = request
+            .controller_name
+            .unwrap_or_else(|| "Remote device".to_string());
+
+        // Optional host-hosted Moonlight-Web proxy for mobile controllers (iOS / Android / HarmonyOS).
+        let (host_viewer_id, host_viewer_port, host_viewer_path) = if request.host_viewer {
+            let pair_name = controller_name.clone();
+            let (viewer_id, local_web_port, login_path) = self
+                .host_viewer
+                .open_host_viewer(
+                    session_id.clone(),
+                    ports.base,
+                    &request.config,
+                    move |pin| async move { self.submit_sunshine_pin(&pin, &pair_name).await },
+                )
+                .await?;
+
+            if let Some(link) = link {
+                let mut guard = self.sunshine.lock().await;
+                if let Some(running) = guard.as_mut() {
+                    let need_tunnel = match running.host_viewer_tunnel.as_ref() {
+                        Some(existing) => existing.local_target_port() != local_web_port,
+                        None => true,
+                    };
+                    if need_tunnel {
+                        running.host_viewer_tunnel.take();
+                        running.host_viewer_tunnel = Some(
+                            HostViewerTcpTunnel::start(
+                                link,
+                                running.ports.host_viewer_tcp,
+                                local_web_port,
+                            )
+                            .await?,
+                        );
+                    }
+                }
+            }
+
+            (
+                Some(viewer_id),
+                Some(ports.host_viewer_tcp),
+                Some(login_path),
+            )
+        } else {
+            (None, None, None)
+        };
+
         let info = RemoteDesktopHostSessionInfo {
             session_id: session_id.clone(),
-            controller_name: request
-                .controller_name
-                .unwrap_or_else(|| "Remote device".to_string()),
+            controller_name,
             controller_device_id: request.controller_device_id.clone(),
             started_at_ms: openbitfun_link::now_ms(),
             display_name: "Desktop (Sunshine)".to_string(),
@@ -255,6 +336,7 @@ impl RemoteDesktopHostManager {
                 ActiveSession {
                     info,
                     controller_device_id: request.controller_device_id,
+                    host_viewer_id,
                 },
             );
         }
@@ -264,7 +346,10 @@ impl RemoteDesktopHostManager {
         Ok(RemoteDesktopOpenResponse {
             session_id,
             transport_mode: RemoteDesktopTransportMode::SunshineMoonlight,
-            sunshine_base_port: Some(base_port),
+            sunshine_base_port: Some(ports.base),
+            host_viewer_port,
+            host_viewer_path,
+            unlocked_automatically,
             codec: request.config.codec,
             chroma_444: request.config.chroma_444,
             active_display: None,
@@ -416,6 +501,7 @@ impl RemoteDesktopHostManager {
             pass,
             child,
             tunnel,
+            host_viewer_tunnel: None,
             _state_dir: state_dir,
         })
     }
@@ -423,6 +509,7 @@ impl RemoteDesktopHostManager {
     pub async fn control_session(
         &self,
         request: RemoteDesktopControlRequest,
+        remote_control_allowed: bool,
         link_provider: Option<&dyn LinkProvider>,
     ) -> Result<RemoteDesktopControlResponse, String> {
         let controller_id = {
@@ -455,7 +542,20 @@ impl RemoteDesktopHostManager {
                     stats: Some(RemoteDesktopStats {
                         route_tier,
                         transport_mode: RemoteDesktopTransportMode::SunshineMoonlight,
+                        secure_desktop_active: self.unlock.is_screen_locked(),
                         ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+            }
+            RemoteDesktopControlAction::Unlock => {
+                let unlocked = self.unlock.unlock_now(remote_control_allowed).await?;
+                Ok(RemoteDesktopControlResponse {
+                    ok: true,
+                    notice: Some(if unlocked {
+                        "unlocked".to_string()
+                    } else {
+                        "already_unlocked".to_string()
                     }),
                     ..Default::default()
                 })
@@ -553,13 +653,18 @@ impl RemoteDesktopHostManager {
         request: RemoteDesktopCloseRequest,
         remote_control_allowed: bool,
     ) -> RemoteDesktopCloseResponse {
-        let (closed, empty) = if let Ok(mut map) = self.sessions.lock() {
-            let removed = map.remove(&request.session_id).is_some();
-            (removed, map.is_empty())
+        let (closed, empty, host_viewer_id) = if let Ok(mut map) = self.sessions.lock() {
+            let removed = map.remove(&request.session_id);
+            let hv_id = removed.as_ref().and_then(|s| s.host_viewer_id.clone());
+            (removed.is_some(), map.is_empty(), hv_id)
         } else {
-            (false, true)
+            (false, true, None)
         };
+        if let Some(id) = host_viewer_id {
+            self.host_viewer.close(&id);
+        }
         if empty {
+            self.host_viewer.close_all();
             if let Ok(mut guard) = self.sunshine.try_lock() {
                 guard.take();
             }
@@ -576,6 +681,7 @@ impl RemoteDesktopHostManager {
         if let Ok(mut map) = self.sessions.lock() {
             map.clear();
         }
+        self.host_viewer.close_all();
         if let Ok(mut guard) = self.sunshine.try_lock() {
             guard.take();
         }

@@ -14,6 +14,8 @@ pub mod tunnel;
 pub mod sunshine_host;
 #[cfg(feature = "host")]
 pub use sunshine_host as host;
+#[cfg(feature = "host")]
+pub mod unlock;
 
-#[cfg(feature = "viewer")]
+#[cfg(any(feature = "viewer", feature = "host"))]
 pub mod moonlight_viewer;

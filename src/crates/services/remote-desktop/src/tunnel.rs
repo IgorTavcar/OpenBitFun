@@ -119,6 +119,66 @@ impl Drop for HostSunshineTunnel {
     }
 }
 
+/// Host-side Link virtual TCP listener forwarding `virtual_port` (inside the Sunshine
+/// whitelist range) directly to the host's loopback `moonlight-web` HTTP/WS server so mobile
+/// controllers (iOS / Android / HarmonyOS) can stream over a single EasyTier TCP tunnel.
+pub struct HostViewerTcpTunnel {
+    local_target_port: u16,
+    task: JoinHandle<()>,
+}
+
+impl HostViewerTcpTunnel {
+    pub async fn start(
+        link: Arc<Link>,
+        virtual_port: u16,
+        local_target_port: u16,
+    ) -> Result<Self, String> {
+        let mut listener = link.bind_tcp(virtual_port, BIND_TIMEOUT).await?;
+        let task = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok(mut link_stream) => {
+                        tokio::spawn(async move {
+                            match TcpStream::connect((Ipv4Addr::LOCALHOST, local_target_port)).await
+                            {
+                                Ok(mut local) => {
+                                    let _ = local.set_nodelay(true);
+                                    let _ =
+                                        tokio::io::copy_bidirectional(&mut link_stream, &mut local)
+                                            .await;
+                                }
+                                Err(err) => {
+                                    log::debug!(
+                                        "Host viewer TCP connect 127.0.0.1:{local_target_port} failed: {err}"
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        log::debug!("Host viewer Link TCP accept on {virtual_port} ended: {err}");
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            local_target_port,
+            task,
+        })
+    }
+
+    pub fn local_target_port(&self) -> u16 {
+        self.local_target_port
+    }
+}
+
+impl Drop for HostViewerTcpTunnel {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Controller-side `127.0.0.1` -> Link forwarder so local Moonlight-Web connects to
 /// `127.0.0.1:<base_port>` as if Sunshine were local.
 pub struct ControllerSunshineTunnel {

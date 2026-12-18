@@ -6628,8 +6628,8 @@
           "id": "remote-desktop",
           "titleZh": "同账号低延迟远程桌面",
           "titleEn": "Low-latency Remote Desktop over OpenBitFun Link",
-          "descriptionZh": "在左侧边栏设备菜单打开独立远程桌面窗口，通过受管 Sunshine（被控端）+ Moonlight-Web（查看端）经 OpenBitFun Link 虚拟 TCP/UDP 传输并自动零 PIN 配对；受「允许其他设备控制本机」开关约束。",
-          "descriptionEn": "Open Remote Desktop in a standalone window from a device's sidebar menu, powered by managed Sunshine (host) + Moonlight-Web (viewer) sidecars with zero-PIN auto-pairing over OpenBitFun Link virtual TCP/UDP, governed by the host's Allow Control setting.",
+          "descriptionZh": "在桌面端或手机端（iOS / Android / HarmonyOS）左侧边栏设备菜单打开远程桌面，通过受管 Sunshine（被控端）+ Moonlight-Web（查看端）经 OpenBitFun Link 传输并自动零 PIN 配对；受「允许其他设备控制本机」与可选本机加密「允许解锁设备」开关约束。",
+          "descriptionEn": "Open Remote Desktop from desktop or mobile (iOS / Android / HarmonyOS) via a device's sidebar menu, powered by managed Sunshine (host) + Moonlight-Web (viewer) sidecars with zero-PIN auto-pairing over OpenBitFun Link, governed by Allow Control and optional local-only Allow Unlock.",
           "control": {
             "kind": "open",
             "reasonCode": "unstructuredInteraction",
@@ -6643,7 +6643,9 @@
             "command:remote_desktop_close",
             "command:remote_desktop_host_status",
             "command:remote_desktop_local_viewer_open",
-            "command:remote_desktop_local_viewer_close"
+            "command:remote_desktop_local_viewer_close",
+            "command:remote_desktop_unlock_status",
+            "command:remote_desktop_set_unlock"
           ]
         },
         {

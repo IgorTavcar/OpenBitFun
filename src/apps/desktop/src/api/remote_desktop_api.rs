@@ -22,7 +22,8 @@ use openbitfun_product_domains::remote_desktop::{
     RemoteDesktopControlResponse, RemoteDesktopHostStatusResponse,
     RemoteDesktopLocalViewerCloseRequest, RemoteDesktopLocalViewerCloseResponse,
     RemoteDesktopLocalViewerOpenRequest, RemoteDesktopLocalViewerOpenResponse,
-    RemoteDesktopOpenRequest, RemoteDesktopOpenResponse, RemoteDesktopTransportMode,
+    RemoteDesktopOpenRequest, RemoteDesktopOpenResponse, RemoteDesktopSetUnlockRequest,
+    RemoteDesktopTransportMode, RemoteDesktopUnlockStatusResponse,
     REMOTE_DESKTOP_HOST_INDICATOR_EVENT,
 };
 use openbitfun_remote_desktop::host::{LinkProvider, RemoteDesktopHostManager};
@@ -95,14 +96,15 @@ pub async fn remote_desktop_open(
         .await
 }
 
-/// Applies live controls (including zero-PIN Sunshine pairing via `submit_pair_pin` and `get_stats`).
+/// Applies live controls (zero-PIN pairing, stats polling, and optional remote unlock).
 // @backend-command
 pub async fn remote_desktop_control(
     request: RemoteDesktopControlRequest,
 ) -> Result<RemoteDesktopControlResponse, String> {
+    let allowed = device::remote_control_allowed().unwrap_or(false);
     let provider = DesktopLinkProvider;
     host_manager()
-        .control_session(request, Some(&provider))
+        .control_session(request, allowed, Some(&provider))
         .await
 }
 
@@ -120,6 +122,21 @@ pub async fn remote_desktop_close(
 pub async fn remote_desktop_host_status() -> Result<RemoteDesktopHostStatusResponse, String> {
     let allowed = device::remote_control_allowed().unwrap_or(false);
     Ok(host_manager().host_status(allowed))
+}
+
+/// Returns non-sensitive local "Allow unlocking this device" status (`ControllerLocal`).
+// @backend-command
+pub async fn remote_desktop_unlock_status() -> Result<RemoteDesktopUnlockStatusResponse, String> {
+    Ok(host_manager().unlock_manager().status().await)
+}
+
+/// Enables or disables local "Allow unlocking this device" (`ControllerLocal`).
+/// Password is validated locally, encrypted strictly on this device, and wiped immediately on disable.
+// @backend-command
+pub async fn remote_desktop_set_unlock(
+    request: RemoteDesktopSetUnlockRequest,
+) -> Result<RemoteDesktopUnlockStatusResponse, String> {
+    host_manager().unlock_manager().configure(request).await
 }
 
 /// Opens a local Moonlight-Web viewer (`ControllerLocal`) connected to `request.target_device_id`'s
@@ -151,6 +168,7 @@ pub async fn remote_desktop_local_viewer_open(
         controller_name: controller_name.clone(),
         controller_device_id: local_device_id,
         sunshine_base_port: preferred_slot,
+        host_viewer: false,
         config: config.clone(),
     };
 
@@ -232,6 +250,8 @@ pub async fn remote_desktop_local_viewer_open(
         chroma_444: opened.chroma_444,
         active_display: opened.active_display,
         displays: opened.displays,
+        unlocked_automatically: opened.unlocked_automatically,
+        allow_unlock_device: opened.capabilities.allow_unlock_device,
     })
 }
 

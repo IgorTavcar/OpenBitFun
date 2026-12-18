@@ -732,6 +732,8 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("remote_desktop_local_viewer_close",                          Agnostic,    ControllerLocal,  REFUSED),
     op("remote_desktop_local_viewer_open",                           Agnostic,    ControllerLocal,  REFUSED),
     op("remote_desktop_open",                                        Agnostic,    Proxied,          HANDLED),
+    op("remote_desktop_set_unlock",                                  Agnostic,    ControllerLocal,  REFUSED),
+    op("remote_desktop_unlock_status",                               Agnostic,    ControllerLocal,  REFUSED),
     op("remote_download_to_local_path",                              Routed,      Proxied,          HANDLED),
     op("remote_execute",                                             Routed,      Proxied,          HANDLED),
     op("remote_exists",                                              Routed,      Proxied,          HANDLED),

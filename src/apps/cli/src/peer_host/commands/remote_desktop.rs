@@ -65,8 +65,11 @@ pub(crate) async fn remote_desktop_control(args: &Value) -> Result<Value, String
             serde_json::from_value(args.clone()).map_err(|e| format!("invalid request: {e}"))?
         }
     };
+    let allowed = device::remote_control_allowed().unwrap_or(false);
     let provider = CliLinkProvider;
-    let resp = manager().control_session(req, Some(&provider)).await?;
+    let resp = manager()
+        .control_session(req, allowed, Some(&provider))
+        .await?;
     serde_json::to_value(resp).map_err(|e| e.to_string())
 }
 

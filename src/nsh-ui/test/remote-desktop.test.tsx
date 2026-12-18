@@ -4,6 +4,7 @@ import { describe, expect, open, test } from "nsh/test";
 import { layout, palette } from "../src/theme";
 import type { BackendConnection } from "../src/backendConnection";
 import { installBackendConnection } from "../src/bridge";
+import { installControllerPort, type ControllerPort } from "../src/controller/controllerPort";
 import { deviceMenuItems } from "../src/deviceActions";
 import type { DeviceTreeNode } from "../src/deviceTree";
 import {
@@ -11,10 +12,15 @@ import {
   closeRemoteDesktop,
   formatRemoteDesktopError,
   installRemoteDesktopWebViewBridge,
+  loadRemoteDesktopUnlockStatus,
   lockRemoteDesktopMouse,
   openRemoteDesktop,
+  openRemoteDesktopKeyboard,
   remoteDesktopCodec,
+  remoteDesktopDataTransport,
   remoteDesktopDisplays,
+  remoteDesktopError,
+  remoteDesktopHostAllowUnlock,
   remoteDesktopMouseMode,
   remoteDesktopNativeWindowAvailable,
   remoteDesktopOpen,
@@ -22,14 +28,20 @@ import {
   remoteDesktopResolution,
   remoteDesktopRouteTier,
   remoteDesktopShowStats,
+  remoteDesktopTouchMode,
+  remoteDesktopUnlockStatus,
   remoteDesktopViewerUrl,
+  saveRemoteDesktopUnlock,
   sendRemoteDesktopShortcut,
   setRemoteDesktopMouseMode,
   setRemoteDesktopResolution,
+  setRemoteDesktopTouchMode,
   toggleRemoteDesktopStats,
+  unlockRemoteDesktop,
   type RemoteDesktopMouseMode,
   type RemoteDesktopShortcutId,
   type RemoteDesktopStreamPreferences,
+  type RemoteDesktopTouchMode,
 } from "../src/remoteDesktopStore";
 import {
   installRemoteDesktopWindowDriver,
@@ -314,11 +326,284 @@ describe("Remote Desktop UI integration", () => {
 
   test("theme injection script hides Moonlight sidebar and uses active OpenBitFun palette tokens", () => {
     const p = palette();
-    const script = buildMoonlightThemeScript(p, { mouseMode: "follow", showStats: false });
+    const script = buildMoonlightThemeScript(p, {
+      mouseMode: "follow",
+      touchMode: "pointAndDrag",
+      showStats: false,
+    });
     expect(script).toContain("#sidebar-root");
     expect(script).toContain("display: none !important");
     expect(script).toContain(p.canvas);
     expect(script).toContain(p.surfaceElevated);
     expect(script).toContain("openbitfun-rd-theme");
+    expect(script).toContain("pointAndDrag");
+  });
+
+  test("streams over host-hosted Moonlight-Web + Link TCP tunnel on mobile controllers (iOS / Android / HarmonyOS)", async () => {
+    const backendCalls: Array<{ command: string; args: Record<string, unknown> }> = [];
+    const openedTunnels: Array<{ deviceId: string; port: number }> = [];
+    const closedTunnels: number[] = [];
+    const touchModes: RemoteDesktopTouchMode[] = [];
+    let keyboardOpens = 0;
+
+    const fakeConn: BackendConnection = {
+      kind: "mesh",
+      state: () => "connected",
+      error: () => "",
+      lastSeq: () => 0,
+      async ready() {
+        return { version: "2.0.0", platform: "macos", dataDir: "/tmp" };
+      },
+      async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+        backendCalls.push({ command, args: args ?? {} });
+        if (command === "remote_desktop_open") {
+          return {
+            sessionId: "rd-mobile-1",
+            transportMode: "sunshine_moonlight",
+            sunshineBasePort: 47989,
+            hostViewerPort: 47991,
+            hostViewerPath: "/api/session-login?token=mobtok&redirect=%2Fstream.html%3FhostId%3D0%26appId%3D1%26dataTransport%3Dwebsocket",
+            unlockedAutomatically: true,
+            routeTier: "direct_wan",
+            codec: "h264",
+            chroma444: false,
+            displays: [],
+            capabilities: {
+              supportsHostViewer: true,
+              allowUnlockDevice: true,
+              screenLocked: false,
+            },
+          } as T;
+        }
+        if (command === "remote_desktop_control") {
+          return { ok: true, notice: "unlocked" } as T;
+        }
+        return { closed: true } as T;
+      },
+      subscribe() {
+        return () => undefined;
+      },
+    };
+
+    const mobilePort: ControllerPort = {
+      kind: "native",
+      remoteDesktopTunnel: {
+        async open(targetDeviceId, remotePort) {
+          openedTunnels.push({ deviceId: targetDeviceId, port: remotePort });
+          return { tunnelId: 77, localPort: 54321 };
+        },
+        async close(tunnelId) {
+          closedTunnels.push(tunnelId);
+        },
+      },
+      restore: async () => null,
+      requestCode: async () => ({ challengeId: "", email: "", codeLength: 8, retryAfterSeconds: 0, expiresAt: null }),
+      verifyCode: async () => ({ accountId: "a", identity: null, deviceId: "phone-1" }),
+      signOut: async () => undefined,
+      listDevices: async () => [],
+      connect: async () => {
+        throw new Error("unused");
+      },
+    };
+
+    const prevBridge = installRemoteDesktopWebViewBridge({
+      reloadStream: () => undefined,
+      setMouseMode: () => undefined,
+      setTouchMode: mode => touchModes.push(mode),
+      openKeyboard: () => {
+        keyboardOpens += 1;
+      },
+      setShowStats: () => undefined,
+      lockMouse: () => undefined,
+      sendShortcut: () => undefined,
+    });
+
+    installBackendConnection(fakeConn);
+    installControllerPort(mobilePort);
+    try {
+      await openRemoteDesktop("0123456789abcdef0123456789abcdef", "Studio Mac");
+      expect(remoteDesktopPhase()).toBe("connected");
+      expect(remoteDesktopDataTransport()).toBe("websocket");
+      expect(remoteDesktopHostAllowUnlock()).toBe(true);
+      expect(openedTunnels).toEqual([{ deviceId: "0123456789abcdef0123456789abcdef", port: 47991 }]);
+
+      const openCall = backendCalls.find(c => c.command === "remote_desktop_open");
+      expect((openCall?.args.request as Record<string, unknown>)?.hostViewer).toBe(true);
+
+      const url = new URL(remoteDesktopViewerUrl() ?? "");
+      expect(url.origin).toBe("http://127.0.0.1:54321");
+      const inner = new URL(url.searchParams.get("redirect") ?? "", url.origin);
+      expect(inner.searchParams.get("dataTransport")).toBe("websocket");
+
+      setRemoteDesktopTouchMode("mouseRelative");
+      openRemoteDesktopKeyboard();
+      await unlockRemoteDesktop();
+      expect(remoteDesktopTouchMode()).toBe("mouseRelative");
+      expect(touchModes).toEqual(["mouseRelative"]);
+      expect(keyboardOpens).toBe(1);
+      expect(
+        backendCalls.some(
+          c =>
+            c.command === "remote_desktop_control" &&
+            ((c.args.request as Record<string, unknown>)?.control as Record<string, unknown>)?.action === "unlock",
+        ),
+      ).toBe(true);
+
+      await closeRemoteDesktop();
+      expect(closedTunnels).toEqual([77]);
+      expect(backendCalls.some(c => c.command === "remote_desktop_close")).toBe(true);
+      setRemoteDesktopTouchMode("pointAndDrag");
+    } finally {
+      installControllerPort(null);
+      installRemoteDesktopWebViewBridge(prevBridge);
+    }
+  });
+
+  test("degrades cleanly on browser web controllers without native TCP tunnel", async () => {
+    const webPort: ControllerPort = {
+      kind: "web",
+      restore: async () => null,
+      requestCode: async () => ({ challengeId: "", email: "", codeLength: 8, retryAfterSeconds: 0, expiresAt: null }),
+      verifyCode: async () => ({ accountId: "a", identity: null, deviceId: "web-1" }),
+      signOut: async () => undefined,
+      listDevices: async () => [],
+      connect: async () => {
+        throw new Error("unused");
+      },
+    };
+    installControllerPort(webPort);
+    try {
+      await openRemoteDesktop("dev-remote-1", "Studio Mac");
+      expect(remoteDesktopPhase()).toBe("error");
+      expect(remoteDesktopError()).toBeTruthy();
+      await closeRemoteDesktop();
+    } finally {
+      installControllerPort(null);
+    }
+  });
+
+  test("manages local-only device unlock status, password save/wipe, and unlock error localization", async () => {
+    let enabled = false;
+    const fakeConn: BackendConnection = {
+      kind: "native",
+      state: () => "connected",
+      error: () => "",
+      lastSeq: () => 0,
+      async ready() {
+        return { version: "2.0.0", platform: "macos", dataDir: "/tmp" };
+      },
+      async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+        if (command === "remote_desktop_unlock_status") {
+          return {
+            enabled,
+            hasPassword: enabled,
+            supported: true,
+            helperReady: true,
+            setupReason: null,
+            username: "tester",
+            platform: "macos",
+            screenLocked: false,
+          } as T;
+        }
+        if (command === "remote_desktop_set_unlock") {
+          const req = (args?.request ?? {}) as { enabled?: boolean; password?: string | null };
+          enabled = Boolean(req.enabled && req.password);
+          return {
+            enabled,
+            hasPassword: enabled,
+            supported: true,
+            helperReady: true,
+            setupReason: null,
+            username: "tester",
+            platform: "macos",
+            screenLocked: false,
+          } as T;
+        }
+        return {} as T;
+      },
+      subscribe() {
+        return () => undefined;
+      },
+    };
+    installControllerPort(null);
+    installBackendConnection(fakeConn);
+
+    await loadRemoteDesktopUnlockStatus();
+    expect(remoteDesktopUnlockStatus()?.enabled).toBe(false);
+
+    const saved = await saveRemoteDesktopUnlock({ enabled: true, password: "local-secret-password" });
+    expect(saved.enabled).toBe(true);
+    expect(saved.hasPassword).toBe(true);
+
+    const cleared = await saveRemoteDesktopUnlock({ enabled: false });
+    expect(cleared.enabled).toBe(false);
+    expect(cleared.hasPassword).toBe(false);
+
+    for (const code of [
+      "unlock_password_required",
+      "unlock_invalid_password",
+      "unlock_macos_screen_sharing_required",
+      "unlock_windows_setup_required",
+      "unlock_auth_failed",
+      "unlock_still_locked",
+      "unlock_disabled",
+    ]) {
+      expect(formatRemoteDesktopError(new Error(code))).not.toContain(code);
+    }
+  });
+
+  test("renders full-viewport mobile Remote Desktop overlay with keyboard and unlock actions on phone screens", async () => {
+    const app = await open("./fixtures/remoteDesktopMobileApp.tsx", {
+      width: 390,
+      height: 844,
+      platform: "ios",
+    });
+    await app.waitFor("remote-desktop-webview");
+
+    const toolbar = app.layout("id:remote-desktop-toolbar");
+    const webview = app.layout("remote-desktop-webview");
+    const kbBtn = app.layout("id:remote-desktop-keyboard-button");
+    const unlockBtn = app.layout("id:remote-desktop-unlock-button");
+    expect(toolbar).not.toBeNull();
+    expect(toolbar!.width).toBe(390);
+    expect(webview).not.toBeNull();
+    expect(webview!.width).toBe(390);
+    expect(webview!.height).toBeGreaterThan(700);
+    expect(kbBtn).not.toBeNull();
+    expect(unlockBtn).not.toBeNull();
+    // Controls must stay cleanly inside the 390px phone viewport without horizontal clipping.
+    expect(kbBtn!.x + kbBtn!.width).toBeLessThanOrEqual(390);
+    expect(unlockBtn!.x + unlockBtn!.width).toBeLessThanOrEqual(390);
+  });
+
+  test("places Allow unlocking this device directly under Allow control and prompts for local-only password on enable", async () => {
+    const app = await open("./fixtures/remoteUnlockSettingsApp.tsx", {
+      width: 960,
+      height: 760,
+      platform: "macos",
+    });
+    await app.waitFor("remote-control-allowed");
+    await app.waitFor("remote-unlock-allowed");
+
+    const allowControlBox = app.layout("text:Allow other devices to control this device");
+    const allowUnlockBox = app.layout("text:Allow unlocking this device");
+    expect(allowControlBox).not.toBeNull();
+    expect(allowUnlockBox).not.toBeNull();
+    // Directly beneath "Allow other devices to control this device" with aligned label inset.
+    expect(allowUnlockBox!.y).toBeGreaterThan(allowControlBox!.y);
+    expect(Math.abs(allowUnlockBox!.x - allowControlBox!.x)).toBeLessThanOrEqual(1);
+
+    // Turning ON opens the local-only password modal.
+    await app.press("remote-unlock-allowed");
+    await app.waitFor("remote-unlock-password-modal");
+    await app.waitFor("text:Stored encrypted on this device only — never uploaded or synced to other devices.");
+
+    await app.type("remote-unlock-password-input", "my-mac-password");
+    await app.press("remote-unlock-submit");
+    await app.waitFor("id:remote-unlock-change-password");
+
+    // Turning OFF clears the local password and hides the "Change password" button.
+    await app.press("remote-unlock-allowed");
+    await app.waitUntil(() => app.layout("id:remote-unlock-change-password") === null);
   });
 });
