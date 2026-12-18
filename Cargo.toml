@@ -43,6 +43,7 @@ members = [
     "src/crates/services/page-function-runtime",
     "src/crates/services/terminal",
     "src/crates/services/link",
+    "src/crates/services/remote-desktop",
     "src/crates/assembly/product-capabilities",
     "src/crates/contracts/product-domains",
     "src/crates/contracts/permission-contracts",
@@ -283,6 +284,8 @@ qrcode = { version = "0.14", default-features = false }
 
 # WebSocket client
 tokio-tungstenite = { version = "0.29", default-features = false }
+# Remote Desktop (Sunshine + Moonlight-Web over OpenBitFun Link)
+openbitfun-remote-desktop = { path = "src/crates/services/remote-desktop" }
 
 # Local speech recognition
 

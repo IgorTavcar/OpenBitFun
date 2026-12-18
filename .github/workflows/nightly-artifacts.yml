@@ -383,11 +383,41 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 6 could not be installed.' }
           }
 
+      - name: Restore remote desktop sidecar cache
+        id: remote-desktop-cache
+        if: hashFiles('scripts/ci/install-remote-desktop.mjs') != ''
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.openbitfun/remote-desktop
+          key: remote-desktop-v1-${{ matrix.platform }}-${{ hashFiles('scripts/ci/install-remote-desktop.mjs') }}
+
+      - name: Provision remote desktop sidecars
+        shell: bash
+        run: |
+          if [[ -f scripts/ci/install-remote-desktop.mjs ]]; then
+            node scripts/ci/install-remote-desktop.mjs --target "${{ env.PACKAGE_TARGET }}"
+          else
+            echo "::notice::Remote desktop sidecar provisioning is unavailable for this older source revision."
+          fi
+
+      - name: Save remote desktop sidecar cache
+        if: >-
+          success() &&
+          inputs.cache_write && github.event_name != 'pull_request' &&
+          github.event_name != 'pull_request_target' &&
+          hashFiles('scripts/ci/install-remote-desktop.mjs') != '' &&
+          steps.remote-desktop-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.openbitfun/remote-desktop
+          key: ${{ steps.remote-desktop-cache.outputs.cache-primary-key }}
+
       - name: Build desktop app
         shell: bash
         env:
           RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=lld' || '' }}
           OPENBITFUN_PARALLEL_CARGO: ${{ runner.os != 'macOS' && '1' || '0' }}
+          OPENBITFUN_REQUIRE_REMOTE_DESKTOP_INSTALL: "1"
         run: |
           case "${{ matrix.platform }}" in
             linux-x64)

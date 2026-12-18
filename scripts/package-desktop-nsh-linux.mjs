@@ -33,6 +33,7 @@ import {
   parseArgs,
   preserveLegacyPackages,
   productIcon,
+  remoteDesktopResource,
   requireFiles,
   resolvePackageProduct,
   root,
@@ -69,11 +70,13 @@ chmodSync(join(app, "openbitfun-nsh"), 0o755);
 cpSync(so, join(app, "libopenbitfun_desktop_lib.so"));
 copyUiBundle(nshOut, join(app, "nsh"), identity);
 
+const target = packageTargetTriple(options.target);
 writeWebBundleManifest(join(webOut, "OpenBitFun"), identity);
 copyResources(
   backendResources({
     webSite: join(webOut, "OpenBitFun"),
     dshProfile: dshProfileResource(),
+    remoteDesktop: remoteDesktopResource({ target }),
   }),
   app,
 );
@@ -101,7 +104,7 @@ profile ${identity.productId}-nsh /opt/${identity.productId}/openbitfun-nsh flag
 }
 `);
 
-const artifact = { appName, version: pkg.version, os: "linux", arch: packageTargetTriple(options.target) };
+const artifact = { appName, version: pkg.version, os: "linux", arch: target };
 writePackageInfo(app, { ...options, identity, version: pkg.version, inBundle: true, executable: "openbitfun-nsh" });
 const archive = join(outDir, desktopPackageFiles(artifact).installer);
 rmSync(archive, { force: true });

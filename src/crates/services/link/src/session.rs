@@ -22,6 +22,7 @@ use crate::issuer::{fetch_credentials_with, FetchError};
 use crate::node::{LinkNode, NodeOptions};
 use crate::status::{MeshState, MeshStatus, NodeRole};
 use crate::stream::LinkStream;
+use crate::udp::LinkUdpSocket;
 use crate::{MESH_OBP_PORT_FIRST, MESH_OBP_PORT_LAST};
 
 const CREDENTIALS_FILE: &str = "credentials.json";
@@ -343,6 +344,55 @@ impl Link {
     ) -> Result<LinkStream, String> {
         let node = self.node().ok_or_else(|| self.unavailable())?;
         node.connect(device_id, port, timeout).await
+    }
+
+    /// Binds a virtual UDP socket on this device's EasyTier virtual IP.
+    ///
+    /// Pass `port == 0` for an ephemeral port.
+    pub async fn bind_udp(&self, port: u16, timeout: Duration) -> Result<LinkUdpSocket, String> {
+        let node = self.node().ok_or_else(|| self.unavailable())?;
+        node.bind_udp(port, timeout).await
+    }
+
+    /// Binds a virtual UDP socket on the first free port in `[first, last]` (inclusive).
+    pub async fn bind_udp_in_range(
+        &self,
+        first: u16,
+        last: u16,
+        timeout: Duration,
+    ) -> Result<LinkUdpSocket, String> {
+        let node = self.node().ok_or_else(|| self.unavailable())?;
+        node.bind_udp_in_range(first, last, timeout).await
+    }
+
+    /// Binds a virtual TCP listener on exact `port` of this device's EasyTier virtual IP.
+    pub async fn bind_tcp(
+        &self,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<crate::LinkListener, String> {
+        let node = self.node().ok_or_else(|| self.unavailable())?;
+        node.wait_for_address(timeout).await?;
+        node.bind(port, timeout).await
+    }
+
+    /// Returns this node's current EasyTier virtual IPv4 address.
+    pub async fn virtual_ip(&self) -> Option<std::net::Ipv4Addr> {
+        let node = self.node()?;
+        node.virtual_ip().await
+    }
+
+    /// Returns the EasyTier virtual IPv4 address of `device_id`, if reachable.
+    pub async fn peer_virtual_ip(&self, device_id: &str) -> Option<std::net::Ipv4Addr> {
+        let node = self.node()?;
+        node.peer_virtual_ip(device_id).await
+    }
+
+    /// Returns the current route snapshot for `device_id` (`direct_lan`, `direct_ipv4`,
+    /// `relayed_peer`, `relayed_server`, latency).
+    pub fn peer_route(&self, device_id: &str) -> Option<crate::MeshRoute> {
+        let node = self.node()?;
+        node.peer_route(device_id)
     }
 
     /// The next inbound stream on this device's OBP listener (labelled with

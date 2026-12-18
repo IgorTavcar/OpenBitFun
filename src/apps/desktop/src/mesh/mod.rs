@@ -251,6 +251,11 @@ pub fn global() -> Option<Arc<MeshRuntime>> {
 }
 
 impl MeshRuntime {
+    /// Returns the underlying OpenBitFun Link session handle.
+    pub fn link(&self) -> Arc<Link> {
+        Arc::clone(&self.link)
+    }
+
     /// Non-controller backend device IDs currently visible on OpenBitFun Link.
     pub fn online_peer_ids(&self) -> Vec<String> {
         self.link

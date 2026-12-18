@@ -390,6 +390,12 @@ const REQWEST_PACKAGE_PROFILES = new Map([
     optional: false,
     tlsProviderDependency: 'openbitfun-services-core',
   }],
+  // Remote Desktop drives local Sunshine & Moonlight-Web loopback JSON APIs.
+  ['openbitfun-remote-desktop', {
+    dependencyFeatures: ['json', 'rustls-no-provider'],
+    optional: false,
+    tlsProviderDependency: 'openbitfun-services-core',
+  }],
   // The browser gateway signs browsers in through the identity authority and
   // reads the account device directory: bounded JSON requests over HTTPS.
   ['openbitfun-link-gateway', {

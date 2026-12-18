@@ -58,6 +58,10 @@ pub const OWNER_ONLY_EVENT_PREFIXES: &[(&str, &str)] = &[
         "openbitfun://file-drop-preview",
         "native drag and drop on the backend machine's window",
     ),
+    (
+        "remote-desktop://host-indicator",
+        "active incoming remote-desktop session indicator on the controlled machine",
+    ),
     ("tray://", "the backend machine's tray"),
     ("update://", "the backend machine's updater"),
     ("updater://", "the backend machine's updater"),

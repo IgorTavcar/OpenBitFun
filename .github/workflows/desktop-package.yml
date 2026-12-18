@@ -639,10 +639,38 @@ jobs:
         if: needs.build-ui.outputs.prebuilt_ui != 'true'
         run: pnpm run plugin-host:prepare
 
+      - name: Restore remote desktop sidecar cache
+        id: remote-desktop-cache
+        if: hashFiles('scripts/ci/install-remote-desktop.mjs') != ''
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.openbitfun/remote-desktop
+          key: remote-desktop-v1-${{ matrix.platform.name }}-${{ hashFiles('scripts/ci/install-remote-desktop.mjs') }}
+
+      - name: Provision remote desktop sidecars
+        shell: bash
+        run: |
+          if [[ -f scripts/ci/install-remote-desktop.mjs ]]; then
+            node scripts/ci/install-remote-desktop.mjs --target "${{ matrix.platform.target }}"
+          else
+            echo "::notice::Remote desktop sidecar provisioning is unavailable for this older source revision."
+          fi
+
+      - name: Save remote desktop sidecar cache
+        if: >-
+          success() &&
+          hashFiles('scripts/ci/install-remote-desktop.mjs') != '' &&
+          steps.remote-desktop-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.openbitfun/remote-desktop
+          key: ${{ steps.remote-desktop-cache.outputs.cache-primary-key }}
+
       - name: Build desktop app
         env:
           RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=lld' || '' }}
           OPENBITFUN_PARALLEL_CARGO: ${{ runner.os != 'macOS' && '1' || '0' }}
+          OPENBITFUN_REQUIRE_REMOTE_DESKTOP_INSTALL: "1"
         run: ${{ matrix.platform.build_command }}${{ runner.os == 'Windows' && ' --no-installer' || '' }}
 
       - name: Save Cargo registry cache
@@ -756,6 +784,12 @@ jobs:
             $path = Join-Path $app $file
             if (Test-Path $path) { & ./scripts/ci/sign-windows.ps1 -Path (Resolve-Path $path).Path }
           }
+          $rdDir = Join-Path $app 'remote-desktop'
+          if (Test-Path $rdDir) {
+            foreach ($sidecar in (Get-ChildItem -LiteralPath $rdDir -Recurse -File -Include '*.exe', '*.dll')) {
+              & ./scripts/ci/sign-windows.ps1 -Path $sidecar.FullName
+            }
+          }
 
       - name: Build and sign Windows installer
         if: runner.os == 'Windows'
@@ -808,6 +842,12 @@ jobs:
           try {
             foreach ($file in @('openbitfun-desktop.exe', 'openbitfun_desktop_lib.dll')) {
               & ./scripts/ci/sign-windows.ps1 -VerifyOnly -Path (Join-Path $location $file)
+            }
+            $rdInstalled = Join-Path $location 'remote-desktop'
+            if (Test-Path $rdInstalled) {
+              foreach ($sidecar in (Get-ChildItem -LiteralPath $rdInstalled -Recurse -File -Include '*.exe', '*.dll')) {
+                & ./scripts/ci/sign-windows.ps1 -VerifyOnly -Path $sidecar.FullName
+              }
             }
             node tests/e2e/native/smoke.mjs --app (Join-Path $location 'openbitfun-desktop.exe')
             if ($LASTEXITCODE -ne 0) { throw 'The installed Windows application failed its smoke test.' }

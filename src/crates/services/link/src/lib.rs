@@ -23,6 +23,7 @@ pub mod relay;
 pub mod session;
 pub mod status;
 pub mod stream;
+pub mod udp;
 
 #[cfg(test)]
 mod redaction_tests;
@@ -35,6 +36,9 @@ pub use node::{LinkNode, NodeOptions, NodeProfile};
 pub use session::{AccountIdentity, AccountSession, Link, LinkOptions};
 pub use status::{MeshPath, MeshPeer, MeshRelayNode, MeshRoute, MeshState, MeshStatus, NodeRole};
 pub use stream::{LinkListener, LinkStream};
+pub use udp::{
+    LinkUdpSocket, LINK_UDP_SAFE_PAYLOAD_BYTES, MESH_SUNSHINE_PORT_FIRST, MESH_SUNSHINE_PORT_LAST,
+};
 
 /// The EasyTier release the fork is based on, as nodes report it.
 pub const EASYTIER_VERSION: &str = easytier::VERSION;

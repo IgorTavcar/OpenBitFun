@@ -16,6 +16,7 @@ mod model_pools;
 mod models;
 mod permission;
 mod product_control;
+mod remote_desktop;
 mod search;
 mod session;
 mod settings_mutations;
@@ -95,6 +96,10 @@ pub(crate) fn dispatch<'a>(
         "set_active_workspace" => Box::pin(workspace::set_active_workspace(state, args)),
         "reorder_opened_workspaces" => Box::pin(workspace::reorder_opened_workspaces(state, args)),
         "open_workspace" => Box::pin(workspace::open_workspace(state, args)),
+        "remote_desktop_capabilities" => Box::pin(remote_desktop::remote_desktop_capabilities(args)),
+        "remote_desktop_open" => Box::pin(remote_desktop::remote_desktop_open(args)),
+        "remote_desktop_control" => Box::pin(remote_desktop::remote_desktop_control(args)),
+        "remote_desktop_close" => Box::pin(remote_desktop::remote_desktop_close(args)),
         "remote_close_workspace"
         | "remote_create_dir"
         | "remote_download_to_local_path"
@@ -715,6 +720,10 @@ pub(crate) const HANDLED_COMMANDS: &[&str] = &[
     "terminal_close",
     "terminal_get_history",
     "terminal_list",
+    "remote_desktop_capabilities",
+    "remote_desktop_close",
+    "remote_desktop_control",
+    "remote_desktop_open",
     "remote_close_workspace",
     "remote_create_dir",
     "remote_download_to_local_path",

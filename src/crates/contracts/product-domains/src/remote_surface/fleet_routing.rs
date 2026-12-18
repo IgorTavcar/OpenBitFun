@@ -182,6 +182,9 @@ const LIVE_VIEW_ON_PAGE_DEVICE: &str =
 const SNAPSHOT_STORAGE_ON_CHOSEN_DEVICE: &str =
     "snapshot cleanup targets the chosen device's snapshot store, which may include closed or removed workspaces absent from the active fleet index";
 
+const REMOTE_DESKTOP_SESSION_ON_TARGET: &str =
+    "remote desktop sessionId is ephemeral to the target host's media session, not an indexed fleet chat session";
+
 use FleetEntity::{Session, Terminal, Workspace};
 
 #[rustfmt::skip]
@@ -679,6 +682,13 @@ const FLEET_ROUTES: &[FleetRouting] = &[
     local("remote_connect_weixin_qr_poll"),
     local("remote_connect_weixin_qr_start"),
     target("remote_create_dir"),
+    target("remote_desktop_capabilities"),
+    target_because("remote_desktop_close", REMOTE_DESKTOP_SESSION_ON_TARGET),
+    target_because("remote_desktop_control", REMOTE_DESKTOP_SESSION_ON_TARGET),
+    local("remote_desktop_host_status"),
+    local("remote_desktop_local_viewer_close"),
+    local("remote_desktop_local_viewer_open"),
+    target("remote_desktop_open"),
     target("remote_download_to_local_path"),
     target("remote_execute"),
     target("remote_exists"),

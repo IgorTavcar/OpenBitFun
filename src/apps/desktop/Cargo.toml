@@ -20,6 +20,7 @@ openbitfun-core = { path = "../../crates/assembly/core", features = ["product-fu
 # OpenBitFun Link: the device network, in-process (EasyTier fork), its
 # status and the account-device handshake proofs.
 openbitfun-link = { path = "../../crates/services/link" }
+openbitfun-remote-desktop = { workspace = true, features = ["host", "viewer"] }
 # The backend protocol (OBP): listeners, scopes, the Link handshake and the
 # controller client, shared with the CLI host and the phone app.
 openbitfun-obp = { path = "../../crates/adapters/obp", features = ["server", "fleet"] }

@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
-  "catalogDigest": "7c73c1192a112c6107053cc4babdcc6099d0197505f9f3af4c96843fbc493156",
-  "count": 150,
+  "catalogDigest": "20855011d5fe66dd1e7be2aac06ff16c9edda5892ca8fc8f9f69332349bd8df7",
+  "count": 151,
   "reasonCounts": {
     "externalAuth": 3,
     "secretEntry": 6,
-    "unstructuredInteraction": 115,
+    "unstructuredInteraction": 116,
     "visualSelection": 26
   },
   "entries": [
@@ -1436,6 +1436,28 @@
       },
       "evidence": [
         "command:remote_connect_set_allowed"
+      ]
+    },
+    {
+      "capabilityId": "feature.remote-connect",
+      "itemId": "remote-desktop",
+      "titleZh": "同账号低延迟远程桌面",
+      "titleEn": "Low-latency Remote Desktop over OpenBitFun Link",
+      "reasonCode": "unstructuredInteraction",
+      "reasonZh": "「同账号低延迟远程桌面」涉及实时画面浏览与键鼠操控，请在左侧边栏设备的右键菜单中点击「远程桌面」开启实时画面控制。",
+      "reasonEn": "Low-latency Remote Desktop over OpenBitFun Link involves continuous screen streaming and pointer/keyboard control; open it from a device's context menu in the sidebar.",
+      "presentationTarget": {
+        "kind": "event",
+        "eventName": "openbitfun:open-remote-connect"
+      },
+      "evidence": [
+        "command:remote_desktop_capabilities",
+        "command:remote_desktop_open",
+        "command:remote_desktop_control",
+        "command:remote_desktop_close",
+        "command:remote_desktop_host_status",
+        "command:remote_desktop_local_viewer_open",
+        "command:remote_desktop_local_viewer_close"
       ]
     },
     {

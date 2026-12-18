@@ -1048,7 +1048,11 @@ pub struct SetRemoteControlRequest {
 
 // @backend-command
 pub async fn remote_connect_set_allowed(request: SetRemoteControlRequest) -> Result<(), String> {
-    device::set_remote_control_allowed(request.allowed).map_err(|e| e.to_string())
+    let result = device::set_remote_control_allowed(request.allowed).map_err(|e| e.to_string());
+    if result.is_ok() && !request.allowed {
+        crate::api::remote_desktop_api::close_all_host_sessions(false);
+    }
+    result
 }
 
 // @backend-command

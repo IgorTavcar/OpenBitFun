@@ -33,6 +33,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     CAPABILITY_DISPATCH_TARGET_V1,
     CAPABILITY_REMOTE_COMMAND_V1,
     superagent_relay::FLEET_MODEL_CAPABILITY,
+    openbitfun_product_domains::remote_desktop::REMOTE_DESKTOP_CAPABILITY,
 ];
 
 /// The capabilities advertised now: [`CAPABILITIES`], plus `fleet_v1` while

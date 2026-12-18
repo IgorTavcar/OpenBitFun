@@ -35,6 +35,7 @@ export const crateLayoutRules = [
   { crateName: 'page-function-runtime', layer: 'services', path: 'src/crates/services/page-function-runtime' },
   { crateName: 'terminal', layer: 'services', path: 'src/crates/services/terminal' },
   { crateName: 'link', layer: 'services', path: 'src/crates/services/link' },
+  { crateName: 'remote-desktop', layer: 'services', path: 'src/crates/services/remote-desktop' },
 
   { crateName: 'acp', layer: 'interfaces', path: 'src/crates/interfaces/acp' },
   { crateName: 'app-server', layer: 'interfaces', path: 'src/crates/interfaces/app-server' },

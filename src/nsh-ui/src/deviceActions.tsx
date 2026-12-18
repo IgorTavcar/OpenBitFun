@@ -14,6 +14,7 @@ import { removeAccountDevice, saveDeviceAlias } from "./accountDevicesStore";
 import { controllerPort } from "./controller/controllerPort";
 import type { DeviceTreeNode } from "./deviceTree";
 import { DeviceJobsSheet, deviceJobsAvailable, openDeviceJobs } from "./scenes/DeviceJobsPanel";
+import { openRemoteDesktop } from "./remoteDesktopStore";
 import { openNewWorkspaceModal, openSshConnectionModal } from "./sshRemoteStore";
 import { activeWorkspaceId, navigateScene, selectDeviceContext } from "./state";
 import { openTerminal } from "./terminalStore";
@@ -171,6 +172,15 @@ export function deviceMenuItems(node: DeviceTreeNode): DropdownMenuItem[] {
       accessibilityLabel: `device-ssh-${id}`,
       disabled: unreachable,
       onSelect: () => void openSshConnectionModal(undefined, { deviceId: fleetActive() ? node.deviceId : "" }),
+    },
+    {
+      id: `device-remote-desktop-${id}`,
+      label: tr("device.remoteDesktop"),
+      icon: "monitor",
+      accessibilityLabel: `device-remote-desktop-${id}`,
+      disabled: unreachable || (!controllerPort() && node.isClient),
+      hint: !controllerPort() && node.isClient ? tr("device.thisDevice") : undefined,
+      onSelect: () => void openRemoteDesktop(node.deviceId || "local", node.name),
     },
   );
   if (!controllerPort() && !compactLayout()) {

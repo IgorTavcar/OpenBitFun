@@ -4,7 +4,7 @@
   "title": "OpenBitFun Playbook",
   "origin": "https://playbook.openbitfun.com",
   "source": "src/shared/interactive-capabilities/catalog.json",
-  "digest": "7c73c1192a112c6107053cc4babdcc6099d0197505f9f3af4c96843fbc493156",
+  "digest": "20855011d5fe66dd1e7be2aac06ff16c9edda5892ca8fc8f9f69332349bd8df7",
   "ownerDigest": "6b7e3ff34a3a8e35c5a10892053f247752d02963e535699ea4d58954aa500e0a",
   "searchAcceptance": [
     {
@@ -178,11 +178,11 @@
     "features": 24,
     "settings": 24,
     "userFacing": 48,
-    "documentedItems": 356,
+    "documentedItems": 357,
     "controlCoverage": {
       "direct": 138,
       "delegated": 68,
-      "interactive": 150,
+      "interactive": 151,
       "unsupported": 0
     }
   },
@@ -11438,6 +11438,7 @@
       "capabilityId": "feature.remote-connect",
       "itemIds": [
         "device-control-permission",
+        "remote-desktop",
         "connection-methods",
         "start-stop-status",
         "network",
@@ -11958,6 +11959,52 @@
       "capabilityId": "feature.remote-connect",
       "itemIds": [
         "device-control-permission"
+      ],
+      "kind": "open",
+      "risk": "ui",
+      "executionHost": "presentationSurface",
+      "availability": {
+        "desktop": {
+          "available": true
+        },
+        "cli": {
+          "available": false,
+          "reason": "This delivery profile has no live presentation surface"
+        },
+        "peer": {
+          "available": true,
+          "requiredCapabilities": [
+            "product_control_v1",
+            "product_control_presentation_v1"
+          ]
+        },
+        "remoteControl": {
+          "available": true
+        },
+        "detachedDispatch": {
+          "available": false,
+          "reason": "This delivery profile has no live presentation surface"
+        }
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "openReason": "unstructuredInteraction",
+      "presentationTarget": {
+        "kind": "event",
+        "eventName": "openbitfun:open-remote-connect"
+      }
+    },
+    {
+      "id": "feature.remote-connect:open:remote-desktop",
+      "capabilityId": "feature.remote-connect",
+      "itemIds": [
+        "remote-desktop"
       ],
       "kind": "open",
       "risk": "ui",
@@ -33770,6 +33817,17 @@
           }
         },
         {
+          "id": "remote-desktop",
+          "titleZh": "同账号低延迟远程桌面",
+          "titleEn": "Low-latency Remote Desktop over OpenBitFun Link",
+          "control": {
+            "kind": "open",
+            "reasonCode": "unstructuredInteraction",
+            "reasonZh": "「同账号低延迟远程桌面」涉及实时画面浏览与键鼠操控，请在左侧边栏设备的右键菜单中点击「远程桌面」开启实时画面控制。",
+            "reasonEn": "Low-latency Remote Desktop over OpenBitFun Link involves continuous screen streaming and pointer/keyboard control; open it from a device's context menu in the sidebar."
+          }
+        },
+        {
           "id": "connection-methods",
           "titleZh": "经 OpenBitFun Link 在任何网络连接你的设备",
           "titleEn": "Reach your devices on any network over OpenBitFun Link",
@@ -34163,6 +34221,8 @@
         "Ask the agent directly to start/stop channels, launch WeChat QR login, or inspect listener health",
         "本机可被控制",
         "Allow control of this device",
+        "同账号低延迟远程桌面",
+        "Low-latency Remote Desktop over OpenBitFun Link",
         "经 OpenBitFun Link 在任何网络连接你的设备",
         "Reach your devices on any network over OpenBitFun Link",
         "一键启动、停用远控渠道并查看实时连接与设备信息",

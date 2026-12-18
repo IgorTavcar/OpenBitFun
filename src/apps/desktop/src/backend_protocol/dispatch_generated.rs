@@ -538,6 +538,13 @@ pub const NATIVE_COMMANDS: &[(&str, NativeCommandSupport)] = &[
     ("remote_connect_weixin_qr_poll", NativeCommandSupport::Native),
     ("remote_connect_weixin_qr_start", NativeCommandSupport::Native),
     ("remote_create_dir", NativeCommandSupport::Native),
+    ("remote_desktop_capabilities", NativeCommandSupport::Native),
+    ("remote_desktop_close", NativeCommandSupport::Native),
+    ("remote_desktop_control", NativeCommandSupport::Native),
+    ("remote_desktop_host_status", NativeCommandSupport::Native),
+    ("remote_desktop_local_viewer_close", NativeCommandSupport::Native),
+    ("remote_desktop_local_viewer_open", NativeCommandSupport::Native),
+    ("remote_desktop_open", NativeCommandSupport::Native),
     ("remote_download_to_local_path", NativeCommandSupport::Native),
     ("remote_execute", NativeCommandSupport::Native),
     ("remote_exists", NativeCommandSupport::Native),
@@ -1291,6 +1298,13 @@ pub(super) fn dispatch<'a>(
         "remote_connect_weixin_qr_poll" => command_remote_connect_weixin_qr_poll(host, args),
         "remote_connect_weixin_qr_start" => command_remote_connect_weixin_qr_start(host, args),
         "remote_create_dir" => command_remote_create_dir(host, args),
+        "remote_desktop_capabilities" => command_remote_desktop_capabilities(host, args),
+        "remote_desktop_close" => command_remote_desktop_close(host, args),
+        "remote_desktop_control" => command_remote_desktop_control(host, args),
+        "remote_desktop_host_status" => command_remote_desktop_host_status(host, args),
+        "remote_desktop_local_viewer_close" => command_remote_desktop_local_viewer_close(host, args),
+        "remote_desktop_local_viewer_open" => command_remote_desktop_local_viewer_open(host, args),
+        "remote_desktop_open" => command_remote_desktop_open(host, args),
         "remote_download_to_local_path" => command_remote_download_to_local_path(host, args),
         "remote_execute" => command_remote_execute(host, args),
         "remote_exists" => command_remote_exists(host, args),
@@ -6758,6 +6772,74 @@ fn command_remote_create_dir(host: &Arc<NativeHost>, args: Value) -> DispatchFut
             arg(&args, "connectionId", "remote_create_dir")?,
             arg(&args, "path", "remote_create_dir")?,
             arg(&args, "recursive", "remote_create_dir")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_remote_desktop_capabilities(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::api::remote_desktop_api::remote_desktop_capabilities(
+            arg(&args, "request", "remote_desktop_capabilities")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_remote_desktop_close(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::api::remote_desktop_api::remote_desktop_close(
+            arg(&args, "request", "remote_desktop_close")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_remote_desktop_control(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::api::remote_desktop_api::remote_desktop_control(
+            arg(&args, "request", "remote_desktop_control")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_remote_desktop_host_status(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::api::remote_desktop_api::remote_desktop_host_status().await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_remote_desktop_local_viewer_close(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::api::remote_desktop_api::remote_desktop_local_viewer_close(
+            arg(&args, "request", "remote_desktop_local_viewer_close")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_remote_desktop_local_viewer_open(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::api::remote_desktop_api::remote_desktop_local_viewer_open(
+            arg(&args, "request", "remote_desktop_local_viewer_open")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_remote_desktop_open(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::api::remote_desktop_api::remote_desktop_open(
+            arg(&args, "request", "remote_desktop_open")?,
         ).await;
         CommandResponse(result).finish()
     })

@@ -57,6 +57,15 @@ LLDB 使用批处理崩溃命令。CDB 在栈溢出、访问冲突、快速失�
   升级时同步更新 `src/apps/desktop-nsh/native/Cargo.toml` 的 `nsh-*` crate。
   `pnpm install` 使用 `--postinstall` 复用匹配版本，或下载到 `~/.nsh` 并链接到 `node_modules/.bin/nsh`。
   CI 的 postinstall 或 `OPENBITFUN_SKIP_NSH_INSTALL=1` 时跳过下载。`pnpm run nsh:install` 使用 `--ensure`。
+- `install-remote-desktop.mjs` 从 fork CI Release 按平台下载并校验固定 SHA-256 的便携版 GPL-3.0
+  Sunshine（被控端）与 Moonlight-Web（查看端）sidecar 二进制到
+  `~/.openbitfun/remote-desktop/{sunshine,moonlight-web}`（支持 `--target <rust-triple>` 用于发布/跨目标构建）。
+  `pnpm install` 通过 `--postinstall` 按需拉取（CI 或 `OPENBITFUN_SKIP_REMOTE_DESKTOP_INSTALL=1` 时跳过）；
+  `pnpm run remote-desktop:install` 使用 `--ensure`。桌面打包脚本（`desktop-nsh-package-common.mjs`）以及
+  Release/Nightly 工作流会在打包前拉取并缓存对应目标平台的 sidecar，并在启用
+  `OPENBITFUN_REQUIRE_REMOTE_DESKTOP_INSTALL=1` 下将其打入发布包（macOS 为 `Contents/Resources/remote-desktop`，
+  Windows/Linux 为 `remote-desktop/`），同时保留 macOS `.framework` 符号链接并自底向上签名嵌套
+  `.framework`/`.app` bundle（`package-native-macos-release.sh`）以及 Windows `.exe`/`.dll`（`desktop-package.yml`）。
 - `desktop-release-env.mjs` 通过 `GITHUB_ENV` 将发布渠道更新端点与 minisign 发布公钥编译进原生后端。
   正式发布需要齐备的公私钥。
 - `package-native-macos-release.sh` 将 `target/desktop-nsh/OpenBitFun.app` 打包到

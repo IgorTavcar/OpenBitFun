@@ -35,6 +35,7 @@ import {
   parseArgs,
   preserveLegacyPackages,
   productIcon,
+  remoteDesktopResource,
   requireFiles,
   resolvePackageProduct,
   root,
@@ -97,7 +98,11 @@ if (!existsSync(webSite)) console.warn("no web bundle; browsers and phones will 
 writeWebBundleManifest(webSite, identity);
 copyResources(
   [
-    ...backendResources({ webSite, dshProfile: dshProfileResource() }),
+    ...backendResources({
+      webSite,
+      dshProfile: dshProfileResource(),
+      remoteDesktop: remoteDesktopResource({ target }),
+    }),
     [productIcon(identity, "macos"), "AppIcon.icns"],
   ],
   join(contents, "Resources"),
@@ -128,6 +133,29 @@ const plist = `<?xml version="1.0" encoding="UTF-8"?>
 writeFileSync(join(contents, "Info.plist"), plist);
 
 // Ad hoc signature for local runs; release signing and notarization belong to the release pipeline.
+// Sign nested sidecar Mach-O binaries and bundles (.framework, .app) bottom-up first so
+// `codesign --verify --deep --strict` succeeds on both OpenBitFun.app and nested Sunshine.app.
+const bundledRemoteDesktop = join(contents, "Resources", "remote-desktop");
+if (existsSync(bundledRemoteDesktop)) {
+  run("bash", [
+    "-euo",
+    "pipefail",
+    "-c",
+    `
+      root="$1"
+      while IFS= read -r -d '' candidate; do
+        file -b "$candidate" | grep -q 'Mach-O' || continue
+        codesign --force --sign - "$candidate"
+      done < <(find "$root" -type f -print0)
+      while IFS= read -r nested; do
+        [[ -z "$nested" ]] && continue
+        codesign --force --sign - "$nested"
+      done < <(find "$root" -mindepth 1 \\( -name '*.framework' -o -name '*.app' -o -name '*.xpc' -o -name '*.appex' \\) -type d | awk '{ print length($0), $0 }' | sort -rn | cut -d' ' -f2-)
+    `,
+    "_",
+    bundledRemoteDesktop,
+  ]);
+}
 run("codesign", ["--force", "--deep", "--sign", "-", app]);
 writePackageInfo(app, { ...options, identity, version: pkg.version, executable: `Contents/MacOS/${executable}` });
 console.log(`packaged ${app}`);

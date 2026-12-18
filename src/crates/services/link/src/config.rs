@@ -118,10 +118,22 @@ impl DeviceNodeConfig {
         } else {
             format!("{first}-{last}")
         };
-        // Inbound virtual TCP only for the OBP listener; no inbound virtual
-        // UDP (an empty list would admit every port).
-        root.insert("tcp_whitelist".into(), strings([ports.as_str()]));
-        root.insert("udp_whitelist".into(), strings(["9"]));
+        let sunshine_ports = format!(
+            "{}-{}",
+            crate::MESH_SUNSHINE_PORT_FIRST,
+            crate::MESH_SUNSHINE_PORT_LAST
+        );
+        // Inbound virtual TCP for the OBP listener (plus Sunshine Remote Desktop tunnels on devices).
+        // Inbound virtual UDP only on the dedicated Sunshine media port range.
+        if role.is_controller() {
+            root.insert("tcp_whitelist".into(), strings([ports.as_str()]));
+        } else {
+            root.insert(
+                "tcp_whitelist".into(),
+                strings([ports.as_str(), sunshine_ports.as_str()]),
+            );
+        }
+        root.insert("udp_whitelist".into(), strings([sunshine_ports.as_str()]));
         root.insert("stun_servers".into(), strings(STUN_SERVERS.iter().copied()));
         root.insert(
             "stun_servers_v6".into(),

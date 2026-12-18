@@ -15,7 +15,7 @@ use easytier::common::global_ctx::{EventBusSubscriber, GlobalCtxEvent};
 use easytier::instance::factory::subscribe_native_instance_event;
 use easytier::openbitfun::{create_instance_on_current_runtime, NativeCoreInstance};
 use easytier_core::config::toml::TomlConfig;
-use easytier_core::gateway::{DataPlaneTcpListener, DataPlaneTcpStream};
+use easytier_core::gateway::{DataPlaneTcpListener, DataPlaneTcpStream, DataPlaneUdpSocket};
 use tokio::sync::{broadcast, watch, Notify};
 use tokio::task::JoinHandle;
 
@@ -24,6 +24,7 @@ use crate::status::{
     MeshRoute, MeshState, MeshStatus, NodeRole,
 };
 use crate::stream::{LinkListener, LinkStream};
+use crate::udp::LinkUdpSocket;
 
 /// How long a device that left the network stays in `recent_peers`.
 const RECENT_PEER_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -462,6 +463,58 @@ impl LinkNode {
             .await
             .map_err(|error| format!("failed to listen on Link port {port}: {error}"))?;
         Ok(LinkListener::new(listener))
+    }
+
+    /// Binds a virtual UDP socket on `port` of this node's EasyTier virtual address.
+    ///
+    /// Pass `port == 0` to request an ephemeral virtual UDP port.
+    pub async fn bind_udp(&self, port: u16, timeout: Duration) -> Result<LinkUdpSocket, String> {
+        self.wait_for_address(timeout).await?;
+        let socket: DataPlaneUdpSocket = self
+            .inner
+            .instance
+            .data_plane_udp_bind(port, timeout)
+            .await
+            .map_err(|error| format!("failed to bind Link UDP port {port}: {error}"))?;
+        Ok(LinkUdpSocket::new(socket))
+    }
+
+    /// Binds a virtual UDP socket on the first free port in `[first, last]` (inclusive).
+    ///
+    /// Use this with [`crate::MESH_SUNSHINE_PORT_FIRST`]..=[`crate::MESH_SUNSHINE_PORT_LAST`]
+    /// so packets stay within Link's `udp_whitelist`.
+    pub async fn bind_udp_in_range(
+        &self,
+        first: u16,
+        last: u16,
+        timeout: Duration,
+    ) -> Result<LinkUdpSocket, String> {
+        self.wait_for_address(timeout).await?;
+        let mut last_err = "no ports in range".to_string();
+        for port in first..=last {
+            match self.bind_udp(port, timeout).await {
+                Ok(sock) => return Ok(sock),
+                Err(err) => last_err = err,
+            }
+        }
+        Err(format!(
+            "failed to bind Link UDP in range {first}..={last}: {last_err}"
+        ))
+    }
+
+    /// Returns the virtual IPv4 address currently assigned to `device_id`, if reachable.
+    pub async fn peer_virtual_ip(&self, device_id: &str) -> Option<Ipv4Addr> {
+        self.resolve_member(device_id).await.map(|(ip, _)| ip)
+    }
+
+    /// Returns the current route snapshot for `device_id` (`direct_lan`, `direct_ipv4`,
+    /// `relayed_peer`, `relayed_server`, latency, etc.).
+    pub fn peer_route(&self, device_id: &str) -> Option<MeshRoute> {
+        self.status()
+            .peers
+            .into_iter()
+            .find(|peer| peer.hostname == device_id)
+            .and_then(|peer| peer.route)
     }
 
     /// Closes this node's direct connections to `device_id` (LAN or

@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
-  "catalogDigest": "7c73c1192a112c6107053cc4babdcc6099d0197505f9f3af4c96843fbc493156",
-  "commandCount": 741,
+  "catalogDigest": "20855011d5fe66dd1e7be2aac06ff16c9edda5892ca8fc8f9f69332349bd8df7",
+  "commandCount": 748,
   "coverage": {
-    "commandCount": 741,
-    "documentedCommandCount": 646,
+    "commandCount": 748,
+    "documentedCommandCount": 653,
     "implementationCommandCount": 95,
     "implementationDigest": "298ff97393760cfc4804040fb814b52e55df73729c97fd47a3a039ef6b531c84"
   },
@@ -8136,6 +8136,118 @@
       "sourceFile": "src/apps/desktop/src/api/ssh_api.rs",
       "signature": "fn remote_create_dir( state: State<'_, AppState>, connection_id: String, path: String, recursive: bool, ) -> Result<(), String>",
       "remoteWorkspacePolicy": "RemoteRouted"
+    },
+    {
+      "id": "remote_desktop_capabilities",
+      "moduleId": "remote_desktop",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [
+        "feature.remote-connect:remote-desktop"
+      ],
+      "visibility": "documented",
+      "rustPath": "api::remote_desktop_api::remote_desktop_capabilities",
+      "sourceFile": "src/apps/desktop/src/api/remote_desktop_api.rs",
+      "signature": "fn remote_desktop_capabilities( request: RemoteDesktopCapabilitiesRequest, ) -> Result<RemoteDesktopCapabilities, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "remote_desktop_close",
+      "moduleId": "remote_desktop",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [
+        "feature.remote-connect:remote-desktop"
+      ],
+      "visibility": "documented",
+      "rustPath": "api::remote_desktop_api::remote_desktop_close",
+      "sourceFile": "src/apps/desktop/src/api/remote_desktop_api.rs",
+      "signature": "fn remote_desktop_close( request: RemoteDesktopCloseRequest, ) -> Result<RemoteDesktopCloseResponse, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "remote_desktop_control",
+      "moduleId": "remote_desktop",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [
+        "feature.remote-connect:remote-desktop"
+      ],
+      "visibility": "documented",
+      "rustPath": "api::remote_desktop_api::remote_desktop_control",
+      "sourceFile": "src/apps/desktop/src/api/remote_desktop_api.rs",
+      "signature": "fn remote_desktop_control( request: RemoteDesktopControlRequest, ) -> Result<RemoteDesktopControlResponse, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "remote_desktop_host_status",
+      "moduleId": "remote_desktop",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [
+        "feature.remote-connect:remote-desktop"
+      ],
+      "visibility": "documented",
+      "rustPath": "api::remote_desktop_api::remote_desktop_host_status",
+      "sourceFile": "src/apps/desktop/src/api/remote_desktop_api.rs",
+      "signature": "fn remote_desktop_host_status() -> Result<RemoteDesktopHostStatusResponse, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "remote_desktop_local_viewer_close",
+      "moduleId": "remote_desktop",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [
+        "feature.remote-connect:remote-desktop"
+      ],
+      "visibility": "documented",
+      "rustPath": "api::remote_desktop_api::remote_desktop_local_viewer_close",
+      "sourceFile": "src/apps/desktop/src/api/remote_desktop_api.rs",
+      "signature": "fn remote_desktop_local_viewer_close( request: RemoteDesktopLocalViewerCloseRequest, ) -> Result<RemoteDesktopLocalViewerCloseResponse, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "remote_desktop_local_viewer_open",
+      "moduleId": "remote_desktop",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [
+        "feature.remote-connect:remote-desktop"
+      ],
+      "visibility": "documented",
+      "rustPath": "api::remote_desktop_api::remote_desktop_local_viewer_open",
+      "sourceFile": "src/apps/desktop/src/api/remote_desktop_api.rs",
+      "signature": "fn remote_desktop_local_viewer_open( request: RemoteDesktopLocalViewerOpenRequest, ) -> Result<RemoteDesktopLocalViewerOpenResponse, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "remote_desktop_open",
+      "moduleId": "remote_desktop",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [
+        "feature.remote-connect:remote-desktop"
+      ],
+      "visibility": "documented",
+      "rustPath": "api::remote_desktop_api::remote_desktop_open",
+      "sourceFile": "src/apps/desktop/src/api/remote_desktop_api.rs",
+      "signature": "fn remote_desktop_open( request: RemoteDesktopOpenRequest, ) -> Result<RemoteDesktopOpenResponse, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {
       "id": "remote_download_to_local_path",

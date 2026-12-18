@@ -445,6 +445,32 @@ async fn devices_meet_through_a_gated_relay_and_exchange_streams() {
     let direct = echo_round_trip(&d, &c, "dev-c").await;
     eprintln!("direct 200 KB echo: {direct:?}");
 
+    // 5. Virtual UDP datagrams (`LinkUdpSocket`) over the direct LAN path
+    // used by Remote Desktop real-time media without userspace-TCP HoL.
+    let c_udp = c
+        .bind_udp(
+            openbitfun_link::MESH_SUNSHINE_PORT_FIRST,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let d_udp = d.bind_udp(0, Duration::from_secs(10)).await.unwrap();
+    let c_addr = c_udp.local_addr();
+    let payload = vec![0x5Au8; openbitfun_link::LINK_UDP_SAFE_PAYLOAD_BYTES];
+    d_udp.send_to(&payload, c_addr).await.unwrap();
+    let mut recv_buf = vec![0u8; 2048];
+    let (n, from) = tokio::time::timeout(Duration::from_secs(10), c_udp.recv_from(&mut recv_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&recv_buf[..n], payload.as_slice());
+    c_udp.send_to(b"pong-rd", from).await.unwrap();
+    let (n2, _) = tokio::time::timeout(Duration::from_secs(10), d_udp.recv_from(&mut recv_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&recv_buf[..n2], b"pong-rd");
+
     for node in [a, b, c, d, relay] {
         node.stop().await;
     }

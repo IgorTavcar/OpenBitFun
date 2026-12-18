@@ -37,6 +37,7 @@ import {
   parseArgs,
   preserveLegacyPackages,
   productIcon,
+  remoteDesktopResource,
   requireFiles,
   resolvePackageProduct,
   root,
@@ -85,11 +86,13 @@ copyUiBundle(nshOut, join(app, "nsh"), identity);
 const icon = productIcon(identity, "windows");
 if (existsSync(icon)) cpSync(icon, join(app, "nsh/icon.ico"));
 
+const target = packageTargetTriple(options.target);
 writeWebBundleManifest(join(webOut, "OpenBitFun"), identity);
 copyResources(
   backendResources({
     webSite: join(webOut, "OpenBitFun"),
     dshProfile: dshProfileResource(),
+    remoteDesktop: remoteDesktopResource({ target }),
   }),
   app,
 );
@@ -97,7 +100,7 @@ copyResources(
 writePackageInfo(app, { ...options, identity, version: pkg.version, inBundle: true, executable });
 console.log(`packaged ${app}`);
 if (buildInstaller) {
-  const arch = desktopArchitecture(packageTargetTriple(options.target));
+  const arch = desktopArchitecture(target);
   const installer = buildWindowsInstaller({
     sourceDir: app,
     outputDir: outDir,

@@ -15,6 +15,8 @@
 //   resources/dsh-profile/            DeepSeek Harness bridge
 //                                     (`acp/src/client/dsh_profile.rs::bundled_profile_source`)
 //                                     (`services-integrations/src/workspace_search/service.rs`)
+//   remote-desktop/                   Managed Sunshine + Moonlight-Web sidecars
+//                                     (`services/remote-desktop/src/binaries.rs`)
 //
 // Product customization: `--product-config <path>` selects a product
 // definition (default `products/openbitfun/product.jsonc`). The package takes
@@ -53,6 +55,14 @@ import {
   resolveNshEnvironment,
 } from "./build-desktop-web-ui.mjs";
 import { ensureNsh, findMatchingNsh, pruneStaleNshRustCaches } from "./ci/install-nsh.mjs";
+import {
+  ensureRemoteDesktop,
+  findInstalledBinary,
+  moonlightWebBinaryCandidates,
+  remoteDesktopTargetDir,
+  sunshineBinaryCandidates,
+  targetTripleToPlatformArch,
+} from "./ci/install-remote-desktop.mjs";
 import { baseSource, platformSource } from "./nsh-motion-runtime.mjs";
 import { buildWithCargoInventory, isManagedBuildDirCargo } from "./cargo-build-inventory.mjs";
 import { runGcBestEffort } from "./cargo-target-gc.mjs";
@@ -509,6 +519,13 @@ export async function buildAll({ profile, target, nshOut, webOut, productEnv = {
     runAsync(process.execPath, ["scripts/prepare-dsh-profile.mjs"]),
     // Ensure the OpenCode extension Host bundle exists when Bun is available.
     runAsync(process.execPath, ["scripts/prepare-plugin-host.mjs", "--optional"]),
+    // Ensure target-matched Sunshine + Moonlight-Web sidecars are staged for packaging.
+    ensureRemoteDesktop({ target, env: process.env }).catch(error => {
+      if (process.env.OPENBITFUN_REQUIRE_REMOTE_DESKTOP_INSTALL === "1") {
+        throw error;
+      }
+      console.warn(`[desktop-package] Remote desktop sidecars unavailable, continuing without them: ${error.message}`);
+    }),
   ];
 
   const backendTask = buildDesktopCargo({ profile, target,
@@ -581,10 +598,52 @@ export function dshProfileResource(source = DSH_PROFILE_DIR) {
 }
 
 /**
- * `[source, destination relative to the resource root]` the backend reads.
- * `dshProfile` comes from `dshProfileResource`.
+ * The staged Remote Desktop sidecars directory (`[source, "remote-desktop"]`),
+ * containing `sunshine/` and `moonlight-web/` for `target`. Returns null when
+ * explicitly skipped or absent in non-strict builds; throws when
+ * `OPENBITFUN_REQUIRE_REMOTE_DESKTOP_INSTALL=1` and either sidecar is missing.
  */
-export function backendResources({ webSite, dshProfile = null }) {
+export function remoteDesktopResource({
+  target = null,
+  env = process.env,
+  source = null,
+} = {}) {
+  if (env.OPENBITFUN_SKIP_REMOTE_DESKTOP_INSTALL === "1" && !source) {
+    console.warn("Remote desktop sidecars skipped (OPENBITFUN_SKIP_REMOTE_DESKTOP_INSTALL=1).");
+    return null;
+  }
+  const resolved = target ? targetTripleToPlatformArch(target) : { platform: process.platform, arch: process.arch };
+  const dir = source ?? remoteDesktopTargetDir({ target, env });
+  const sunshineBin = findInstalledBinary(
+    join(dir, "sunshine"),
+    sunshineBinaryCandidates(join(dir, "sunshine"), resolved.platform),
+  );
+  const moonlightBin = findInstalledBinary(
+    join(dir, "moonlight-web"),
+    moonlightWebBinaryCandidates(join(dir, "moonlight-web"), resolved.platform),
+  );
+  if (!sunshineBin || !moonlightBin) {
+    const missing = [
+      !sunshineBin ? "sunshine" : null,
+      !moonlightBin ? "moonlight-web" : null,
+    ].filter(Boolean).join(", ");
+    const message =
+      `Remote desktop sidecars missing (${missing}) in ${dir} for ${resolved.platform}-${resolved.arch}` +
+      ` (run: node scripts/ci/install-remote-desktop.mjs${target ? ` --target ${target}` : ""})`;
+    if (env.OPENBITFUN_REQUIRE_REMOTE_DESKTOP_INSTALL === "1") {
+      throw new Error(message);
+    }
+    console.warn(message);
+    return null;
+  }
+  return [dir, "remote-desktop"];
+}
+
+/**
+ * `[source, destination relative to the resource root]` the backend reads.
+ * `dshProfile` comes from `dshProfileResource`, `remoteDesktop` from `remoteDesktopResource`.
+ */
+export function backendResources({ webSite, dshProfile = null, remoteDesktop = null }) {
   const desktop = join(root, "src/apps/desktop");
   return [
     [webSite, "nsh-web"],
@@ -596,6 +655,7 @@ export function backendResources({ webSite, dshProfile = null }) {
     [join(root, "src/crates/services/services-integrations/assets/models-dev.LICENSE.txt"), "third-party/models.dev/LICENSE.txt"],
     [join(root, "src/crates/services/services-integrations/assets/models-dev.provenance.json"), "third-party/models.dev/provenance.json"],
     ...(dshProfile ? [dshProfile] : []),
+    ...(remoteDesktop ? [remoteDesktop] : []),
   ];
 }
 
@@ -656,9 +716,14 @@ export function copyResources(pairs, destRoot) {
     }
     mkdirSync(dirname(join(destRoot, dest)), { recursive: true });
     const filter = resourceCopyFilter(dest);
+    // Preserve relative symlinks verbatim inside `remote-desktop` (e.g. macOS Sunshine.app
+    // Qt `.framework` bundles); dereferencing or absolutizing symlinks breaks Apple
+    // `codesign --verify --deep --strict` and notarization.
+    const preserveSymlinks = dest === "remote-desktop";
     cpSync(src, join(destRoot, dest), {
       recursive: true,
-      dereference: true,
+      dereference: !preserveSymlinks,
+      ...(preserveSymlinks ? { verbatimSymlinks: true } : {}),
       ...(filter ? { filter } : {}),
     });
   }

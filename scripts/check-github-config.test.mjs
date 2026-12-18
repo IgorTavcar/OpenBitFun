@@ -2805,3 +2805,37 @@ test('Desktop Package fails fast before compiling when a full stable release lac
     assert.equal(result.status, expectedStatus, `${mode}: ${result.stderr}`);
   }
 });
+
+test('Release and Nightly desktop packaging provision, cache, require, and sign remote desktop sidecars', () => {
+  for (const [label, file, targetExpr] of [
+    ['desktop-package.yml', '.github/workflows/desktop-package.yml', 'matrix.platform.target'],
+    ['nightly-artifacts.yml', '.github/workflows/nightly-artifacts.yml', 'env.PACKAGE_TARGET'],
+  ]) {
+    const workflow = yaml.parse(readFileSync(path.join(repoRoot, file), 'utf8'));
+    const steps = workflow.jobs.package.steps;
+    const restore = steps.find((s) => s.id === 'remote-desktop-cache');
+    const provision = steps.find((s) => s.name === 'Provision remote desktop sidecars');
+    const save = steps.find((s) => s.name === 'Save remote desktop sidecar cache');
+    const build = steps.find((s) => s.name === 'Build desktop app');
+    assert.ok(restore && provision && save && build, `${label}: missing remote desktop provisioning steps`);
+    assert.ok(
+      steps.indexOf(restore) < steps.indexOf(provision) &&
+      steps.indexOf(provision) < steps.indexOf(save) &&
+      steps.indexOf(save) < steps.indexOf(build),
+      `${label}: remote desktop restore -> provision -> save must precede Build desktop app`,
+    );
+    assert.match(provision.run, new RegExp(`install-remote-desktop\\.mjs --target "\\$\\{\\{ ${targetExpr} \\}\\}"`));
+    assert.equal(build.env?.OPENBITFUN_REQUIRE_REMOTE_DESKTOP_INSTALL, '1');
+  }
+
+  const desktop = yaml.parse(readFileSync(path.join(repoRoot, '.github/workflows/desktop-package.yml'), 'utf8'));
+  const signWin = desktop.jobs.package.steps.find((s) => s.name === 'Sign Windows application binaries');
+  const smokeWin = desktop.jobs.package.steps.find((s) => s.name === 'Smoke-test the signed Windows installer');
+  assert.match(signWin.run, /remote-desktop/);
+  assert.match(smokeWin.run, /remote-desktop/);
+
+  const macRelease = readFileSync(path.join(repoRoot, 'scripts/ci/package-native-macos-release.sh'), 'utf8');
+  assert.match(macRelease, /-name '\*\.framework' -o -name '\*\.app'/);
+  const macVerify = readFileSync(path.join(repoRoot, 'scripts/ci/verify-macos-signing.sh'), 'utf8');
+  assert.match(macVerify, /-name '\*\.app' -o -name '\*\.framework'/);
+});

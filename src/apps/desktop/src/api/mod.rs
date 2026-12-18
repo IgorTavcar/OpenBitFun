@@ -45,6 +45,7 @@ pub mod miniapp_market_api;
 pub mod native_shell_api;
 pub mod path_target;
 pub mod remote_connect_api;
+pub mod remote_desktop_api;
 pub mod remote_workspace_policy;
 pub mod review_launch_api;
 pub mod review_platform_api;

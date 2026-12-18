@@ -81,6 +81,11 @@ pub(crate) fn bind_runtime(runtime: &Arc<CliRuntimeContext>) {
     let _ = RUNTIME.set(Arc::downgrade(runtime));
 }
 
+/// Returns the active OpenBitFun Link session for this CLI host, if running.
+pub(crate) fn current_link() -> Option<Arc<Link>> {
+    HOST.get().and_then(|host| host.link.clone())
+}
+
 fn current_runtime() -> Option<Arc<CliRuntimeContext>> {
     RUNTIME.get().and_then(Weak::upgrade)
 }

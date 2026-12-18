@@ -82,6 +82,19 @@ layout/checkpoint probe. Logs contain normal test output; never log credentials.
   install or download it into `~/.nsh` and link `node_modules/.bin/nsh`
   (skipping downloads in CI postinstall or when `OPENBITFUN_SKIP_NSH_INSTALL=1`);
   `pnpm run nsh:install` runs `--ensure`.
+- `install-remote-desktop.mjs` installs the pinned portable GPL-3.0 Sunshine
+  (host) and Moonlight-Web (viewer) sidecar binaries from the fork CI releases
+  into `~/.openbitfun/remote-desktop/{sunshine,moonlight-web}` with pinned
+  SHA-256 digests (supports `--target <rust-triple>` for release/cross builds).
+  `pnpm install` invokes it with `--postinstall` (skipped in CI or when
+  `OPENBITFUN_SKIP_REMOTE_DESKTOP_INSTALL=1`); `pnpm run remote-desktop:install`
+  runs `--ensure`. Desktop packaging (`desktop-nsh-package-common.mjs`) and the
+  Release/Nightly workflows provision and bundle these sidecars into the packaged
+  app (`Contents/Resources/remote-desktop` on macOS, `remote-desktop/` on Windows
+  and Linux) with `OPENBITFUN_REQUIRE_REMOTE_DESKTOP_INSTALL=1`, preserving
+  macOS `.framework` symlinks and signing nested `.framework`/`.app` bundles
+  bottom-up (`package-native-macos-release.sh`) and Windows `.exe`/`.dll`
+  sidecars (`desktop-package.yml`).
 - `desktop-release-env.mjs` compiles the release channel's updater endpoints and
   the minisign release key into the native backend (`GITHUB_ENV`); publishing
   builds fail without both release keys.

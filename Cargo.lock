@@ -6041,6 +6041,7 @@ dependencies = [
  "openbitfun-link",
  "openbitfun-obp",
  "openbitfun-product-domains",
+ "openbitfun-remote-desktop",
  "openbitfun-runtime-ports",
  "openbitfun-runtime-services",
  "openbitfun-services-core",
@@ -6291,6 +6292,7 @@ dependencies = [
  "openbitfun-obp",
  "openbitfun-product-domains",
  "openbitfun-relay-service",
+ "openbitfun-remote-desktop",
  "openbitfun-runtime-ports",
  "openbitfun-services-core",
  "openbitfun-services-integrations",
@@ -6764,6 +6766,25 @@ dependencies = [
  "tracing",
  "uuid",
  "webpki-roots",
+]
+
+[[package]]
+name = "openbitfun-remote-desktop"
+version = "2.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "dirs 6.0.0",
+ "log",
+ "openbitfun-link",
+ "openbitfun-product-domains",
+ "openbitfun-services-core",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

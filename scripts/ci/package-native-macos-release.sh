@@ -78,8 +78,9 @@ if [[ "${signing}" == "true" ]]; then
   sign() {
     codesign --force --timestamp --options runtime --sign "${APPLE_SIGNING_IDENTITY}" "$@"
   }
-  # Inner code first (libraries, helper executables), then the bundle, whose
-  # signature seals them and signs the main executable.
+  # Inner code first (libraries, helper executables), then nested bundles
+  # deepest-first (.framework, .xpc, .appex, .app such as bundled Sunshine.app),
+  # then the outer bundle whose signature seals them and signs the main executable.
   while IFS= read -r -d '' candidate; do
     [[ "${candidate}" == "${runner}" ]] && continue
     file -b "${candidate}" | grep -q 'Mach-O' || continue
@@ -88,8 +89,19 @@ if [[ "${signing}" == "true" ]]; then
       *) sign "${candidate}" ;;
     esac
   done < <(find "${app}/Contents" -type f -print0)
+  while IFS= read -r nested; do
+    [[ -z "${nested}" ]] && continue
+    case "${nested}" in
+      *.app) sign --entitlements "${entitlements}" "${nested}" ;;
+      *) sign "${nested}" ;;
+    esac
+  done < <(find "${app}/Contents" -mindepth 1 \( -name '*.framework' -o -name '*.app' -o -name '*.xpc' -o -name '*.appex' \) -type d | awk '{ print length($0), $0 }' | sort -rn | cut -d' ' -f2-)
   sign --entitlements "${entitlements}" "${app}"
   codesign --verify --deep --strict --verbose=2 "${app}"
+  while IFS= read -r nested; do
+    [[ -z "${nested}" ]] && continue
+    codesign --verify --deep --strict --verbose=2 "${nested}"
+  done < <(find "${app}/Contents" -mindepth 1 \( -name '*.app' -o -name '*.framework' \) -type d | sort)
 
   # Notarize the application itself, so the stapled ticket travels with the
   # bundle in both the DMG and the updater archive.

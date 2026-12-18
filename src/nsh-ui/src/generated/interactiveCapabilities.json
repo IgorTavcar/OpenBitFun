@@ -1,5 +1,5 @@
 {
-  "digest": "7c73c1192a112c6107053cc4babdcc6099d0197505f9f3af4c96843fbc493156",
+  "digest": "20855011d5fe66dd1e7be2aac06ff16c9edda5892ca8fc8f9f69332349bd8df7",
   "capabilities": [
     {
       "id": "feature.home-search",
@@ -2449,6 +2449,8 @@
         "Ask the agent directly to start/stop channels, launch WeChat QR login, or inspect listener health",
         "本机可被控制",
         "Allow control of this device",
+        "同账号低延迟远程桌面",
+        "Low-latency Remote Desktop over OpenBitFun Link",
         "经 OpenBitFun Link 在任何网络连接你的设备",
         "Reach your devices on any network over OpenBitFun Link",
         "一键启动、停用远控渠道并查看实时连接与设备信息",
@@ -2483,6 +2485,11 @@
           "id": "device-control-permission",
           "titleZh": "本机可被控制",
           "titleEn": "Allow control of this device"
+        },
+        {
+          "id": "remote-desktop",
+          "titleZh": "同账号低延迟远程桌面",
+          "titleEn": "Low-latency Remote Desktop over OpenBitFun Link"
         },
         {
           "id": "connection-methods",

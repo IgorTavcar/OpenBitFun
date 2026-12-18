@@ -395,6 +395,19 @@ const LazySshWorkspaceModals = createLazyScene(
   () => import("./src/ui/SshWorkspaceModals").then(m => m.SshWorkspaceModals),
   { overlay: true },
 ).Component;
+const LazyRemoteDesktopOverlay = createLazyScene(
+  () => import("./src/ui/RemoteDesktopOverlay").then(m => m.RemoteDesktopOverlay),
+  { overlay: true },
+).Component;
+const LazyRemoteDesktopHostBanner = createLazyScene(
+  () => import("./src/ui/RemoteDesktopOverlay").then(m => m.RemoteDesktopHostBanner),
+  { overlay: true },
+).Component;
+import {
+  initRemoteDesktopHostIndicator,
+  remoteDesktopEverOpened,
+  remoteDesktopHostSessions,
+} from "./src/remoteDesktopStore";
 
 const sshModalsEverOpened = signal(false);
 const anySshModalOpen = computed(() =>
@@ -3691,6 +3704,7 @@ function WebUiUpdateNotice() {
 }
 function StudioApp() {
   bindWhiteboardInspector();
+  initRemoteDesktopHostIndicator();
   trackWorkbenchTabs(trackableWorkbench, { includeSettings: desktopWorkbench });
   effect(() => {
     const family = fontSans();
@@ -4199,6 +4213,12 @@ function StudioApp() {
       <WorkspaceActionDialogs />
       <If when={sshModalsEverOpened()}>
         <LazySshWorkspaceModals />
+      </If>
+      <If when={remoteDesktopEverOpened()}>
+        <LazyRemoteDesktopOverlay />
+      </If>
+      <If when={remoteDesktopHostSessions().length > 0}>
+        <LazyRemoteDesktopHostBanner />
       </If>
       <AboutDialog update={inAppUpdatesAvailable() ? aboutUpdateState() : undefined} />
       <AppUpdateRestartPrompt />

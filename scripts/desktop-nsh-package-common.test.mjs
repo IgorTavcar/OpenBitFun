@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -18,6 +18,7 @@ import {
   planNativeUiBuild,
   preserveLegacyPackages,
   productIcon,
+  remoteDesktopResource,
   resolvePackageProduct,
   root,
   runnerCargoArgs,
@@ -330,4 +331,55 @@ test('copyResources prunes .gz and redundant raw files from nsh-web and docs fro
   assert.equal(existsSync(join(dest, 'resources/agent-companion-pets/girl/spritesheet.webp')), true);
   assert.equal(existsSync(join(dest, 'resources/agent-companion-pets/girl/preview.gif')), false);
   assert.equal(existsSync(join(dest, 'resources/agent-companion-pets/girl/README.md')), false);
+});
+
+test('remoteDesktopResource validates sidecars, enforces strict mode, and copyResources preserves framework symlinks', (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'openbitfun-rd-pkg-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+
+  const emptyDir = join(work, 'empty');
+  mkdirSync(emptyDir, { recursive: true });
+  assert.equal(remoteDesktopResource({ target: 'aarch64-apple-darwin', source: emptyDir, env: {} }), null);
+  assert.throws(
+    () => remoteDesktopResource({
+      target: 'aarch64-apple-darwin',
+      source: emptyDir,
+      env: { OPENBITFUN_REQUIRE_REMOTE_DESKTOP_INSTALL: '1' },
+    }),
+    /Remote desktop sidecars missing/,
+  );
+
+  const rdSrc = join(work, 'rd-src');
+  const fwVersionDir = join(rdSrc, 'sunshine', 'Sunshine.app', 'Contents', 'Frameworks', 'Demo.framework', 'Versions', 'A');
+  mkdirSync(fwVersionDir, { recursive: true });
+  writeFileSync(join(fwVersionDir, 'Demo'), 'fake-fw');
+  symlinkSync('A', join(rdSrc, 'sunshine', 'Sunshine.app', 'Contents', 'Frameworks', 'Demo.framework', 'Versions', 'Current'));
+  const sunshineBin = join(rdSrc, 'sunshine', 'Sunshine.app', 'Contents', 'MacOS', 'Sunshine');
+  mkdirSync(join(rdSrc, 'sunshine', 'Sunshine.app', 'Contents', 'MacOS'), { recursive: true });
+  writeFileSync(sunshineBin, 'fake-sunshine');
+  const mlBin = join(rdSrc, 'moonlight-web', 'web-server');
+  mkdirSync(join(rdSrc, 'moonlight-web'), { recursive: true });
+  writeFileSync(mlBin, 'fake-moonlight');
+
+  const resource = remoteDesktopResource({
+    target: 'aarch64-apple-darwin',
+    source: rdSrc,
+    env: { OPENBITFUN_REQUIRE_REMOTE_DESKTOP_INSTALL: '1' },
+  });
+  assert.deepEqual(resource, [rdSrc, 'remote-desktop']);
+
+  const pairs = backendResources({ webSite: '/web', remoteDesktop: resource });
+  assert.ok(pairs.some(([, dest]) => dest === 'remote-desktop'));
+
+  const out = join(work, 'out');
+  copyResources([resource], out);
+  const copiedLink = join(out, 'remote-desktop', 'sunshine', 'Sunshine.app', 'Contents', 'Frameworks', 'Demo.framework', 'Versions', 'Current');
+  assert.equal(lstatSync(copiedLink).isSymbolicLink(), true);
+  assert.equal(readlinkSync(copiedLink), 'A');
+
+  // Verify Rust runtime searches bundled app resources before user dev cache.
+  const binariesRs = readFileSync(join(root, 'src/crates/services/remote-desktop/src/binaries.rs'), 'utf8');
+  const bundledIdx = binariesRs.indexOf('parent.join("Resources").join("remote-desktop")');
+  const homeIdx = binariesRs.indexOf('home.join(".openbitfun").join("remote-desktop")');
+  assert.ok(bundledIdx > 0 && homeIdx > bundledIdx);
 });
