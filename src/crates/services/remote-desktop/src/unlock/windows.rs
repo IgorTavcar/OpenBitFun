@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use base64::Engine;
 use openbitfun_services_core::process_manager::create_tokio_command;
 use tokio::io::AsyncWriteExt;
 use tokio::net::windows::named_pipe::ServerOptions;
@@ -156,11 +157,11 @@ public static class ObfWinUnlock {
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const uint KEYEVENTF_UNICODE = 0x0004;
     private const ushort VK_RETURN = 0x0D;
-    private const ushort VK_SHIFT = 0x10;
+    private const ushort VK_SPACE = 0x20;
 
     public static void TypePasswordAndEnter(string password) {
-        SendVk(VK_SHIFT);
-        Thread.Sleep(250);
+        SendVk(VK_SPACE);
+        Thread.Sleep(550);
         foreach (char c in password) {
             INPUT[] pair = new INPUT[2];
             pair[0].type = INPUT_KEYBOARD;
@@ -170,9 +171,9 @@ public static class ObfWinUnlock {
             pair[1].u.ki.wScan = (ushort)c;
             pair[1].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
             SendInput(2, pair, Marshal.SizeOf(typeof(INPUT)));
-            Thread.Sleep(15);
+            Thread.Sleep(20);
         }
-        Thread.Sleep(40);
+        Thread.Sleep(60);
         SendVk(VK_RETURN);
     }
 
@@ -381,8 +382,10 @@ pub(super) fn setup_reason() -> Option<String> {
     }
 }
 
-/// Performs one-time UAC-elevated installation of the strictly `SYSTEM`/`Administrators`-ACL'd
-/// unlock helper script + on-demand `SYSTEM` Scheduled Task + `SoftwareSASGeneration = 1`.
+/// Performs one-time UAC-elevated installation of the strictly `SYSTEM`/`Administrators`-writable
+/// (and `Users`-read-only) unlock helper script + on-demand `SYSTEM` Scheduled Task (queryable
+/// and runnable by authenticated users via `FRFX` SDDL, never modifiable by non-admins) +
+/// `SoftwareSASGeneration = 1`.
 pub(super) async fn ensure_helper_ready(_username: &str) -> Result<(), String> {
     if is_helper_ready() {
         return Ok(());
@@ -392,27 +395,61 @@ pub(super) async fn ensure_helper_ready(_username: &str) -> Result<(), String> {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let stage_helper = tmp_dir.join(format!("obf-unlock-helper-{id}.ps1"));
     let stage_install = tmp_dir.join(format!("obf-unlock-install-{id}.ps1"));
+    let stage_log = tmp_dir.join(format!("obf-unlock-install-{id}.log"));
     let target_dir = helper_dir();
     let target_helper = helper_script_path();
 
-    std::fs::write(&stage_helper, WINDOWS_UNLOCK_HELPER_PS1)
-        .map_err(|e| format!("failed to stage Windows unlock helper: {e}"))?;
+    let utf8_bom = "\u{FEFF}";
+    std::fs::write(
+        &stage_helper,
+        format!("{utf8_bom}{WINDOWS_UNLOCK_HELPER_PS1}"),
+    )
+    .map_err(|e| format!("failed to stage Windows unlock helper: {e}"))?;
 
+    // Use language-independent well-known SIDs (*S-1-5-18 SYSTEM, *S-1-5-32-544 Administrators,
+    // *S-1-5-32-545 Users) and the Schedule.Service COM API so installation works identically on
+    // Chinese, English, and all localized Windows editions, and grants non-elevated OpenBitFun
+    // read-only script visibility (`RX`) + task query/run (`FRFX`) without write/tamper rights.
     let install_script = format!(
-        r#"$ErrorActionPreference = 'Stop'
-$dir = '{target_dir}'
-$dst = '{target_helper}'
-$src = '{stage_helper}'
-New-Item -ItemType Directory -Force -Path $dir | Out-Null
-icacls $dir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' | Out-Null
-Copy-Item -Force -Path $src -Destination $dst
-icacls $dst /inheritance:r /grant:r 'SYSTEM:F' 'Administrators:F' | Out-Null
-New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name 'SoftwareSASGeneration' -PropertyType DWord -Value 1 -Force | Out-Null
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $dst + '"')
-$principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
-Register-ScheduledTask -TaskName '{task}' -Action $action -Principal $principal -Settings $settings -Force | Out-Null
-"#,
+        "{utf8_bom}$ErrorActionPreference = 'Stop'\r\n\
+$logPath = '{stage_log}'\r\n\
+try {{\r\n\
+    $dir = '{target_dir}'\r\n\
+    $dst = '{target_helper}'\r\n\
+    $src = '{stage_helper}'\r\n\
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null\r\n\
+    & icacls.exe $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null\r\n\
+    if ($LASTEXITCODE -ne 0) {{ throw \"icacls dir failed: $LASTEXITCODE\" }}\r\n\
+    Copy-Item -Force -Path $src -Destination $dst\r\n\
+    & icacls.exe $dst /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-32-545:RX' | Out-Null\r\n\
+    if ($LASTEXITCODE -ne 0) {{ throw \"icacls file failed: $LASTEXITCODE\" }}\r\n\
+    New-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' -Name 'SoftwareSASGeneration' -PropertyType DWord -Value 1 -Force | Out-Null\r\n\
+    $svc = New-Object -ComObject 'Schedule.Service'\r\n\
+    $svc.Connect()\r\n\
+    $root = $svc.GetFolder('\\')\r\n\
+    $td = $svc.NewTask(0)\r\n\
+    $td.RegistrationInfo.Description = 'OpenBitFun on-demand lock-screen unlock helper'\r\n\
+    $td.Principal.UserId = 'S-1-5-18'\r\n\
+    $td.Principal.LogonType = 5\r\n\
+    $td.Principal.RunLevel = 1\r\n\
+    $td.Settings.Enabled = $true\r\n\
+    $td.Settings.AllowDemandStart = $true\r\n\
+    $td.Settings.DisallowStartIfOnBatteries = $false\r\n\
+    $td.Settings.StopIfGoingOnBatteries = $false\r\n\
+    $td.Settings.MultipleInstances = 2\r\n\
+    $td.Settings.ExecutionTimeLimit = 'PT1M'\r\n\
+    $act = $td.Actions.Create(0)\r\n\
+    $act.Path = (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe')\r\n\
+    $act.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"' + $dst + '\"'\r\n\
+    $sddl = 'D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;AU)'\r\n\
+    $registered = $root.RegisterTaskDefinition('{task}', $td, 6, 'S-1-5-18', $null, 5, $sddl)\r\n\
+    if ($null -eq $registered) {{ throw 'RegisterTaskDefinition returned null' }}\r\n\
+}} catch {{\r\n\
+    Set-Content -Path $logPath -Value $_.Exception.ToString() -Encoding UTF8\r\n\
+    exit 1\r\n\
+}}\r\n",
+        utf8_bom = utf8_bom,
+        stage_log = stage_log.to_string_lossy().replace('\'', "''"),
         target_dir = target_dir.to_string_lossy().replace('\'', "''"),
         target_helper = target_helper.to_string_lossy().replace('\'', "''"),
         stage_helper = stage_helper.to_string_lossy().replace('\'', "''"),
@@ -421,34 +458,79 @@ Register-ScheduledTask -TaskName '{task}' -Action $action -Principal $principal 
     std::fs::write(&stage_install, install_script)
         .map_err(|e| format!("failed to stage Windows unlock installer: {e}"))?;
 
+    let install_quoted = stage_install.to_string_lossy().replace('\'', "''");
     let launcher = format!(
-        "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','{}'); exit $p.ExitCode",
-        stage_install.to_string_lossy().replace('\'', "''")
+        "$ErrorActionPreference = 'Stop'\n\
+$script = '{install_quoted}'\n\
+$psExe = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'\n\
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\n\
+if ($isAdmin) {{\n\
+    & $psExe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $script\n\
+    exit $LASTEXITCODE\n\
+}}\n\
+$argLine = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"' + $script + '\"'\n\
+$p = Start-Process -FilePath $psExe -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ArgumentList $argLine\n\
+if ($null -eq $p) {{ exit 1 }}\n\
+exit $p.ExitCode\n"
     );
+    let encoded_launcher = encode_powershell_utf16le_base64(&launcher);
     let mut cmd = create_tokio_command("powershell.exe");
     cmd.args([
         "-NoProfile",
-        "-NonInteractive",
         "-WindowStyle",
         "Hidden",
-        "-Command",
-        &launcher,
+        "-EncodedCommand",
+        &encoded_launcher,
     ]);
-    let output = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await;
+    let output = tokio::time::timeout(Duration::from_secs(90), cmd.output()).await;
+    let detail_log = std::fs::read_to_string(&stage_log).ok();
     let _ = std::fs::remove_file(&stage_helper);
     let _ = std::fs::remove_file(&stage_install);
+    let _ = std::fs::remove_file(&stage_log);
 
-    let ok = match output {
-        Ok(Ok(out)) => out.status.success(),
-        _ => false,
+    let ok = match &output {
+        Ok(Ok(out)) => {
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                log::warn!(
+                    "Windows unlock helper installer exited with {}: stderr={}, detail={}",
+                    out.status,
+                    stderr.trim(),
+                    detail_log.as_deref().unwrap_or("").trim()
+                );
+            }
+            out.status.success()
+        }
+        Ok(Err(e)) => {
+            log::warn!("Failed to launch Windows unlock helper installer: {e}");
+            false
+        }
+        Err(_) => {
+            log::warn!("Timed out waiting for Windows unlock UAC authorization");
+            false
+        }
     };
-    if !ok || !is_helper_ready() {
+    let ready = is_helper_ready();
+    if !ok || !ready {
+        log::warn!(
+            "Windows unlock helper setup incomplete: installer_ok={ok}, script_exists={}, helper_ready={ready}, detail={}",
+            helper_script_path().is_file(),
+            detail_log.as_deref().unwrap_or("").trim()
+        );
         return Err(
             "unlock_windows_setup_required: administrator authorization (UAC) is required once to register the Windows lock-screen unlock helper"
                 .to_string(),
         );
     }
     Ok(())
+}
+
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 fn create_unlock_pipe() -> Result<tokio::net::windows::named_pipe::NamedPipeServer, String> {
