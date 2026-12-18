@@ -137,10 +137,6 @@ export function resolveMarkdownMediaTarget(
     const localPath = fileUrlToPath(withoutQuery);
     return localPath ? { kind: "workspace", paths: [localPath] } : { kind: "invalid" };
   }
-  if (/^openbitfun:\/\//i.test(trimmed)) {
-    const withoutQuery = (trimmed.split(/[?#]/)[0] ?? trimmed).trim();
-    return withoutQuery ? { kind: "workspace", paths: [withoutQuery] } : { kind: "invalid" };
-  }
 
   if (/^openbitfun:\/\//i.test(trimmed)) {
     const resolved = resolveOpenBitFunFileUri(trimmed, options.sessionContext);
