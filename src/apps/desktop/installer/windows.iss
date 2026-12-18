@@ -41,6 +41,10 @@
 #endif
 
 [Setup]
+#ifdef SignWindowsSetup
+SignTool=openbitfun
+SignedUninstaller=yes
+#endif
 AppId={#AppId}
 AppName={#AppName}
 AppVersion={#AppVersion}
