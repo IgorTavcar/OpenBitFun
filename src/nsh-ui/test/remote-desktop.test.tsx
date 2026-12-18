@@ -609,7 +609,7 @@ describe("Remote Desktop UI integration", () => {
 
   test("awaits prior close teardown before reopening so host Link ports never collide", async () => {
     const timeline: string[] = [];
-    let releaseClose: (() => void) | null = null;
+    const closeGate: { release: (() => void) | null } = { release: null };
     const fakeConn: BackendConnection = {
       kind: "native",
       state: () => "connected",
@@ -635,7 +635,7 @@ describe("Remote Desktop UI integration", () => {
         }
         if (command === "remote_desktop_local_viewer_close") {
           await new Promise<void>(resolve => {
-            releaseClose = resolve;
+            closeGate.release = resolve;
           });
           timeline.push(`end:${command}`);
           return { closed: true } as T;
@@ -656,7 +656,7 @@ describe("Remote Desktop UI integration", () => {
     await Promise.resolve();
     expect(timeline.filter(e => e === "start:remote_desktop_local_viewer_open").length).toBe(1);
 
-    releaseClose?.();
+    closeGate.release?.();
     await closePromise;
     await reopenPromise;
     expect(timeline).toEqual([
@@ -669,7 +669,7 @@ describe("Remote Desktop UI integration", () => {
     ]);
 
     const finalClose = closeRemoteDesktop();
-    releaseClose?.();
+    closeGate.release?.();
     await finalClose;
   });
 });
