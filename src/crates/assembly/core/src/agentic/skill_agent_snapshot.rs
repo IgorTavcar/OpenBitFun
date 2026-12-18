@@ -109,6 +109,14 @@ async fn build_skill_agent_snapshot(
 ) -> TurnSkillAgentSnapshot {
     let mut snapshot = TurnSkillAgentSnapshot::default();
 
+    // The request head is rebuilt from this snapshot, including after compaction.
+    // Keep the bundled inline capability discoverable without scanning installed skills.
+    if manifest.exposes_direct_tool("Skill") && manifest.exposes_direct_tool("FindSkill") {
+        if let Some(entry) = SkillTool::visualize_entry(agent_type).await {
+            snapshot.skills.push(entry);
+        }
+    }
+
     // When FindSkill is available, skills are discovered on demand instead of
     // pre-packing every installed skill description into the first message.
     if manifest.exposes_direct_tool("Skill") && !manifest.exposes_direct_tool("FindSkill") {
