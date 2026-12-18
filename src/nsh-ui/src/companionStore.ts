@@ -6,11 +6,8 @@
 // `load_agent_companion_pet_still` and the shown pet's frames from
 // `load_agent_companion_pet_spritesheet`.
 //
-// What the pet shows is the fleet's attention state: the first non-empty group the
-// backend ranks first in `fleet_attention` (needs you, failed, done), else
-// working while the navigator counts running sessions, else rest. So a job
-// that needs you on another machine wakes the pet on this one. The store maps
-// that state onto a sprite row and draws nothing else into it.
+// Reachable sessions supply the steady pose. The window owns transient
+// reactions, gaze, dragging and animation timing independently of unread marks.
 
 import { computed, signal, untracked } from "nsh";
 import {
@@ -29,6 +26,7 @@ import { acknowledgedAt, markSessionSeen, statusOfSession, type SessionPromptSum
 import { markSessionNotificationsRead } from "./notificationStore";
 import { deviceContext, isSessionArchived, runningTurns, sessionKey, sessionLastActivityMs, sessions } from "./state";
 import { isDeviceOnThisMachine } from "./shared/deviceScope";
+import { turnVisuals } from "./turnVisuals";
 import { deviceException, localSessionMarkState, sessionMarkState, type MarkState } from "./ui/fleet";
 
 export const COMPANION_ENABLED_PATH = "app.ai_experience.enable_agent_companion";
@@ -67,13 +65,11 @@ export interface ExternalCompanionPetCatalog {
 /** Petdex keeps the first nine animation rows stable across sprite v1 and v2. */
 export const PET_ROW_FRAMES: ReadonlyArray<number> = [6, 8, 8, 4, 5, 8, 6, 6, 6];
 export const PET_COLUMNS = 8;
-/** How long one sprite frame shows. */
-export const PET_FRAME_MS = 160;
 
 /** The sprite row each attention state plays. */
 const ROW_BY_STATE: Partial<Record<MarkState, number>> = {
   idle: 0,
-  done: 4,
+  done: 0,
   failed: 5,
   needs_you: 6,
   waiting: 6,
@@ -427,7 +423,7 @@ function isOfflineDevice(deviceId: string | null | undefined, offline: ReadonlyS
   return Boolean(deviceId && offline.has(deviceId));
 }
 
-function isOfflineSessionKey(key: string, offline: ReadonlySet<string>): boolean {
+export function isOfflineSessionKey(key: string, offline: ReadonlySet<string> = offlineFleetDeviceIds()): boolean {
   const sep = key.indexOf("/");
   if (sep <= 0) return false;
   return offline.has(key.slice(0, sep));
@@ -727,42 +723,28 @@ export function markAllPetBubblesRead(): void {
 }
 
 /**
- * The fleet's attention as one state across reachable devices: the first
- * non-empty attention group in the backend's order (an unseen item for done and
- * failed), else working while any reachable device runs, else rest.
+ * Waiting beats thinking, then working. Unread results remain in the bubbles
+ * without masking an active turn or playing a completion reaction forever.
  */
 export const petState = computed<MarkState>(() => {
   const offline = offlineFleetDeviceIds();
-  const acked = acknowledgedAt();
-  const ackedAttention = acknowledgedAttention();
-  const revision = attentionView()?.revision;
-  const receivedAt = attentionReceivedAt();
-  for (const group of attentionGroups()) {
-    const items = group.items.filter(item => !isOfflineDevice(item.source.deviceId, offline));
-    if (items.length === 0) continue;
-    if (group.id === "needs_you") return "needs_you";
-    if (group.id === "failed") {
-      const hasUnread = items.some(item => {
-        if (item.unread === false) return false;
-        const key = attentionItemKey(item);
-        const activityMs = attentionItemActivityMs(item, receivedAt);
-        return !isAttentionEntryAcked(item, key, activityMs, revision, acked, ackedAttention);
-      });
-      if (hasUnread) return "failed";
-    }
-    if (group.id === "done") {
-      const hasUnread = items.some(item => {
-        if (item.unread !== true) return false;
-        const key = attentionItemKey(item);
-        const activityMs = attentionItemActivityMs(item, receivedAt);
-        return !isAttentionEntryAcked(item, key, activityMs, revision, acked, ackedAttention);
-      });
-      if (hasUnread) return "done";
-    }
+  const bubbles = petSessionBubbles();
+  if (bubbles.some(b => b.state === "needs_you")) return "needs_you";
+  let active: MarkState = "idle";
+  const phases = turnVisuals();
+  for (const [key, turn] of Object.entries(runningTurns())) {
+    if (isOfflineSessionKey(key, offline)) continue;
+    const visual = phases.get(key);
+    if (visual?.turn === turn) {
+      if (visual.phase === "waiting") return "waiting";
+      active = "thinking";
+    } else if (active === "idle") active = "working";
   }
-  if (petSessionBubbles().some(bubble => bubble.state === "working")) return "working";
+  if (active !== "idle") return active;
+  if (bubbles.some(b => b.state === "working")) return "working";
   if (offline.size === 0 && (fleetTotals()?.running ?? 0) > 0) return "working";
-  if (Object.keys(runningTurns()).some(key => !isOfflineSessionKey(key, offline))) return "working";
+  if (bubbles.some(b => b.state === "failed")) return "failed";
+  if (bubbles.some(b => b.state === "done")) return "done";
   return "idle";
 });
 

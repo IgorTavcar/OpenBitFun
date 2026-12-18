@@ -15,6 +15,7 @@ import trayMark from "../assets/tray-mark.svg";
 /** Members the contract marks optional: a host that lacks them is refused per call, loudly. */
 interface OptionalBackendMembers {
   onReopen?: (listener: () => void) => () => void;
+  desktopPointer?: (title: string) => Promise<string>;
   pickDirectory?: (optionsJson: string) => Promise<string>;
   pickFileDialog?: (optionsJson: string) => Promise<string>;
   saveTextFile?: (optionsJson: string) => Promise<boolean>;
@@ -50,6 +51,9 @@ if (previous?.createConnection === createJsonWireConnection && previous.installC
 installBackendConnection(connection);
 
 const shell = createNshDesktopShell({
+  readPointer: typeof optional.desktopPointer === "function"
+    ? async title => JSON.parse(await optional.desktopPointer!(title))
+    : undefined,
   trayIcon: trayMark,
   onReopen: optional.onReopen,
   saveTextFile: typeof optional.saveTextFile === "function"

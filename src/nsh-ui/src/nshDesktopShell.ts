@@ -17,6 +17,7 @@ import type { FileDialogOptions, ShellActions, WindowChromeSink, WindowShell } f
 
 export interface NshDesktopShellDeps {
   onReopen?: (listener: () => void) => () => void;
+  readPointer?: import("./windowShell").ReadDesktopPointer;
   /**
    * The folder picker. NSH has a file picker but no folder picker, so the
    * native host supplies one; without it the picker is refused with a reason.
@@ -378,6 +379,7 @@ export function createNshDesktopShell(deps: NshDesktopShellDeps = {}): WindowShe
       // native secondary windows of this app, installed here so they outlive
       // scenes and never exist on a phone or in a browser.
       const stopPresence = startDesktopPresence({
+        readPointer: deps.readPointer,
         showMain: () => restoreMainWindow(),
         openSession: target => {
           restoreMainWindow();

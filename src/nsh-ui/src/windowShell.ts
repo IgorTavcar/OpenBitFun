@@ -10,6 +10,20 @@
 
 import { host } from "nsh";
 
+/** Screen coordinates in points (or device pixels when flagged). A native
+ * panel may also report live window-relative points during a system move. */
+export interface DesktopPointer {
+  x: number;
+  y: number;
+  down: boolean;
+  pixels?: boolean;
+  localX?: number;
+  localY?: number;
+}
+
+/** Null while temporarily unavailable, e.g. on a locked screen. */
+export type ReadDesktopPointer = (title: string) => Promise<DesktopPointer | null>;
+
 /** What the shell reports about the window it draws in. */
 export interface WindowChromeState {
   native?: boolean;
