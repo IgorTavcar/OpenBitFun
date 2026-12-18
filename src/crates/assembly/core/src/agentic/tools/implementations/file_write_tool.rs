@@ -294,7 +294,7 @@ impl FileWriteTool {
                 },
                 "payload": {
                     "type": "string",
-                    "description": "A path-first Write payload in the format `+++ {file_path}\n{file_content}` (workspace-relative path, absolute path inside the workspace, or the session-relative `artifacts/visualizations/v2/<slug>.html` path for inline figures). New inline figures default to native OpenUI JSON (kind openui-lang with nonempty content) and use self-contained HTML only when browser runtime capabilities (Canvas/animations/games) are needed. Content lines do not need a leading `+`."
+                    "description": "A path-first Write payload in the format `+++ {file_path}\n{file_content}` (workspace-relative path, absolute path on the workspace host, exact `openbitfun://...` URI, or the session-relative `artifacts/visualizations/v2/<slug>.html` path for inline figures). New inline figures default to native OpenUI JSON (kind openui-lang with nonempty content) and use self-contained HTML only when browser runtime capabilities (Canvas/animations/games) are needed. Content lines do not need a leading `+`."
                 }
             },
             "required": ["payload"],
@@ -307,7 +307,7 @@ impl FileWriteTool {
 
 For text use the `payload` string in format:
 `+++ {file_path}\n{file_content}`
-- Line 1 must start with `+++ ` followed by a workspace-relative path or an absolute path inside the workspace; everything after the first newline is written verbatim (do NOT add leading `+` or diff headers; do NOT pass `file_path` or `content` as separate keys).
+- Line 1 must start with `+++ ` followed by a workspace-relative path, an absolute path on the workspace host, or an exact `openbitfun://...` URI; everything after the first newline is written verbatim (do NOT add leading `+` or diff headers; do NOT pass `file_path` or `content` as separate keys).
 - New inline figures must use `artifacts/visualizations/v2/<slug>.html` (native OpenUI JSON by default, or self-contained HTML for free-form browser simulations/animations). This path is scoped to the current session and is stored by the runtime as a session artifact. Existing v1 figures remain readable when requested for revision.
 - For an MCP binary artifact, set `source_artifact` to its exact current-session URI and use only `+++ {file_path}` as the payload, without any file content.
 - If `+++ {file_path}` is missing, the text payload is saved to `__OPENBITFUN_WRITE_FALLBACK_DIRECTORY__/write_{suffix}.tmp`.

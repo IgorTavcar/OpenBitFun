@@ -34,11 +34,11 @@ import {
   dirnameOfPath,
   fileUrlToPath,
   isPathAtOrUnder,
-  isRemoteWorkspace,
   joinWorkspacePath,
   pathSepFor,
 } from "../shared/workspaceUtils";
-import { activeWorkspace, activeWorkspaceKey, activeWorkspaceRoot, openInAuxPane } from "../state";
+import { toolIsRemote, toolWorkspaceKey, toolWorkspaceRoot } from "../auxScope";
+import { openInAuxPane } from "../state";
 import { layout, palette, radii, space, textStyle } from "../theme";
 import { Icon } from "./icons";
 import { openImageLightbox } from "./ImageLightbox";
@@ -104,15 +104,15 @@ interface MarkdownMediaOptions {
   isRemote?: boolean;
   sessionContext?: SessionArtifactContext;
   /** Session panes pin reads to their owner. Null means that owner is no longer available. */
-  owner?: (WorkspaceKey & { root: string; isRemoteWorkspace: boolean }) | null;
+  owner?: (WorkspaceKey & { root: string; isRemoteWorkspace: boolean; pane?: 0 | 1 }) | null;
 }
 
 function mediaOwner(options: MarkdownMediaOptions): WorkspaceKey | null {
-  return options.owner === undefined ? activeWorkspaceKey() : options.owner;
+  return options.owner === undefined ? toolWorkspaceKey() : options.owner;
 }
 
 function mediaIsRemote(options: MarkdownMediaOptions): boolean {
-  return options.owner?.isRemoteWorkspace ?? options.isRemote ?? isRemoteWorkspace(activeWorkspace());
+  return options.owner?.isRemoteWorkspace ?? options.isRemote ?? toolIsRemote();
 }
 
 /**
@@ -130,7 +130,7 @@ export function resolveMarkdownMediaTarget(
 
   if (options.owner === null) return { kind: "invalid" };
   const remote = mediaIsRemote(options);
-  const root = options.owner?.root ?? options.workspaceRoot ?? activeWorkspaceRoot();
+  const root = options.owner?.root ?? options.workspaceRoot ?? toolWorkspaceRoot();
 
   if (/^file:\/\//i.test(trimmed)) {
     const withoutQuery = trimmed.split(/[?#]/)[0] ?? trimmed;
@@ -999,7 +999,7 @@ export function MarkdownMediaEmbed(props: MarkdownMediaEmbedProps) {
       const entry = cacheEntry();
       const targetPath = entry?.resolvedPath || t.paths[0];
       if (props.onOpenWorkspacePath) props.onOpenWorkspacePath(targetPath);
-      else openInAuxPane("files", targetPath);
+      else openInAuxPane("files", targetPath, props.owner?.pane);
     }
   };
 
@@ -1131,6 +1131,6 @@ export async function openMarkdownImageInLightbox(
     const entry = owner && mediaCache()[mediaCacheKey(owner, target.paths)];
     const path = entry?.resolvedPath || target.paths[0];
     if (options.onOpenWorkspacePath) options.onOpenWorkspacePath(path);
-    else openInAuxPane("files", path);
+    else openInAuxPane("files", path, options.owner?.pane);
   }
 }

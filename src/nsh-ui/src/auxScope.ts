@@ -11,6 +11,8 @@ import { computed, effect } from "nsh";
 import type { WorkspaceRecord } from "./api";
 import { fleetActive, type InvokeCommandOptions } from "./bridge";
 import { fleetDeviceById, fleetSessionRow } from "./fleetStore";
+import type { WorkspaceKey } from "./fleetTypes";
+import { isRemoteWorkspace } from "./shared/workspaceUtils";
 import { remoteWorkspaceAliasOf } from "./sshRemoteStore";
 import {
   activeScene,
@@ -19,6 +21,7 @@ import {
   activeSessionId,
   activeWorkspace,
   activeWorkspaceId,
+  activeWorkspaceKey,
   activeWorkspaceRoot,
   auxOwnerPane,
   auxPaneOpen,
@@ -74,6 +77,16 @@ export const toolWorkspace = computed<WorkspaceRecord | null>(() =>
 export const toolWorkspaceRoot = computed<string>(() =>
   auxUsingSecondary() ? secondaryWorkspaceRoot() : activeWorkspaceRoot(),
 );
+
+/** Effective workspace key (`{ deviceId, workspaceId }`) for tool workbenches. */
+export const toolWorkspaceKey = computed<WorkspaceKey | null>(() => {
+  if (!auxUsingSecondary()) return activeWorkspaceKey();
+  const workspaceId = secondaryWorkspaceId();
+  return workspaceId ? { deviceId: secondarySessionDevice(), workspaceId } : null;
+});
+
+/** Whether the effective tool workspace is a remote SSH/container workspace. */
+export const toolIsRemote = computed<boolean>(() => isRemoteWorkspace(toolWorkspace()));
 
 /** Effective session id for session-scoped tools (Browser, Whiteboard). */
 export const toolSessionId = computed<string | null>(() =>

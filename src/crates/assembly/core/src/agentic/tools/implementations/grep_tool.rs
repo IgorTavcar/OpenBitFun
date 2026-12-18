@@ -672,7 +672,14 @@ impl Tool for GrepTool {
         let context_lines_requested = Self::context_lines_requested(input);
 
         if resolved.uses_remote_workspace_backend() {
-            if focused_excluded_paths.is_none()
+            let remote_within_workspace = context.workspace.as_ref().is_some_and(|workspace| {
+                crate::agentic::tools::restrictions::is_remote_posix_path_within_root(
+                    &resolved.resolved_path,
+                    &workspace.root_path_string(),
+                )
+            });
+            if remote_within_workspace
+                && focused_excluded_paths.is_none()
                 && !context_lines_requested
                 && workspace_search_feature_enabled().await
             {
@@ -765,7 +772,15 @@ impl Tool for GrepTool {
             return self.call_workspace_io(input, context).await;
         }
 
-        if focused_excluded_paths.is_none()
+        let local_within_workspace = context.workspace_root().is_some_and(|workspace_root| {
+            crate::agentic::tools::restrictions::is_local_path_within_root(
+                std::path::Path::new(&resolved.resolved_path),
+                workspace_root,
+            )
+            .unwrap_or(false)
+        });
+        if local_within_workspace
+            && focused_excluded_paths.is_none()
             && !context_lines_requested
             && workspace_search_runtime_available().await
         {

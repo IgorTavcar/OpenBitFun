@@ -683,7 +683,7 @@ export const searchWorkspaceFiles = (
 
 export const readFileContent = (workspaceId: string, filePath: string, encoding?: string, route?: InvokeCommandOptions) =>
   invokeCommand<string>("read_file_content", {
-    workspaceId,
+    ...(workspaceId ? { workspaceId } : {}),
     filePath,
     ...(encoding ? { encoding } : {}),
   }, route);

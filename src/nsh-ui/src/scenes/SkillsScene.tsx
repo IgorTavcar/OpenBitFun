@@ -216,7 +216,7 @@ function marketMetadataLine(item: SkillMarketRecord): string {
 
 function projectScopeUnavailableReason(): string | null {
   if (!activeWorkspaceId()) return tr("skills.projectScopeNoWorkspace");
-  if (activeWorkspace()?.workspaceKind === "remote") {
+  if (isRemoteWorkspace(activeWorkspace())) {
     return tr("skills.projectScopeRemote");
   }
   return null;
@@ -603,8 +603,9 @@ function SkillInspectModal() {
                           navigateScene("files");
                         }}
                         onLinkPress={event => {
-                          const remote = isRemoteWorkspace(activeWorkspace());
-                          const skillPath = inspectedSkill()?.entryFile || inspectedSkill()?.path || "";
+                          const skill = inspectedSkill();
+                          const remote = Boolean(skill && !skill.isBuiltin && skill.level === "project" && isRemoteWorkspace(activeWorkspace()));
+                          const skillPath = skill?.entryFile || skill?.path || "";
                           const baseDir = skillPath
                             ? skillPath.endsWith(".md")
                               ? dirnameOfPath(skillPath, remote)
@@ -964,7 +965,12 @@ export function SkillsScene(props: { embedded?: boolean }) {
           variant={folderInstallUnsupportedReason() ? "secondary" : "primary"}
           tooltip={folderInstallUnsupportedReason() ?? undefined}
           accessibilityLabel="skills-install-folder-toggle"
-          onPress={() => installDrawerOpen.update(open => !open)}
+          onPress={() => {
+            if (!installDrawerOpen() && projectScopeUnavailableReason()) {
+              folderLevel.set("user");
+            }
+            installDrawerOpen.update(open => !open);
+          }}
         />
       </If>
       <If when={groupsActive()}>

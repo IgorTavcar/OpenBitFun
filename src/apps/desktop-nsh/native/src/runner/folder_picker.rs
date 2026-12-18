@@ -72,15 +72,15 @@ pub(crate) fn save_binary_file(options_json: String) -> BoxFuture<Result<bool, S
     Box::pin(async move {
         let request: SaveBinaryFileOptions = serde_json::from_str(&options_json)
             .map_err(|error| format!("Invalid Save dialog options: {error}"))?;
-        const MAX_BYTES: usize = 32 * 1024 * 1024;
+        const MAX_BYTES: usize = 64 * 1024 * 1024;
         if request.base64.len() > MAX_BYTES.div_ceil(3) * 4 {
-            return Err("The file exceeds the 32 MiB export limit".into());
+            return Err("The file exceeds the 64 MiB export limit".into());
         }
         let bytes = STANDARD
             .decode(request.base64)
             .map_err(|error| format!("Invalid file data: {error}"))?;
         if bytes.is_empty() || bytes.len() > MAX_BYTES {
-            return Err("File data is empty or exceeds the 32 MiB export limit".into());
+            return Err("File data is empty or exceeds the 64 MiB export limit".into());
         }
         save_file(request.title, request.file_name, bytes).await
     })

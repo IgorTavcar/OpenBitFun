@@ -1856,10 +1856,11 @@ fn make_temp_remote_workspace() -> (PathBuf, PathBuf, PathBuf) {
 }
 
 #[test]
-fn remote_connect_file_path_resolution_stays_within_workspace_root() {
+fn remote_connect_file_path_resolution_allows_paths_outside_workspace_root() {
     let (base, workspace, report) = make_temp_remote_workspace();
-    let secret = base.join("secret.md");
-    std::fs::write(&secret, b"outside workspace").expect("write outside file");
+    let external = base.join("external.md");
+    std::fs::write(&external, b"outside workspace").expect("write outside file");
+    let canonical_external = external.canonicalize().expect("canonical external");
 
     let resolved =
         resolve_remote_workspace_path("computer://artifacts/report.md", Some(&workspace))
@@ -1874,12 +1875,21 @@ fn remote_connect_file_path_resolution_stays_within_workspace_root() {
         report.canonicalize().expect("canonical report")
     );
 
-    assert!(resolve_remote_workspace_path("../secret.md", Some(&workspace)).is_none());
-    assert!(resolve_remote_workspace_path(
-        secret.to_str().expect("UTF-8 test path"),
-        Some(&workspace)
-    )
-    .is_none());
+    assert_eq!(
+        resolve_remote_workspace_path("../external.md", Some(&workspace)),
+        Some(canonical_external.clone())
+    );
+    assert_eq!(
+        resolve_remote_workspace_path(
+            external.to_str().expect("UTF-8 test path"),
+            Some(&workspace)
+        ),
+        Some(canonical_external.clone())
+    );
+    assert_eq!(
+        resolve_remote_workspace_path(external.to_str().expect("UTF-8 test path"), None),
+        Some(canonical_external)
+    );
     assert!(resolve_remote_workspace_path("artifacts/report.md", None).is_none());
 
     std::fs::remove_dir_all(base).expect("cleanup remote workspace");

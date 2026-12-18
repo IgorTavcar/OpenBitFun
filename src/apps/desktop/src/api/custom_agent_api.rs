@@ -1,4 +1,4 @@
-use super::subagent_api::local_workspace_from_request;
+use super::subagent_api::optional_local_workspace_from_request;
 use crate::api::app_state::AppState;
 use crate::host::State;
 use log::{debug, warn};
@@ -116,7 +116,7 @@ pub async fn get_custom_agent_detail(
     state: State<'_, AppState>,
     request: GetCustomAgentDetailRequest,
 ) -> Result<CustomAgentDetail, String> {
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
@@ -165,7 +165,7 @@ pub async fn create_custom_agent(
         return Err("Prompt cannot be empty".to_string());
     }
 
-    let workspace = local_workspace_from_request(
+    let (workspace, is_local_workspace) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
@@ -176,8 +176,15 @@ pub async fn create_custom_agent(
     if request.kind == CustomAgentKind::Mode && level == CustomAgentLevel::Project {
         return Err("Custom modes do not support project level".to_string());
     }
-    if level == CustomAgentLevel::Project && workspace.is_none() {
-        return Err("Project-level Agent requires opening a workspace first".to_string());
+    if level == CustomAgentLevel::Project {
+        if !is_local_workspace {
+            return Err(
+                "Project-level custom agents are not supported for remote workspaces yet".into(),
+            );
+        }
+        if workspace.is_none() {
+            return Err("Project-level Agent requires opening a workspace first".to_string());
+        }
     }
 
     state
@@ -330,7 +337,7 @@ pub async fn update_custom_agent(
         return Err("Prompt cannot be empty".to_string());
     }
 
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
@@ -398,7 +405,7 @@ pub async fn delete_custom_agent(
     request: DeleteCustomAgentRequest,
 ) -> Result<(), String> {
     let agent_id = request.agent_id;
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
@@ -463,7 +470,7 @@ pub async fn reload_custom_agents(
     state: State<'_, AppState>,
     request: ReloadCustomAgentsRequest,
 ) -> Result<(), String> {
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),

@@ -99,8 +99,8 @@ import {
   openMarkdownImageInLightbox,
   transformEmbeddedMediaMarkdown,
 } from "./markdownMedia";
-import { activeWorkspace, activeWorkspaceRoot, deviceContext, openInAuxPane } from "../state";
-import { isRemoteWorkspace } from "../shared/workspaceUtils";
+import { toolDeviceId, toolIsRemote, toolWorkspaceRoot } from "../auxScope";
+import { openInAuxPane } from "../state";
 import { Icon } from "./icons";
 import {
   createMarkdownCodeActions,
@@ -991,13 +991,17 @@ export interface MarkdownPreviewProps {
   accessibilityLabel?: string;
 }
 
-function openDefaultMarkdownUrl(url: string): void {
-  const isRemote = isRemoteWorkspace(activeWorkspace());
-  const resolved = resolveWorkspaceMarkdownLink(url, activeWorkspaceRoot(), isRemote);
+function openDefaultMarkdownUrl(
+  url: string,
+  owner?: { root?: string; isRemote?: boolean; pane?: 0 | 1 },
+): void {
+  const isRemote = owner?.isRemote ?? toolIsRemote();
+  const root = owner?.root ?? toolWorkspaceRoot();
+  const resolved = resolveWorkspaceMarkdownLink(url, root, isRemote);
   if (resolved.kind === "external") {
     void openUrl(resolved.url).catch(() => undefined);
   } else if (resolved.kind === "workspace") {
-    openInAuxPane("files", resolved.path);
+    openInAuxPane("files", resolved.path, owner?.pane);
   }
 }
 
@@ -1090,7 +1094,11 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
       }}
       contextMenu={props.contextMenu}
       onContextMenuSelect={props.onContextMenuSelect}
-      onLinkPress={props.onLinkPress ?? defaultPreviewLinkPress}
+      onLinkPress={props.onLinkPress ?? (event => openDefaultMarkdownUrl(event.url, {
+        root: props.mediaOwner?.root ?? props.workspaceRoot,
+        isRemote: props.mediaOwner?.isRemoteWorkspace,
+        pane: props.mediaOwner?.pane,
+      }))}
       renderCustom={node => {
         if (node.name === "mermaid") {
           return renderMarkdownDiagram(node);
@@ -1549,7 +1557,7 @@ function VisualEditorBody(props: { owner: MarkdownDocumentEditorProps }) {
   const owner = props.owner;
   const key = untracked(() => owner.documentKey);
   const aiOwner = untracked(() => typeof owner.ai === "object" ? owner.ai
-    : owner.ai ? { documentKey: key, target: deviceContext() || null } : undefined);
+    : owner.ai ? { documentKey: key, target: toolDeviceId() || null } : undefined);
   const aiKey = aiOwner?.documentKey;
   /** The text the document was last set from: an edit that returns to it reads as that text. */
   let baseline = untracked(() => owner.text);

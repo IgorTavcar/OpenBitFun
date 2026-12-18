@@ -1,7 +1,10 @@
 import { Clipboard, openUrl, signal, View } from "nsh";
+import { toolIsRemote, toolWorkspaceRoot } from "../auxScope";
 import { localTextFileExport } from "../bridge";
 import { formatReviewMarkdown, type CodeReviewReport } from "../codeReviewReport";
 import { localizeHostError, tr } from "../i18n";
+import { resolveWorkspaceMarkdownLink } from "../shared/workspaceUtils";
+import { openInAuxPane } from "../state";
 import { space } from "../theme";
 import {
   MarkdownDocumentEditor, MarkdownDocumentToolbar, MarkdownPreview,
@@ -105,7 +108,12 @@ export function ReviewMarkdownActions(props: { report: CodeReviewReport }) {
         </If>
         <If when={mode() === "preview"}>
           <MarkdownPreview markdown={draft()} links="report" onLinkPress={event => {
-            if (/^https?:\/\//i.test(event.url)) void openUrl(event.url).catch(error => pushToast(localizeHostError(error), "error"));
+            const resolved = resolveWorkspaceMarkdownLink(event.url, toolWorkspaceRoot(), toolIsRemote());
+            if (resolved.kind === "external") {
+              void openUrl(resolved.target).catch(error => pushToast(localizeHostError(error), "error"));
+            } else if (resolved.kind === "workspace") {
+              openInAuxPane("files", resolved.target);
+            }
           }} />
         </If>
         <If when={mode() === "visual"}>

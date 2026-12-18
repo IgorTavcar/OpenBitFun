@@ -95,19 +95,19 @@ async fn compile_local(
     root: &Path,
     request: &CompileWorkspaceLatexRequest,
 ) -> Result<CompiledLatex, String> {
-    let source = root.join(&request.file_path);
-    let root = tokio::fs::canonicalize(root)
+    let candidate = if Path::new(&request.file_path).is_absolute() {
+        std::path::PathBuf::from(&request.file_path)
+    } else {
+        root.join(&request.file_path)
+    };
+    let source = tokio::fs::canonicalize(candidate)
         .await
         .map_err(|error| error.to_string())?;
-    let source = tokio::fs::canonicalize(source)
+    if !tokio::fs::metadata(&source)
         .await
-        .map_err(|error| error.to_string())?;
-    if !source.starts_with(root)
-        || !tokio::fs::metadata(&source)
-            .await
-            .is_ok_and(|entry| entry.is_file())
+        .is_ok_and(|entry| entry.is_file())
     {
-        return Err("The main .tex file must be inside this workspace.".into());
+        return Err("The main .tex file is unavailable.".into());
     }
     let file_name = source
         .file_name()
@@ -197,30 +197,38 @@ async fn read_log_tail(mut reader: impl AsyncRead + Unpin) -> std::io::Result<St
 
 fn remote_build_command(root: &str, path: &str, engine: LatexEngine) -> Result<String, String> {
     if path.chars().any(char::is_control) || path.split('/').any(|part| part == "..") {
-        return Err("The main .tex file must be inside this workspace.".into());
+        return Err("The main .tex file path is invalid.".into());
     }
     let root = root.trim_end_matches('/');
-    let relative = if path.starts_with('/') {
-        path.strip_prefix(root)
-            .and_then(|value| value.strip_prefix('/'))
-            .ok_or("The main .tex file must be inside this workspace.")?
+    let (directory_path, file_name) = if path.starts_with('/') {
+        let (dir, name) = path
+            .rsplit_once('/')
+            .ok_or("The main .tex file path is invalid.")?;
+        let dir = if dir.is_empty() {
+            "/".to_string()
+        } else {
+            dir.to_string()
+        };
+        (dir, name)
     } else {
-        path
+        let (directory, file_name) = path.rsplit_once('/').unwrap_or(("", path));
+        let directory_path = if directory.is_empty() {
+            if root.is_empty() {
+                "/".to_string()
+            } else {
+                format!("{root}/")
+            }
+        } else {
+            format!("{root}/{directory}")
+        };
+        (directory_path, file_name)
     };
-    let (directory, file_name) = relative.rsplit_once('/').unwrap_or(("", relative));
     let stem = source_stem(file_name)?;
-    let root_path = format!("{root}/");
-    let directory_path = format!("{root_path}{directory}");
     let script = format!(
         r#"set -eu
-root=$(CDPATH= cd -P -- {root} && pwd -P)
 CDPATH= cd -P -- {directory}
-case "$PWD/" in
-    "${{root%/}}/"*) ;;
-    *) echo "The main .tex file must be inside this workspace." >&2; exit 1 ;;
-esac
 source={source}
-[ -f "$source" ] && [ ! -L "$source" ] || {{ echo "The main .tex file is unavailable." >&2; exit 1; }}
+[ -f "$source" ] || {{ echo "The main .tex file is unavailable." >&2; exit 1; }}
 PATH="$PATH:/Library/TeX/texbin"
 export PATH
 command -v latexmk >/dev/null || {{ echo "{MISSING_COMPILER}" >&2; exit 127; }}
@@ -237,7 +245,6 @@ else
     tail -c {MAX_LOG_BYTES} "$build/compile.log" >&2
     exit 1
 fi"#,
-        root = shell_quote_posix(&root_path),
         directory = shell_quote_posix(&directory_path),
         source = shell_quote_posix(&format!("./{file_name}")),
         arguments = engine.arguments().join(" "),
@@ -295,9 +302,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compile_paths_and_names_remain_workspace_scoped() {
+    fn compile_paths_validate_names_and_allow_absolute_paths_outside_workspace() {
         for path in [
-            "/paper-other/main.tex",
             "../main.tex",
             "/paper/chapters/../main.tex",
             "draft.pdf",
@@ -308,6 +314,9 @@ mod tests {
                 "{path}"
             );
         }
+        assert!(
+            remote_build_command("/paper", "/paper-other/main.tex", LatexEngine::PdfLatex).is_ok()
+        );
         assert!(remote_build_command(
             "/paper's folder",
             "/paper's folder/manuscript draft.tex",

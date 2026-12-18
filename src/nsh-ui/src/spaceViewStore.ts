@@ -146,19 +146,18 @@ function route(deviceId: string): { target: string } | undefined {
 }
 
 /**
- * Why a Space cannot open here, or "". Its worker, storage and grants run on
- * its device, so a remote workspace (whose files live elsewhere) is refused by
- * the backend; the page says so before asking.
+ * Why a Space cannot open here, or "". A Space runs on its owning device
+ * (`workspaceForDevice` passes a local workspace path only when the active
+ * workspace is local to that device, and `null` otherwise).
  */
 export function spaceOpenBlockedReason(): string {
-  if ((activeWorkspace()?.workspaceKind ?? "").toLowerCase() === "remote") return tr("spaces.p4.remoteWorkspace");
   return "";
 }
 
 function workspaceForDevice(deviceId: string, hostMode: "page" | "aux" = "page"): string | null {
   const workspace = hostMode === "aux" ? toolWorkspace() : activeWorkspace();
   const scopeDevice = hostMode === "aux" ? toolDeviceId() : deviceContext();
-  if (!workspace || (workspace.workspaceKind ?? "").toLowerCase() === "remote") return null;
+  if (!workspace || isRemoteWorkspace(workspace)) return null;
   // A workspace path is a fact of its device; never hand it to another one.
   if (fleetActive() && deviceId && deviceId !== scopeDevice) return null;
   return workspace.rootPath || null;
@@ -324,7 +323,6 @@ export function spaceWindowAvailable(): boolean {
   if (!isDesktopLocalShell()) return false;
   const space = openSpace();
   if (!space) return false;
-  if (isRemoteWorkspace(activeWorkspace())) return false;
   return !isRemotePeerContext(space.deviceId);
 }
 

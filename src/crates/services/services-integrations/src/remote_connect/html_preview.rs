@@ -1,5 +1,7 @@
-//! Workspace-confined static resources, shared by Desktop and CLI peer hosts.
-//! The caller selects a workspace/provider; this service never falls back to another filesystem.
+//! Preview static resources anchored to the workspace (or the entry file's
+//! directory when previewing a file outside the workspace), shared by Desktop
+//! and CLI peer hosts. The caller selects a workspace/provider; this service
+//! never falls back to another filesystem.
 
 use super::file_projection::SessionFileTarget;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -27,25 +29,67 @@ type PreviewResult<T> = Result<T, HtmlPreviewError>;
 impl HtmlPreviewSource {
     pub async fn new(target: SessionFileTarget, identity: &str) -> PreviewResult<Self> {
         let (root, entry_path) = if target.remote {
-            let root = normalize_posix(&target.root)?;
             let entry = normalize_posix(&target.path)?;
-            let prefix = format!("{}/", root.trim_end_matches('/'));
-            let relative = entry.strip_prefix(&prefix).ok_or_else(outside_workspace)?;
-            (root, relative.to_string())
+            if let Some(root) = (!target.root.trim().is_empty())
+                .then(|| normalize_posix(&target.root).ok())
+                .flatten()
+            {
+                let prefix = format!("{}/", root.trim_end_matches('/'));
+                if let Some(relative) = entry.strip_prefix(&prefix) {
+                    (root, relative.to_string())
+                } else {
+                    let (parent, name) = entry
+                        .rsplit_once('/')
+                        .filter(|(_, name)| !name.is_empty())
+                        .ok_or_else(invalid_preview_path)?;
+                    let parent = if parent.is_empty() { "/" } else { parent };
+                    (parent.to_string(), name.to_string())
+                }
+            } else {
+                let (parent, name) = entry
+                    .rsplit_once('/')
+                    .filter(|(_, name)| !name.is_empty())
+                    .ok_or_else(invalid_preview_path)?;
+                let parent = if parent.is_empty() { "/" } else { parent };
+                (parent.to_string(), name.to_string())
+            }
         } else {
-            let root = tokio::fs::canonicalize(&target.root)
-                .await
-                .map_err(local_io_error)?;
             let entry = tokio::fs::canonicalize(&target.path)
                 .await
                 .map_err(local_io_error)?;
-            let relative = entry.strip_prefix(&root).map_err(|_| outside_workspace())?;
-            let relative = relative
-                .components()
-                .map(|part| part.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            (root.to_string_lossy().into_owned(), relative)
+            let workspace_match = if !target.root.trim().is_empty() {
+                tokio::fs::canonicalize(&target.root)
+                    .await
+                    .ok()
+                    .and_then(|root| {
+                        entry
+                            .strip_prefix(&root)
+                            .ok()
+                            .filter(|rel| !rel.as_os_str().is_empty())
+                            .map(|relative| {
+                                let relative = relative
+                                    .components()
+                                    .map(|part| part.as_os_str().to_string_lossy())
+                                    .collect::<Vec<_>>()
+                                    .join("/");
+                                (root.to_string_lossy().into_owned(), relative)
+                            })
+                    })
+            } else {
+                None
+            };
+            match workspace_match {
+                Some(pair) => pair,
+                None => {
+                    let parent = entry.parent().ok_or_else(invalid_preview_path)?;
+                    let name = entry
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .filter(|name| !name.is_empty())
+                        .ok_or_else(invalid_preview_path)?;
+                    (parent.to_string_lossy().into_owned(), name.to_string())
+                }
+            }
         };
         validate_relative(&entry_path)?;
         let source = digest(&[
@@ -322,10 +366,13 @@ fn mime_for_path(path: &str) -> String {
 fn not_found() -> HtmlPreviewError {
     HtmlPreviewError::new(Code::NotFound, "Preview resource not found")
 }
+fn invalid_preview_path() -> HtmlPreviewError {
+    HtmlPreviewError::new(Code::InvalidPath, "Invalid preview path")
+}
 fn outside_workspace() -> HtmlPreviewError {
     HtmlPreviewError::new(
         Code::Forbidden,
-        "HTML preview path is outside the workspace",
+        "HTML preview resource resolves outside the preview root",
     )
 }
 fn provider_error(error: impl std::fmt::Display) -> HtmlPreviewError {

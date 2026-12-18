@@ -251,17 +251,22 @@ export function isCommandMissing(command: string, error: unknown): boolean {
   return isCommandUnavailable(error, command);
 }
 
+function localExternalWorkspace(): WorkspaceRecord | null {
+  const workspace = activeWorkspace();
+  return workspace && !isRemoteWorkspace(workspace) ? workspace : null;
+}
+
 /**
- * The workspace fields one request carries: none for the user scope, the id
- * otherwise.
+ * The workspace fields one request carries: none for the user scope (including
+ * when the active workspace is remote), the id for a local workspace.
  */
 export function workspaceFields(workspace: WorkspaceRecord | null): Record<string, string> {
-  if (!workspace) return {};
+  if (!workspace || isRemoteWorkspace(workspace)) return {};
   return { workspaceId: workspace.id };
 }
 
 function scopeKey(): string {
-  return `${currentDeviceScopeKey()}|${activeWorkspace()?.id ?? ""}`;
+  return `${currentDeviceScopeKey()}|${localExternalWorkspace()?.id ?? ""}`;
 }
 
 function mapSourceControl(value: unknown): ExternalSourceControlState | null {
@@ -291,7 +296,6 @@ function mapSourceControl(value: unknown): ExternalSourceControlState | null {
 }
 
 export async function readExternalSourceControl(forceRefresh = false): Promise<void> {
-  if (isRemoteWorkspace(activeWorkspace())) return;
   const scope = scopeKey();
   const ticket = ++sourceControlReadTicket;
   try {
@@ -488,17 +492,9 @@ export function syncExternalImportScope(force = false): void {
 
 /** Reads the snapshot (asking the host to rescan when `forceRefresh`), then the MCP plan and removed sessions. */
 export async function loadExternalImport(forceRefresh: boolean): Promise<void> {
-  const workspace = activeWorkspace();
+  const workspace = localExternalWorkspace();
   const ticket = ++loadTicket;
   externalError.set("");
-  if (isRemoteWorkspace(workspace)) {
-    externalBlock.set("remoteWorkspace");
-    externalSnapshot.set(null);
-    externalSourceControl.set(null);
-    externalLoadState.set("ready");
-    mcpPlanState.set("idle");
-    return;
-  }
   externalBlock.set("");
   externalLoadState.set("loading");
   let sourceControlRefresh: Promise<void> | undefined;
@@ -532,8 +528,7 @@ export async function setAutomaticDiscovery(enabled: boolean): Promise<void> {
   const snapshot = externalSnapshot();
   const discovery = snapshot?.discovery;
   if (!discovery || !discovery.canChange || externalDiscoverySaving() || externalSourceControlBusy()) return;
-  const workspace = activeWorkspace();
-  if (isRemoteWorkspace(workspace)) return;
+  const workspace = localExternalWorkspace();
   const scope = scopeKey();
   const ticket = ++sourceControlOperationTicket;
   const current = () => ticket === sourceControlOperationTicket && scope === scopeKey();
@@ -563,9 +558,8 @@ async function runSourceControlMutation(
   key: string,
   mutate: (workspace: Record<string, string>) => Promise<ExternalSourceControlState | undefined | null>,
 ): Promise<boolean> {
-  const workspace = activeWorkspace();
-  if (externalLoadState() !== "ready" || externalSourceControlBusy() || externalDiscoverySaving()
-    || isRemoteWorkspace(workspace)) return false;
+  const workspace = localExternalWorkspace();
+  if (externalLoadState() !== "ready" || externalSourceControlBusy() || externalDiscoverySaving()) return false;
   const scope = scopeKey();
   const ticket = ++sourceControlOperationTicket;
   const current = () => ticket === sourceControlOperationTicket && scope === scopeKey();
@@ -679,8 +673,8 @@ export function canRevealExternalSource(): boolean {
 }
 
 export async function revealExternalSource(sourceKey: string): Promise<void> {
-  const workspace = activeWorkspace();
-  if (!canRevealExternalSource() || isRemoteWorkspace(workspace) || !sourceKey || externalSourceControlBusy()
+  const workspace = localExternalWorkspace();
+  if (!canRevealExternalSource() || !sourceKey || externalSourceControlBusy()
     || externalDiscoverySaving()) return;
   const scope = scopeKey();
   const ticket = ++sourceControlOperationTicket;
@@ -698,7 +692,7 @@ export async function revealExternalSource(sourceKey: string): Promise<void> {
 
 /** True when this surface may copy MCP servers into OpenBitFun here. */
 export function mcpImportSupported(): boolean {
-  return !isRemoteWorkspace(activeWorkspace());
+  return true;
 }
 
 export async function loadMcpImportPlan(): Promise<void> {
@@ -916,7 +910,7 @@ export async function applyMcpUndo(review: McpUndoReview, candidateIds: readonly
 const SESSION_DISCOVERY_PATH = "app.external_session_discovery";
 
 export async function loadExternalSessionDiscovery(): Promise<void> {
-  if (isRemoteWorkspace(activeWorkspace()) || sessionDiscoveryBusy()) return;
+  if (sessionDiscoveryBusy()) return;
   const ticket = ++sessionDiscoveryTicket;
   const scope = scopeKey();
   sessionDiscoveryLoad.set("loading");
@@ -947,7 +941,7 @@ export function canSetSessionDiscovery(ecosystemId: string): boolean {
 
 export async function setSessionDiscovery(ecosystemId: string, enabled: boolean): Promise<void> {
   const config = sessionDiscoveryConfig();
-  if (!config || !canSetSessionDiscovery(ecosystemId) || sessionDiscoveryBusy() || isRemoteWorkspace(activeWorkspace())) return;
+  if (!config || !canSetSessionDiscovery(ecosystemId) || sessionDiscoveryBusy()) return;
   const scope = scopeKey();
   const operation = ++sessionDiscoveryWriteTicket;
   const current = () => scope === scopeKey() && operation === sessionDiscoveryWriteTicket;
@@ -970,7 +964,7 @@ export async function setSessionDiscovery(ecosystemId: string, enabled: boolean)
  * the host imports sessions from.
  */
 export async function loadRemovedSessions(): Promise<void> {
-  if (isRemoteWorkspace(activeWorkspace()) || removedRestoreBusy()) return;
+  if (removedRestoreBusy()) return;
   const ticket = ++removedTicket;
   const scope = scopeKey();
   const current = () => ticket === removedTicket && scope === scopeKey();
@@ -1024,7 +1018,7 @@ export function removedSessionKey(row: RemovedExternalSessionRow): string {
 
 /** Puts one removed source session back into its workspace's session list. */
 export async function restoreRemovedSession(row: RemovedExternalSessionRow): Promise<void> {
-  if (removedRestoreBusy() || isRemoteWorkspace(activeWorkspace())) return;
+  if (removedRestoreBusy()) return;
   const key = removedSessionKey(row);
   const deviceId = fleetDeviceContext();
   const scope = scopeKey();

@@ -1000,7 +1000,8 @@ mod tests {
         assert!(runtime_context.contains("Local OpenBitFun client OS:"));
         assert!(runtime_context.contains("Computer use and UI automation operate on the local OpenBitFun desktop, even when workspace file and shell tools target a remote host."));
         assert!(runtime_context.contains("ExecCommand uses the remote user's default POSIX shell"));
-        assert!(runtime_context.contains("This session operates on the remote SSH host only"));
+        assert!(runtime_context
+            .contains("run on the remote SSH host rather than the local client machine"));
     }
 
     #[tokio::test]

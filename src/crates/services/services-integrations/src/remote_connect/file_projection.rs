@@ -7,8 +7,8 @@ use openbitfun_runtime_ports::{WorkspaceFileSystem, WorkspaceMetadata, Workspace
 use std::{path::Path, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-/// Explicit controller reads may address any file on the selected provider.
-/// Automatic output delivery and runtime artifact URIs retain their root boundary.
+/// Filesystem reads may address any file on the selected provider.
+/// Runtime artifact URIs (`openbitfun://...`) retain their runtime-root boundary.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FileReadScope {
     Workspace,
@@ -281,7 +281,7 @@ impl SessionFileTarget {
         .await
     }
 
-    async fn read_chunk_with_revision_and_scope(
+    pub async fn read_chunk_with_revision_and_scope(
         &self,
         offset: u64,
         limit: u64,

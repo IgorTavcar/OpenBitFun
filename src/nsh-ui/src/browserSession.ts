@@ -9,6 +9,8 @@
 
 import { readFileContent } from "./api";
 import { entryDeviceId, windowShellId } from "./bridge";
+import { fleetWorkspaceByKey } from "./fleetStore";
+import { isRemoteWorkspace } from "./shared/workspaceUtils";
 import {
   HTML_PREVIEW_MAX_BYTES,
   htmlPreview,
@@ -100,17 +102,24 @@ export async function openHtmlPreview(options: {
     path: options.path,
     name,
     html,
-    onThisDesktop: fileIsOnThisDesktop(deviceId) && !workspaceIsRemote(workspaceId),
+    onThisDesktop: fileIsOnThisDesktop(deviceId) && !workspaceIsRemote(workspaceId, deviceId),
     workspaceId,
     deviceId,
   });
 }
 
 /** A remote workspace (SSH, Docker, WSL) keeps its files on another host. */
-function workspaceIsRemote(workspaceId: string | null): boolean {
+function workspaceIsRemote(workspaceId: string | null, deviceId: string | null): boolean {
   if (!workspaceId) return false;
+  if (deviceId) {
+    const fleetWorkspace = fleetWorkspaceByKey({ deviceId, workspaceId });
+    if (fleetWorkspace) {
+      const kind = String(fleetWorkspace.kind ?? "").toLowerCase();
+      return kind === "remote_ssh" || kind === "remote";
+    }
+  }
   const workspace = workspaces().find(item => item.id === workspaceId);
-  return (workspace?.workspaceKind ?? "").toLowerCase() === "remote";
+  return isRemoteWorkspace(workspace);
 }
 
 

@@ -18,9 +18,6 @@ pub(super) fn read_workspace_file(workspace: &Path, requested: &str) -> Result<(
         root.join(requested)
     };
     let path = path.canonicalize().context("Resolve dispatch file")?;
-    if !path.starts_with(&root) {
-        bail!("Dispatch file preview is limited to this job's workspace");
-    }
     let file = std::fs::File::open(&path).context("Open dispatch file")?;
     let metadata = file.metadata().context("Inspect dispatch file")?;
     if !metadata.is_file() {
@@ -77,15 +74,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_escape_directories_binary_and_oversize_files() {
+    fn allows_external_files_and_rejects_directories_binary_and_oversize_files() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace");
         std::fs::create_dir(&root).unwrap();
-        std::fs::write(temp.path().join("outside.txt"), "private").unwrap();
-        assert!(read_workspace_file(&root, "../outside.txt")
-            .unwrap_err()
-            .to_string()
-            .contains("limited"));
+        let outside = temp.path().join("outside.txt");
+        std::fs::write(&outside, "external output").unwrap();
+        assert_eq!(
+            read_workspace_file(&root, "../outside.txt").unwrap().1,
+            "external output"
+        );
+        assert_eq!(
+            read_workspace_file(&root, outside.to_str().unwrap())
+                .unwrap()
+                .1,
+            "external output"
+        );
         assert!(read_workspace_file(&root, ".").is_err());
         std::fs::write(root.join("binary"), [0, 255]).unwrap();
         assert!(read_workspace_file(&root, "binary").is_err());
@@ -99,11 +103,11 @@ mod tests {
             .contains("4 MiB"));
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(temp.path().join("outside.txt"), root.join("link")).unwrap();
-            assert!(read_workspace_file(&root, "link")
-                .unwrap_err()
-                .to_string()
-                .contains("limited"));
+            std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+            assert_eq!(
+                read_workspace_file(&root, "link").unwrap().1,
+                "external output"
+            );
         }
     }
 }

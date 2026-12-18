@@ -1,6 +1,7 @@
 import { TabGroup } from "../ui/TabGroup";
 import { cleanup, computed, createMotion, effect, Scroll, signal, Text, untracked, View } from "nsh";
-import type { SessionSummary } from "../api";
+import { listSessions, type SessionSummary } from "../api";
+import { fleetWorkspaceByKey } from "../fleetStore";
 import {
   formatCount,
   formatDate,
@@ -1005,6 +1006,36 @@ function RoutineEditorModal(props: { assistantSessions?: () => SessionSummary[] 
     Boolean(routineDraft().assistantWorkspace) ||
     isAssistantWorkspace(workspaces().find(w => w.id === routineDraft().workspaceId));
   const canSave = () => !routinesBusy() && Boolean(routineDraft().name.trim()) && Boolean(routineDraft().prompt.trim());
+  const otherWorkspaceSessions = signal<SessionSummary[]>([]);
+  let sessionsTicket = 0;
+
+  effect(() => {
+    const open = editorOpen();
+    const targetKind = routineDraft().targetKind ?? "workspace";
+    const wsId = routineDraft().workspaceId;
+    const device = deviceContext();
+    if (!open || props.assistantSessions || targetKind !== "session" || !wsId || wsId === activeWorkspaceId()) {
+      sessionsTicket += 1;
+      otherWorkspaceSessions.set([]);
+      return;
+    }
+    const fleetRows = fleetWorkspaceByKey({ deviceId: device, workspaceId: wsId })?.sessions ?? [];
+    otherWorkspaceSessions.set(
+      fleetRows.map(row => ({
+        sessionId: row.sessionId,
+        sessionName: row.title || row.sessionId,
+        agentType: row.agentType,
+      })),
+    );
+    const ticket = ++sessionsTicket;
+    untracked(() => {
+      void listSessions(wsId, 50, undefined, device ? { target: device } : undefined)
+        .then(page => {
+          if (ticket === sessionsTicket) otherWorkspaceSessions.set(page.sessions ?? []);
+        })
+        .catch(() => undefined);
+    });
+  });
 
   return (
     <ModalDialog
@@ -1259,9 +1290,13 @@ function RoutineEditorModal(props: { assistantSessions?: () => SessionSummary[] 
                         <SelectDropdown
                           size="md"
                           searchable
-                          options={props.assistantSessions
-                            ? routineSessionOptions(props.assistantSessions())
-                            : routineSessionOptions()}
+                          options={routineSessionOptions(
+                            props.assistantSessions
+                              ? props.assistantSessions()
+                              : routineDraft().workspaceId === activeWorkspaceId()
+                                ? sessions()
+                                : otherWorkspaceSessions(),
+                          )}
                           value={routineDraft().sessionId || null}
                           placeholder={tr("routines.selectSession")}
                           emptyLabel={tr(props.assistantSessions
@@ -1312,19 +1347,15 @@ function RoutineEditorModal(props: { assistantSessions?: () => SessionSummary[] 
   );
 }
 
-/**
- * Sessions a routine can run in. The session list belongs to the active
- * workspace, so another workspace's sessions are offered only after switching.
- */
-function routineSessionOptions(assistantSessions?: SessionSummary[]): SelectDropdownOption<string>[] {
-  if (!assistantSessions && routineDraft().workspaceId !== activeWorkspaceId()) return [];
-  const options = (assistantSessions ?? sessions()).map(session => ({
+/** Sessions a routine can run in, for either the active workspace or another selected workspace. */
+function routineSessionOptions(sessionList: SessionSummary[]): SelectDropdownOption<string>[] {
+  const options = sessionList.map(session => ({
     value: session.sessionId,
     label: session.sessionName || session.sessionId,
     accessibilityLabel: `routine-session-option-${session.sessionId}`,
   }));
   const current = routineDraft().sessionId;
-  if (assistantSessions && current && !options.some(option => option.value === current)) {
+  if (current && !options.some(option => option.value === current)) {
     options.push({ value: current, label: current, accessibilityLabel: `routine-session-option-${current}` });
   }
   return options;

@@ -493,11 +493,11 @@ export const spaceOpening = signal<string | null>(null);
  * Why a Space cannot open in its own window here, or "" when it can. The
  * window is the desktop's lightweight MiniApp shell on this machine, so it is
  * offered only by a desktop shell over its own backend: never while driving
- * another device, in a remote workspace, or from a browser tab.
+ * another device or from a browser tab.
  */
 export function spaceWindowBlockedReason(): string {
   if (!isDesktopLocalShell()) return tr("spaces.openWindowBrowser");
-  if (isRemotePeerContext() || isRemoteWorkspace(activeWorkspace())) return tr("spaces.openWindowRemote");
+  if (isRemotePeerContext()) return tr("spaces.openWindowRemote");
   return "";
 }
 
@@ -512,11 +512,12 @@ export async function openSpaceWindow(appId: string): Promise<void> {
   spaceOpening.set(appId);
   try {
     const workspace = activeWorkspace();
+    const localWorkspacePath = workspace && !isRemoteWorkspace(workspace) ? workspace.rootPath || null : null;
     await invokeCommand<unknown>("miniapp_presentation", {
       operation: "open",
       appId,
       kind: "window",
-      workspacePath: workspace?.rootPath || null,
+      workspacePath: localWorkspacePath,
     });
     void refreshRunningWorkersSoon();
   } catch (error) {

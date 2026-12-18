@@ -655,7 +655,6 @@ function searchMentions(query: string): void {
     if (all) {
       if (canSearchSessionReferences()) reads.push(collect("sessions", fetchSessionMentions(query)));
       for (const source of ["models", "acp", "skills", "mcp"] as const) {
-        if (source === "mcp" && owner.remoteWorkspace()) continue;
         reads.push(collect(source, readMentionCatalog(source).then(catalog => matchCatalog(catalog, query))));
       }
     }
@@ -1138,9 +1137,7 @@ function readMentionCatalog(source: PromptSource): Promise<MentionCatalog> {
   const remote = owner.remoteWorkspace();
   let promise: Promise<MentionCatalog>;
   if (source === "mcp") {
-    promise = remote
-      ? Promise.resolve<MentionCatalog>({ entries: [], notice: "sessions.mentionMcpRemote" })
-      : readMcpMentionCatalog(scope, mode, workspaceId, route);
+    promise = readMcpMentionCatalog(scope, mode, workspaceId, route);
   } else if (source === "models") {
     promise = readModelsMentionCatalog(scope, deviceId);
   } else if (source === "acp") {

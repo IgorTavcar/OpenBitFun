@@ -384,12 +384,13 @@ pub(crate) async fn read_output_file(
         }
         return target.read_file(reference, max_bytes, is_current).await;
     }
+    let scope = openbitfun_services_integrations::remote_connect::file_projection::controller_file_read_scope(reference)?;
     let content = crate::service_agent_runtime::CoreServiceAgentRuntime::remote_file_target(
         reference,
         Some(session_id),
     )
     .await?
-    .read(max_bytes)
+    .read_with_scope(max_bytes, scope)
     .await?;
     Ok(WorkspaceFileContent {
         name: content.name,
