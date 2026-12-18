@@ -8,6 +8,7 @@ use crate::util::errors::OpenBitFunResult;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use super::skills::core_skills::{whiteboard_catalog, WHITEBOARD_KEY};
 use super::skills::{get_skill_registry, SkillInfo, SkillLocation};
 
 pub const FIND_SKILL_TOOL_NAME: &str = "FindSkill";
@@ -184,7 +185,7 @@ impl Tool for FindSkillTool {
 
         let registry = get_skill_registry();
         let remote_without_fs = context.is_remote() && context.ws_fs().is_none();
-        let skills = if context.is_remote() {
+        let mut skills = if context.is_remote() {
             if let Some(fs) = context.ws_fs() {
                 let root = context
                     .workspace
@@ -215,6 +216,11 @@ impl Tool for FindSkillTool {
                 .await
         };
 
+        if skills.iter().any(|skill| skill.key == WHITEBOARD_KEY)
+            && whiteboard_catalog(context).await.is_none()
+        {
+            skills.retain(|skill| skill.key != WHITEBOARD_KEY);
+        }
         let total_available = skills.len();
         let matched = rank_skills(skills, query, limit);
         let returned = matched.len();
@@ -486,6 +492,37 @@ mod tests {
             computer_use_host: None,
             runtime_tool_restrictions: Default::default(),
             runtime_handles: openbitfun_runtime_ports::ToolRuntimeHandles::new(None, None),
+        }
+    }
+
+    #[tokio::test]
+    async fn whiteboard_discovery_requires_the_current_sessions_board() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = local_context(temp.path().into(), Some("Standard"));
+        ctx.workspace = Some(WorkspaceBinding::new(Some("ws".into()), temp.path().into()));
+        ctx.custom_data.insert(
+            "whiteboardContext".into(),
+            json!({"sessionId":"chat","workspaceId":"ws","scope":"session"})
+                .to_string()
+                .into(),
+        );
+        for (session, expected) in [("other", false), ("chat", true)] {
+            ctx.session_id = Some(session.into());
+            let res = FindSkillTool::new()
+                .call_impl(&json!({ "query": "whiteboard" }), &ctx)
+                .await
+                .unwrap();
+            let ToolResult::Result { data, .. } = &res[0] else {
+                panic!("missing search results")
+            };
+            assert_eq!(
+                data["skills"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s["key"] == WHITEBOARD_KEY),
+                expected
+            );
         }
     }
 

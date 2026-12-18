@@ -13,6 +13,9 @@ use openbitfun_services_core::markdown::expand_prompt_template_arguments_with_na
 use serde_json::{json, Value};
 
 // Use skills module
+use super::skills::core_skills::{
+    append_whiteboard_guidance, VisibleSkillContents, WHITEBOARD_KEY,
+};
 use super::skills::{get_skill_registry, render_loaded_skill_for_assistant};
 
 /// Skill tool
@@ -321,6 +324,19 @@ impl Tool for SkillTool {
             }
         };
 
+        if skill_data.key == WHITEBOARD_KEY {
+            append_whiteboard_guidance(&mut skill_data.content, context).await?;
+            if VisibleSkillContents::reuse_or_wrap(&mut skill_data.content) {
+                let reminder = "Reuse the whiteboard instructions already in context. Check the current board or selection before editing.";
+                return Ok(vec![ToolResult::ok(
+                    json!({
+                        "skill_name": skill_data.name, "skill_key": skill_data.key,
+                        "success": true, "content": reminder,
+                    }),
+                    Some(reminder.into()),
+                )]);
+            }
+        }
         crate::native_hooks::activate_skill_hooks(&skill_data, context).await?;
 
         // The caller can propose implementation details in arguments. A design
@@ -355,7 +371,7 @@ impl Tool for SkillTool {
                 request,
                 &skill_data.argument_names,
             );
-        } else if let Some(arguments) = arguments {
+        } else if let Some(arguments) = arguments.filter(|_| skill_data.key != WHITEBOARD_KEY) {
             skill_data.content = expand_prompt_template_arguments_with_names(
                 &skill_data.content,
                 arguments,
@@ -623,6 +639,111 @@ Use the remote project skill.
 
         assert_eq!(schema["properties"]["arguments"]["type"], "string");
         assert_eq!(schema["required"], json!(["command"]));
+    }
+
+    #[tokio::test]
+    async fn whiteboard_skill_loads_the_contextual_catalog_and_existing_guidance() {
+        use super::super::skills::core_skills::{VisibleSkillContents, VISIBLE_SKILLS};
+        use crate::agentic::core::Message;
+        let temp = tempfile::tempdir().unwrap();
+        let mut context = local_context(temp.path().to_path_buf());
+        context.workspace = Some(WorkspaceBinding::new(Some("ws".into()), temp.path().into()));
+        context.agent_type = Some("Standard".into());
+        context.session_id = Some("chat".into());
+        context.custom_data.insert(
+            "whiteboardContext".into(),
+            json!({"sessionId":"chat","workspaceId":"ws","scope":"session"})
+                .to_string()
+                .into(),
+        );
+        let input = json!({"command": super::WHITEBOARD_KEY});
+        let tool = SkillTool::new();
+        let visible = VisibleSkillContents::default();
+        let result = VISIBLE_SKILLS
+            .scope(visible.clone(), tool.call_impl(&input, &context))
+            .await
+            .unwrap();
+        let ToolResult::Result {
+            data,
+            result_for_assistant: Some(text),
+            ..
+        } = &result[0]
+        else {
+            panic!("missing skill content")
+        };
+        assert!(text.contains("# Session Whiteboard"));
+        assert!(text.contains("pending_review"));
+        for name in openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS {
+            assert_eq!(text.matches(&format!("- {name}: ")).count(), 1, "{name}");
+        }
+        let previous = Message::ai_tool_result(
+            "first".into(),
+            "Skill".into(),
+            &json!({}),
+            Some(text.clone()),
+            false,
+            None,
+            None,
+        );
+        let followup = VisibleSkillContents::from_messages(std::slice::from_ref(&previous));
+        let mut printed = previous.clone();
+        printed.name = Some("RunCode".into());
+        printed.content = Some(data["content"].as_str().unwrap().into());
+        for contents in [
+            visible,
+            followup,
+            VisibleSkillContents::from_messages(&[printed]),
+        ] {
+            let repeated = VISIBLE_SKILLS
+                .scope(
+                    contents,
+                    tool.call_impl(&json!({"command":"whiteboard"}), &context),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(&repeated[0], ToolResult::Result { result_for_assistant: Some(body), .. }
+                if body.starts_with("Reuse the whiteboard") && !body.contains("# Session Whiteboard"))
+            );
+        }
+        let mut truncated = previous.clone();
+        truncated.content = Some(text.replace("pending_review", "…"));
+        let mut quoted = previous.clone();
+        quoted.role = "user".into();
+        for history in [vec![], vec![truncated], vec![quoted]] {
+            let reloaded = VISIBLE_SKILLS
+                .scope(
+                    VisibleSkillContents::from_messages(&history),
+                    tool.call_impl(&input, &context),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(&reloaded[0], ToolResult::Result { result_for_assistant: Some(body), .. } if body == text)
+            );
+        }
+        context
+            .runtime_tool_restrictions
+            .denied_tool_names
+            .insert("compose_slides".into());
+        let restricted = VISIBLE_SKILLS
+            .scope(
+                VisibleSkillContents::from_messages(&[previous]),
+                tool.call_impl(&input, &context),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(&restricted[0], ToolResult::Result { result_for_assistant: Some(body), .. }
+            if body.contains("- create_diagram:") && !body.contains("- compose_slides:"))
+        );
+        context.session_id = Some("other".into());
+        assert!(SkillTool::new()
+            .call_impl(&input, &context)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("No whiteboard tools"));
     }
 
     #[tokio::test]

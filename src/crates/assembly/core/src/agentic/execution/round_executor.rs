@@ -2249,6 +2249,14 @@ impl RoundExecutor {
             // Create tool execution options (use configured timeout values)
             let tool_options = ToolExecutionOptions {
                 native_call: native_call.clone(),
+                visible_skills: if tool_calls
+                    .iter()
+                    .any(|call| matches!(call.tool_name.as_str(), "Skill" | "RunCode"))
+                {
+                    crate::agentic::tools::implementations::skills::core_skills::VisibleSkillContents::from_messages(ai_messages)
+                } else {
+                    Default::default()
+                },
                 timeout_secs: tool_execution_timeout,
                 subagent_batch_execution_policy,
                 permission_policy,

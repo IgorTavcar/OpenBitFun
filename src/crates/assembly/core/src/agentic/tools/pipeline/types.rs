@@ -35,6 +35,8 @@ tokio::task_local! {
 #[derive(Debug, Clone)]
 pub struct ToolExecutionOptions {
     pub(crate) native_call: Option<NativeToolCall>,
+    pub(crate) visible_skills:
+        crate::agentic::tools::implementations::skills::core_skills::VisibleSkillContents,
     pub allow_parallel: bool,
     pub subagent_batch_execution_policy: SubagentBatchExecutionPolicy,
     pub max_retries: usize,
@@ -69,6 +71,7 @@ impl Default for ToolExecutionOptions {
     fn default() -> Self {
         Self {
             native_call: None,
+            visible_skills: Default::default(),
             allow_parallel: true,
             subagent_batch_execution_policy: SubagentBatchExecutionPolicy::default(),
             max_retries: 0,

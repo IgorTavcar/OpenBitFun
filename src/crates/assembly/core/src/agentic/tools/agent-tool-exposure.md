@@ -40,6 +40,14 @@ or individually. A single definition can exceed the budget to stay complete.
 When compaction removes a result, reload the definitions you still need.
 Loading definitions leaves the model's tool list unchanged.
 
+In Standard, Creative, Claw and Ultimate, a session with an available whiteboard
+advertises the built-in `whiteboard` skill. Loading the
+skill supplies editing instructions and the current board's deferred catalog.
+Individual schemas still load through `GetToolSpec`. Reuse complete instructions
+while they remain in the conversation and reload them after compaction removes
+them. DeepResearch and PaperWriting keep their initial board instructions and
+tool listings.
+
 ## Tool Exposure Table
 
 | Tool | Default state | Overriding agents | Override state |

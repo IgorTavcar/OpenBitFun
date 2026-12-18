@@ -73,6 +73,10 @@ pub(super) const BUILTIN_SKILL_SPECS: &[BuiltinSkillSpec] = &[
         group: BuiltinSkillGroup::Creation,
     },
     BuiltinSkillSpec {
+        dir_name: "whiteboard",
+        group: BuiltinSkillGroup::Creation,
+    },
+    BuiltinSkillSpec {
         dir_name: "openbitfun-frontend-dev",
         group: BuiltinSkillGroup::Creation,
     },

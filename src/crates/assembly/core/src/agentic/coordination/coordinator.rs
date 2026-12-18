@@ -7598,13 +7598,19 @@ Update the persona files and delete BOOTSTRAP.md as soon as bootstrap is complet
             self.session_manager.is_transient_session(&session_id),
         );
 
-        let turn_tool_context = build_turn_tool_context(
+        let mut turn_tool_context = build_turn_tool_context(
             &session_id,
             &runtime_agent_type,
             session_workspace.as_ref(),
             workspace_services.as_ref(),
             user_message_metadata.as_ref(),
             &runtime_tool_restrictions,
+        );
+        turn_tool_context.custom_data.insert(
+            "enable_deferred_tool_loading".into(),
+            crate::agentic::tools::tool_context_runtime::deferred_tool_loading_enabled()
+                .await
+                .into(),
         );
 
         // Materialize references only when a queued turn is actually being
@@ -17490,6 +17496,19 @@ fn plan_skill_agent_listing_update(
     current_snapshot: &TurnSkillAgentSnapshot,
     head_lists_deferred_tools: bool,
 ) -> SkillAgentSnapshotPersistence {
+    // Upgrading a session with the old whiteboard catalog must replace the
+    // listing head. A removal diff alone would list every scene tool twice.
+    if current_snapshot.skills.iter().any(|skill| {
+        skill.location
+            == crate::agentic::tools::implementations::skills::core_skills::WHITEBOARD_KEY
+    }) && previous_snapshot
+        .deferred_tools
+        .iter()
+        .flatten()
+        .any(|tool| openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS.contains(&tool.name.as_str()))
+    {
+        return SkillAgentSnapshotPersistence::RebuildListingBaseline;
+    }
     if head_lists_deferred_tools
         && previous_snapshot.deferred_tools.is_none()
         && current_snapshot.deferred_tools.is_some()

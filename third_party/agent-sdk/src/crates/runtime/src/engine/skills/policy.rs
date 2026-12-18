@@ -121,6 +121,11 @@ const ENABLE_VISUALIZE: SkillPolicyRule = SkillPolicyRule {
     effect: PolicyEffect::Enable,
 };
 
+const ENABLE_WHITEBOARD: SkillPolicyRule = SkillPolicyRule {
+    selector: SkillSelector::DirName("whiteboard"),
+    effect: PolicyEffect::Enable,
+};
+
 const ENABLE_GENERATE_IMAGE: SkillPolicyRule = SkillPolicyRule {
     selector: SkillSelector::DirName("generate-image"),
     effect: PolicyEffect::Enable,
@@ -140,6 +145,7 @@ const AGENTIC_POLICY: ModeSkillPolicy = ModeSkillPolicy {
         DISABLE_CREATION,
         ENABLE_IM_SEND_MESSAGE,
         ENABLE_VISUALIZE,
+        ENABLE_WHITEBOARD,
     ],
 };
 
@@ -154,6 +160,7 @@ const CLAW_POLICY: ModeSkillPolicy = ModeSkillPolicy {
         ENABLE_IM_SEND_MESSAGE,
         ENABLE_GENERATE_IMAGE,
         ENABLE_VISUALIZE,
+        ENABLE_WHITEBOARD,
     ],
 };
 
@@ -191,6 +198,7 @@ const ULTRA_POLICY: ModeSkillPolicy = ModeSkillPolicy {
         DISABLE_MINIAPP,
         DISABLE_CREATION,
         ENABLE_VISUALIZE,
+        ENABLE_WHITEBOARD,
     ],
 };
 
@@ -349,6 +357,7 @@ mod tests {
                         | "writing-skills"
                         | "create-agent"
                         | "visualize"
+                        | "whiteboard"
                 )),
                 "Ultimate has unexpected default exposure for {}",
                 spec.dir_name
@@ -378,6 +387,7 @@ mod tests {
                         | "create-agent"
                         | "im-send-message"
                         | "visualize"
+                        | "whiteboard"
                 )),
                 "Standard has unexpected default exposure for {}",
                 spec.dir_name
@@ -394,6 +404,7 @@ mod tests {
                         | "im-send-message"
                         | "generate-image"
                         | "visualize"
+                        | "whiteboard"
                         | "ppt-design"
                 )),
                 "Claw has unexpected default exposure for {}",
