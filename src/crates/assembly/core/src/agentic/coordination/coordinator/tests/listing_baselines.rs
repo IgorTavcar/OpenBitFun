@@ -284,7 +284,7 @@ fn deferred_tool_changes_append_a_listing_diff_when_the_head_lists_the_baseline(
 }
 
 #[tokio::test]
-async fn whiteboard_tools_reach_the_first_listing_and_update_an_older_baseline_once() {
+async fn whiteboard_skill_reaches_the_first_listing_and_updates_an_older_baseline_once() {
     use super::super::{build_turn_tool_context, test_support::test_coordinator};
     use crate::agentic::{build_skill_agent_tool_listing_sections_from_snapshot, WorkspaceBinding};
     use openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS;
@@ -307,13 +307,26 @@ async fn whiteboard_tools_reach_the_first_listing_and_update_an_older_baseline_o
         .wrap_user_input("chat", 0, "Standard", None, "Hello".into(), true, &context)
         .await
         .unwrap();
-    let listing =
-        build_skill_agent_tool_listing_sections_from_snapshot(&first.skill_agent_snapshot)
-            .deferred_tool_listing
-            .unwrap();
+    let sections =
+        build_skill_agent_tool_listing_sections_from_snapshot(&first.skill_agent_snapshot);
+    assert!(sections
+        .skill_listing
+        .unwrap()
+        .contains("user::openbitfun-system::whiteboard"));
+    let listing = sections.deferred_tool_listing.unwrap();
     for name in WHITEBOARD_SCENE_TOOLS {
-        assert!(listing.contains(&format!("- {name}: ")), "missing {name}");
+        assert!(!listing.contains(name), "unexpected {name}");
     }
+    let (persistence, updates) = plan_listing_update(
+        &deferred_listing_snapshot(WHITEBOARD_SCENE_TOOLS),
+        &first.skill_agent_snapshot,
+        true,
+    );
+    assert_eq!(
+        persistence,
+        SkillAgentSnapshotPersistence::RebuildListingBaseline
+    );
+    assert!(updates.is_empty());
 
     // A board from a different session must not make any scene tools visible.
     let other = build_turn_tool_context(
@@ -329,6 +342,7 @@ async fn whiteboard_tools_reach_the_first_listing_and_update_an_older_baseline_o
         .await
         .unwrap()
         .skill_agent_snapshot;
+    assert!(!without_board.skills.iter().any(|s| s.name == "whiteboard"));
     assert!(without_board
         .deferred_tools
         .as_ref()
@@ -357,7 +371,7 @@ async fn whiteboard_tools_reach_the_first_listing_and_update_an_older_baseline_o
         SkillAgentSnapshotPersistence::SaveCurrentTurn
     );
     assert!(next.prepended_messages.iter().any(|msg| matches!(
-        &msg.content, MessageContent::Text(text) if text.contains("Added Deferred Tools") && text.contains("- compose_slides:")
+        &msg.content, MessageContent::Text(text) if text.contains("Added Skills") && text.contains("whiteboard") && !text.contains("compose_slides")
     )));
     sessions
         .remember_turn_skill_agent_snapshot("chat", 1, next.skill_agent_snapshot)

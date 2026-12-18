@@ -3,6 +3,7 @@
 use crate::agentic::agents::{get_agent_registry, AgentToolPolicyOverrides};
 use crate::agentic::tools::framework::{Tool, ToolExposure, ToolResult};
 use crate::agentic::tools::implementations::agent_collaboration::with_collaboration_model_policy;
+use crate::agentic::tools::implementations::skills::core_skills::whiteboard_entry;
 use crate::agentic::tools::registry::{get_global_tool_registry, ToolRef, ToolRegistry};
 use crate::agentic::tools::tool_context_runtime::ToolUseContext;
 use crate::util::types::ToolDefinition;
@@ -22,6 +23,7 @@ use openbitfun_agent_tools::{
 };
 #[cfg(feature = "ptc-runtime")]
 use openbitfun_core_types::PtcLanguage;
+use openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS;
 use serde::Serialize;
 #[cfg(feature = "ptc-runtime")]
 use serde_json::json;
@@ -89,6 +91,8 @@ pub async fn build_all_tools_info() -> Vec<ToolInfoDto> {
 
 #[derive(Debug, Clone)]
 pub struct ResolvedToolManifest {
+    pub(crate) whiteboard_skill:
+        Option<openbitfun_agent_runtime::skill_agent_snapshot::SkillSnapshotEntry>,
     pub allowed_tool_names: Vec<String>,
     pub tool_definitions: Vec<ToolDefinition>,
     pub deferred_tool_names: Vec<String>,
@@ -235,6 +239,7 @@ impl From<ContextualToolManifest<dyn Tool>> for ResolvedToolManifest {
             .collect();
 
         Self {
+            whiteboard_skill: None,
             allowed_tool_names: value.allowed_tool_names,
             tool_definitions: value
                 .tool_definitions
@@ -686,6 +691,25 @@ pub(crate) async fn resolved_manifest_from_registry(
         let contextual_manifest =
             resolve_product_tool_manifest(registry, allowed_tools, exposure_overrides, context)
                 .await;
+        let direct = |name: &str| {
+            contextual_manifest
+                .direct_tools
+                .iter()
+                .any(|tool| tool.name() == name)
+        };
+        let has_board = contextual_manifest
+            .deferred_tool_names
+            .iter()
+            .any(|name| WHITEBOARD_SCENE_TOOLS.contains(&name.as_str()));
+        let whiteboard_skill = if has_board && direct("Skill") && direct("FindSkill") {
+            whiteboard_entry(context.agent_type.as_deref().unwrap_or_default()).await
+        } else {
+            None
+        };
+        let advertise_board_tools = whiteboard_skill.is_none();
+        // Project discovery only. GetToolSpec, CallDeferredTool and nested PTC
+        // calls must retain exactly the same admission and availability checks.
+        let listed = |name: &str| advertise_board_tools || !WHITEBOARD_SCENE_TOOLS.contains(&name);
         #[cfg(feature = "ptc-runtime")]
         let (ptc_tool_calling_guide, ptc_direct_tool_names) = if context_is_ptc_mode(context) {
             let include_deferred_tool_apis =
@@ -705,6 +729,9 @@ pub(crate) async fn resolved_manifest_from_registry(
                 .collect::<Vec<_>>();
             let mut ptc_tools = contextual_manifest.direct_tools.clone();
             for tool in &contextual_manifest.deferred_tools {
+                if !listed(tool.name()) {
+                    continue;
+                }
                 if !ptc_tools
                     .iter()
                     .any(|existing| existing.name() == tool.name())
@@ -734,6 +761,10 @@ pub(crate) async fn resolved_manifest_from_registry(
         };
 
         let mut manifest: ResolvedToolManifest = contextual_manifest.into();
+        manifest.whiteboard_skill = whiteboard_skill;
+        manifest
+            .deferred_tool_summaries
+            .retain(|summary| listed(&summary.name));
         manifest.catalog_generation = registry.read().await.current_snapshot_generation();
         #[cfg(feature = "ptc-runtime")]
         {
@@ -1502,7 +1533,23 @@ mod tests {
             )
             .await;
             let expected = mode.id() != "Minimal";
+            let as_skill = matches!(mode.id(), "Standard" | "Creative" | "Claw" | "Ultimate");
+            assert_eq!(
+                manifest.whiteboard_skill.is_some(),
+                as_skill,
+                "{}",
+                mode.id()
+            );
             for &name in WHITEBOARD_SCENE_TOOLS {
+                assert_eq!(
+                    manifest
+                        .deferred_tool_summaries
+                        .iter()
+                        .any(|t| t.name == name),
+                    expected && !as_skill,
+                    "{}: {name}",
+                    mode.id()
+                );
                 assert!(!manifest.exposes_direct_tool(name), "{}: {name}", mode.id());
                 assert_eq!(
                     manifest.deferred_tool_names.iter().any(|t| t == name),
@@ -1515,6 +1562,32 @@ mod tests {
                 RuntimeContextNeeds::from_tool_names(manifest.all_visible_tool_names()).whiteboard,
                 expected
             );
+            if mode.id() == "Standard" {
+                let specs = resolve_product_get_tool_spec_results(
+                    &json!({"tool_name": "get_scene_content"}),
+                    &context,
+                    GET_TOOL_SPEC_TOOL_NAME,
+                )
+                .await
+                .unwrap();
+                assert!(
+                    matches!(&specs[0], ToolResult::Result { data, .. } if data["input_schema"].is_object())
+                );
+                context
+                    .custom_data
+                    .insert(DEFERRED_TOOL_LOADING_CONTEXT_KEY.into(), json!(false));
+                let direct = super::resolved_manifest_from_registry(
+                    &registry,
+                    &mode.default_tools(),
+                    mode.tool_exposure_overrides(),
+                    &context,
+                )
+                .await;
+                assert!(direct.whiteboard_skill.is_none());
+                assert!(WHITEBOARD_SCENE_TOOLS
+                    .iter()
+                    .all(|name| direct.exposes_direct_tool(name)));
+            }
         }
     }
 

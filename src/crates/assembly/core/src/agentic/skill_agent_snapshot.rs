@@ -130,6 +130,9 @@ async fn build_skill_agent_snapshot(
             load_subagent_entries(workspace, Some(agent_type), runtime_tool_restrictions).await;
     }
 
+    snapshot
+        .skills
+        .extend(manifest.whiteboard_skill.iter().cloned());
     snapshot.deferred_tools = Some(deferred_tool_entries(manifest));
 
     snapshot
@@ -158,7 +161,7 @@ fn build_tool_listing_sections(
     ToolListingSections {
         skill_listing: if !manifest.exposes_direct_tool("Skill") {
             None
-        } else if manifest.exposes_direct_tool("FindSkill") {
+        } else if manifest.exposes_direct_tool("FindSkill") && snapshot.skills.is_empty() {
             Some(SkillTool::core_capability_context_section())
         } else {
             let body = render_full_skill_listing_body(&snapshot.skills);
@@ -323,6 +326,7 @@ mod tests {
     #[test]
     fn direct_tool_listing_uses_prompt_visible_manifest_definitions() {
         let manifest = ResolvedToolManifest {
+            whiteboard_skill: None,
             allowed_tool_names: vec!["AllowedButNotVisible".to_string()],
             tool_definitions: ["Read", "GetToolSpec", "CallDeferredTool"]
                 .into_iter()

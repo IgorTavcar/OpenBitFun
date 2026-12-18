@@ -459,8 +459,24 @@ fn core_tool_runtime_handles(
     handles
 }
 
+pub(crate) async fn deferred_tool_loading_enabled() -> bool {
+    match crate::service::config::get_global_config_service().await {
+        Ok(service) => service
+            .get_config::<bool>(Some("ai.enable_deferred_tool_loading"))
+            .await
+            .unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
 fn build_tool_context_custom_data(context: &ToolExecutionContext) -> HashMap<String, Value> {
     let mut extension_custom_data = HashMap::new();
+    if let Some(enabled) = context.context_vars.get("enable_deferred_tool_loading") {
+        extension_custom_data.insert(
+            "enable_deferred_tool_loading".into(),
+            Value::String(enabled.clone()),
+        );
+    }
     if let Some(board) = context.context_vars.get("whiteboardContext") {
         extension_custom_data.insert("whiteboardContext".into(), Value::String(board.clone()));
     }
@@ -1908,6 +1924,7 @@ mod task_context_tests {
 
     fn task_with_context_vars() -> ToolTask {
         let mut context_vars = HashMap::new();
+        context_vars.insert("enable_deferred_tool_loading".into(), "false".into());
         context_vars.insert("turn_index".to_string(), "7".to_string());
         context_vars.insert("acp_transport".to_string(), "true".to_string());
         context_vars.insert(
@@ -2092,6 +2109,10 @@ mod task_context_tests {
             .custom_data
             .contains_key("primary_model_supports_image_understanding"));
         assert_eq!(context.custom_data["acp_transport"], json!(true));
+        assert_eq!(
+            context.custom_data["enable_deferred_tool_loading"],
+            json!("false")
+        );
         assert_eq!(
             context.custom_data[USER_INPUT_MODEL_ROUND_CONTEXT_KEY],
             json!("round_1")

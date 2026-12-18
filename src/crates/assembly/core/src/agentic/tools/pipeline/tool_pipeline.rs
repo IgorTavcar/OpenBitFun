@@ -3470,6 +3470,14 @@ impl ToolPipeline {
             if tool.name() == openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME {
                 return self.execute_ptc_program(task, &tool_context).await;
             }
+            if tool.name() == "Skill" {
+                return crate::agentic::tools::implementations::skills::core_skills::VISIBLE_SKILLS
+                    .scope(
+                        task.options.visible_skills.clone(),
+                        tool.call(task.effective_arguments(), &tool_context),
+                    )
+                    .await;
+            }
             tool.call(task.effective_arguments(), &tool_context).await
         };
 

@@ -138,7 +138,9 @@ use openbitfun_agent_runtime::turn_execution::reached_fixed_model_round_limit;
 use openbitfun_agent_runtime::turn_execution::{RoundOutput, ToolFailureRecovery, TurnExecution};
 
 fn runtime_context_needs_for_manifest(manifest: &ResolvedToolManifest) -> RuntimeContextNeeds {
-    RuntimeContextNeeds::from_tool_names(manifest.all_visible_tool_names())
+    let mut needs = RuntimeContextNeeds::from_tool_names(manifest.all_visible_tool_names());
+    needs.whiteboard &= manifest.whiteboard_skill.is_none();
+    needs
 }
 
 fn resolve_round_permission_mode(
@@ -1306,7 +1308,16 @@ impl ExecutionEngine {
             skill_listing: if !manifest.exposes_direct_tool("Skill") {
                 None
             } else if manifest.exposes_direct_tool("FindSkill") {
-                Some(SkillTool::core_capability_context_section())
+                let mut section = SkillTool::core_capability_context_section();
+                if let Some(board) = manifest.whiteboard_skill.as_ref() {
+                    section.push('\n');
+                    section.push_str(
+                        &crate::agentic::skill_agent_snapshot::render_full_skill_listing_body(
+                            std::slice::from_ref(board),
+                        ),
+                    );
+                }
+                Some(section)
             } else {
                 SkillTool::build_available_skills_context_section(Some(tool_context)).await
             },
@@ -1654,8 +1665,11 @@ impl ExecutionEngine {
             } else {
                 None
             };
-        let (skill_listing, agent_listing) =
-            skill_agent_listing_reminders(baseline_tool_sections.as_ref());
+        let (skill_listing, agent_listing) = skill_agent_listing_reminders(
+            baseline_tool_sections
+                .as_ref()
+                .or(Some(&current_tool_sections)),
+        );
 
         PrependedPromptReminders {
             deferred_tool_listing: deferred_tool_listing_reminder(
@@ -1870,13 +1884,7 @@ impl ExecutionEngine {
             )
             .await;
         let mut tool_context = tool_context.clone();
-        let deferred_enabled = match get_global_config_service().await {
-            Ok(service) => service
-                .get_config::<bool>(Some("ai.enable_deferred_tool_loading"))
-                .await
-                .unwrap_or(true),
-            Err(_) => true,
-        };
+        let deferred_enabled = tool_context_runtime::deferred_tool_loading_enabled().await;
         tool_context.custom_data.insert(
             "enable_deferred_tool_loading".into(),
             serde_json::Value::String(deferred_enabled.to_string()),
@@ -3582,13 +3590,8 @@ impl ExecutionEngine {
             )
             .await;
         let allowed_tools = tool_policy.allowed_tools.clone();
-        let deferred_tool_loading_enabled = match get_global_config_service().await {
-            Ok(service) => service
-                .get_config::<bool>(Some("ai.enable_deferred_tool_loading"))
-                .await
-                .unwrap_or(true),
-            Err(_) => true,
-        };
+        let deferred_tool_loading_enabled =
+            tool_context_runtime::deferred_tool_loading_enabled().await;
         let mut execution_context_vars = context.context.clone();
         execution_context_vars.insert(
             "max_context_tokens".into(),
@@ -6948,6 +6951,7 @@ mod tests {
         tool_definition_names: &[&str],
     ) -> ResolvedToolManifest {
         ResolvedToolManifest {
+            whiteboard_skill: None,
             allowed_tool_names: allowed_tool_names
                 .iter()
                 .map(|name| (*name).to_string())
@@ -7070,6 +7074,127 @@ mod tests {
             round_injection: None,
             emit_lifecycle_events: false,
             recover_partial_on_cancel: false,
+        }
+    }
+
+    async fn outgoing_whiteboard_prompt(mode: &str, board: bool, ptc: bool) -> String {
+        use crate::agentic::skill_agent_snapshot::resolve_skill_agent_snapshot_for_turn;
+        use crate::agentic::tools::tool_context_runtime::build_tool_description_context;
+
+        let (temp, engine) = super::compression_tests::engine();
+        let mut context = prompt_test_context("core-skills", temp.path());
+        context.agent_type = mode.into();
+        context.turn_index = 0;
+        context.workspace = Some(WorkspaceBinding::new(Some("ws".into()), temp.path().into()));
+        if board {
+            context.context.insert(
+                "whiteboardContext".into(),
+                json!({
+                    "sessionId": context.session_id, "workspaceId":"ws", "scope":"session"
+                })
+                .to_string(),
+            );
+        }
+        if ptc {
+            context
+                .context
+                .insert("tool_presentation_mode".into(), "ptc".into());
+        }
+        let agent = crate::agentic::agents::get_agent_registry()
+            .get_agent(mode, None)
+            .unwrap();
+        let tc = build_tool_description_context(
+            agent.id(),
+            context.workspace.as_ref(),
+            context.workspace_services.as_ref(),
+            Some(&context.session_id),
+            None,
+            None,
+            None,
+            &context.context,
+            &context.runtime_tool_restrictions,
+        );
+        let resolution = resolve_skill_agent_snapshot_for_turn(agent.id(), true, &tc).await;
+        engine
+            .session_manager
+            .remember_turn_skill_agent_snapshot(&context.session_id, 0, resolution.snapshot)
+            .await;
+        let manifest = engine
+            .round_executor
+            .tool_manifest(&agent.default_tools(), agent.tool_exposure_overrides(), &tc)
+            .await;
+        let scaffold = engine
+            .resolve_turn_prompt_scaffold(super::TurnPromptScaffoldInput {
+                context: &context,
+                current_agent: agent.as_ref(),
+                model_name: "model",
+                supports_image_understanding: false,
+                tool_listing_sections: ExecutionEngine::build_tool_listing_sections(&manifest, &tc)
+                    .await,
+                runtime_context_needs: runtime_context_needs_for_manifest(&manifest),
+                stage: "test",
+            })
+            .await
+            .unwrap();
+        let mut history = vec![];
+        ExecutionEngine::apply_turn_prompt_scaffold_to_messages(&mut history, &scaffold);
+        history.push(Message::user("Hello".into()).with_turn_id(context.dialog_turn_id.clone()));
+        let outgoing = ExecutionEngine::build_ai_messages_for_send(
+            &history,
+            "openai",
+            None,
+            None,
+            &context.dialog_turn_id,
+            false,
+            &scaffold.prepended_prompt_reminders.ordered_reminders(),
+        )
+        .await
+        .unwrap();
+        outgoing
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn whiteboard_intro_replaces_scene_listing_in_model_messages() {
+        for mode in ["Standard", "Creative", "Claw", "Ultimate"] {
+            let text = outgoing_whiteboard_prompt(mode, true, false).await;
+            assert_eq!(
+                text.matches("user::openbitfun-system::whiteboard").count(),
+                1,
+                "{mode}"
+            );
+            assert!(!text.contains("# Session Whiteboard"), "{mode}");
+            for name in openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS {
+                assert!(!text.contains(name), "{mode}: {name}");
+            }
+        }
+        let no_board = outgoing_whiteboard_prompt("Standard", false, false).await;
+        assert!(!no_board.contains("user::openbitfun-system::whiteboard"));
+        for mode in ["DeepResearch", "PaperWriting"] {
+            let text = outgoing_whiteboard_prompt(mode, true, false).await;
+            assert!(!text.contains("user::openbitfun-system::whiteboard"));
+            assert!(text.contains("# Session Whiteboard"), "{mode}");
+            for name in openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS {
+                assert!(text.contains(&format!("- {name}: ")), "{mode}: {name}");
+            }
+        }
+    }
+
+    #[cfg(feature = "ptc-runtime")]
+    #[tokio::test]
+    async fn whiteboard_intro_replaces_the_catalog_in_code_mode() {
+        let text = outgoing_whiteboard_prompt("Standard", true, true).await;
+        assert!(text.contains("# Tool Calling Guide (Code Mode)"));
+        assert!(text.contains("getToolSpec("));
+        assert_eq!(
+            text.matches("user::openbitfun-system::whiteboard").count(),
+            1
+        );
+        for name in openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS {
+            assert!(!text.contains(name), "{name}");
         }
     }
 
