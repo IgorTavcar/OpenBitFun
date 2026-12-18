@@ -7447,8 +7447,8 @@
       "visibility": "implementation",
       "rustPath": "paste_files",
       "sourceFile": "src/apps/desktop/src/api/clipboard_file_api.rs",
-      "signature": "fn paste_files(request: PasteFilesRequest) -> Result<PasteFilesResponse, String>",
-      "remoteWorkspacePolicy": "RemoteUnsupported"
+      "signature": "fn paste_files( app_handle: HostHandle, request: PasteFilesRequest, ) -> Result<PasteFilesResponse, String>",
+      "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
       "id": "plan_external_hook_import_command",

@@ -54,9 +54,13 @@ import {
 import {
   installRemoteDesktopWindowDriver,
   REMOTE_DESKTOP_WINDOW_ID,
+  remoteDesktopWindowFocused,
   startRemoteDesktopWindow,
 } from "../src/remoteDesktopWindow";
 import { buildMoonlightThemeScript, buildStreamReloadScript } from "../src/ui/RemoteDesktopOverlay";
+import { canPasteFiles, copyWorkspacePath, pasteFromClipboard, workspaceFileClipboard } from "../src/fileStore";
+import { activeWorkspaceId, deviceContext, selectWorkspace, workspaces } from "../src/state";
+import { fleetNavigator } from "../src/fleetStore";
 
 function mockNode(overrides: Partial<DeviceTreeNode> = {}): DeviceTreeNode {
   return {
@@ -883,5 +887,227 @@ describe("Remote Desktop UI integration", () => {
     const finalClose = closeRemoteDesktop();
     closeGate.release?.();
     await finalClose;
+  });
+
+  test("enhances Moonlight-Web wheel scaling, reliable scroll channel, key repeat, extra keys, IME, and stuck-button release", () => {
+    const script = buildMoonlightThemeScript(palette(), { mouseMode: "follow", showStats: false });
+    // Scroll reliability & stationary MouseMoveAbsolute deduplication on WebRTC control stream.
+    expect(script).toContain('packet.tag === "MouseScroll" || packet.tag === "MouseHorizontalScroll"');
+    expect(script).toContain("origTrySendOn(ctrl.channel, packet)");
+    expect(script).toContain('packet.tag === "MouseMoveAbsolute"');
+    expect(script).toContain("ctrl.__obfLastAbs");
+    // Cross-OS wheel scaling (DOM_DELTA_LINE, DOM_DELTA_PAGE, macOS discrete wheel -> 120 WHEEL_DELTA).
+    expect(script).toContain("input.onMouseWheel = function (e)");
+    expect(script).toContain("looksDiscreteWheel");
+    expect(script).toContain("input.sendAccumulatedScroll(sx, sy)");
+    // Key repeat on non-modifier keys in desktop mode + missing F13-F24 / NumpadEqual / OSLeft / Clear.
+    expect(script).toContain("e.repeat && !MODIFIER_CODES[e.code]");
+    expect(script).toContain("F13: 0x7c");
+    expect(script).toContain("NumpadEqual: 0xbb");
+    expect(script).toContain("OSLeft: 0x5b");
+    expect(script).toContain("Clear: 0x90");
+    // Unblock F11 & Ctrl+Shift+V, forward IME compositionend, and prevent stuck mouse buttons / browser nav.
+    expect(script).toContain('e.code === "F11" || (e.ctrlKey && e.shiftKey && e.code === "KeyV")');
+    expect(script).toContain('"compositionend"');
+    expect(script).toContain("curInput.sendText(text)");
+    expect(script).toContain("releaseAllMouseButtons");
+    expect(script).toContain('"auxclick"');
+    expect(script).toContain("overscroll-behavior: none !important;");
+  });
+
+  test("tracks remoteDesktopWindowFocused on focusChange and clears on close", () => {
+    let fireFocus: ((focused: boolean) => void) | undefined;
+    let fireClose: (() => void) | undefined;
+    const prevDriver = installRemoteDesktopWindowDriver({
+      open(_render, _options, events) {
+        fireFocus = events.onFocusChange;
+        fireClose = events.onClose;
+        return {
+          focus() {},
+          show() {},
+          close() {
+            fireClose?.();
+          },
+          setTitle() {},
+          titleBarLeft: () => 0,
+          titleBarRight: () => 0,
+          isFullscreen: () => false,
+          toggleFullscreen() {},
+        };
+      },
+    });
+    const stop = startRemoteDesktopWindow({ force: true });
+    try {
+      expect(remoteDesktopWindowFocused()).toBe(false);
+      void openRemoteDesktop("dev-remote-1", "HP-PC");
+      fireFocus?.(true);
+      expect(remoteDesktopWindowFocused()).toBe(true);
+      fireFocus?.(false);
+      expect(remoteDesktopWindowFocused()).toBe(false);
+      fireFocus?.(true);
+      expect(remoteDesktopWindowFocused()).toBe(true);
+      fireClose?.();
+      expect(remoteDesktopWindowFocused()).toBe(false);
+    } finally {
+      void closeRemoteDesktop();
+      stop();
+      installRemoteDesktopWindowDriver(prevDriver);
+    }
+  });
+
+  test("copies a file or folder in Device A file manager and pastes directly into Device B over Fleet", async () => {
+    const calls: Array<{ command: string; args: Record<string, unknown> | undefined }> = [];
+    const fakeConn: BackendConnection = {
+      kind: "websocket",
+      state: () => "connected",
+      error: () => "",
+      lastSeq: () => 0,
+      fleet: () => ({
+        protocol: 1,
+        cursorState: {},
+        deviceId: "entry-0",
+      }),
+      async ready() {
+        return { version: "2.0.0", platform: "macos", dataDir: "/tmp" };
+      },
+      async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+        calls.push({ command, args });
+        if (command === "fleet_call") {
+          const inner = args?.request as { command?: string; target?: string; args?: { request?: Record<string, unknown> } };
+          if (inner?.command === "paste_files") {
+            return { successCount: 1, failedFiles: [], directoryCount: 1 } as T;
+          }
+          if (inner?.command === "explorer_get_children") {
+            return [] as T;
+          }
+        }
+        return { successCount: 1, failedFiles: [], directoryCount: 0 } as T;
+      },
+      subscribe() {
+        return () => undefined;
+      },
+    };
+
+    const prevNavigator = fleetNavigator();
+    const prevWorkspaces = workspaces();
+    const prevDevice = deviceContext();
+    const prevWorkspaceId = activeWorkspaceId();
+    installBackendConnection(fakeConn);
+    workspaceFileClipboard.set(null);
+
+    try {
+      const noActions = {
+        newSession: { allowed: true },
+        openWorkspace: { allowed: true },
+        createWorkspace: { allowed: true },
+        terminal: { allowed: true },
+        rename: { allowed: true },
+        remove: { allowed: false },
+      };
+      fleetNavigator.set({
+        revision: 1,
+        full: true,
+        removedDeviceIds: [],
+        devices: [
+          {
+            deviceId: "device-a",
+            name: "Mac Studio",
+            state: "online",
+            isClientDevice: false,
+            hostKind: "desktop",
+            asOfMs: Date.now(),
+            fleetProtocol: 1,
+            actions: noActions,
+            sessionsTruncated: false,
+            workspaces: [
+              {
+                workspaceId: "ws-a",
+                deviceId: "device-a",
+                name: "ProjA",
+                rootPath: "/Users/bob/ProjA",
+                kind: "normal",
+                isHostCurrent: true,
+                sessionTotal: 0,
+                hasMore: false,
+                sessions: [],
+              },
+            ],
+            hostCapabilities: ["workspace_clipboard_paste_v1"],
+            version: "2.0.0",
+          },
+          {
+            deviceId: "device-b",
+            name: "HP-PC",
+            state: "online",
+            isClientDevice: false,
+            hostKind: "desktop",
+            asOfMs: Date.now(),
+            fleetProtocol: 1,
+            actions: noActions,
+            sessionsTruncated: false,
+            workspaces: [
+              {
+                workspaceId: "ws-b",
+                deviceId: "device-b",
+                name: "ProjB",
+                rootPath: "C:\\Users\\bob\\ProjB",
+                kind: "normal",
+                isHostCurrent: true,
+                sessionTotal: 0,
+                hasMore: false,
+                sessions: [],
+              },
+            ],
+            hostCapabilities: ["workspace_clipboard_paste_v1"],
+            version: "2.0.0",
+          },
+        ],
+        totals: { running: 0, waiting: 0, unread: 0 },
+      });
+      workspaces.set([
+        { id: "ws-a", name: "ProjA", rootPath: "/Users/bob/ProjA", workspaceKind: "normal", deviceId: "device-a" },
+        { id: "ws-b", name: "ProjB", rootPath: "C:\\Users\\bob\\ProjB", workspaceKind: "normal", deviceId: "device-b" },
+      ]);
+
+      // 1. Copy a folder on Device A.
+      await selectWorkspace("ws-a", { deviceId: "device-a", loadSessions: false });
+      expect(canPasteFiles()).toBe(false);
+      copyWorkspacePath("/Users/bob/ProjA/docs");
+      expect(canPasteFiles()).toBe(true);
+      expect(workspaceFileClipboard()?.sourceDeviceId).toBe("device-a");
+      expect(workspaceFileClipboard()?.sourceWorkspaceId).toBe("ws-a");
+      expect(workspaceFileClipboard()?.paths).toEqual(["/Users/bob/ProjA/docs"]);
+
+      // 2. Switch to Device B's workspace — clipboard must persist across device switch.
+      await selectWorkspace("ws-b", { deviceId: "device-b", loadSessions: false });
+      expect(canPasteFiles()).toBe(true);
+
+      // 3. Paste into Device B — routed via fleet_call to device-b with sourceDeviceId=device-a.
+      await pasteFromClipboard("C:\\Users\\bob\\ProjB");
+      const pasteCall = calls.find(c => {
+        if (c.command !== "fleet_call") return false;
+        const req = c.args?.request as { command?: string } | undefined;
+        return req?.command === "paste_files";
+      });
+      expect(pasteCall).toBeDefined();
+      const fleetReq = pasteCall!.args!.request as {
+        target: string;
+        command: string;
+        args: { request: Record<string, unknown> };
+      };
+      expect(fleetReq.target).toBe("device-b");
+      expect(fleetReq.args.request.workspaceId).toBe("ws-b");
+      expect(fleetReq.args.request.targetDirectory).toBe("C:\\Users\\bob\\ProjB");
+      expect(fleetReq.args.request.sourcePaths).toEqual(["/Users/bob/ProjA/docs"]);
+      expect(fleetReq.args.request.sourceDeviceId).toBe("device-a");
+      expect(fleetReq.args.request.sourceWorkspaceId).toBe("ws-a");
+    } finally {
+      workspaceFileClipboard.set(null);
+      fleetNavigator.set(prevNavigator);
+      workspaces.set(prevWorkspaces);
+      if (prevWorkspaceId) {
+        await selectWorkspace(prevWorkspaceId, { deviceId: prevDevice, loadSessions: false });
+      }
+    }
   });
 });

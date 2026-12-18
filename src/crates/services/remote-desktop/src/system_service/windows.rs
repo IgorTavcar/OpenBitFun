@@ -32,8 +32,8 @@ use tokio::sync::Notify;
 use windows::core::{HSTRING, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, GetLastError, LocalFree, SetHandleInformation,
-    ERROR_CALL_NOT_IMPLEMENTED, ERROR_CANCELLED, ERROR_SERVICE_ALREADY_RUNNING, HANDLE,
-    HANDLE_FLAGS, HANDLE_FLAG_INHERIT, HLOCAL, HWND, NO_ERROR, WAIT_OBJECT_0,
+    ERROR_CALL_NOT_IMPLEMENTED, ERROR_CANCELLED, ERROR_PIPE_BUSY, ERROR_SERVICE_ALREADY_RUNNING,
+    HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, HLOCAL, HWND, NO_ERROR, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -57,13 +57,16 @@ use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_LOCAL_MACHINE, REG_DWORD};
 use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows::Win32::System::Services::{
-    ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, OpenSCManagerW,
-    OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SetServiceStatus,
-    StartServiceCtrlDispatcherW, StartServiceW, SC_MANAGER_ALL_ACCESS, SERVICE_ACCEPT_PRESHUTDOWN,
-    SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONTROL_INTERROGATE,
-    SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_RUNNING,
-    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
-    SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+    CreateServiceW, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+    RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
+    SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_PRESHUTDOWN,
+    SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS,
+    SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
+    SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+    SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::System::Threading::{
     CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
@@ -74,17 +77,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
     VIRTUAL_KEY, VK_A, VK_BACK, VK_CONTROL, VK_RETURN, VK_SPACE,
 };
-use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_HIDE};
+use windows::Win32::UI::Shell::{
+    ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOWNORMAL};
 
 use super::{find_service_binary, ServiceRequest, ServiceResponse, SERVICE_BINARY_BASENAME};
 
 const SERVICE_NAME: &str = "OpenBitFunRemoteDesktopService";
 const SERVICE_DISPLAY_NAME: &str = "OpenBitFun Remote Desktop Service";
 const SERVICE_PIPE_NAME: &str = r"\\.\pipe\OpenBitFunRemoteDesktopService";
-/// Grants local pipe access strictly to LocalSystem (`SY`), Administrators (`BA`), and locally
-/// logged-in Interactive Users (`IU`) — never remote network sessions.
-const SERVICE_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)";
+/// Grants local pipe access to LocalSystem (`SY`), Administrators (`BA`), and local
+/// Authenticated Users (`AU`); `.reject_remote_clients(true)` enforces local-only kernel ACLs.
+const SERVICE_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)";
 
 static SERVICE_STATUS_HANDLE_RAW: AtomicIsize = AtomicIsize::new(0);
 static SERVICE_STOP_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
@@ -151,9 +156,33 @@ async fn send_request(req: &ServiceRequest, timeout: Duration) -> Result<Service
             .map_err(|e| format!("failed to serialize service request: {e}"))?
     );
     tokio::time::timeout(timeout, async move {
-        let mut client = ClientOptions::new()
-            .open(SERVICE_PIPE_NAME)
-            .map_err(|e| format!("failed to connect to {SERVICE_NAME}: {e}"))?;
+        let mut client = None;
+        let mut last_err = None;
+        for attempt in 0..20 {
+            match ClientOptions::new().open(SERVICE_PIPE_NAME) {
+                Ok(pipe) => {
+                    client = Some(pipe);
+                    break;
+                }
+                Err(err)
+                    if err.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) && attempt < 19 =>
+                {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(err) => {
+                    return Err(format!("failed to connect to {SERVICE_NAME}: {err}"));
+                }
+            }
+        }
+        let mut client = client.ok_or_else(|| {
+            format!(
+                "failed to connect to {SERVICE_NAME}: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "pipe busy".to_string())
+            )
+        })?;
         client
             .write_all(payload.as_bytes())
             .await
@@ -177,17 +206,28 @@ async fn send_request(req: &ServiceRequest, timeout: Duration) -> Result<Service
     .map_err(|_| format!("timed out communicating with {SERVICE_NAME}"))?
 }
 
-/// Fast synchronous check used by `status()` / `is_helper_ready()`.
+/// Fast, side-effect-free synchronous check via Windows SCM (`QueryServiceStatus`).
+/// Never opens the named pipe so repeated status polls can never exhaust pipe instances or
+/// race with active `SpawnSunshine` / `Unlock` requests.
 pub fn is_running() -> bool {
-    if !installed_service_exe().is_file() {
-        return false;
+    let svc_name = HSTRING::from(SERVICE_NAME);
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+            return false;
+        };
+        let running = match OpenServiceW(scm, PCWSTR(svc_name.as_ptr()), SERVICE_QUERY_STATUS) {
+            Ok(svc) => {
+                let mut status = SERVICE_STATUS::default();
+                let ok = QueryServiceStatus(svc, &mut status).is_ok()
+                    && status.dwCurrentState == SERVICE_RUNNING;
+                let _ = CloseServiceHandle(svc);
+                ok
+            }
+            Err(_) => false,
+        };
+        let _ = CloseServiceHandle(scm);
+        running
     }
-    // Check whether the service named pipe exists and is accepting connections.
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(SERVICE_PIPE_NAME)
-        .is_ok()
 }
 
 pub async fn ping_service() -> Result<ServiceResponse, String> {
@@ -213,6 +253,10 @@ pub async fn ensure_installed(_username: &str) -> Result<(), String> {
     let _ = std::fs::write(&log_path, b"");
 
     let run_result = if is_process_elevated() {
+        log::info!(
+            "Installing {SERVICE_NAME} directly from elevated OpenBitFun process ({})",
+            source_exe.display()
+        );
         let mut cmd = create_tokio_command(&source_exe);
         cmd.arg("--install").arg("--log").arg(&log_path);
         match tokio::time::timeout(Duration::from_secs(30), cmd.output()).await {
@@ -232,6 +276,10 @@ pub async fn ensure_installed(_username: &str) -> Result<(), String> {
             }
         }
     } else {
+        log::info!(
+            "Requesting Windows UAC elevation to install {SERVICE_NAME} via {}",
+            source_exe.display()
+        );
         let exe_for_uac = source_exe.clone();
         let log_for_uac = log_path.clone();
         tokio::task::spawn_blocking(move || run_elevated_install(&exe_for_uac, &log_for_uac))
@@ -273,6 +321,7 @@ pub async fn ensure_installed(_username: &str) -> Result<(), String> {
 fn run_elevated_install(service_exe: &Path, log_path: &Path) -> Result<(), String> {
     let verb = HSTRING::from("runas");
     let file = HSTRING::from(service_exe.as_os_str());
+    let dir = service_exe.parent().map(|p| HSTRING::from(p.as_os_str()));
     let params = HSTRING::from(format!(
         "--install --log \"{}\"",
         log_path.to_string_lossy().replace('"', "\\\"")
@@ -284,12 +333,15 @@ fn run_elevated_install(service_exe: &Path, log_path: &Path) -> Result<(), Strin
 
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOCLOSEPROCESS,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
             hwnd,
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(params.as_ptr()),
-            nShow: SW_HIDE.0,
+            lpDirectory: dir
+                .as_ref()
+                .map_or_else(PCWSTR::null, |d| PCWSTR(d.as_ptr())),
+            nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
 
@@ -558,6 +610,34 @@ fn install_windows_service() -> Result<(), String> {
             })?,
         };
 
+        // Configure SCM automatic restart recovery so the service self-heals on any failure.
+        let mut actions = [
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 2_000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 5_000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 10_000,
+            },
+        ];
+        let failure_actions = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 86_400,
+            lpRebootMsg: PWSTR::null(),
+            lpCommand: PWSTR::null(),
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_mut_ptr(),
+        };
+        let _ = ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_FAILURE_ACTIONS,
+            Some(&failure_actions as *const SERVICE_FAILURE_ACTIONSW as *const c_void),
+        );
+
         if let Err(e) = StartServiceW(svc, None) {
             let win_err = GetLastError();
             if win_err != ERROR_SERVICE_ALREADY_RUNNING {
@@ -753,7 +833,8 @@ fn create_service_pipe_instance(
     let pipe_res = unsafe {
         ServerOptions::new()
             .first_pipe_instance(first)
-            .max_instances(8)
+            .max_instances(254)
+            .reject_remote_clients(true)
             .access_inbound(true)
             .access_outbound(true)
             .create_with_security_attributes_raw(
@@ -773,9 +854,24 @@ async fn run_pipe_server(
     stop_notify: Arc<Notify>,
     sunshine_slot: Arc<Mutex<Option<ManagedSystemSunshine>>>,
 ) {
-    let mut server = match create_service_pipe_instance(true) {
-        Ok(s) => s,
-        Err(_) => return,
+    let mut server = None;
+    for _ in 0..20 {
+        match create_service_pipe_instance(true) {
+            Ok(s) => {
+                server = Some(s);
+                break;
+            }
+            Err(_) => {
+                tokio::select! {
+                    _ = stop_notify.notified() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                }
+            }
+        }
+    }
+    let mut server = match server {
+        Some(s) => s,
+        None => return,
     };
 
     loop {
@@ -783,15 +879,29 @@ async fn run_pipe_server(
             _ = stop_notify.notified() => break,
             accept_res = server.connect() => {
                 let connected = server;
-                match create_service_pipe_instance(false) {
-                    Ok(next) => server = next,
-                    Err(_) => break,
-                }
                 if accept_res.is_ok() {
                     let slot = Arc::clone(&sunshine_slot);
                     tokio::spawn(async move {
                         handle_pipe_client(connected, slot).await;
                     });
+                } else {
+                    drop(connected);
+                }
+                // Never exit the Windows Service on transient pipe creation errors:
+                // retry until a new listening instance is ready or SCM asks us to stop.
+                loop {
+                    match create_service_pipe_instance(false) {
+                        Ok(next) => {
+                            server = next;
+                            break;
+                        }
+                        Err(_) => {
+                            tokio::select! {
+                                _ = stop_notify.notified() => return,
+                                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -953,7 +1063,7 @@ fn invoke_send_sas_as_system() {
 
 fn perform_system_unlock(password: &str) -> Result<(), String> {
     invoke_send_sas_as_system();
-    std::thread::sleep(Duration::from_millis(350));
+    std::thread::sleep(Duration::from_millis(500));
 
     let dup_token = duplicate_system_token_for_console_session()?;
     let self_exe = std::env::current_exe().unwrap_or_else(|_| installed_service_exe());

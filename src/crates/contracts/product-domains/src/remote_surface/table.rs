@@ -676,7 +676,7 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("open_remote_workspace",                                      Routed,      Proxied,          HANDLED),
     op("open_workspace",                                             Routed,      Proxied,          HANDLED),
     op("paste_controller_files",                                     Routed,    ControllerLocal,  REFUSED),
-    op("paste_files",                                                Unsupported, Proxied,          HANDLED),
+    op("paste_files",                                                Routed,    Proxied,          HANDLED),
     op("plan_external_hook_import_command",                          Unsupported, Proxied,          HANDLED),
     op("plan_external_mcp_import_command",                           Unsupported, Proxied,          HANDLED),
     op("predownload_acp_client_adapter",                             Unaudited,   Proxied,          HANDLED),

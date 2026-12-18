@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "digest": "fnv1a64:a7e75bb76ecfedc1",
+  "digest": "fnv1a64:a954f4c71b18e541",
   "capabilities": {
     "ids": [
       "model_routing_v1",
@@ -5949,7 +5949,7 @@
     {
       "id": "paste_files",
       "surface": "tauri_command",
-      "remoteWorkspace": "RemoteUnsupported",
+      "remoteWorkspace": "RemoteRouted",
       "peer": {
         "kind": "proxied"
       },

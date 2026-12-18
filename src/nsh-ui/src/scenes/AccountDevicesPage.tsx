@@ -1089,7 +1089,7 @@ function AllowControlRow() {
  * stating clearly that the password is stored strictly encrypted on this device only.
  */
 function AllowUnlockRow() {
-  if (!controllerPort() && !remoteDesktopUnlockLoaded()) {
+  if (!controllerPort()) {
     void loadRemoteDesktopUnlockStatus();
   }
   const modalOpen = signal(false);
@@ -1102,6 +1102,8 @@ function AllowUnlockRow() {
   const unlockEnabled = () => remoteDesktopUnlockStatus()?.enabled === true;
   const hostPlatform = () => remoteDesktopUnlockStatus()?.platform || platform.os;
   const helperReady = () => remoteDesktopUnlockStatus()?.helperReady === true;
+  const needsServiceInstall = () =>
+    remoteDesktopUnlockLoaded() && unlockEnabled() && remoteControlEnabled() && !helperReady();
 
   const openModal = (isUpdate: boolean) => {
     updatingPassword.set(isUpdate);
@@ -1150,6 +1152,17 @@ function AllowUnlockRow() {
     })();
   };
 
+  const handleInstallService = () => {
+    void (async () => {
+      try {
+        await saveRemoteDesktopUnlock({ enabled: true });
+        pushToast(tr("devices.remoteUnlockServiceInstalledToast"), "success");
+      } catch (error) {
+        pushToast(formatRemoteDesktopError(error), "error");
+      }
+    })();
+  };
+
   const setupHint = () => {
     if (helperReady()) return "";
     if (hostPlatform() === "macos") return tr("devices.remoteUnlockMacosSetupHint");
@@ -1161,11 +1174,26 @@ function AllowUnlockRow() {
     <If when={!controllerPort() && connectorStatus()?.remoteControlAllowed !== undefined}>
       <ConfigRow
         label={tr("devices.remoteUnlockAllowed")}
-        description={tr("devices.remoteUnlockAllowedHint")}
+        description={
+          needsServiceInstall()
+            ? tr("devices.remoteUnlockServiceMissingHint")
+            : tr("devices.remoteUnlockAllowedHint")
+        }
         topDivider
         divider={false}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+          <If when={needsServiceInstall()}>
+            <Button
+              testID="remote-unlock-install-service"
+              label={tr("devices.remoteUnlockInstallService")}
+              variant="secondary"
+              size="sm"
+              loading={remoteDesktopUnlockSaving()}
+              disabled={remoteDesktopUnlockSaving()}
+              onPress={handleInstallService}
+            />
+          </If>
           <If when={unlockEnabled() && remoteControlEnabled()}>
             <Button
               testID="remote-unlock-change-password"

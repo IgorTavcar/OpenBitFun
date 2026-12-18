@@ -187,6 +187,16 @@ export function buildMoonlightThemeScript(
     `  background: ${p.canvas} !important;`,
     `  color: ${p.text} !important;`,
     `  text-shadow: none !important;`,
+    `  user-select: none !important;`,
+    `  -webkit-user-select: none !important;`,
+    `  overscroll-behavior: none !important;`,
+    `  touch-action: none !important;`,
+    `}`,
+    `#input, #root {`,
+    `  user-select: none !important;`,
+    `  -webkit-user-select: none !important;`,
+    `  overscroll-behavior: none !important;`,
+    `  touch-action: none !important;`,
     `}`,
     `body::before { background: ${p.canvas} !important; }`,
     `#sidebar-root, .sidebar-overlay, #sidebar-button {`,
@@ -300,6 +310,391 @@ export function buildMoonlightThemeScript(
     })(0);`
     : "";
 
+  const inputEnhancementBlock = `
+    (function installRemoteInputEnhancements(attempt) {
+      var app = window.app;
+      var stream = app && typeof app.getStream === "function" ? app.getStream() : null;
+      var input = stream && typeof stream.getInput === "function" ? stream.getInput() : null;
+      if (!app || !stream || !input) {
+        if (attempt < 80) {
+          window.setTimeout(function () { installRemoteInputEnhancements(attempt + 1); }, 50);
+        }
+        return;
+      }
+
+      function patchControlStream(ctrl) {
+        if (!ctrl || ctrl.__obfInputPatched) return;
+        ctrl.__obfInputPatched = true;
+        ctrl.__obfLastAbs = null;
+
+        if (typeof ctrl.trySendOn === "function") {
+          var origTrySendOn = ctrl.trySendOn.bind(ctrl);
+          ctrl.trySendOn = function (dc, packet) {
+            if (packet && (packet.tag === "MouseScroll" || packet.tag === "MouseHorizontalScroll")) {
+              if (ctrl.channel && ctrl.channel.readyState === "open") {
+                return origTrySendOn(ctrl.channel, packet);
+              }
+              if (typeof ctrl.sendRaw === "function") {
+                ctrl.sendRaw(packet);
+                return;
+              }
+            }
+            if (packet && packet.tag === "MouseMoveAbsolute" && packet.inner) {
+              if (!ctrl.__obfMouseMoveAbsCtor && typeof packet.constructor === "function") {
+                ctrl.__obfMouseMoveAbsCtor = packet.constructor;
+              }
+              var cur = packet.inner;
+              var prev = ctrl.__obfLastAbs;
+              if (
+                prev &&
+                prev.x === cur.x &&
+                prev.y === cur.y &&
+                prev.w === cur.referenceWidth &&
+                prev.h === cur.referenceHeight
+              ) {
+                return;
+              }
+              ctrl.__obfLastAbs = {
+                x: cur.x,
+                y: cur.y,
+                w: cur.referenceWidth,
+                h: cur.referenceHeight,
+              };
+            }
+            return origTrySendOn(dc, packet);
+          };
+        }
+
+        if (typeof ctrl.send === "function") {
+          var origCtrlSend = ctrl.send.bind(ctrl);
+          ctrl.send = function (ev) {
+            if (ev && (ev.tag === "MouseButton" || ev.tag === "MouseMoveRelative")) {
+              ctrl.__obfLastAbs = null;
+            }
+            return origCtrlSend(ev);
+          };
+        }
+      }
+
+      patchControlStream(input.controlStream);
+      if (input.__obfInputEnhanced) return;
+      input.__obfInputEnhanced = true;
+
+      if (typeof input.setControlStream === "function") {
+        var origSetControlStream = input.setControlStream.bind(input);
+        input.setControlStream = function (next) {
+          patchControlStream(next);
+          return origSetControlStream(next);
+        };
+      }
+
+      var isMacHost = /Mac|iPhone|iPad|iPod/i.test((navigator.platform || "") + " " + (navigator.userAgent || ""));
+      var lastWheelTs = 0;
+      input.onMouseWheel = function (e) {
+        var now = typeof performance !== "undefined" ? performance.now() : Date.now();
+        var dt = now - lastWheelTs;
+        lastWheelTs = now;
+        var rawX = Number(e.deltaX) || (typeof e.wheelDeltaX === "number" && e.wheelDeltaX !== 0 ? -e.wheelDeltaX / 3 : 0);
+        var rawY = Number(e.deltaY) || (typeof e.wheelDeltaY === "number" && e.wheelDeltaY !== 0 ? -e.wheelDeltaY / 3 : 0);
+        if (rawX === 0 && rawY === 0) return;
+        var mode = e.deltaMode || 0;
+        var singleAxis = (rawX === 0) !== (rawY === 0);
+
+        function scaleAxis(val) {
+          if (val === 0) return 0;
+          var scaled;
+          if (mode === 1) {
+            scaled = val * 40;
+            if (dt > 40 && singleAxis && Math.abs(scaled) < 120) {
+              scaled = (val > 0 ? 1 : -1) * 120;
+            }
+          } else if (mode === 2) {
+            scaled = val * 360;
+          } else if (isMacHost) {
+            var looksDiscreteWheel =
+              dt > 35 &&
+              singleAxis &&
+              Math.abs(val) >= 3 &&
+              Math.abs(val) <= 20 &&
+              Math.abs(val - Math.round(val)) < 0.001;
+            if (looksDiscreteWheel) {
+              scaled = (val > 0 ? 1 : -1) * Math.max(Math.round(Math.abs(val) * 12), 120);
+            } else {
+              scaled = val * 6;
+            }
+          } else {
+            scaled = val * 1.2;
+          }
+          if (scaled > 32760) return 32760;
+          if (scaled < -32760) return -32760;
+          return scaled;
+        }
+
+        var sx = scaleAxis(rawX);
+        var sy = -scaleAxis(rawY);
+        if (typeof input.sendAccumulatedScroll === "function") {
+          input.sendAccumulatedScroll(sx, sy);
+        }
+      };
+
+      var EXTRA_CODE_VK = {
+        F13: 0x7c, F14: 0x7d, F15: 0x7e, F16: 0x7f,
+        F17: 0x80, F18: 0x81, F19: 0x82, F20: 0x83,
+        F21: 0x84, F22: 0x85, F23: 0x86, F24: 0x87,
+        NumpadEqual: 0xbb,
+        NumpadComma: 0xbc,
+        IntlYen: 0xdc,
+        OSLeft: 0x5b,
+        OSRight: 0x5c,
+        Help: 0x2f,
+        Clear: 0x90,
+        VolumeMute: 0xad,
+        VolumeDown: 0xae,
+        VolumeUp: 0xaf,
+      };
+      var FALLBACK_KEY_VK = {
+        " ": 0x20,
+        Enter: 0x0d,
+        Backspace: 0x08,
+        Tab: 0x09,
+        Escape: 0x1b,
+        Delete: 0x2e,
+        ArrowLeft: 0x25,
+        ArrowUp: 0x26,
+        ArrowRight: 0x27,
+        ArrowDown: 0x28,
+        Home: 0x24,
+        End: 0x23,
+        PageUp: 0x21,
+        PageDown: 0x22,
+        Insert: 0x2d,
+        Shift: 0xa0,
+        Control: 0xa2,
+        Alt: 0xa4,
+        Meta: 0x5b,
+      };
+      var MODIFIER_CODES = {
+        ShiftLeft: 1, ShiftRight: 1,
+        ControlLeft: 1, ControlRight: 1,
+        AltLeft: 1, AltRight: 1,
+        MetaLeft: 1, MetaRight: 1,
+        OSLeft: 1, OSRight: 1,
+        CapsLock: 1, NumLock: 1, ScrollLock: 1,
+      };
+      function readMods(e) {
+        return {
+          shift: Boolean(e.shiftKey),
+          ctrl: Boolean(e.ctrlKey),
+          alt: Boolean(e.altKey),
+          meta: Boolean(e.metaKey),
+        };
+      }
+      function resolveExtraVk(e) {
+        if (e.code && Object.prototype.hasOwnProperty.call(EXTRA_CODE_VK, e.code)) {
+          return EXTRA_CODE_VK[e.code];
+        }
+        if ((!e.code || e.code === "Unidentified") && e.key && Object.prototype.hasOwnProperty.call(FALLBACK_KEY_VK, e.key)) {
+          return FALLBACK_KEY_VK[e.key];
+        }
+        return null;
+      }
+
+      var codeToVk = new Map();
+      var extraPressed = new Map();
+      var origOnKeyDown = input.onKeyDown.bind(input);
+      var origOnKeyUp = input.onKeyUp.bind(input);
+
+      input.onKeyDown = function (e) {
+        if (e.isComposing || e.keyCode === 229) return;
+        var mods = readMods(e);
+        var keyId = e.code || e.key || "";
+        var cfg = typeof input.getConfig === "function" ? input.getConfig() : null;
+        if (e.repeat && !MODIFIER_CODES[e.code] && (!cfg || cfg.mouseMode !== "relative")) {
+          var repeatVk = codeToVk.get(keyId);
+          if (repeatVk == null) repeatVk = extraPressed.get(keyId);
+          if (repeatVk != null && typeof input.sendKey === "function") {
+            input.sendKey(false, repeatVk, mods);
+            input.sendKey(true, repeatVk, mods);
+            return;
+          }
+        }
+
+        var before = input.pressedKeys ? new Set(input.pressedKeys) : null;
+        origOnKeyDown(e);
+        var matched = false;
+        if (before && input.pressedKeys) {
+          input.pressedKeys.forEach(function (vk) {
+            if (!before.has(vk)) {
+              codeToVk.set(keyId, vk);
+              matched = true;
+            }
+          });
+        }
+        if (!matched) {
+          var extraVk = resolveExtraVk(e);
+          if (extraVk != null && typeof input.sendKey === "function") {
+            if (!extraPressed.has(keyId) || e.repeat) {
+              if (e.repeat && !MODIFIER_CODES[e.code] && (!cfg || cfg.mouseMode !== "relative")) {
+                input.sendKey(false, extraVk, mods);
+              }
+              extraPressed.set(keyId, extraVk);
+              input.sendKey(true, extraVk, mods);
+            }
+          }
+        }
+      };
+
+      input.onKeyUp = function (e) {
+        if (e.isComposing || e.keyCode === 229) return;
+        var keyId = e.code || e.key || "";
+        codeToVk.delete(keyId);
+        origOnKeyUp(e);
+        var extraVk = extraPressed.get(keyId);
+        if (extraVk != null && typeof input.sendKey === "function") {
+          extraPressed.delete(keyId);
+          input.sendKey(false, extraVk, readMods(e));
+        }
+      };
+
+      var pressedButtons = new Set();
+      if (typeof input.sendMouseButton === "function") {
+        var origSendMouseButton = input.sendMouseButton.bind(input);
+        input.sendMouseButton = function (isDown, btn) {
+          if (isDown) {
+            pressedButtons.add(btn);
+          } else {
+            pressedButtons.delete(btn);
+          }
+          return origSendMouseButton(isDown, btn);
+        };
+      }
+
+      if (typeof input.onMouseDown === "function") {
+        var origOnMouseDown = input.onMouseDown.bind(input);
+        input.onMouseDown = function (e, rect) {
+          var cfg = typeof input.getConfig === "function" ? input.getConfig() : null;
+          if (
+            cfg &&
+            cfg.mouseMode === "follow" &&
+            rect &&
+            typeof input.sendMousePositionClientCoordinates === "function"
+          ) {
+            var ctrl = input.controlStream;
+            if (ctrl) ctrl.__obfLastAbs = null;
+            input.sendMousePositionClientCoordinates(e.clientX, e.clientY, rect);
+            if (
+              ctrl &&
+              ctrl.__obfMouseMoveAbsCtor &&
+              ctrl.mouseAbsolute &&
+              ctrl.mouseState &&
+              "x" in ctrl.mouseState &&
+              typeof ctrl.trySendOn === "function"
+            ) {
+              try {
+                ctrl.trySendOn(
+                  ctrl.mouseAbsolute,
+                  new ctrl.__obfMouseMoveAbsCtor({
+                    x: ctrl.mouseState.x,
+                    y: ctrl.mouseState.y,
+                    referenceWidth: ctrl.mouseState.referenceWidth,
+                    referenceHeight: ctrl.mouseState.referenceHeight,
+                    unused: 0,
+                  }),
+                );
+              } catch (_e) {}
+            }
+          }
+          return origOnMouseDown(e, rect);
+        };
+      }
+
+      function releaseAllMouseButtons() {
+        if (typeof input.sendMouseButton === "function" && pressedButtons.size > 0) {
+          var btns = Array.from(pressedButtons);
+          for (var i = 0; i < btns.length; i++) {
+            input.sendMouseButton(false, btns[i]);
+          }
+        }
+        pressedButtons.clear();
+      }
+      input.__obfReleaseMouseButtons = releaseAllMouseButtons;
+
+      function releaseAllExtraAndMouse() {
+        if (typeof input.sendKey === "function") {
+          extraPressed.forEach(function (vk) {
+            input.sendKey(false, vk, { shift: false, ctrl: false, alt: false, meta: false });
+          });
+        }
+        extraPressed.clear();
+        codeToVk.clear();
+        releaseAllMouseButtons();
+      }
+
+      if (typeof input.raiseAllKeys === "function") {
+        var origRaiseAllKeys = input.raiseAllKeys.bind(input);
+        input.raiseAllKeys = function () {
+          origRaiseAllKeys();
+          releaseAllExtraAndMouse();
+        };
+      }
+
+      if (!window.__obfDomInputBound) {
+        window.__obfDomInputBound = true;
+        window.addEventListener(
+          "keydown",
+          function (e) {
+            var isUnblocked =
+              e.code === "F11" || (e.ctrlKey && e.shiftKey && e.code === "KeyV");
+            if (!isUnblocked) return;
+            var curStream = window.app && typeof window.app.getStream === "function" ? window.app.getStream() : null;
+            var curInput = curStream && typeof curStream.getInput === "function" ? curStream.getInput() : null;
+            if (!curInput) return;
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            curInput.onKeyDown(e);
+          },
+          true,
+        );
+        window.addEventListener(
+          "compositionend",
+          function (e) {
+            var text = e && typeof e.data === "string" ? e.data : "";
+            if (!text) return;
+            var curStream = window.app && typeof window.app.getStream === "function" ? window.app.getStream() : null;
+            var curInput = curStream && typeof curStream.getInput === "function" ? curStream.getInput() : null;
+            if (curInput && typeof curInput.sendText === "function") {
+              curInput.sendText(text);
+            }
+          },
+          true,
+        );
+        window.addEventListener(
+          "mouseup",
+          function (e) {
+            if (e.buttons === 0) {
+              window.setTimeout(function () {
+                var curStream = window.app && typeof window.app.getStream === "function" ? window.app.getStream() : null;
+                var curInput = curStream && typeof curStream.getInput === "function" ? curStream.getInput() : null;
+                if (curInput && typeof curInput.__obfReleaseMouseButtons === "function") {
+                  curInput.__obfReleaseMouseButtons();
+                }
+              }, 0);
+            }
+          },
+          true,
+        );
+        ["auxclick", "dragstart", "selectstart", "gesturestart", "gesturechange", "gestureend"].forEach(function (evName) {
+          window.addEventListener(
+            evName,
+            function (e) {
+              e.preventDefault();
+            },
+            { capture: true, passive: false },
+          );
+        });
+      }
+    })(0);`;
+
   return `(function () {
     try {
       var rawSettings = window.localStorage && window.localStorage.getItem("mlSettings");
@@ -328,6 +723,7 @@ export function buildMoonlightThemeScript(
       document.addEventListener("DOMContentLoaded", applyStyle, { once: true });
     }
     ${syncBlock}
+    ${inputEnhancementBlock}
   })();`;
 }
 
@@ -529,12 +925,19 @@ export function RemoteDesktopSurface(props: {
     return false;
   });
 
+  const focusRemoteViewport = () => {
+    webViewRef?.injectJavaScript(
+      `(function(){try{window.focus();var i=document.getElementById("input");if(i)i.focus();}catch(_e){}})();`,
+    );
+  };
+
   const prevBridge = installRemoteDesktopWebViewBridge({
     reloadStream: prefs => {
       webViewRef?.injectJavaScript(buildStreamReloadScript(prefs));
     },
     setMouseMode: mode => {
       webViewRef?.injectJavaScript(buildMouseModeScript(mode));
+      focusRemoteViewport();
     },
     setTouchMode: mode => {
       webViewRef?.injectJavaScript(buildTouchModeScript(mode));
@@ -544,12 +947,14 @@ export function RemoteDesktopSurface(props: {
     },
     setShowStats: enabled => {
       webViewRef?.injectJavaScript(buildStatsToggleScript(enabled));
+      focusRemoteViewport();
     },
     lockMouse: () => {
       webViewRef?.injectJavaScript(buildLockMouseScript());
     },
     sendShortcut: shortcut => {
       webViewRef?.injectJavaScript(buildShortcutScript(shortcut));
+      focusRemoteViewport();
     },
   });
 

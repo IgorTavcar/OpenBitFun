@@ -6345,6 +6345,7 @@ fn command_paste_controller_files(host: &Arc<NativeHost>, args: Value) -> Dispat
 fn command_paste_files(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
     Box::pin(async move {
         let result = crate::paste_files(
+            HostHandle::new(Arc::clone(host)),
             arg(&args, "request", "paste_files")?,
         ).await;
         CommandResponse(result).finish()

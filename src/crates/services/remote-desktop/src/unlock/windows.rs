@@ -116,12 +116,6 @@ pub(super) async fn unlock_screen(username: &str, password: &str) -> Result<(), 
     if !is_screen_locked() {
         return Ok(());
     }
-    if !is_helper_ready() {
-        return Err(
-            "unlock_windows_setup_required: OpenBitFun system service is not running; re-enable Allow unlocking this device in Settings"
-                .to_string(),
-        );
-    }
 
     system_service::unlock_via_service(username, password).await?;
 
