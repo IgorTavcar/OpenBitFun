@@ -832,6 +832,8 @@ Use the remote project skill.
         };
         assert!(text.contains("# Session Whiteboard"));
         assert!(text.contains("pending_review"));
+        assert!(text.contains("%%{init") && text.contains("roughness"));
+        assert!(text.contains("topics") && text.contains("elements"));
         for name in openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS {
             assert_eq!(text.matches(&format!("- {name}: ")).count(), 1, "{name}");
         }
