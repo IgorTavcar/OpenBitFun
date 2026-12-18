@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 // Use skills module
 use super::skills::{get_skill_registry, render_loaded_skill_for_assistant};
 
+const VISUALIZE_KEY: &str = "user::openbitfun-system::visualize";
+
 /// Skill tool
 pub struct SkillTool;
 
@@ -107,11 +109,49 @@ impl SkillTool {
         Some(section)
     }
 
+    pub(crate) async fn visualize_entry(
+        mode: &str,
+    ) -> Option<openbitfun_agent_runtime::skill_agent_snapshot::SkillSnapshotEntry> {
+        use super::skills::mode_overrides::{
+            load_globally_disabled_user_skills, load_user_mode_skill_overrides,
+        };
+        use super::skills::policy::resolve_builtin_default_enabled;
+        if resolve_builtin_default_enabled("visualize", mode) != Some(true) {
+            return None;
+        }
+        let disabled = load_globally_disabled_user_skills()
+            .await
+            .unwrap_or_default();
+        let overrides = load_user_mode_skill_overrides(mode)
+            .await
+            .unwrap_or_default();
+        if disabled
+            .iter()
+            .chain(&overrides.disabled_skills)
+            .any(|s| s == VISUALIZE_KEY)
+        {
+            return None;
+        }
+        Some(Self::visualize_intro())
+    }
+
+    fn visualize_intro() -> openbitfun_agent_runtime::skill_agent_snapshot::SkillSnapshotEntry {
+        openbitfun_agent_runtime::skill_agent_snapshot::SkillSnapshotEntry {
+            name: "visualize".into(),
+            description: format!(
+                r#"Show charts, maps, diagrams, mockups and interactive explanations inline in the conversation. Load with Skill(command: "{VISUALIZE_KEY}")."#
+            ),
+            location: VISUALIZE_KEY.into(),
+        }
+    }
+
     /// Keep the built-in visual capability visible when the full skill catalog
     /// is deferred behind FindSkill. The model still loads the full SKILL.md
     /// only when it chooses the capability.
     pub(crate) fn core_capability_context_section() -> String {
-        "<available_skills>\n- visualize: show diagrams, charts, maps, architecture views, mockups, and interactive explanations inside the conversation; load it with Skill(command: \"visualize\")\n</available_skills>".to_string()
+        openbitfun_agent_runtime::skill_agent_snapshot::render_full_skill_listing_body(&[
+            Self::visualize_intro(),
+        ])
     }
 }
 
@@ -336,14 +376,14 @@ impl Tool for SkillTool {
         let file_delivery = context.custom_data
             .get(openbitfun_agent_runtime::remote_file_delivery::TOOL_CONTEXT_REMOTE_FILE_DELIVERY_KEY)
             .and_then(Value::as_bool) == Some(true);
-        if file_delivery && skill_data.key == "user::openbitfun-system::visualize" {
+        if file_delivery && skill_data.key == VISUALIZE_KEY {
             skill_data.content =
                 openbitfun_agent_runtime::remote_file_delivery::remote_file_delivery_reminder()
                     .to_owned();
         }
         if let Some(request) = user_request.filter(|_| delivery_brief) {
             if file_delivery {
-                if skill_data.key != "user::openbitfun-system::visualize" {
+                if skill_data.key != VISUALIZE_KEY {
                     skill_data.content.push_str("\n\n");
                     skill_data.content.push_str(openbitfun_agent_runtime::remote_file_delivery::remote_file_delivery_reminder());
                 }

@@ -1654,8 +1654,11 @@ impl ExecutionEngine {
             } else {
                 None
             };
-        let (skill_listing, agent_listing) =
-            skill_agent_listing_reminders(baseline_tool_sections.as_ref());
+        let (skill_listing, agent_listing) = skill_agent_listing_reminders(
+            baseline_tool_sections
+                .as_ref()
+                .or(Some(&current_tool_sections)),
+        );
 
         PrependedPromptReminders {
             deferred_tool_listing: deferred_tool_listing_reminder(
@@ -7121,6 +7124,109 @@ mod tests {
             previous = outgoing;
             history.push(Message::assistant("Done".into()).with_turn_id(turn.into()));
         }
+    }
+
+    async fn outgoing_visualize_prompt(mode: &str, ptc: bool) -> String {
+        use crate::agentic::skill_agent_snapshot::resolve_skill_agent_snapshot_for_turn;
+        use crate::agentic::tools::tool_context_runtime::build_tool_description_context;
+
+        let (temp, engine) = super::compression_tests::engine();
+        let mut context = prompt_test_context("core-skills", temp.path());
+        context.agent_type = mode.into();
+        context.turn_index = 0;
+        context.workspace = Some(WorkspaceBinding::new(Some("ws".into()), temp.path().into()));
+        if ptc {
+            context
+                .context
+                .insert("tool_presentation_mode".into(), "ptc".into());
+        }
+        let agent = crate::agentic::agents::get_agent_registry()
+            .get_agent(mode, None)
+            .unwrap();
+        let tc = build_tool_description_context(
+            agent.id(),
+            context.workspace.as_ref(),
+            context.workspace_services.as_ref(),
+            Some(&context.session_id),
+            None,
+            None,
+            None,
+            &context.context,
+            &context.runtime_tool_restrictions,
+        );
+        let resolution = resolve_skill_agent_snapshot_for_turn(agent.id(), true, &tc).await;
+        engine
+            .session_manager
+            .remember_turn_skill_agent_snapshot(&context.session_id, 0, resolution.snapshot)
+            .await;
+        let manifest = engine
+            .round_executor
+            .tool_manifest(&agent.default_tools(), agent.tool_exposure_overrides(), &tc)
+            .await;
+        let scaffold = engine
+            .resolve_turn_prompt_scaffold(super::TurnPromptScaffoldInput {
+                context: &context,
+                current_agent: agent.as_ref(),
+                model_name: "model",
+                supports_image_understanding: false,
+                tool_listing_sections: ExecutionEngine::build_tool_listing_sections(&manifest, &tc)
+                    .await,
+                runtime_context_needs: runtime_context_needs_for_manifest(&manifest),
+                stage: "test",
+            })
+            .await
+            .unwrap();
+        let mut history = vec![];
+        ExecutionEngine::apply_turn_prompt_scaffold_to_messages(&mut history, &scaffold);
+        history.push(Message::user("Hello".into()).with_turn_id(context.dialog_turn_id.clone()));
+        let outgoing = ExecutionEngine::build_ai_messages_for_send(
+            &history,
+            "openai",
+            None,
+            None,
+            &context.dialog_turn_id,
+            false,
+            &scaffold.prepended_prompt_reminders.ordered_reminders(),
+        )
+        .await
+        .unwrap();
+        outgoing
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn visualize_intro_reaches_model_messages_once() {
+        for mode in ["Standard", "Creative", "Claw", "Ultimate"] {
+            let text = outgoing_visualize_prompt(mode, false).await;
+            assert_eq!(
+                text.matches("user::openbitfun-system::visualize").count(),
+                1,
+                "{mode}"
+            );
+            assert!(!text.contains("# Visual answers in FlowChat"));
+        }
+        for mode in ["DeepResearch", "PaperWriting", "Minimal"] {
+            assert!(
+                !outgoing_visualize_prompt(mode, false)
+                    .await
+                    .contains("user::openbitfun-system::visualize"),
+                "{mode}"
+            );
+        }
+    }
+
+    #[cfg(feature = "ptc-runtime")]
+    #[tokio::test]
+    async fn visualize_intro_reaches_code_mode_once() {
+        let text = outgoing_visualize_prompt("Standard", true).await;
+        assert!(text.contains("# Tool Calling Guide (Code Mode)"));
+        assert_eq!(
+            text.matches("user::openbitfun-system::visualize").count(),
+            1
+        );
     }
 
     #[tokio::test]
