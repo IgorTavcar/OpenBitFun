@@ -169,9 +169,6 @@ describe("Remote Desktop UI integration", () => {
       formatRemoteDesktopError(new Error("moonlight_web_not_installed: missing")),
     ).not.toContain("moonlight_web_not_installed");
     expect(
-      formatRemoteDesktopError(new Error("remote_desktop_upgrade_required: old")),
-    ).not.toContain("remote_desktop_upgrade_required");
-    expect(
       formatRemoteDesktopError(new Error("macos_screen_recording_permission_required")),
     ).not.toContain("macos_screen_recording_permission_required");
   });
@@ -259,16 +256,16 @@ describe("Remote Desktop UI integration", () => {
     expect(app.layout("id:remote-desktop-controls-menu")).not.toBeNull();
   });
 
-  test("rewrites stream resolution, FPS, bitrate, and language with 1080p/30fps/4Mbps defaults", () => {
+  test("rewrites stream resolution, FPS, bitrate, and language with 1080p/15fps/4Mbps defaults", () => {
     expect(remoteDesktopResolution()).toBe("1080p");
-    expect(remoteDesktopFps()).toBe(30);
+    expect(remoteDesktopFps()).toBe(15);
     expect(remoteDesktopBitrateKbps()).toBe(4000);
 
     const base =
       "http://127.0.0.1:51234/api/session-login?token=abc&redirect=%2Fstream.html%3FhostId%3D7%26appId%3D9%26bitrate%3D15000%26fps%3D60";
     const rewritten = applyStreamPreferencesToViewerUrl(base, {
       resolution: "1440p",
-      fps: 30,
+      fps: 15,
       bitrateKbps: 4000,
       language: "zh-CN",
     });
@@ -279,7 +276,7 @@ describe("Remote Desktop UI integration", () => {
     expect(inner.searchParams.get("hostId")).toBe("7");
     expect(inner.searchParams.get("appId")).toBe("9");
     expect(inner.searchParams.get("videoSize")).toBe("1440p");
-    expect(inner.searchParams.get("fps")).toBe("30");
+    expect(inner.searchParams.get("fps")).toBe("15");
     expect(inner.searchParams.get("bitrate")).toBe("4000");
     expect(inner.searchParams.get("language")).toBe("zh-CN");
 
@@ -353,7 +350,7 @@ describe("Remote Desktop UI integration", () => {
 
       // Reset preferences cleanly for other tests.
       setRemoteDesktopResolution("1080p");
-      setRemoteDesktopFps(30);
+      setRemoteDesktopFps(15);
       setRemoteDesktopBitrateKbps(4000);
       setRemoteDesktopMouseMode("follow");
       toggleRemoteDesktopStats();
@@ -598,16 +595,25 @@ describe("Remote Desktop UI integration", () => {
     expect(installErr).not.toContain("unlock_windows_install_failed");
   });
 
-  test("syncs UTF-8 clipboard bidirectionally between controller and controlled host without echo loops", async () => {
-    let localClipboard = "来自控制端的中文内容";
-    let hostClipboard = "";
+  test("syncs UTF-8 text and PNG images bidirectionally on mobile and forwards desktop clipboard toggle", async () => {
+    let localText = "来自控制端的中文内容";
+    let localImage: string | null = null;
+    let hostText: string | null = null;
+    let hostImage: string | null = null;
     let hostSeq = 0;
-    const setCalls: string[] = [];
+    const setCalls: Array<{ text?: string | null; imagePngBase64?: string | null }> = [];
+    const syncToggleCalls: boolean[] = [];
 
     const prevClipboard = installRemoteDesktopClipboardAdapter({
-      readText: async () => localClipboard,
+      readText: async () => localText,
       writeText: async text => {
-        localClipboard = text;
+        localText = text;
+        localImage = null;
+      },
+      readImagePngBase64: async () => localImage,
+      writeImagePngBase64: async b64 => {
+        localText = "";
+        localImage = b64;
       },
     });
 
@@ -620,10 +626,24 @@ describe("Remote Desktop UI integration", () => {
         return { version: "2.0.0", platform: "macos", dataDir: "/tmp" };
       },
       async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+        if (command === "remote_desktop_open") {
+          return {
+            sessionId: "rd-clip",
+            transportMode: "sunshine_moonlight",
+            sunshineBasePort: 47989,
+            hostViewerPort: 47991,
+            hostViewerPath: "/api/session-login?token=t&redirect=%2Fstream.html%3FhostId%3D0%26appId%3D1",
+            routeTier: "direct_lan",
+            codec: "hevc",
+            chroma444: false,
+            displays: [],
+            capabilities: { supportsHostViewer: true },
+          } as T;
+        }
         if (command === "remote_desktop_local_viewer_open") {
           return {
             viewerId: "rdv-clip",
-            sessionId: "rd-clip",
+            sessionId: "rd-clip-desktop",
             viewerUrl:
               "http://127.0.0.1:49999/api/session-login?token=t&redirect=%2Fstream.html%3FhostId%3D0%26appId%3D1",
             transportMode: "sunshine_moonlight",
@@ -631,14 +651,26 @@ describe("Remote Desktop UI integration", () => {
             codec: "hevc",
             chroma444: false,
             displays: [],
+            clipboardChannelConnected: true,
           } as T;
         }
         if (command === "remote_desktop_control") {
-          const ctrl = (args?.request as { control?: { action?: string; text?: string; sinceSeq?: number } })?.control;
+          const ctrl = (
+            args?.request as {
+              control?: {
+                action?: string;
+                text?: string | null;
+                imagePngBase64?: string | null;
+                sinceSeq?: number;
+                enabled?: boolean;
+              };
+            }
+          )?.control;
           if (ctrl?.action === "set_clipboard") {
-            hostClipboard = ctrl.text ?? "";
+            hostText = ctrl.text ?? null;
+            hostImage = ctrl.imagePngBase64 ?? null;
             hostSeq += 1;
-            setCalls.push(hostClipboard);
+            setCalls.push({ text: hostText, imagePngBase64: hostImage });
             return { ok: true, clipboardSeq: hostSeq, clipboardChanged: false } as T;
           }
           if (ctrl?.action === "get_clipboard") {
@@ -647,8 +679,13 @@ describe("Remote Desktop UI integration", () => {
               ok: true,
               clipboardSeq: hostSeq,
               clipboardChanged: changed,
-              clipboardText: changed ? hostClipboard : null,
+              clipboardText: changed ? hostText : null,
+              clipboardImagePngBase64: changed ? hostImage : null,
             } as T;
+          }
+          if (ctrl?.action === "set_clipboard_sync") {
+            syncToggleCalls.push(Boolean(ctrl.enabled));
+            return { ok: true } as T;
           }
         }
         return { closed: true } as T;
@@ -658,33 +695,71 @@ describe("Remote Desktop UI integration", () => {
       },
     };
 
-    installControllerPort(null);
+    const mobilePort: ControllerPort = {
+      kind: "native",
+      remoteDesktopTunnel: {
+        open: async () => ({ tunnelId: 88, localPort: 54322 }),
+        close: async () => undefined,
+      },
+      restore: async () => null,
+      requestCode: async () => ({ challengeId: "", email: "", codeLength: 8, retryAfterSeconds: 0, expiresAt: null }),
+      verifyCode: async () => ({ accountId: "a", identity: null, deviceId: "phone-1" }),
+      signOut: async () => undefined,
+      listDevices: async () => [],
+      connect: async () => {
+        throw new Error("unused");
+      },
+    };
+
     installBackendConnection(fakeConn);
+    installControllerPort(mobilePort);
     if (!remoteDesktopClipboardSync()) toggleRemoteDesktopClipboardSync();
 
     try {
-      // 1. Controller copies text before connecting -> pushed to host on connect.
+      // 1. Mobile controller copies text before connecting -> pushed to host on connect.
       await openRemoteDesktop("dev-remote-1", "HP-PC");
       await new Promise(resolve => setTimeout(resolve, 25));
-      expect(hostClipboard).toBe("来自控制端的中文内容");
+      expect(hostText).toBe("来自控制端的中文内容");
 
-      // 2. Host copies new text -> pulled into controller's local clipboard.
-      hostClipboard = "copied-on-remote-host-你好";
+      // 2. Host copies new text -> pulled into mobile controller's clipboard.
+      hostText = "copied-on-remote-host-你好";
+      hostImage = null;
       hostSeq += 1;
       await syncRemoteDesktopClipboardOnce("dev-remote-1", "rd-clip");
-      expect(localClipboard).toBe("copied-on-remote-host-你好");
+      expect(localText).toBe("copied-on-remote-host-你好");
 
-      // 3. Subsequent tick must NOT echo the remote text back as a controller set_clipboard.
+      // 3. Subsequent tick must NOT echo remote text back.
       const countBefore = setCalls.length;
       await syncRemoteDesktopClipboardOnce("dev-remote-1", "rd-clip");
       expect(setCalls.length).toBe(countBefore);
 
-      // 4. Controller copies new text -> pushed cleanly to host.
-      localClipboard = "controller-second-copy";
+      // 4. Host copies a PNG image -> pulled into mobile controller's image clipboard.
+      hostText = null;
+      hostImage = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+      hostSeq += 1;
       await syncRemoteDesktopClipboardOnce("dev-remote-1", "rd-clip");
-      expect(hostClipboard).toBe("controller-second-copy");
+      expect(localImage).toBe("iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB");
+
+      // 5. Mobile controller copies a new PNG image -> pushed cleanly to host.
+      localText = "";
+      localImage = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAAC";
+      await syncRemoteDesktopClipboardOnce("dev-remote-1", "rd-clip");
+      expect(hostImage).toBe("iVBORw0KGgoAAAANSUhEUgAAAAIAAAAC");
+      await closeRemoteDesktop();
+
+      // 6. Desktop controller delegates text/image/file sync to Rust Link channel & forwards toggle.
+      installControllerPort(null);
+      const beforeDesktopSetCalls = setCalls.length;
+      await openRemoteDesktop("dev-remote-1", "HP-PC");
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect(setCalls.length).toBe(beforeDesktopSetCalls);
+      toggleRemoteDesktopClipboardSync();
+      expect(syncToggleCalls).toEqual([false]);
+      toggleRemoteDesktopClipboardSync();
+      expect(syncToggleCalls).toEqual([false, true]);
     } finally {
       await closeRemoteDesktop();
+      installControllerPort(null);
       installRemoteDesktopClipboardAdapter(prevClipboard);
     }
   });

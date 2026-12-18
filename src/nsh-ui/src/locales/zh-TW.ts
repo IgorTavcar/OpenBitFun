@@ -4689,7 +4689,6 @@ export const zhTWMessages: Record<MessageKey, string> = {
   "remoteDesktop.error.controlDisabled": "目標裝置已關閉「允許其他裝置控制本機」，請先在目標裝置的設定中開啟。",
   "remoteDesktop.error.sunshineNotInstalled": "目標裝置尚未安裝 Sunshine 遠端桌面元件，請先在目標裝置執行 `pnpm run remote-desktop:install`（或 `pnpm install`）。",
   "remoteDesktop.error.moonlightNotInstalled": "本機尚未安裝 Moonlight-Web 檢視端元件，請先執行 `pnpm run remote-desktop:install`（或 `pnpm install`）。",
-  "remoteDesktop.error.upgradeRequired": "目標裝置的 OpenBitFun 版本較舊，暫不支援 Sunshine + Moonlight 遠端桌面，請更新目標裝置。",
   "remoteDesktop.error.desktopControllerRequired": "遠端桌面需使用 OpenBitFun 桌面端或手機端 App（iOS / Android / HarmonyOS）。",
   "remoteDesktop.error.unlockPasswordRequired": "請輸入本機登入密碼。",
   "remoteDesktop.error.unlockInvalidPassword": "本機登入密碼不正確，請重新輸入。",

@@ -4690,7 +4690,6 @@ export const enUSMessages = {
   "remoteDesktop.error.controlDisabled": "The target device has 'Allow other devices to control this device' turned off. Enable it in Settings on that device first.",
   "remoteDesktop.error.sunshineNotInstalled": "Sunshine is not installed on the target device. Run `pnpm run remote-desktop:install` (or `pnpm install`) on that device first.",
   "remoteDesktop.error.moonlightNotInstalled": "Moonlight-Web is not installed on this device. Run `pnpm run remote-desktop:install` (or `pnpm install`) first.",
-  "remoteDesktop.error.upgradeRequired": "The target device is running an older OpenBitFun build that does not support Sunshine + Moonlight streaming. Update OpenBitFun on that device.",
   "remoteDesktop.error.desktopControllerRequired": "Remote desktop viewing requires the OpenBitFun Desktop or Mobile app (iOS, Android, HarmonyOS).",
   "remoteDesktop.error.unlockPasswordRequired": "Please enter this device's login password.",
   "remoteDesktop.error.unlockInvalidPassword": "The device login password is incorrect. Please try again.",

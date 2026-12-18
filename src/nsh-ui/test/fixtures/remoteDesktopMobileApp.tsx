@@ -4,7 +4,7 @@ import { mount, View } from "nsh";
 import type { BackendConnection } from "../../src/backendConnection";
 import { installBackendConnection } from "../../src/bridge";
 import { installControllerPort, type ControllerPort } from "../../src/controller/controllerPort";
-import { openRemoteDesktop } from "../../src/remoteDesktopStore";
+import { installRemoteDesktopClipboardAdapter, openRemoteDesktop } from "../../src/remoteDesktopStore";
 import { compactLayout, layout } from "../../src/theme";
 import { RemoteDesktopOverlay } from "../../src/ui/RemoteDesktopOverlay";
 
@@ -63,6 +63,12 @@ const mobilePort: ControllerPort = {
 
 installBackendConnection(fakeConn);
 installControllerPort(mobilePort);
+installRemoteDesktopClipboardAdapter({
+  readText: async () => "",
+  writeText: async () => undefined,
+  readImagePngBase64: async () => null,
+  writeImagePngBase64: async () => undefined,
+});
 
 function RemoteDesktopMobileHarness() {
   void openRemoteDesktop("0123456789abcdef0123456789abcdef", "Studio Mac");

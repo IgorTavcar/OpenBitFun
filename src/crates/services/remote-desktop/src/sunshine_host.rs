@@ -32,6 +32,7 @@ use tokio::process::Child;
 
 use crate::binaries::{find_moonlight_web_binary, find_sunshine_binary, runtime_state_dir};
 use crate::clipboard::HostClipboardManager;
+use crate::clipboard_channel::HostClipboardServer;
 use crate::moonlight_viewer::MoonlightViewerManager;
 use crate::ports::{is_local_slot_free, route_tier_from_mesh, SunshinePorts, SUNSHINE_BASE_SLOTS};
 use crate::system_service;
@@ -54,9 +55,11 @@ struct ManagedSunshine {
     ports: SunshinePorts,
     user: String,
     pass: String,
+    clipboard_token: String,
     child: Option<Child>,
     managed_by_system_service: bool,
     tunnel: Option<HostSunshineTunnel>,
+    clipboard_server: Option<HostClipboardServer>,
     host_viewer_tunnel: Option<HostViewerTcpTunnel>,
     _state_dir: PathBuf,
 }
@@ -67,6 +70,9 @@ impl ManagedSunshine {
     async fn shutdown(mut self) {
         if let Some(t) = self.host_viewer_tunnel.take() {
             t.shutdown().await;
+        }
+        if let Some(c) = self.clipboard_server.take() {
+            c.shutdown().await;
         }
         if let Some(t) = self.tunnel.take() {
             t.shutdown().await;
@@ -84,6 +90,7 @@ impl ManagedSunshine {
 impl Drop for ManagedSunshine {
     fn drop(&mut self) {
         self.host_viewer_tunnel.take();
+        self.clipboard_server.take();
         self.tunnel.take();
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
@@ -260,8 +267,8 @@ impl RemoteDesktopHostManager {
 
         let link = link_provider.and_then(|lp| lp.link());
 
-        // Ensure Sunshine sidecar + Link tunnel are running.
-        let ports = {
+        // Ensure Sunshine sidecar + Link tunnel + full-duplex clipboard/file channel are running.
+        let (ports, clipboard_token) = {
             let mut guard = self.sunshine.lock().await;
             let need_spawn = match guard.as_mut() {
                 Some(running) => {
@@ -291,8 +298,8 @@ impl RemoteDesktopHostManager {
                     let Ok(ports) = SunshinePorts::from_base(base) else {
                         continue;
                     };
-                    // Bind Link tunnel first so an `address in use` Link slot fails fast
-                    // (without spawning Sunshine) and cleanly falls back to the next slot.
+                    // Bind Link tunnel + clipboard channel first so an `address in use` Link slot
+                    // fails fast (without spawning Sunshine) and cleanly falls back to the next slot.
                     let tunnel = match link.clone() {
                         Some(l) => match HostSunshineTunnel::start(l, ports).await {
                             Ok(t) => Some(t),
@@ -307,16 +314,57 @@ impl RemoteDesktopHostManager {
                         },
                         None => None,
                     };
+                    let clip_token = random_hex(16);
+                    let clipboard_server = match link.clone() {
+                        Some(l) => match HostClipboardServer::start(
+                            l,
+                            ports.clipboard_tcp,
+                            clip_token.clone(),
+                            self.clipboard.os_clipboard(),
+                            request.config.enable_clipboard,
+                        )
+                        .await
+                        {
+                            Ok(srv) => Some(srv),
+                            Err(err) if err.to_ascii_lowercase().contains("address in use") => {
+                                if let Some(t) = tunnel {
+                                    t.shutdown().await;
+                                }
+                                log::warn!(
+                                    "Link clipboard port {} is busy ({err}); trying next Sunshine slot",
+                                    ports.clipboard_tcp
+                                );
+                                last_err = err;
+                                continue;
+                            }
+                            Err(err) => {
+                                if let Some(t) = tunnel {
+                                    t.shutdown().await;
+                                }
+                                return Err(err);
+                            }
+                        },
+                        None => None,
+                    };
                     match self
-                        .spawn_sunshine(&sunshine_bin.executable, &sunshine_bin.work_dir, ports)
+                        .spawn_sunshine(
+                            &sunshine_bin.executable,
+                            &sunshine_bin.work_dir,
+                            ports,
+                            clip_token,
+                        )
                         .await
                     {
                         Ok(mut s) => {
                             s.tunnel = tunnel;
+                            s.clipboard_server = clipboard_server;
                             spawned = Some(s);
                             break;
                         }
                         Err(err) => {
+                            if let Some(c) = clipboard_server {
+                                c.shutdown().await;
+                            }
                             if let Some(t) = tunnel {
                                 t.shutdown().await;
                             }
@@ -332,10 +380,26 @@ impl RemoteDesktopHostManager {
                             Some(HostSunshineTunnel::start(link, running.ports).await?);
                     }
                 }
+                if running.clipboard_server.is_none() {
+                    if let Some(link) = link.clone() {
+                        running.clipboard_server = Some(
+                            HostClipboardServer::start(
+                                link,
+                                running.ports.clipboard_tcp,
+                                running.clipboard_token.clone(),
+                                self.clipboard.os_clipboard(),
+                                request.config.enable_clipboard,
+                            )
+                            .await?,
+                        );
+                    }
+                } else if let Some(srv) = running.clipboard_server.as_ref() {
+                    srv.set_enabled(request.config.enable_clipboard);
+                }
             }
             guard
                 .as_ref()
-                .map(|s| s.ports)
+                .map(|s| (s.ports, s.clipboard_token.clone()))
                 .ok_or_else(|| "Sunshine sidecar failed to stay running".to_string())?
         };
 
@@ -413,12 +477,20 @@ impl RemoteDesktopHostManager {
         self.emit_indicator(remote_control_allowed);
 
         let caps = self.capabilities(remote_control_allowed, false);
+        let has_clipboard_channel = self
+            .sunshine
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|s| s.clipboard_server.is_some());
         Ok(RemoteDesktopOpenResponse {
             session_id,
             transport_mode: RemoteDesktopTransportMode::SunshineMoonlight,
             sunshine_base_port: Some(ports.base),
             host_viewer_port,
             host_viewer_path,
+            clipboard_port: has_clipboard_channel.then_some(ports.clipboard_tcp),
+            clipboard_token: has_clipboard_channel.then_some(clipboard_token),
             unlocked_automatically,
             codec: request.config.codec,
             chroma_444: request.config.chroma_444,
@@ -434,6 +506,7 @@ impl RemoteDesktopHostManager {
         executable: &PathBuf,
         work_dir: &PathBuf,
         ports: SunshinePorts,
+        clipboard_token: String,
     ) -> Result<ManagedSunshine, String> {
         let state_dir = runtime_state_dir("sunshine");
         let creds_dir = state_dir.join("credentials");
@@ -600,9 +673,11 @@ impl RemoteDesktopHostManager {
             ports,
             user,
             pass,
+            clipboard_token,
             child,
             managed_by_system_service,
             tunnel: None,
+            clipboard_server: None,
             host_viewer_tunnel: None,
             _state_dir: state_dir,
         })
@@ -667,6 +742,7 @@ impl RemoteDesktopHostManager {
                     Ok(poll) => Ok(RemoteDesktopControlResponse {
                         ok: true,
                         clipboard_text: poll.text,
+                        clipboard_image_png_base64: poll.image_png_base64,
                         clipboard_seq: Some(poll.seq),
                         clipboard_changed: poll.changed,
                         ..Default::default()
@@ -682,12 +758,29 @@ impl RemoteDesktopHostManager {
                     }
                 }
             }
-            RemoteDesktopControlAction::SetClipboard { text } => {
-                let seq = self.clipboard.write_from_controller(text).await?;
+            RemoteDesktopControlAction::SetClipboard {
+                text,
+                image_png_base64,
+            } => {
+                let seq = self
+                    .clipboard
+                    .write_from_controller(text, image_png_base64)
+                    .await?;
                 Ok(RemoteDesktopControlResponse {
                     ok: true,
                     clipboard_seq: Some(seq),
                     clipboard_changed: false,
+                    ..Default::default()
+                })
+            }
+            RemoteDesktopControlAction::SetClipboardSync { enabled } => {
+                if let Some(running) = self.sunshine.lock().await.as_ref() {
+                    if let Some(srv) = running.clipboard_server.as_ref() {
+                        srv.set_enabled(enabled);
+                    }
+                }
+                Ok(RemoteDesktopControlResponse {
+                    ok: true,
                     ..Default::default()
                 })
             }

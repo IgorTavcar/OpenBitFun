@@ -197,12 +197,16 @@ pub async fn remote_desktop_local_viewer_open(
     let opened: RemoteDesktopOpenResponse = serde_json::from_value(fleet_resp)
         .map_err(|e| format!("invalid remote_desktop_open response: {e}"))?;
 
-    let sunshine_base_port = opened.sunshine_base_port.ok_or_else(|| {
-        "remote_desktop_upgrade_required: target device is running an older build without Sunshine support"
-            .to_string()
-    })?;
+    let sunshine_base_port = opened
+        .sunshine_base_port
+        .ok_or_else(|| "target host did not return a Sunshine base port".to_string())?;
 
     let tunnel_link = if same_host { None } else { link };
+    let clipboard_endpoint = if same_host {
+        None
+    } else {
+        opened.clipboard_port.zip(opened.clipboard_token)
+    };
     let session_id = opened.session_id.clone();
     let target_for_pin = target_id.clone();
     let session_for_pin = session_id.clone();
@@ -214,6 +218,7 @@ pub async fn remote_desktop_local_viewer_open(
             session_id.clone(),
             target_id.clone(),
             sunshine_base_port,
+            clipboard_endpoint,
             &config,
             move |pin| async move {
                 let ctrl_req = RemoteDesktopControlRequest {
@@ -235,8 +240,8 @@ pub async fn remote_desktop_local_viewer_open(
         )
         .await;
 
-    let (viewer_id, viewer_url) = match open_result {
-        Ok(pair) => pair,
+    let (viewer_id, viewer_url, clipboard_channel_connected) = match open_result {
+        Ok(triple) => triple,
         Err(err) => {
             // Clean up host session on viewer setup failure so Sunshine does not stay orphaned.
             let _ = crate::fleet::fleet_api::fleet_call_typed(FleetCallRequest {
@@ -266,6 +271,7 @@ pub async fn remote_desktop_local_viewer_open(
         displays: opened.displays,
         unlocked_automatically: opened.unlocked_automatically,
         allow_unlock_device: opened.capabilities.allow_unlock_device,
+        clipboard_channel_connected,
     })
 }
 

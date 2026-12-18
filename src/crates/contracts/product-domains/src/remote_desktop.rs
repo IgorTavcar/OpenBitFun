@@ -1,8 +1,5 @@
 //! Stable contracts for multi-device Remote Desktop over OpenBitFun Link
-//! (managed Sunshine host + Moonlight-Web viewer sidecars).
-//!
-//! All shapes deserialize tolerantly (`#[serde(default)]`) so mixed 2.0 builds
-//! interoperate cleanly across upgrades.
+//! (managed Sunshine host + Moonlight-Web viewer sidecars + full-duplex clipboard/file channel).
 
 use serde::{Deserialize, Serialize};
 
@@ -142,7 +139,7 @@ impl Default for RemoteDesktopSessionConfig {
             display_id: None,
             max_width: 1920,
             max_height: 1080,
-            target_fps: 30,
+            target_fps: 15,
             bitrate_kbps: default_bitrate_kbps(),
             codec: RemoteDesktopCodec::Hevc,
             chroma_444: false,
@@ -174,7 +171,7 @@ pub struct RemoteDesktopOpenRequest {
 }
 
 /// Response from `remote_desktop_open`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RemoteDesktopOpenResponse {
     pub session_id: String,
@@ -186,6 +183,11 @@ pub struct RemoteDesktopOpenResponse {
     /// Authenticated path (`/api/session-login?token=...&redirect=...`) to open on the
     /// controller's local TCP tunnel mapped to `host_viewer_port`.
     pub host_viewer_path: Option<String>,
+    /// EasyTier virtual TCP port serving the full-duplex bidirectional clipboard & file transfer
+    /// channel (text, PNG images, and arbitrarily large files/folders).
+    pub clipboard_port: Option<u16>,
+    /// Per-session secret authenticating the controller on `clipboard_port`.
+    pub clipboard_token: Option<String>,
     /// `true` when the host was locked and unlocked automatically during session setup.
     pub unlocked_automatically: bool,
     /// Effective negotiated codec & display info.
@@ -195,6 +197,22 @@ pub struct RemoteDesktopOpenResponse {
     pub displays: Vec<RemoteDesktopDisplayInfo>,
     pub route_tier: RemoteDesktopRouteTier,
     pub capabilities: RemoteDesktopCapabilities,
+}
+
+impl std::fmt::Debug for RemoteDesktopOpenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteDesktopOpenResponse")
+            .field("session_id", &self.session_id)
+            .field("transport_mode", &self.transport_mode)
+            .field("sunshine_base_port", &self.sunshine_base_port)
+            .field("host_viewer_port", &self.host_viewer_port)
+            .field("clipboard_port", &self.clipboard_port)
+            .field("has_clipboard_token", &self.clipboard_token.is_some())
+            .field("unlocked_automatically", &self.unlocked_automatically)
+            .field("codec", &self.codec)
+            .field("route_tier", &self.route_tier)
+            .finish()
+    }
 }
 
 /// Control action sent to an active host session (`remote_desktop_control`).
@@ -212,13 +230,22 @@ pub enum RemoteDesktopControlAction {
     /// Unlocks the controlled host using its locally stored device password (only when the
     /// host has opted in to "Allow unlocking this device").
     Unlock,
-    /// Reads the controlled host's OS clipboard text if its change sequence is newer than `since_seq`.
+    /// Reads the controlled host's OS clipboard (text or PNG image) if its sequence is newer than
+    /// `since_seq` (used by mobile controllers; desktop controllers stream text, images, and files
+    /// over `clipboard_port`).
     GetClipboard {
         #[serde(default, rename = "sinceSeq")]
         since_seq: u64,
     },
-    /// Writes UTF-8 text from the controller onto the controlled host's OS clipboard.
-    SetClipboard { text: String },
+    /// Writes UTF-8 text or a PNG image from a mobile controller onto the controlled host's OS clipboard.
+    SetClipboard {
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default, rename = "imagePngBase64")]
+        image_png_base64: Option<String>,
+    },
+    /// Enables or pauses bidirectional clipboard & file synchronization for this session.
+    SetClipboardSync { enabled: bool },
 }
 
 /// Request for `remote_desktop_control`.
@@ -239,6 +266,7 @@ pub struct RemoteDesktopControlResponse {
     pub stats: Option<RemoteDesktopStats>,
     pub notice: Option<String>,
     pub clipboard_text: Option<String>,
+    pub clipboard_image_png_base64: Option<String>,
     pub clipboard_seq: Option<u64>,
     pub clipboard_changed: bool,
 }
@@ -331,6 +359,8 @@ pub struct RemoteDesktopLocalViewerOpenResponse {
     pub unlocked_automatically: bool,
     /// `true` when the controlled host allows remote unlocking during this session.
     pub allow_unlock_device: bool,
+    /// `true` when the native Rust Link clipboard & file channel is active for this viewer.
+    pub clipboard_channel_connected: bool,
 }
 
 /// Response from `remote_desktop_unlock_status` (`ControllerLocal`).
@@ -401,11 +431,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn open_request_deserializes_tolerantly_with_defaults() {
+    fn open_request_defaults_to_hevc_1080p_15fps_4mbps() {
         let parsed: RemoteDesktopOpenRequest = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed.config.max_width, 1920);
         assert_eq!(parsed.config.max_height, 1080);
-        assert_eq!(parsed.config.target_fps, 30);
+        assert_eq!(parsed.config.target_fps, 15);
         assert_eq!(parsed.config.bitrate_kbps, 4000);
         assert_eq!(parsed.config.codec, RemoteDesktopCodec::Hevc);
         assert_eq!(
@@ -413,13 +443,6 @@ mod tests {
             RemoteDesktopTransportMode::SunshineMoonlight
         );
         assert!(parsed.config.enable_clipboard);
-
-        // Legacy 2.0 payloads without bitrateKbps still deserialize cleanly with default 4000 kbps.
-        let legacy: RemoteDesktopSessionConfig =
-            serde_json::from_str(r#"{"targetFps":60,"codec":"h264"}"#).unwrap();
-        assert_eq!(legacy.target_fps, 60);
-        assert_eq!(legacy.bitrate_kbps, 4000);
-        assert_eq!(legacy.codec, RemoteDesktopCodec::H264);
     }
 
     #[test]
@@ -463,23 +486,26 @@ mod tests {
         let set_clip = RemoteDesktopControlRequest {
             session_id: "rd-1".to_string(),
             control: RemoteDesktopControlAction::SetClipboard {
-                text: "hello 中文".to_string(),
+                text: Some("hello 中文".to_string()),
+                image_png_base64: None,
             },
         };
         let set_clip_json = serde_json::to_string(&set_clip).unwrap();
         let set_clip_back: RemoteDesktopControlRequest =
             serde_json::from_str(&set_clip_json).unwrap();
         assert_eq!(set_clip_back, set_clip);
+
+        let toggle_clip = RemoteDesktopControlRequest {
+            session_id: "rd-1".to_string(),
+            control: RemoteDesktopControlAction::SetClipboardSync { enabled: false },
+        };
+        let toggle_json = serde_json::to_string(&toggle_clip).unwrap();
+        let toggle_back: RemoteDesktopControlRequest = serde_json::from_str(&toggle_json).unwrap();
+        assert_eq!(toggle_back, toggle_clip);
     }
 
     #[test]
-    fn legacy_open_response_and_unlock_request_redact_password() {
-        let legacy: RemoteDesktopOpenResponse =
-            serde_json::from_str(r#"{"sessionId":"rd-old"}"#).unwrap();
-        assert!(!legacy.unlocked_automatically);
-        assert_eq!(legacy.host_viewer_port, None);
-        assert_eq!(legacy.host_viewer_path, None);
-
+    fn sensitive_fields_are_redacted_in_debug() {
         let req = RemoteDesktopSetUnlockRequest {
             enabled: true,
             password: Some("super-secret-pass".to_string()),
@@ -488,5 +514,14 @@ mod tests {
         let debug_str = format!("{req:?}");
         assert!(!debug_str.contains("super-secret-pass"));
         assert!(debug_str.contains("has_password: true"));
+
+        let open_resp = RemoteDesktopOpenResponse {
+            session_id: "rd-1".to_string(),
+            clipboard_token: Some("super-secret-clip-token".to_string()),
+            ..Default::default()
+        };
+        let resp_debug = format!("{open_resp:?}");
+        assert!(!resp_debug.contains("super-secret-clip-token"));
+        assert!(resp_debug.contains("has_clipboard_token: true"));
     }
 }

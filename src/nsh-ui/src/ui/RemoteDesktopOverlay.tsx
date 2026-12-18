@@ -493,7 +493,7 @@ function buildShortcutScript(shortcut: RemoteDesktopShortcutId): string {
 }
 
 const RESOLUTIONS: readonly RemoteDesktopResolution[] = ["window", "720p", "1080p", "1440p", "4k"];
-const FPS_OPTIONS: readonly RemoteDesktopFps[] = [30, 60, 120];
+const FPS_OPTIONS: readonly RemoteDesktopFps[] = [15, 30, 60, 120];
 const BITRATE_OPTIONS: readonly RemoteDesktopBitrateKbps[] = [2000, 4000, 8000, 15000, 30000];
 const MOUSE_MODES: readonly RemoteDesktopMouseMode[] = ["follow", "relative", "localCursor"];
 const TOUCH_MODES: readonly RemoteDesktopTouchMode[] = ["pointAndDrag", "mouseRelative", "touch", "localCursor"];

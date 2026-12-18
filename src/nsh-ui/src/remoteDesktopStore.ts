@@ -28,7 +28,7 @@ export type RemoteDesktopRouteTier =
   | "unknown";
 
 export type RemoteDesktopResolution = "window" | "720p" | "1080p" | "1440p" | "4k";
-export type RemoteDesktopFps = 30 | 60 | 120;
+export type RemoteDesktopFps = 15 | 30 | 60 | 120;
 export type RemoteDesktopBitrateKbps = 2000 | 4000 | 8000 | 15000 | 30000;
 export type RemoteDesktopMouseMode = "follow" | "relative" | "localCursor";
 export type RemoteDesktopTouchMode = "pointAndDrag" | "mouseRelative" | "touch" | "localCursor";
@@ -122,6 +122,7 @@ interface LocalViewerOpenResponse {
   displays?: RemoteDesktopDisplayInfo[];
   unlockedAutomatically?: boolean;
   allowUnlockDevice?: boolean;
+  clipboardChannelConnected?: boolean;
 }
 
 interface ControlResponse {
@@ -131,6 +132,7 @@ interface ControlResponse {
   stats?: RemoteDesktopStats | null;
   notice?: string | null;
   clipboardText?: string | null;
+  clipboardImagePngBase64?: string | null;
   clipboardSeq?: number | null;
   clipboardChanged?: boolean;
 }
@@ -172,9 +174,9 @@ export const remoteDesktopHostScreenLocked = signal(false);
 export const remoteDesktopUnlocking = signal(false);
 
 // Ephemeral viewer display & input controls owned by the desktop / mobile toolbar.
-// Default profile: HEVC preferred + 1080p + 30 fps + 4 Mbps (4000 kbps).
+// Default profile: HEVC preferred + 1080p + 15 fps + 4 Mbps (4000 kbps).
 export const remoteDesktopResolution = signal<RemoteDesktopResolution>("1080p");
-export const remoteDesktopFps = signal<RemoteDesktopFps>(30);
+export const remoteDesktopFps = signal<RemoteDesktopFps>(15);
 export const remoteDesktopBitrateKbps = signal<RemoteDesktopBitrateKbps>(4000);
 export const remoteDesktopClipboardSync = signal(true);
 export const remoteDesktopMouseMode = signal<RemoteDesktopMouseMode>("follow");
@@ -199,12 +201,24 @@ export const remoteDesktopNativeWindowAvailable = computed(() => remoteDesktopWi
 export interface RemoteDesktopClipboardAdapter {
   readText(): Promise<string>;
   writeText(text: string): Promise<void>;
+  readImagePngBase64?(): Promise<string | null>;
+  writeImagePngBase64?(base64: string): Promise<void>;
 }
 
 const defaultClipboardAdapter: RemoteDesktopClipboardAdapter = {
   readText: () => Clipboard.readText(),
   writeText: async text => {
     await Clipboard.writeText(text);
+  },
+  readImagePngBase64: async () => {
+    const image = await Clipboard.readImage().catch(() => null);
+    if (!image?.url) return null;
+    const response = await fetch(image.url);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return bytes.length > 0 ? Buffer.from(bytes).toString("base64") : null;
+  },
+  writeImagePngBase64: async base64 => {
+    await Clipboard.writeImage(`data:image/png;base64,${base64}`);
   },
 };
 
@@ -239,14 +253,12 @@ let statsTimer: ReturnType<typeof setInterval> | null = null;
 let clipboardTimer: ReturnType<typeof setInterval> | null = null;
 let clipboardInFlight = false;
 let clipboardInitialized = false;
-let lastLocalClipboardText: string | null = null;
+let lastLocalClipboardKey: string | null = null;
 let remoteClipboardSeq = 0;
 let openSeq = 0;
 let indicatorInitialized = false;
 let activeMobileTunnelId: number | null = null;
 let pendingClosePromise: Promise<void> | null = null;
-
-const MAX_CLIPBOARD_SYNC_CHARS = 512 * 1024;
 
 function stopStatsPolling(): void {
   if (statsTimer !== null) {
@@ -262,26 +274,42 @@ function stopClipboardSync(): void {
   }
   clipboardInFlight = false;
   clipboardInitialized = false;
-  lastLocalClipboardText = null;
+  lastLocalClipboardKey = null;
   remoteClipboardSeq = 0;
 }
 
-function isUnsupportedClipboardError(error: unknown): boolean {
-  const msg = (error instanceof Error ? error.message : String(error ?? "")).toLowerCase();
-  return (
-    msg.includes("unknown variant") ||
-    msg.includes("get_clipboard") ||
-    msg.includes("set_clipboard") ||
-    msg.includes("unknown remote desktop session")
-  );
+interface LocalClipboardSnapshot {
+  key: string;
+  text: string | null;
+  imagePngBase64: string | null;
+}
+
+async function readLocalMobileClipboard(): Promise<LocalClipboardSnapshot | null> {
+  try {
+    const text = await activeClipboardAdapter.readText();
+    if (typeof text === "string" && text.length > 0) {
+      return { key: `t:${text}`, text, imagePngBase64: null };
+    }
+  } catch {
+    // Fall through to image check.
+  }
+  if (activeClipboardAdapter.readImagePngBase64) {
+    try {
+      const b64 = await activeClipboardAdapter.readImagePngBase64();
+      if (typeof b64 === "string" && b64.length > 0) {
+        return { key: `i:${b64}`, text: null, imagePngBase64: b64 };
+      }
+    } catch {
+      // Clipboard empty or image unavailable.
+    }
+  }
+  return null;
 }
 
 /**
- * Runs one bidirectional clipboard sync tick between the local controller OS clipboard
- * (`Clipboard.readText` / `Clipboard.writeText`) and the controlled host's OS clipboard
- * (`remote_desktop_control` `get_clipboard` / `set_clipboard`).
- *
- * Returns `false` if the target host does not support clipboard actions (older 2.0 build).
+ * Runs one bidirectional clipboard sync tick for mobile controllers (text + lossless PNG images,
+ * unlimited size) over `remote_desktop_control`. Desktop controllers sync text, images, and
+ * files/folders directly in Rust over the dedicated EasyTier Link TCP clipboard channel.
  */
 export async function syncRemoteDesktopClipboardOnce(
   deviceId: string,
@@ -298,51 +326,56 @@ export async function syncRemoteDesktopClipboardOnce(
   clipboardInFlight = true;
   const target = deviceId === "local" ? undefined : deviceId;
   try {
-    let localText: string | null = null;
-    try {
-      const raw = await activeClipboardAdapter.readText();
-      if (typeof raw === "string") {
-        localText = raw.length > MAX_CLIPBOARD_SYNC_CHARS ? raw.slice(0, MAX_CLIPBOARD_SYNC_CHARS) : raw;
-      }
-    } catch {
-      localText = null;
-    }
+    const local = await readLocalMobileClipboard();
 
     if (!clipboardInitialized) {
       clipboardInitialized = true;
-      if (localText && localText.length > 0) {
-        // Push pre-copied controller clipboard on connect so immediate Ctrl+V / Cmd+V works.
+      if (local) {
         const setRes = await invokeCommand<ControlResponse>(
           "remote_desktop_control",
-          { sessionId, control: { action: "set_clipboard", text: localText } },
+          {
+            sessionId,
+            control: {
+              action: "set_clipboard",
+              text: local.text,
+              imagePngBase64: local.imagePngBase64,
+            },
+          },
           { target },
         );
         if (remoteDesktopSessionId() !== sessionId) return false;
-        lastLocalClipboardText = localText;
+        lastLocalClipboardKey = local.key;
         if (typeof setRes?.clipboardSeq === "number") {
           remoteClipboardSeq = setRes.clipboardSeq;
         }
         return true;
       }
-      lastLocalClipboardText = localText ?? "";
+      lastLocalClipboardKey = "";
     }
 
-    // 1. Controller -> Host: push whenever controller's local clipboard text changed.
-    if (localText !== null && localText.length > 0 && localText !== lastLocalClipboardText) {
+    // 1. Mobile Controller -> Host: push whenever local text or image changed.
+    if (local && local.key !== lastLocalClipboardKey) {
       const setRes = await invokeCommand<ControlResponse>(
         "remote_desktop_control",
-        { sessionId, control: { action: "set_clipboard", text: localText } },
+        {
+          sessionId,
+          control: {
+            action: "set_clipboard",
+            text: local.text,
+            imagePngBase64: local.imagePngBase64,
+          },
+        },
         { target },
       );
       if (remoteDesktopSessionId() !== sessionId) return false;
-      lastLocalClipboardText = localText;
+      lastLocalClipboardKey = local.key;
       if (typeof setRes?.clipboardSeq === "number") {
         remoteClipboardSeq = setRes.clipboardSeq;
       }
       return true;
     }
 
-    // 2. Host -> Controller: pull whenever host clipboard sequence advanced.
+    // 2. Host -> Mobile Controller: pull whenever host clipboard sequence advanced.
     const getRes = await invokeCommand<ControlResponse>(
       "remote_desktop_control",
       { sessionId, control: { action: "get_clipboard", sinceSeq: remoteClipboardSeq } },
@@ -352,17 +385,29 @@ export async function syncRemoteDesktopClipboardOnce(
     if (typeof getRes?.clipboardSeq === "number") {
       remoteClipboardSeq = getRes.clipboardSeq;
     }
-    if (getRes?.clipboardChanged && typeof getRes.clipboardText === "string") {
-      if (getRes.clipboardText !== lastLocalClipboardText) {
-        lastLocalClipboardText = getRes.clipboardText;
-        await activeClipboardAdapter.writeText(getRes.clipboardText).catch(() => undefined);
+    if (getRes?.clipboardChanged) {
+      if (typeof getRes.clipboardText === "string") {
+        const key = `t:${getRes.clipboardText}`;
+        if (key !== lastLocalClipboardKey) {
+          lastLocalClipboardKey = key;
+          await activeClipboardAdapter.writeText(getRes.clipboardText).catch(() => undefined);
+        }
+      } else if (
+        typeof getRes.clipboardImagePngBase64 === "string" &&
+        getRes.clipboardImagePngBase64.length > 0 &&
+        activeClipboardAdapter.writeImagePngBase64
+      ) {
+        const key = `i:${getRes.clipboardImagePngBase64}`;
+        if (key !== lastLocalClipboardKey) {
+          lastLocalClipboardKey = key;
+          await activeClipboardAdapter
+            .writeImagePngBase64(getRes.clipboardImagePngBase64)
+            .catch(() => undefined);
+        }
       }
     }
     return true;
-  } catch (error) {
-    if (isUnsupportedClipboardError(error)) {
-      return false;
-    }
+  } catch {
     return true;
   } finally {
     clipboardInFlight = false;
@@ -371,17 +416,13 @@ export async function syncRemoteDesktopClipboardOnce(
 
 function startClipboardSync(deviceId: string, sessionId: string): void {
   stopClipboardSync();
-  void syncRemoteDesktopClipboardOnce(deviceId, sessionId).then(supported => {
-    if (!supported) stopClipboardSync();
-  });
+  void syncRemoteDesktopClipboardOnce(deviceId, sessionId);
   clipboardTimer = setInterval(() => {
     if (!remoteDesktopOpen() || remoteDesktopSessionId() !== sessionId) {
       stopClipboardSync();
       return;
     }
-    void syncRemoteDesktopClipboardOnce(deviceId, sessionId).then(supported => {
-      if (!supported) stopClipboardSync();
-    });
+    void syncRemoteDesktopClipboardOnce(deviceId, sessionId);
   }, 650);
 }
 
@@ -500,7 +541,17 @@ export function setRemoteDesktopBitrateKbps(bitrateKbps: RemoteDesktopBitrateKbp
 }
 
 export function toggleRemoteDesktopClipboardSync(): void {
-  remoteDesktopClipboardSync.update(v => !v);
+  const next = !remoteDesktopClipboardSync();
+  remoteDesktopClipboardSync.set(next);
+  const sessionId = remoteDesktopSessionId();
+  const target = remoteDesktopTarget();
+  if (sessionId && target?.deviceId && remoteDesktopOpen()) {
+    void invokeCommand<ControlResponse>(
+      "remote_desktop_control",
+      { sessionId, control: { action: "set_clipboard_sync", enabled: next } },
+      { target: target.deviceId === "local" ? undefined : target.deviceId },
+    ).catch(() => undefined);
+  }
 }
 
 export function setRemoteDesktopMouseMode(mode: RemoteDesktopMouseMode): void {
@@ -575,7 +626,7 @@ export async function loadRemoteDesktopUnlockStatus(): Promise<void> {
       });
     }
   } catch {
-    // Older desktop builds or minimal test backends may not expose unlock status yet.
+    // Minimal test backends may not register unlock status.
   } finally {
     remoteDesktopUnlockLoaded.set(true);
   }
@@ -619,9 +670,6 @@ export function formatRemoteDesktopError(error: unknown): string {
   if (raw.includes("sunshine_not_installed")) return tr("remoteDesktop.error.sunshineNotInstalled");
   if (raw.includes("moonlight_web_not_installed")) {
     return tr("remoteDesktop.error.moonlightNotInstalled");
-  }
-  if (raw.includes("remote_desktop_upgrade_required")) {
-    return tr("remoteDesktop.error.upgradeRequired");
   }
   if (raw.includes("mobile_unsupported") || raw.includes("unsupported_controller")) {
     return tr("remoteDesktop.error.desktopControllerRequired");
@@ -793,10 +841,10 @@ export async function openRemoteDesktop(
       if (!opened.hostViewerPort || !opened.hostViewerPath) {
         void invokeCommand(
           "remote_desktop_close",
-          { sessionId: opened.sessionId, reason: "upgrade_required" },
+          { sessionId: opened.sessionId, reason: "host_viewer_unavailable" },
           { target: deviceId === "local" ? undefined : deviceId },
         ).catch(() => undefined);
-        throw new Error("remote_desktop_upgrade_required");
+        throw new Error("moonlight_web_not_installed");
       }
 
       const tunnel = await port.remoteDesktopTunnel.open(linkTargetId, opened.hostViewerPort);
@@ -861,7 +909,8 @@ export async function openRemoteDesktop(
     remoteDesktopHostAllowUnlock.set(Boolean(res.allowUnlockDevice));
     remoteDesktopPhase.set("connected");
     startStatsPolling(deviceId, res.sessionId);
-    startClipboardSync(deviceId, res.sessionId);
+    // Desktop controllers stream text, images, and files directly in Rust over the Link TCP
+    // clipboard channel (`clipboardChannelConnected === true`).
     if (res.unlockedAutomatically) {
       pushToast(tr("remoteDesktop.unlockedAutomatically"), "success");
     }

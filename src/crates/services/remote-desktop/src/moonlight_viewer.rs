@@ -22,6 +22,7 @@ use serde_json::json;
 use tokio::process::Child;
 
 use crate::binaries::{find_moonlight_web_binary, runtime_state_dir};
+use crate::clipboard_channel::ControllerClipboardBridge;
 use crate::ports::SunshinePorts;
 use crate::tunnel::ControllerSunshineTunnel;
 
@@ -42,6 +43,7 @@ struct ActiveViewerSession {
     session_id: String,
     target_device_id: String,
     tunnel: Option<ControllerSunshineTunnel>,
+    clipboard_bridge: Option<ControllerClipboardBridge>,
 }
 
 /// Manages local `moonlight-web` child process and active per-session Link tunnels.
@@ -76,9 +78,10 @@ impl MoonlightViewerManager {
         }
     }
 
-    /// Starts the EasyTier TCP/UDP tunnel to `target_device_id`'s Sunshine slot, ensures
-    /// `moonlight-web` is running, pairs automatically with zero PIN entry, and returns
-    /// `(viewer_id, viewer_url)` ready for the standalone NSH `<WebView>` window.
+    /// Starts the EasyTier TCP/UDP tunnel to `target_device_id`'s Sunshine slot, connects the
+    /// full-duplex clipboard & file streaming channel when available, ensures `moonlight-web` is
+    /// running, pairs automatically with zero PIN entry, and returns
+    /// `(viewer_id, viewer_url, clipboard_channel_connected)` ready for the standalone NSH window.
     #[allow(clippy::too_many_arguments)]
     pub async fn open_viewer<F, Fut>(
         &self,
@@ -86,26 +89,28 @@ impl MoonlightViewerManager {
         session_id: String,
         target_device_id: String,
         sunshine_base_port: u16,
+        clipboard_endpoint: Option<(u16, String)>,
         config: &RemoteDesktopSessionConfig,
         submit_pin: F,
-    ) -> Result<(String, String), String>
+    ) -> Result<(String, String, bool), String>
     where
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<(), String>>,
     {
-        let (viewer_id, web_port, login_path) = self
+        let (viewer_id, web_port, login_path, clipboard_connected) = self
             .open_viewer_inner(
                 link,
                 session_id,
                 target_device_id,
                 sunshine_base_port,
+                clipboard_endpoint,
                 config,
                 "auto",
                 submit_pin,
             )
             .await?;
         let viewer_url = format!("http://127.0.0.1:{web_port}{login_path}");
-        Ok((viewer_id, viewer_url))
+        Ok((viewer_id, viewer_url, clipboard_connected))
     }
 
     /// Starts `moonlight-web` on the controlled host itself against its own loopback Sunshine
@@ -124,16 +129,19 @@ impl MoonlightViewerManager {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<(), String>>,
     {
-        self.open_viewer_inner(
-            None,
-            session_id,
-            "__self_host__".to_string(),
-            sunshine_base_port,
-            config,
-            "websocket",
-            submit_pin,
-        )
-        .await
+        let (viewer_id, web_port, login_path, _) = self
+            .open_viewer_inner(
+                None,
+                session_id,
+                "__self_host__".to_string(),
+                sunshine_base_port,
+                None,
+                config,
+                "websocket",
+                submit_pin,
+            )
+            .await?;
+        Ok((viewer_id, web_port, login_path))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -143,21 +151,46 @@ impl MoonlightViewerManager {
         session_id: String,
         target_device_id: String,
         sunshine_base_port: u16,
+        clipboard_endpoint: Option<(u16, String)>,
         config: &RemoteDesktopSessionConfig,
         data_transport: &str,
         submit_pin: F,
-    ) -> Result<(String, u16, String), String>
+    ) -> Result<(String, u16, String, bool), String>
     where
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<(), String>>,
     {
         let ports = SunshinePorts::from_base(sunshine_base_port)?;
-        let tunnel = match link {
-            Some(l) => {
-                Some(ControllerSunshineTunnel::start(l, target_device_id.clone(), ports).await?)
-            }
+        let tunnel = match link.as_ref() {
+            Some(l) => Some(
+                ControllerSunshineTunnel::start(Arc::clone(l), target_device_id.clone(), ports)
+                    .await?,
+            ),
             None => None,
         };
+        let clipboard_bridge = match (link.as_ref(), clipboard_endpoint) {
+            (Some(l), Some((clip_port, clip_token))) => {
+                match ControllerClipboardBridge::connect(
+                    Arc::clone(l),
+                    target_device_id.clone(),
+                    clip_port,
+                    clip_token,
+                    config.enable_clipboard,
+                )
+                .await
+                {
+                    Ok(bridge) => Some(bridge),
+                    Err(err) => {
+                        log::warn!(
+                            "Failed to connect desktop clipboard/file channel to {target_device_id}:{clip_port}: {err}"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        let clipboard_connected = clipboard_bridge.is_some();
 
         let (web_port, token) = self.ensure_moonlight_web().await?;
         let base_url = format!("http://127.0.0.1:{web_port}");
@@ -201,7 +234,7 @@ impl MoonlightViewerManager {
         }
 
         // 4. Build the direct zero-login stream path (sets HttpOnly cookie via /api/session-login).
-        // Default profile: 1080p / 30fps / 4000 kbps (4 Mbps) with HEVC preferred via role defaults.
+        // Default profile: 1080p / 15fps / 4000 kbps (4 Mbps) with HEVC preferred via role defaults.
         let video_size = match (config.max_width, config.max_height) {
             (w, h) if w <= 1280 && h <= 720 => "720p",
             (w, h) if w >= 3840 || h >= 2160 => "4k",
@@ -211,7 +244,7 @@ impl MoonlightViewerManager {
         let fps = if config.target_fps > 0 {
             config.target_fps
         } else {
-            30
+            15
         };
         let bitrate = if config.bitrate_kbps > 0 {
             config.bitrate_kbps
@@ -236,11 +269,12 @@ impl MoonlightViewerManager {
                     session_id,
                     target_device_id,
                     tunnel,
+                    clipboard_bridge,
                 },
             );
         }
 
-        Ok((viewer_id, web_port, login_path))
+        Ok((viewer_id, web_port, login_path, clipboard_connected))
     }
 
     async fn ensure_moonlight_web(&self) -> Result<(u16, String), String> {
@@ -358,7 +392,7 @@ impl MoonlightViewerManager {
         };
 
         // Configure Moonlight-Web's role defaults so streams prefer HEVC (with seamless H.264
-        // fallback when host/WebView lacks HEVC), default to 1080p / 30fps / 4 Mbps, and allow
+        // fallback when host/WebView lacks HEVC), default to 1080p / 15fps / 4 Mbps, and allow
         // user-selected high bitrates (15/30 Mbps) without an artificial 10 Mbps role cap.
         let base_url = format!("http://127.0.0.1:{web_port}");
         if let Err(err) = self
@@ -420,7 +454,7 @@ impl MoonlightViewerManager {
         // cleanly to H.264 if either side lacks HEVC.
         default_settings.insert("videoCodec".to_string(), json!("auto"));
         default_settings.insert("videoSize".to_string(), json!("1080p"));
-        default_settings.insert("fps".to_string(), json!(30));
+        default_settings.insert("fps".to_string(), json!(15));
         default_settings.insert("bitrate".to_string(), json!(4000));
 
         let mut permissions = role
@@ -686,6 +720,9 @@ impl MoonlightViewerManager {
         let Some(mut sess) = removed else {
             return false;
         };
+        if let Some(bridge) = sess.clipboard_bridge.take() {
+            bridge.shutdown().await;
+        }
         if let Some(tunnel) = sess.tunnel.take() {
             tunnel.shutdown().await;
         }
@@ -700,6 +737,9 @@ impl MoonlightViewerManager {
             .map(|mut map| map.drain().map(|(_, v)| v).collect())
             .unwrap_or_default();
         for mut sess in drained {
+            if let Some(bridge) = sess.clipboard_bridge.take() {
+                bridge.shutdown().await;
+            }
             if let Some(tunnel) = sess.tunnel.take() {
                 tunnel.shutdown().await;
             }
