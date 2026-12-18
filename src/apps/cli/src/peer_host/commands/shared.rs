@@ -182,7 +182,7 @@ pub(super) async fn dispatch(
         "save_merged_diff_content" => {
             encode(merge::save_merged_diff_content(decode(request)?).await?)
         }
-        "paste_files" => encode(local_copy::paste_files(decode(request)?).await?),
+        "paste_files" => encode(crate::fleet_host::paste_files_with_fleet(decode(request)?).await?),
         "export_local_file_to_path" => {
             encode(local_copy::export_local_file_to_path(decode(request)?).await?)
         }

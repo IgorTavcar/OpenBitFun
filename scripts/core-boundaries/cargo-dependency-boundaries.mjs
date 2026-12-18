@@ -648,6 +648,11 @@ const THIRD_PARTY_CAPABILITY_PROFILES = new Map([
       ['openbitfun-miniapp-market-service', dependencyProfile(['jpeg', 'png', 'webp'], {
         useDefaultFeatures: false,
       })],
+      // Remote Desktop clipboard channel encodes/decodes lossless PNG screenshots only.
+      ['openbitfun-remote-desktop', dependencyProfile(['png'], {
+        optional: true,
+        useDefaultFeatures: false,
+      })],
       ['openbitfun-services-integrations', dependencyProfile([], {
         allowDependencyFeatureAlias: true,
         optional: true,

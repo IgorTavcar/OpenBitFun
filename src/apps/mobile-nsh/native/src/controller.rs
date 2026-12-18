@@ -28,6 +28,7 @@ use crate::account::{self, AuthApi, Directory, LoginStart, TokenPair};
 use crate::crypto;
 use crate::keystore::SecretStore;
 use crate::obp;
+use crate::tcp_tunnel::TcpTunnelRegistry;
 
 const RECORD_VERSION: u32 = 1;
 /// Digits of the identity service's email codes.
@@ -145,6 +146,7 @@ pub(crate) struct Controller {
     pending: tokio::sync::Mutex<Option<PendingSignIn>>,
     link: Mutex<Option<Arc<Link>>>,
     connections: Mutex<HashMap<u32, Arc<DeviceLink>>>,
+    tunnels: TcpTunnelRegistry,
     next_connection: AtomicU32,
     /// Replaced on account changes so outstanding probes cannot repopulate the next session.
     discovery: Mutex<Arc<DeviceDiscovery>>,
@@ -275,6 +277,7 @@ impl Controller {
             pending: tokio::sync::Mutex::new(None),
             link: Mutex::new(None),
             connections: Mutex::new(HashMap::new()),
+            tunnels: TcpTunnelRegistry::default(),
             next_connection: AtomicU32::new(1),
             discovery: Mutex::default(),
             device_name: crate::device::display_name(),
@@ -675,6 +678,7 @@ impl Controller {
     }
 
     fn close_all(&self) {
+        self.tunnels.close_all();
         let connections: Vec<Arc<DeviceLink>> = lock(&self.connections)
             .drain()
             .map(|(_, link)| link)
@@ -682,6 +686,30 @@ impl Controller {
         for connection in connections {
             connection.close();
         }
+    }
+
+    /// Opens a loopback TCP tunnel to `remote_port` on `target_device_id` over OpenBitFun Link.
+    pub(crate) async fn open_tcp_tunnel(
+        &self,
+        target_device_id: String,
+        remote_port: u16,
+    ) -> Result<Value, String> {
+        let _ = self.signed_in().await?;
+        let link = self
+            .link()
+            .ok_or_else(|| "mesh_unavailable: the device network is turned off".to_string())?;
+        let (tunnel_id, local_port) = self
+            .tunnels
+            .open(link, target_device_id, remote_port)
+            .await?;
+        Ok(json!({
+            "tunnelId": tunnel_id,
+            "localPort": local_port,
+        }))
+    }
+
+    pub(crate) fn close_tcp_tunnel(&self, tunnel_id: u32) {
+        self.tunnels.close(tunnel_id);
     }
 
     /// Opens an OBP connection to `device_id`; returns its handle. With

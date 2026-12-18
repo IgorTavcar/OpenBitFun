@@ -9,7 +9,7 @@ import { Application, isAvailable, Menu, Tray, Window, windows, type MenuItem, t
 import { CARD_WINDOW_PREFIX, PET_WINDOW_ID, startDesktopPresence } from "./desktopPresence";
 import { startMiniAppWindows } from "./miniAppWindows";
 import { COMPACT_CHAT_WINDOW_ID, startCompactChatWindow } from "./compactChatWindow";
-import { startRemoteDesktopWindow } from "./remoteDesktopWindow";
+import { remoteDesktopWindowFocused, startRemoteDesktopWindow } from "./remoteDesktopWindow";
 import { compactChatMode, compactChatOpen } from "./miniAppChatBridge";
 import { tr } from "./i18n";
 import { effectiveKeystroke, isCaretShortcut, keystrokeReservedHere, SHORTCUT_DEFINITIONS } from "./shortcutsStore";
@@ -164,6 +164,27 @@ export function createNshDesktopShell(deps: NshDesktopShellDeps = {}): WindowShe
   }
 
   function buildApplicationMenu(actions: ShellActions): MenuItem[] {
+    // While the standalone Remote Desktop window holds focus, strip OpenBitFun's
+    // Edit / File / View menu accelerators (Cmd+C/V/X/A/Z/S/W/N/O/B/J/, and Ctrl+`)
+    // so AppKit passes every shortcut straight into the remote desktop WebView.
+    if (remoteDesktopWindowFocused()) {
+      return [
+        {
+          label: tr("product.name"),
+          submenu: [
+            {
+              label: tr("shell.about.title"),
+              onSelect: () => {
+                ensureMainWindowVisible();
+                actions.about();
+              },
+            },
+            { type: "separator" },
+            { label: tr("shell.menu.quit"), role: "quit" },
+          ],
+        },
+      ];
+    }
     return [
       {
         label: tr("product.name"),

@@ -473,7 +473,18 @@ export function runnerCargoArgs({ profile, target, devServer = false, env = proc
 export function backendCargoArgs({ profile, target }) {
   const targetArgs = target ? ["--target", target] : [];
   const profileArgs = profile && profile !== "dev" ? ["--profile", profile] : [];
-  return ["build", "-p", "openbitfun-desktop", "--lib", ...profileArgs, ...targetArgs];
+  return [
+    "build",
+    "-p",
+    "openbitfun-desktop",
+    "--lib",
+    "-p",
+    "openbitfun-remote-desktop",
+    "--bin",
+    "openbitfun-rd-service",
+    ...profileArgs,
+    ...targetArgs,
+  ];
 }
 
 export function buildDesktopCargo({ runner = false, profile, target, devServer = false, env = process.env }) {

@@ -913,6 +913,22 @@ pub(crate) async fn forward_agent_product_control(
     .map_err(|error| format!("{error:#}"))
 }
 
+/// Runs `paste_files` on this CLI runtime, pulling files/folders directly from another fleet
+/// device over EasyTier Link when `source_device_id` points to a peer.
+pub(crate) async fn paste_files_with_fleet(
+    request: openbitfun_core::service::filesystem::local_copy::PasteFilesRequest,
+) -> Result<openbitfun_core::service::filesystem::clipboard::PasteFilesResponse, String> {
+    if let Some(host) = current() {
+        return openbitfun_core::service::filesystem::clipboard::paste_files_with_fleet(
+            &CliFleetControlHost { host },
+            request,
+            |_, _, _| {},
+        )
+        .await;
+    }
+    openbitfun_core::service::filesystem::local_copy::paste_files(request).await
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

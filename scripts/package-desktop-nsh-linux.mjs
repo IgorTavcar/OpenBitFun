@@ -64,9 +64,14 @@ mkdirSync(join(app, "nsh"), { recursive: true });
 
 const runner = join(cargoOutDir(options), "openbitfun-nsh");
 const so = join(cargoOutDir(options, productEnv), "libopenbitfun_desktop_lib.so");
+const rdService = join(cargoOutDir(options, productEnv), "openbitfun-rd-service");
 requireFiles([runner, so, join(nshOut, "bundle.nshc")]);
 cpSync(runner, join(app, "openbitfun-nsh"));
 chmodSync(join(app, "openbitfun-nsh"), 0o755);
+if (existsSync(rdService)) {
+  cpSync(rdService, join(app, "openbitfun-rd-service"));
+  chmodSync(join(app, "openbitfun-rd-service"), 0o755);
+}
 cpSync(so, join(app, "libopenbitfun_desktop_lib.so"));
 copyUiBundle(nshOut, join(app, "nsh"), identity);
 

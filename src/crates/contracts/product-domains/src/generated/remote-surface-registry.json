@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "digest": "fnv1a64:ce82c5c67558058b",
+  "digest": "fnv1a64:a954f4c71b18e541",
   "capabilities": {
     "ids": [
       "model_routing_v1",
@@ -5949,7 +5949,7 @@
     {
       "id": "paste_files",
       "surface": "tauri_command",
-      "remoteWorkspace": "RemoteUnsupported",
+      "remoteWorkspace": "RemoteRouted",
       "peer": {
         "kind": "proxied"
       },
@@ -6548,6 +6548,30 @@
       },
       "cliPeer": {
         "kind": "handled"
+      }
+    },
+    {
+      "id": "remote_desktop_set_unlock",
+      "surface": "tauri_command",
+      "remoteWorkspace": "WorkspaceAgnostic",
+      "peer": {
+        "kind": "controller_local"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
+      }
+    },
+    {
+      "id": "remote_desktop_unlock_status",
+      "surface": "tauri_command",
+      "remoteWorkspace": "WorkspaceAgnostic",
+      "peer": {
+        "kind": "controller_local"
+      },
+      "cliPeer": {
+        "kind": "unsupported",
+        "reason": "the controller keeps this command; peer hosts refuse it before dispatch"
       }
     },
     {
@@ -12705,6 +12729,18 @@
       "id": "remote_desktop_open",
       "route": {
         "kind": "by_target"
+      }
+    },
+    {
+      "id": "remote_desktop_set_unlock",
+      "route": {
+        "kind": "entry_local"
+      }
+    },
+    {
+      "id": "remote_desktop_unlock_status",
+      "route": {
+        "kind": "entry_local"
       }
     },
     {

@@ -26,11 +26,18 @@ export interface RemoteDesktopWindowHandle extends RemoteDesktopSurfaceWindowHan
   setTitle(title: string): void;
 }
 
+/** True while the standalone Remote Desktop OS window holds keyboard focus. */
+export const remoteDesktopWindowFocused = signal(false);
+
 export interface RemoteDesktopWindowDriver {
   open(
     render: () => JSX.Element,
     options: WindowOptions,
-    events: { onClosePress?: () => void; onClose?: () => void },
+    events: {
+      onClosePress?: () => void;
+      onClose?: () => void;
+      onFocusChange?: (focused: boolean) => void;
+    },
   ): RemoteDesktopWindowHandle;
 }
 
@@ -39,6 +46,10 @@ const nshRemoteDesktopWindowDriver: RemoteDesktopWindowDriver = {
     const ref: WindowRef = Window.open(render, options);
     if (events.onClosePress) ref.on("closePress", () => events.onClosePress?.());
     if (events.onClose) ref.on("close", () => events.onClose?.());
+    if (events.onFocusChange) {
+      ref.on("focusChange", ev => events.onFocusChange?.(Boolean(ev.focused)));
+      if (ref.state()?.focused) events.onFocusChange(true);
+    }
     return {
       focus: () => {
         ref.show();
@@ -104,6 +115,7 @@ export function startRemoteDesktopWindow(options: { force?: boolean } = {}): () 
   const closeWindow = () => {
     const handle = activeHandle;
     activeHandle = null;
+    remoteDesktopWindowFocused.set(false);
     if (handle) {
       closingProgrammatically = true;
       try {
@@ -162,9 +174,13 @@ export function startRemoteDesktopWindow(options: { force?: boolean } = {}): () 
         },
         onClose: () => {
           activeHandle = null;
+          remoteDesktopWindowFocused.set(false);
           if (!closingProgrammatically) {
             void closeRemoteDesktop();
           }
+        },
+        onFocusChange: focused => {
+          remoteDesktopWindowFocused.set(focused);
         },
       },
     );

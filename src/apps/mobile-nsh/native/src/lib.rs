@@ -21,6 +21,7 @@ mod keystore;
 mod keystore_android;
 mod logging;
 mod obp;
+mod tcp_tunnel;
 
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
@@ -241,6 +242,33 @@ impl Controller {
     /// Closes a device connection for good.
     pub async fn disconnect(connection: u32) -> Result<(), String> {
         controller()?.disconnect(connection);
+        Ok(())
+    }
+
+    /// Opens a loopback TCP tunnel (`127.0.0.1:<localPort>`) forwarding to `remotePort`
+    /// (restricted to the Remote Desktop Link range `47984..=48175`) on `targetDeviceId`.
+    /// Resolves with JSON `{ tunnelId, localPort }`.
+    pub async fn open_tcp_tunnel(
+        target_device_id: String,
+        remote_port: u32,
+    ) -> Result<String, String> {
+        let inner = controller().map_err(port_error)?;
+        let port = u16::try_from(remote_port).map_err(|_| {
+            port_error("unsupported: invalid remote desktop tunnel port".to_string())
+        })?;
+        run(async move {
+            inner
+                .open_tcp_tunnel(target_device_id, port)
+                .await
+                .map(|value| value.to_string())
+        })
+        .await
+        .map_err(port_error)
+    }
+
+    /// Closes a previously opened Remote Desktop TCP tunnel.
+    pub async fn close_tcp_tunnel(tunnel_id: u32) -> Result<(), String> {
+        controller()?.close_tcp_tunnel(tunnel_id);
         Ok(())
     }
 }

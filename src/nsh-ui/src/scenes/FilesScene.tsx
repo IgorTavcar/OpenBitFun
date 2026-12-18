@@ -95,6 +95,8 @@ import {
   type OpenFile,
   pasteFromClipboard,
   canImportNativeFiles,
+  canPasteFiles,
+  copyWorkspacePath,
   importDroppedFiles,
   uploadFilesFromPicker,
   fileImportDirectory,
@@ -812,7 +814,16 @@ function fileMenuItems(target: string | null = selectedPath()): DropdownMenuItem
       accessibilityLabel: "Upload files",
       onSelect: () => void uploadFilesFromPicker(target),
     },
-    ...(canImportNativeFiles()
+    ...(hasSelection
+      ? [{
+          id: "copy-entry",
+          label: tr("common.copy"),
+          icon: "copy" as IconName,
+          accessibilityLabel: "Copy",
+          onSelect: () => copyWorkspacePath(selected),
+        }]
+      : []),
+    ...(canPasteFiles()
       ? [{
           id: "paste",
           label: tr("common.paste"),
@@ -1629,6 +1640,26 @@ function FileTree(props: {
   const treeContextPos = signal<Point | null>(null);
   const treeContextOpen = signal(false);
   const treeContextTarget = signal<string | null>(null);
+  const treeFocused = signal(false);
+
+  effect(() => {
+    if (!treeFocused() || pendingEdit() || codeEditorFocused() || markdownVisualFocused()) return;
+    const stops: Array<() => void> = [];
+    try {
+      stops.push(keymap.bind("mod+c", () => {
+        const target = selectedPath();
+        if (target) copyWorkspacePath(target);
+      }, { when: "always", overFocused: true }));
+      stops.push(keymap.bind("mod+v", () => {
+        if (canPasteFiles()) void pasteFromClipboard(selectedPath());
+      }, { when: "always", overFocused: true }));
+    } catch {
+      // Headless or mobile runtimes without desktop keymap bindings.
+    }
+    return () => {
+      for (const stop of stops) stop();
+    };
+  });
   const hoveredDirectory = signal<string | null>(null);
   const rootDrop = explorerDropTarget(activeWorkspaceRoot, hoveredDirectory);
   let rowContextHandled = false;
@@ -1919,6 +1950,8 @@ function FileTree(props: {
               ref={ref => {
                 treeRef = ref;
               }}
+              onFocusIn={() => treeFocused.set(true)}
+              onFocusOut={() => treeFocused.set(false)}
               items={treeItems()}
               expanded={expandedDirs()}
               selected={selectedPath()}

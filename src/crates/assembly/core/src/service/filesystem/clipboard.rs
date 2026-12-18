@@ -1,5 +1,6 @@
 //! Controller-side file import from the native clipboard or a file-manager drop.
 //! The workspace owner receives destination paths and bytes.
+use super::local_copy::PasteFilesRequest;
 use super::upload::{self, PasteOperation, PasteTargetRequest, WorkspaceUploadRequest};
 use crate::service::fleet::FleetControlHost;
 use crate::service_agent_runtime::CoreServiceAgentRuntime;
@@ -12,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::{
     fs,
-    io::{AsyncReadExt, AsyncSeekExt},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
 };
 
 #[derive(Deserialize)]
@@ -365,6 +366,427 @@ pub async fn paste(
             }),
         }
     }
+    Ok(result)
+}
+
+const MAX_PEER_COPY_DEPTH: usize = 128;
+const PEER_CHUNK_BYTES: u64 = 768 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct PeerFileMetadata {
+    #[serde(default, alias = "isDir", alias = "is_dir")]
+    is_dir: bool,
+    #[serde(default, alias = "isFile", alias = "is_file")]
+    is_file: bool,
+    #[serde(default, alias = "isSymlink", alias = "is_symlink")]
+    is_symlink: bool,
+    #[serde(default)]
+    size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct PeerDirectoryChild {
+    path: String,
+    name: String,
+    #[serde(default, alias = "isDirectory", alias = "is_directory")]
+    is_directory: bool,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+struct PeerSourceEntry {
+    parent: Option<usize>,
+    name: String,
+    source_path: String,
+    directory: bool,
+    bytes: u64,
+}
+
+struct PeerSourceSelection {
+    name: String,
+    entries: Vec<PeerSourceEntry>,
+    total_bytes: u64,
+}
+
+fn cross_os_basename(path: &str) -> Option<String> {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    let name = trimmed.rsplit(['/', '\\']).next()?.trim();
+    if name.is_empty() || name == "." || name == ".." || name.ends_with(':') {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+async fn collect_peer_source_tree(
+    host: &dyn FleetControlHost,
+    source_peer: &str,
+    source_workspace_id: Option<&str>,
+    source_path: &str,
+) -> Result<PeerSourceSelection> {
+    let root_name = cross_os_basename(source_path)
+        .ok_or_else(|| anyhow::anyhow!("Invalid source path: {source_path}"))?;
+
+    let mut meta_req = json!({ "path": source_path });
+    if let Some(ws) = source_workspace_id {
+        meta_req["workspaceId"] = json!(ws);
+    }
+    let meta_val = host
+        .fleet_call(
+            source_peer,
+            "get_file_metadata",
+            json!({ "request": meta_req }),
+        )
+        .await
+        .with_context(|| format!("Failed to inspect source '{source_path}' on peer"))?;
+    let meta: PeerFileMetadata = serde_json::from_value(meta_val)
+        .with_context(|| format!("Invalid metadata response for '{source_path}'"))?;
+    if meta.is_symlink {
+        bail!("Symbolic links cannot be copied across devices");
+    }
+    if !meta.is_dir && !meta.is_file {
+        bail!("Source file does not exist");
+    }
+
+    let mut entries = Vec::new();
+    entries.push(PeerSourceEntry {
+        parent: None,
+        name: "item".to_string(),
+        source_path: source_path.to_string(),
+        directory: meta.is_dir,
+        bytes: if meta.is_dir { 0 } else { meta.size },
+    });
+
+    if meta.is_dir {
+        let mut stack: Vec<(usize, String, usize)> = vec![(0, source_path.to_string(), 0)];
+        while let Some((parent_idx, dir_path, depth)) = stack.pop() {
+            if depth >= MAX_PEER_COPY_DEPTH {
+                bail!("Source directory nesting exceeds supported depth ({MAX_PEER_COPY_DEPTH})");
+            }
+            let mut list_req = json!({ "path": dir_path });
+            if let Some(ws) = source_workspace_id {
+                list_req["workspaceId"] = json!(ws);
+            }
+            let children_val = host
+                .fleet_call(
+                    source_peer,
+                    "explorer_get_children",
+                    json!({ "request": list_req }),
+                )
+                .await
+                .with_context(|| format!("Failed to list directory '{dir_path}' on peer"))?;
+            let children: Vec<PeerDirectoryChild> = serde_json::from_value(children_val)
+                .with_context(|| format!("Invalid directory listing for '{dir_path}'"))?;
+            for child in children {
+                let child_name = child.name.trim();
+                if child_name.is_empty() || child_name == "." || child_name == ".." {
+                    continue;
+                }
+                let idx = entries.len();
+                let child_path = child.path;
+                entries.push(PeerSourceEntry {
+                    parent: Some(parent_idx),
+                    name: child_name.to_string(),
+                    source_path: child_path.clone(),
+                    directory: child.is_directory,
+                    bytes: if child.is_directory {
+                        0
+                    } else {
+                        child.size.unwrap_or(0)
+                    },
+                });
+                if child.is_directory {
+                    stack.push((idx, child_path, depth + 1));
+                }
+            }
+        }
+    }
+
+    let total_bytes = entries
+        .iter()
+        .try_fold(0u64, |sum, e| sum.checked_add(e.bytes))
+        .context("Source directory exceeds supported transfer size")?;
+
+    Ok(PeerSourceSelection {
+        name: root_name,
+        entries,
+        total_bytes,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerFileChunk {
+    offset: u64,
+    #[serde(default)]
+    revision: String,
+    content_base64: String,
+    eof: bool,
+}
+
+async fn stream_peer_file_into(
+    host: &dyn FleetControlHost,
+    source_peer: &str,
+    source_workspace_id: Option<&str>,
+    source_path: &str,
+    file: &mut fs::File,
+    mut on_progress: impl FnMut(u64) + Send,
+) -> Result<u64> {
+    let mut offset = 0u64;
+    let mut expected_revision: Option<String> = None;
+    loop {
+        let mut req = json!({
+            "filePath": source_path,
+            "offset": offset,
+            "limit": PEER_CHUNK_BYTES,
+        });
+        if let Some(ws) = source_workspace_id {
+            req["workspaceId"] = json!(ws);
+        }
+        if let Some(rev) = &expected_revision {
+            req["expectedRevision"] = json!(rev);
+        }
+        let chunk_val = host
+            .fleet_call(source_peer, "read_file_chunk", json!({ "request": req }))
+            .await
+            .with_context(|| format!("Failed to read chunk from peer file '{source_path}'"))?;
+        let chunk: PeerFileChunk = serde_json::from_value(chunk_val)
+            .with_context(|| format!("Invalid chunk response for '{source_path}'"))?;
+        if chunk.offset != offset {
+            bail!(
+                "Unexpected peer chunk offset for '{source_path}': expected {offset}, got {}",
+                chunk.offset
+            );
+        }
+        if expected_revision.is_none() && !chunk.revision.is_empty() {
+            expected_revision = Some(chunk.revision.clone());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(chunk.content_base64.as_bytes())
+            .with_context(|| format!("Invalid base64 chunk for '{source_path}'"))?;
+        if !bytes.is_empty() {
+            file.write_all(&bytes).await?;
+            offset = offset
+                .checked_add(bytes.len() as u64)
+                .context("Peer file transfer size overflow")?;
+            on_progress(offset);
+        }
+        if chunk.eof || bytes.is_empty() {
+            break;
+        }
+    }
+    file.flush().await?;
+    Ok(offset)
+}
+
+async fn copy_peer_item_into_destination(
+    host: &dyn FleetControlHost,
+    destination: &Destination<'_>,
+    target_is_remote: bool,
+    source_peer: &str,
+    source_workspace_id: Option<&str>,
+    source_path: &str,
+    parent: &str,
+    mut progress: impl FnMut(u64, u64) + Send,
+) -> Result<bool> {
+    let selection =
+        collect_peer_source_tree(host, source_peer, source_workspace_id, source_path).await?;
+    let total = selection.total_bytes;
+    let mut done = 0u64;
+    progress(0, total);
+
+    let tid = transfer_id();
+    let stage = destination
+        .target(
+            parent,
+            PasteOperation::Begin {
+                transfer_id: tid.clone(),
+            },
+        )
+        .await?;
+
+    let result: Result<()> = async {
+        let mut destinations = Vec::<String>::with_capacity(selection.entries.len());
+        for entry in &selection.entries {
+            let entry_parent = match entry.parent {
+                None => stage.as_str(),
+                Some(idx) => destinations[idx].as_str(),
+            };
+            let target = destination
+                .target(
+                    entry_parent,
+                    PasteOperation::Entry {
+                        name: entry.name.clone(),
+                        directory: entry.directory,
+                    },
+                )
+                .await?;
+            if !entry.directory {
+                if !target_is_remote {
+                    let mut out = fs::File::create(&target).await.with_context(|| {
+                        format!("Failed to create staged destination file '{target}'")
+                    })?;
+                    let written = stream_peer_file_into(
+                        host,
+                        source_peer,
+                        source_workspace_id,
+                        &entry.source_path,
+                        &mut out,
+                        |offset| progress(done + offset, total),
+                    )
+                    .await?;
+                    out.sync_data().await?;
+                    done += written;
+                } else {
+                    struct TempFileCleanup(PathBuf);
+                    impl Drop for TempFileCleanup {
+                        fn drop(&mut self) {
+                            let _ = std::fs::remove_file(&self.0);
+                        }
+                    }
+                    let tmp_path = std::env::temp_dir().join(format!(
+                        "obf-peer-paste-{}.tmp",
+                        uuid::Uuid::new_v4().simple()
+                    ));
+                    let _cleanup = TempFileCleanup(tmp_path.clone());
+                    let mut tmp = fs::OpenOptions::new()
+                        .create_new(true)
+                        .read(true)
+                        .write(true)
+                        .open(&tmp_path)
+                        .await
+                        .context("Failed to create temporary staging file for remote paste")?;
+                    let written = stream_peer_file_into(
+                        host,
+                        source_peer,
+                        source_workspace_id,
+                        &entry.source_path,
+                        &mut tmp,
+                        |offset| progress(done + offset / 2, total),
+                    )
+                    .await?;
+                    tmp.rewind().await?;
+                    destination
+                        .send_file(tmp, &target, written, |offset| {
+                            progress(done + written / 2 + offset / 2, total)
+                        })
+                        .await?;
+                    done += written;
+                }
+            }
+            destinations.push(target);
+        }
+        destination
+            .target(
+                parent,
+                PasteOperation::Publish {
+                    transfer_id: tid.clone(),
+                    name: selection.name.clone(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = destination
+        .target(parent, PasteOperation::Discard { transfer_id: tid })
+        .await
+    {
+        log::warn!("Cross-device paste staging cleanup failed: {error}");
+    }
+    result?;
+    progress(total, total);
+    Ok(selection.entries[0].directory)
+}
+
+/// Executes `paste_files` on the workspace owner: delegates same-device pastes to
+/// `local_copy::paste_files`, and streams cross-device copies directly from `source_device_id`
+/// over Fleet (`get_file_metadata` + `explorer_get_children` + `read_file_chunk`) into an
+/// atomic staging directory on this host's workspace (supporting both local and SSH/Docker targets).
+pub async fn paste_files_with_fleet(
+    host: &dyn FleetControlHost,
+    request: PasteFilesRequest,
+    mut progress: impl FnMut(usize, u64, u64) + Send,
+) -> Result<PasteFilesResponse, String> {
+    let local_device_id = host.local_device_id();
+    let source_peer = request
+        .source_device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != "local" && Some(*id) != local_device_id.as_deref());
+
+    let Some(peer_id) = source_peer else {
+        return super::local_copy::paste_files(request).await;
+    };
+
+    if request.is_cut {
+        return Err("Cross-device cut is not supported; copy the files instead".into());
+    }
+    let workspace_id = request
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "A workspace and destination directory are required".to_string())?;
+    if request.target_directory.trim().is_empty() {
+        return Err("A workspace and destination directory are required".into());
+    }
+
+    let (target, _) = CoreServiceAgentRuntime::scoped_remote_file_target_with_identity(
+        &request.target_directory,
+        None,
+        Some(workspace_id),
+        None,
+        None,
+    )
+    .await?;
+    let _ = target.checked_workspace_directory().await?;
+    let target_is_remote = target.remote;
+
+    let destination = Destination {
+        host,
+        workspace: workspace_id,
+        peer: None,
+        local_directory: None,
+    };
+    let source_workspace_id = request
+        .source_workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut result = PasteFilesResponse {
+        success_count: 0,
+        failed_files: Vec::new(),
+        directory_count: 0,
+    };
+
+    for (index, source_path) in request.source_paths.iter().enumerate() {
+        progress(index, 0, 0);
+        match copy_peer_item_into_destination(
+            host,
+            &destination,
+            target_is_remote,
+            peer_id,
+            source_workspace_id,
+            source_path,
+            &request.target_directory,
+            |done, total| progress(index, done, total),
+        )
+        .await
+        {
+            Ok(is_dir) => {
+                result.success_count += 1;
+                result.directory_count += usize::from(is_dir);
+            }
+            Err(error) => result.failed_files.push(FailedFile {
+                path: source_path.clone(),
+                error: error.to_string(),
+            }),
+        }
+    }
+
     Ok(result)
 }
 
@@ -1195,5 +1617,197 @@ mod tests {
         assert!(local.files[1].is_directory);
         assert!(local.files[1].relative_path.is_none());
         assert!(!local.files[1].staged);
+    }
+
+    struct SourcePeerHost {
+        source_root: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl FleetControlHost for SourcePeerHost {
+        fn local_device_id(&self) -> Option<String> {
+            Some("device-b".into())
+        }
+        async fn navigator(&self) -> Result<FleetNavigator> {
+            Ok(FleetNavigator::default())
+        }
+        async fn device_detail(&self, _: &str) -> Result<FleetDeviceDetail> {
+            unreachable!()
+        }
+        async fn models(&self, _: Option<&str>) -> Result<FleetModels> {
+            unreachable!()
+        }
+        async fn prompts(&self) -> Result<FleetPromptsResponse> {
+            unreachable!()
+        }
+        async fn dispatch_answer(&self, _: &str, _: Value) -> Result<Value> {
+            unreachable!()
+        }
+        async fn fleet_call(&self, peer: &str, command: &str, args: Value) -> Result<Value> {
+            assert_eq!(peer, "device-a");
+            let req = &args["request"];
+            match command {
+                "get_file_metadata" => {
+                    let path = req["path"].as_str().unwrap();
+                    let p = Path::new(path);
+                    assert!(p.starts_with(&self.source_root));
+                    let Ok(meta) = std::fs::symlink_metadata(p) else {
+                        return Ok(json!({
+                            "path": path,
+                            "modified": 0,
+                            "size": 0,
+                            "isFile": false,
+                            "isDir": false,
+                            "isSymlink": false,
+                            "isRemote": false,
+                        }));
+                    };
+                    Ok(json!({
+                        "path": path,
+                        "modified": 0,
+                        "size": meta.len(),
+                        "isFile": meta.is_file(),
+                        "isDir": meta.is_dir(),
+                        "isSymlink": meta.file_type().is_symlink(),
+                        "isRemote": false,
+                    }))
+                }
+                "explorer_get_children" => {
+                    let dir = Path::new(req["path"].as_str().unwrap());
+                    let mut children = Vec::new();
+                    for entry in std::fs::read_dir(dir)? {
+                        let entry = entry?;
+                        let meta = entry.metadata()?;
+                        children.push(json!({
+                            "path": entry.path().to_string_lossy(),
+                            "name": entry.file_name().to_string_lossy(),
+                            "isDirectory": meta.is_dir(),
+                            "size": if meta.is_dir() { Value::Null } else { json!(meta.len()) },
+                        }));
+                    }
+                    Ok(json!(children))
+                }
+                "read_file_chunk" => {
+                    let path = req["filePath"].as_str().unwrap();
+                    let offset = req["offset"].as_u64().unwrap_or(0) as usize;
+                    let limit = req["limit"].as_u64().unwrap_or(PEER_CHUNK_BYTES) as usize;
+                    let data = std::fs::read(path)?;
+                    let start = offset.min(data.len());
+                    let end = start.saturating_add(limit).min(data.len());
+                    let slice = &data[start..end];
+                    Ok(json!({
+                        "path": path,
+                        "offset": start as u64,
+                        "chunkSize": slice.len() as u64,
+                        "totalSize": data.len() as u64,
+                        "revision": format!("{}:0", data.len()),
+                        "contentBase64": base64::engine::general_purpose::STANDARD.encode(slice),
+                        "eof": end >= data.len(),
+                    }))
+                }
+                other => panic!("Unexpected peer command: {other}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn paste_files_with_fleet_streams_files_and_nested_folders_across_devices() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let src_root = source_dir.path().canonicalize().unwrap();
+        let src_file = src_root.join("report.bin");
+        let binary_payload: Vec<u8> = (0..900_123u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src_file, &binary_payload).unwrap();
+
+        let src_folder = src_root.join("项目资料");
+        std::fs::create_dir_all(src_folder.join("nested/empty")).unwrap();
+        std::fs::write(src_folder.join("nested/hello.txt"), b"from device A").unwrap();
+        std::fs::write(src_folder.join("zero.dat"), []).unwrap();
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let owner = crate::service::workspace::legacy_compat::register_local_fixture(
+            target_dir.path(),
+            None,
+        )
+        .await;
+        let dst_root = target_dir.path().canonicalize().unwrap();
+        // Pre-populate collision so auto-rename (`项目资料 (1)`) is verified.
+        std::fs::create_dir(dst_root.join("项目资料")).unwrap();
+        std::fs::write(dst_root.join("项目资料/existing.txt"), b"keep me").unwrap();
+
+        let host = SourcePeerHost {
+            source_root: src_root.clone(),
+        };
+        let mut progress_events = Vec::new();
+        let resp = paste_files_with_fleet(
+            &host,
+            PasteFilesRequest {
+                controller_local: false,
+                workspace_id: Some(owner.id.clone()),
+                source_paths: vec![
+                    src_file.to_string_lossy().to_string(),
+                    src_folder.to_string_lossy().to_string(),
+                    src_root.join("missing.txt").to_string_lossy().to_string(),
+                ],
+                target_directory: dst_root.to_string_lossy().to_string(),
+                is_cut: false,
+                source_device_id: Some("device-a".into()),
+                source_workspace_id: Some("ws-a".into()),
+                transfer_id: Some("xfer-1".into()),
+            },
+            |idx, done, total| progress_events.push((idx, done, total)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.success_count, 2);
+        assert_eq!(resp.directory_count, 1);
+        assert_eq!(resp.failed_files.len(), 1);
+        assert!(resp.failed_files[0].error.contains("does not exist"));
+
+        assert_eq!(
+            std::fs::read(dst_root.join("report.bin")).unwrap(),
+            binary_payload
+        );
+        assert_eq!(
+            std::fs::read(dst_root.join("项目资料/existing.txt")).unwrap(),
+            b"keep me"
+        );
+        assert_eq!(
+            std::fs::read(dst_root.join("项目资料 (1)/nested/hello.txt")).unwrap(),
+            b"from device A"
+        );
+        assert!(dst_root.join("项目资料 (1)/nested/empty").is_dir());
+        assert_eq!(
+            std::fs::metadata(dst_root.join("项目资料 (1)/zero.dat"))
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!(progress_events
+            .iter()
+            .any(|&(idx, done, total)| idx == 0 && done > 0 && done < total));
+
+        // Same-device copy falls through to local_copy::paste_files.
+        let local_resp = paste_files_with_fleet(
+            &host,
+            PasteFilesRequest {
+                controller_local: false,
+                workspace_id: Some(owner.id),
+                source_paths: vec![dst_root.join("report.bin").to_string_lossy().to_string()],
+                target_directory: dst_root.to_string_lossy().to_string(),
+                is_cut: false,
+                source_device_id: Some("device-b".into()),
+                source_workspace_id: None,
+                transfer_id: None,
+            },
+            |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(local_resp.success_count, 1);
+        assert_eq!(
+            std::fs::read(dst_root.join("report (1).bin")).unwrap(),
+            binary_payload
+        );
     }
 }

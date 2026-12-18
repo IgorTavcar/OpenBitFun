@@ -79,9 +79,11 @@ mkdirSync(join(app, "nsh"), { recursive: true });
 
 const runner = join(cargoOutDir(options), "openbitfun-nsh.exe");
 const dll = join(cargoOutDir(options, productEnv), "openbitfun_desktop_lib.dll");
+const rdService = join(cargoOutDir(options, productEnv), "openbitfun-rd-service.exe");
 requireFiles([runner, dll, join(nshOut, "bundle.nshc")]);
 cpSync(runner, join(app, executable));
 cpSync(dll, join(app, "openbitfun_desktop_lib.dll"));
+if (existsSync(rdService)) cpSync(rdService, join(app, "openbitfun-rd-service.exe"));
 copyUiBundle(nshOut, join(app, "nsh"), identity);
 const icon = productIcon(identity, "windows");
 if (existsSync(icon)) cpSync(icon, join(app, "nsh/icon.ico"));

@@ -24,6 +24,10 @@ pub struct SunshinePorts {
     pub https_tcp: u16,
     pub http_tcp: u16,
     pub webui_https_tcp: u16,
+    /// Virtual TCP port on OpenBitFun Link exposing host-hosted `moonlight-web` for mobile controllers.
+    pub host_viewer_tcp: u16,
+    /// Virtual TCP port on OpenBitFun Link serving the full-duplex clipboard & file streaming channel.
+    pub clipboard_tcp: u16,
     pub video_udp: u16,
     pub control_udp: u16,
     pub audio_udp: u16,
@@ -42,6 +46,8 @@ impl SunshinePorts {
             https_tcp: base - 5,
             http_tcp: base,
             webui_https_tcp: base + 1,
+            host_viewer_tcp: base + 2,
+            clipboard_tcp: base + 3,
             video_udp: base + 9,
             control_udp: base + 10,
             audio_udp: base + 11,
@@ -127,7 +133,18 @@ mod tests {
             let p = SunshinePorts::from_base(slot).expect("valid slot");
             assert!(p.https_tcp >= MESH_SUNSHINE_PORT_FIRST);
             assert!(p.rtsp_tcp <= MESH_SUNSHINE_PORT_LAST);
+            assert!(p.host_viewer_tcp >= MESH_SUNSHINE_PORT_FIRST);
+            assert!(p.host_viewer_tcp <= MESH_SUNSHINE_PORT_LAST);
+            assert!(p.clipboard_tcp >= MESH_SUNSHINE_PORT_FIRST);
+            assert!(p.clipboard_tcp <= MESH_SUNSHINE_PORT_LAST);
             assert!(!p.tunneled_tcp_ports().contains(&p.webui_https_tcp));
+            assert!(!p.tunneled_tcp_ports().contains(&p.host_viewer_tcp));
+            assert!(!p.tunneled_tcp_ports().contains(&p.clipboard_tcp));
+            assert!(!p.tunneled_udp_ports().contains(&p.host_viewer_tcp));
+            assert!(!p.tunneled_udp_ports().contains(&p.clipboard_tcp));
+            assert_ne!(p.host_viewer_tcp, p.webui_https_tcp);
+            assert_ne!(p.clipboard_tcp, p.webui_https_tcp);
+            assert_ne!(p.clipboard_tcp, p.host_viewer_tcp);
         }
     }
 }
