@@ -41,7 +41,7 @@ impl Drop for ManagedMoonlightWeb {
 struct ActiveViewerSession {
     session_id: String,
     target_device_id: String,
-    _tunnel: Option<ControllerSunshineTunnel>,
+    tunnel: Option<ControllerSunshineTunnel>,
 }
 
 /// Manages local `moonlight-web` child process and active per-session Link tunnels.
@@ -219,7 +219,7 @@ impl MoonlightViewerManager {
                 ActiveViewerSession {
                     session_id,
                     target_device_id,
-                    _tunnel: tunnel,
+                    tunnel,
                 },
             );
         }
@@ -568,14 +568,43 @@ impl MoonlightViewerManager {
             .map(|s| (s.session_id.clone(), s.target_device_id.clone()))
     }
 
-    pub fn close(&self, viewer_id: &str) -> bool {
-        self.sessions
+    pub async fn close(&self, viewer_id: &str) -> bool {
+        let removed = self
+            .sessions
             .lock()
-            .map(|mut m| m.remove(viewer_id).is_some())
-            .unwrap_or(false)
+            .ok()
+            .and_then(|mut m| m.remove(viewer_id));
+        let Some(mut sess) = removed else {
+            return false;
+        };
+        if let Some(tunnel) = sess.tunnel.take() {
+            tunnel.shutdown().await;
+        }
+        true
     }
 
-    pub fn close_all(&self) {
+    pub async fn close_all(&self) {
+        let drained: Vec<ActiveViewerSession> = self
+            .sessions
+            .lock()
+            .ok()
+            .map(|mut map| map.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for mut sess in drained {
+            if let Some(tunnel) = sess.tunnel.take() {
+                tunnel.shutdown().await;
+            }
+        }
+        if let Ok(mut owners) = self.slot_owners.lock() {
+            owners.clear();
+        }
+        if let Some(mut srv) = self.server.lock().await.take() {
+            let _ = srv.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv.child.wait()).await;
+        }
+    }
+
+    pub fn close_all_sync(&self) {
         if let Ok(mut map) = self.sessions.lock() {
             map.clear();
         }

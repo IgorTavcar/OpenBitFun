@@ -206,6 +206,7 @@ let statsTimer: ReturnType<typeof setInterval> | null = null;
 let openSeq = 0;
 let indicatorInitialized = false;
 let activeMobileTunnelId: number | null = null;
+let pendingClosePromise: Promise<void> | null = null;
 
 function stopStatsPolling(): void {
   if (statsTimer !== null) {
@@ -549,6 +550,13 @@ export async function openRemoteDesktop(
   remoteDesktopHostScreenLocked.set(false);
   remoteDesktopWindowHost()?.open(formatWindowTitle(deviceName));
 
+  // Wait for any in-flight teardown from a prior disconnect so the host releases Link
+  // virtual ports cleanly before we open the new session.
+  if (pendingClosePromise) {
+    await pendingClosePromise.catch(() => undefined);
+    if (seq !== openSeq) return;
+  }
+
   const port = controllerPort();
   try {
     if (port) {
@@ -685,17 +693,28 @@ export async function closeRemoteDesktop(options?: { keepWindow?: boolean }): Pr
   }
 
   const port = controllerPort();
+  const tasks: Array<Promise<unknown>> = [];
   if (tunnelId !== null && port?.remoteDesktopTunnel) {
-    void port.remoteDesktopTunnel.close(tunnelId);
+    tasks.push(port.remoteDesktopTunnel.close(tunnelId).catch(() => undefined));
   }
   if (viewerId && !port) {
-    void invokeCommand("remote_desktop_local_viewer_close", { viewerId }).catch(() => undefined);
+    tasks.push(invokeCommand("remote_desktop_local_viewer_close", { viewerId }).catch(() => undefined));
   } else if (sessionId && target?.deviceId) {
-    void invokeCommand(
-      "remote_desktop_close",
-      { sessionId, reason: "viewer_closed" },
-      { target: target.deviceId === "local" ? undefined : target.deviceId },
-    ).catch(() => undefined);
+    tasks.push(
+      invokeCommand(
+        "remote_desktop_close",
+        { sessionId, reason: "viewer_closed" },
+        { target: target.deviceId === "local" ? undefined : target.deviceId },
+      ).catch(() => undefined),
+    );
+  }
+  if (tasks.length > 0) {
+    const teardown = Promise.all(tasks).then(() => undefined);
+    pendingClosePromise = teardown;
+    await teardown;
+    if (pendingClosePromise === teardown) {
+      pendingClosePromise = null;
+    }
   }
 }
 

@@ -76,6 +76,6 @@ pub(crate) async fn remote_desktop_control(args: &Value) -> Result<Value, String
 pub(crate) async fn remote_desktop_close(args: &Value) -> Result<Value, String> {
     let req: RemoteDesktopCloseRequest = parse_request(args)?;
     let allowed = device::remote_control_allowed().unwrap_or(false);
-    let resp = manager().close_session(req, allowed);
+    let resp = manager().close_session(req, allowed).await;
     serde_json::to_value(resp).map_err(|e| e.to_string())
 }

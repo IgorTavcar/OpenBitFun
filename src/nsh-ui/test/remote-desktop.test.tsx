@@ -606,4 +606,70 @@ describe("Remote Desktop UI integration", () => {
     await app.press("remote-unlock-allowed");
     await app.waitUntil(() => app.layout("id:remote-unlock-change-password") === null);
   });
+
+  test("awaits prior close teardown before reopening so host Link ports never collide", async () => {
+    const timeline: string[] = [];
+    let releaseClose: (() => void) | null = null;
+    const fakeConn: BackendConnection = {
+      kind: "native",
+      state: () => "connected",
+      error: () => "",
+      lastSeq: () => 0,
+      async ready() {
+        return { version: "2.0.0", platform: "macos", dataDir: "/tmp" };
+      },
+      async invoke<T>(command: string): Promise<T> {
+        timeline.push(`start:${command}`);
+        if (command === "remote_desktop_local_viewer_open") {
+          timeline.push(`end:${command}`);
+          return {
+            viewerId: "rdv-seq",
+            sessionId: "rd-seq",
+            viewerUrl: "http://127.0.0.1:49999/api/session-login?token=t&redirect=%2Fstream.html%3FhostId%3D0%26appId%3D1",
+            transportMode: "sunshine_moonlight",
+            routeTier: "direct_lan",
+            codec: "h264",
+            chroma444: false,
+            displays: [],
+          } as T;
+        }
+        if (command === "remote_desktop_local_viewer_close") {
+          await new Promise<void>(resolve => {
+            releaseClose = resolve;
+          });
+          timeline.push(`end:${command}`);
+          return { closed: true } as T;
+        }
+        return {} as T;
+      },
+      subscribe() {
+        return () => undefined;
+      },
+    };
+    installControllerPort(null);
+    installBackendConnection(fakeConn);
+
+    await openRemoteDesktop("dev-remote-1", "HP-PC");
+    const closePromise = closeRemoteDesktop();
+    // Re-open immediately before the previous close RPC resolves.
+    const reopenPromise = openRemoteDesktop("dev-remote-1", "HP-PC");
+    await Promise.resolve();
+    expect(timeline.filter(e => e === "start:remote_desktop_local_viewer_open").length).toBe(1);
+
+    releaseClose?.();
+    await closePromise;
+    await reopenPromise;
+    expect(timeline).toEqual([
+      "start:remote_desktop_local_viewer_open",
+      "end:remote_desktop_local_viewer_open",
+      "start:remote_desktop_local_viewer_close",
+      "end:remote_desktop_local_viewer_close",
+      "start:remote_desktop_local_viewer_open",
+      "end:remote_desktop_local_viewer_open",
+    ]);
+
+    const finalClose = closeRemoteDesktop();
+    releaseClose?.();
+    await finalClose;
+  });
 });

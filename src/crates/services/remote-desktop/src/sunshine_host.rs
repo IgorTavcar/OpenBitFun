@@ -32,7 +32,7 @@ use tokio::process::Child;
 
 use crate::binaries::{find_moonlight_web_binary, find_sunshine_binary, runtime_state_dir};
 use crate::moonlight_viewer::MoonlightViewerManager;
-use crate::ports::{pick_free_local_slot, route_tier_from_mesh, SunshinePorts};
+use crate::ports::{is_local_slot_free, route_tier_from_mesh, SunshinePorts, SUNSHINE_BASE_SLOTS};
 use crate::tunnel::{HostSunshineTunnel, HostViewerTcpTunnel};
 use crate::unlock::RemoteUnlockManager;
 
@@ -56,6 +56,21 @@ struct ManagedSunshine {
     tunnel: Option<HostSunshineTunnel>,
     host_viewer_tunnel: Option<HostViewerTcpTunnel>,
     _state_dir: PathBuf,
+}
+
+impl ManagedSunshine {
+    /// Cleanly tears down all EasyTier virtual port listeners and terminates Sunshine,
+    /// awaiting task & process exit so ports are 100% free before the next session opens.
+    async fn shutdown(mut self) {
+        if let Some(t) = self.host_viewer_tunnel.take() {
+            t.shutdown().await;
+        }
+        if let Some(t) = self.tunnel.take() {
+            t.shutdown().await;
+        }
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+    }
 }
 
 impl Drop for ManagedSunshine {
@@ -244,19 +259,54 @@ impl RemoteDesktopHostManager {
                 None => true,
             };
             if need_spawn {
-                guard.take();
-                let preferred = request.sunshine_base_port;
-                let base = pick_free_local_slot(preferred)?;
-                let ports = SunshinePorts::from_base(base)?;
-                let spawned = self
-                    .spawn_sunshine(
-                        &sunshine_bin.executable,
-                        &sunshine_bin.work_dir,
-                        ports,
-                        link.clone(),
-                    )
-                    .await?;
-                *guard = Some(spawned);
+                if let Some(stale) = guard.take() {
+                    stale.shutdown().await;
+                }
+                let candidates = candidate_slots(request.sunshine_base_port);
+                let mut last_err =
+                    "no free local Sunshine port slot available on 127.0.0.1".to_string();
+                let mut spawned: Option<ManagedSunshine> = None;
+                for base in candidates {
+                    if !is_local_slot_free(base) {
+                        continue;
+                    }
+                    let Ok(ports) = SunshinePorts::from_base(base) else {
+                        continue;
+                    };
+                    // Bind Link tunnel first so an `address in use` Link slot fails fast
+                    // (without spawning Sunshine) and cleanly falls back to the next slot.
+                    let tunnel = match link.clone() {
+                        Some(l) => match HostSunshineTunnel::start(l, ports).await {
+                            Ok(t) => Some(t),
+                            Err(err) if err.to_ascii_lowercase().contains("address in use") => {
+                                log::warn!(
+                                    "Link slot {base} is busy ({err}); trying next Sunshine slot"
+                                );
+                                last_err = err;
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        },
+                        None => None,
+                    };
+                    match self
+                        .spawn_sunshine(&sunshine_bin.executable, &sunshine_bin.work_dir, ports)
+                        .await
+                    {
+                        Ok(mut s) => {
+                            s.tunnel = tunnel;
+                            spawned = Some(s);
+                            break;
+                        }
+                        Err(err) => {
+                            if let Some(t) = tunnel {
+                                t.shutdown().await;
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                *guard = Some(spawned.ok_or(last_err)?);
             } else if let Some(running) = guard.as_mut() {
                 if running.tunnel.is_none() {
                     if let Some(link) = link.clone() {
@@ -297,7 +347,9 @@ impl RemoteDesktopHostManager {
                         None => true,
                     };
                     if need_tunnel {
-                        running.host_viewer_tunnel.take();
+                        if let Some(old) = running.host_viewer_tunnel.take() {
+                            old.shutdown().await;
+                        }
                         running.host_viewer_tunnel = Some(
                             HostViewerTcpTunnel::start(
                                 link,
@@ -364,7 +416,6 @@ impl RemoteDesktopHostManager {
         executable: &PathBuf,
         work_dir: &PathBuf,
         ports: SunshinePorts,
-        link: Option<Arc<Link>>,
     ) -> Result<ManagedSunshine, String> {
         let state_dir = runtime_state_dir("sunshine");
         let creds_dir = state_dir.join("credentials");
@@ -478,16 +529,12 @@ impl RemoteDesktopHostManager {
         }
         if !ready {
             let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             return Err(format!(
                 "Sunshine did not become ready on 127.0.0.1:{}",
                 ports.webui_https_tcp
             ));
         }
-
-        let tunnel = match link {
-            Some(l) => Some(HostSunshineTunnel::start(l, ports).await?),
-            None => None,
-        };
 
         log::info!(
             "Sunshine host ready: base_port={}, webui_port={}",
@@ -500,7 +547,7 @@ impl RemoteDesktopHostManager {
             user,
             pass,
             child,
-            tunnel,
+            tunnel: None,
             host_viewer_tunnel: None,
             _state_dir: state_dir,
         })
@@ -648,7 +695,7 @@ impl RemoteDesktopHostManager {
         Ok(())
     }
 
-    pub fn close_session(
+    pub async fn close_session(
         &self,
         request: RemoteDesktopCloseRequest,
         remote_control_allowed: bool,
@@ -661,12 +708,13 @@ impl RemoteDesktopHostManager {
             (false, true, None)
         };
         if let Some(id) = host_viewer_id {
-            self.host_viewer.close(&id);
+            self.host_viewer.close(&id).await;
         }
         if empty {
-            self.host_viewer.close_all();
-            if let Ok(mut guard) = self.sunshine.try_lock() {
-                guard.take();
+            self.host_viewer.close_all().await;
+            let managed = self.sunshine.lock().await.take();
+            if let Some(m) = managed {
+                m.shutdown().await;
             }
         }
         if closed {
@@ -677,16 +725,45 @@ impl RemoteDesktopHostManager {
 
     /// Immediately terminates all sessions, Link tunnels, and Sunshine (called when
     /// "Allow other devices to control this device" is turned off or during app shutdown).
-    pub fn close_all(&self, remote_control_allowed: bool) {
+    pub async fn close_all(&self, remote_control_allowed: bool) {
         if let Ok(mut map) = self.sessions.lock() {
             map.clear();
         }
-        self.host_viewer.close_all();
+        self.host_viewer.close_all().await;
+        let managed = self.sunshine.lock().await.take();
+        if let Some(m) = managed {
+            m.shutdown().await;
+        }
+        self.emit_indicator(remote_control_allowed);
+    }
+
+    /// Best-effort synchronous teardown used only during process exit when no async
+    /// runtime is available to await shutdown.
+    pub fn close_all_sync(&self, remote_control_allowed: bool) {
+        if let Ok(mut map) = self.sessions.lock() {
+            map.clear();
+        }
+        self.host_viewer.close_all_sync();
         if let Ok(mut guard) = self.sunshine.try_lock() {
             guard.take();
         }
         self.emit_indicator(remote_control_allowed);
     }
+}
+
+fn candidate_slots(preferred: Option<u16>) -> Vec<u16> {
+    let mut order = Vec::with_capacity(SUNSHINE_BASE_SLOTS.len());
+    if let Some(p) = preferred {
+        if SUNSHINE_BASE_SLOTS.contains(&p) {
+            order.push(p);
+        }
+    }
+    for &slot in &SUNSHINE_BASE_SLOTS {
+        if !order.contains(&slot) {
+            order.push(slot);
+        }
+    }
+    order
 }
 
 fn basic_auth_header(user: &str, pass: &str) -> String {
@@ -718,5 +795,15 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("remote_control_disabled"), "got: {err}");
+    }
+
+    #[test]
+    fn candidate_slots_prioritize_preferred_and_cover_all_fallbacks() {
+        let slots = candidate_slots(Some(48069));
+        assert_eq!(slots.first().copied(), Some(48069));
+        assert_eq!(slots.len(), SUNSHINE_BASE_SLOTS.len());
+        for &slot in &SUNSHINE_BASE_SLOTS {
+            assert!(slots.contains(&slot));
+        }
     }
 }

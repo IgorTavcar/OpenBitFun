@@ -67,12 +67,26 @@ fn viewer_manager() -> &'static Arc<MoonlightViewerManager> {
 /// Immediately terminates any active incoming Remote Desktop sessions (called when the
 /// user turns off "Allow other devices to control this device" or during host shutdown).
 pub fn close_all_host_sessions(remote_control_allowed: bool) {
-    host_manager().close_all(remote_control_allowed);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let mgr = Arc::clone(host_manager());
+        handle.spawn(async move {
+            mgr.close_all(remote_control_allowed).await;
+        });
+    } else {
+        host_manager().close_all_sync(remote_control_allowed);
+    }
 }
 
 /// Closes any outbound local Moonlight-Web viewer bridges (e.g. on sign-out or quit).
 pub fn close_all_local_viewers() {
-    viewer_manager().close_all();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let mgr = Arc::clone(viewer_manager());
+        handle.spawn(async move {
+            mgr.close_all().await;
+        });
+    } else {
+        viewer_manager().close_all_sync();
+    }
 }
 
 /// Reports host Remote Desktop capabilities and Sunshine/Moonlight sidecar availability.
@@ -114,7 +128,7 @@ pub async fn remote_desktop_close(
     request: RemoteDesktopCloseRequest,
 ) -> Result<RemoteDesktopCloseResponse, String> {
     let allowed = device::remote_control_allowed().unwrap_or(false);
-    Ok(host_manager().close_session(request, allowed))
+    Ok(host_manager().close_session(request, allowed).await)
 }
 
 /// Returns active incoming sessions controlling THIS device (`ControllerLocal`).
@@ -261,7 +275,7 @@ pub async fn remote_desktop_local_viewer_close(
     request: RemoteDesktopLocalViewerCloseRequest,
 ) -> Result<RemoteDesktopLocalViewerCloseResponse, String> {
     let target = viewer_manager().session_target(&request.viewer_id);
-    let closed = viewer_manager().close(&request.viewer_id);
+    let closed = viewer_manager().close(&request.viewer_id).await;
     if let Some((session_id, target_device_id)) = target {
         let _ = crate::fleet::fleet_api::fleet_call_typed(FleetCallRequest {
             target: Some(target_device_id),
