@@ -1103,7 +1103,10 @@ function transcriptColumnWidth(cap: number) {
 }
 function paneColumnPadX(hasRail: boolean): number {
   const base = sessionsPadX();
-  return !compactLayout() && hasRail ? Math.max(base, 34) : base;
+  if (compactLayout() || !hasRail) return base;
+  // Leave room between the resize handle and the jump rail only when the rail is visible.
+  const { turnRailOffset, turnRailWidth } = designTokens.metrics.flowChat;
+  return Math.max(base, turnRailOffset + turnRailWidth + space.sm);
 }
 
 const secondaryMentionOwner: MentionOwner = {
@@ -15939,7 +15942,7 @@ function SessionPane(props: {
   });
 
   const padX = () => projection.padX(compact);
-  const column = createSessionColumn();
+  const column = createSessionColumn(padX);
 
   return (
     <SessionColumnWidth.Provider value={column.width}>

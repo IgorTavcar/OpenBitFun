@@ -1,21 +1,17 @@
 import { cleanup, computed, context, effect, keymap, lifecycle, signal, View, type ViewRef } from "nsh";
 import { currentWindow, isAvailable as desktopWindowsAvailable } from "nsh/desktop";
 import { CONTENT_WIDTH_STEP, contentWidth, MIN_CONTENT_WIDTH, resetContentWidth, setContentWidth } from "../contentWidthStore";
-import { designTokens } from "../generated/designTokens";
 import { tr } from "../i18n";
 import { compactLayout, palette, radii, space } from "../theme";
 import { motionReduced, MOTION_DURATION } from "./motion";
 
-const { turnRailOffset, turnRailWidth } = designTokens.metrics.flowChat;
-const gutter = turnRailOffset + turnRailWidth + space.sm;
-
 // A split pane previews its own column. Only the committed preference is shared.
 export const SessionColumnWidth = context<() => number>(contentWidth);
 
-export function createSessionColumn() {
+export function createSessionColumn(padX: () => number) {
   const pane = signal(0);
   const draft = signal<number | null>(null);
-  const max = computed(() => Math.max(0, Math.floor(pane() - 2 * gutter)));
+  const max = computed(() => Math.max(0, Math.floor(pane() - 2 * padX())));
   const width = computed(() => compactLayout() || !max() ? contentWidth() : Math.min(draft() ?? contentWidth(), max()));
   return { pane, draft, width, max };
 }
