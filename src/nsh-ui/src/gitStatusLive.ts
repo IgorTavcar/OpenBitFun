@@ -72,7 +72,7 @@ function matchesWatched(origin: string, workspaceId: unknown, repositoryPath: un
   if (!watched) return false;
   if (fleetActive() && origin && watched.deviceId && origin !== watched.deviceId) return false;
   if (typeof workspaceId === "string" && workspaceId) {
-    return workspaceId === watched.workspaceId;
+    return workspaceId === watched.workspaceId && (!repositoryPath || repositoryPath === watched.repositoryPath);
   }
   return typeof repositoryPath === "string" && repositoryPath === watched.repositoryPath;
 }

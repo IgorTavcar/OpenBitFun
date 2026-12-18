@@ -9,6 +9,11 @@ import { TabGroup } from "../ui/TabGroup";
 import { basename, formatCount, formatPlural, formatRelativeTime } from "../format";
 import { currentLocale, localizeHostError, tr } from "../i18n";
 import {
+  chooseRepository,
+  rescanRepositories,
+  revealGitDetail,
+  discardGitFile,
+  type SelectedGitFile,
   addGitWorktree,
   addWorktreeModalOpen,
   cancelDiscardGitFile,
@@ -54,7 +59,6 @@ import {
   newWorktreeCreateBranch,
   openAddWorktreeModal,
   openCreateBranchModal,
-  probeAndLoadGit,
   pullCurrentBranch,
   pushCurrentBranch,
   refreshGitWorkbench,
@@ -113,6 +117,7 @@ import {
   setCommitAmend,
   switchCommitMessage,
 } from "../gitWorkbenchStore";
+import { currentRepository, gitCatalog, groupedChanges, repositoryRoot, repositorySnapshots, type GitRepositoryEntry } from "../gitRepositories";
 import { fleetDeviceById } from "../fleetStore";
 import { toolDeviceId as deviceContext, toolWorkspace as activeWorkspace } from "../auxScope";
 import { navigateScene, openInAuxPane } from "../state";
@@ -608,7 +613,7 @@ function GitFileRow(props: GitFileRowProps) {
 /** Opens a changed file's working copy in the Files editor (the aux pane when compact). */
 function openWorkingCopyInFiles(path: string, compact: boolean): void {
   const ws = activeWorkspace();
-  const root = ws?.rootPath ?? "";
+  const root = repositoryRoot();
   const remote = isRemoteWorkspaceRecord(ws);
   const isAbs = path.startsWith("/") || (!remote && /^[A-Za-z]:[\\/]/.test(path));
   const fullPath = isAbs || !root ? path : joinWorkspacePath(root, path, remote);
@@ -633,6 +638,12 @@ function WorkingCopyView(props: { compact?: boolean; stacked?: boolean; aux?: bo
   effect(() => {
     if (!selectedGitFile()) {
       detailOpen.set(false);
+    }
+  });
+  effect(() => {
+    if (revealGitDetail() && selectedGitFile()) {
+      detailOpen.set(true);
+      revealGitDetail.set(false);
     }
   });
   // Collapse the split only on a confirmed clean worktree. A live filter,
@@ -2629,7 +2640,12 @@ function GitBranchControls(props: { compact?: boolean }) {
   );
 }
 
-function GitSyncActions(props: { compact?: boolean }) {
+function hasRepositoryPicker(): boolean {
+  const catalog = gitCatalog();
+  return !!catalog && (currentRepository()?.id !== "." || catalog.repositories.length > 1 || catalog.incomplete);
+}
+
+function GitSyncActions(props: { compact?: boolean; onAdd: () => void }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: props.compact ? 2 : 4, flexShrink: 0 }}>
       <If when={gitBusy() || gitActionBusy()}>
@@ -2653,14 +2669,20 @@ function GitSyncActions(props: { compact?: boolean }) {
         disabled={gitRepoState() !== "trusted" || gitActionBusy()}
         onPress={() => void pushCurrentBranch()}
       />
-      <IconButton
-        icon="refresh"
-        size="sm"
-        accessibilityLabel="git-refresh"
-        tooltip={tr("git.refreshRepo")}
-        disabled={gitBusy() || gitActionBusy()}
-        onPress={() => void refreshGitWorkbench()}
-      />
+      <If when={!hasRepositoryPicker()}>
+        <IconButton
+          icon="refresh"
+          size="sm"
+          accessibilityLabel="git-refresh"
+          tooltip={tr("git.refreshRepo")}
+          disabled={gitBusy() || gitActionBusy()}
+          onPress={() => void rescanRepositories()}
+        />
+        <If when={gitCatalog()}>
+          <IconButton size="sm" icon="plus" accessibilityLabel="git-add-repository"
+            tooltip={tr("git.addRepository")} onPress={props.onAdd} />
+        </If>
+      </If>
     </View>
   );
 }
@@ -2709,7 +2731,161 @@ function BranchSwitchBlockerBar() {
   );
 }
 
+function RepositoryPicker(props: { adding: ReturnType<typeof signal<boolean>> }) {
+  const adding = props.adding;
+  const path = signal("");
+  const entries = () => gitCatalog()?.repositories ?? [];
+  const disabled = () => gitBusy() || gitActionBusy() || gitAiGenerating();
+  const submit = async () => {
+    if (!path().trim() || disabled()) return;
+    await rescanRepositories(path().trim());
+    if (!gitError()) {
+      adding.set(false);
+      path.set("");
+    }
+  };
+  return (
+    <View style={{ flexShrink: 0, paddingHorizontal: space.sm, paddingVertical: space.xs, gap: space.xs }}>
+      <If when={hasRepositoryPicker()}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <If when={entries().length > 0} else={<Text style={textStyle("caption")}>{tr("git.repositories")}</Text>}>
+              <SelectDropdown<string>
+                variant="ghost" size="sm" searchable={entries().length > 6}
+                accessibilityLabel="git-repository-switcher"
+                disabled={disabled() || entries().length === 1}
+                value={currentRepository()?.id ?? ""}
+                placeholder={tr("git.allRepositories")}
+                options={[
+                  ...(entries().length > 1 ? [{ value: "", label: tr("git.allRepositories") }] : []),
+                  ...entries().map(repo => ({
+                    value: repo.id, label: repo.worktree ? tr("git.linkedCheckout", { name: repo.label }) : repo.label,
+                  })),
+                ]}
+                onChange={id => void chooseRepository(id)}
+              />
+            </If>
+          </View>
+          <IconButton size="sm" icon="refresh" accessibilityLabel="git-rescan" disabled={disabled()}
+            tooltip={tr("git.rescan")} onPress={() => void rescanRepositories()} />
+          <IconButton size="sm" icon="plus" accessibilityLabel="git-add-repository" disabled={disabled()}
+            active={adding()} tooltip={tr("git.addRepository")} onPress={() => adding.update(value => !value)} />
+        </View>
+      </If>
+      <If when={adding()}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <InputBox size="sm" value={path()} onChange={path.set} accessibilityLabel="git-repository-path"
+              placeholder={tr("git.relativeRepository")} onSubmit={() => void submit()} />
+          </View>
+          <Button size="sm" label={tr("common.add")} disabled={disabled() || !path().trim()}
+            accessibilityLabel="git-add-repository-submit" onPress={() => void submit()} />
+        </View>
+      </If>
+      <If when={gitCatalog()?.incomplete}>
+        <Text style={textStyle("caption", { color: palette().textSecondary })}>{tr("git.partialScan")}</Text>
+      </If>
+    </View>
+  );
+}
+
+function RepositoryChanges(props: { repo: GitRepositoryEntry }) {
+  const expanded = signal(true);
+  const snapshot = () => repositorySnapshots()[props.repo.path];
+  const status = () => snapshot()?.status;
+  const confirm = signal<SelectedGitFile | null>(null);
+  const busy = () => gitActionBusy() || gitBusy();
+  function fileRow(path: string, kind: SelectedGitFile["kind"], letter: string) {
+    const staged = kind === "staged";
+    const target = { path, kind, staged };
+    const id = `${props.repo.id}-${kind}-${path}`;
+    return <GitFileRow displayPath={path} letter={letter} selected={false}
+      tone={staged ? "success" : kind === "conflict" ? "danger" : "warning"}
+      rowLabel={`git-change-${id}`} disabled={busy()} touch={compactLayout()}
+      primaryIcon={staged ? "arrow-left" : "plus"}
+      primaryLabel={`git-toggle-${id}`} primaryTooltip={tr(staged ? "git.unstage" : "git.stageFile")}
+      discardIcon={kind === "untracked" ? "trash" : "undo"}
+      discardLabel={`git-discard-${id}`} discardTooltip={tr("common.discardChanges")}
+      onSelect={() => void chooseRepository(props.repo.id, target)}
+      onPrimaryAction={() => void (staged ? unstageGitFiles([path], props.repo) : stageGitFiles([path], false, props.repo))}
+      onDiscard={() => confirm.set(target)}
+    />;
+  }
+  return (
+    <View style={{ gap: space.xs }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+        <IconButton size="sm" icon={expanded() ? "chevron-down" : "chevron-right"}
+          accessibilityLabel={`git-collapse-${props.repo.id}`} tooltip={props.repo.label}
+          onPress={() => expanded.update(value => !value)} />
+        <View role="button" accessibilityLabel={`git-repository-${props.repo.id}`}
+          onPress={() => void chooseRepository(props.repo.id)}
+          style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: space.sm,
+            minHeight: layout.navItemHeight, paddingHorizontal: space.xs, borderRadius: radii.sm, cursor: "pointer" }}
+          hoverStyle={{ backgroundColor: palette().panelHover }}>
+          <Text style={{ ...textStyle("label"), flex: 1, minWidth: 0, fontWeight: uiFontWeight("600"),
+            numberOfLines: 1, textOverflow: "ellipsis-middle" }}>{props.repo.label}</Text>
+          <If when={props.repo.worktree}><Icon name="git-branch" size={14} color={palette().textMuted} /></If>
+          <If when={status()}>
+            {value => <>
+              <Text style={{ ...textStyle("caption", { color: palette().textSecondary }), flexShrink: 1,
+                numberOfLines: 1, textOverflow: "ellipsis-middle" }}>{value().current_branch}</Text>
+              <Text style={textStyle("caption", { tabular: true })}>{formatCount(value().changed_file_count ?? 0)}</Text>
+            </>}
+          </If>
+          <If when={!snapshot()}><Spinner size={12} /></If>
+          <Icon name="chevron-right" size={12} color={palette().textMuted} />
+        </View>
+      </View>
+      <If when={expanded()}>
+        <If when={snapshot()?.error}>
+          {message => <Text style={textStyle("caption", { color: palette().textSecondary })}>{localizeHostError(message())}</Text>}
+        </If>
+        <If when={confirm()}>
+          {target => <InlineConfirmBar danger
+            message={tr(target().kind === "untracked" ? "git.deleteUntrackedConfirm" : "git.discardEditsConfirm",
+              { path: props.repo.label + "/" + target().path })}
+            confirmLabel={tr(target().kind === "untracked" ? "common.delete" : "common.discard")}
+            cancelLabel={tr("common.cancel")} onCancel={() => confirm.set(null)}
+            onConfirm={() => { const file = target(); confirm.set(null); void discardGitFile(file, props.repo); }} />}
+        </If>
+        <If when={status()}>
+          {value => <>
+            <GitGroupRows items={value().conflicts ?? []} keyOf={path => path} testID={`conflicts-${props.repo.id}`}>
+              {path => fileRow(path(), "conflict", "!")}
+            </GitGroupRows>
+            <GitGroupRows items={value().staged} keyOf={file => file.path + file.status} testID={`staged-${props.repo.id}`}>
+              {file => fileRow(file().path, "staged", file().index_status || file().status)}
+            </GitGroupRows>
+            <GitGroupRows items={value().unstaged} keyOf={file => file.path + file.status} testID={`unstaged-${props.repo.id}`}>
+              {file => fileRow(file().path, "unstaged", file().workdir_status || file().status)}
+            </GitGroupRows>
+            <GitGroupRows items={value().untracked} keyOf={path => path} testID={`untracked-${props.repo.id}`}>
+              {path => fileRow(path(), "untracked", "?")}
+            </GitGroupRows>
+          </>}
+        </If>
+      </If>
+    </View>
+  );
+}
+
+function AllRepositories() {
+  return <Scroll wheelLineHeight={desktopWheelLineHeight()} smoothWheel style={{ flex: 1, minHeight: 0 }}
+    contentStyle={{ padding: space.sm, gap: space.sm }}>
+    <If when={gitTab() !== "working"}>
+      <Text style={textStyle("caption", { color: palette().textSecondary })}>{tr("git.chooseRepository")}</Text>
+    </If>
+    <Each of={gitCatalog()?.repositories ?? []} key={repo => repo.path}>
+      {repo => <If when={gitTab() === "working"} else={
+        <Button size="sm" variant="ghost" label={repo().label} onPress={() => void chooseRepository(repo().id)} />
+      }><RepositoryChanges repo={repo()} /></If>}
+    </Each>
+  </Scroll>;
+}
+
 export function GitScene(props: GitSceneProps = {}) {
+  const addingRepository = signal(false);
+  const toggleAddRepository = () => addingRepository.update(value => !value);
   const sceneWidth = createSceneWidth();
   // Width-driven: stacked (< 600px, narrow side AuxPane or phone) stacks header & list -> detail;
   // wide (>= 600px, including bottom-docked AuxPane & full-page) renders a single header row + side-by-side split.
@@ -2722,6 +2898,7 @@ export function GitScene(props: GitSceneProps = {}) {
     deviceContext();
     const ws = activeWorkspace();
     // Only the workspace (and device scope) re-runs this; the probe's own state does not.
+    addingRepository.set(false);
     untracked(() => void syncGitWorkspace(ws));
   });
   // Live status while the scene is on screen: the host publishes every status
@@ -2756,7 +2933,11 @@ export function GitScene(props: GitSceneProps = {}) {
           message={tr("pane.terminal.offline", { device: deviceLabel() })}
         />
       </If>
+      <If when={hasRepositoryPicker() || addingRepository()}>
+        <RepositoryPicker adding={addingRepository} />
+      </If>
       <BranchSwitchBlockerBar />
+      <If when={groupedChanges()} else={
       <If
         when={narrow()}
         else={
@@ -2768,18 +2949,24 @@ export function GitScene(props: GitSceneProps = {}) {
                 <GitViewTabs options={gitTabs()} />
               </View>
             </>}
-            trailing={<GitSyncActions compact={props.compact} />} />
+            trailing={<GitSyncActions compact={props.compact} onAdd={toggleAddRepository} />} />
         }
       >
         <View style={{ flexShrink: 0 }}>
           <Toolbar size="sm" style={toolBarStyle()}
-            leading={<GitBranchControls compact />} trailing={<GitSyncActions compact />} />
+            leading={<GitBranchControls compact />} trailing={<GitSyncActions compact onAdd={toggleAddRepository} />} />
           <View style={{ paddingHorizontal: space.sm, paddingBottom: space.xs }}>
             <GitViewTabs options={compactGitTabs()} />
           </View>
         </View>
       </If>
 
+      }>
+        <View style={{ paddingHorizontal: space.sm, paddingBottom: space.xs }}>
+          <GitViewTabs options={compactGitTabs()} />
+        </View>
+      </If>
+      <If when={gitRepoState() === "grouped"}><AllRepositories /></If>
       <If
         when={
           Boolean(gitError()) &&
@@ -2857,7 +3044,7 @@ export function GitScene(props: GitSceneProps = {}) {
               title={tr("git.inspectErrorTitle")}
               subtitle={gitError() ? localizeHostError(gitError()) : tr("git.inspectErrorFallback")}
               actionLabel={tr("common.retry")}
-              onAction={() => void probeAndLoadGit(activeWorkspace())}
+              onAction={() => void rescanRepositories()}
             />
           </View>
         </Scroll>
@@ -2884,7 +3071,7 @@ export function GitScene(props: GitSceneProps = {}) {
                 {gitTrustReport()?.detail
                   ? localizeHostError(gitTrustReport()!.detail)
                   : tr("git.trustDetailFallback", {
-                      path: activeWorkspace()?.rootPath ?? tr("terminal.thisWorkspace"),
+                      path: repositoryRoot() || tr("terminal.thisWorkspace"),
                     })}
               </Text>
               <If when={gitTrustReport()?.manualCommand ?? ""}>
@@ -2942,7 +3129,7 @@ export function GitScene(props: GitSceneProps = {}) {
                   variant="secondary"
                   size="sm"
                   disabled={gitBusy()}
-                  onPress={() => void probeAndLoadGit(activeWorkspace())}
+                  onPress={() => void rescanRepositories()}
                 />
               </View>
             </SectionCard>
@@ -2966,8 +3153,8 @@ export function GitScene(props: GitSceneProps = {}) {
             <EmptyStateCard
               icon="git-branch"
               title={tr("git.notRepoTitle")}
-              subtitle={tr("git.notRepoSubtitle")}
-              actionLabel={tr("git.initWithAgent")}
+              subtitle={tr(gitCatalog()?.incomplete ? "git.partialScan" : "git.notRepoSubtitle")}
+              actionLabel={gitCatalog()?.incomplete || currentRepository() ? undefined : tr("git.initWithAgent")}
               onAction={() => void initializeRepositoryWithAgent()}
             />
             <View style={{ alignItems: "center" }}>
@@ -2975,7 +3162,7 @@ export function GitScene(props: GitSceneProps = {}) {
                 label={tr("git.checkAgain")}
                 variant="secondary"
                 size="sm"
-                onPress={() => void probeAndLoadGit(activeWorkspace())}
+                onPress={() => void rescanRepositories()}
               />
             </View>
           </View>

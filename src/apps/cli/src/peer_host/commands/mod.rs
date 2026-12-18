@@ -599,6 +599,7 @@ pub(crate) fn dispatch<'a>(
 
         // Workspace-scoped Git operations
         "git_is_repository"
+        | "git_list_workspace_repositories"
         | "git_get_repository_trust"
         | "git_get_graph"
         | "git_get_repository"
@@ -925,6 +926,7 @@ pub(crate) const HANDLED_COMMANDS: &[&str] = &[
     "get_decision_model_credential_status",
     "git_get_repository_trust",
     "git_is_repository",
+    "git_list_workspace_repositories",
     "git_get_repository",
     "git_get_repository_basic",
     "git_get_status",

@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
   "catalogDigest": "20855011d5fe66dd1e7be2aac06ff16c9edda5892ca8fc8f9f69332349bd8df7",
-  "commandCount": 748,
+  "commandCount": 749,
   "coverage": {
-    "commandCount": 748,
-    "documentedCommandCount": 653,
+    "commandCount": 749,
+    "documentedCommandCount": 654,
     "implementationCommandCount": 95,
     "implementationDigest": "298ff97393760cfc4804040fb814b52e55df73729c97fd47a3a039ef6b531c84"
   },
@@ -5141,7 +5141,7 @@
       "visibility": "documented",
       "rustPath": "git_get_graph",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
-      "signature": "fn git_get_graph( state: State<'_, AppState>, repository_path: Option<String>, workspace_id: Option<String>, max_count: Option<usize>, branch_name: Option<String>, ) -> Result<openbitfun_core::service::git::GitGraph, String>",
+      "signature": "fn git_get_graph( state: State<'_, AppState>, repository_path: Option<String>, workspace_id: Option<String>, repository_id: Option<String>, max_count: Option<usize>, branch_name: Option<String>, ) -> Result<openbitfun_core::service::git::GitGraph, String>",
       "remoteWorkspacePolicy": "RemoteUnsupported"
     },
     {
@@ -5242,6 +5242,22 @@
       "rustPath": "git_is_repository",
       "sourceFile": "src/apps/desktop/src/api/git_api.rs",
       "signature": "fn git_is_repository( state: State<'_, AppState>, startup_trace: State<'_, DesktopStartupTrace>, request: GitRepositoryRequest, ) -> Result<bool, String>",
+      "remoteWorkspacePolicy": "RemoteRouted"
+    },
+    {
+      "id": "git_list_workspace_repositories",
+      "moduleId": "git",
+      "capabilityId": "feature.git",
+      "capabilityIds": [
+        "feature.git"
+      ],
+      "documentedItemIds": [
+        "feature.git:status-diff"
+      ],
+      "visibility": "documented",
+      "rustPath": "git_list_workspace_repositories",
+      "sourceFile": "src/apps/desktop/src/api/git_api.rs",
+      "signature": "fn git_list_workspace_repositories( state: State<'_, AppState>, request: GitWorkspaceRepositoriesRequest, ) -> Result<GitWorkspaceRepositories, String>",
       "remoteWorkspacePolicy": "RemoteRouted"
     },
     {

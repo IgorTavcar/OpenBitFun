@@ -1004,6 +1004,14 @@ export const zhCNMessages: Record<MessageKey, string> = {
   "files.liveEdit": "实时编辑",
 
   // ── Git 场景 ──
+  "git.repositories": "仓库",
+  "git.allRepositories": "所有仓库",
+  "git.linkedCheckout": "{{name}}（工作树）",
+  "git.rescan": "重新扫描仓库",
+  "git.addRepository": "添加仓库",
+  "git.relativeRepository": "相对于工作区的目录",
+  "git.partialScan": "部分目录未能扫描，可输入相对路径添加仓库。",
+  "git.chooseRepository": "请选择要操作的仓库。",
   "git.title": "Git 工作台",
   "git.inspecting": "正在检查仓库状态…",
   "git.refreshRepo": "刷新仓库状态",

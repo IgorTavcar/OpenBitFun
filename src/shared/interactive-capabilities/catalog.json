@@ -3346,7 +3346,8 @@
             "command:git_get_diff",
             "command:git_get_repository",
             "command:git_get_repository_basic",
-            "command:git_is_repository"
+            "command:git_is_repository",
+            "command:git_list_workspace_repositories"
           ]
         },
         {

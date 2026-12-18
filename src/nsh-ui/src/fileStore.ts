@@ -1890,10 +1890,11 @@ let watchListenersInstalled = false;
 const pendingDirectories = new Set<string>();
 const pendingFiles = new Map<string, "modify" | "remove">();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
-const workspaceChangeSubscribers = new Set<() => void>();
+let pendingStructureChange = false;
+const workspaceChangeSubscribers = new Set<(structureChanged: boolean) => void>();
 
 /** Hears a coalesced batch of disk changes under the active workspace (Git status, …). */
-export function subscribeWorkspaceFileChanges(handler: () => void): () => void {
+export function subscribeWorkspaceFileChanges(handler: (structureChanged: boolean) => void): () => void {
   workspaceChangeSubscribers.add(handler);
   return () => {
     workspaceChangeSubscribers.delete(handler);
@@ -1924,6 +1925,7 @@ function handleFileSystemEvents(payload: unknown): void {
     for (const path of paths) {
       if (!isUnderRoot(path, root)) continue;
       relevant = true;
+      if (kind === "create" || kind === "remove" || kind === "rename") pendingStructureChange = true;
       pendingDirectories.add(parentOf(path));
       if (kind !== "create") {
         pendingFiles.set(path, kind === "remove" || (kind === "rename" && path === event.from) ? "remove" : "modify");
@@ -1939,6 +1941,8 @@ function handleFileSystemEvents(payload: unknown): void {
 }
 
 async function flushFileSystemChanges(): Promise<void> {
+  const structureChanged = pendingStructureChange;
+  pendingStructureChange = false;
   const directories = [...pendingDirectories];
   const files = [...pendingFiles.entries()];
   pendingDirectories.clear();
@@ -1949,7 +1953,7 @@ async function flushFileSystemChanges(): Promise<void> {
   void loadGitStatus({ quiet: true });
   for (const handler of [...workspaceChangeSubscribers]) {
     try {
-      handler();
+      handler(structureChanged);
     } catch (error) {
       console.error("file change subscriber failed", error);
     }
