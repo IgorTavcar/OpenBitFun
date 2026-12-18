@@ -1250,7 +1250,7 @@ function AllowUnlockRow() {
             )}
           </If>
           <If when={modalError()}>
-            {err => <FloatingNotice tone="danger" message={err()} />}
+            {err => <InlineBanner tone="danger" message={err()} />}
           </If>
         </View>
       </ModalDialog>

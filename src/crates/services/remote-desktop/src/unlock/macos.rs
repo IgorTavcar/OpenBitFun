@@ -1,15 +1,16 @@
-//! macOS lock-screen detection, in-process PAM password verification, Screen Sharing
-//! setup check, and loopback ARD Type-30 automatic unlock.
+//! macOS lock-screen detection, in-process OpenDirectory password verification,
+//! Screen Sharing setup check, and loopback ARD Type-30 automatic unlock.
 
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::c_void;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::ptr;
 use std::time::Duration;
 
-use core_foundation::base::{CFType, TCFType};
+use core_foundation::base::{CFAllocatorRef, CFRelease, CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
-use core_foundation::string::CFString;
+use core_foundation::error::CFErrorRef;
+use core_foundation::string::{CFString, CFStringRef};
 use openbitfun_services_core::process_manager::create_tokio_command;
 
 use super::rfb_ard;
@@ -20,99 +21,39 @@ extern "C" {
 }
 
 // ---------------------------------------------------------------------------
-// macOS OpenPAM (`libpam.2.dylib`) FFI for in-process password verification
-// (never passes the user's password on any command line).
+// macOS OpenDirectory (`OpenDirectory.framework` / CFOpenDirectory) FFI for
+// in-process login password verification (never passes passwords via argv,
+// and avoids `/etc/pam.d/checkpw` `use_first_pass` conversation quirks).
 // ---------------------------------------------------------------------------
 
-const PAM_SUCCESS: c_int = 0;
-const PAM_BUF_ERR: c_int = 5;
-const PAM_CONV_ERR: c_int = 6;
-const PAM_PROMPT_ECHO_OFF: c_int = 1;
+const OD_NODE_TYPE_LOCAL_NODES: u32 = 0x2200;
+const OD_NODE_TYPE_AUTHENTICATION: u32 = 0x2201;
 
-#[repr(C)]
-struct PamMessage {
-    msg_style: c_int,
-    msg: *const c_char,
-}
-
-#[repr(C)]
-struct PamResponse {
-    resp: *mut c_char,
-    resp_retcode: c_int,
-}
-
-type PamConvFn = unsafe extern "C" fn(
-    num_msg: c_int,
-    msg: *mut *const PamMessage,
-    resp: *mut *mut PamResponse,
-    appdata_ptr: *mut c_void,
-) -> c_int;
-
-#[repr(C)]
-struct PamConv {
-    conv: PamConvFn,
-    appdata_ptr: *mut c_void,
-}
-
-#[repr(C)]
-struct PamHandle {
-    _opaque: [u8; 0],
-}
-
-#[link(name = "pam")]
+#[link(name = "OpenDirectory", kind = "framework")]
 extern "C" {
-    fn pam_start(
-        service_name: *const c_char,
-        user: *const c_char,
-        pam_conversation: *const PamConv,
-        pamh: *mut *mut PamHandle,
-    ) -> c_int;
-    fn pam_authenticate(pamh: *mut PamHandle, flags: c_int) -> c_int;
-    fn pam_end(pamh: *mut PamHandle, pam_status: c_int) -> c_int;
-}
+    static kODSessionDefault: *const c_void;
+    static kODRecordTypeUsers: CFStringRef;
 
-unsafe extern "C" fn password_pam_conv(
-    num_msg: c_int,
-    msg: *mut *const PamMessage,
-    resp: *mut *mut PamResponse,
-    appdata_ptr: *mut c_void,
-) -> c_int {
-    if num_msg <= 0 || msg.is_null() || resp.is_null() || appdata_ptr.is_null() {
-        return PAM_CONV_ERR;
-    }
-    let count = num_msg as usize;
-    let responses =
-        unsafe { libc::calloc(count, std::mem::size_of::<PamResponse>()) } as *mut PamResponse;
-    if responses.is_null() {
-        return PAM_BUF_ERR;
-    }
-    let password_ptr = appdata_ptr as *const c_char;
-    for i in 0..count {
-        let message_ptr = unsafe { *msg.add(i) };
-        if message_ptr.is_null() {
-            continue;
-        }
-        let style = unsafe { (*message_ptr).msg_style };
-        if style == PAM_PROMPT_ECHO_OFF {
-            let dup = unsafe { libc::strdup(password_ptr) };
-            if dup.is_null() {
-                for j in 0..i {
-                    let prev = unsafe { (*responses.add(j)).resp };
-                    if !prev.is_null() {
-                        unsafe { libc::free(prev as *mut c_void) };
-                    }
-                }
-                unsafe { libc::free(responses as *mut c_void) };
-                return PAM_BUF_ERR;
-            }
-            unsafe {
-                (*responses.add(i)).resp = dup;
-                (*responses.add(i)).resp_retcode = 0;
-            }
-        }
-    }
-    unsafe { *resp = responses };
-    PAM_SUCCESS
+    fn ODNodeCreateWithNodeType(
+        allocator: CFAllocatorRef,
+        session: *const c_void,
+        node_type: u32,
+        error: *mut CFErrorRef,
+    ) -> *const c_void;
+
+    fn ODNodeCopyRecord(
+        node: *const c_void,
+        record_type: CFStringRef,
+        record_name: CFStringRef,
+        attributes: *const c_void,
+        error: *mut CFErrorRef,
+    ) -> *const c_void;
+
+    fn ODRecordVerifyPassword(
+        record: *const c_void,
+        password: CFStringRef,
+        error: *mut CFErrorRef,
+    ) -> bool;
 }
 
 pub(super) fn is_supported() -> bool {
@@ -167,28 +108,72 @@ pub(super) fn is_screen_locked() -> bool {
     }
 }
 
-/// Verifies `(username, password)` against macOS OpenDirectory via `libpam` (`checkpw`)
-/// strictly in-process.
+/// Verifies `(username, password)` directly against macOS OpenDirectory in-process
+/// (`ODNodeCreateWithNodeType` -> `ODNodeCopyRecord` -> `ODRecordVerifyPassword`).
 pub(super) fn verify_local_password(username: &str, password: &str) -> Result<(), String> {
-    let service = CString::new("checkpw").map_err(|_| "invalid PAM service".to_string())?;
-    let c_user = CString::new(username).map_err(|_| "unlock_invalid_username".to_string())?;
-    let c_pass = CString::new(password).map_err(|_| "unlock_invalid_password".to_string())?;
-
-    let conv = PamConv {
-        conv: password_pam_conv,
-        appdata_ptr: c_pass.as_ptr() as *mut c_void,
-    };
-    let mut handle: *mut PamHandle = ptr::null_mut();
-    let start_rc = unsafe { pam_start(service.as_ptr(), c_user.as_ptr(), &conv, &mut handle) };
-    if start_rc != PAM_SUCCESS || handle.is_null() {
-        return Err(format!("unlock_pam_init_failed: code {start_rc}"));
+    if username.trim().is_empty() {
+        return Err("unlock_invalid_username: could not resolve local macOS username".to_string());
     }
-    let auth_rc = unsafe { pam_authenticate(handle, 0) };
-    unsafe { pam_end(handle, auth_rc) };
-    if auth_rc == PAM_SUCCESS {
-        Ok(())
-    } else {
+    if password.is_empty() {
+        return Err(
+            "unlock_password_required: please enter this device's login password".to_string(),
+        );
+    }
+
+    let cf_user = CFString::new(username);
+    let cf_pass = CFString::new(password);
+
+    let mut saw_record = false;
+    for node_type in [OD_NODE_TYPE_AUTHENTICATION, OD_NODE_TYPE_LOCAL_NODES] {
+        let mut node_err: CFErrorRef = ptr::null_mut();
+        let node = unsafe {
+            ODNodeCreateWithNodeType(ptr::null(), kODSessionDefault, node_type, &mut node_err)
+        };
+        if !node_err.is_null() {
+            unsafe { CFRelease(node_err as *const c_void) };
+        }
+        if node.is_null() {
+            continue;
+        }
+
+        let mut rec_err: CFErrorRef = ptr::null_mut();
+        let record = unsafe {
+            ODNodeCopyRecord(
+                node,
+                kODRecordTypeUsers,
+                cf_user.as_concrete_TypeRef(),
+                ptr::null(),
+                &mut rec_err,
+            )
+        };
+        if !rec_err.is_null() {
+            unsafe { CFRelease(rec_err as *const c_void) };
+        }
+        if record.is_null() {
+            unsafe { CFRelease(node) };
+            continue;
+        }
+
+        saw_record = true;
+        let mut auth_err: CFErrorRef = ptr::null_mut();
+        let ok =
+            unsafe { ODRecordVerifyPassword(record, cf_pass.as_concrete_TypeRef(), &mut auth_err) };
+        if !auth_err.is_null() {
+            unsafe { CFRelease(auth_err as *const c_void) };
+        }
+        unsafe {
+            CFRelease(record);
+            CFRelease(node);
+        }
+        if ok {
+            return Ok(());
+        }
+    }
+
+    if saw_record {
         Err("unlock_invalid_password: the entered macOS login password is incorrect".to_string())
+    } else {
+        Err("unlock_invalid_username: could not locate local macOS user record".to_string())
     }
 }
 
@@ -310,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn pam_rejects_obviously_invalid_password() {
+    fn opendirectory_rejects_obviously_invalid_password() {
         let user = current_username();
         let err = verify_local_password(&user, "__openbitfun_definitely_wrong_password_12345__")
             .unwrap_err();

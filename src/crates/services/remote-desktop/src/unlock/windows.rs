@@ -451,19 +451,7 @@ Register-ScheduledTask -TaskName '{task}' -Action $action -Principal $principal 
     Ok(())
 }
 
-/// Sends the saved password strictly over an owner+SYSTEM-ACL'd local named pipe to the
-/// on-demand `SYSTEM` Scheduled Task and waits until Windows leaves the lock screen.
-pub(super) async fn unlock_screen(_username: &str, password: &str) -> Result<(), String> {
-    if !is_screen_locked() {
-        return Ok(());
-    }
-    if !is_helper_ready() {
-        return Err(
-            "unlock_windows_setup_required: Windows remote unlock helper is not registered; re-enable Allow unlocking this device in Settings"
-                .to_string(),
-        );
-    }
-
+fn create_unlock_pipe() -> Result<tokio::net::windows::named_pipe::NamedPipeServer, String> {
     let mut sd = PSECURITY_DESCRIPTOR::default();
     let sddl_wide = HSTRING::from(PIPE_SDDL);
     unsafe {
@@ -498,7 +486,23 @@ pub(super) async fn unlock_screen(_username: &str, password: &str) -> Result<(),
             let _ = LocalFree(Some(HLOCAL(sd.0)));
         }
     }
-    let mut server = pipe_res.map_err(|e| format!("failed to create Windows unlock pipe: {e}"))?;
+    pipe_res.map_err(|e| format!("failed to create Windows unlock pipe: {e}"))
+}
+
+/// Sends the saved password strictly over an owner+SYSTEM-ACL'd local named pipe to the
+/// on-demand `SYSTEM` Scheduled Task and waits until Windows leaves the lock screen.
+pub(super) async fn unlock_screen(_username: &str, password: &str) -> Result<(), String> {
+    if !is_screen_locked() {
+        return Ok(());
+    }
+    if !is_helper_ready() {
+        return Err(
+            "unlock_windows_setup_required: Windows remote unlock helper is not registered; re-enable Allow unlocking this device in Settings"
+                .to_string(),
+        );
+    }
+
+    let mut server = create_unlock_pipe()?;
 
     // Trigger the on-demand SYSTEM scheduled task.
     let mut run_cmd = create_tokio_command("schtasks");
