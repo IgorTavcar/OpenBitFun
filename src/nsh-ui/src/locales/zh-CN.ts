@@ -3013,6 +3013,8 @@ export const zhCNMessages: Record<MessageKey, string> = {
   "chat.context.loadingBreakdown": "正在读取上下文构成…",
   "chat.context.compactAction": "压缩历史上下文",
   "chat.context.compactBusy": "当前轮次完成后可压缩",
+  "chat.resizeLeft": "从左侧调整对话内容宽度",
+  "chat.resizeRight": "从右侧调整对话内容宽度",
   "chat.loadEarlier": "加载更早的消息",
   "chat.loadingEarlier": "正在加载更早的消息…",
   "chat.slash.prune": "裁剪上下文，无需调用模型（默认保留最近 3 轮）",

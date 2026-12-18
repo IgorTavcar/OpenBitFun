@@ -185,7 +185,7 @@ import {
   type FileAttachment,
   type ImageAttachment,
 } from "../attachmentStore";
-import { contentWidth } from "../contentWidthStore";
+import { createSessionColumn, SessionColumnWidth, SessionWidthHandles } from "../ui/SessionWidthHandles";
 import {
   basename,
   commandOf,
@@ -1096,15 +1096,17 @@ const sessionsCompact = computed(() => sessionsPaneWidth() > 0 && sessionsIntera
 const sessionsPadX = computed(() =>
   compactLayout() ? space.md : sessionsCompact() || anyRightSplitOpen() ? space.lg : space.xxl,
 );
-const transcriptColumnWidth = computed(() => {
-  const cap = contentWidth();
+function transcriptColumnWidth(cap: number) {
   const paneW = sessionsPaneWidth();
   if (paneW <= 0) return cap;
   return Math.max(240, Math.min(cap, Math.round(paneW - 2 * sessionsPadX())));
-});
+}
 function paneColumnPadX(hasRail: boolean): number {
   const base = sessionsPadX();
-  return !compactLayout() && hasRail ? Math.max(base, 34) : base;
+  if (compactLayout() || !hasRail) return base;
+  // Leave room between the resize handle and the jump rail only when the rail is visible.
+  const { turnRailOffset, turnRailWidth } = designTokens.metrics.flowChat;
+  return Math.max(base, turnRailOffset + turnRailWidth + space.sm);
 }
 
 const secondaryMentionOwner: MentionOwner = {
@@ -1614,6 +1616,7 @@ function createPaneTranscriptSearch(options: {
 }
 
 function TranscriptSearchBar(props: { search: PaneTranscriptSearch; ids: SessionPaneIds }) {
+  const contentWidth = SessionColumnWidth();
   const search = props.search;
   const focused = signal(false);
   const composing = signal(false);
@@ -3290,6 +3293,7 @@ const COMPLETED_MARKDOWN_EXTENSIONS = [...SESSION_MARKDOWN_EXTENSIONS, ...MERMAI
 const EMPTY_FIGURES: InlineFigureDirective[] = [];
 
 function MarkdownBody(props: { text: string; live?: boolean; reveal?: AnswerReveal; itemKey?: string; turn?: TranscriptTurnView; fullText?: string; pane?: 0 | 1; sessionKey?: string | null; searchKey?: string }) {
+  const contentWidth = SessionColumnWidth();
   const selection = useTranscriptSelectionSource(() => props.itemKey);
   const owner = computed(() => sessionLinkContext(props.pane, props.sessionKey));
   const parsed = computed(() =>
@@ -3349,10 +3353,10 @@ function MarkdownBody(props: { text: string; live?: boolean; reveal?: AnswerReve
             });
           }}
           extensions={extensions()}
-          renderImage={image => <MarkdownImageView image={image} owner={owner()} sessionContext={owner() ?? undefined} containerWidth={() => transcriptColumnWidth()} />}
+          renderImage={image => <MarkdownImageView image={image} owner={owner()} sessionContext={owner() ?? undefined} containerWidth={() => transcriptColumnWidth(contentWidth())} />}
           renderCustom={node =>
             node.name === "media" ? (
-              <MarkdownMediaEmbed rawJson={node.text ?? ""} owner={owner()} containerWidth={() => transcriptColumnWidth()}
+              <MarkdownMediaEmbed rawJson={node.text ?? ""} owner={owner()} containerWidth={() => transcriptColumnWidth(contentWidth())}
                 onOpenWorkspacePath={path => openSessionPath(path, props.pane, props.sessionKey)} />
             ) : (
               node.name === "mermaid" && !props.live && props.sessionKey ? <View style={{gap:space.xs}}>
@@ -4507,6 +4511,7 @@ function TranscriptBlockCell(props: {
   /** The node of a folded group's first step row, so the pane can reveal it once opened. */
   onFoldStepView?: (groupCardId: string, el: ViewRef | null) => void;
 }) {
+  const contentWidth = SessionColumnWidth();
   const isSecondary = props.pane === 1;
   const activeLivePane: LivePane = props.livePane ?? (props.pane ?? 0);
   const hoveredSignal = props.hoveredTurnKey;
@@ -4829,6 +4834,7 @@ const FOLDED_STEP_REVEAL_ROOM = 96;
  * only, so a cached session can replace the current one in the same commit.
  */
 function SessionTranscriptList(props: SessionTranscriptListProps) {
+  const contentWidth = SessionColumnWidth();
   const composer = props.composer;
   const selection = useTranscriptSelection(composer.deviceId);
   const footerPreferences = useTurnFooterPreferences(composer.deviceId);
@@ -7714,6 +7720,7 @@ function ComposerDockLayout(props: {
   belowCard?: JSX.Element;
   children?: JSX.Element;
 }) {
+  const contentWidth = SessionColumnWidth();
   return (
     <View
       onLayout={
@@ -8638,6 +8645,8 @@ function ComposerOverlays() {
 
 /** Shared outer pane shell reused identically by Primary, Secondary Split, and BTW sessions. */
 function SessionPaneShell(props: {
+  column: ReturnType<typeof createSessionColumn>;
+  widthSession: () => string | null;
   testID?: string;
   controlsTestID?: string;
   accessibilityLabel?: string;
@@ -8654,6 +8663,7 @@ function SessionPaneShell(props: {
   const active = () => (props.interactive ? props.interactive() : true);
   return (
     <View
+      onLayout={event => props.column.pane.set(event.bounds.size.width)}
       testID={props.testID}
       accessibilityLabel={props.accessibilityLabel}
       focusable={false}
@@ -8685,6 +8695,7 @@ function SessionPaneShell(props: {
           {props.composer}
         </View>
       </View>
+      <SessionWidthHandles column={props.column} session={props.widthSession} id={props.testID ?? "compact-session-pane"} />
     </View>
   );
 }
@@ -12503,6 +12514,7 @@ async function sendSessionPermission(prompt: FleetPrompt, answer: PromptAnswer):
  * requests.
  */
 function PermissionCard(props: { requests: () => PermissionRequestView[] }) {
+  const contentWidth = SessionColumnWidth();
   const motion = enterMotion("fadeInUp", MOTION_DURATION.fast);
   const items = props.requests;
   return (
@@ -12596,6 +12608,7 @@ function SessionReviewNotes(props: {
   padX: () => number;
   sendMessage: (text: string) => Promise<unknown>;
 }) {
+  const contentWidth = SessionColumnWidth();
   const notes = computed(() => reviewNotesFor(props.sessionKey()).filter(note => note.text.trim()));
   return (
     <If when={notes().length > 0}>
@@ -12627,6 +12640,7 @@ function PermissionPrompts(props: { sessionId: () => string | null; deviceId?: (
 }
 
 function QuestionPrompts(props: { items: () => QuestionPrompt[]; device: () => AttentionDevice | null; padX: () => number }) {
+  const contentWidth = SessionColumnWidth();
   return (
     <If when={props.items().length > 0}>
       <View style={{ paddingHorizontal: props.padX(), paddingTop: space.chip }}>
@@ -14217,6 +14231,7 @@ function ComputerUseInPane(props: { pane: 0 | 1; padX: () => number }) {
 }
 
 function ReviewProgressInPane(props: { pane: 0 | 1; padX: () => number }) {
+  const contentWidth = SessionColumnWidth();
   const target = computed(() => reviewParentTarget(props.pane));
   const scope = computed(() => {
     const current = target();
@@ -14758,7 +14773,7 @@ function createBtwSessionPaneModel(compact: boolean): SessionPaneModel {
     buildBanners: (runtime, isCompact) => (
       <If when={sideQuestionUnsupported()}>
         <View style={{ paddingHorizontal: runtime.projection.padX(isCompact), paddingTop: space.sm }}>
-          <View style={{ width: "100%", maxWidth: contentWidth(), alignSelf: "center" }}>
+          <View style={{ width: "100%", maxWidth: SessionColumnWidth()(), alignSelf: "center" }}>
             <InlineBanner
               tone="warning"
               accessibilityLabel="side-question-unsupported"
@@ -14819,6 +14834,7 @@ function SessionPaneHeader(props: {
   auxPaneHosted?: boolean;
   compact: boolean;
 }) {
+  const contentWidth = SessionColumnWidth();
   const { model, runtime, isPrimarySlot, compact } = props;
   const copyTimerRef: { current: ReturnType<typeof setTimeout> | null } = { current: null };
   cleanup(() => {
@@ -15926,10 +15942,13 @@ function SessionPane(props: {
   });
 
   const padX = () => projection.padX(compact);
+  const column = createSessionColumn(padX);
 
   return (
-    <>
+    <SessionColumnWidth.Provider value={column.width}>
       <SessionPaneShell
+        column={column}
+        widthSession={() => compact ? null : model.contextSessionKey()}
         testID={compact ? undefined : model.ids.paneTestID}
         controlsTestID={model.ids.controlsTestID}
         accessibilityLabel={model.ids.accessibilityLabel}
@@ -15977,9 +15996,9 @@ function SessionPane(props: {
                     padX={padX}
                     sendMessage={text => model.sendMessage(text, undefined, undefined, runtime)}
                   />
-                  <ReviewQueue target={() => reviewParentTarget(model.paneIndex)} padding={padX} width={contentWidth} />
+                  <ReviewQueue target={() => reviewParentTarget(model.paneIndex)} padding={padX} width={column.width} />
                   <ReviewProgressInPane pane={model.paneIndex} padX={padX} />
-                  <SessionReviewRecords target={() => reviewParentTarget(model.paneIndex)} padding={padX} width={contentWidth} />
+                  <SessionReviewRecords target={() => reviewParentTarget(model.paneIndex)} padding={padX} width={column.width} />
                 </>
               </If>
             </>
@@ -15992,7 +16011,7 @@ function SessionPane(props: {
         }
       />
       <ComposerSlashOverlay slash={runtime.slash} />
-    </>
+    </SessionColumnWidth.Provider>
   );
 }
 

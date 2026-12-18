@@ -3013,6 +3013,8 @@ export const zhTWMessages: Record<MessageKey, string> = {
   "chat.context.loadingBreakdown": "正在讀取上下文構成…",
   "chat.context.compactAction": "壓縮歷史上下文",
   "chat.context.compactBusy": "目前輪次完成後可壓縮",
+  "chat.resizeLeft": "從左側調整對話內容寬度",
+  "chat.resizeRight": "從右側調整對話內容寬度",
   "chat.loadEarlier": "載入更早的訊息",
   "chat.loadingEarlier": "正在載入更早的訊息…",
   "chat.slash.prune": "裁剪上下文，無需呼叫模型（預設保留最近 3 輪）",
