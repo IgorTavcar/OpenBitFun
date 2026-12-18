@@ -1,6 +1,7 @@
 import { convertToExcalidrawElements, newElementWith, restoreElements } from '@excalidraw/excalidraw';
 import type { ExcalidrawElement } from '@excalidraw/excalidraw/element/types';
 import { arrowElements } from './boardCompose';
+import { minimumLabelBox, normalizeLineBreaks } from './textWidths';
 import type { AssistContext, DrawingEdit, ModuleShape } from './types';
 
 const shapes = new Set<ModuleShape>(['rectangle', 'ellipse', 'diamond']);
@@ -71,9 +72,9 @@ export function planDrawingChanges(scene: readonly ExcalidrawElement[], edits: r
     });
     const label = old.type === 'text' ? old : scene.find(el => el.type === 'text' && el.containerId === old.id);
     if (label?.type === 'text' && (edit.text !== undefined || edit.from || edit.shape)) {
-      const text = edit.text ?? label.originalText;
+      const text = edit.text === undefined ? label.originalText : normalizeLineBreaks(edit.text);
       const revised = newElementWith(label.id === next.id && next.type === 'text' ? next : label, { text, originalText: text });
-      const [measured] = restoreElements([revised], null, { refreshDimensions: true });
+      const [measured] = restoreElements([revised], null, { repairBindings: true, refreshDimensions: true });
       const width = label.autoResize ? measured?.width ?? revised.width : revised.width;
       const height = measured?.height ?? revised.height;
       let x = revised.x, y = revised.y;
@@ -81,18 +82,30 @@ export function planDrawingChanges(scene: readonly ExcalidrawElement[], edits: r
         const last = next.points[next.points.length - 1];
         x = next.x + last[0] / 2 - width / 2;
         y = next.y + last[1] / 2 - height / 2;
+      } else if (next.type === 'arrow') {
+        x += (label.width - width) / 2;
+        y += (label.height - height) / 2;
       }
       const updated = newElementWith(revised, { x, y, width, height });
       if (old.id === label.id) next = updated;
       else { before.push(label); after.push(updated); }
     } else if (edit.text && (isShape(next.type) || next.type === 'arrow')) {
-      const [label] = convertToExcalidrawElements([{ type: 'text', text: edit.text, x: 0, y: 0 }]);
+      const [label] = convertToExcalidrawElements([{ type: 'text', text: normalizeLineBreaks(edit.text), x: 0, y: 0 }]);
       if (label?.type === 'text') {
         const last = next.type === 'arrow' ? next.points[next.points.length - 1] : null;
         after.push(newElementWith(label, { containerId: next.id, groupIds: next.groupIds, frameId: next.frameId,
           textAlign: 'center', verticalAlign: 'middle', x: next.x + ((last?.[0] ?? next.width) - label.width) / 2,
           y: next.y + ((last?.[1] ?? next.height) - label.height) / 2 }));
       }
+    }
+    const bound = after[0];
+    if (edit.text !== undefined && isShape(next.type) && bound?.type === 'text') {
+      const min = minimumLabelBox(next.type, bound.width, bound.height);
+      next = newElementWith(next, { width: Math.max(next.width, min.width), height: Math.max(next.height, min.height) });
+      after[0] = newElementWith(bound, {
+        x: next.x + (next.width - bound.width) / 2,
+        y: next.y + (next.height - bound.height) / 2,
+      });
     }
     return { edit, before, after: [next, ...after] };
   });

@@ -1,7 +1,6 @@
 // Generators emit ordinary Excalidraw elements. Source metadata lives on a member of each
 // generated group so a saved diagram can be reopened and revised in a later conversation.
-import { convertToExcalidrawElements } from '@excalidraw/excalidraw';
-import { boundsOf } from './boardCompose';
+import { boundsOf, convertMermaidElements } from './boardCompose';
 import { newId } from './id';
 import { mindmapSkeletons } from './sceneMindmap';
 
@@ -153,7 +152,7 @@ async function diagram(name, a, map, files, edit, parse) {
     els = [...isolated.values()];
   } else {
     const parsed = await parse(source, { themeVariables: { fontSize: '16px' }, securityLevel: 'strict' });
-    els = convertToExcalidrawElements(parsed.elements, { regenerateIds: true });
+    els = convertMermaidElements(source, parsed.elements);
     Object.assign(files, parsed.files ?? {});
   }
   const bounds = boundsOf(els);
@@ -167,7 +166,17 @@ async function diagram(name, a, map, files, edit, parse) {
     map.set(el.id, el);
   }
   const title = a.title ?? previous?.title;
-  if (title) els.push(...draw(map, [text(x, y - 38, title, 24)], frameId, edit).els);
+  if (title) {
+    const [heading] = draw(map, [text(x, y, title, 24)], frameId, edit).els;
+    const offset = heading.height + 8;
+    // On replacement the previous bounds already include the heading.
+    if (old.length && a.y == null) {
+      for (const el of els) el.y += offset;
+    } else {
+      heading.y -= offset;
+    }
+    els.push(heading);
+  }
   tag(
     map,
     els,

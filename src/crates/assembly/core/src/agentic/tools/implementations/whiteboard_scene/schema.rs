@@ -41,7 +41,7 @@ pub(super) fn description(name: &str) -> &'static str {
         "edit_scene_content"=>"Stage delete, update, add and zOrder in one operation. Add skeletons need type, numeric x/y and optional tempId. Use {id,label:{text}} to rename a module or {id,startBinding:{elementId},endBinding:{elementId}} to reconnect an arrow. Returns durable IDs. Subsequent tools see this draft.",
         "take_screenshot"=>"Return a PNG image of the attached scene or draft, optionally limited to frameId or elementIds.",
         "check_scene_layout"=>"Check frame overflow, text overflow and overlapping text and return the element IDs.",
-        "create_mermaid_diagram"=>"Draw Mermaid locally. Returns diagramId. Replace with replaceDiagramId and either mermaid or exact find/replace edits.",
+        "create_mermaid_diagram"=>"Draw plain Mermaid locally and return diagramId. To revise, pass replaceDiagramId with either mermaid or unique find/replace edits. Embedded configuration is disabled. Apply hand-drawn styles with edit_scene_content after the final diagram update.",
         "create_diagram"=>"Generate an editable diagram from semantic nodes, edges and optional groups. Returns diagramId.",
         "get_diagram"=>"List generated diagrams or read one diagram's stored source and bounds.",
         "create_sticky_notes"=>"Create colored clusters of editable notes. Each cluster takes notes, optional title and color.",
@@ -57,7 +57,7 @@ pub(super) fn description(name: &str) -> &'static str {
         "duplicate_slide"=>"Duplicate a frame and its children including bindings, notes and reveal metadata.",
         "delete_slide"=>"Stage removal of a frame and its content.",
         "set_slide_animations"=>"Store the ordered reveal steps of a frame. Each step lists elementIds on that slide and an effect.",
-        "read_freeform_format"=>"Read local scene conventions for drawing objects, text and arrows.",
+        "read_freeform_format"=>"Read drawing conventions. Omit topics for the whole guide. The elements section covers shapes, labels and styling.",
         "read_diagram_format"=>"Read the local diagram tool conventions and editing workflow.",
         _=>"Read local slide frame and composition conventions.",
     }
@@ -77,16 +77,31 @@ pub(super) fn schema(name: &str) -> Value {
             json!({"query":s,"types":strings,"frameId":s,"mode":{"enum":["contains","glob"]},"match":{"enum":["contains","glob"]},"includeDeleted":b})
         }
         "edit_scene_content" => {
-            json!({"add":{"description":"Array of Excalidraw element skeletons with optional tempId (or its JSON string). No persisted id.","anyOf":[objects,s]},"update":{"description":"Patches keyed by persisted id. Supports text, label, shape geometry/styles and arrow bindings.","type":"array","items":obj},"delete":strings,"zOrder":{"type":"array","items":{"type":"object","properties":{"id":s,"to":{"enum":["front","back","forward","backward"]}},"required":["id","to"]}}})
+            json!({"add":{"description":"Array of Excalidraw element skeletons with optional tempId (or its JSON string). No persisted id.","anyOf":[objects,s]},"update":{"description":"Patches keyed by persisted id. Supports text, label, geometry, styles and arrow bindings. For a sketch effect, set roughness to 2 on shapes and arrows. Use fillStyle 'hachure' on filled shapes.","type":"array","items":obj},"delete":strings,"zOrder":{"type":"array","items":{"type":"object","properties":{"id":s,"to":{"enum":["front","back","forward","backward"]}},"required":["id","to"]}}})
         }
         "take_screenshot" | "check_scene_layout" => {
             json!({"frameId":s,"elementIds":strings,"images":b})
         }
         "read_freeform_format" | "read_diagram_format" | "read_presentation_format" => {
-            json!({"topics":strings})
+            json!({"topics": {
+                "description": "Omit to read all sections, or select one or more listed topics.",
+                "type": "array",
+                "items": {"type": "string", "enum": guide_topics(name).map(|(key, _)| key)}
+            }})
         }
         "create_mermaid_diagram" => {
-            json!({"mermaid":s,"edits":{"type":"array","items":{"type":"object","properties":{"find":s,"replace":s},"required":["find","replace"]}},"replaceDiagramId":s})
+            json!({
+                "mermaid": {
+                    "type": "string",
+                    "description": "Start with the diagram declaration, e.g. flowchart TB. YAML frontmatter (---) and %%{init:...}%%, %%{initialize:...}%% or %%{config:...}%% directives are rejected. For compact layouts, shorten labels and choose TB or LR."
+                },
+                "edits": {
+                    "description": "With replaceDiagramId, supply these instead of mermaid. Each find must match once. The resulting source must also be free of embedded configuration.",
+                    "type": "array",
+                    "items": {"type":"object","properties":{"find":s,"replace":s},"required":["find","replace"]}
+                },
+                "replaceDiagramId":s
+            })
         }
         "create_diagram" => {
             json!({"nodes":{"type":"array","items":{"type":"object","properties":{"id":s,"label":s,"kind":s},"required":["id"]}},"edges":{"type":"array","items":{"type":"object","properties":{"from":s,"to":s,"label":s},"required":["from","to"]}},"groups":objects,"direction":{"enum":["DOWN","RIGHT"]},"replaceDiagramId":s})
@@ -183,17 +198,90 @@ pub(super) fn output_schema(name: &str) -> Value {
     json!({"type":"object", "properties":properties, "required":required})
 }
 
+fn guide_topics(name: &str) -> [(&'static str, &'static str); 3] {
+    match name {
+        "read_diagram_format" => [
+            ("core", "Read existing labels and IDs before modifying a diagram."),
+            ("diagrams", "Use create_diagram with nodes, edges and direction RIGHT or DOWN. For create_mermaid_diagram supply plain Mermaid without YAML frontmatter or configuration directives."),
+            ("editing", "Use get_diagram then replaceDiagramId with a full definition or unique find/replace edits. For style changes use edit_scene_content on the current element IDs after layout."),
+        ],
+        "read_presentation_format" => [
+            ("core", "Every slide is a frame. Child x and y are absolute canvas coordinates."),
+            ("slides", "Create an empty frame with create_slide or supply title, body, bullets or cards to compose_slide. Use its returned frameId for children."),
+            ("review", "Use list_slides and take_screenshot by frameId to review placement. Presenter notes and reveal steps are stored on the frame."),
+        ],
+        _ => [
+            ("core", "Use persisted IDs for update/delete and tempId for same-call references. Labels are separate bound text elements."),
+            ("elements", "Add shapes with numeric x and y, width and height. For sticky notes use type stickynote. Place rectangle labels with label:{text}. For a hand-drawn look use roughness 2 on shapes and arrows, and fillStyle 'hachure' on shapes with a backgroundColor."),
+            ("arrows", "Bind arrows with startBinding and endBinding objects containing elementId. A fixedPoint pair gives the relative position on its target."),
+        ],
+    }
+}
+
 pub(super) fn guide(name: &str, input: &Value) -> Result<Value, String> {
-    let topics=match name {
-        "read_diagram_format"=>[("core","Read existing labels and IDs before modifying a diagram."),("diagrams","Use create_diagram with nodes, edges and direction RIGHT or DOWN. Use create_mermaid_diagram with mermaid for source notation."),("editing","Use get_diagram then replaceDiagramId with a full definition or unique find/replace edits. For small changes use edit_scene_content.")],
-        "read_presentation_format"=>[("core","Every slide is a frame. Child x and y are absolute canvas coordinates."),("slides","Create an empty frame with create_slide or supply title, body, bullets or cards to compose_slide. Use its returned frameId for children."),("review","Use list_slides and take_screenshot by frameId to review placement. Presenter notes and reveal steps are stored on the frame.")],
-        _=>[("core","Use persisted IDs for update/delete and tempId for same-call references. Labels are separate bound text elements."),("elements","Add shapes with numeric x and y, width and height. For sticky notes use type stickynote. Place rectangle labels with label:{text}."),("arrows","Bind arrows with startBinding and endBinding objects containing elementId. A fixedPoint pair gives the relative position on its target.")],
-    };
+    let topics = guide_topics(name);
     let requested = input["topics"].as_array();
     if requested.is_some_and(|items| items.iter().any(|v| !topics.iter().any(|(k, _)| v == k))) {
-        return Err("Unknown guide topic".into());
+        return Err(format!(
+            "Unknown guide topic. Choose from {} or omit topics for all sections.",
+            topics.map(|(key, _)| key).join(", ")
+        ));
     }
     Ok(
         json!({"topics":topics.map(|(k,_)|k),"sections":topics.into_iter().filter(|(k,_)|requested.is_none_or(|r|r.contains(&json!(k)))).collect::<std::collections::BTreeMap<_,_>>()}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openbitfun_product_domains::product_control::validate_operation_arguments;
+
+    #[test]
+    fn whiteboard_guide_schemas_match_the_sections_they_serve() {
+        for name in [
+            "read_freeform_format",
+            "read_diagram_format",
+            "read_presentation_format",
+        ] {
+            let schema = schema(name);
+            let all = guide(name, &json!({})).unwrap();
+            let topics = &schema["properties"]["topics"]["items"]["enum"];
+            assert_eq!(topics, &all["topics"]);
+            for topic in topics.as_array().unwrap() {
+                let input = json!({"topics":[topic]});
+                validate_operation_arguments(&schema, Some(&input)).unwrap();
+                let filtered = guide(name, &input).unwrap();
+                assert_eq!(filtered["sections"].as_object().unwrap().len(), 1);
+                assert_eq!(
+                    filtered["sections"][topic.as_str().unwrap()],
+                    all["sections"][topic.as_str().unwrap()]
+                );
+            }
+        }
+        let schema = schema("read_freeform_format");
+        let bad = json!({"topics":["style","arrows"]});
+        let error = validate_operation_arguments(&schema, Some(&bad)).unwrap_err();
+        assert!(
+            error.contains("elements") && error.contains("arrows"),
+            "{error}"
+        );
+        let guide = guide(
+            "read_freeform_format",
+            &json!({"topics":["elements","arrows"]}),
+        )
+        .unwrap();
+        assert!(guide["sections"]["elements"]
+            .as_str()
+            .unwrap()
+            .contains("roughness"));
+    }
+
+    #[test]
+    fn whiteboard_mermaid_spec_explains_plain_source_and_styling() {
+        let properties = &schema("create_mermaid_diagram")["properties"];
+        let source = properties["mermaid"]["description"].as_str().unwrap();
+        assert!(source.contains("%%{init") && source.contains("frontmatter"));
+        assert!(description("create_mermaid_diagram").contains("edit_scene_content"));
+    }
 }

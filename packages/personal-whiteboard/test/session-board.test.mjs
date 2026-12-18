@@ -316,7 +316,7 @@ test('main conversation board accepts an empty working file, handwriting and a s
 });
 test('Mermaid becomes connected editable objects and survives a restored conversation', async t => {
   const page = await board(t,null);
-  await send(page,'mermaid',{id:'proposal',source:'flowchart LR\n  A[Research] --> B[Design]'});
+  await send(page,'mermaid',{id:'proposal',source:'flowchart LR\n  A[Research<br/>Notes] --> B[Design]'});
   assert.equal((await next(page,'inserted')).id,'proposal');
   await next(page,'change');
   await send(page,'attach',{scope:'board'});
@@ -324,12 +324,13 @@ test('Mermaid becomes connected editable objects and survives a restored convers
   const objects = JSON.parse(first.scene).elements;
   const arrow = objects.find(el => el.type === 'arrow');
   assert.ok(arrow?.startBinding?.elementId && arrow.endBinding?.elementId);
-  assert.ok(objects.some(el => el.text === 'Research'));
+  assert.ok(objects.some(el => el.text === 'Research\nNotes'));
   assert.match(first.png,/^data:image\/png;base64,iVBOR/);
   const restored = await board(t,first.scene);
   await send(restored,'attach',{scope:'board'});
   const copy = JSON.parse((await next(restored,'attachment')).scene);
   assert.deepEqual(copy.elements.map(el => el.id),objects.map(el => el.id));
+  assert.ok(copy.elements.some(el => el.originalText === 'Research\nNotes'));
   await send(restored,'attach',{scope:'selection'});
   await next(restored,'empty');
 });
@@ -399,7 +400,7 @@ test('edits to existing elements preserve labels and reverse bindings, support u
   const module = label => original.find(el => el.originalText === label).containerId;
   const arrow = original.find(el => el.type === 'arrow');
   const review = {id:'review-one',revisions:original.map(el => [el.id,el.version,el.versionNonce]),proposal:{
-    summary:'Rename design and reconnect',drawingEdits:[{id:module('Design'),text:'Review',shape:'ellipse'},
+    summary:'Rename design and reconnect',drawingEdits:[{id:module('Design'),text:'Review<br/>Design',shape:'ellipse'},
       {id:arrow.id,from:module('Start'),to:module('Other')}] }};
   await page.evaluate(() => { window.receipts = []; });
   await send(page,'previewProposal',{review,label:'Preview on whiteboard'});
@@ -420,7 +421,9 @@ test('edits to existing elements preserve labels and reverse bindings, support u
   const applied = JSON.parse((await next(page,'applied')).scene);
   assert.deepEqual(applied.openbitfunAppliedProposals,['review-one']);
   assert.equal(applied.elements.find(el => el.id === module('Design')).type,'ellipse');
-  assert.equal(applied.elements.find(el => el.originalText === 'Review').containerId,module('Design'));
+  const revised = applied.elements.find(el => el.originalText === 'Review\nDesign');
+  assert.equal(revised.containerId,module('Design'));
+  assert.equal(revised.height, 2 * revised.fontSize * revised.lineHeight);
   assert.equal(applied.elements.find(el => el.id === arrow.id).endBinding.elementId,module('Other'));
   assert.ok(applied.elements.find(el => el.id === module('Other')).boundElements.some(ref => ref.id === arrow.id));
   assert.ok(!applied.elements.find(el => el.id === module('Design')).boundElements.some(ref => ref.id === arrow.id));
@@ -439,11 +442,12 @@ test('edits to existing elements preserve labels and reverse bindings, support u
 test('creates editable notes and bound arrows on an empty board in one proposal',async t => {
   const page = await board(t,null);
   await send(page,'applyProposal',{review:{id:'create',revisions:[],proposal:{summary:'Ideas',boardCreates:{
-    notes:[{ref:'a',text:'First'},{ref:'b',text:'Next'}],arrows:[{from:'a',to:'b',label:'then'}]}}}});
+    notes:[{ref:'a',text:'First<br>note'},{ref:'b',text:'Next'}],arrows:[{from:'a',to:'b',label:'go<br>to'}]}}}});
   const scene = JSON.parse((await next(page,'applied')).scene);
   assert.equal(scene.elements.filter(el => el.type === 'rectangle').length,2);
   const arrow = scene.elements.find(el => el.type === 'arrow');
-  const label = scene.elements.find(el => el.originalText === 'then');
+  assert.ok(scene.elements.some(el => el.text === 'First\nnote'));
+  const label = scene.elements.find(el => el.originalText === 'go\nto');
   assert.equal(label.containerId,arrow.id);
   assert.ok(scene.elements.find(el => el.id === arrow.startBinding.elementId).boundElements.some(ref => ref.id === arrow.id));
 });
@@ -566,6 +570,111 @@ test('generated text uses measured typography and remeasures a font-only edit', 
   assert.equal(resized.scene.elements[0].height, 50);
   const spaced = await run('edit_scene_content', {update:[{id:title.id,lineHeight:1.5}]}, resized.scene);
   assert.equal(spaced.scene.elements[0].height, 60);
+});
+
+test('diagram line breaks are measured before converting nodes and connectors to editable text', async t => {
+  const run = await sceneWorker(t);
+  const first = 'Rust 会话后端', second = '保存图形产物与会话引用';
+  const mermaid = 'flowchart TD\n A["' + first + '<br>' + second + '"] -->|加载<br/>或回放| B[结束]';
+  const empty = {elements:[],files:{}};
+  const generated = await run('create_mermaid_diagram', {mermaid,title:'白板<br/>数据流'}, empty);
+  const title = generated.scene.elements.find(el => el.originalText === '白板\n数据流');
+  assert.ok(title.y + title.height < generated.scene.elements.find(el => el.type === 'rectangle').y);
+  const source = await run('get_diagram', {diagramId:generated.data.diagramId}, generated.scene);
+  assert.equal(source.data.mermaid, mermaid);
+  const revised = await run('create_mermaid_diagram', {
+    replaceDiagramId:generated.data.diagramId, edits:[{find:'结束',replace:'完成'}],
+  }, generated.scene);
+  assert.equal(revised.data.bounds.y, generated.data.bounds.y);
+  const literal = await run('create_mermaid_diagram', {mermaid:'flowchart LR\n A["&lt;br&gt;"]'}, empty);
+  assert.ok(literal.scene.elements.some(el => el.text === '<br>'));
+  const structured = await run('create_diagram', {
+    nodes:[{id:'a',label:first+'\n'+second},{id:'b',label:'结束'}],
+    edges:[{from:'a',to:'b',label:'加载<br />或回放'}],
+  }, empty);
+  for (const {scene, data} of [generated, structured]) {
+    const arrow = scene.elements.find(el => el.type === 'arrow');
+    const top = scene.elements.find(el => el.id === arrow.startBinding.elementId);
+    const bottom = scene.elements.find(el => el.id === arrow.endBinding.elementId);
+    const label = scene.elements.find(el => el.containerId === top.id);
+    const edge = scene.elements.find(el => el.containerId === arrow.id);
+    assert.equal(label.originalText, first+'\n'+second);
+    assert.equal(label.text, label.originalText);
+    assert.equal(edge.text, '加载\n或回放');
+    for (const el of [label, edge]) assert.equal(el.height, 2 * el.fontSize * el.lineHeight);
+    assert.ok(label.width < top.width && label.height < top.height);
+    assert.ok(Math.abs(label.x + label.width / 2 - top.x - top.width / 2) < 1);
+    assert.ok(Math.abs(label.y + label.height / 2 - top.y - top.height / 2) < 1);
+    assert.ok(top.y + top.height < edge.y && edge.y + edge.height < bottom.y);
+    assert.deepEqual(data.layoutIssues, []);
+  }
+});
+
+test('editing line breaks resizes labels and their boxes before routing bound arrows', async t => {
+  const run = await sceneWorker(t);
+  const made = await run('edit_scene_content', {add:[
+    {type:'rectangle',tempId:'a',x:0,y:0,width:120,height:40,label:'开始'},
+    {type:'rectangle',tempId:'b',x:0,y:260,width:120,height:40},
+    {type:'arrow',x:0,y:0,startBinding:{elementId:'a'},endBinding:{elementId:'b'},label:'下一步'},
+    {type:'text',x:300,y:0,text:'备注<BR />详情'},
+  ]}, {elements:[],files:{}});
+  const note = made.scene.elements.find(el => el.type === 'text' && !el.containerId);
+  assert.equal(note.text, '备注\n详情');
+  assert.equal(note.height, note.fontSize * note.lineHeight * 2);
+  const id = made.scene.elements[0].id;
+  const resized = await run('edit_scene_content', {update:[{id,label:{text:'开始<br>执行<br/>完成'}}]}, made.scene);
+  const label = resized.scene.elements.find(el => el.containerId === id);
+  assert.equal(label.text, '开始\n执行\n完成');
+  const edited = await run('edit_scene_content', {update:[{id:label.id,text:'开始<br />执行\n检查<br>完成'}]}, resized.scene);
+  for (const [{scene, data}, lines] of [[resized, 3], [edited, 4]]) {
+    const box = scene.elements.find(el => el.id === id);
+    const text = scene.elements.find(el => el.id === label.id);
+    const arrow = scene.elements.find(el => el.type === 'arrow');
+    const edge = scene.elements.find(el => el.containerId === arrow.id);
+    assert.equal(text.originalText, text.text);
+    assert.equal(text.height, lines * text.fontSize * text.lineHeight);
+    assert.ok(box.height > text.height && box.width > text.width);
+    assert.equal(text.y + text.height / 2, box.y + box.height / 2);
+    assert.equal(arrow.y, box.y + box.height + arrow.startBinding.gap);
+    assert.equal(edge.y + edge.height / 2, arrow.y + arrow.height / 2);
+    assert.deepEqual(data.layoutIssues, []);
+  }
+});
+
+test('multiline text fits inside curved and slanted borders, including blank lines', async t => {
+  const run = await sceneWorker(t);
+  const {scene, data} = await run('edit_scene_content', {add:[
+    {type:'diamond',x:0,y:0,width:100,height:60,label:'第一行<br><br />第三行'},
+    {type:'ellipse',x:300,y:0,width:100,height:60,label:'第一行<br/><br>第三行'},
+    {type:'text',x:0,y:250,text:'<b>code</b>\\n<branch>'},
+  ]}, {elements:[],files:{}});
+  for (const shape of scene.elements.filter(el => el.type !== 'text')) {
+    const label = scene.elements.find(el => el.containerId === shape.id);
+    assert.equal(label.text, '第一行\n\n第三行');
+    assert.equal(label.height, 3 * label.fontSize * label.lineHeight);
+    const u = label.width / shape.width, v = label.height / shape.height;
+    assert.ok((shape.type === 'ellipse' ? Math.hypot(u, v) : u + v) < 1);
+  }
+  assert.ok(scene.elements.some(el => el.text === '<b>code</b>\\n<branch>'));
+  assert.deepEqual(data.layoutIssues, []);
+});
+
+test('the final handwritten line widths reach the box, connector and tool result', async t => {
+  const run = await sceneWorker(t);
+  const {scene, data} = await run('edit_scene_content', {add:[
+    {type:'rectangle',tempId:'a',x:0,y:0,width:100,height:40,
+      label:{text:'内置个人助理<br>native / 助理工作区 ID',fontSize:28,fontFamily:5}},
+    {type:'rectangle',tempId:'b',x:500,y:0,width:120,height:82},
+    {type:'arrow',x:0,y:0,startBinding:{elementId:'a'},endBinding:{elementId:'b'}},
+  ]}, {elements:[],files:{}});
+  const [box,,arrow] = scene.elements;
+  const text = scene.elements.find(el => el.containerId === box.id);
+  assert.ok(text.width < box.width);
+  assert.equal(text.x + text.width / 2, box.x + box.width / 2);
+  assert.equal(arrow.x, box.x + box.width + arrow.startBinding.gap);
+  assert.equal(data.added[0].width, box.width);
+  assert.equal(data.added[2].x, arrow.x);
+  assert.deepEqual(data.layoutIssues, []);
 });
 
 test('layout feedback catches rendered text collisions and arrows through unrelated labels', async t => {
