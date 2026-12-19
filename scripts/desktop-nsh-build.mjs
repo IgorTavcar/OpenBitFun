@@ -17,7 +17,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { buildDesktopWebUiAsync } from './build-desktop-web-ui.mjs';
+import { prepareDesktopWebUi } from './build-desktop-web-ui.mjs';
 import { ensureNsh, findMatchingNsh } from './ci/install-nsh.mjs';
 import {
   buildDesktopCargo,
@@ -74,14 +74,14 @@ export async function runDesktopNshBuild(options = {}) {
   const parallelCargo = shouldParallelizeCargo({ profile, env });
   const abortController = new AbortController();
 
+  const buildWeb = skipWeb ? null : await prepareDesktopWebUi({ force, env, signal: abortController.signal });
+
   const nativeUiTask = timed('native-ui', async () => {
     await buildNativeUiAsync({ nshOut: appDir, target, release: false, force, env });
     stampDevAppIdentity(appDir, root);
   });
 
-  const webUiTask = skipWeb
-    ? Promise.resolve()
-    : timed('web-ui', () => buildDesktopWebUiAsync({ force, env, signal: abortController.signal }));
+  const webUiTask = buildWeb ? timed('web-ui', buildWeb) : Promise.resolve();
 
   const backendTask = () =>
     timed('backend', () => buildDesktopCargo({ profile, target, env }));

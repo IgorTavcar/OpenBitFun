@@ -9,10 +9,8 @@ import { runInNewContext } from 'node:vm';
 
 import { findMatchingNsh, NSH_VERSION } from './ci/install-nsh.mjs';
 import {
-  addComponentWithRetry,
-  addComponentWithRetryAsync,
   applyPatch,
-  downloadCrateArchive,
+  installedWebSource,
   isInstalledComponentCurrent,
   webRuntimeEnv,
 } from './nsh-motion-runtime.mjs';
@@ -99,102 +97,24 @@ test('isInstalledComponentCurrent detects missing, stale, corrupt, and matching 
   assert.equal(isInstalledComponentCurrent(runtimeDir, 'web', '0.10.0'), false);
 });
 
-test('addComponentWithRetry and addComponentWithRetryAsync retry transient download failures and honor abort', async () => {
-  const syncSleeps = [];
-  let syncCalls = 0;
-  addComponentWithRetry('/fake/nsh', 'web', {}, {
-    attempts: 3,
-    delayMs: 1000,
-    runCommand: () => {
-      syncCalls += 1;
-      if (syncCalls < 3) throw new Error('timeout: per read');
-    },
-    sleep: (ms) => syncSleeps.push(ms),
-  });
-  assert.equal(syncCalls, 3);
-  assert.deepEqual(syncSleeps, [1000, 2000]);
-
-  assert.throws(
-    () => addComponentWithRetry('/fake/nsh', 'web', {}, {
-      attempts: 2,
-      delayMs: 10,
-      runCommand: () => { throw new Error('timeout: per read'); },
-      sleep: () => {},
-    }),
-    /nsh component add web.*--no-web/,
-  );
-
-  const asyncSleeps = [];
-  let asyncCalls = 0;
-  await addComponentWithRetryAsync('/fake/nsh', 'web', {}, {
-    attempts: 3,
-    delayMs: 500,
-    runCommand: async () => {
-      asyncCalls += 1;
-      if (asyncCalls < 2) throw new Error('timeout: per read');
-    },
-    sleep: async (ms) => asyncSleeps.push(ms),
-  });
-  assert.equal(asyncCalls, 2);
-  assert.deepEqual(asyncSleeps, [500]);
-
-  const abortController = new AbortController();
-  let abortedCalls = 0;
-  await assert.rejects(
-    () => addComponentWithRetryAsync('/fake/nsh', 'web', {}, {
-      attempts: 3,
-      delayMs: 500,
-      signal: abortController.signal,
-      runCommand: async () => {
-        abortedCalls += 1;
-        abortController.abort();
-        throw new Error('Aborted');
-      },
-      sleep: async () => { throw new Error('must not sleep after abort'); },
-    }),
-    /Aborted/,
-  );
-  assert.equal(abortedCalls, 1);
-});
-
-test('downloadCrateArchive retries curl TLS/network errors and cleans partial files between attempts', (t) => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'openbitfun-crate-dl-'));
+test('a partial or outdated web component is not reused, and explicit NSH_RUNTIME never falls back', t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'openbitfun-web-source-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const archive = path.join(dir, 'nsh-base-0.10.0.crate');
-  const sleeps = [];
-  let calls = 0;
-  downloadCrateArchive('https://static.crates.io/crates/nsh-base/nsh-base-0.10.0.crate', archive, dir, {}, {
-    attempts: 3,
-    delayMs: 500,
-    runCommand: (cmd, args) => {
-      calls += 1;
-      assert.equal(cmd, 'curl');
-      assert.equal(existsSync(archive), false, 'stale partial archive must be removed before each attempt');
-      assert.ok(args.includes('--connect-timeout'));
-      assert.ok(args.includes('--speed-time'));
-      writeFileSync(archive, `attempt-${calls}`);
-      if (calls < 3) throw new Error('curl: (35) LibreSSL SSL_connect: SSL_ERROR_SYSCALL');
-    },
-    sleep: (ms) => sleeps.push(ms),
-  });
-  assert.equal(calls, 3);
-  assert.deepEqual(sleeps, [500, 1000]);
-  assert.equal(readFileSync(archive, 'utf8'), 'attempt-3');
-
-  const failingArchive = path.join(dir, 'failing.crate');
-  assert.throws(
-    () => downloadCrateArchive('https://static.crates.io/crates/nsh-base/failing.crate', failingArchive, dir, {}, {
-      attempts: 2,
-      delayMs: 10,
-      runCommand: () => {
-        writeFileSync(failingArchive, 'partial');
-        throw new Error('curl: (35) SSL_ERROR_SYSCALL');
-      },
-      sleep: () => {},
-    }),
-    /Failed to download .* after 2 attempts.*SSL_ERROR_SYSCALL/,
-  );
-  assert.equal(existsSync(failingArchive), false, 'failed download must not leave a partial archive behind');
+  const runtime = path.join(dir, 'runtime');
+  const web = path.join(runtime, 'web');
+  mkdirSync(path.join(web, 'browser'), { recursive: true });
+  for (const file of ['nsh.js', 'browser/standard.js', 'browser/bootstrap.js', 'nsh-browser.wasm']) {
+    writeFileSync(path.join(web, file), 'fixture');
+  }
+  assert.equal(installedWebSource(runtime, false), web);
+  assert.equal(installedWebSource(runtime, true), null);
+  assert.throws(() => installedWebSource(runtime, true, true), /NSH_RUNTIME.*nsh-dev.wasm/);
+  writeFileSync(path.join(web, 'nsh-dev.wasm'), 'fixture');
+  assert.equal(installedWebSource(runtime, true), web);
+  mkdirSync(path.join(dir, 'components'));
+  writeFileSync(path.join(dir, 'components/web.json'), '{"version":"0.9.0"}');
+  assert.equal(installedWebSource(runtime, false), null);
+  assert.equal(installedWebSource(runtime, false, true), web);
 });
 
 test('.gitattributes pins patch files and patches/ assets to LF', () => {

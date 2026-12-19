@@ -16,7 +16,6 @@
 // opt-out guards (`OPENBITFUN_SKIP_REMOTE_DESKTOP_INSTALL=1`) for `pnpm install`.
 
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import {
   chmodSync,
   cpSync,
@@ -31,6 +30,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { downloadAsset } from './download-asset.mjs';
 
 export const SUNSHINE_REPO = 'bobleer/Sunshine';
 export const SUNSHINE_VERSION = 'v2026.914.233613-obf.3';
@@ -218,36 +218,6 @@ export function readInstalledVersion(componentDir) {
   }
 }
 
-async function download(url, label, attempts = 3) {
-  let lastError;
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    try {
-      const response = await fetch(url, {
-        redirect: 'follow',
-        signal: AbortSignal.timeout(90_000),
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      return Buffer.from(await response.arrayBuffer());
-    } catch (error) {
-      lastError = error;
-      console.warn(
-        `[install-remote-desktop] ${label} download attempt ${attempt}/${attempts} failed: ${error.message}`,
-      );
-      if (attempt < attempts) {
-        await new Promise((resolve) => setTimeout(resolve, attempt * 3000));
-      }
-    }
-  }
-  throw new Error(`Could not download ${url}: ${lastError?.message}`);
-}
-
-function verifySha256(bytes, expectedSha256, asset) {
-  const actual = createHash('sha256').update(bytes).digest('hex');
-  if (actual !== expectedSha256) {
-    throw new Error(`Checksum mismatch for ${asset}: expected ${expectedSha256}, got ${actual}`);
-  }
-}
-
 function moveDirectory(from, to) {
   try {
     renameSync(from, to);
@@ -304,11 +274,12 @@ function clearMacQuarantine(targetPath, platform = process.platform) {
 }
 
 export async function installSunshine({
-  dir = defaultRemoteDesktopDir(),
+  env = process.env,
+  dir = defaultRemoteDesktopDir(env),
   platform = process.platform,
   arch = process.arch,
   force = false,
-  downloadFn = download,
+  downloadFn,
 } = {}) {
   const componentDir = path.join(dir, 'sunshine');
   const existingBin = findInstalledBinary(componentDir, sunshineBinaryCandidates(componentDir, platform));
@@ -317,22 +288,20 @@ export async function installSunshine({
     return { binary: existingBin, version: SUNSHINE_VERSION, installed: false };
   }
 
-  const { asset, sha256, kind, url } = sunshineAsset(platform, arch);
+  const release = sunshineAsset(platform, arch);
+  const { asset, kind } = release;
   console.log(`[install-remote-desktop] Installing Sunshine ${SUNSHINE_VERSION} (${asset}) into ${componentDir}`);
-  const bytes = await downloadFn(url, 'Sunshine');
-  verifySha256(bytes, sha256, asset);
 
   const work = mkdtempSync(path.join(tmpdir(), 'openbitfun-sunshine-'));
   try {
+    const archive = await downloadAsset(release, work, { env, download: downloadFn });
     const stage = path.join(work, 'stage');
     mkdirSync(stage, { recursive: true });
     if (kind === 'appimage') {
       const target = path.join(stage, 'sunshine.AppImage');
-      writeFileSync(target, bytes);
+      renameSync(archive, target);
       chmodSync(target, 0o755);
     } else {
-      const archive = path.join(work, asset);
-      writeFileSync(archive, bytes);
       extractArchive(archive, kind, stage, platform);
     }
 
@@ -363,11 +332,12 @@ export async function installSunshine({
 }
 
 export async function installMoonlightWeb({
-  dir = defaultRemoteDesktopDir(),
+  env = process.env,
+  dir = defaultRemoteDesktopDir(env),
   platform = process.platform,
   arch = process.arch,
   force = false,
-  downloadFn = download,
+  downloadFn,
 } = {}) {
   const componentDir = path.join(dir, 'moonlight-web');
   const existingBin = findInstalledBinary(
@@ -381,19 +351,17 @@ export async function installMoonlightWeb({
     return { binary: existingBin, version: MOONLIGHT_WEB_VERSION, installed: false };
   }
 
-  const { asset, sha256, kind, url } = moonlightWebAsset(platform, arch);
+  const release = moonlightWebAsset(platform, arch);
+  const { asset, kind } = release;
   console.log(
     `[install-remote-desktop] Installing Moonlight-Web ${MOONLIGHT_WEB_VERSION} (${asset}) into ${componentDir}`,
   );
-  const bytes = await downloadFn(url, 'Moonlight-Web');
-  verifySha256(bytes, sha256, asset);
 
   const work = mkdtempSync(path.join(tmpdir(), 'openbitfun-moonlight-web-'));
   try {
     const extractDir = path.join(work, 'extract');
     mkdirSync(extractDir, { recursive: true });
-    const archive = path.join(work, asset);
-    writeFileSync(archive, bytes);
+    const archive = await downloadAsset(release, work, { env, download: downloadFn });
     extractArchive(archive, kind, extractDir, platform);
 
     const packageDir = path.join(extractDir, 'package');
@@ -479,6 +447,7 @@ export async function ensureRemoteDesktop({
     if (wantSunshine) {
       result.sunshine = await installSunshineFn({
         dir: installDir,
+        env,
         platform: effectivePlatform,
         arch: effectiveArch,
         force,
@@ -487,6 +456,7 @@ export async function ensureRemoteDesktop({
     if (wantMoonlight) {
       result.moonlightWeb = await installMoonlightWebFn({
         dir: installDir,
+        env,
         platform: effectivePlatform,
         arch: effectiveArch,
         force,

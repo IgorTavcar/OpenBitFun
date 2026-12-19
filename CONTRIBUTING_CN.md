@@ -52,6 +52,14 @@ pnpm 工作区统一使用根目录的 `pnpm-lock.yaml`，不要为工作区包�
 `src/apps/extension-host` Bun 宿主保留各自的锁文件和准备命令。
 生成的 `gen/` 目录（Data Tools、安装器、MiniApp shell）以及本地实施过程记录不进入 Git。
 
+#### 桌面构建下载与代理
+
+在仓库根目录，`pnpm dev` 和 `pnpm build` 分别对应 `desktop:dev` 和 `desktop:build`。首次构建 Web 包时，两者会复用已安装的同版本 NSH Web 运行时，或将校验过的压缩包缓存到 `target/nsh-runtime/<版本>/`。可用 `pnpm run desktop-nsh:web` 单独验证这一步，无需编译 Rust。
+
+- NSH CLI、Web 运行时和远程桌面组件优先使用系统 curl 下载。需要代理时可设置 `HTTPS_PROXY`。如果代理用私有 CA 签发 HTTPS 证书，可在系统中信任该 CA，或将 `CURL_CA_BUNDLE` 指向对应的 PEM 证书包。
+- 无法访问 GitHub 时，将报错中指定的原始文件（如 `nsh-web.tar.gz`）放在同一目录，将 `OPENBITFUN_DOWNLOAD_DIR` 设为该目录，再重跑原命令。本地文件也会核对仓库固定的 SHA-256，目录中缺少的文件仍会联网下载。
+- 只调试原生端时可执行 `pnpm run desktop:dev --no-web` 或 `pnpm run desktop:build --no-web`。后者会排除已有的 Web 包，生成的安装包不支持浏览器访问。
+
 ### 常用命令
 
 ```bash
