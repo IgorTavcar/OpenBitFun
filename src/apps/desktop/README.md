@@ -571,6 +571,9 @@ desktop ZIPs. Windows builds require Inno Setup 6 to create the installer.
 Open the DMG and drag `OpenBitFun.app` onto Applications to install.
 Pass `--updater-archive` to also create
 `OpenBitFun-Desktop-<version>-macos-<arch>.app.tar.gz` for the updater.
+DMG creation needs Python 3.11 or newer with pip. Packaging searches `python3`,
+versioned interpreters, Homebrew, python.org, pyenv, and uv; set
+`OPENBITFUN_DMG_PYTHON` only to force a specific executable.
 
 ## macOS application icon builds
 

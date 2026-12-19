@@ -96,8 +96,10 @@ subsequent updates in the app.
 
 The macOS DMG builds its Retina background with Swift and writes the Finder
 layout using pinned Python tooling, without opening Finder on the runner.
-Local packaging requires Python 3.11 or newer with pip. Set
-`OPENBITFUN_DMG_PYTHON` if the interpreter is outside your normal PATH.
+Local packaging requires Python 3.11 or newer with pip. The packager searches
+`python3`, versioned interpreters such as `python3.12`, Homebrew, python.org,
+pyenv, and uv, so an older `python3` on PATH does not block a compatible
+install. Set `OPENBITFUN_DMG_PYTHON` to force a specific executable.
 
 Every package carries what the backend resolves next to its executable
 (`Contents/Resources` on macOS). The package includes the DeepSeek Harness
