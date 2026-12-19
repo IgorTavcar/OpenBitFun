@@ -803,10 +803,14 @@ jobs:
             choco install innosetup -y --no-progress
             if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 6 could not be installed.' }
           }
+          if ($env:WINDOWS_CERTIFICATE_THUMBPRINT) {
+            $env:INNO_SIGNING_SHELL = Join-Path $PSHOME 'pwsh.exe'
+          }
           @'
           import { buildWindowsInstaller } from './scripts/windows-installer.mjs';
           import { run } from './scripts/desktop-nsh-package-common.mjs';
           const result = buildWindowsInstaller({
+            signingShell: process.env.INNO_SIGNING_SHELL,
             sourceDir: 'target/desktop-nsh/windows/OpenBitFun',
             outputDir: 'target/desktop-nsh',
             version: process.env.RELEASE_VERSION,
@@ -824,7 +828,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw "Missing installer: $installer" }
           "WINDOWS_INSTALLER=$installer" >> $env:GITHUB_ENV
           if ($env:WINDOWS_CERTIFICATE_THUMBPRINT) {
-            & ./scripts/ci/sign-windows.ps1 -Path (Resolve-Path -LiteralPath $installer)
+            & ./scripts/ci/sign-windows.ps1 -VerifyOnly -Path (Resolve-Path -LiteralPath $installer)
           }
 
       - name: Smoke-test the signed Windows installer
@@ -840,7 +844,7 @@ jobs:
           )
           if ($setup.ExitCode -ne 0) { throw "Windows installer exited with $($setup.ExitCode)." }
           try {
-            foreach ($file in @('openbitfun-desktop.exe', 'openbitfun_desktop_lib.dll')) {
+            foreach ($file in @('openbitfun-desktop.exe', 'openbitfun_desktop_lib.dll', 'unins000.exe')) {
               & ./scripts/ci/sign-windows.ps1 -VerifyOnly -Path (Join-Path $location $file)
             }
             $rdInstalled = Join-Path $location 'remote-desktop'

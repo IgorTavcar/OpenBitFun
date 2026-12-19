@@ -57,6 +57,7 @@ export function buildIsccArgs({
   arch,
   executable,
   iconPath,
+  signingShell,
   scriptPath = INNO_SCRIPT_PATH,
 }) {
   const displayName = identity?.displayName || "OpenBitFun";
@@ -88,7 +89,16 @@ export function buildIsccArgs({
     defines.push(`AppIcon=${resolve(iconPath)}`);
   }
 
-  return [...defines.map(d => `/D${d}`), resolve(scriptPath)];
+  const args = defines.map(d => `/D${d}`);
+  if (signingShell) {
+    // Inno embeds its temporary Setup executable before writing the outer EXE.
+    // Supply the signer to ISCC so both it and the uninstaller are signed too.
+    const quote = value => `$q${value.replaceAll("$", () => "$$")}$q`;
+    const signer = join(root, "scripts/ci/sign-windows.ps1");
+    args.push("/DSignWindowsSetup",
+      `/Sopenbitfun=${quote(signingShell)} -NoProfile -NonInteractive -File ${quote(signer)} -Path $f`);
+  }
+  return [...args, resolve(scriptPath)];
 }
 
 export function buildWindowsInstaller({
@@ -99,6 +109,7 @@ export function buildWindowsInstaller({
   arch,
   executable,
   iconPath,
+  signingShell,
   isccPath = findIscc(),
   run,
 }) {
@@ -115,6 +126,7 @@ export function buildWindowsInstaller({
     arch,
     executable,
     iconPath,
+    signingShell,
   });
   run(isccPath, args);
   return { built: true, outputPath, reason: "ok" };
