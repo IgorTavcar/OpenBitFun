@@ -55,6 +55,17 @@ do not commit `package-lock.json` files for workspace packages. The standalone
 own lockfiles and preparation commands. Keep generated `gen/` directories (Data Tools, installer, MiniApp shell)
 and local implementation-process notes out of Git.
 
+#### Desktop downloads behind a proxy
+
+At the repository root, `pnpm dev` runs `desktop:dev` and `pnpm build` runs `desktop:build`.
+On the first Web build, both commands reuse the installed
+NSH Web runtime or cache the verified archive under `target/nsh-runtime/<version>/`.
+Run `pnpm run desktop-nsh:web` to check this step without compiling Rust.
+
+- The NSH installer, Web runtime and remote desktop downloads use system curl first. Set `HTTPS_PROXY` if needed. If the proxy signs HTTPS traffic with a private CA, trust that CA in the OS or point `CURL_CA_BUNDLE` at its PEM bundle.
+- If GitHub is blocked, copy the original archive named in the error (for example, `nsh-web.tar.gz`) to a directory, set `OPENBITFUN_DOWNLOAD_DIR` to that directory and rerun the command. Local files must match the pinned SHA-256. Missing files are fetched normally.
+- For native-only work, use `pnpm run desktop:dev --no-web` or `pnpm run desktop:build --no-web`. The latter omits browser access even when an older Web bundle is cached.
+
 ### Common commands
 
 ```bash

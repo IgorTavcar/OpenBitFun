@@ -24,7 +24,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { webRuntimeEnv, webRuntimeEnvAsync } from './nsh-motion-runtime.mjs';
-import { findMatchingNsh, NSH_VERSION, parseNshVersion } from './ci/install-nsh.mjs';
+import { findMatchingNsh, NSH_VERSION, NSH_WEB_ASSET, parseNshVersion } from './ci/install-nsh.mjs';
 import { MANIFEST_FILE, readUiBundleManifest, writeUiBundleManifest } from './write-ui-bundle-manifest.mjs';
 import { prepareFigureMapAssets, prepareFigureRendererAsset, preparePdfRendererAsset, prepareWhiteboardRendererAsset } from './sync-nsh-vendor-assets.mjs';
 
@@ -120,6 +120,7 @@ export function computeDesktopWebSourceFingerprint({
   const pkgPath = path.join(rootDir, 'package.json');
   const version = existsSync(pkgPath) ? String(JSON.parse(readFileSync(pkgPath, 'utf8')).version ?? '0.0.0') : '0.0.0';
   hash.update(`schema:${STAMP_SCHEMA}\nversion:${version}\nnsh:${nshVersion}\n`);
+  hash.update(`web:${NSH_WEB_ASSET.sha256}\n`);
   if (product && product !== 'openbitfun') {
     hash.update(`product:${product}\n`);
   }
@@ -151,14 +152,17 @@ export function computeDesktopWebSourceFingerprint({
   return hash.digest('hex');
 }
 
+export function desktopWebUiDisabled(env) {
+  return ['off', '0', 'false'].includes(String(env.OPENBITFUN_DESKTOP_WEB_UI ?? '').trim().toLowerCase());
+}
+
 export function planDesktopWebBuild({
   outDir = DEFAULT_OUT_DIR,
   fingerprint,
   force = false,
   env = process.env,
 } = {}) {
-  const flag = String(env.OPENBITFUN_DESKTOP_WEB_UI ?? '').trim().toLowerCase();
-  if (flag === 'off' || flag === '0' || flag === 'false') {
+  if (desktopWebUiDisabled(env)) {
     return { shouldBuild: false, reason: 'disabled via OPENBITFUN_DESKTOP_WEB_UI=off', bundleId: null };
   }
   if (force) {
@@ -260,13 +264,12 @@ function finalizeStagedWebBundle({ rootDir, outDir, stagingDir, fingerprint, nsh
   return { built: true, bundleId, bundleDir: finalBundleDir };
 }
 
-export function buildDesktopWebUi({
-  rootDir = ROOT,
-  outDir = DEFAULT_OUT_DIR,
-  force = false,
-  product = undefined,
-  env = process.env,
-} = {}) {
+function prepareWebBuild({ rootDir, outDir, force, product, env }) {
+  if (desktopWebUiDisabled(env)) {
+    const { reason } = planDesktopWebBuild({ env });
+    console.log(`[desktop-web] Web UI bundle ${reason}`);
+    return { result: { built: false, bundleId: null, bundleDir: null, reason } };
+  }
   const nshEnv = resolveNshEnvironment(env);
   const nsh = readNshVersion(nshEnv);
   prepareDesktopRendererAssets(rootDir);
@@ -274,17 +277,26 @@ export function buildDesktopWebUi({
   const plan = planDesktopWebBuild({ outDir, fingerprint, force, env: nshEnv });
   if (!plan.shouldBuild) {
     const stampPath = path.join(outDir, STAMP_FILE);
-    const bundleDirName = existsSync(stampPath) ? JSON.parse(readFileSync(stampPath, 'utf8')).bundleDirName : null;
+    const bundleDirName = JSON.parse(readFileSync(stampPath, 'utf8')).bundleDirName;
     console.log(`[desktop-web] Web UI bundle ${plan.reason}${plan.bundleId ? ` (bundleId ${plan.bundleId})` : ''}`);
     return {
-      built: false,
-      bundleId: plan.bundleId,
-      bundleDir: bundleDirName ? path.join(outDir, bundleDirName) : null,
-      reason: plan.reason,
+      result: { built: false, bundleId: plan.bundleId, bundleDir: path.join(outDir, bundleDirName), reason: plan.reason },
     };
   }
 
   console.log(`[desktop-web] Building web UI bundle (${plan.reason})...`);
+  return { nshEnv, nsh, fingerprint };
+}
+
+export function buildDesktopWebUi({
+  rootDir = ROOT,
+  outDir = DEFAULT_OUT_DIR,
+  force = false,
+  product = undefined,
+  env = process.env,
+} = {}) {
+  const { result, nshEnv, nsh, fingerprint } = prepareWebBuild({ rootDir, outDir, force, product, env });
+  if (result) return result;
   const stagingDir = `${outDir}.staging-${process.pid}-${Date.now()}`;
   rmSync(stagingDir, { recursive: true, force: true });
   try {
@@ -326,7 +338,9 @@ function verifyPrebuiltWebBundle(outDir) {
   return { built: false, bundleId, bundleDir, reason: 'prebuilt (OPENBITFUN_PREBUILT_UI=1)' };
 }
 
-export async function buildDesktopWebUiAsync({
+// Resolve the runtime before starting costly Cargo builds. The returned
+// packaging step can still run in parallel with the rest of the desktop build.
+export async function prepareDesktopWebUi({
   rootDir = ROOT,
   outDir = DEFAULT_OUT_DIR,
   force = false,
@@ -337,31 +351,33 @@ export async function buildDesktopWebUiAsync({
   if (!force && env.OPENBITFUN_PREBUILT_UI === '1') {
     const verified = verifyPrebuiltWebBundle(outDir);
     console.log(`[desktop-web] Web UI bundle ${verified.reason} (bundleId ${verified.bundleId})`);
-    return verified;
+    return () => verified;
   }
-  const nshEnv = resolveNshEnvironment(env);
-  const nsh = readNshVersion(nshEnv);
-  prepareDesktopRendererAssets(rootDir);
-  const fingerprint = computeDesktopWebSourceFingerprint({ rootDir, nshVersion: nsh, product });
-  const plan = planDesktopWebBuild({ outDir, fingerprint, force, env: nshEnv });
-  if (!plan.shouldBuild) {
-    const stampPath = path.join(outDir, STAMP_FILE);
-    const bundleDirName = existsSync(stampPath) ? JSON.parse(readFileSync(stampPath, 'utf8')).bundleDirName : null;
-    console.log(`[desktop-web] Web UI bundle ${plan.reason}${plan.bundleId ? ` (bundleId ${plan.bundleId})` : ''}`);
-    return {
-      built: false,
-      bundleId: plan.bundleId,
-      bundleDir: bundleDirName ? path.join(outDir, bundleDirName) : null,
-      reason: plan.reason,
-    };
+  const { result, nshEnv, nsh, fingerprint } = prepareWebBuild({ rootDir, outDir, force, product, env });
+  if (result) return () => result;
+  try {
+    const runtimeEnv = await webRuntimeEnvAsync(nshEnv, false, { signal });
+    return () => packageDesktopWebUi({ rootDir, outDir, runtimeEnv, signal, fingerprint, nsh, product });
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw new Error(
+      `Cannot prepare NSH ${NSH_VERSION} web runtime. ${error.message}\n` +
+      'For native-only local builds, pass --no-web to desktop:dev or desktop:build. Browser access requires the web UI.',
+      { cause: error },
+    );
   }
+}
 
-  console.log(`[desktop-web] Building web UI bundle (${plan.reason})...`);
+export async function buildDesktopWebUiAsync(options) {
+  const build = await prepareDesktopWebUi(options);
+  return build();
+}
+
+async function packageDesktopWebUi({ rootDir, outDir, runtimeEnv, signal, fingerprint, nsh, product }) {
+  signal?.throwIfAborted();
   const stagingDir = `${outDir}.staging-${process.pid}-${Date.now()}`;
   rmSync(stagingDir, { recursive: true, force: true });
   try {
-    const runtimeEnv = await webRuntimeEnvAsync(nshEnv, false, { signal });
-    if (signal?.aborted) throw new Error('Aborted');
     await new Promise((resolvePromise, rejectPromise) => {
       const child = spawn('nsh', ['package', 'src/nsh-ui/WebApp.tsx', '--target', 'web', '-o', stagingDir], {
         cwd: rootDir,

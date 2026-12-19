@@ -589,7 +589,8 @@ upgrading NSH spans CLI installers, Cargo manifests, platform patches, and
 generated `.d.ts` contracts. Check every item below in the same change:
 
 1. **Pinned CLI & checksums**:
-   - Update `NSH_VERSION` and the per-platform `NSH_ASSETS` SHA-256 digests in
+   - Update `NSH_VERSION`, the per-platform `NSH_ASSETS` digests and the
+     `NSH_WEB_ASSET` SHA-256 digest for `nsh-web.tar.gz` in
      `scripts/ci/install-nsh.mjs`, and update the patched crates.io `checksum`
      digests in `scripts/nsh-motion-runtime.mjs`.
    - Keep `optimisticRepeatInstall: false` in `pnpm-workspace.yaml` so existing

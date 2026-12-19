@@ -25,7 +25,6 @@
 // (`OPENBITFUN_SKIP_NSH_INSTALL=1`) for `pnpm install`.
 // Appends `<dir>/bin` to GITHUB_PATH when set; prints the installed version.
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import {
   appendFileSync,
   chmodSync,
@@ -45,11 +44,18 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { downloadAsset } from './download-asset.mjs';
 import { isManagedBuildDirCargo } from '../cargo-build-inventory.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export const NSH_VERSION = 'v0.10.1';
+
+export const NSH_WEB_ASSET = {
+  asset: 'nsh-web.tar.gz',
+  sha256: 'e116f1238110b28cc9418fbd09a467998222819ac1ed259925b755b9c8b9c79f',
+  url: `https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/nsh-web.tar.gz`,
+};
 
 export const NSH_RUST_APPS = ['src/apps/desktop-nsh', 'src/apps/mobile-nsh'];
 
@@ -71,22 +77,6 @@ export function nshAsset(platform = process.platform, arch = process.arch) {
     ...entry,
     url: `https://github.com/longbridge/nsh/releases/download/${NSH_VERSION}/${entry.asset}`,
   };
-}
-
-async function download(url, attempts = 3) {
-  let lastError;
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    try {
-      const response = await fetch(url, { redirect: 'follow' });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      return Buffer.from(await response.arrayBuffer());
-    } catch (error) {
-      lastError = error;
-      console.warn(`[install-nsh] Download attempt ${attempt}/${attempts} failed: ${error.message}`);
-      await new Promise((resolve) => setTimeout(resolve, attempt * 3000));
-    }
-  }
-  throw new Error(`Could not download ${url}: ${lastError?.message}`);
 }
 
 export function nshBinaryName(platform = process.platform) {
@@ -224,7 +214,8 @@ function moveDirectory(from, to) {
 }
 
 export async function installNsh({
-  dir = process.env.OPENBITFUN_NSH_DIR || path.join(homedir(), '.nsh'),
+  env = process.env,
+  dir = env.OPENBITFUN_NSH_DIR || path.join(homedir(), '.nsh'),
   force = false,
 } = {}) {
   const binName = nshBinaryName();
@@ -233,21 +224,16 @@ export async function installNsh({
   if (existingInfo?.version === NSH_VERSION) {
     const bin = path.join(dir, 'bin');
     console.log(`[install-nsh] Using existing ${existingInfo.raw} (${existingBin})`);
-    if (process.env.GITHUB_PATH) appendFileSync(process.env.GITHUB_PATH, `${bin}\n`);
+    if (env.GITHUB_PATH) appendFileSync(env.GITHUB_PATH, `${bin}\n`);
     return { bin, version: existingInfo.raw };
   }
 
-  const { asset, sha256, url } = nshAsset();
+  const release = nshAsset();
+  const { asset } = release;
   console.log(`[install-nsh] Installing NSH ${NSH_VERSION} (${asset}) into ${dir}`);
-  const bytes = await download(url);
-  const actual = createHash('sha256').update(bytes).digest('hex');
-  if (actual !== sha256) {
-    throw new Error(`Checksum mismatch for ${asset}: expected ${sha256}, got ${actual}`);
-  }
   const work = mkdtempSync(path.join(tmpdir(), 'openbitfun-nsh-'));
   try {
-    const archive = path.join(work, asset);
-    writeFileSync(archive, bytes);
+    const archive = await downloadAsset(release, work, { env });
     // bsdtar (macOS, Windows) and GNU tar both read the release archives;
     // Windows' tar.exe also unpacks the zip.
     execFileSync('tar', ['-xf', archive, '-C', work], { stdio: 'inherit', windowsHide: true });
@@ -267,7 +253,7 @@ export async function installNsh({
     windowsHide: true,
   }).trim();
   console.log(`[install-nsh] Installed ${version}`);
-  if (process.env.GITHUB_PATH) appendFileSync(process.env.GITHUB_PATH, `${bin}\n`);
+  if (env.GITHUB_PATH) appendFileSync(env.GITHUB_PATH, `${bin}\n`);
   return { bin, version };
 }
 
@@ -453,7 +439,7 @@ export async function ensureNsh({
   }
   let installed;
   try {
-    installed = await install({ dir: installDir });
+    installed = await install({ dir: installDir, env });
   } catch (error) {
     if (postinstall) {
       throw new Error(

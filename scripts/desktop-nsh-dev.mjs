@@ -24,6 +24,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 import { ensureNsh, findMatchingNsh, NSH_VERSION, parseNshVersion, pruneStaleNshRustCaches } from './ci/install-nsh.mjs';
+import { desktopWebUiDisabled } from './build-desktop-web-ui.mjs';
 import { stampDevAppIdentity } from './desktop-nsh-package-common.mjs';
 
 export { stampDevAppIdentity };
@@ -53,8 +54,7 @@ export function resolveDesktopDevWebMode(args = [], env = process.env, hasExisti
   if (args.includes('--no-web') && args.includes('--wait-web')) {
     throw new Error('Choose only one of --no-web or --wait-web');
   }
-  const flag = String(env.OPENBITFUN_DESKTOP_WEB_UI ?? '').trim().toLowerCase();
-  if (args.includes('--no-web') || flag === 'off' || flag === '0' || flag === 'false') {
+  if (args.includes('--no-web') || desktopWebUiDisabled(env)) {
     return 'off';
   }
   if (args.includes('--wait-web')) return 'sync';

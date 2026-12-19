@@ -49,8 +49,9 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
-  buildDesktopWebUiAsync,
   collectSourceFiles,
+  desktopWebUiDisabled,
+  prepareDesktopWebUi,
   readNshVersion,
   resolveNshEnvironment,
 } from "./build-desktop-web-ui.mjs";
@@ -90,9 +91,9 @@ const PARALLEL_RELEASE_MIN_RAM_BYTES = 24 * 1024 * 1024 * 1024;
 
 /**
  * `--profile <p>`, `--target <triple>`, `--skip-build`, `--updater-archive`,
- * `--no-installer`, `--product-config <path>`.
+ * `--no-installer`, `--no-web`, `--product-config <path>`.
  */
-export function parseArgs(argv = process.argv.slice(2)) {
+export function parseArgs(argv = process.argv.slice(2), env = process.env) {
   const { productConfig, forwardArgs } = extractProductConfigArg(argv.filter(arg => arg !== "--"));
   const value = name => (forwardArgs.includes(name) ? forwardArgs[forwardArgs.indexOf(name) + 1] : undefined);
   const profile = value("--profile") ?? "release";
@@ -100,6 +101,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     profile,
     target: value("--target"),
     skipBuild: forwardArgs.includes("--skip-build"),
+    skipWeb: forwardArgs.includes("--no-web") || desktopWebUiDisabled(env),
     updaterArchive: forwardArgs.includes("--updater-archive"),
     noInstaller: forwardArgs.includes("--no-installer"),
     profileDir: profile === "dev" ? "debug" : profile,
@@ -509,7 +511,7 @@ export function buildDesktopCargo({ runner = false, profile, target, devServer =
  * `target/desktop-nsh-runner` target dir so it never contends on root
  * `target/.cargo-lock`.
  */
-export async function buildAll({ profile, target, nshOut, webOut, productEnv = {}, identity = null }) {
+export async function buildAll({ profile, target, nshOut, webOut, skipWeb = false, productEnv = {}, identity = null }) {
   if (process.env.OPENBITFUN_PREBUILT_UI !== "1" && !findMatchingNsh({ env: process.env })) {
     await ensureNsh({ env: process.env });
   }
@@ -517,6 +519,7 @@ export async function buildAll({ profile, target, nshOut, webOut, productEnv = {
   const parallelCargo = shouldParallelizeCargo({ profile });
   const startedAt = performance.now();
 
+  const buildWeb = skipWeb ? null : await prepareDesktopWebUi({ outDir: webOut, product: identity?.productId });
   const buildRunner = async () => {
     const result = await buildDesktopCargo({ profile, target, runner: true });
     stageRunnerBinary({ profileDir, target, src: result?.executables?.get("openbitfun-nsh") });
@@ -524,7 +527,7 @@ export async function buildAll({ profile, target, nshOut, webOut, productEnv = {
 
   const nonCargoTasks = [
     buildNativeUiAsync({ nshOut, target, release: true }),
-    buildDesktopWebUiAsync({ outDir: webOut, product: identity?.productId }),
+    buildWeb?.(),
     // The DeepSeek Harness bridge (a TypeScript compile; fails the build unless
     // OPENBITFUN_SKIP_DSH_PROFILE=1 opts out deliberately).
     runAsync(process.execPath, ["scripts/prepare-dsh-profile.mjs"]),
@@ -554,6 +557,23 @@ export async function buildAll({ profile, target, nshOut, webOut, productEnv = {
   }
 
   console.log(`[desktop-package] buildAll finished in ${((performance.now() - startedAt) / 1000).toFixed(1)}s`);
+}
+
+// All package formats must omit an explicitly disabled web bundle even if a
+// previous build left a valid web-release directory behind.
+export async function prepareDesktopPackage(outDir, options, productEnv, identity) {
+  const nshOut = join(outDir, "nsh-release");
+  const webOut = join(outDir, "web-release");
+  if (!options.skipBuild) {
+    await buildAll({ ...options, nshOut, webOut, productEnv, identity });
+  }
+  if (options.skipWeb) {
+    console.warn("[desktop-package] Web UI disabled. Browsers cannot load this package's UI.");
+    return { nshOut, webSite: null };
+  }
+  const webSite = join(webOut, "OpenBitFun");
+  writeWebBundleManifest(webSite, identity);
+  return { nshOut, webSite };
 }
 
 /** The Rust triple packages are built for: `--target`, or the host. */
@@ -657,7 +677,7 @@ export function remoteDesktopResource({
 export function backendResources({ webSite, dshProfile = null, remoteDesktop = null }) {
   const desktop = join(root, "src/apps/desktop");
   return [
-    [webSite, "nsh-web"],
+    ...(webSite ? [[webSite, "nsh-web"]] : []),
     [join(desktop, "resources/worker_host.js"), "resources/worker_host.js"],
     // Built-in companion pet sprite sets (`api/companion_pet_api.rs`).
     [join(desktop, "resources/agent-companion-pets"), "resources/agent-companion-pets"],

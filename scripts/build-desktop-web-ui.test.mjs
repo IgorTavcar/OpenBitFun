@@ -5,6 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  buildDesktopWebUi,
+  buildDesktopWebUiAsync,
   computeDesktopWebSourceFingerprint,
   planDesktopWebBuild,
   resolveNshEnvironment,
@@ -116,6 +118,21 @@ test('planDesktopWebBuild skips up-to-date bundles, rebuilds on drift, and respe
   }
 });
 
+test('disabled Web builds ignore stale output and skip runtime provisioning even with --force', async t => {
+  const rootDir = makeFixtureRepo();
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+  const outDir = path.join(rootDir, 'web');
+  mkdirSync(outDir);
+  writeFileSync(path.join(outDir, '.build-stamp.json'), 'invalid');
+  const env = { OPENBITFUN_DESKTOP_WEB_UI: 'OFF', NSH_RUNTIME: path.join(rootDir, 'missing') };
+  for (const build of [buildDesktopWebUi, buildDesktopWebUiAsync]) {
+    const result = await build({ rootDir, outDir, env, force: true });
+    assert.equal(result.built, false);
+    assert.equal(result.bundleDir, null);
+    assert.equal(result.bundleId, null);
+  }
+});
+
 test('swapBundleDirectory replaces the previous bundle atomically without leaving stale files', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'openbitfun-desktop-web-swap-'));
   try {
@@ -172,7 +189,7 @@ test('desktop-nsh:build keeps the web UI bundle in lockstep with the native bund
   assert.match(pkg.scripts['desktop-nsh:build'], /desktop-nsh-build\.mjs/);
   assert.match(pkg.scripts['desktop-nsh:build:dev'], /desktop-nsh-build\.mjs.*--profile desktop-dev/);
   assert.match(buildScript, /buildNativeUiAsync/);
-  assert.match(buildScript, /buildDesktopWebUiAsync/);
+  assert.match(buildScript, /await prepareDesktopWebUi[\s\S]*buildDesktopCargo\(/);
 });
 
 test('resolveNshEnvironment promotes the matching pinned NSH bin ahead of older PATH entries', () => {
