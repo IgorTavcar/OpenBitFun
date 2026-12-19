@@ -16,6 +16,7 @@ Be respectful, kind, and constructive. We welcome contributors of all background
 - pnpm 12.26.0 (install with `npm install -g pnpm@12.26.0`)
 - Rust toolchain (install via [rustup](https://rustup.rs/)). The native desktop app requires Rust 1.97 or newer.
 - Linux desktop builds also require GTK4, libadwaita, and WebKitGTK 6.0 development packages
+- macOS DMG packaging requires Python 3.11 or newer with pip. The packager searches `python3`, versioned interpreters, Homebrew, python.org, pyenv, and uv; set `OPENBITFUN_DMG_PYTHON` only to force a specific executable.
 - The pinned [NSH CLI](docs/architecture/nsh-frontend.md) (`v0.10.1`) is installed automatically during `pnpm install` into `~/.nsh/bin` and linked into `node_modules/.bin/nsh` (run `pnpm run nsh:install` manually if needed, or set `OPENBITFUN_SKIP_NSH_INSTALL=1` to opt out)
 
 OpenBitFun standardizes local JavaScript builds and CI on Node.js 22.12+. The GitHub

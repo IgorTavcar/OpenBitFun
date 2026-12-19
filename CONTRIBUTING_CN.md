@@ -16,6 +16,7 @@
 - pnpm 12.26.0（运行 `npm install -g pnpm@12.26.0` 安装）
 - Rust toolchain（通过 rustup 安装），原生桌面应用需要 Rust 1.97 或更新版本
 - Linux 构建原生桌面另需 GTK4、libadwaita 和 WebKitGTK 6.0 开发包
+- macOS DMG 打包需要 Python 3.11 或更新版本，并带有 pip。打包脚本会搜索 `python3`、带版本号的解释器、Homebrew、python.org、pyenv 和 uv；仅在需要指定解释器时设置 `OPENBITFUN_DMG_PYTHON`。
 - 锁定版本的 [NSH CLI](docs/architecture/nsh-frontend.md)（`v0.10.1`）会在 `pnpm install` 时自动安装到 `~/.nsh/bin` 并链接至 `node_modules/.bin/nsh`（也可手动执行 `pnpm run nsh:install`，或设置 `OPENBITFUN_SKIP_NSH_INSTALL=1` 跳过）
 
 OpenBitFun 将本地 JavaScript 构建和 CI 统一到 Node.js 22.12+。仓库里的
