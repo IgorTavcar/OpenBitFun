@@ -47,6 +47,7 @@ export function liveToolToCallView(tool: LiveToolItem): ToolCallView {
     detail: tool.progressMessage || tool.detail,
     ...(tool.input !== undefined ? { input: tool.input } : {}),
     ...(tool.streamingParams ? { streamingParams: true } : {}),
+    ...(tool.partialParams ? { partialParams: tool.partialParams } : {}),
     ...(tool.streamedActivityLabel ? { streamedActivityLabel: tool.streamedActivityLabel } : {}),
     ...(tool.planParameters ? { planParameters: tool.planParameters } : {}),
     status: tool.status,

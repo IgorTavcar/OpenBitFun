@@ -66,6 +66,8 @@ export interface ToolCallView {
   input?: unknown;
   /** True while tool parameters are still streaming before `Started`. */
   streamingParams?: boolean;
+  /** Bounded raw JSON argument stream, kept for live artifact previews. */
+  partialParams?: string;
   /** A complete model-authored caption available even if Started omits the input. */
   streamedActivityLabel?: string;
   /** Persisted execution status (e.g. `completed`, `error`, `running`, `cancelled`). */
