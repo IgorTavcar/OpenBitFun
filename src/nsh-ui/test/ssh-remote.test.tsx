@@ -667,6 +667,16 @@ test("New Workspace modal creates Assistant and Local Project without mixing rem
   });
 });
 
+test("New Workspace opens the SSH form on mouse release over New Connection", async () => {
+  const app = await open("../App.tsx", DESKTOP);
+  await openNewWorkspaceViaUi(app);
+  await app.press("new-workspace-location-other");
+  await app.press("new-workspace-host-select");
+  // On --target macos a stationary drag splits mouse down and up across frames.
+  await app.drag("new-workspace-new-connection", { x: 0, y: 0 });
+  await app.waitFor("ssh-form-host");
+});
+
 test("New Workspace remote SSH and Docker/WSL host selection opens via remote_open_workspace", async () => {
   const ssh = createSshBackend({ wslSupported: true, wslDistributions: ["Ubuntu-22.04"] });
   const app = await open("../App.tsx", {

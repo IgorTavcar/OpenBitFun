@@ -78,7 +78,7 @@ function SelectPopoverSurface<T extends string>(props: Pick<SelectDropdownProps<
   query: string;
   onQueryChange: (q: string) => void;
   onSelect: (value: T) => void;
-  onClose: () => void;
+  onClose: (restoreFocus: boolean) => void;
   listRef: (node: ViewRef | null) => void;
   onActiveOption: (node: ViewRef | null) => void;
 }) {
@@ -87,7 +87,7 @@ function SelectPopoverSurface<T extends string>(props: Pick<SelectDropdownProps<
   let searchInput: InputRef | undefined;
   const queryFocused = signal(false);
   const composing = signal(false);
-  effect(() => open() ? registerEscapeDismiss(props.onClose) : undefined);
+  effect(() => open() ? registerEscapeDismiss(() => props.onClose(true)) : undefined);
 
   // Keep small menus intrinsic and animated. Larger catalogs use NSH's
   // recycled rows, including offscreen Home, End and wrap-around targets.
@@ -179,12 +179,13 @@ function SelectPopoverSurface<T extends string>(props: Pick<SelectDropdownProps<
   bindPickerNavigation(queryFocused, composing, () => open() && enabledOptions().length > 0, arrows);
   effect(() => {
     if (!open()) return;
-    if (props.searchable) {
-      if (!queryFocused() || composing()) return;
-      // Re-anchor tab navigation before the portalled input is removed.
-      return keymap.bind({ tab: props.onClose, "shift+tab": props.onClose },
-        { when: "always", overFocused: true, passThrough: true });
-    }
+    if (props.searchable && (!queryFocused() || composing())) return;
+    // A press in the list can blur the trigger before mouse up. Close on Tab
+    // and re-anchor focus only when removing the portalled search input.
+    const onTab = () => props.onClose(Boolean(props.searchable));
+    cleanup(keymap.bind({ tab: onTab, "shift+tab": onTab },
+      { when: "always", overFocused: true, passThrough: true }));
+    if (props.searchable) return;
     cleanup(keymap.bind(arrows, { when: "notEditing", repeat: true, forFocus: true }));
     return keymap.bind({
       home: () => highlight(enabledOptions()[0]?.value ?? null, true),
@@ -339,7 +340,7 @@ function SelectPopoverSurface<T extends string>(props: Pick<SelectDropdownProps<
             onCompositionChange={event => composing.set(event.composing)}
             onSubmit={() => { if (!composing()) pickHighlighted(); }}
             onKeyPress={e => {
-              if (e.key === "Escape") props.onClose();
+              if (e.key === "Escape") props.onClose(true);
             }}
           />
         </View>
@@ -460,7 +461,6 @@ export function SelectDropdown<T extends string = string>(props: SelectDropdownP
 
   return (
     <View
-      onFocusOut={() => { if (!props.searchable) closeMenu(false); }}
       style={[
         {
           flex: props.fullWidth ? 1 : undefined,
@@ -587,7 +587,7 @@ export function SelectDropdown<T extends string = string>(props: SelectDropdownP
               closeMenu(true);
               if (!props.disabled) props.onChange(val);
             }}
-            onClose={() => closeMenu(true)}
+            onClose={closeMenu}
           />
         </PopupOverlay>
       </PopupPresence>
