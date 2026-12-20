@@ -302,8 +302,17 @@ function isFullPackageInput(file) {
   return false;
 }
 
+// The media binary is opt-in. The default workspace check does not compile
+// it, and viewer-only edits must also exercise the staged CLI archive.
+function isSharedMediaInput(file) {
+  return file === 'scripts/remote-desktop-package.mjs'
+    || file.startsWith('third_party/glass/')
+    || file.startsWith('src/crates/services/remote-desktop-stream/');
+}
+
 function isDesktopPackageInput(file) {
-  return DESKTOP_PACKAGE_INPUTS.has(file)
+  return isSharedMediaInput(file)
+    || DESKTOP_PACKAGE_INPUTS.has(file)
     || DESKTOP_PACKAGE_PREFIXES.some((prefix) => file.startsWith(prefix))
     || file === 'src/apps/desktop/build.rs';
 }
@@ -338,7 +347,10 @@ function isLinuxDesktopPackageInput(file) {
 }
 
 function isLinuxBinaryPackageInput(file) {
-  return file === 'scripts/ci/check-glibc-floor.sh'
+  return isSharedMediaInput(file)
+    || file === 'scripts/ci/prepare-remote-desktop-linux.sh'
+    || file === 'scripts/cli/stage-remote-desktop.mjs'
+    || file === 'scripts/ci/check-glibc-floor.sh'
     || file.startsWith('scripts/cli/package-unix.')
     || file.startsWith('scripts/relay/package-unix.')
     || file.startsWith('scripts/cli/test-install-unix.');

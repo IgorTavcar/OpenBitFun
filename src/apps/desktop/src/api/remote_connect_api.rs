@@ -222,6 +222,7 @@ async fn invalidate_local_account_session_if_current(
         return false;
     }
     sync_account_login_capability(false);
+    let _desktop = super::remote_desktop_api::retire_account_sessions().await;
     TOKEN_EXPIRED.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(service) = get_service_holder().read().await.as_ref() {
         service.clear_bot_delegated_identities().await;
@@ -732,7 +733,7 @@ pub fn init_on_startup() {
                         log::warn!("Remote connect startup init failed: {error}");
                         return;
                     }
-                    match login_account_on_relay_for_generation(openbitfun_product_domains::account::DEFAULT_RELAY_URL.to_string(), Some(startup_generation)).await {
+                    match register_account(Some(startup_generation)).await {
                         Ok(_) => {
                             restore_saved_bots().await;
                         }
@@ -1050,7 +1051,7 @@ pub struct SetRemoteControlRequest {
 pub async fn remote_connect_set_allowed(request: SetRemoteControlRequest) -> Result<(), String> {
     let result = device::set_remote_control_allowed(request.allowed).map_err(|e| e.to_string());
     if result.is_ok() && !request.allowed {
-        crate::api::remote_desktop_api::close_all_host_sessions(false);
+        crate::api::remote_desktop_api::close_all_host_sessions().await;
     }
     result
 }
@@ -1399,21 +1400,21 @@ async fn persist_account_session(
 
 // @backend-command
 pub async fn account_login(_request: AccountAuthRequest) -> Result<AccountLoginResult, String> {
-    login_account_on_relay(openbitfun_product_domains::account::DEFAULT_RELAY_URL.to_string()).await
+    register_account(None).await
 }
 
-async fn login_account_on_relay(relay_url: String) -> Result<AccountLoginResult, String> {
-    login_account_on_relay_for_generation(relay_url, None).await
+/// Fresh registration and migration use the same directory as the device mesh.
+/// Restoring a valid saved context still uses its original server.
+pub(crate) fn registration_url() -> Result<String, String> {
+    normalize_relay_url(&super::account_directory::directory_url())
 }
 
-async fn login_account_on_relay_for_generation(
-    relay_url: String,
-    required_generation: Option<u64>,
-) -> Result<AccountLoginResult, String> {
+async fn register_account(required_generation: Option<u64>) -> Result<AccountLoginResult, String> {
     // Keep the old account fully usable while credentials are verified. Only a
     // successful candidate is allowed to begin the protected replacement
     // transition and retire the old account's runtime state.
     let _login_guard = ACCOUNT_LOGIN_LOCK.lock().await;
+    let relay_url = registration_url()?;
     let expected_generation = required_generation.unwrap_or_else(account_context_generation);
     if !account_context_is_current(expected_generation) {
         return Err("account context changed".to_string());
@@ -1446,17 +1447,22 @@ async fn login_account_on_relay_for_generation(
 
     // The candidate is authenticated and the old context is now hidden.
     // A directory session of another account is retired with it.
+    let previous = read_account_context_raw().await.ok();
+    let changed_account = previous
+        .as_ref()
+        .filter(|(old, _)| old.user_id != session.user_id);
+    let _desktop = if changed_account.is_some() {
+        Some(super::remote_desktop_api::retire_account_sessions().await)
+    } else {
+        None
+    };
     super::account_directory::retire_other_account(&session.user_id).await;
-    if let Ok((previous, _)) = read_account_context_raw().await {
-        if previous.user_id != session.user_id {
-            if let Err(error) =
-                openbitfun_core::service::filesystem::upload::retire_account_uploads(
-                    &previous.user_id,
-                )
+    if let Some((previous, _)) = changed_account {
+        if let Err(error) =
+            openbitfun_core::service::filesystem::upload::retire_account_uploads(&previous.user_id)
                 .await
-            {
-                log::warn!("Failed to clean up retired account uploads: {error}");
-            }
+        {
+            log::warn!("Failed to clean up retired account uploads: {error}");
         }
     }
     if let Some(service) = get_service_holder().read().await.as_ref() {
@@ -1556,6 +1562,7 @@ async fn clear_account_login_if_current(
     if !token_matches {
         return false;
     }
+    let _desktop = super::remote_desktop_api::retire_account_sessions().await;
     clear_account_login_state(revoke_relay_token).await;
     true
 }
@@ -1589,6 +1596,8 @@ async fn clear_account_login_state(revoke_relay_token: bool) {
 
 // @backend-command
 pub async fn account_logout(app: HostHandle) -> Result<(), String> {
+    // Stop control even if loading the identity or contacting the issuer fails.
+    let _desktop = super::remote_desktop_api::retire_account_sessions().await;
     let mut identity = openbitfun_services_integrations::account_identity::AccountIdentityClient::from_environment()
         .await.map_err(|error| error.to_string())?;
     identity.logout().await.map_err(|error| error.to_string())?;

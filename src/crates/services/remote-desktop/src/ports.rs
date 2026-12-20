@@ -17,6 +17,14 @@ use openbitfun_product_domains::remote_desktop::RemoteDesktopRouteTier;
 /// Five non-overlapping 40-port Sunshine base slots inside `47984..=48175`.
 pub const SUNSHINE_BASE_SLOTS: [u16; 5] = [47989, 48029, 48069, 48109, 48149];
 
+/// Virtual TCP only. Leave all v1 ports (including RTSP at base + 21) untouched.
+pub(crate) const STREAM_SLOTS: [u16; 5] = [48011, 48051, 48091, 48131, 48171];
+
+/// Only viewer listeners may be exposed to a controller's WebView.
+pub fn is_viewer_port(port: u16) -> bool {
+    STREAM_SLOTS.contains(&port) || SUNSHINE_BASE_SLOTS.iter().any(|base| base + 2 == port)
+}
+
 /// Concrete Sunshine ports derived from a base port `P`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SunshinePorts {
@@ -36,7 +44,7 @@ pub struct SunshinePorts {
 
 impl SunshinePorts {
     pub fn from_base(base: u16) -> Result<Self, String> {
-        if base < MESH_SUNSHINE_PORT_FIRST + 5 || base + 21 > MESH_SUNSHINE_PORT_LAST {
+        if base < MESH_SUNSHINE_PORT_FIRST + 5 || base > MESH_SUNSHINE_PORT_LAST - 21 {
             return Err(format!(
                 "invalid Sunshine base port {base} (must fit within {MESH_SUNSHINE_PORT_FIRST}..={MESH_SUNSHINE_PORT_LAST})"
             ));
@@ -126,6 +134,25 @@ pub fn route_tier_from_mesh(route: Option<&MeshRoute>) -> RemoteDesktopRouteTier
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_and_clipboard_pairs_do_not_overlap_v1_ports() {
+        for stream in STREAM_SLOTS {
+            for port in [stream, stream + 1] {
+                assert!((MESH_SUNSHINE_PORT_FIRST..=MESH_SUNSHINE_PORT_LAST).contains(&port));
+                for base in SUNSHINE_BASE_SLOTS {
+                    let legacy = SunshinePorts::from_base(base).unwrap();
+                    assert!(!legacy.tunneled_tcp_ports().contains(&port));
+                    assert!(![
+                        legacy.webui_https_tcp,
+                        legacy.host_viewer_tcp,
+                        legacy.clipboard_tcp
+                    ]
+                    .contains(&port));
+                }
+            }
+        }
+    }
 
     #[test]
     fn sunshine_slots_fit_within_link_whitelist() {

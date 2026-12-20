@@ -256,10 +256,17 @@ async fn browser_controllers_call_and_stream_over_the_end_to_end_channel() {
         .await;
     assert_eq!(echoed["result"]["args"]["request"]["path"], "/secret-path");
     // The registry allowlist holds: controller-local commands stay with the owner.
-    let refused = client
-        .rpc("call", json!({ "command": "mesh_status", "args": {} }))
-        .await;
-    assert_eq!(refused["error"]["code"], -32003, "{refused}");
+    for command in [
+        "mesh_status",
+        "remote_desktop_set_unlock",
+        "remote_desktop_unlock_status",
+        "remote_desktop_local_setup",
+    ] {
+        let refused = client
+            .rpc("call", json!({ "command": command, "args": {} }))
+            .await;
+        assert_eq!(refused["error"]["code"], -32003, "{refused}");
+    }
 
     client
         .rpc(

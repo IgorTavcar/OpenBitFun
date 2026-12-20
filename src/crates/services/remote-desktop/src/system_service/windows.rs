@@ -1,76 +1,61 @@
 //! Native Windows System Service (`OpenBitFunRemoteDesktopService`, `NT AUTHORITY\SYSTEM`).
 //!
-//! Architecture (matching official `SunshineService` + RustDesk):
-//! - Installed once via direct Win32 `ShellExecuteExW("runas")` anchored to the active
-//!   OpenBitFun foreground window (`GetForegroundWindow()`), copying `openbitfun-rd-service.exe`
-//!   into `C:\ProgramData\OpenBitFun\service\` with strict `SYSTEM`/`Administrators` write ACLs,
-//!   enabling `SoftwareSASGeneration = 1`, and registering `OpenBitFunRemoteDesktopService`
-//!   as an auto-start `LocalSystem` Windows Service.
-//! - Runs in Session 0 as `NT AUTHORITY\SYSTEM`, listening on local named pipe
-//!   `\\.\pipe\OpenBitFunRemoteDesktopService` (SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)`).
-//! - Handles:
-//!   1. `Unlock`: calls `SendSAS(false)` (`sas.dll`), duplicates its `SYSTEM` token into
-//!      `WTSGetActiveConsoleSessionId()`, spawns `--winlogon-worker` on `WinSta0\Winlogon`
-//!      (passing the password strictly over an inherited anonymous stdin pipe, never argv),
-//!      and types the password/PIN via native Win32 `SendInput(KEYEVENTF_UNICODE)` + `VK_RETURN`.
-//!   2. `SpawnSunshine` / `StopSunshine`: spawns Sunshine in the active console session as
-//!      `NT AUTHORITY\SYSTEM` inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object so
-//!      Sunshine can capture and control both `WinSta0\Default` and `WinSta0\Winlogon` (lock
-//!      screen & UAC secure desktops).
+//! Installed via an explicit local UAC prompt. A request is accepted only
+//! from the logged-in console account for its own confirmed lock screen.
+//! The host verifies that the pipe owner is the service registered with SCM.
+//! No policy edits, caller-specified executable launches or UAC interaction.
 
 use std::ffi::c_void;
 use std::io::BufRead;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use openbitfun_services_core::process_manager::{create_command, create_tokio_command};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
 use tokio::sync::Notify;
 use windows::core::{HSTRING, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, LocalFree, SetHandleInformation,
-    ERROR_CALL_NOT_IMPLEMENTED, ERROR_CANCELLED, ERROR_PIPE_BUSY, ERROR_SERVICE_ALREADY_RUNNING,
-    HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, HLOCAL, HWND, NO_ERROR, WAIT_OBJECT_0,
+    CloseHandle, FreeLibrary, LocalFree, SetHandleInformation, ERROR_CALL_NOT_IMPLEMENTED,
+    ERROR_CANCELLED, ERROR_PIPE_BUSY, ERROR_SERVICE_ALREADY_RUNNING, HANDLE, HANDLE_FLAGS,
+    HANDLE_FLAG_INHERIT, HLOCAL, HWND, NO_ERROR, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, SetTokenInformation,
-    TokenElevation, TokenPrimary, TokenSessionId, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    TOKEN_ALL_ACCESS, TOKEN_ELEVATION, TOKEN_QUERY,
+    TokenElevation, TokenPrimary, TokenSessionId, TokenStatistics, PSECURITY_DESCRIPTOR,
+    SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_STATISTICS,
 };
 use windows::Win32::Storage::FileSystem::WriteFile;
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Pipes::CreatePipe;
-use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_LOCAL_MACHINE, REG_DWORD};
-use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+use windows::Win32::System::Pipes::{
+    CreatePipe, GetNamedPipeClientProcessId, GetNamedPipeClientSessionId,
+    GetNamedPipeServerProcessId,
+};
+use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
-    CreateServiceW, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+    CreateServiceW, OpenSCManagerW, OpenServiceW, QueryServiceStatus, QueryServiceStatusEx,
     RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
     SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT,
-    SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
-    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_PRESHUTDOWN,
-    SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS,
-    SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
-    SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
-    SERVICE_WIN32_OWN_PROCESS,
+    SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_PRESHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
+    SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE,
+    SERVICE_CONTROL_PRESHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
+    SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS,
+    SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
-    TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION,
+    CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+    WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -81,6 +66,7 @@ use windows::Win32::UI::Shell::{
     ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOWNORMAL};
+use zeroize::Zeroizing;
 
 use super::{find_service_binary, ServiceRequest, ServiceResponse, SERVICE_BINARY_BASENAME};
 
@@ -88,32 +74,11 @@ const SERVICE_NAME: &str = "OpenBitFunRemoteDesktopService";
 const SERVICE_DISPLAY_NAME: &str = "OpenBitFun Remote Desktop Service";
 const SERVICE_PIPE_NAME: &str = r"\\.\pipe\OpenBitFunRemoteDesktopService";
 /// Grants local pipe access to LocalSystem (`SY`), Administrators (`BA`), and local
-/// Authenticated Users (`AU`); `.reject_remote_clients(true)` enforces local-only kernel ACLs.
-const SERVICE_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)";
+/// interactive users. Remote clients are rejected by the kernel.
+const SERVICE_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
 
 static SERVICE_STATUS_HANDLE_RAW: AtomicIsize = AtomicIsize::new(0);
 static SERVICE_STOP_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
-
-struct ManagedSystemSunshine {
-    job: isize,
-    process: isize,
-}
-
-impl ManagedSystemSunshine {
-    fn terminate(self) {
-        unsafe {
-            if self.job != 0 {
-                let _ = CloseHandle(HANDLE(self.job as *mut c_void));
-            }
-            if self.process != 0 {
-                let proc_handle = HANDLE(self.process as *mut c_void);
-                let _ = TerminateProcess(proc_handle, 1);
-                let _ = WaitForSingleObject(proc_handle, 2_000);
-                let _ = CloseHandle(proc_handle);
-            }
-        }
-    }
-}
 
 fn installed_service_dir() -> PathBuf {
     let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
@@ -149,12 +114,15 @@ fn is_process_elevated() -> bool {
 // Client side (called by OpenBitFun Desktop / CLI host process)
 // ---------------------------------------------------------------------------
 
-async fn send_request(req: &ServiceRequest, timeout: Duration) -> Result<ServiceResponse, String> {
-    let payload = format!(
-        "{}\n",
-        serde_json::to_string(req)
-            .map_err(|e| format!("failed to serialize service request: {e}"))?
-    );
+async fn send_request(
+    req: &ServiceRequest,
+    timeout: Duration,
+    expected_pid: Option<u32>,
+    allowed: &(dyn Fn() -> bool + Sync),
+) -> Result<ServiceResponse, String> {
+    let mut payload =
+        Zeroizing::new(serde_json::to_vec(req).map_err(|_| "service_ipc_encode_failed")?);
+    payload.push(b'\n');
     tokio::time::timeout(timeout, async move {
         let mut client = None;
         let mut last_err = None;
@@ -183,59 +151,70 @@ async fn send_request(req: &ServiceRequest, timeout: Duration) -> Result<Service
                     .unwrap_or_else(|| "pipe busy".to_string())
             )
         })?;
+        let mut pid = 0;
+        unsafe { GetNamedPipeServerProcessId(HANDLE(client.as_raw_handle()), &mut pid) }
+            .map_err(|_| "cannot verify the remote desktop service")?;
+        if pid == 0 || verified_service_pid() != Some(pid) || expected_pid.is_some_and(|p| p != pid)
+        {
+            return Err("unverified remote desktop service".into());
+        }
+        if !allowed() {
+            return Err("unlock_disabled".into());
+        }
         client
-            .write_all(payload.as_bytes())
+            .write_all(&payload)
             .await
             .map_err(|e| format!("failed to send request to {SERVICE_NAME}: {e}"))?;
         let _ = client.flush().await;
         let mut reader = BufReader::new(client);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| format!("failed to read response from {SERVICE_NAME}: {e}"))?;
-        if line.trim().is_empty() {
-            return Err(format!(
-                "{SERVICE_NAME} closed the connection without replying"
-            ));
+        let line = super::read_frame(&mut reader).await?;
+        let response: ServiceResponse =
+            serde_json::from_str(line.trim()).map_err(|_| "invalid service response")?;
+        if matches!(req, ServiceRequest::Ping) && response.pid != Some(pid) {
+            return Err("unexpected service identity".into());
         }
-        serde_json::from_str::<ServiceResponse>(line.trim())
-            .map_err(|e| format!("invalid response from {SERVICE_NAME}: {e}"))
+        Ok(response)
     })
     .await
     .map_err(|_| format!("timed out communicating with {SERVICE_NAME}"))?
 }
 
-/// Fast, side-effect-free synchronous check via Windows SCM (`QueryServiceStatus`).
-/// Never opens the named pipe so repeated status polls can never exhaust pipe instances or
-/// race with active `SpawnSunshine` / `Unlock` requests.
-pub fn is_running() -> bool {
-    let svc_name = HSTRING::from(SERVICE_NAME);
+fn verified_service_pid() -> Option<u32> {
+    let name = HSTRING::from(SERVICE_NAME);
+    // SAFETY: the output slice covers exactly one properly aligned SCM status
+    // structure. SCM handles are closed before either result is returned.
     unsafe {
-        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
-            return false;
-        };
-        let running = match OpenServiceW(scm, PCWSTR(svc_name.as_ptr()), SERVICE_QUERY_STATUS) {
-            Ok(svc) => {
-                let mut status = SERVICE_STATUS::default();
-                let ok = QueryServiceStatus(svc, &mut status).is_ok()
-                    && status.dwCurrentState == SERVICE_RUNNING;
-                let _ = CloseServiceHandle(svc);
-                ok
-            }
-            Err(_) => false,
-        };
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT).ok()?;
+        let svc = OpenServiceW(scm, PCWSTR(name.as_ptr()), SERVICE_QUERY_STATUS);
         let _ = CloseServiceHandle(scm);
-        running
+        let svc = svc.ok()?;
+        let mut status = SERVICE_STATUS_PROCESS::default();
+        let output = std::slice::from_raw_parts_mut(
+            std::ptr::from_mut(&mut status).cast::<u8>(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+        );
+        let mut needed = 0;
+        let ok =
+            QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(output), &mut needed).is_ok();
+        let _ = CloseServiceHandle(svc);
+        (ok && status.dwCurrentState == SERVICE_RUNNING && status.dwProcessId != 0)
+            .then_some(status.dwProcessId)
     }
 }
 
+pub fn is_running() -> bool {
+    verified_service_pid().is_some()
+}
+
 pub async fn ping_service() -> Result<ServiceResponse, String> {
-    send_request(&ServiceRequest::Ping, Duration::from_secs(2)).await
+    send_request(&ServiceRequest::Ping, Duration::from_secs(2), None, &|| {
+        true
+    })
+    .await
 }
 
 pub async fn ensure_installed(_username: &str) -> Result<(), String> {
-    if ping_service().await.is_ok_and(|r| r.ok) {
+    if ping_service().await.is_ok_and(|r| r.supports_unlock()) {
         return Ok(());
     }
 
@@ -303,7 +282,7 @@ pub async fn ensure_installed(_username: &str) -> Result<(), String> {
     }
 
     for _ in 0..24 {
-        if ping_service().await.is_ok_and(|r| r.ok) {
+        if ping_service().await.is_ok_and(|r| r.supports_unlock()) {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -313,6 +292,16 @@ pub async fn ensure_installed(_username: &str) -> Result<(), String> {
         "unlock_windows_install_failed: {SERVICE_NAME} installed but did not respond on local pipe{}",
         detail.map(|d| format!(" ({d})")).unwrap_or_default()
     ))
+}
+
+// windows-rs has already captured GetLastError() into this HRESULT.
+// Reading the thread's last error again can lose a user's UAC cancellation.
+fn installation_error(error: &windows::core::Error) -> String {
+    if error.code() == ERROR_CANCELLED.to_hresult() {
+        "unlock_windows_setup_required: administrator authorization (UAC) was cancelled".into()
+    } else {
+        format!("unlock_windows_install_failed: Windows ShellExecuteExW(runas) failed (HRESULT {:#010x})", error.code().0)
+    }
 }
 
 /// Calls Win32 `ShellExecuteExW` directly from our active GUI process (with COM STA initialized
@@ -345,22 +334,11 @@ fn run_elevated_install(service_exe: &Path, log_path: &Path) -> Result<(), Strin
             ..Default::default()
         };
 
-        let exec_res = ShellExecuteExW(&mut sei);
-        if exec_res.is_err() {
-            let win_err = GetLastError();
+        if let Err(error) = ShellExecuteExW(&mut sei) {
             if com_init.is_ok() {
                 CoUninitialize();
             }
-            if win_err == ERROR_CANCELLED {
-                return Err(
-                    "unlock_windows_setup_required: administrator authorization (UAC) was cancelled"
-                        .to_string(),
-                );
-            }
-            return Err(format!(
-                "unlock_windows_install_failed: Windows ShellExecuteExW(runas) failed (code {})",
-                win_err.0
-            ));
+            return Err(installation_error(&error));
         }
 
         let proc_handle = sei.hProcess;
@@ -389,16 +367,31 @@ fn run_elevated_install(service_exe: &Path, log_path: &Path) -> Result<(), Strin
     }
 }
 
-pub async fn unlock(username: &str, password: &str) -> Result<(), String> {
+pub(super) async fn unlock(
+    username: &str,
+    password: &str,
+    allowed: &(dyn Fn() -> bool + Sync),
+) -> Result<(), String> {
+    let helper = ping_service()
+        .await
+        .map_err(|_| "unlock_windows_setup_required")?;
+    if !helper.supports_unlock() {
+        return Err("unlock_windows_setup_required".into());
+    }
+    if !crate::unlock::windows::current_console_locked() {
+        return Err("unlock_not_confirmed".into());
+    }
     let resp = send_request(
-        &ServiceRequest::Unlock {
+        &Zeroizing::new(ServiceRequest::Unlock {
             username: username.to_string(),
             password: password.to_string(),
-        },
+        }),
         Duration::from_secs(12),
+        helper.pid,
+        allowed,
     )
     .await
-    .map_err(|e| format!("unlock_windows_setup_required: {e}"))?;
+    .map_err(|e| super::service_error("unlock_windows_setup_required", e))?;
     if resp.ok {
         Ok(())
     } else {
@@ -409,35 +402,17 @@ pub async fn unlock(username: &str, password: &str) -> Result<(), String> {
 }
 
 pub async fn spawn_sunshine(
-    executable: &Path,
-    work_dir: &Path,
-    conf_path: &Path,
-    creds_user: &str,
-    creds_pass: &str,
+    _executable: &Path,
+    _work_dir: &Path,
+    _conf_path: &Path,
+    _creds_user: &str,
+    _creds_pass: &str,
 ) -> Result<u32, String> {
-    let resp = send_request(
-        &ServiceRequest::SpawnSunshine {
-            executable: executable.to_string_lossy().to_string(),
-            work_dir: work_dir.to_string_lossy().to_string(),
-            conf_path: conf_path.to_string_lossy().to_string(),
-            creds_user: creds_user.to_string(),
-            creds_pass: creds_pass.to_string(),
-        },
-        Duration::from_secs(20),
-    )
-    .await?;
-    if resp.ok {
-        Ok(resp.pid.unwrap_or(0))
-    } else {
-        Err(resp
-            .error
-            .unwrap_or_else(|| "system service failed to spawn Sunshine".to_string()))
-    }
+    Err("windows_uses_user_session_sunshine".into())
 }
 
 pub async fn stop_sunshine() -> Result<(), String> {
-    let _ = send_request(&ServiceRequest::StopSunshine, Duration::from_secs(5)).await;
-    Ok(())
+    Err("windows_uses_user_session_sunshine".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -539,25 +514,6 @@ fn install_windows_service() -> Result<(), String> {
         ));
     }
 
-    // Enable SoftwareSASGeneration = 1 (services allowed to call SendSAS).
-    let sas_val: u32 = 1;
-    let reg_err = unsafe {
-        RegSetKeyValueW(
-            HKEY_LOCAL_MACHINE,
-            &HSTRING::from(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"),
-            &HSTRING::from("SoftwareSASGeneration"),
-            REG_DWORD.0,
-            Some(&sas_val as *const u32 as *const c_void),
-            std::mem::size_of::<u32>() as u32,
-        )
-    };
-    if reg_err != NO_ERROR {
-        return Err(format!(
-            "failed to set SoftwareSASGeneration policy (Win32 error {})",
-            reg_err.0
-        ));
-    }
-
     // Register or update the LocalSystem Windows Service and start it immediately.
     let bin_path = HSTRING::from(format!("\"{}\" --service", target_exe.to_string_lossy()));
     let svc_name = HSTRING::from(SERVICE_NAME);
@@ -639,8 +595,7 @@ fn install_windows_service() -> Result<(), String> {
         );
 
         if let Err(e) = StartServiceW(svc, None) {
-            let win_err = GetLastError();
-            if win_err != ERROR_SERVICE_ALREADY_RUNNING {
+            if e.code() != ERROR_SERVICE_ALREADY_RUNNING.to_hresult() {
                 let _ = CloseServiceHandle(svc);
                 let _ = CloseServiceHandle(scm);
                 return Err(format!("StartServiceW failed: {e}"));
@@ -765,11 +720,13 @@ unsafe extern "system" fn service_control_handler(
 
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     let svc_name = HSTRING::from(SERVICE_NAME);
-    let Ok(handle) = RegisterServiceCtrlHandlerExW(
-        PCWSTR(svc_name.as_ptr()),
-        Some(service_control_handler),
-        None,
-    ) else {
+    let Ok(handle) = (unsafe {
+        RegisterServiceCtrlHandlerExW(
+            PCWSTR(svc_name.as_ptr()),
+            Some(service_control_handler),
+            None,
+        )
+    }) else {
         return;
     };
     SERVICE_STATUS_HANDLE_RAW.store(handle.0 as isize, Ordering::SeqCst);
@@ -778,7 +735,6 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     let stop_notify = SERVICE_STOP_NOTIFY
         .get_or_init(|| Arc::new(Notify::new()))
         .clone();
-    let sunshine_slot: Arc<Mutex<Option<ManagedSystemSunshine>>> = Arc::new(Mutex::new(None));
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -797,16 +753,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         NO_ERROR.0,
     );
 
-    let sunshine_for_loop = Arc::clone(&sunshine_slot);
-    rt.block_on(async move {
-        run_pipe_server(stop_notify, sunshine_for_loop).await;
-    });
-
-    if let Ok(mut guard) = sunshine_slot.lock() {
-        if let Some(running) = guard.take() {
-            running.terminate();
-        }
-    }
+    rt.block_on(run_pipe_server(stop_notify));
 
     set_scm_status(SERVICE_STOPPED, 0, NO_ERROR.0);
 }
@@ -850,10 +797,7 @@ fn create_service_pipe_instance(
     pipe_res.map_err(|e| format!("failed to create service named pipe: {e}"))
 }
 
-async fn run_pipe_server(
-    stop_notify: Arc<Notify>,
-    sunshine_slot: Arc<Mutex<Option<ManagedSystemSunshine>>>,
-) {
+async fn run_pipe_server(stop_notify: Arc<Notify>) {
     let mut server = None;
     for _ in 0..20 {
         match create_service_pipe_instance(true) {
@@ -880,9 +824,8 @@ async fn run_pipe_server(
             accept_res = server.connect() => {
                 let connected = server;
                 if accept_res.is_ok() {
-                    let slot = Arc::clone(&sunshine_slot);
                     tokio::spawn(async move {
-                        handle_pipe_client(connected, slot).await;
+                        handle_pipe_client(connected).await;
                     });
                 } else {
                     drop(connected);
@@ -908,31 +851,78 @@ async fn run_pipe_server(
     }
 }
 
-async fn handle_pipe_client(
-    pipe: tokio::net::windows::named_pipe::NamedPipeServer,
-    sunshine_slot: Arc<Mutex<Option<ManagedSystemSunshine>>>,
-) {
+fn login_id(token: HANDLE) -> Option<windows::Win32::Foundation::LUID> {
+    let mut stats = TOKEN_STATISTICS::default();
+    let mut bytes = 0;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenStatistics,
+            Some(std::ptr::from_mut(&mut stats).cast()),
+            std::mem::size_of::<TOKEN_STATISTICS>() as u32,
+            &mut bytes,
+        )
+        .ok()?;
+    }
+    Some(stats.AuthenticationId)
+}
+
+/// A session ID alone is insufficient: run-as processes may share a desktop
+/// with another login. Compare the OS-assigned logon IDs, not supplied names.
+fn authenticated_console_client(pipe: HANDLE, username: &str) -> Option<u32> {
+    let (mut session, mut pid) = (0, 0);
+    unsafe {
+        GetNamedPipeClientSessionId(pipe, &mut session).ok()?;
+        GetNamedPipeClientProcessId(pipe, &mut pid).ok()?;
+        if !crate::unlock::windows::locked_console_for(session, username) {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut client = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut client);
+        let _ = CloseHandle(process);
+        opened.ok()?;
+        let identity = login_id(client);
+        let _ = CloseHandle(client);
+        let identity = identity?;
+        let mut console = HANDLE::default();
+        WTSQueryUserToken(session, &mut console).ok()?;
+        let expected = login_id(console);
+        let _ = CloseHandle(console);
+        (expected == Some(identity)).then_some(session)
+    }
+}
+
+async fn handle_pipe_client(pipe: tokio::net::windows::named_pipe::NamedPipeServer) {
     let mut reader = BufReader::new(pipe);
-    let mut line = String::new();
-    let Ok(n) = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await
+    let Ok(Ok(line)) =
+        tokio::time::timeout(Duration::from_secs(5), super::read_frame(&mut reader)).await
     else {
         return;
     };
-    if n.unwrap_or(0) == 0 {
-        return;
-    }
 
     let response = match serde_json::from_str::<ServiceRequest>(line.trim()) {
         Ok(ServiceRequest::Ping) => ServiceResponse {
             ok: true,
             as_system: true,
             pid: Some(std::process::id()),
+            session_bound_unlock: true,
             ..Default::default()
         },
-        Ok(ServiceRequest::Unlock { password, .. }) => {
-            let res = tokio::task::spawn_blocking(move || perform_system_unlock(&password))
-                .await
-                .unwrap_or_else(|e| Err(format!("unlock worker panicked: {e}")));
+        Ok(ServiceRequest::Unlock { username, password }) => {
+            let password = Zeroizing::new(password);
+            let id =
+                authenticated_console_client(HANDLE(reader.get_ref().as_raw_handle()), &username);
+            let res = tokio::task::spawn_blocking(move || {
+                let id = id.ok_or("unlock_auth_failed")?;
+                crate::unlock::check_password(&password)?;
+                if !crate::unlock::windows::locked_console_for(id, &username) {
+                    return Err("unlock_not_confirmed".into());
+                }
+                perform_system_unlock(&password)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("unlock worker panicked: {e}")));
             match res {
                 Ok(()) => ServiceResponse {
                     ok: true,
@@ -947,61 +937,9 @@ async fn handle_pipe_client(
                 },
             }
         }
-        Ok(ServiceRequest::SpawnSunshine {
-            executable,
-            work_dir,
-            conf_path,
-            creds_user,
-            creds_pass,
-        }) => {
-            let slot = Arc::clone(&sunshine_slot);
-            let res = tokio::task::spawn_blocking(move || {
-                spawn_sunshine_as_system(
-                    slot,
-                    Path::new(&executable),
-                    Path::new(&work_dir),
-                    Path::new(&conf_path),
-                    &creds_user,
-                    &creds_pass,
-                )
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("spawn_sunshine task failed: {e}")));
-            match res {
-                Ok(pid) => ServiceResponse {
-                    ok: true,
-                    as_system: true,
-                    pid: Some(pid),
-                    ..Default::default()
-                },
-                Err(err) => ServiceResponse {
-                    ok: false,
-                    error: Some(err),
-                    as_system: true,
-                    ..Default::default()
-                },
-            }
-        }
-        Ok(ServiceRequest::StopSunshine) => {
-            if let Ok(mut guard) = sunshine_slot.lock() {
-                if let Some(running) = guard.take() {
-                    running.terminate();
-                }
-            }
-            ServiceResponse {
-                ok: true,
-                as_system: true,
-                ..Default::default()
-            }
-        }
-        Ok(ServiceRequest::AgentHello { .. }) => ServiceResponse {
-            ok: true,
-            as_system: true,
-            ..Default::default()
-        },
-        Err(err) => ServiceResponse {
+        _ => ServiceResponse {
             ok: false,
-            error: Some(format!("invalid service request: {err}")),
+            error: Some("unsupported_service_operation".into()),
             as_system: true,
             ..Default::default()
         },
@@ -1010,8 +948,14 @@ async fn handle_pipe_client(
     let mut pipe = reader.into_inner();
     if let Ok(mut out) = serde_json::to_string(&response) {
         out.push('\n');
-        let _ = pipe.write_all(out.as_bytes()).await;
-        let _ = pipe.flush().await;
+        if pipe.write_all(out.as_bytes()).await.is_ok() {
+            // Tokio's NamedPipeServer::flush is a no-op. Dropping the pipe
+            // here can discard a queued reply before a slow client reads it.
+            // A request uses one connection. Current and legacy clients close
+            // after reading a line. Bound the wait for abandoned connections
+            // instead of blocking a worker in FlushFileBuffers.
+            let _ = tokio::time::timeout(Duration::from_secs(2), pipe.read(&mut [0])).await;
+        }
     }
 }
 
@@ -1127,153 +1071,52 @@ fn perform_system_unlock(password: &str) -> Result<(), String> {
         if let Err(e) = ok {
             return Err(format!("CreateProcessAsUserW(Winlogon) failed: {e}"));
         }
-        let _ = WaitForSingleObject(pi.hProcess, 8_000);
+        let wait = WaitForSingleObject(pi.hProcess, 8_000);
+        let mut exit = 1;
+        let finished = wait == WAIT_OBJECT_0
+            && GetExitCodeProcess(pi.hProcess, &mut exit).is_ok()
+            && exit == 0;
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);
+        if !finished {
+            return Err("unlock_not_confirmed".into());
+        }
     }
     Ok(())
 }
 
-fn spawn_sunshine_as_system(
-    slot: Arc<Mutex<Option<ManagedSystemSunshine>>>,
-    executable: &Path,
-    work_dir: &Path,
-    conf_path: &Path,
-    creds_user: &str,
-    creds_pass: &str,
-) -> Result<u32, String> {
-    if !executable.is_file() {
-        return Err(format!(
-            "Sunshine executable not found: {}",
-            executable.display()
-        ));
-    }
-    if !conf_path.is_file() {
-        return Err(format!(
-            "Sunshine config not found: {}",
-            conf_path.display()
-        ));
-    }
-
-    // Stop any prior managed Sunshine process first.
-    if let Ok(mut guard) = slot.lock() {
-        if let Some(old) = guard.take() {
-            old.terminate();
-        }
-    }
-
-    // Configure Sunshine WebUI credentials before spawning.
-    let mut creds_cmd = create_command(executable);
-    creds_cmd
-        .current_dir(work_dir)
-        .arg(conf_path)
-        .arg("--creds")
-        .arg(creds_user)
-        .arg(creds_pass);
-    let creds_out = creds_cmd
-        .output()
-        .map_err(|e| format!("failed to run Sunshine --creds as SYSTEM: {e}"))?;
-    if !creds_out.status.success() {
-        let stderr = String::from_utf8_lossy(&creds_out.stderr);
-        return Err(format!("Sunshine --creds failed: {}", stderr.trim()));
-    }
-
-    let dup_token = duplicate_system_token_for_console_session()?;
-
-    unsafe {
-        let job = CreateJobObjectW(None, PCWSTR::null()).map_err(|e| {
-            let _ = CloseHandle(dup_token);
-            format!("CreateJobObjectW failed: {e}")
-        })?;
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-        if let Err(e) = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &limits as *const _ as *const c_void,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        ) {
-            let _ = CloseHandle(job);
-            let _ = CloseHandle(dup_token);
-            return Err(format!("SetInformationJobObject failed: {e}"));
-        }
-
-        let mut desktop_wide: Vec<u16> = "WinSta0\\Default\0".encode_utf16().collect();
-        let exe_wide = HSTRING::from(executable.as_os_str());
-        let dir_wide = HSTRING::from(work_dir.as_os_str());
-        let mut cmd_wide: Vec<u16> = format!(
-            "\"{}\" \"{}\"\0",
-            executable.to_string_lossy(),
-            conf_path.to_string_lossy()
-        )
-        .encode_utf16()
-        .collect();
-
-        let si = STARTUPINFOW {
-            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-            lpDesktop: PWSTR(desktop_wide.as_mut_ptr()),
-            dwFlags: STARTF_USESHOWWINDOW,
-            wShowWindow: 0,
-            ..Default::default()
-        };
-        let mut pi = PROCESS_INFORMATION::default();
-        let created = CreateProcessAsUserW(
-            Some(dup_token),
-            PCWSTR(exe_wide.as_ptr()),
-            Some(PWSTR(cmd_wide.as_mut_ptr())),
-            None,
-            None,
-            false,
-            CREATE_NO_WINDOW,
-            None,
-            PCWSTR(dir_wide.as_ptr()),
-            &si,
-            &mut pi,
-        );
-        let _ = CloseHandle(dup_token);
-
-        if let Err(e) = created {
-            let _ = CloseHandle(job);
-            return Err(format!("CreateProcessAsUserW(Sunshine) failed: {e}"));
-        }
-
-        let _ = AssignProcessToJobObject(job, pi.hProcess);
-        let _ = CloseHandle(pi.hThread);
-        let pid = pi.dwProcessId;
-        if let Ok(mut guard) = slot.lock() {
-            *guard = Some(ManagedSystemSunshine {
-                job: job.0 as isize,
-                process: pi.hProcess.0 as isize,
-            });
-        }
-        Ok(pid)
-    }
-}
-
 fn run_winlogon_worker() -> Result<(), String> {
     let stdin = std::io::stdin();
-    let mut line = String::new();
+    let mut line = Zeroizing::new(String::new());
     let _ = stdin.lock().read_line(&mut line);
     let password = line.trim_end_matches(['\r', '\n']);
-    if password.is_empty() {
-        return Ok(());
-    }
+    crate::unlock::check_password(password)?;
+    let check = || {
+        if crate::unlock::windows::current_console_locked() {
+            Ok(())
+        } else {
+            Err("unlock_not_confirmed".to_string())
+        }
+    };
+    check()?;
 
     // Dismiss any lock-screen curtain (`VK_SPACE`), then clear the password/PIN input (`Ctrl+A`
     // + `Backspace`) in case `SendSAS` had already focused the input box and `VK_SPACE` inserted
     // a leading space.
     send_vk(VK_SPACE);
     std::thread::sleep(Duration::from_millis(550));
+    check()?;
     send_ctrl_a();
     std::thread::sleep(Duration::from_millis(30));
     send_vk(VK_BACK);
     std::thread::sleep(Duration::from_millis(50));
     for unit in password.encode_utf16() {
+        check()?;
         send_unicode_unit(unit);
         std::thread::sleep(Duration::from_millis(20));
     }
     std::thread::sleep(Duration::from_millis(60));
+    check()?;
     send_vk(VK_RETURN);
     Ok(())
 }
@@ -1376,5 +1219,85 @@ fn send_unicode_unit(unit: u16) {
     ];
     unsafe {
         SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn delayed_pipe_reader_gets_the_complete_ping_reply() {
+        let name = format!(r"\\.\pipe\OpenBitFun-rd-test-{}", uuid::Uuid::new_v4());
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&name)
+            .unwrap();
+        let mut client = ClientOptions::new().open(&name).unwrap();
+        server.connect().await.unwrap();
+        let handler = tokio::spawn(handle_pipe_client(server));
+        let mut request = serde_json::to_vec(&ServiceRequest::Ping).unwrap();
+        request.push(b'\n');
+        client.write_all(&request).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!handler.is_finished());
+        let mut reader = BufReader::new(client);
+        let reply = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::super::read_frame(&mut reader),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let status: ServiceResponse = serde_json::from_str(&reply).unwrap();
+        assert!(status.supports_unlock());
+        assert_eq!(status.pid, Some(std::process::id()));
+        drop(reader);
+        tokio::time::timeout(Duration::from_secs(1), handler)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn uac_cancellation_and_install_errors_remain_distinct() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+        let cancelled = installation_error(&ERROR_CANCELLED.into());
+        assert!(cancelled.starts_with("unlock_windows_setup_required:"));
+        let denied = installation_error(&ERROR_ACCESS_DENIED.into());
+        assert!(denied.starts_with("unlock_windows_install_failed:"));
+    }
+
+    #[tokio::test]
+    #[ignore = "read-only; requires an isolated Windows VM with the current service installed"]
+    async fn installed_service_identity_and_cancellation_on_real_pipe() {
+        let helper = ping_service().await.unwrap();
+        assert!(helper.supports_unlock());
+        assert_eq!(helper.pid, verified_service_pid());
+        for (expected, allowed, error) in [
+            (Some(0), true, "unverified remote desktop service"),
+            (helper.pid, false, "unlock_disabled"),
+        ] {
+            assert_eq!(
+                send_request(
+                    &ServiceRequest::Ping,
+                    Duration::from_secs(2),
+                    expected,
+                    &|| allowed
+                )
+                .await
+                .unwrap_err(),
+                error
+            );
+        }
+        assert_eq!(ping_service().await.unwrap().pid, helper.pid);
+    }
+
+    #[tokio::test]
+    #[ignore = "read-only; requires a clean Windows VM with no desktop service installed"]
+    async fn fresh_guest_never_reports_a_ready_service() {
+        assert!(!is_running());
+        assert!(ping_service().await.is_err());
     }
 }

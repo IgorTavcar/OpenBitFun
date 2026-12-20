@@ -4,6 +4,18 @@ OpenBitFun redistributes selected material and links libraries from the followin
 third-party projects. These notices are included with OpenBitFun's Desktop and CLI
 release packages.
 
+## Glass
+
+The optional remote desktop media process includes a modified subset of
+[Glass 0.24.1](https://github.com/Ntarasiuk/glass/tree/a9d20aa8147c3e0ab79d6367bbbd71589a028879)
+(MIT, copyright 2026 Nathan Tarasiuk). Packages that include the process
+ship its license and notices for voxl, Opus, OpenH264, fast_image_resize, Rayon,
+yuv, gstreamer-rs and gtk-rs under `third-party/glass/` in the media resources.
+CLI archives place these resources under `resources/openbitfun-rd-stream/`.
+Windows and Linux builds compile OpenH264 from source. Linux packages also
+include Glass's MIT-licensed `libglass_gst.so` bridge. It loads the host's
+GStreamer libraries and plugins for hardware encoding.
+
 ## Apache ECharts and zrender
 
 OpenBitFun uses Apache ECharts 6.0.0 and zrender 6.0.0 for inline charts.

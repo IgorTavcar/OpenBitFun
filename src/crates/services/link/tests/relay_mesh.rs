@@ -11,13 +11,8 @@ use openbitfun_link::config::{DeviceNodeConfig, RelayNodeConfig};
 use openbitfun_link::{LinkNode, MeshCredentials, MeshRoute, NodeOptions, NodeProfile, NodeRole};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+mod support;
+use support::free_port;
 
 fn random_hex(len: usize) -> String {
     use rand::Rng;
@@ -146,11 +141,19 @@ async fn echo_round_trip(from: &LinkNode, to: &LinkNode, to_device: &str) -> Dur
         .await
         .unwrap();
     assert_eq!(stream.peer_device(), Some(to_device));
-    let payload: Vec<u8> = (0..200_000u32).map(|value| (value % 251) as u8).collect();
+    // Larger than both TCP windows. Drain the echo while writing, otherwise
+    // neither endpoint can advance once its receive buffer fills.
+    let payload: Vec<u8> = (0..1_048_577u32).map(|value| (value % 251) as u8).collect();
     let started = Instant::now();
-    stream.write_all(&payload).await.unwrap();
     let mut echoed = vec![0u8; payload.len()];
-    stream.read_exact(&mut echoed).await.unwrap();
+    let (mut rx, mut tx) = tokio::io::split(&mut stream);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::try_join!(tx.write_all(&payload), rx.read_exact(&mut echoed))
+    })
+    .await
+    .expect("bidirectional Link transfer stalled")
+    .unwrap();
+    drop((rx, tx));
     let elapsed = started.elapsed();
     assert_eq!(echoed, payload);
     stream.shutdown().await.unwrap();
@@ -221,7 +224,7 @@ async fn devices_meet_through_a_gated_relay_and_exchange_streams() {
     assert_eq!(peer.route, Some(MeshRoute::RelayedServer), "{status:?}");
     assert_eq!(status.relay_nodes.len(), 1, "{status:?}");
     let relayed = echo_round_trip(&a, &b, "dev-b").await;
-    eprintln!("relayed 200 KB echo: {relayed:?}");
+    eprintln!("relayed 1 MiB + 1 byte echo: {relayed:?}");
 
     // 1b. The server-side gateway joins the account network as its own
     // member and opens a stream to a device (the browser path).
@@ -367,7 +370,7 @@ async fn devices_meet_through_a_gated_relay_and_exchange_streams() {
     assert!(wait_for_peer(&phone, "dev-b", Duration::from_secs(40)).await);
     assert_eq!(phone.refresh_status().await.role, NodeRole::Controller);
     let from_phone = echo_round_trip(&phone, &b, "dev-b").await;
-    eprintln!("controller 200 KB echo: {from_phone:?}");
+    eprintln!("controller 1 MiB + 1 byte echo: {from_phone:?}");
     phone.stop().await;
 
     // 2. Inbound virtual TCP reaches only the OBP port range: a service on
@@ -443,7 +446,7 @@ async fn devices_meet_through_a_gated_relay_and_exchange_streams() {
     }
     assert_eq!(route, Some(MeshRoute::DirectLan), "{:?}", c.status());
     let direct = echo_round_trip(&d, &c, "dev-c").await;
-    eprintln!("direct 200 KB echo: {direct:?}");
+    eprintln!("direct 1 MiB + 1 byte echo: {direct:?}");
 
     // 5. Virtual UDP datagrams (`LinkUdpSocket`) over the direct LAN path
     // used by Remote Desktop real-time media without userspace-TCP HoL.

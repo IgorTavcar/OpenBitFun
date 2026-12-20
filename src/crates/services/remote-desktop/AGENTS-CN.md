@@ -6,10 +6,13 @@
 
 ## 职责归属
 
-- **受管侧车二进制发现（`binaries`）**：定位按需拉取的 GPL-3.0 侧车二进制（被控端 `sunshine` 与查看端 `moonlight-web`，由 fork 仓库 GitHub Actions 发布并通过 `scripts/ci/install-remote-desktop.mjs` 安装），保证 OpenBitFun 主体保持 MIT 协议且无 GPL 静态链接。
-- **端口槽位与 EasyTier 隧道（`ports`、`tunnel`）**：在 `127.0.0.1` 与 `openbitfun-link` 虚拟端口（`47984..=48175`）之间做纯 1:1 Tokio TCP/UDP 透传，直接承载 Sunshine/Moonlight 原生加密的 TCP（HTTPS/HTTP/RTSP）与 UDP（视频+FEC / ENet 控制 / Opus 音频）流量，不再重复造编解码与采集轮子。
-- **被控端编排（`sunshine_host`，特性 `host`）**：以隔离配置拉起受管 `sunshine` 进程（`origin_web_ui_allowed = pc`、`upnp = disabled`），强制校验 `device::remote_control_allowed()`，通过 OBP 自动完成免 PIN 配对（`GET/POST https://127.0.0.1:<base+1>/api/pin`），并在关闭开关或断开时立即回收 Sunshine 与隧道。
-- **查看端编排（`moonlight_viewer`，特性 `viewer`）**：拉起仅监听 `127.0.0.1` 的受管 `moonlight-web`（`web-server`），自动登录并经 OBP `fleet_call` 自动完成免 PIN 配对，解析 `"Desktop"` 应用并返回 `/api/session-login?...` 直连地址给独立 NSH `<WebView>` 窗口。
+- **协商与被控端生命周期**（`sunshine_host`，特性 `host`）。核验活动用户会话，根据双方声明协商经 Link 传输的 Glass，监管采集，在锁屏、撤权或断开时回收资源。只读请求严禁降级到可操作会话。
+- **媒体进程**（`stream_host`、同级 crate `remote-desktop-stream`）。父进程负责启动、权限检查、标准输入引导、事件解析与退出清理。辅助程序的 `media` 特性负责采集、编码、播放反馈、声音和输入。保持私有协议版本化，被控端主程序应能独立构建，无需链接原生编解码器。
+- **控制端**（`stream_viewer`、`viewer_tunnel`，特性 `viewer`）。本地端点绑定指定目标和经过认证的 Link 会话。会话令牌仅放在 URL 片段和首条套接字握手中，禁止记录 URL。切换舰队入口时控制端本地操作仍限于原控制端。
+- **数据**（`clipboard_channel`、`transfer*`）。两个方向都要复核会话。剪贴板写入回执绑定所属连接，显式文件传输限定授权根目录，丢失回执后可安全重试。媒体进程不调用这些命令处理器。
+- **兼容路径**（`binaries`、`ports`、`tunnel`、`moonlight_viewer`）。保持旧版 2.0 的 Sunshine、Moonlight-Web 路径和虚拟端口分配。仅经认证 OBP 配对，禁止经 Link 暴露管理端点。不得复用或覆盖原配对状态。
+- **解锁**（`unlock`、`system_service`）。仅允许本地明确启用。凭据不得进入传输链路、日志或媒体进程。解锁后复核活动系统会话。提权辅助程序不得启动由客户端指定的进程。
+
 
 ## 边界约束
 
@@ -20,4 +23,7 @@
 
 ```bash
 cargo test -p openbitfun-remote-desktop --features host,viewer --lib
+cargo test -p openbitfun-rd-stream --features media
+cargo test --manifest-path third_party/glass/Cargo.toml --lib
+node --test third_party/glass/tests/viewer-*.test.mjs
 ```

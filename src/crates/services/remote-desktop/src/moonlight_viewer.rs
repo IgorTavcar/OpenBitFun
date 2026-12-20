@@ -16,27 +16,39 @@ use std::time::Duration;
 use openbitfun_link::Link;
 use openbitfun_product_domains::remote_desktop::RemoteDesktopSessionConfig;
 use openbitfun_services_core::process_manager::create_tokio_command;
+use openbitfun_services_core::process_tree::ProcessTreeChild;
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::process::Child;
 
 use crate::binaries::{find_moonlight_web_binary, runtime_state_dir};
 use crate::clipboard_channel::ControllerClipboardBridge;
 use crate::ports::SunshinePorts;
 use crate::tunnel::ControllerSunshineTunnel;
 
+// Each legacy server gets its own keys, paired clients and login state. In
+// particular, a host serving a phone must never expose the profiles or session
+// cookies of a local controller. Leave existing persistent profiles untouched.
+pub(crate) fn legacy_session_dir(parent: &std::path::Path) -> Result<tempfile::TempDir, String> {
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create legacy state directory: {e}"))?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .prefix("session-")
+        .tempdir_in(parent)
+        .map_err(|e| format!("failed to create legacy session directory: {e}"))
+}
+
 struct ManagedMoonlightWeb {
     web_port: u16,
     session_token: String,
-    child: Child,
-    _state_dir: PathBuf,
-}
-
-impl Drop for ManagedMoonlightWeb {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
-    }
+    child: ProcessTreeChild,
+    _state_dir: tempfile::TempDir,
 }
 
 struct ActiveViewerSession {
@@ -292,12 +304,9 @@ impl MoonlightViewerManager {
         })?;
 
         let web_port = pick_free_loopback_tcp_port()?;
-        let state_dir = runtime_state_dir("moonlight-web");
-        std::fs::create_dir_all(&state_dir)
-            .map_err(|e| format!("failed to create moonlight-web state dir: {e}"))?;
-
-        let data_path = state_dir.join("data.json");
-        let config_path = state_dir.join("config.json");
+        let state_dir = legacy_session_dir(&runtime_state_dir("moonlight-web"))?;
+        let data_path = state_dir.path().join("data.json");
+        let config_path = state_dir.path().join("config.json");
         let norm = |p: &PathBuf| p.to_string_lossy().replace('\\', "/");
 
         let config_json = json!({
@@ -338,27 +347,13 @@ impl MoonlightViewerManager {
             .arg("--webrtc-include-loopback-candidates")
             .arg("true")
             .kill_on_drop(true);
-        let mut child = cmd
-            .spawn()
+        let mut child = ProcessTreeChild::spawn(&mut cmd)
+            .await
             .map_err(|e| format!("failed to spawn moonlight-web process: {e}"))?;
 
-        // Persist a stable local admin password for the data.json file so restarts log in cleanly.
-        let pass_file = state_dir.join("admin.secret");
-        let password = if let Ok(existing) = std::fs::read_to_string(&pass_file) {
-            let t = existing.trim().to_string();
-            if !t.is_empty() {
-                t
-            } else {
-                let fresh = random_hex(24);
-                let _ = std::fs::write(&pass_file, &fresh);
-                fresh
-            }
-        } else {
-            let fresh = random_hex(24);
-            let _ = std::fs::write(&pass_file, &fresh);
-            fresh
-        };
-
+        // The current process alone owns this fresh database. Its first login
+        // creates the administrator. No shared password file is necessary.
+        let password = random_hex(24);
         let login_url = format!("http://127.0.0.1:{web_port}/api/login");
         let mut session_token: Option<String> = None;
         for _ in 0..40 {
@@ -385,7 +380,7 @@ impl MoonlightViewerManager {
         }
 
         let Some(token) = session_token else {
-            let _ = child.start_kill();
+            let _ = child.terminate(Duration::from_millis(200)).await;
             return Err(format!(
                 "moonlight-web did not respond with a session cookie on 127.0.0.1:{web_port}"
             ));
@@ -748,8 +743,7 @@ impl MoonlightViewerManager {
             owners.clear();
         }
         if let Some(mut srv) = self.server.lock().await.take() {
-            let _ = srv.child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), srv.child.wait()).await;
+            let _ = srv.child.terminate(Duration::from_millis(200)).await;
         }
     }
 
@@ -853,6 +847,28 @@ fn percent_encode(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_and_local_viewers_do_not_share_login_state() {
+        let root = tempfile::tempdir().unwrap();
+        let files = ["admin.secret", "data.json", "config.json"];
+        let local = legacy_session_dir(root.path()).unwrap();
+        for file in files {
+            std::fs::write(root.path().join(file), b"old").unwrap();
+            std::fs::write(local.path().join(file), b"controller").unwrap();
+        }
+        let hosted = legacy_session_dir(root.path()).unwrap();
+        assert_eq!(std::fs::read_dir(hosted.path()).unwrap().count(), 0);
+        std::fs::write(hosted.path().join("data.json"), b"hosted").unwrap();
+        drop(hosted);
+        for file in files {
+            assert_eq!(std::fs::read(root.path().join(file)).unwrap(), b"old");
+            assert_eq!(
+                std::fs::read(local.path().join(file)).unwrap(),
+                b"controller"
+            );
+        }
+    }
 
     #[test]
     fn percent_encode_escapes_query_characters() {

@@ -1,21 +1,26 @@
 //! Full-duplex EasyTier Link TCP clipboard & file-transfer channel for Remote Desktop.
 //!
-//! Runs directly between Desktop Controller and Desktop Host over `SunshinePorts::clipboard_tcp`
-//! (`base + 3`, encrypted by EasyTier Link and authenticated with a per-session secret token):
-//! - Transfers **unlimited UTF-8 text**, **lossless PNG images**, and **files & nested folders**
-//!   of arbitrary size with O(256 KiB) streaming memory usage.
+//! Runs on a dedicated virtual port (Glass port + 1 or legacy Sunshine base + 3),
+//! encrypted by Link and authenticated with a per-session secret.
+//! - Transfers **UTF-8 text**, **lossless PNG images**, and **files & nested folders**
+//!   in 256 KiB chunks. File contents are streamed, only the manifest is kept in memory.
 //! - Zero OBP JSON / base64 overhead and zero NSH JS heap impact.
 //! - Mid-transfer preemption: copying a new item while a large file transfer is in flight
 //!   immediately cancels the old transfer and streams the new item.
 
+mod paste;
+pub(crate) use paste::PasteGate;
+
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use openbitfun_link::Link;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::fs::{self, File};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
@@ -23,8 +28,8 @@ use tokio::task::JoinHandle;
 
 use crate::binaries::runtime_state_dir;
 use crate::clipboard::{
-    fingerprint_file_paths, os_clipboard_change_token, ClipboardContent, ClipboardFingerprint,
-    OsClipboard, ReadOutcome,
+    fingerprint_file_paths, validate_image_size, ClipboardContent, ClipboardFingerprint,
+    OsClipboard, ReadOutcome, MAX_PNG_BYTES, MAX_TEXT_BYTES,
 };
 
 const HANDSHAKE_MAGIC: &[u8; 4] = b"OBFC";
@@ -33,13 +38,19 @@ const STATUS_OK: u8 = 0;
 const STATUS_UNAUTHORIZED: u8 = 1;
 
 const BIND_TIMEOUT: Duration = Duration::from_secs(8);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-const POLL_INTERVAL: Duration = Duration::from_millis(300);
+// A revision query is cheap on macOS and Windows. On X11 each probe invokes
+// the current selection owner, so use a slower cadence there.
+const POLL_INTERVAL: Duration =
+    Duration::from_millis(if cfg!(target_os = "linux") { 120 } else { 65 });
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 
 const CHUNK_BYTES: usize = 256 * 1024;
 const MAX_FRAME_META_BYTES: usize = 1024 * 1024;
 const MAX_FRAME_PAYLOAD_BYTES: usize = 1024 * 1024;
+use crate::transfer_files::{
+    check_space, collect_file_manifest, private_dir, safe_join_relative, validate_component,
+    MAX_MANIFEST_ENTRIES, MAX_PATH_BYTES,
+};
 const MAX_RETAINED_STAGING_DIRS: usize = 5;
 const STALE_STAGING_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -52,6 +63,10 @@ const FRAME_FILES_COMMIT: u8 = 0x06;
 const FRAME_TRANSFER_CANCEL: u8 = 0x07;
 const FRAME_SYNC_CONTROL: u8 = 0x08;
 const FRAME_KEEPALIVE: u8 = 0x09;
+// A host only writes receipts to a controller which requested them. Old
+// versions ignore unknown frame types and optional SyncControl fields.
+const FRAME_REQUEST_RECEIPTS: u8 = 0x0a;
+const FRAME_APPLIED: u8 = 0x0b;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,14 +107,37 @@ struct TransferIdMeta {
     transfer_id: u64,
 }
 
+/// Old peers ignore these additional commit fields. A missing digest keeps
+/// the legacy wire format, with mandatory per-entry size and root checks.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FilesCommitMeta {
+    transfer_id: u64,
+    #[serde(default)]
+    entries: Option<usize>,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+fn hash_entry(hash: &mut Sha256, entry: &FileEntryBeginMeta) {
+    hash.update((entry.rel_path.len() as u64).to_be_bytes());
+    hash.update(entry.rel_path.as_bytes());
+    hash.update([entry.is_dir as u8, entry.executable as u8]);
+    hash.update(entry.size.to_be_bytes());
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SyncControlMeta {
     enabled: bool,
+    #[serde(default)]
+    confirms_writes: bool,
 }
 
 #[derive(Default)]
 struct PeerSyncState {
+    primed: bool,
+    confirms_writes: bool,
     last_os_token: Option<i64>,
     last_fingerprint: Option<ClipboardFingerprint>,
     last_raw_image_hash: Option<u64>,
@@ -145,14 +183,19 @@ impl HostClipboardServer {
                 };
                 match accepted {
                     Ok(mut stream) => {
-                        if let Err(err) = server_handshake(&mut stream, &token).await {
+                        let handshake = tokio::select! {
+                            biased;
+                            _ = shutdown_rx.changed() => break,
+                            res = server_handshake(&mut stream, &token) => res,
+                        };
+                        if let Err(err) = handshake {
                             log::debug!("Clipboard channel handshake rejected: {err}");
                             continue;
                         }
                         // Replace any previous desktop controller connection cleanly.
                         if let Some((old_stop, old_task)) = active_conn.take() {
                             let _ = old_stop.send(true);
-                            old_task.abort();
+                            let _ = old_task.await;
                         }
                         let (conn_stop_tx, conn_stop_rx) = watch::channel(false);
                         let os = os_clipboard.clone();
@@ -164,8 +207,8 @@ impl HostClipboardServer {
                                 os,
                                 en,
                                 Some(ctrl_rx),
+                                None,
                                 conn_stop_rx,
-                                false, // host waits for controller initial push instead of overwriting it
                                 clipboard_staging_root(),
                             )
                             .await;
@@ -180,7 +223,6 @@ impl HostClipboardServer {
             }
             if let Some((old_stop, old_task)) = active_conn.take() {
                 let _ = old_stop.send(true);
-                old_task.abort();
                 let _ = old_task.await;
             }
         });
@@ -194,35 +236,99 @@ impl HostClipboardServer {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        self.enabled.store(enabled, Ordering::Release);
         let _ = self.control_tx.send(enabled);
     }
 
     pub async fn shutdown(mut self) {
+        self.set_enabled(false);
         let _ = self.shutdown_tx.send(true);
-        if let Some(t) = self.task.take() {
-            t.abort();
-            let _ = t.await;
+        if let Some(mut task) = self.task.take() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
 }
 
 impl Drop for HostClipboardServer {
     fn drop(&mut self) {
+        self.enabled.store(false, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
-        if let Some(t) = self.task.take() {
-            t.abort();
-        }
     }
 }
 
 /// Controller-side full-duplex clipboard & file streaming bridge connected over EasyTier Link.
 pub struct ControllerClipboardBridge {
+    #[cfg(feature = "viewer")]
+    pub(crate) paste: PasteGate,
     shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
 
 impl ControllerClipboardBridge {
+    /// New sessions establish a baseline on each attachment. Reconnecting must
+    /// neither send a pre-session clipboard nor replay the last file transfer.
+    #[cfg(feature = "viewer")]
+    pub(crate) async fn connect_stream(
+        link: Arc<Link>,
+        target_device_id: String,
+        virtual_port: u16,
+        token: String,
+        initial_enabled: bool,
+    ) -> Result<Self, String> {
+        let mut stream = connect_channel(&link, &target_device_id, virtual_port, &token).await?;
+        let (shutdown_tx, mut stop) = watch::channel(false);
+        let paste = PasteGate::default();
+        let worker = paste.clone();
+        let enabled = Arc::new(AtomicBool::new(initial_enabled));
+        let task = tokio::spawn(async move {
+            let os = OsClipboard::new();
+            let staging = clipboard_staging_root();
+            cleanup_stale_staging_dirs(&staging).await;
+            loop {
+                run_clipboard_peer(
+                    stream,
+                    os.clone(),
+                    enabled.clone(),
+                    None,
+                    Some(&worker),
+                    stop.clone(),
+                    staging.clone(),
+                )
+                .await;
+                if *stop.borrow() {
+                    break;
+                }
+                let reconnect = async {
+                    let mut backoff = Duration::from_millis(250);
+                    loop {
+                        tokio::time::sleep(backoff).await;
+                        if let Ok(s) =
+                            connect_channel(&link, &target_device_id, virtual_port, &token).await
+                        {
+                            return s;
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(3));
+                    }
+                };
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    result = reconnect => stream = result,
+                }
+            }
+        });
+        Ok(Self {
+            paste,
+            shutdown_tx,
+            task: Some(task),
+        })
+    }
+
     pub async fn connect(
         link: Arc<Link>,
         target_device_id: String,
@@ -230,10 +336,7 @@ impl ControllerClipboardBridge {
         token: String,
         initial_enabled: bool,
     ) -> Result<Self, String> {
-        let mut stream = link
-            .connect(&target_device_id, virtual_port, CONNECT_TIMEOUT)
-            .await?;
-        client_handshake(&mut stream, &token).await?;
+        let stream = connect_channel(&link, &target_device_id, virtual_port, &token).await?;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
@@ -246,14 +349,16 @@ impl ControllerClipboardBridge {
                 os_clipboard,
                 enabled,
                 None,
+                None,
                 shutdown_rx,
-                true, // controller pushes pre-copied clipboard immediately on connect
                 clipboard_staging_root(),
             )
             .await;
         });
 
         Ok(Self {
+            #[cfg(feature = "viewer")]
+            paste: PasteGate::default(),
             shutdown_tx,
             task: Some(task),
         })
@@ -261,9 +366,14 @@ impl ControllerClipboardBridge {
 
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
-        if let Some(t) = self.task.take() {
-            t.abort();
-            let _ = t.await;
+        if let Some(mut task) = self.task.take() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
 }
@@ -271,9 +381,6 @@ impl ControllerClipboardBridge {
 impl Drop for ControllerClipboardBridge {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
-        if let Some(t) = self.task.take() {
-            t.abort();
-        }
     }
 }
 
@@ -284,6 +391,19 @@ fn clipboard_staging_root() -> PathBuf {
 // ---------------------------------------------------------------------------
 // Handshake
 // ---------------------------------------------------------------------------
+
+async fn connect_channel(
+    link: &Link,
+    device: &str,
+    port: u16,
+    token: &str,
+) -> Result<openbitfun_link::LinkStream, String> {
+    let mut stream = crate::viewer_tunnel::connect(link, device, port).await?;
+    tokio::time::timeout(Duration::from_secs(5), client_handshake(&mut stream, token))
+        .await
+        .map_err(|_| "clipboard_handshake_timeout")??;
+    Ok(stream)
+}
 
 async fn client_handshake<S>(stream: &mut S, token: &str) -> Result<(), String>
 where
@@ -343,7 +463,7 @@ where
         .map_err(|_| "clipboard token read timed out".to_string())?
         .map_err(|e| format!("clipboard token read failed: {e}"))?;
 
-    let valid = constant_time_eq(&token_buf, expected_token.as_bytes());
+    let valid = bool::from(token_buf.as_slice().ct_eq(expected_token.as_bytes()));
     let mut reply = [0u8; 6];
     reply[0..4].copy_from_slice(HANDSHAKE_MAGIC);
     reply[4] = PROTOCOL_VERSION;
@@ -361,241 +481,471 @@ where
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 // ---------------------------------------------------------------------------
 // Bidirectional peer loop (shared symmetrically by Host and Controller)
 // ---------------------------------------------------------------------------
+
+/// Bind an incoming selection to the connection and to the policy that
+/// accepted its first chunk. A disable/enable pair is still a new grant,
+/// even if the OS worker was busy for both changes.
+fn incoming_clipboard(
+    clipboard: &OsClipboard,
+    enabled: &Arc<AtomicBool>,
+    mut policy: Option<watch::Receiver<bool>>,
+    stop: watch::Receiver<bool>,
+) -> OsClipboard {
+    let enabled = enabled.clone();
+    let admitted = policy.as_mut().is_none_or(|rx| *rx.borrow_and_update());
+    clipboard.guard_writes(move || {
+        admitted
+            && enabled.load(Ordering::Acquire)
+            && stop.has_changed().is_ok_and(|changed| !changed)
+            && policy
+                .as_ref()
+                .is_none_or(|rx| rx.has_changed().is_ok_and(|changed| !changed))
+    })
+}
 
 async fn run_clipboard_peer<S>(
     stream: S,
     os_clipboard: OsClipboard,
     enabled: Arc<AtomicBool>,
     mut control_rx: Option<watch::Receiver<bool>>,
+    paste: Option<&PasteGate>,
     mut shutdown_rx: watch::Receiver<bool>,
-    push_initial: bool,
     staging_root: PathBuf,
 ) where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let sync_state = Arc::new(Mutex::new(PeerSyncState::default()));
-    let next_transfer_id = Arc::new(AtomicU64::new(1));
-
-    // Snapshot initial OS clipboard so the non-initiating side doesn't immediately overwrite
-    // the initiating controller's pre-copied clipboard on connect.
-    if !push_initial {
-        let init_token = os_clipboard_change_token();
-        if let Ok(initial) = os_clipboard.read(true).await {
-            if let Ok(mut guard) = sync_state.lock() {
-                guard.last_os_token = init_token;
-                if let Some(c) = initial {
-                    guard.last_fingerprint = Some(c.fingerprint());
-                }
-            }
-        }
+    if *shutdown_rx.borrow() {
+        return;
     }
-
-    let (outbound_tx, mut outbound_rx) = mpsc::channel::<OutboundOp>(8);
-    let (cancel_signal_tx, cancel_signal_rx) = watch::channel(0u64);
-
-    // 1. Writer task: streams queued outbound clipboard items & control frames over Link TCP.
-    let writer_shutdown = shutdown_rx.clone();
-    let writer_task = tokio::spawn(async move {
-        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut stop = writer_shutdown;
-        let mut cancel_rx = cancel_signal_rx;
-        loop {
-            tokio::select! {
-                biased;
-                _ = stop.changed() => {
-                    if *stop.borrow() {
-                        break;
-                    }
-                }
-                maybe_op = outbound_rx.recv() => {
-                    let Some(op) = maybe_op else {
-                        break;
-                    };
-                    let res = match op {
-                        OutboundOp::SyncControl(en) => {
-                            write_json_frame(&mut writer, FRAME_SYNC_CONTROL, &SyncControlMeta { enabled: en }, &[]).await
-                        }
-                        OutboundOp::Content { transfer_id, content } => {
-                            send_clipboard_content(&mut writer, transfer_id, content, &mut cancel_rx).await
-                        }
-                    };
-                    if let Err(err) = res {
-                        log::debug!("Clipboard channel write ended: {err}");
-                        break;
-                    }
-                }
-                _ = keepalive.tick() => {
-                    if write_raw_frame(&mut writer, FRAME_KEEPALIVE, &[], &[]).await.is_err() {
-                        break;
-                    }
-                }
-            }
+    #[cfg(target_os = "linux")]
+    let os_clipboard = os_clipboard.observing().await;
+    let host = control_rx.is_some();
+    let (mut reader, writer) = tokio::io::split(stream);
+    let mut writer = crate::burst::Paced::clipboard(writer);
+    let state = Arc::new(Mutex::new(PeerSyncState::default()));
+    let (tx, mut rx) = mpsc::channel::<OutboundOp>(2);
+    let (cancel, mut cancelled) = watch::channel(0u64);
+    let mut requests = paste.map(PasteGate::attach);
+    let (receipt, applied) = watch::channel(0u64);
+    // Neither re-enabling sync nor reconnecting proves that an interrupted
+    // selection reached the host. Require another copy in that case.
+    let block_unconfirmed = || {
+        if let Some(gate) = paste.filter(|_| *applied.borrow() != *cancel.borrow()) {
+            gate.set_blocked(true);
         }
-    });
+    };
+    // A background OS read must not replace the peer's newly written
+    // fingerprint or queue its own stale snapshot as a new copy.
+    let clipboard_io = tokio::sync::Mutex::new(IncomingTransfer::None);
 
-    // 2. Receiver task: reads incoming frames, streams files straight to disk, updates OS clipboard.
-    let recv_os = os_clipboard.clone();
-    let recv_state = Arc::clone(&sync_state);
-    let recv_enabled = Arc::clone(&enabled);
-    let recv_staging = staging_root.clone();
-    let mut recv_shutdown = shutdown_rx.clone();
-    let reader_task = tokio::spawn(async move {
-        let mut incoming = IncomingTransfer::None;
-        loop {
-            let frame_res = tokio::select! {
-                biased;
-                _ = recv_shutdown.changed() => {
-                    if *recv_shutdown.borrow() {
-                        break;
-                    }
-                    continue;
-                }
-                res = read_raw_frame(&mut reader) => res,
-            };
-            let Ok((frame_type, meta, payload)) = frame_res else {
-                break;
-            };
-            if let Err(err) = handle_incoming_frame(
-                frame_type,
-                &meta,
-                payload,
-                &mut incoming,
-                &recv_os,
-                &recv_state,
-                &recv_enabled,
-                &recv_staging,
-            )
-            .await
+    // Keep both halves scoped to the owning connection. An aborted parent
+    // cannot leave a detached reader writing to a former user's clipboard.
+    {
+        let may_commit = async |transfer_id| {
+            let mut incoming = clipboard_io.lock().await;
+            let active = || enabled.load(Ordering::Acquire) && transfer_id == *cancel.borrow();
+            if !active() {
+                return false;
+            }
+            let selected = still_selected(&os_clipboard, &state).await;
+            if !active() {
+                return false;
+            }
+            if matches!(selected, Ok(true)) {
+                return true;
+            }
+            // A change can fit entirely between two polling ticks. Retry
+            // an unreadable selection even if its OS token stays the same.
+            cancel.send_modify(|id| *id += 1);
+            if let Some(gate) = paste {
+                gate.set_blocked(true);
+            }
+            if let Ok(mut guard) = state.lock() {
+                guard.last_os_token = None;
+                guard.last_fingerprint = None;
+                guard.last_raw_image_hash = None;
+            }
+            if selected.is_ok() && incoming.id().is_some() {
+                incoming.discard(None).await;
+            }
+            false
+        };
+        let write = async {
+            if paste.is_some()
+                && write_raw_frame(&mut writer, FRAME_REQUEST_RECEIPTS, &[], &[])
+                    .await
+                    .is_err()
             {
-                log::debug!("Clipboard incoming frame handling error: {err}");
-                incoming.cleanup().await;
+                return;
             }
-        }
-        incoming.cleanup().await;
-    });
-
-    // 3. Local OS clipboard watcher + SyncControl forwarder.
-    let mut poll = tokio::time::interval(POLL_INTERVAL);
-    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    loop {
-        if writer_task.is_finished() || reader_task.is_finished() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            let mut heartbeat = tokio::time::interval(KEEPALIVE_INTERVAL);
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let result = tokio::select! {
+                    op = rx.recv() => match op {
+                        Some(OutboundOp::SyncControl(value)) => {
+                            write_json_frame(&mut writer, FRAME_SYNC_CONTROL, &SyncControlMeta { enabled: value, confirms_writes: true }, &[]).await
+                        }
+                        Some(OutboundOp::Applied(transfer_id)) => {
+                            write_json_frame(&mut writer, FRAME_APPLIED, &TransferIdMeta { transfer_id }, &[]).await
+                        }
+                        Some(OutboundOp::Content { transfer_id, content }) => {
+                            if !enabled.load(Ordering::Acquire) || transfer_id < *cancelled.borrow() { continue; }
+                            send_clipboard_content(
+                                &mut writer, transfer_id, content, &mut cancelled, may_commit(transfer_id),
+                            ).await
+                        }
+                        None => break,
+                    },
+                    _ = heartbeat.tick() => write_raw_frame(&mut writer, FRAME_KEEPALIVE, &[], &[]).await,
+                };
+                if result.is_err() {
                     break;
                 }
             }
-            changed = async {
-                match control_rx.as_mut() {
-                    Some(rx) => rx.changed().await.is_ok(),
-                    None => std::future::pending::<bool>().await,
+        };
+        let mut policy = control_rx.clone();
+        let stop = shutdown_rx.clone();
+        let read = async {
+            let mut requested_receipts = false;
+            let mut receiver = os_clipboard.clone();
+            while let Ok(Ok((kind, meta, payload))) =
+                tokio::time::timeout(KEEPALIVE_INTERVAL * 3, read_raw_frame(&mut reader)).await
+            {
+                // Only the authenticated OBP command can change the host's
+                // policy. The media channel cannot turn synchronization on.
+                if kind == FRAME_SYNC_CONTROL && host {
+                    break;
                 }
-            } => {
-                if changed {
-                    if let Some(rx) = control_rx.as_ref() {
-                        let next_enabled = *rx.borrow();
-                        let _ = outbound_tx.try_send(OutboundOp::SyncControl(next_enabled));
+                if kind == FRAME_REQUEST_RECEIPTS {
+                    if !host || !meta.is_empty() || !payload.is_empty() {
+                        break;
                     }
-                }
-            }
-            _ = poll.tick() => {
-                if !enabled.load(Ordering::Relaxed) {
+                    requested_receipts = true;
                     continue;
                 }
-                if let Some(content) = poll_local_clipboard_change(&os_clipboard, &sync_state).await {
-                    let transfer_id = next_transfer_id.fetch_add(1, Ordering::Relaxed);
-                    // Preempt any older large transfer still streaming on the writer task.
-                    let _ = cancel_signal_tx.send(transfer_id);
-                    if outbound_tx
-                        .send(OutboundOp::Content { transfer_id, content })
+                if kind == FRAME_APPLIED {
+                    if host || paste.is_none() || !payload.is_empty() {
+                        break;
+                    }
+                    let Ok(TransferIdMeta { transfer_id }) = serde_json::from_slice(&meta) else {
+                        break;
+                    };
+                    if transfer_id == *cancel.borrow() {
+                        receipt.send_replace(transfer_id);
+                    }
+                    continue;
+                }
+                let mut incoming = clipboard_io.lock().await;
+                if let Some(policy) = policy.as_mut() {
+                    if policy.has_changed().unwrap_or(true) {
+                        let _ = policy.borrow_and_update();
+                        incoming.discard(None).await;
+                    }
+                }
+                if incoming.id().is_none()
+                    && matches!(
+                        kind,
+                        FRAME_TEXT_CHUNK | FRAME_IMAGE_CHUNK | FRAME_FILES_BEGIN
+                    )
+                {
+                    receiver =
+                        incoming_clipboard(&os_clipboard, &enabled, policy.clone(), stop.clone());
+                }
+                let result = handle_incoming_frame(
+                    kind,
+                    &meta,
+                    payload,
+                    &mut incoming,
+                    &receiver,
+                    &state,
+                    &enabled,
+                    &staging_root,
+                )
+                .await;
+                drop(incoming);
+                let Ok(committed) = result else {
+                    break;
+                };
+                if committed.is_some() {
+                    // On either peer an old outgoing file must not delay
+                    // the new selection's receipt behind its entire body.
+                    cancel.send_modify(|id| *id += 1);
+                    if let Some(gate) = paste {
+                        // An incoming host selection is already on the
+                        // host. Supersede old waiters without echoing it.
+                        receipt.send_replace(*cancel.borrow());
+                        gate.set_blocked(false);
+                    }
+                }
+                if let Some(id) =
+                    committed.filter(|_| requested_receipts && enabled.load(Ordering::Acquire))
+                {
+                    if tx.send(OutboundOp::Applied(id)).await.is_err() {
+                        break;
+                    }
+                }
+                if kind == FRAME_SYNC_CONTROL && !enabled.load(Ordering::Acquire) {
+                    block_unconfirmed();
+                    cancel.send_modify(|id| *id += 1);
+                    receipt.send_replace(*cancel.borrow());
+                }
+            }
+        };
+        let poll = async {
+            let mut tick = tokio::time::interval(POLL_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            if let Some(control) = &mut control_rx {
+                control.mark_changed();
+            }
+            loop {
+                let waiter = tokio::select! {
+                    biased;
+                    changed = async {
+                        match &mut control_rx {
+                            Some(rx) => rx.changed().await.is_ok(),
+                            None => std::future::pending::<bool>().await,
+                        }
+                    } => {
+                        if !changed { break; }
+                        let active = enabled.load(Ordering::Acquire);
+                        if let Ok(mut guard) = state.lock() { guard.primed = false; }
+                        cancel.send_modify(|id| *id += 1);
+                        if tx.send(OutboundOp::SyncControl(active)).await.is_err() { break; }
+                        continue;
+                    }
+                    request = async {
+                        match &mut requests {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => match request { Some(r) => Some(r), None => break },
+                    _ = tick.tick() => None,
+                };
+                if !enabled.load(Ordering::Acquire) {
+                    continue;
+                }
+                let mut incoming = clipboard_io.lock().await;
+                if !state.lock().is_ok_and(|s| s.primed) {
+                    prime(&os_clipboard, &state).await;
+                    continue;
+                }
+                let change =
+                    poll_local_clipboard_change(&os_clipboard, &state, waiter.is_some()).await;
+                if !enabled.load(Ordering::Acquire) {
+                    continue;
+                }
+                let Ok(change) = change else {
+                    continue;
+                };
+                if !matches!(change, LocalChange::Unchanged) {
+                    // Clearing only revokes this selection and its ACK.
+                    // Never send an empty write to the peer's clipboard.
+                    cancel.send_modify(|id| *id += 1);
+                    if let Some(gate) = paste {
+                        gate.set_blocked(matches!(change, LocalChange::Cleared));
+                    }
+                    // A reverse transfer already in progress predates this
+                    // local selection. Release its staging area immediately
+                    // and ignore its tail, even if the socket is stalled.
+                    if incoming.id().is_some() {
+                        incoming.discard(None).await;
+                    }
+                }
+                drop(incoming);
+                let expected = *cancel.borrow();
+                let pending = *applied.borrow() != expected;
+                if let LocalChange::Copied(content) = change {
+                    if tx
+                        .send(OutboundOp::Content {
+                            transfer_id: expected,
+                            content,
+                        })
                         .await
                         .is_err()
                     {
                         break;
                     }
                 }
+                if let Some(waiter) = waiter {
+                    if paste.is_some_and(PasteGate::can_paste)
+                        && state.lock().is_ok_and(|s| s.primed && s.confirms_writes)
+                    {
+                        let _ = waiter.send(paste::Ticket {
+                            revision: cancel.subscribe(),
+                            applied: applied.clone(),
+                            expected,
+                            pending,
+                        });
+                    }
+                }
             }
+        };
+
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {},
+            _ = read => {},
+            _ = write => {},
+            _ = poll => {},
         }
     }
+    block_unconfirmed();
+    clipboard_io.into_inner().cleanup().await;
+}
 
-    drop(outbound_tx);
-    writer_task.abort();
-    reader_task.abort();
-    let _ = writer_task.await;
-    let _ = reader_task.await;
+// Snapshot only a revision where the OS supplies one. No clipboard payload
+// should leave a device just because a viewer opened or a route changed.
+async fn prime(os: &OsClipboard, state: &Mutex<PeerSyncState>) {
+    let Ok(token) = os.confirmed_change_token().await else {
+        return;
+    };
+    let content = if token.is_none() {
+        let Ok(value) = os.read(true).await else {
+            return;
+        };
+        value
+    } else {
+        None
+    };
+    if let Ok(mut guard) = state.lock() {
+        guard.last_os_token = token;
+        guard.last_fingerprint = content.map(|c| c.fingerprint());
+        guard.last_raw_image_hash = None;
+        guard.primed = true;
+    }
 }
 
 enum OutboundOp {
     SyncControl(bool),
+    Applied(u64),
     Content {
         transfer_id: u64,
         content: ClipboardContent,
     },
 }
 
+enum LocalChange {
+    Unchanged,
+    Cleared,
+    Copied(ClipboardContent),
+}
+
+// Only check immediately before publishing a staged selection. A token is
+// sufficient on Windows, macOS and XFIXES. A tokenless desktop must compare
+// the actual selection without re-encoding an unchanged image.
+async fn still_selected(os: &OsClipboard, state: &Mutex<PeerSyncState>) -> Result<bool, String> {
+    let (token, fingerprint, hint) = {
+        let s = state.lock().map_err(|_| "clipboard_unavailable")?;
+        (s.last_os_token, s.last_fingerprint, s.last_raw_image_hash)
+    };
+    let current = os.confirmed_change_token().await?;
+    if current.is_some() || token.is_some() {
+        return Ok(current == token);
+    }
+    Ok(match os.read_with_image_hint(true, hint).await? {
+        ReadOutcome::Content(c, _) => Some(c.fingerprint()) == fingerprint,
+        ReadOutcome::UnchangedImage => true,
+        ReadOutcome::Empty => false,
+    })
+}
+
 async fn poll_local_clipboard_change(
     os_clipboard: &OsClipboard,
-    sync_state: &Arc<Mutex<PeerSyncState>>,
-) -> Option<ClipboardContent> {
-    let os_token = os_clipboard_change_token();
-    let (unchanged_token, last_raw_hash) = {
-        let guard = sync_state.lock().ok()?;
-        let same = os_token.is_some() && guard.last_os_token == os_token;
-        (same, guard.last_raw_image_hash)
+    sync_state: &Mutex<PeerSyncState>,
+    paste_requested: bool,
+) -> Result<LocalChange, String> {
+    // XFIXES notifications can be queued behind a local paste shortcut.
+    // Only a paste needs the additional server round trip on an idle desktop.
+    let os_token = if paste_requested {
+        os_clipboard.confirmed_change_token().await?
+    } else {
+        os_clipboard.change_token()
     };
-    if unchanged_token {
-        return None;
-    }
+    let last_raw_hash = {
+        let guard = sync_state.lock().map_err(|_| "clipboard_unavailable")?;
+        if os_token.is_some() && guard.last_os_token == os_token {
+            return Ok(LocalChange::Unchanged);
+        }
+        guard.last_raw_image_hash
+    };
 
-    match os_clipboard
+    let observed = os_clipboard
         .read_with_image_hint(true, last_raw_hash)
-        .await
-        .ok()?
-    {
+        .await?;
+    // Rendering delayed clipboard formats (especially images) can take
+    // longer than the next copy. Never publish the superseded selection.
+    if os_token != os_clipboard.change_token() {
+        return Err("clipboard_changed".into());
+    }
+    let mut guard = sync_state.lock().map_err(|_| "clipboard_unavailable")?;
+    Ok(observe_local(&mut guard, observed, os_token))
+}
+
+fn observe_local(
+    guard: &mut PeerSyncState,
+    observed: ReadOutcome,
+    os_token: Option<i64>,
+) -> LocalChange {
+    let outbound = match observed {
         ReadOutcome::Content(content, raw_hash) => {
             let fp = content.fingerprint();
-            let mut guard = sync_state.lock().ok()?;
-            guard.last_os_token = os_token;
-            if guard.last_fingerprint == Some(fp) {
-                return None;
-            }
-            if let ClipboardContent::Files(ref paths) = content {
-                if is_echo_of_staged_files(paths, &guard.last_staged_roots) {
-                    guard.last_fingerprint = Some(fp);
-                    return None;
-                }
-            }
+            let echo = repeated_selection(guard, &content, fp, os_token);
             guard.last_fingerprint = Some(fp);
             guard.last_raw_image_hash = raw_hash;
-            Some(content)
-        }
-        ReadOutcome::UnchangedImage | ReadOutcome::Empty => {
-            if let Ok(mut guard) = sync_state.lock() {
-                guard.last_os_token = os_token;
+            if echo {
+                LocalChange::Unchanged
+            } else {
+                LocalChange::Copied(content)
             }
-            None
+        }
+        ReadOutcome::Empty => {
+            // A token-only baseline deliberately has no fingerprint. On
+            // tokenless systems, repeated empty polls are not new clears.
+            let changed = guard.last_fingerprint.is_some()
+                || guard
+                    .last_os_token
+                    .zip(os_token)
+                    .is_some_and(|(a, b)| a != b);
+            guard.last_fingerprint = None;
+            guard.last_raw_image_hash = None;
+            guard.last_staged_roots.clear();
+            if changed {
+                LocalChange::Cleared
+            } else {
+                LocalChange::Unchanged
+            }
+        }
+        ReadOutcome::UnchangedImage => LocalChange::Unchanged,
+    };
+    guard.last_os_token = os_token;
+    outbound
+}
+
+fn repeated_selection(
+    previous: &PeerSyncState,
+    content: &ClipboardContent,
+    fingerprint: ClipboardFingerprint,
+    token: Option<i64>,
+) -> bool {
+    if let ClipboardContent::Files(paths) = content {
+        if is_echo_of_staged_files(paths, &previous.last_staged_roots) {
+            return true;
+        }
+        // Editing a nested file need not change the root's metadata. A new
+        // OS copy is authoritative without recursively hashing every folder.
+        if previous
+            .last_os_token
+            .zip(token)
+            .is_some_and(|(old, new)| old != new)
+        {
+            return false;
         }
     }
+    previous.last_fingerprint == Some(fingerprint)
 }
 
 fn is_echo_of_staged_files(observed: &[PathBuf], staged: &[PathBuf]) -> bool {
@@ -613,44 +963,59 @@ fn is_echo_of_staged_files(observed: &[PathBuf], staged: &[PathBuf]) -> bool {
 // Outbound streaming (Text / Image / Files & Folders)
 // ---------------------------------------------------------------------------
 
+const SINGLE_FRAME_BYTES: usize = 4096;
+
+fn chunk_end(offset: usize, total: usize) -> usize {
+    // The header (including fin) precedes a potentially backpressured
+    // payload. Reserve the final byte of a large copy so a cancellation
+    // during that payload still wins. Small text stays a single frame.
+    if total <= SINGLE_FRAME_BYTES || offset + 1 == total {
+        total
+    } else {
+        (offset + CHUNK_BYTES).min(total - 1)
+    }
+}
+
+async fn cancel_transfer<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    transfer_id: u64,
+) -> Result<(), String> {
+    write_json_frame(
+        writer,
+        FRAME_TRANSFER_CANCEL,
+        &TransferIdMeta { transfer_id },
+        &[],
+    )
+    .await
+}
+
 async fn send_clipboard_content<W: AsyncWrite + Unpin>(
     writer: &mut W,
     transfer_id: u64,
     content: ClipboardContent,
     cancel_rx: &mut watch::Receiver<u64>,
+    may_commit: impl std::future::Future<Output = bool>,
 ) -> Result<(), String> {
+    tokio::pin!(may_commit);
     let is_preempted = |rx: &watch::Receiver<u64>| *rx.borrow() > transfer_id;
 
     match content {
         ClipboardContent::Text(text) => {
             let bytes = text.as_bytes();
-            if bytes.is_empty() {
-                return write_json_frame(
-                    writer,
-                    FRAME_TEXT_CHUNK,
-                    &TextChunkMeta {
-                        transfer_id,
-                        fin: true,
-                    },
-                    &[],
-                )
-                .await;
+            if bytes.len() > MAX_TEXT_BYTES {
+                return Err("clipboard_text_too_large".into());
             }
             let total = bytes.len();
             let mut offset = 0usize;
             while offset < total {
                 if is_preempted(cancel_rx) {
-                    let _ = write_json_frame(
-                        writer,
-                        FRAME_TRANSFER_CANCEL,
-                        &TransferIdMeta { transfer_id },
-                        &[],
-                    )
-                    .await;
-                    return Ok(());
+                    return cancel_transfer(writer, transfer_id).await;
                 }
-                let end = (offset + CHUNK_BYTES).min(total);
+                let end = chunk_end(offset, total);
                 let fin = end == total;
+                if fin && offset > 0 && !may_commit.as_mut().await {
+                    return cancel_transfer(writer, transfer_id).await;
+                }
                 write_json_frame(
                     writer,
                     FRAME_TEXT_CHUNK,
@@ -667,21 +1032,21 @@ async fn send_clipboard_content<W: AsyncWrite + Unpin>(
             height,
             png_bytes,
         } => {
+            validate_image_size(width, height)?;
             let total = png_bytes.len();
+            if total == 0 || total > MAX_PNG_BYTES {
+                return Err("clipboard_invalid_png".into());
+            }
             let mut offset = 0usize;
             while offset < total {
                 if is_preempted(cancel_rx) {
-                    let _ = write_json_frame(
-                        writer,
-                        FRAME_TRANSFER_CANCEL,
-                        &TransferIdMeta { transfer_id },
-                        &[],
-                    )
-                    .await;
-                    return Ok(());
+                    return cancel_transfer(writer, transfer_id).await;
                 }
-                let end = (offset + CHUNK_BYTES).min(total);
+                let end = chunk_end(offset, total);
                 let fin = end == total;
+                if fin && offset > 0 && !may_commit.as_mut().await {
+                    return cancel_transfer(writer, transfer_id).await;
+                }
                 write_json_frame(
                     writer,
                     FRAME_IMAGE_CHUNK,
@@ -702,7 +1067,7 @@ async fn send_clipboard_content<W: AsyncWrite + Unpin>(
             let manifest = tokio::task::spawn_blocking(move || collect_file_manifest(&paths))
                 .await
                 .map_err(|e| format!("failed to collect clipboard file manifest: {e}"))??;
-            if manifest.roots.is_empty() || manifest.entries.is_empty() {
+            if is_preempted(cancel_rx) || manifest.roots.is_empty() || manifest.entries.is_empty() {
                 return Ok(());
             }
 
@@ -717,65 +1082,52 @@ async fn send_clipboard_content<W: AsyncWrite + Unpin>(
             )
             .await?;
 
+            let mut digest = Sha256::new();
+            let entries = manifest.entries.len();
             let mut buf = vec![0u8; CHUNK_BYTES];
             for entry in manifest.entries {
                 if is_preempted(cancel_rx) {
-                    let _ = write_json_frame(
-                        writer,
-                        FRAME_TRANSFER_CANCEL,
-                        &TransferIdMeta { transfer_id },
-                        &[],
-                    )
-                    .await;
-                    return Ok(());
+                    return cancel_transfer(writer, transfer_id).await;
                 }
 
-                write_json_frame(
-                    writer,
-                    FRAME_FILE_ENTRY_BEGIN,
-                    &FileEntryBeginMeta {
-                        transfer_id,
-                        rel_path: entry.rel_path.clone(),
-                        is_dir: entry.is_dir,
-                        size: entry.size,
-                        executable: entry.executable,
-                    },
-                    &[],
-                )
-                .await?;
-
+                let metadata = FileEntryBeginMeta {
+                    transfer_id,
+                    rel_path: entry.rel_path,
+                    is_dir: entry.is_dir,
+                    size: entry.size,
+                    executable: entry.executable,
+                };
+                hash_entry(&mut digest, &metadata);
+                write_json_frame(writer, FRAME_FILE_ENTRY_BEGIN, &metadata, &[]).await?;
                 if entry.is_dir {
                     continue;
                 }
 
-                let mut file = match File::open(&entry.source_path).await {
-                    Ok(f) => f,
-                    Err(err) => {
-                        log::warn!(
-                            "Skipping unreadable clipboard file {}: {err}",
-                            entry.source_path.display()
-                        );
-                        continue;
-                    }
-                };
+                let mut file = entry.source.open().await?;
+                let mut remaining = entry.size;
+
                 loop {
                     if is_preempted(cancel_rx) {
-                        let _ = write_json_frame(
-                            writer,
-                            FRAME_TRANSFER_CANCEL,
-                            &TransferIdMeta { transfer_id },
-                            &[],
-                        )
-                        .await;
-                        return Ok(());
+                        return cancel_transfer(writer, transfer_id).await;
                     }
                     let n = file
                         .read(&mut buf)
                         .await
                         .map_err(|e| format!("failed reading clipboard file: {e}"))?;
+                    if is_preempted(cancel_rx) {
+                        return cancel_transfer(writer, transfer_id).await;
+                    }
                     if n == 0 {
+                        if remaining != 0 {
+                            return Err("clipboard_file_changed".into());
+                        }
+                        entry.source.verify(&file).await?;
                         break;
                     }
+                    remaining = remaining
+                        .checked_sub(n as u64)
+                        .ok_or("clipboard_file_changed")?;
+                    digest.update(&buf[..n]);
                     write_json_frame(
                         writer,
                         FRAME_FILE_CHUNK,
@@ -786,10 +1138,17 @@ async fn send_clipboard_content<W: AsyncWrite + Unpin>(
                 }
             }
 
+            if is_preempted(cancel_rx) || !may_commit.as_mut().await {
+                return cancel_transfer(writer, transfer_id).await;
+            }
             write_json_frame(
                 writer,
                 FRAME_FILES_COMMIT,
-                &TransferIdMeta { transfer_id },
+                &FilesCommitMeta {
+                    transfer_id,
+                    entries: Some(entries),
+                    sha256: Some(format!("{:x}", digest.finalize())),
+                },
                 &[],
             )
             .await
@@ -801,8 +1160,74 @@ async fn send_clipboard_content<W: AsyncWrite + Unpin>(
 // Inbound reassembly & OS clipboard application
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct ReceivedManifest {
+    outstanding_roots: HashSet<String>,
+    directories: HashSet<String>,
+    path_bytes: usize,
+    count: usize,
+    digest: Sha256,
+}
+
+impl ReceivedManifest {
+    fn new(roots: &[String]) -> Result<Self, String> {
+        if roots.is_empty() || roots.len() > MAX_MANIFEST_ENTRIES {
+            return Err("clipboard_invalid_file_selection".into());
+        }
+        let mut manifest = Self::default();
+        for root in roots {
+            validate_component(root)?;
+            if !manifest.outstanding_roots.insert(root.clone()) {
+                return Err("clipboard_duplicate_root".into());
+            }
+        }
+        Ok(manifest)
+    }
+
+    fn begin_entry(&mut self, meta: &FileEntryBeginMeta) -> Result<(), String> {
+        self.count += 1;
+        self.path_bytes = self.path_bytes.saturating_add(meta.rel_path.len());
+        if self.count > MAX_MANIFEST_ENTRIES || self.path_bytes > MAX_PATH_BYTES {
+            return Err("clipboard_manifest_too_large".into());
+        }
+        let known_parent = match meta.rel_path.rsplit_once('/') {
+            Some((parent, _)) => self.directories.contains(parent),
+            None => self.outstanding_roots.remove(&meta.rel_path),
+        };
+        if !known_parent {
+            return Err("clipboard_undeclared_path".into());
+        }
+        if meta.is_dir {
+            if meta.size != 0 || meta.executable || !self.directories.insert(meta.rel_path.clone())
+            {
+                return Err("clipboard_invalid_directory".into());
+            }
+        }
+        hash_entry(&mut self.digest, meta);
+        Ok(())
+    }
+
+    fn verify(&self, commit: &FilesCommitMeta) -> Result<(), String> {
+        if !self.outstanding_roots.is_empty() || self.count == 0 {
+            return Err("clipboard_missing_file".into());
+        }
+        match (commit.entries, commit.sha256.as_deref()) {
+            (None, None) => Ok(()), // Pre-digest v1 peers still undergo exact per-file size checks.
+            (Some(total), Some(hash))
+                if total == self.count
+                    && hash == format!("{:x}", self.digest.clone().finalize()) =>
+            {
+                Ok(())
+            }
+            _ => Err("clipboard_integrity_failed".into()),
+        }
+    }
+}
+
 enum IncomingTransfer {
     None,
+    // Ordered, connection-local high water mark, never a clipboard payload.
+    Discarded(u64),
     Text {
         transfer_id: u64,
         bytes: Vec<u8>,
@@ -818,19 +1243,57 @@ enum IncomingTransfer {
         staging_dir: PathBuf,
         root_paths: Vec<PathBuf>,
         current_file: Option<OpenStagedFile>,
+        manifest: Box<ReceivedManifest>,
     },
 }
 
 struct OpenStagedFile {
     path: PathBuf,
     file: File,
+    remaining: u64,
     executable: bool,
 }
 
 impl IncomingTransfer {
+    fn id(&self) -> Option<u64> {
+        match self {
+            Self::Text { transfer_id, .. }
+            | Self::Files { transfer_id, .. }
+            | Self::Image { transfer_id, .. } => Some(*transfer_id),
+            Self::None | Self::Discarded(_) => None,
+        }
+    }
+
+    async fn discard(&mut self, id: Option<u64>) {
+        let previous = match self {
+            Self::Discarded(old) => Some(*old),
+            _ => self.id(),
+        };
+        if let Some(last) = previous.max(id) {
+            self.cleanup().await;
+            *self = Self::Discarded(last);
+        }
+    }
+
+    async fn validate_commit(&mut self, meta_bytes: &[u8]) -> Result<(), String> {
+        let commit: FilesCommitMeta =
+            serde_json::from_slice(meta_bytes).map_err(|_| "invalid FilesCommit meta")?;
+        if self.id() != Some(commit.transfer_id) {
+            return Err("clipboard_transfer_id_mismatch".into());
+        }
+        self.finish_current_file().await?;
+        match self {
+            Self::Files { manifest, .. } => manifest.verify(&commit),
+            _ => Err("clipboard_missing_file".into()),
+        }
+    }
+
     async fn finish_current_file(&mut self) -> Result<(), String> {
         if let Self::Files { current_file, .. } = self {
             if let Some(mut open) = current_file.take() {
+                if open.remaining != 0 {
+                    return Err("clipboard_file_incomplete".into());
+                }
                 open.file
                     .flush()
                     .await
@@ -839,8 +1302,9 @@ impl IncomingTransfer {
                 #[cfg(unix)]
                 if open.executable {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&open.path, std::fs::Permissions::from_mode(0o755))
-                        .await;
+                    fs::set_permissions(&open.path, std::fs::Permissions::from_mode(0o700))
+                        .await
+                        .map_err(|e| format!("failed to set executable bit: {e}"))?;
                 }
                 #[cfg(not(unix))]
                 let _ = (open.path, open.executable);
@@ -871,26 +1335,62 @@ async fn handle_incoming_frame(
     incoming: &mut IncomingTransfer,
     os_clipboard: &OsClipboard,
     sync_state: &Arc<Mutex<PeerSyncState>>,
-    enabled: &Arc<AtomicBool>,
+    enabled: &AtomicBool,
     staging_root: &Path,
-) -> Result<(), String> {
+) -> Result<Option<u64>, String> {
+    // All payload frames share transferId, including legacy senders that
+    // have no offset or first-chunk flag. Remember a suppressed transfer
+    // even if its first chunk arrived while synchronization was off.
+    if matches!(frame_type, FRAME_TEXT_CHUNK..=FRAME_FILES_COMMIT) {
+        let active = enabled.load(Ordering::Acquire);
+        if !active || matches!(incoming, IncomingTransfer::Discarded(_)) {
+            let id = serde_json::from_slice::<TransferIdMeta>(meta_bytes)
+                .map_err(|_| "invalid clipboard transfer id")?
+                .transfer_id;
+            if !active {
+                incoming.discard(Some(id)).await;
+                return Ok(None);
+            }
+            if matches!(incoming, IncomingTransfer::Discarded(old) if id <= *old) {
+                return Ok(None);
+            }
+            *incoming = IncomingTransfer::None;
+        }
+    }
     match frame_type {
-        FRAME_KEEPALIVE => Ok(()),
+        FRAME_KEEPALIVE => Ok(None),
         FRAME_SYNC_CONTROL => {
             let meta: SyncControlMeta = serde_json::from_slice(meta_bytes)
                 .map_err(|e| format!("invalid SyncControl meta: {e}"))?;
-            enabled.store(meta.enabled, Ordering::Relaxed);
-            Ok(())
+            let changed = enabled.swap(meta.enabled, Ordering::AcqRel) != meta.enabled;
+            if !meta.enabled {
+                incoming.discard(None).await;
+            }
+            if changed {
+                if let Ok(mut guard) = sync_state.lock() {
+                    guard.primed = false;
+                }
+            }
+            if let Ok(mut guard) = sync_state.lock() {
+                guard.confirms_writes = meta.confirms_writes;
+            }
+            Ok(None)
         }
         FRAME_TRANSFER_CANCEL => {
-            incoming.cleanup().await;
-            Ok(())
+            let cancel: TransferIdMeta =
+                serde_json::from_slice(meta_bytes).map_err(|_| "invalid clipboard cancellation")?;
+            if incoming.id() == Some(cancel.transfer_id) {
+                if matches!(incoming, IncomingTransfer::Files { .. }) {
+                    // A new FilesBegin is an unambiguous restart, even if
+                    // an older peer reuses the cancelled manifest id.
+                    incoming.cleanup().await;
+                } else {
+                    incoming.discard(None).await;
+                }
+            }
+            Ok(None)
         }
         FRAME_TEXT_CHUNK => {
-            if !enabled.load(Ordering::Relaxed) {
-                incoming.cleanup().await;
-                return Ok(());
-            }
             let meta: TextChunkMeta = serde_json::from_slice(meta_bytes)
                 .map_err(|e| format!("invalid TextChunk meta: {e}"))?;
             let matches_current = matches!(
@@ -905,25 +1405,30 @@ async fn handle_incoming_frame(
                 };
             }
             if let IncomingTransfer::Text { bytes, .. } = incoming {
+                if bytes.len().saturating_add(payload.len()) > MAX_TEXT_BYTES {
+                    return Err("clipboard_text_too_large".into());
+                }
                 bytes.extend_from_slice(&payload);
             }
             if meta.fin {
                 if let IncomingTransfer::Text { bytes, .. } =
                     std::mem::replace(incoming, IncomingTransfer::None)
                 {
+                    // A legacy empty selection must not erase an unrelated
+                    // local clipboard or authorize a paste of its contents.
+                    if bytes.is_empty() {
+                        return Ok(None);
+                    }
                     let text = String::from_utf8(bytes)
                         .map_err(|e| format!("invalid UTF-8 in clipboard text: {e}"))?;
                     apply_received_content(os_clipboard, sync_state, ClipboardContent::Text(text))
                         .await?;
+                    return Ok(Some(meta.transfer_id));
                 }
             }
-            Ok(())
+            Ok(None)
         }
         FRAME_IMAGE_CHUNK => {
-            if !enabled.load(Ordering::Relaxed) {
-                incoming.cleanup().await;
-                return Ok(());
-            }
             let meta: ImageChunkMeta = serde_json::from_slice(meta_bytes)
                 .map_err(|e| format!("invalid ImageChunk meta: {e}"))?;
             let matches_current = matches!(
@@ -939,7 +1444,20 @@ async fn handle_incoming_frame(
                     png_bytes: Vec::with_capacity(payload.len()),
                 };
             }
-            if let IncomingTransfer::Image { png_bytes, .. } = incoming {
+            if let IncomingTransfer::Image {
+                width,
+                height,
+                png_bytes,
+                ..
+            } = incoming
+            {
+                validate_image_size(meta.width, meta.height)?;
+                if *width != meta.width || *height != meta.height {
+                    return Err("clipboard_image_dimensions_mismatch".into());
+                }
+                if png_bytes.len().saturating_add(payload.len()) > MAX_PNG_BYTES {
+                    return Err("clipboard_image_too_large".into());
+                }
                 png_bytes.extend_from_slice(&payload);
             }
             if meta.fin {
@@ -960,143 +1478,130 @@ async fn handle_incoming_frame(
                         },
                     )
                     .await?;
+                    return Ok(Some(meta.transfer_id));
                 }
             }
-            Ok(())
+            Ok(None)
         }
         FRAME_FILES_BEGIN => {
-            if !enabled.load(Ordering::Relaxed) {
-                incoming.cleanup().await;
-                return Ok(());
-            }
             let meta: FilesBeginMeta = serde_json::from_slice(meta_bytes)
                 .map_err(|e| format!("invalid FilesBegin meta: {e}"))?;
             incoming.cleanup().await;
 
+            let manifest = Box::new(ReceivedManifest::new(&meta.roots)?);
             let dir_name = format!("t-{}-{}", meta.transfer_id, uuid::Uuid::new_v4().simple());
             let staging_dir = staging_root.join(dir_name);
-            fs::create_dir_all(&staging_dir)
+            let root_paths = meta
+                .roots
+                .iter()
+                .map(|name| staging_dir.join(name))
+                .collect();
+            fs::create_dir_all(staging_root)
                 .await
-                .map_err(|e| format!("failed to create clipboard staging dir: {e}"))?;
-
-            let mut root_paths = Vec::with_capacity(meta.roots.len());
-            for root in &meta.roots {
-                root_paths.push(safe_join_relative(&staging_dir, root)?);
-            }
+                .map_err(|e| format!("failed to create clipboard root: {e}"))?;
+            private_dir(&staging_dir).await?;
             *incoming = IncomingTransfer::Files {
                 transfer_id: meta.transfer_id,
                 staging_dir,
                 root_paths,
                 current_file: None,
+                manifest,
             };
-            Ok(())
+            Ok(None)
         }
         FRAME_FILE_ENTRY_BEGIN => {
-            if !enabled.load(Ordering::Relaxed) {
-                incoming.cleanup().await;
-                return Ok(());
-            }
             let meta: FileEntryBeginMeta = serde_json::from_slice(meta_bytes)
                 .map_err(|e| format!("invalid FileEntryBegin meta: {e}"))?;
+            if incoming.id() != Some(meta.transfer_id) {
+                return Err("clipboard_transfer_id_mismatch".into());
+            }
             incoming.finish_current_file().await?;
-
             let IncomingTransfer::Files {
-                transfer_id,
                 staging_dir,
                 current_file,
+                manifest,
                 ..
             } = incoming
             else {
-                return Err("received FileEntryBegin without active FilesBegin".to_string());
+                return Err("clipboard_missing_manifest".into());
             };
-            if *transfer_id != meta.transfer_id {
-                return Err("mismatched transfer_id in FileEntryBegin".to_string());
-            }
-
             let target_path = safe_join_relative(staging_dir, &meta.rel_path)?;
+            manifest.begin_entry(&meta)?;
             if meta.is_dir {
-                fs::create_dir_all(&target_path)
-                    .await
-                    .map_err(|e| format!("failed to create staged directory: {e}"))?;
+                private_dir(&target_path).await?;
             } else {
-                if let Some(parent) = target_path.parent() {
-                    fs::create_dir_all(parent)
-                        .await
-                        .map_err(|e| format!("failed to create staged parent directory: {e}"))?;
-                }
-                let file = File::create(&target_path)
+                check_space(staging_dir, meta.size).await?;
+                let file = File::create_new(&target_path)
                     .await
                     .map_err(|e| format!("failed to create staged file: {e}"))?;
                 *current_file = Some(OpenStagedFile {
                     path: target_path,
                     file,
+                    remaining: meta.size,
                     executable: meta.executable,
                 });
             }
-            Ok(())
+            Ok(None)
         }
         FRAME_FILE_CHUNK => {
-            if !enabled.load(Ordering::Relaxed) {
-                incoming.cleanup().await;
-                return Ok(());
-            }
             let meta: TransferIdMeta = serde_json::from_slice(meta_bytes)
                 .map_err(|e| format!("invalid FileChunk meta: {e}"))?;
             let IncomingTransfer::Files {
                 transfer_id,
-                current_file,
+                current_file: Some(open),
+                manifest,
                 ..
             } = incoming
             else {
-                return Err("received FileChunk without active file transfer".to_string());
+                return Err("clipboard_missing_file".into());
             };
             if *transfer_id != meta.transfer_id {
-                return Err("mismatched transfer_id in FileChunk".to_string());
+                return Err("clipboard_transfer_id_mismatch".into());
             }
-            if let Some(open) = current_file.as_mut() {
-                open.file
-                    .write_all(&payload)
-                    .await
-                    .map_err(|e| format!("failed writing staged clipboard file: {e}"))?;
-            }
-            Ok(())
+            open.remaining = open
+                .remaining
+                .checked_sub(payload.len() as u64)
+                .ok_or("clipboard_file_size_exceeded")?;
+            open.file
+                .write_all(&payload)
+                .await
+                .map_err(|e| format!("failed writing staged clipboard file: {e}"))?;
+            manifest.digest.update(&payload);
+            Ok(None)
         }
         FRAME_FILES_COMMIT => {
-            if !enabled.load(Ordering::Relaxed) {
-                incoming.cleanup().await;
-                return Ok(());
-            }
-            let meta: TransferIdMeta = serde_json::from_slice(meta_bytes)
-                .map_err(|e| format!("invalid FilesCommit meta: {e}"))?;
-            incoming.finish_current_file().await?;
-
-            let prev = std::mem::replace(incoming, IncomingTransfer::None);
+            incoming.validate_commit(meta_bytes).await?;
             let IncomingTransfer::Files {
                 transfer_id,
                 staging_dir,
                 root_paths,
                 ..
-            } = prev
+            } = incoming
             else {
-                return Err("received FilesCommit without active file transfer".to_string());
+                return Err("clipboard_missing_manifest".into());
             };
-            if transfer_id != meta.transfer_id {
-                let _ = fs::remove_dir_all(&staging_dir).await;
-                return Err("mismatched transfer_id in FilesCommit".to_string());
+            // Keep ownership until the OS accepts the complete selection. The
+            // connection's cleanup path removes abandoned or rejected batches.
+            if enabled.load(Ordering::Acquire) {
+                apply_received_files(
+                    os_clipboard,
+                    sync_state,
+                    staging_dir.clone(),
+                    root_paths.clone(),
+                )
+                .await?;
+                let committed = *transfer_id;
+                *incoming = IncomingTransfer::None;
+                return Ok(Some(committed));
+            } else {
+                incoming.cleanup().await;
             }
-
-            let existing_roots: Vec<PathBuf> =
-                root_paths.into_iter().filter(|p| p.exists()).collect();
-            if existing_roots.is_empty() {
-                let _ = fs::remove_dir_all(&staging_dir).await;
-                return Ok(());
-            }
-
-            apply_received_files(os_clipboard, sync_state, staging_dir, existing_roots).await
+            Ok(None)
         }
+
         other => {
             log::debug!("Ignoring unknown clipboard frame type 0x{other:02x}");
-            Ok(())
+            Ok(None)
         }
     }
 }
@@ -1107,11 +1612,11 @@ async fn apply_received_content(
     content: ClipboardContent,
 ) -> Result<(), String> {
     let fp = content.fingerprint();
-    let post_token = os_clipboard.write(content).await?;
+    let stamp = os_clipboard.write_with_stamp(content).await?;
     if let Ok(mut guard) = sync_state.lock() {
-        guard.last_os_token = post_token;
+        guard.last_os_token = stamp.token;
         guard.last_fingerprint = Some(fp);
-        guard.last_raw_image_hash = None;
+        guard.last_raw_image_hash = stamp.pixel_hash;
         guard.last_staged_roots.clear();
     }
     Ok(())
@@ -1148,205 +1653,12 @@ async fn apply_received_files(
 }
 
 // ---------------------------------------------------------------------------
-// File manifest collection & path sanitization
-// ---------------------------------------------------------------------------
-
-struct FileManifest {
-    roots: Vec<String>,
-    entries: Vec<ManifestEntry>,
-}
-
-struct ManifestEntry {
-    source_path: PathBuf,
-    rel_path: String,
-    is_dir: bool,
-    size: u64,
-    executable: bool,
-}
-
-fn collect_file_manifest(paths: &[PathBuf]) -> Result<FileManifest, String> {
-    let mut roots = Vec::new();
-    let mut entries = Vec::new();
-    let mut used_root_names: HashSet<String> = HashSet::new();
-    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
-
-    for raw_path in paths {
-        let Ok(meta) = std::fs::metadata(raw_path) else {
-            continue;
-        };
-        let base_name = raw_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("item")
-            .to_string();
-        let root_name = unique_root_name(&base_name, &mut used_root_names);
-        roots.push(root_name.clone());
-
-        if meta.is_dir() {
-            walk_directory(raw_path, &root_name, &mut entries, &mut visited_dirs);
-        } else if meta.is_file() {
-            entries.push(ManifestEntry {
-                source_path: raw_path.clone(),
-                rel_path: root_name,
-                is_dir: false,
-                size: meta.len(),
-                executable: is_executable(&meta),
-            });
-        }
-    }
-
-    Ok(FileManifest { roots, entries })
-}
-
-fn walk_directory(
-    dir: &Path,
-    rel_prefix: &str,
-    entries: &mut Vec<ManifestEntry>,
-    visited_dirs: &mut HashSet<PathBuf>,
-) {
-    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    if !visited_dirs.insert(canonical) {
-        return;
-    }
-
-    entries.push(ManifestEntry {
-        source_path: dir.to_path_buf(),
-        rel_path: rel_prefix.to_string(),
-        is_dir: true,
-        size: 0,
-        executable: false,
-    });
-
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return;
+// Only staging directories generated by this channel can be garbage collected.
+fn is_staging_name(name: &str) -> bool {
+    let Some((id, uuid)) = name.strip_prefix("t-").and_then(|v| v.split_once('-')) else {
+        return false;
     };
-    let mut children: Vec<(String, PathBuf)> = read_dir
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_string();
-            Some((name, e.path()))
-        })
-        .collect();
-    children.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (name, child_path) in children {
-        let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            // Follow symlink only if it points to a regular file (never recurse symlinked dirs).
-            if let Ok(target_meta) = std::fs::metadata(&child_path) {
-                if target_meta.is_file() {
-                    entries.push(ManifestEntry {
-                        source_path: child_path,
-                        rel_path: format!("{rel_prefix}/{name}"),
-                        is_dir: false,
-                        size: target_meta.len(),
-                        executable: is_executable(&target_meta),
-                    });
-                }
-            }
-            continue;
-        }
-        let child_rel = format!("{rel_prefix}/{name}");
-        if meta.is_dir() {
-            walk_directory(&child_path, &child_rel, entries, visited_dirs);
-        } else if meta.is_file() {
-            entries.push(ManifestEntry {
-                source_path: child_path,
-                rel_path: child_rel,
-                is_dir: false,
-                size: meta.len(),
-                executable: is_executable(&meta),
-            });
-        }
-    }
-}
-
-fn unique_root_name(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_string()) {
-        return base.to_string();
-    }
-    let path = Path::new(base);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(base);
-    let ext = path.extension().and_then(|e| e.to_str());
-    for n in 2..10_000u32 {
-        let candidate = match ext {
-            Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
-            _ => format!("{base} ({n})"),
-        };
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-    }
-    format!("{base}-{}", uuid::Uuid::new_v4().simple())
-}
-
-fn is_executable(meta: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        false
-    }
-}
-
-/// Validates and joins a peer-supplied relative path onto `staging_dir`, rejecting traversal.
-pub(crate) fn safe_join_relative(staging_dir: &Path, rel_path: &str) -> Result<PathBuf, String> {
-    if rel_path.is_empty() || rel_path.contains('\0') {
-        return Err("empty or NUL clipboard relative path".to_string());
-    }
-    let mut out = staging_dir.to_path_buf();
-    let mut count = 0usize;
-    for raw_part in rel_path.split(['/', '\\']) {
-        if raw_part.is_empty() || raw_part == "." || raw_part == ".." {
-            return Err(format!("unsafe clipboard relative path: {rel_path}"));
-        }
-        // Reject Windows drive prefixes like "C:" on any OS.
-        if raw_part.len() >= 2 && raw_part.as_bytes()[1] == b':' {
-            return Err(format!(
-                "drive-prefixed clipboard relative path: {rel_path}"
-            ));
-        }
-        let sanitized = sanitize_filename_component(raw_part);
-        out.push(sanitized);
-        count += 1;
-    }
-    if count == 0 {
-        return Err("clipboard relative path had no segments".to_string());
-    }
-    Ok(out)
-}
-
-fn sanitize_filename_component(part: &str) -> String {
-    #[cfg(windows)]
-    {
-        let mut s: String = part
-            .chars()
-            .map(|c| match c {
-                '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
-                c if c.is_control() => '_',
-                other => other,
-            })
-            .collect();
-        while s.ends_with(['.', ' ']) {
-            s.pop();
-        }
-        if s.is_empty() {
-            "_".to_string()
-        } else {
-            s
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        part.to_string()
-    }
+    id.parse::<u64>().is_ok() && uuid.len() == 32 && uuid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 async fn cleanup_stale_staging_dirs(root: &Path) {
@@ -1355,9 +1667,22 @@ async fn cleanup_stale_staging_dirs(root: &Path) {
     };
     let now = SystemTime::now();
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let Ok(meta) = entry.metadata().await else {
+        if !entry.file_name().to_str().is_some_and(is_staging_name) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(entry.path()).await else {
             continue;
         };
+        if !meta.is_dir() || meta.is_symlink() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                continue;
+            }
+        }
         let Ok(modified) = meta.modified() else {
             continue;
         };
@@ -1388,6 +1713,9 @@ async fn write_raw_frame<W: AsyncWrite + Unpin>(
     meta: &[u8],
     payload: &[u8],
 ) -> Result<(), String> {
+    if meta.len() > MAX_FRAME_META_BYTES || payload.len() > MAX_FRAME_PAYLOAD_BYTES {
+        return Err("clipboard_frame_too_large".into());
+    }
     let mut header = [0u8; 9];
     header[0] = frame_type;
     header[1..5].copy_from_slice(&(meta.len() as u32).to_be_bytes());
@@ -1450,9 +1778,471 @@ async fn read_raw_frame<R: AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_clear_is_a_transition_and_recopying_identical_content_is_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec![dir.path().to_owned()];
+        for token in [None, Some(10)] {
+            let mut state = PeerSyncState {
+                last_os_token: token,
+                ..Default::default()
+            };
+            assert!(matches!(
+                observe_local(&mut state, ReadOutcome::Empty, token),
+                LocalChange::Unchanged
+            ));
+            if token.is_some() {
+                // Initial attachment reads only a token on macOS, Windows and XFIXES.
+                assert!(matches!(
+                    observe_local(&mut state, ReadOutcome::Empty, Some(11)),
+                    LocalChange::Cleared
+                ));
+            }
+            for content in [
+                ClipboardContent::Text("same".into()),
+                ClipboardContent::ImagePng {
+                    width: 1,
+                    height: 1,
+                    png_bytes: vec![1],
+                },
+                ClipboardContent::Files(paths.clone()),
+            ] {
+                state.last_fingerprint = Some(content.fingerprint());
+                state.last_raw_image_hash = Some(13);
+                state.last_staged_roots = paths.clone();
+                let empty = token.map(|_| 12);
+                assert!(matches!(
+                    observe_local(&mut state, ReadOutcome::Empty, empty),
+                    LocalChange::Cleared
+                ));
+                assert!(state.last_raw_image_hash.is_none() && state.last_staged_roots.is_empty());
+                assert!(matches!(
+                    observe_local(&mut state, ReadOutcome::Empty, empty),
+                    LocalChange::Unchanged
+                ));
+                assert!(matches!(
+                    observe_local(
+                        &mut state,
+                        ReadOutcome::Content(content, None),
+                        token.map(|_| 13)
+                    ),
+                    LocalChange::Copied(_)
+                ));
+            }
+        }
+    }
+
+    #[cfg(feature = "viewer")]
+    #[tokio::test]
+    async fn clipboard_clear_blocks_an_old_ack_until_a_new_local_or_host_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let (os, selection) = OsClipboard::test_selection();
+        let gate = PasteGate::default();
+        let worker = gate.clone();
+        let (stop, shutdown) = watch::channel(false);
+        let (viewer, mut remote) = tokio::io::duplex(4096);
+        let stage = root.path().to_owned();
+        let task = tokio::spawn(async move {
+            run_clipboard_peer(
+                viewer,
+                os,
+                Arc::new(AtomicBool::new(true)),
+                None,
+                Some(&worker),
+                shutdown,
+                stage,
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            assert_eq!(
+                read_raw_frame(&mut remote).await.unwrap().0,
+                FRAME_REQUEST_RECEIPTS
+            );
+            write_json_frame(
+                &mut remote,
+                FRAME_SYNC_CONTROL,
+                &SyncControlMeta {
+                    enabled: true,
+                    confirms_writes: true,
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+            // An initially empty controller leaves the host's local paste available.
+            while gate.prepare().await.is_err() {
+                tokio::task::yield_now().await;
+            }
+            *selection.lock().unwrap() = Some(ClipboardContent::Text("first".into()));
+            let request = gate.clone();
+            let pending = tokio::spawn(async move { request.prepare().await });
+            let id = loop {
+                let (kind, meta, payload) = read_raw_frame(&mut remote).await.unwrap();
+                if kind == FRAME_KEEPALIVE {
+                    continue;
+                }
+                assert_eq!(kind, FRAME_TEXT_CHUNK);
+                assert_eq!(payload, b"first");
+                break serde_json::from_slice::<TransferIdMeta>(&meta).unwrap();
+            };
+            // Stall a simultaneous incoming folder before its commit.
+            write_json_frame(
+                &mut remote,
+                FRAME_FILES_BEGIN,
+                &FilesBeginMeta {
+                    transfer_id: 20,
+                    roots: vec!["folder".into()],
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+            while std::fs::read_dir(root.path()).unwrap().next().is_none() {
+                tokio::task::yield_now().await;
+            }
+            *selection.lock().unwrap() = None;
+            write_json_frame(&mut remote, FRAME_APPLIED, &id, &[])
+                .await
+                .unwrap();
+            assert!(pending.await.unwrap().is_err());
+            assert!(gate.prepare().await.is_err());
+            assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+            write_json_frame(
+                &mut remote,
+                FRAME_FILES_COMMIT,
+                &TransferIdMeta { transfer_id: 20 },
+                &[],
+            )
+            .await
+            .unwrap();
+            write_json_frame(
+                &mut remote,
+                FRAME_TEXT_CHUNK,
+                &TextChunkMeta {
+                    transfer_id: 21,
+                    fin: true,
+                },
+                b"fresh",
+            )
+            .await
+            .unwrap();
+            while selection.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+            gate.prepare().await.unwrap();
+            assert_eq!(
+                *selection.lock().unwrap(),
+                Some(ClipboardContent::Text("fresh".into()))
+            );
+            stop.send_replace(true);
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn clipboard_clear_during_the_last_payload_prevents_commit() {
+        let root = tempfile::tempdir().unwrap();
+        for content in [
+            ClipboardContent::Text("a".repeat(8192)),
+            ClipboardContent::ImagePng {
+                width: 32,
+                height: 64,
+                png_bytes: vec![1; 8192],
+            },
+            ClipboardContent::Files(vec![root.path().to_owned()]),
+        ] {
+            let folder = matches!(content, ClipboardContent::Files(_));
+            let before_next_poll = matches!(content, ClipboardContent::Text(_));
+            let (os, selection) = OsClipboard::test_selection();
+            *selection.lock().unwrap() = Some(content.clone());
+            let state = Mutex::new(PeerSyncState {
+                last_fingerprint: Some(content.fingerprint()),
+                ..Default::default()
+            });
+            assert!(still_selected(&os, &state).await.unwrap());
+            let (mut writer, mut reader) = tokio::io::duplex(if folder { 1 } else { 512 });
+            let (cancel, mut cancelled) = watch::channel(7u64);
+            let sender = tokio::spawn(async move {
+                let check = async { still_selected(&os, &state).await.unwrap() };
+                send_clipboard_content(&mut writer, 7, content, &mut cancelled, check)
+                    .await
+                    .unwrap();
+            });
+            if folder {
+                assert_eq!(
+                    read_raw_frame(&mut reader).await.unwrap().0,
+                    FRAME_FILES_BEGIN
+                );
+            }
+            let first = [reader.read_u8().await.unwrap()];
+            if before_next_poll {
+                *selection.lock().unwrap() = None;
+            } else {
+                cancel.send_replace(8);
+            }
+            let mut reader = AsyncReadExt::chain(&first[..], reader);
+            let (_, meta, _) = read_raw_frame(&mut reader).await.unwrap();
+            if !folder {
+                assert!(!serde_json::from_slice::<TextChunkMeta>(&meta).unwrap().fin);
+            }
+            assert_eq!(
+                read_raw_frame(&mut reader).await.unwrap().0,
+                FRAME_TRANSFER_CANCEL
+            );
+            sender.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn queued_selection_cannot_survive_detach_reenable_or_connection_replacement() {
+        let (os, _) = OsClipboard::test_selection();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let (control, policy) = watch::channel(true);
+        let (stop, stopped) = watch::channel(false);
+        let incoming = || incoming_clipboard(&os, &enabled, Some(policy.clone()), stopped.clone());
+        let first = incoming();
+        assert!(first.writes_allowed());
+        control.send_replace(false);
+        control.send_replace(true);
+        assert!(!first.writes_allowed());
+        let next = incoming();
+        assert!(next.writes_allowed());
+        stop.send_replace(true);
+        assert!(!next.writes_allowed());
+    }
     use crate::clipboard::encode_rgba_to_png;
 
     #[test]
+    fn recopied_folders_can_have_the_same_root_fingerprint_but_staged_files_never_echo() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("child");
+        std::fs::create_dir(&nested).unwrap();
+        let paths = vec![dir.path().to_owned()];
+        let content = ClipboardContent::Files(paths.clone());
+        let mut state = PeerSyncState {
+            last_os_token: Some(4),
+            last_fingerprint: Some(content.fingerprint()),
+            ..Default::default()
+        };
+        std::fs::write(nested.join("new"), b"updated").unwrap();
+        let current = content.fingerprint();
+        assert!(repeated_selection(&state, &content, current, Some(4)));
+        assert!(repeated_selection(&state, &content, current, None));
+        assert!(!repeated_selection(&state, &content, current, Some(5)));
+        state.last_staged_roots = paths;
+        state.last_fingerprint = None;
+        assert!(repeated_selection(&state, &content, current, Some(5)));
+    }
+
+    #[test]
+    fn file_roots_and_paths_are_portable_and_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in [
+            "CON", "nul.txt", "com1.log", "a\\b", "D:notes", "x:zone", "a/b", "..", "x. ", "x\0",
+        ] {
+            assert!(
+                ReceivedManifest::new(&[name.to_owned()]).is_err(),
+                "{name:?}"
+            );
+        }
+        assert!(ReceivedManifest::new(&["x".into(), "x".into()]).is_err());
+        assert!(safe_join_relative(temp.path(), &"x/".repeat(150)).is_err());
+        assert!(is_staging_name("t-741-00112233445566778899aabbccddeeff"));
+        assert!(!is_staging_name("t-741-other"));
+        let mut used = HashSet::new();
+        for (input, expected) in [
+            ("中文.txt", "中文.txt"),
+            ("a:note", "a_note"),
+            ("NUL.txt", "_NUL.txt"),
+            ("A.TXT", "A.TXT"),
+            ("a.txt", "a (2).txt"),
+        ] {
+            assert_eq!(
+                crate::transfer_files::unique_name(input, &mut used).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manifest_refuses_links_unreadable_entries_and_path_swaps() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("chosen");
+        let other = temp.path().join("other");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&other, "bb").unwrap();
+        let file = dir.join("item");
+        std::fs::write(&file, "aa").unwrap();
+        let manifest = collect_file_manifest(std::slice::from_ref(&dir)).unwrap();
+        let entry = &manifest.entries[1];
+        assert!(entry.source.open().await.is_ok());
+        std::fs::remove_file(&file).unwrap();
+        assert!(collect_file_manifest(&[other.clone(), file.clone()]).is_err());
+        symlink(&other, &file).unwrap();
+        assert!(entry.source.open().await.is_err());
+        assert!(collect_file_manifest(&[file]).is_err());
+        assert!(collect_file_manifest(&[dir]).is_err());
+    }
+
+    #[tokio::test]
+    async fn never_resume_a_partial_selection_across_a_sync_change() {
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let os = OsClipboard::test_selection().0.guard_writes(|| false);
+        let state = Arc::new(Mutex::new(PeerSyncState::default()));
+        let enabled = AtomicBool::new(true);
+        let mut incoming = IncomingTransfer::None;
+        macro_rules! frame {
+            ($kind:expr, $meta:expr, $data:expr) => {
+                assert_eq!(
+                    handle_incoming_frame(
+                        $kind,
+                        &serde_json::to_vec(&$meta).unwrap(),
+                        $data,
+                        &mut incoming,
+                        &os,
+                        &state,
+                        &enabled,
+                        root.path(),
+                    )
+                    .await
+                    .unwrap(),
+                    None
+                )
+            };
+        }
+        let text = |id, fin| json!({"transferId":id, "fin":fin});
+        // No offset or first-chunk marker in the old wire format.
+        frame!(FRAME_TEXT_CHUNK, text(5, false), b"before".to_vec());
+        frame!(FRAME_SYNC_CONTROL, json!({"enabled":false}), vec![]);
+        frame!(FRAME_SYNC_CONTROL, json!({"enabled":true}), vec![]);
+        frame!(FRAME_TEXT_CHUNK, text(5, true), b"after".to_vec());
+        assert!(matches!(incoming, IncomingTransfer::Discarded(5)));
+
+        enabled.store(false, Ordering::Release);
+        frame!(FRAME_TEXT_CHUNK, text(6, false), b"during".to_vec());
+        enabled.store(true, Ordering::Release);
+        frame!(FRAME_TEXT_CHUNK, text(6, true), b"tail".to_vec());
+        assert!(matches!(incoming, IncomingTransfer::Discarded(6)));
+
+        let image = |fin| json!({"transferId":7,"width":1,"height":1,"fin":fin});
+        frame!(FRAME_IMAGE_CHUNK, image(false), vec![0]);
+        enabled.store(false, Ordering::Release);
+        frame!(FRAME_IMAGE_CHUNK, image(false), vec![1]);
+        enabled.store(true, Ordering::Release);
+        frame!(FRAME_IMAGE_CHUNK, image(true), vec![2]);
+
+        frame!(
+            FRAME_FILES_BEGIN,
+            json!({"transferId":8,"roots":["test"]}),
+            vec![]
+        );
+        frame!(FRAME_SYNC_CONTROL, json!({"enabled":false}), vec![]);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+        frame!(FRAME_SYNC_CONTROL, json!({"enabled":true}), vec![]);
+        frame!(FRAME_FILES_COMMIT, json!({"transferId":8}), vec![]);
+        frame!(FRAME_TEXT_CHUNK, text(9, false), b"fresh".to_vec());
+        assert!(
+            matches!(incoming, IncomingTransfer::Text { transfer_id: 9, ref bytes } if bytes == b"fresh")
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_partial_or_invalid_files_before_writing_the_clipboard() {
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let (dummy_os, selection) = OsClipboard::test_selection();
+        let state = Arc::new(Mutex::new(PeerSyncState::default()));
+        let active = Arc::new(AtomicBool::new(true));
+        let mut incoming = IncomingTransfer::None;
+        macro_rules! frame {
+            ($kind:expr,$meta:expr,$data:expr) => {
+                handle_incoming_frame(
+                    $kind,
+                    &serde_json::to_vec(&$meta).unwrap(),
+                    $data,
+                    &mut incoming,
+                    &dummy_os,
+                    &state,
+                    &active,
+                    root.path(),
+                )
+                .await
+            };
+        }
+        let private = Some(ClipboardContent::Text("private".into()));
+        *selection.lock().unwrap() = private.clone();
+        assert_eq!(
+            frame!(FRAME_TEXT_CHUNK, json!({"transferId":3,"fin":true}), vec![]).unwrap(),
+            None
+        );
+        assert_eq!(*selection.lock().unwrap(), private);
+        let id = json!({"transferId":4});
+        let begin = json!({"transferId":4,"roots":["doc"]});
+        let entry =
+            json!({"transferId":4,"relPath":"doc","size":2,"isDir":false,"executable":false});
+        frame!(FRAME_FILES_BEGIN, begin, vec![]).unwrap();
+        assert!(frame!(FRAME_FILE_CHUNK, id, vec![0]).is_err());
+        assert!(frame!(FRAME_FILES_COMMIT, id, vec![]).is_err());
+        frame!(FRAME_FILE_ENTRY_BEGIN, entry, vec![]).unwrap();
+        frame!(FRAME_FILE_CHUNK, id, vec![0]).unwrap();
+        assert!(frame!(FRAME_FILES_COMMIT, id, vec![]).is_err());
+        incoming.cleanup().await;
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+        frame!(FRAME_FILES_BEGIN, begin, vec![]).unwrap();
+        frame!(FRAME_FILE_ENTRY_BEGIN, entry, vec![]).unwrap();
+        assert!(frame!(FRAME_FILE_CHUNK, id, vec![0; 3]).is_err());
+        frame!(FRAME_TRANSFER_CANCEL, json!({"transferId":1}), vec![]).unwrap();
+        assert_eq!(incoming.id(), Some(4));
+        frame!(FRAME_TRANSFER_CANCEL, id, vec![]).unwrap();
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+        frame!(FRAME_FILES_BEGIN, begin, vec![]).unwrap();
+        let mut invalid = entry.clone();
+        invalid["relPath"] = json!("other/doc");
+        assert!(frame!(FRAME_FILE_ENTRY_BEGIN, invalid, vec![]).is_err());
+        frame!(FRAME_FILES_BEGIN, begin, vec![]).unwrap();
+        frame!(FRAME_FILE_ENTRY_BEGIN, entry, vec![]).unwrap();
+        frame!(FRAME_FILE_CHUNK, id, vec![0; 2]).unwrap();
+        assert!(frame!(
+            FRAME_FILES_COMMIT,
+            json!({"transferId":4,"entries":1,"sha256":"bad"}),
+            vec![]
+        )
+        .is_err());
+        // Older peers commit with just a transfer id, still subject to size checks.
+        incoming
+            .validate_commit(&serde_json::to_vec(&id).unwrap())
+            .await
+            .unwrap();
+        incoming.cleanup().await;
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+        let image = json!({"transferId":5,"width":4,"height":1,"fin":false});
+        frame!(FRAME_IMAGE_CHUNK, image, vec![0]).unwrap();
+        assert!(frame!(
+            FRAME_IMAGE_CHUNK,
+            json!({"transferId":5,"width":3,"height":1,"fin":true}),
+            vec![0]
+        )
+        .is_err());
+        assert!(frame!(
+            FRAME_IMAGE_CHUNK,
+            json!({"transferId":5,"width":16384,"height":16384,"fin":true}),
+            vec![0]
+        )
+        .is_err());
+    }
+
+    #[test]
+
     fn safe_join_relative_blocks_path_traversal_and_drive_prefixes() {
         let base = PathBuf::from("/tmp/staging");
         assert!(safe_join_relative(&base, "report.pdf").is_ok());
@@ -1509,6 +2299,7 @@ mod tests {
                 7,
                 ClipboardContent::Files(send_paths),
                 &mut cancel_rx,
+                async { true },
             )
             .await
             .unwrap();
@@ -1516,9 +2307,13 @@ mod tests {
 
         let mut incoming = IncomingTransfer::None;
         let mut staged_roots: Option<(PathBuf, Vec<PathBuf>)> = None;
+        let (dummy_os, _) = OsClipboard::test_selection();
         while let Ok((ft, meta, payload)) = read_raw_frame(&mut reader).await {
             if ft == FRAME_FILES_COMMIT {
-                incoming.finish_current_file().await.unwrap();
+                let commit: FilesCommitMeta = serde_json::from_slice(&meta).unwrap();
+                assert!(commit.entries.is_some());
+                assert_eq!(commit.sha256.unwrap().len(), 64);
+                incoming.validate_commit(&meta).await.unwrap();
                 if let IncomingTransfer::Files {
                     staging_dir,
                     root_paths,
@@ -1530,7 +2325,6 @@ mod tests {
                 break;
             }
             // Exercise every non-OS-clipboard frame directly.
-            let dummy_os = OsClipboard::new();
             let dummy_state = Arc::new(Mutex::new(PeerSyncState::default()));
             let enabled = Arc::new(AtomicBool::new(true));
             handle_incoming_frame(
@@ -1570,9 +2364,15 @@ mod tests {
         let huge_text = "多端剪贴板无限制测试\n".repeat(100_000); // ~3.1 MB
         let expected_text = huge_text.clone();
         let t_send = tokio::spawn(async move {
-            send_clipboard_content(&mut tw, 8, ClipboardContent::Text(huge_text), &mut crx2)
-                .await
-                .unwrap();
+            send_clipboard_content(
+                &mut tw,
+                8,
+                ClipboardContent::Text(huge_text),
+                &mut crx2,
+                async { true },
+            )
+            .await
+            .unwrap();
             let png = encode_rgba_to_png(&[255, 0, 128, 255, 0, 255, 64, 255], 2, 1).unwrap();
             send_clipboard_content(
                 &mut tw,
@@ -1583,6 +2383,7 @@ mod tests {
                     png_bytes: png,
                 },
                 &mut crx2,
+                async { true },
             )
             .await
             .unwrap();

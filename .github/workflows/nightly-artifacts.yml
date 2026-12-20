@@ -270,6 +270,7 @@ jobs:
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
             libasound2-dev \
+            libpipewire-0.3-dev libclang-dev cmake nasm \
             libxdo-dev \
             libleptonica-dev \
             libtesseract-dev \
@@ -320,6 +321,8 @@ jobs:
           fi
           if [[ "${{ runner.os }}" == "Linux" ]]; then
             args+=(--rustflags "-C link-arg=-fuse-ld=lld")
+          elif [[ "${{ runner.os }}" == "Windows" ]]; then
+            args+=(--rustflags "-C target-feature=+crt-static")
           fi
           node scripts/ci/rust-release-cache.mjs "${args[@]}"
 
@@ -415,7 +418,7 @@ jobs:
       - name: Build desktop app
         shell: bash
         env:
-          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=lld' || '' }}
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=lld' || runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
           OPENBITFUN_PARALLEL_CARGO: ${{ runner.os != 'macOS' && '1' || '0' }}
           OPENBITFUN_REQUIRE_REMOTE_DESKTOP_INSTALL: "1"
         run: |
@@ -469,7 +472,7 @@ jobs:
           # Build without `--target` so Cargo reuses the host `target/release/`
           # artifacts just compiled by `Build desktop app` instead of compiling
           # the entire workspace a second time under `target/$TARGET/release/`.
-          cargo build --release -p openbitfun-cli
+          cargo build --release -p openbitfun-cli ${{ hashFiles('src/crates/services/remote-desktop-stream/Cargo.toml') != '' && '-p openbitfun-rd-stream --features openbitfun-rd-stream/media' || '' }}
           bash scripts/cli/package-unix.sh "$ASSET_VERSION" "$TARGET" target/release
 
       - name: Package Windows CLI
@@ -480,7 +483,7 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           $version = ($env:NIGHTLY_VERSION -split '\+')[0]
-          cargo build --locked --release --target $env:PACKAGE_TARGET -p openbitfun-cli
+          cargo build --locked --release --target $env:PACKAGE_TARGET -p openbitfun-cli ${{ hashFiles('src/crates/services/remote-desktop-stream/Cargo.toml') != '' && '-p openbitfun-rd-stream --features openbitfun-rd-stream/media' || '' }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/cli/package-windows.ps1 -Version $version -Target $env:PACKAGE_TARGET
 

@@ -96,6 +96,10 @@ async fn pair_keys_and_kinds_come_from_the_directory_session() {
         .await
         .unwrap();
     crate::api::account_directory::install_for_test(sessions);
+    assert_eq!(
+        crate::api::remote_connect_api::registration_url().unwrap(),
+        format!("http://127.0.0.1:{port}/directory")
+    );
 
     // No legacy relay is configured or reachable in this process for this
     // account: the authority must not need one.
@@ -162,4 +166,45 @@ async fn pair_keys_and_kinds_come_from_the_directory_session() {
     assert_eq!(alias_of(PEER), Some("Build Box"));
     assert_eq!(alias_of(LOCAL), Some("Work Mac"));
     server.abort();
+}
+
+#[test]
+fn desktop_owner_is_stable_across_route_changes_but_ends_on_replacement() {
+    use super::{desktop_owner_retired, MeshState::*};
+    let account = |user: &str, device: &str| AccountKey {
+        user_id: user.into(),
+        device_id: device.into(),
+    };
+    let a = account("one", "here");
+    let b = account("two", "here");
+    let c = account("two", "new");
+    let mut owner = None;
+    for _ in 0..2 {
+        assert!(!desktop_owner_retired(&mut owner, Running, Some(&a)));
+        assert!(!desktop_owner_retired(&mut owner, Restarting, None));
+        assert!(!desktop_owner_retired(&mut owner, Starting, None));
+    }
+    assert!(desktop_owner_retired(&mut owner, Running, Some(&b)));
+    assert!(desktop_owner_retired(&mut owner, Running, Some(&c)));
+    assert!(desktop_owner_retired(&mut owner, SignedOut, None));
+    assert!(!desktop_owner_retired(&mut owner, SignedOut, None));
+    assert!(!desktop_owner_retired(&mut owner, Running, Some(&a)));
+    assert!(desktop_owner_retired(&mut owner, Stopped, None));
+}
+
+#[test]
+fn desktop_owner_rejects_only_the_active_identity_and_device() {
+    use super::{rejection_matches, AccountIdentity};
+    let key = AccountKey {
+        user_id: "a".into(),
+        device_id: LOCAL.into(),
+    };
+    for (user, device, matches) in [("a", LOCAL, true), ("b", LOCAL, false), ("a", PEER, false)] {
+        let rejected = AccountIdentity {
+            user_id: user.into(),
+            device_id: device.into(),
+        };
+        assert_eq!(rejection_matches(Some(&key), &rejected), matches);
+        assert!(!rejection_matches(None, &rejected));
+    }
 }

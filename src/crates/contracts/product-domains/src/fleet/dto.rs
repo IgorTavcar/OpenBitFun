@@ -598,7 +598,7 @@ pub struct FleetPromptsResponse {
 // Calls, interest, events (`fleet_call`, `fleet_subscribe`, `fleet_events`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FleetCallRequest {
     /// The device that should execute; resolved from the index when absent
@@ -610,6 +610,17 @@ pub struct FleetCallRequest {
     /// Passed to the target verbatim (normally `{request: …}`).
     #[serde(deserialize_with = "null_default")]
     pub args: Value,
+}
+
+// Keep diagnostics independent of arbitrary nested arguments. In particular,
+// a rejected request can still carry an operating-system password.
+impl std::fmt::Debug for FleetCallRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FleetCallRequest")
+            .field("target", &self.target)
+            .field("command", &self.command)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a client follows on one device: an open session, terminal or file

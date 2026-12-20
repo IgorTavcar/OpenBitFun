@@ -226,8 +226,15 @@ async fn account_devices_call_and_stream_with_the_device_handshake() {
         .await
         .unwrap_err();
     assert_eq!(refused.code, -32003);
-    let refused = connection.call("mesh_status", json!({})).await.unwrap_err();
-    assert_eq!(refused.code, -32003);
+    for command in [
+        "mesh_status",
+        "remote_desktop_set_unlock",
+        "remote_desktop_unlock_status",
+        "remote_desktop_local_setup",
+    ] {
+        let refused = connection.call(command, json!({})).await.unwrap_err();
+        assert_eq!(refused.code, -32003);
+    }
 
     connection
         .call("list_miniapps", json!({ "count": 5 }))

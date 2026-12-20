@@ -23,11 +23,13 @@
 // Requires Rust 1.97 or newer for the NSH crates and
 // the WebView2 runtime on the machine that runs the app.
 
+import { verifyMediaPackage } from "./remote-desktop-package.mjs";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { desktopArchitecture } from "./release-assets.mjs";
 import {
   backendResources,
+  backendEnv,
   cargoOutDir,
   copyResources,
   copyUiBundle,
@@ -74,13 +76,16 @@ const app = join(outDir, "windows", appName);
 rmSync(app, { recursive: true, force: true });
 mkdirSync(join(app, "nsh"), { recursive: true });
 
+const backendDir = cargoOutDir(options, backendEnv(productEnv));
 const runner = join(cargoOutDir(options), "openbitfun-nsh.exe");
-const dll = join(cargoOutDir(options, productEnv), "openbitfun_desktop_lib.dll");
-const rdService = join(cargoOutDir(options, productEnv), "openbitfun-rd-service.exe");
-requireFiles([runner, dll, join(nshOut, "bundle.nshc")]);
+const dll = join(backendDir, "openbitfun_desktop_lib.dll");
+const rdService = join(backendDir, "openbitfun-rd-service.exe");
+const rdStream = join(backendDir, "openbitfun-rd-stream.exe");
+requireFiles([runner, dll, rdStream, rdService, join(nshOut, "bundle.nshc")]);
+cpSync(rdStream, join(app, "openbitfun-rd-stream.exe"));
 cpSync(runner, join(app, executable));
 cpSync(dll, join(app, "openbitfun_desktop_lib.dll"));
-if (existsSync(rdService)) cpSync(rdService, join(app, "openbitfun-rd-service.exe"));
+cpSync(rdService, join(app, "openbitfun-rd-service.exe"));
 copyUiBundle(nshOut, join(app, "nsh"), identity);
 const icon = productIcon(identity, "windows");
 if (existsSync(icon)) cpSync(icon, join(app, "nsh/icon.ico"));
@@ -95,6 +100,7 @@ copyResources(
   app,
 );
 
+verifyMediaPackage(app, { windows: true });
 writePackageInfo(app, { ...options, identity, version: pkg.version, inBundle: true, executable });
 console.log(`packaged ${app}`);
 if (buildInstaller) {

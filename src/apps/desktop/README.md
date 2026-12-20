@@ -166,6 +166,101 @@ Account sign-in requires the online identity service (`auth.openbitfun.com`);
 there is no offline login flow. See the [Relay & connection FAQ](../relay-server/FAQ.md)
 for privacy, service availability, and self-hosting requirements.
 
+## Remote desktop
+
+On the computer you want to reach, sign in and turn on **Allow other devices
+to control this device** in **Devices**. In OpenBitFun Desktop or the
+[phone app](../mobile-nsh/README.md), sign in to the same account, select
+that computer and choose **Remote desktop**. The host needs an active
+graphical user session. Selecting an SSH workspace does not select a screen.
+The browser client cannot open the native Link tunnel.
+
+When both devices support it, the host starts an isolated Glass media
+process for this session over OpenBitFun Link. No second login or pairing
+code is needed. An interactive connection to an older 2.0 build may still
+need the Sunshine and Moonlight-Web components. Keep older configuration
+files in place. **View only** and the explicit transfer controls need the
+new path. View-only sessions cannot send input, unlock or access data.
+On a desktop host the session indicator shows who is connected and which
+sessions are view only. End the specific session you want to disconnect.
+
+If macOS or iOS asks for local network access, allow it to reach nearby
+devices directly. You can review this choice in **Privacy & Security →
+Local Network**. A blocked LAN path may require a relay.
+
+- Use **Quality & display** to select a monitor and set limits. Resolution,
+  frame rate and bitrate adjust as the window and network change. The host
+  monitor keeps its original mode. HEVC requires compatible hardware and
+  playback support. AVC and a JPEG compatibility mode are also available.
+  The viewer waits for a correctly sized picture before enabling control.
+  Windows can reserve three- and four-finger touch for system gestures.
+  Switch to mouse mode if the target app does not receive your touches.
+- Use the viewer shortcut menu for key combinations reserved by the local
+  system. A lost connection releases held keys and mouse buttons. The viewer
+  can adapt letter shortcuts to a different host keyboard layout. Support
+  depends on the desktop sharing its layout. If a shortcut is unavailable,
+  use **Send shortcut**. For regular typing, choose the input method on the
+  remote computer or use clipboard paste.
+- With **Sync clipboard** enabled, copy after connecting. The new session
+  does not automatically share existing clipboard contents. Desktop clients
+  support text, images and files. On a phone you can explicitly send the
+  current item with **Send and paste phone clipboard**. Changing focus
+  while waiting for confirmation cancels the keystroke. Wait for large
+  copies to finish before retrying a paste.
+- Under **Transfer files**, choose **Send files** or **Send folder**.
+  To bring files back, copy them on the remote desktop, then choose
+  **Receive copied files**. Explicit transfers save in Downloads, preserve
+  existing names by choosing a new name and package directories as ZIPs.
+  Keep the session open until the transfer is confirmed. During a brief
+  network outage the viewer retries the current transfer from its last
+  acknowledged position. **Cancel** stops the transfer. Closing the session
+  ends it, so reconnecting in a new session requires selecting the files again.
+
+### Host permissions and unlock
+
+On the host, open **Devices → Remote desktop access** after enabling remote
+control. Choose **Check again** to check screen capture and input permissions.
+On macOS, **Request recording** and **Request input** each request one
+permission. If macOS has already asked, open **System Settings → Privacy &
+Security** and check **Screen & System Audio Recording** and **Accessibility**
+for the app or helper named by macOS. Then choose **Check again**. Screen
+recording alone lets you use **View desktop only**.
+
+Linux needs `libpipewire-0.3.so.0` even on X11 (Ubuntu 24.04
+package `libpipewire-0.3-0t64`). Wayland also needs a screen-sharing
+portal and a supported input provider. A local permission dialog may
+require someone at the host.
+
+For Linux source builds, install `pkg-config`, `libpipewire-0.3-dev`,
+`libclang-dev`, `cmake`, `nasm`, `libgstreamer1.0-dev` and
+`libgstreamer-plugins-base1.0-dev`. On Ubuntu 22.04 run
+`bash scripts/ci/prepare-remote-desktop-linux.sh` from the repository root.
+Apply the printed `export PKG_CONFIG_PATH=…` in the build shell to use the
+compatible SPA headers without replacing system libraries.
+
+Automatic unlock is off by default. Enable **Allow unlocking this device**
+locally on the host with the current OS account. The encrypted credential
+stays there. Turning off unlock removes that credential. If prompted,
+update the unlock service on the host and confirm the system authorization.
+An incompatible service will not receive a credential.
+
+- Windows unlock is limited to a signed-in local console session. Windows
+  validates the password or PIN at unlock time.
+- macOS also requires Accessibility permission for `openbitfun-rd-service`.
+- Linux requires PAM, systemd-logind and a lock screen that supports
+  system unlock for the active local graphical session.
+
+Locking again, switching users or revoking control ends the session and its
+clipboard and file access. Reconnect after restoring access. An ordinary
+network interruption can reconnect within the same session.
+
+When a Windows or Linux host offers **Lock and disconnect**, finish any
+transfers, select the command in the viewer and confirm the computer name.
+Only an active control session can request the lock. Close other remote
+desktop sessions first. If the host cannot confirm the lock, check its
+screen before leaving it unattended. Closing a window or losing the network
+does not request a lock. This action is unavailable on macOS hosts.
+
 ## Writing a LaTeX paper
 
 Choose **Other agents → Paper Writing** in the session composer and ask the

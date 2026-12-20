@@ -36,6 +36,7 @@ export const crateLayoutRules = [
   { crateName: 'terminal', layer: 'services', path: 'src/crates/services/terminal' },
   { crateName: 'link', layer: 'services', path: 'src/crates/services/link' },
   { crateName: 'remote-desktop', layer: 'services', path: 'src/crates/services/remote-desktop' },
+  { crateName: 'remote-desktop-stream', layer: 'services', path: 'src/crates/services/remote-desktop-stream' },
 
   { crateName: 'acp', layer: 'interfaces', path: 'src/crates/interfaces/acp' },
   { crateName: 'app-server', layer: 'interfaces', path: 'src/crates/interfaces/app-server' },

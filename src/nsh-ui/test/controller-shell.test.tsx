@@ -8,9 +8,12 @@
 // fixtures. The device list shows only for the explicit failure states.
 
 import { expect, open, test, type App } from "nsh/test";
-import { isValidGitHubAuthUrl, readGitHubChallenge, type ControllerDevice } from "../src/controller/controllerPort";
+import {
+  controllerPort, ControllerError, installControllerPort, isValidGitHubAuthUrl, readGitHubChallenge,
+  type ControllerDevice, type ControllerPort,
+} from "../src/controller/controllerPort";
 import { forgetSessionHint, readSessionHint, rememberSessionHint } from "../src/controller/sessionHint";
-import { pickUiSourceDevice } from "../src/controller/controllerStore";
+import { controllerPhase, pickUiSourceDevice, startController } from "../src/controller/controllerStore";
 import {
   compareManifestVersions,
   launchStateOf,
@@ -583,6 +586,56 @@ test("a device's own UI page: the handoff names the device and it runs in place"
   await until(app, "label:account-row >> text:me@example.com");
   // No device bar to leave from (visual spec §4.13).
   await until(app, "label:controller-switch-device", "gone");
+});
+
+test("a phone uses one startup snapshot, keeps the legacy path, and never redials a refused account", async () => {
+  const saved = controllerPort();
+  const calls: string[] = [];
+  const legacy = {
+    kind: "native",
+    restore: async () => ({ accountId: "test", identity: null, deviceId: "phone" }),
+    listDevices: async () => {
+      calls.push("list");
+      return [STUDIO_MAC];
+    },
+    entryCandidates: async () => {
+      calls.push("rank");
+      return ["desk-1"];
+    },
+    connect: async (id: string) => {
+      calls.push(id);
+      throw new ControllerError("signed_out", "Session expired");
+    },
+  } as unknown as ControllerPort;
+  try {
+    installControllerPort({
+      ...legacy,
+      openingDevices: async () => {
+        calls.push("snapshot");
+        return { devices: [STUDIO_MAC, BUILD_BOX] as ControllerDevice[], entryCandidates: ["cli-3", "desk-1"] };
+      },
+    });
+    await startController();
+    expect(calls).toEqual(["snapshot", "cli-3"]);
+    expect(controllerPhase()).toBe("email");
+    calls.length = 0;
+    installControllerPort(legacy);
+    await startController();
+    expect(calls).toEqual(["list", "rank", "desk-1"]);
+    calls.length = 0;
+    installControllerPort({
+      ...legacy,
+      openingDevices: async () => {
+        calls.push("refused");
+        throw new ControllerError("signed_out", "Session expired");
+      },
+    });
+    await startController();
+    expect(calls).toEqual(["refused"]);
+    expect(controllerPhase()).toBe("email");
+  } finally {
+    installControllerPort(saved);
+  }
 });
 
 test("pickUiSourceDevice: usable full devices, the newest build first, then the closest route", () => {

@@ -721,6 +721,7 @@ pub(super) async fn account_device_upgrade(
             };
             let context = ConnectionContext {
                 backend: Arc::clone(&served.backend),
+                direct_loopback: false,
                 scope,
                 instance_id: served.instance_id.clone(),
                 registry_digest: served.registry_digest.clone(),

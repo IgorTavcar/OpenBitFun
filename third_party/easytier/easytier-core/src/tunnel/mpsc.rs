@@ -19,6 +19,22 @@ pub(crate) fn is_heartbeat(packet: &ZCPacket) -> bool {
     })
 }
 
+// OpenBitFun: the userspace TCP stack can submit its 128 KiB send buffer
+// in one turn (about 106 packets at the Link MTU). Reserve a bounded tail
+// for single data packets. A fragmented RPC can hold hundreds of packets
+// in one entry and must still be rejected after 32 entries.
+const ORDINARY_QUEUE: usize = 32;
+pub(crate) const CONNECTION_QUEUE: usize = 128;
+
+fn small_data_packet(item: &ZCPacket) -> bool {
+    item.batch_len() == 1
+        && item.buf_len() <= 2048
+        && item.peer_manager_header().is_some_and(|h| {
+            h.packet_type == PacketType::Data as u8
+                || h.packet_type == PacketType::ForeignNetworkPacket as u8
+        })
+}
+
 #[derive(Clone)]
 pub struct MpscTunnelSender {
     sender: Sender<ZCPacket>,
@@ -47,14 +63,21 @@ impl MpscTunnelSender {
     }
 
     pub fn try_send(&self, item: ZCPacket) -> Result<(), TunnelError> {
-        self.sender(&item).try_send(item).map_err(|e| match e {
+        let sender = self.sender(&item);
+        // Count this reservation as occupied, even with concurrent producers.
+        let permit = sender.try_reserve().map_err(|e| match e {
             TrySendError::Full(_) => TunnelError::BufferFull,
             TrySendError::Closed(_) => TunnelError::Shutdown,
-        })
+        })?;
+        if sender.max_capacity() - sender.capacity() > ORDINARY_QUEUE && !small_data_packet(&item) {
+            return Err(TunnelError::BufferFull);
+        }
+        permit.send(item);
+        Ok(())
     }
 
-    pub(crate) fn ordinary_queue_is_full(&self) -> bool {
-        self.sender.capacity() == 0
+    pub(crate) fn ordinary_queue_needs_yield(&self) -> bool {
+        self.sender.max_capacity() - self.sender.capacity() >= ORDINARY_QUEUE
     }
 }
 
@@ -68,7 +91,7 @@ pub(crate) struct MpscTunnelReceiver {
 
 impl MpscTunnelReceiver {
     pub(crate) fn channel(connection: bool) -> (MpscTunnelSender, Self) {
-        let (sender, receiver) = channel(32);
+        let (sender, receiver) = channel(if connection { CONNECTION_QUEUE } else { ORDINARY_QUEUE });
         let (heartbeat_tx, heartbeat_rx) = if connection {
             let (tx, rx) = channel(8);
             (Some(tx), Some(rx))
@@ -387,10 +410,47 @@ mod tests {
         drop(tunnel);
     }
 
+    #[test]
+    fn link_tcp_window_fits_without_expanding_rpc_or_heartbeat_limits() {
+        let data = |bytes, kind| {
+            let mut packet = ZCPacket::new_with_payload(&vec![0; bytes]);
+            packet.fill_peer_manager_hdr(1, 2, kind as u8);
+            packet
+        };
+        let (writer, _rx) = MpscTunnelReceiver::channel(true);
+        for idx in 0..CONNECTION_QUEUE {
+            assert_eq!(writer.ordinary_queue_needs_yield(), idx >= ORDINARY_QUEUE);
+            if idx == ORDINARY_QUEUE {
+                for item in [
+                    rpc_fragment(b"single"),
+                    ZCPacket::batch(vec![rpc_fragment(b"a"), rpc_fragment(b"b")]),
+                    data(4096, PacketType::Data),
+                ] {
+                    assert!(matches!(writer.try_send(item), Err(TunnelError::BufferFull)));
+                }
+            }
+            writer.try_send(data(1244, PacketType::Data)).unwrap();
+        }
+        assert!(CONNECTION_QUEUE * 1244 >= 128 * 1024);
+        assert!(matches!(
+            writer.try_send(data(1, PacketType::Data)),
+            Err(TunnelError::BufferFull)
+        ));
+        writer.try_send(data(8, PacketType::Ping)).unwrap();
+        let (rpc, _rx) = MpscTunnelReceiver::channel(false);
+        for _ in 0..ORDINARY_QUEUE {
+            rpc.try_send(data(1244, PacketType::Data)).unwrap();
+        }
+        assert!(matches!(
+            rpc.try_send(data(1, PacketType::Data)),
+            Err(TunnelError::BufferFull)
+        ));
+    }
+
     #[tokio::test]
     async fn ordinary_batches_remain_fifo_and_control_capacity_is_independent() {
         let (sender, mut receiver) = MpscTunnelReceiver::channel(true);
-        for batch in 0u32..32 {
+        for batch in 0..ORDINARY_QUEUE as u32 {
             sender
                 .try_send(ZCPacket::batch(
                     (0u32..207)
@@ -409,7 +469,7 @@ mod tests {
         pong.fill_peer_manager_hdr(1, 2, PacketType::Pong as u8);
         sender.try_send(pong.clone()).unwrap();
         assert_eq!(receiver.recv().await.unwrap().payload(), b"pong");
-        for batch in 0u32..32 {
+        for batch in 0..ORDINARY_QUEUE as u32 {
             for piece in 0u32..207 {
                 assert_eq!(
                     receiver.recv().await.unwrap().payload(),

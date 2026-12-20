@@ -37,6 +37,7 @@ use openbitfun_obp::server::{
     DEFAULT_LOOPBACK_PORT,
 };
 use openbitfun_obp::EventHub;
+use openbitfun_remote_desktop::host::RemoteDesktopHostManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -88,6 +89,13 @@ pub(crate) fn current_link() -> Option<Arc<Link>> {
 
 fn current_runtime() -> Option<Arc<CliRuntimeContext>> {
     RUNTIME.get().and_then(Weak::upgrade)
+}
+
+pub(crate) fn remote_desktop_host() -> Result<(Arc<RemoteDesktopHostManager>, bool), String> {
+    let runtime = current_runtime()
+        .ok_or_else(|| "remote_control_disabled: CLI runtime is unavailable".to_string())?;
+    let host = runtime.account_routing();
+    Ok((Arc::clone(host.desktop_manager()), host.desktop_allowed()))
 }
 
 fn env_port(name: &str, default: u16) -> u16 {
@@ -145,6 +153,9 @@ pub(crate) async fn shutdown() {
         crate::fleet_host::stop();
         crate::account_settings_sync::detach_replica(false);
         host.server.shutdown();
+        if let Some(runtime) = current_runtime() {
+            runtime.account_routing().close_remote_desktop().await;
+        }
         if let Some(link) = &host.link {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(8), link.shutdown()).await;
         }
@@ -220,6 +231,7 @@ pub(crate) fn install(runtime: &Arc<CliRuntimeContext>) {
         Arc::new(CliAccountSession {
             runtime: Arc::downgrade(runtime),
             gate: Arc::clone(&gate),
+            last_identity: Mutex::new(None),
         }),
     );
     let host = CliObpHost {
@@ -283,11 +295,30 @@ pub(crate) fn install(runtime: &Arc<CliRuntimeContext>) {
 struct CliAccountSession {
     runtime: Weak<CliRuntimeContext>,
     gate: Arc<Mutex<&'static str>>,
+    // A transient directory failure can tear down Link. Keep the last verified
+    // owner across redials so a different account cannot inherit its streams.
+    last_identity: Mutex<Option<AccountIdentity>>,
 }
 
 impl CliAccountSession {
     fn set_gate(&self, reason: &'static str) {
         *self.gate.lock().unwrap_or_else(|p| p.into_inner()) = reason;
+    }
+
+    fn owner_changed(&self, account: &AccountIdentity) -> bool {
+        self.last_identity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(account.clone())
+            .is_some_and(|old| old != *account)
+    }
+
+    fn owns(&self, account: &AccountIdentity) -> bool {
+        self.last_identity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            == Some(account)
     }
 }
 
@@ -309,26 +340,61 @@ impl AccountSession for CliAccountSession {
             };
             if !runtime.account_routing().serves_device().await {
                 // Another host (a Desktop, or the daemon) serves this device.
+                runtime.account_routing().close_remote_desktop().await;
                 self.set_gate("another_host_serves_this_device");
                 return None;
             }
-            self.set_gate("serving");
-            Some(AccountIdentity {
+            let account = AccountIdentity {
                 user_id: info.user_id,
                 device_id: info.device_id,
-            })
+            };
+            if self.owner_changed(&account) {
+                runtime.account_routing().close_remote_desktop().await;
+            }
+            self.set_gate("serving");
+            Some(account)
         })
     }
 
     fn access_token(&self) -> BoxFuture<'_, Result<Option<String>, String>> {
-        Box::pin(async {
+        Box::pin(async move {
+            let Some(runtime) = self.runtime.upgrade() else {
+                return Ok(None);
+            };
+            let generation = runtime.account_runtime().account_context_generation();
             let mut identity = AccountIdentityClient::from_environment()
                 .await
                 .map_err(|error| error.to_string())?;
-            identity
+            let token = identity
                 .access_token()
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            // The identity client already retries a concurrent token rotation.
+            // A transport error returned above leaves the active session intact.
+            if runtime
+                .account_runtime()
+                .account_context_is_current(generation)
+            {
+                runtime
+                    .account_routing()
+                    .desktop_identity_changed(token.is_some())
+                    .await;
+            }
+            Ok(token)
+        })
+    }
+
+    fn credentials_rejected<'a>(&'a self, account: &'a AccountIdentity) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(runtime) = self.runtime.upgrade() else {
+                return;
+            };
+            if self.owns(account) {
+                runtime
+                    .account_routing()
+                    .desktop_identity_changed(false)
+                    .await;
+            }
         })
     }
 }
@@ -724,14 +790,36 @@ async fn owner_account_github_poll(args: Value, hub: Arc<EventHub>) -> Result<Va
 }
 
 async fn owner_account_logout(hub: Arc<EventHub>) -> Result<Value, String> {
-    if let Some(runtime) = current_runtime() {
-        if let Err(error) = runtime.account_runtime().logout().await {
-            tracing::warn!("CLI Web UI account logout warning: {error}");
-        }
+    let runtime = current_runtime();
+    let (result, route) = if let Some(runtime) = &runtime {
+        let account = runtime.account_runtime();
+        let generation = account.account_context_generation();
+        let result = account.logout().await.map_err(|error| error.to_string());
+        let route = account
+            .account_context_is_current(generation)
+            .then(|| runtime.account_routing().as_ref());
+        (result, route)
     } else {
-        let _ =
+        let result =
             openbitfun_core::service::remote_connect::account_identity::clear_market_credentials()
                 .await;
+        (result, None)
+    };
+    finish_owner_logout(&hub, result, route).await
+}
+
+async fn finish_owner_logout(
+    hub: &EventHub,
+    result: Result<(), String>,
+    original_route: Option<&crate::account::CliAccountRoutingHost>,
+) -> Result<Value, String> {
+    if let Err(error) = result {
+        // A rejected logout never reaches Core's stop_device_routing hook.
+        // End this desktop session without dropping a newer account's streams.
+        if let Some(route) = original_route {
+            route.close_remote_desktop().await;
+        }
+        return Err(crate::account_guidance::account_failure_line(&error));
     }
     wake();
     hub.publish(
@@ -1010,6 +1098,55 @@ pub(crate) fn read_status() -> Option<RemoteControlStatus> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn owner_logout_only_announces_success_after_retiring_the_account() {
+        let hub = EventHub::new(4);
+        let account = crate::account::build_account_runtime();
+        let (tx, rx) = std::sync::mpsc::channel();
+        account
+            .routing
+            .desktop_manager()
+            .set_indicator_callback(Arc::new(move |_| {
+                tx.send(()).unwrap();
+            }));
+        let raw = "network connection failed: secret-for-test";
+        let error = finish_owner_logout(&hub, Err(raw.into()), Some(&account.routing))
+            .await
+            .unwrap_err();
+        assert_eq!(error, crate::account_guidance::account_failure_line(raw));
+        assert!(!error.contains("secret-for-test"));
+        rx.try_recv().unwrap();
+        assert_eq!(hub.last_seq(), 0);
+        finish_owner_logout(&hub, Ok(()), None).await.unwrap();
+        let batch = hub.events_after(0, 4);
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].event, "account-identity-changed");
+        assert_eq!(batch.events[0].payload["status"], "signed-out");
+    }
+
+    #[test]
+    fn desktop_owner_survives_redial_but_changes_with_account_or_device() {
+        let session = CliAccountSession {
+            runtime: Weak::new(),
+            gate: Arc::new(Mutex::new("starting")),
+            last_identity: Mutex::new(None),
+        };
+        let mut identity = AccountIdentity {
+            user_id: "alice".into(),
+            device_id: "host".into(),
+        };
+        assert!(!session.owner_changed(&identity));
+        let old = identity.clone();
+        assert!(session.owns(&old));
+        session.set_gate("signed_out"); // A directory lookup failed during a redial.
+        assert!(!session.owner_changed(&identity));
+        identity.user_id = "bob".into();
+        assert!(session.owner_changed(&identity));
+        assert!(!session.owns(&old));
+        identity.device_id = "replacement".into();
+        assert!(session.owner_changed(&identity));
+    }
+
     #[test]
     fn registry_refusals_are_typed_unsupported() {
         use openbitfun_product_domains::remote_surface::{
@@ -1140,6 +1277,19 @@ mod tests {
         assert_eq!(advertised, expected);
         assert!(advertised.contains(&"ssh_port_scoped_identity_v1"));
         assert!(advertised.contains(&"host_terminal_workspace_v1"));
+
+        // The CLI advertises desktop control. A missing runtime must be a
+        // host-state error, never the unsupported verdict for an unknown verb.
+        let unavailable = connection
+            .call("remote_desktop_capabilities", json!({"request": {}}))
+            .await
+            .unwrap_err();
+        assert!(
+            unavailable
+                .message
+                .contains("CLI peer host is not initialized"),
+            "{unavailable:?}"
+        );
 
         // The fixture doesn't start a runtime. Even here an invalid SSH call
         // must pass the host policy and fail at runtime/request validation.

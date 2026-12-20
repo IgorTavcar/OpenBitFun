@@ -24,6 +24,7 @@ import {
   type FleetHelloAnswer,
 } from "./fleetTypes";
 import type { FleetOwnerEntity } from "./generated/peerSurface";
+import { controllerPort } from "./controller/controllerPort";
 import { createHostPageConnection } from "./hostPageConnection";
 import { commandUnknownToHostVersion, HostCommandUnavailableError } from "./hostCommands";
 import { fleetRouteFor } from "./peerRouting";
@@ -64,12 +65,16 @@ export interface EventMeta {
 export interface InvokeCommandOptions {
   /**
    * The device that runs the command on a fleet connection. Omitted, the owner
-   * of the id the command acts on is used, else the device context. Ignored on
-   * a connection without the fleet layer.
+   * of the id the command acts on is used, else the device context. Plain
+   * connections ignore it unless a routing guard below is set.
    */
   target?: string | null;
   /** A captured fleet route must never become a plain call after reconnect. */
   requireFleet?: boolean;
+  /** Only send a direct call to the connected controller peer named by target. */
+  requireTarget?: boolean;
+  /** Recheck after waiting for the handshake, before dispatching the command. */
+  isCurrent?: () => boolean;
 }
 
 type EventListener = (payload: unknown, meta: EventMeta) => void;
@@ -253,8 +258,10 @@ export function installBackendConnection(connection: BackendConnection): void {
   adoptedEntryOverride.set(null);
   watchReadyFleet(connection);
   clearTextChunks();
-  if (channelOpen) {
-    stopEvents = connection.subscribe(deliverBatch);
+  // A synchronous effect on activeConnection may already have opened the
+  // first subscription. Move an existing channel only if no one did so.
+  if (channelOpen && !stopEvents) {
+    stopEvents = subscribeToConnection(connection);
     for (const event of eventListeners.keys()) connection.watch?.(event);
     startFleetEventPollIfNeeded();
   }
@@ -284,12 +291,76 @@ async function invokeOn(
   }
 }
 
-/** Clipboard and controller-attachment source paths belong to this native
+/** A native phone port still relays to another machine. */
+export function localDesktopSettingsAvailable(): boolean {
+  return !controllerPort() && activeConnection().kind === "native";
+}
+
+/** The host indicator belongs to the local native backend. The same close
+ * command is also used by remote viewers, where normal fleet routing applies. */
+export async function invokeIncomingDesktop<T>(
+  connection: BackendConnection,
+  request?: { sessionId: string; reason: "disconnected_by_host" },
+): Promise<T> {
+  if (!localDesktopSettingsAvailable() || connection !== activeConnection()) {
+    throw new Error("viewer_disconnected");
+  }
+  const command = request ? "remote_desktop_close" : "remote_desktop_host_status";
+  return await invokeOn(connection, command, request ? { request } : {}, !request, command) as T;
+}
+
+export type DesktopSetupAction = "check" | "request_screen" | "request_input";
+export type DesktopSetupStatus = "ready" | "needs_screen" | "needs_input" | "portal_consent";
+
+/** A remote capability probe must never become a local permission request. */
+export async function invokeLocalDesktopSetup(
+  connection: BackendConnection, action: DesktopSetupAction,
+): Promise<DesktopSetupStatus> {
+  if (!localDesktopSettingsAvailable() || connection !== activeConnection()) {
+    throw new Error("permission_request_unsupported");
+  }
+  const command = "remote_desktop_local_setup";
+  const result = await invokeOn(connection, command, { request: { action } }, action === "check", command);
+  switch (result) {
+    case "ready": case "needs_screen": case "needs_input": case "portal_consent": return result;
+    default: throw new Error("stream_probe_failed");
+  }
+}
+
+/** A device password must never wait for fleet routing or follow a new
+ * connection. Pin both this setting and its status to the native process. */
+export async function invokeLocalUnlock<T>(
+  connection: BackendConnection,
+  request?: { enabled: boolean; password: string | null; username: string | null },
+): Promise<T> {
+  if (!localDesktopSettingsAvailable() || connection !== activeConnection()) {
+    throw new Error("unlock_unsupported_platform");
+  }
+  const command = request ? "remote_desktop_set_unlock" : "remote_desktop_unlock_status";
+  return await invokeOn(connection, command, request ? { request } : {}, !request, command) as T;
+}
+
+/** A local viewer belongs to the connection that created it. A retired
+ * connection may only tear its own viewer down, never authorize new work. */
+export async function invokeLocalViewer<T>(
+  connection: BackendConnection,
+  command: "remote_desktop_local_viewer_open" | "remote_desktop_local_viewer_close" | "remote_desktop_local_prepare_paste",
+  request: Record<string, unknown>,
+): Promise<T> {
+  if (connection.kind === "websocket" || connection.kind === "mesh" ||
+      (command !== "remote_desktop_local_viewer_close" && connection !== activeConnection())) {
+    throw new Error("viewer_disconnected");
+  }
+  return await invokeOn(connection, command, { request }, false, command) as T;
+}
+
+/** Clipboard, attachment and remote desktop file paths belong to this native
  * controller. Pin the original transport even if fleet discovery finishes or
  * the selected device changes. */
 export async function invokeDesktopPaste<T>(
   connection: BackendConnection,
-  command: "paste_files" | "paste_controller_files" | "stage_controller_attachments",
+  command: "paste_files" | "paste_controller_files" | "stage_controller_attachments"
+    | "remote_desktop_local_transfer" | "reveal_in_explorer",
   request: Record<string, unknown>,
 ): Promise<T> {
   if (connection !== activeConnection() || connection.kind === "websocket" || connection.kind === "mesh") {
@@ -326,15 +397,22 @@ async function runCommand<T>(
   options: InvokeCommandOptions | undefined,
 ): Promise<T> {
   if (fleetHandshakePending()) await settleFleetHandshake();
+  if (options?.isCurrent && !options.isCurrent()) throw new Error("entry_lost");
+  if (options?.requireTarget && !options.target) throw new Error("fleet_target_required");
   const connection = activeConnection();
-  if (fleetActive()) {
+  const fleet = fleetActive();
+  if (fleet) {
     const route = fleetRouteFor(action, args, {
       target: options?.target ?? null,
       ownerOf: resolveOwner,
       deviceContext: fleetDeviceContext,
     });
     if (route) return (await invokeOn(connection, route.command, route.args, false, action)) as T;
-  } else if (options?.requireFleet && options.target) {
+  }
+  // A disconnected entry walker could otherwise queue a plain call and send
+  // it to a different peer when the next candidate connects.
+  if (options?.target && ((!fleet && options.requireFleet) || (options.requireTarget &&
+      (connection.state() !== "connected" || connection.deviceId !== options.target)))) {
     throw new Error(`fleet_device_offline: ${options.target} (device_network_off)`);
   }
   return (await invokeOn(connection, action, args, positional, action)) as T;
@@ -463,6 +541,19 @@ function deliverBatch(batch: readonly BackendEvent[]): void {
   for (const item of batch) deliverItem(item, merge);
 }
 
+// A queued batch may still finish after unsubscribe. It must never be
+// attributed to a replacement connection's device or event cursor.
+function subscribeToConnection(connection: BackendConnection): () => void {
+  let subscribed = true;
+  const stop = connection.subscribe(batch => {
+    if (subscribed && activeConnection() === connection) deliverBatch(batch);
+  });
+  return () => {
+    subscribed = false;
+    stop();
+  };
+}
+
 // ── Peer origins on the native desktop ───────────────────────────────────────
 //
 // The native desktop's in-process stream carries only its own events. On a
@@ -537,7 +628,7 @@ effect(() => {
 export function openHostEventChannel(): void {
   if (channelOpen) return;
   channelOpen = true;
-  stopEvents = activeConnection().subscribe(deliverBatch);
+  stopEvents = subscribeToConnection(activeConnection());
   startFleetEventPollIfNeeded();
 }
 

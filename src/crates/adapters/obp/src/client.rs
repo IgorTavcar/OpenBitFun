@@ -163,6 +163,32 @@ pub async fn tls_connect(stream: Box<dyn MeshIo>) -> Result<(TlsSocket, String),
 /// `GET /obp/mesh/info` over `stream` (`host` is the `Host` header). The
 /// answer must name the certificate the stream presented.
 pub async fn probe_info(stream: Box<dyn MeshIo>, host: &str) -> Result<MeshInfo, String> {
+    read_info(stream, host).await.map_err(InfoError::message)
+}
+
+/// Keep an explicit refusal or identity mismatch distinct until discovery
+/// finishes. A connection error on another port must not turn it into a retry.
+#[derive(Debug)]
+enum InfoError {
+    Rejected(String),
+    Other(String),
+}
+
+impl InfoError {
+    fn message(self) -> String {
+        match self {
+            Self::Rejected(message) | Self::Other(message) => message,
+        }
+    }
+}
+
+impl From<String> for InfoError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+async fn read_info(stream: Box<dyn MeshIo>, host: &str) -> Result<MeshInfo, InfoError> {
     let (mut tls, fingerprint) = tls_connect(stream).await?;
     let request = format!(
         "GET /obp/mesh/info HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
@@ -172,18 +198,29 @@ pub async fn probe_info(stream: Box<dyn MeshIo>, host: &str) -> Result<MeshInfo,
         .map_err(|error| format!("mesh info request failed: {error}"))?;
     let mut response = Vec::new();
     let _ = (&mut tls).take(64 * 1024).read_to_end(&mut response).await;
-    let text = String::from_utf8_lossy(&response);
+    parse_info(&response, &fingerprint)
+}
+
+fn parse_info(response: &[u8], fingerprint: &str) -> Result<MeshInfo, InfoError> {
+    let text = String::from_utf8_lossy(response);
     let (head, body) = text
         .split_once("\r\n\r\n")
         .ok_or_else(|| "unreadable mesh info response".to_string())?;
     if !head.starts_with("HTTP/1.1 200") {
         let status = head.lines().next().unwrap_or_default();
-        return Err(format!("mesh info refused: {status}"));
+        let message = format!("mesh info refused: {status}");
+        let mut fields = status.split_ascii_whitespace();
+        return Err(match (fields.next(), fields.next()) {
+            (Some("HTTP/1.0" | "HTTP/1.1"), Some("401" | "403")) => InfoError::Rejected(message),
+            _ => InfoError::Other(message),
+        });
     }
     let info: MeshInfo = serde_json::from_str(body.trim())
         .map_err(|error| format!("unreadable mesh info: {error}"))?;
     if info.fingerprint != fingerprint {
-        return Err("the mesh info names another certificate".to_string());
+        return Err(InfoError::Rejected(
+            "the mesh info names another certificate".to_string(),
+        ));
     }
     Ok(info)
 }
@@ -417,9 +454,13 @@ impl MeshCallError {
 impl dyn MeshConnector {
     /// `GET /obp/mesh/info` on one port.
     pub async fn probe_info(&self, ip: Ipv4Addr, port: u16) -> Result<MeshInfo, String> {
+        self.probe_port(ip, port).await.map_err(InfoError::message)
+    }
+
+    async fn probe_port(&self, ip: Ipv4Addr, port: u16) -> Result<MeshInfo, InfoError> {
         let probe = async {
             let stream = self.open(ip, port).await?;
-            probe_info(stream, &format!("{ip}:{port}")).await
+            read_info(stream, &format!("{ip}:{port}")).await
         };
         tokio::time::timeout(PROBE_TIMEOUT, probe)
             .await
@@ -439,7 +480,7 @@ impl dyn MeshConnector {
             };
         }
         match self
-            .probe_info(target.virtual_ip, MESH_OBP_PORT_FIRST)
+            .probe_port(target.virtual_ip, MESH_OBP_PORT_FIRST)
             .await
         {
             Ok(info) if info.device_id == target.device_id => {
@@ -458,7 +499,7 @@ impl dyn MeshConnector {
                     )
                     .await;
             }
-            Err(error) if should_scan_other_ports(&error) => {
+            Err(InfoError::Other(error)) if should_scan_other_ports(&error) => {
                 return self
                     .locate_in_ports(
                         target,
@@ -467,7 +508,7 @@ impl dyn MeshConnector {
                     )
                     .await;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.message()),
         }
     }
 
@@ -481,8 +522,9 @@ impl dyn MeshConnector {
         let mut probes = futures::stream::FuturesUnordered::new();
         for port in ports {
             let ip = target.virtual_ip;
-            probes.push(async move { (port, self.probe_info(ip, port).await) });
+            probes.push(async move { (port, self.probe_port(ip, port).await) });
         }
+        let mut rejection = None;
         while let Some((port, result)) = probes.next().await {
             match result {
                 Ok(info) if info.device_id == target.device_id => return Ok((port, info)),
@@ -492,10 +534,13 @@ impl dyn MeshConnector {
                         target.virtual_ip, info.device_id
                     );
                 }
-                Err(error) => last_error = error,
+                Err(InfoError::Other(error)) => last_error = error,
+                Err(InfoError::Rejected(error)) => {
+                    rejection.get_or_insert(error);
+                }
             }
         }
-        Err(last_error)
+        Err(rejection.unwrap_or(last_error))
     }
 }
 
@@ -1069,7 +1114,38 @@ async fn pump<S: ObpSocket>(
 
 #[cfg(test)]
 mod tests {
-    use super::should_scan_other_ports;
+    use super::{parse_info, should_scan_other_ports, InfoError};
+
+    #[test]
+    fn an_info_probe_distinguishes_identity_and_access_from_other_listeners() {
+        for status in ["HTTP/1.1 401 Unauthorized", "HTTP/1.0 403 Forbidden"] {
+            let response = format!("{status}\r\n\r\n");
+            let Err(InfoError::Rejected(message)) = parse_info(response.as_bytes(), "sha256:a")
+            else {
+                panic!("expected an explicit refusal for {status}");
+            };
+            assert_eq!(message, format!("mesh info refused: {status}"));
+        }
+        for status in [
+            "HTTP/1.1 421 Misdirected Request",
+            "HTTP/1.1 404 Not Found",
+            "HTTP/1.1 503 Unavailable",
+            "HTTP/1.1 404 not 401",
+            "unrelated 403",
+        ] {
+            let response = format!("{status}\r\n\r\n");
+            let Err(InfoError::Other(message)) = parse_info(response.as_bytes(), "sha256:a") else {
+                panic!("expected to continue discovery for {status}");
+            };
+            assert!(should_scan_other_ports(&message));
+        }
+        let response = b"HTTP/1.1 200 OK\r\n\r\n{\"deviceId\":\"other\",\"protocol\":1,\"capabilities\":[],\"backendVersion\":\"2.0\",\"fingerprint\":\"sha256:a\"}";
+        assert_eq!(parse_info(response, "sha256:a").unwrap().device_id, "other");
+        assert!(matches!(
+            parse_info(response, "sha256:b"),
+            Err(InfoError::Rejected(_))
+        ));
+    }
 
     #[test]
     fn port_scan_predicate_skips_auth_refusals_and_timeouts() {

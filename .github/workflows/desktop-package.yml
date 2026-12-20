@@ -471,6 +471,7 @@ jobs:
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
             libasound2-dev \
+            libpipewire-0.3-dev libclang-dev cmake nasm \
             libxdo-dev \
             libleptonica-dev \
             libtesseract-dev \
@@ -558,6 +559,8 @@ jobs:
             fi
             if [[ "${{ runner.os }}" == "Linux" ]]; then
               args+=(--rustflags "-C link-arg=-fuse-ld=lld")
+            elif [[ "${{ runner.os }}" == "Windows" ]]; then
+              args+=(--rustflags "-C target-feature=+crt-static")
             fi
             node scripts/ci/rust-release-cache.mjs "${args[@]}"
           else
@@ -668,7 +671,7 @@ jobs:
 
       - name: Build desktop app
         env:
-          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=lld' || '' }}
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=lld' || runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
           OPENBITFUN_PARALLEL_CARGO: ${{ runner.os != 'macOS' && '1' || '0' }}
           OPENBITFUN_REQUIRE_REMOTE_DESKTOP_INSTALL: "1"
         run: ${{ matrix.platform.build_command }}${{ runner.os == 'Windows' && ' --no-installer' || '' }}
@@ -780,7 +783,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $app = 'target/desktop-nsh/windows/OpenBitFun'
           if (-not (Test-Path "$app/openbitfun-desktop.exe")) { throw 'The native Windows package was not produced.' }
-          foreach ($file in @('openbitfun-desktop.exe', 'openbitfun_desktop_lib.dll')) {
+          foreach ($file in @('openbitfun-desktop.exe', 'openbitfun_desktop_lib.dll', 'openbitfun-rd-service.exe', 'openbitfun-rd-stream.exe')) {
             $path = Join-Path $app $file
             if (Test-Path $path) { & ./scripts/ci/sign-windows.ps1 -Path (Resolve-Path $path).Path }
           }
@@ -846,6 +849,13 @@ jobs:
           try {
             foreach ($file in @('openbitfun-desktop.exe', 'openbitfun_desktop_lib.dll', 'unins000.exe')) {
               & ./scripts/ci/sign-windows.ps1 -VerifyOnly -Path (Join-Path $location $file)
+            }
+            if (Test-Path 'src/crates/services/remote-desktop-stream/Cargo.toml') {
+              foreach ($file in @('openbitfun-rd-service.exe', 'openbitfun-rd-stream.exe')) {
+                & ./scripts/ci/sign-windows.ps1 -VerifyOnly -Path (Join-Path $location $file)
+              }
+              node --input-type=module -e "import { verifyMediaPackage } from './scripts/remote-desktop-package.mjs'; verifyMediaPackage(process.argv[1])" $location
+              if ($LASTEXITCODE -ne 0) { throw 'The installed Remote Desktop package is incomplete.' }
             }
             $rdInstalled = Join-Path $location 'remote-desktop'
             if (Test-Path $rdInstalled) {

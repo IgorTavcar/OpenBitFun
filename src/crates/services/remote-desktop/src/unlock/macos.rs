@@ -1,5 +1,5 @@
 //! macOS lock-screen detection, in-process OpenDirectory password verification,
-//! and native `LaunchDaemon` + `LaunchAgent` (`LoginWindow` + `Aqua`) automatic unlock.
+//! and native `LaunchDaemon` + `LaunchAgent` (`Aqua`) automatic unlock.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -52,52 +52,37 @@ pub(super) fn is_supported() -> bool {
     true
 }
 
+use super::ScreenState;
+
 pub(super) fn current_username() -> String {
-    if let Ok(u) = std::env::var("USER") {
-        let t = u.trim();
-        if !t.is_empty() {
-            return t.to_string();
-        }
-    }
-    unsafe {
-        let pw = libc::getpwuid(libc::geteuid());
-        if !pw.is_null() && !(*pw).pw_name.is_null() {
-            if let Ok(name) = std::ffi::CStr::from_ptr((*pw).pw_name).to_str() {
-                if !name.is_empty() {
-                    return name.to_string();
-                }
-            }
-        }
-    }
-    String::new()
+    super::username_for_uid(unsafe { libc::geteuid() }).unwrap_or_default()
 }
 
-/// Returns `true` when macOS reports the current GUI session screen is locked or at LoginWindow.
-pub(crate) fn is_screen_locked() -> bool {
-    unsafe {
-        let raw = CGSessionCopyCurrentDictionary();
-        if raw.is_null() {
-            return false;
-        }
-        let dict: CFDictionary<CFString, CFType> = CFDictionary::wrap_under_create_rule(raw);
-        let locked_key = CFString::from_static_string("CGSSessionScreenIsLocked");
-        if let Some(val) = dict.find(&locked_key) {
-            if let Some(b) = val.downcast::<CFBoolean>() {
-                if bool::from(b) {
-                    return true;
-                }
-            }
-        }
-        let on_console_key = CFString::from_static_string("kCGSSessionOnConsoleKey");
-        if let Some(val) = dict.find(&on_console_key) {
-            if let Some(b) = val.downcast::<CFBoolean>() {
-                if !bool::from(b) {
-                    return true;
-                }
-            }
-        }
-        false
+fn session_state(on_console: Option<bool>, locked: bool) -> ScreenState {
+    match (on_console, locked) {
+        (Some(true), true) => ScreenState::Locked,
+        (Some(true), false) => ScreenState::Available,
+        _ => ScreenState::Unavailable,
     }
+}
+
+/// A switched-out Aqua session is neither visible nor an unlock target.
+pub(crate) fn screen_state() -> ScreenState {
+    let raw = unsafe { CGSessionCopyCurrentDictionary() };
+    if raw.is_null() {
+        return ScreenState::Unavailable;
+    }
+    // SAFETY: CGSessionCopyCurrentDictionary returned a retained dictionary.
+    let dict: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_create_rule(raw) };
+    let boolean = |name| {
+        let key = CFString::from_static_string(name);
+        dict.find(&key)
+            .and_then(|v| v.downcast::<CFBoolean>().map(bool::from))
+    };
+    session_state(
+        boolean("kCGSSessionOnConsoleKey"),
+        boolean("CGSSessionScreenIsLocked").unwrap_or(false),
+    )
 }
 
 /// Verifies `(username, password)` directly against macOS OpenDirectory in-process
@@ -115,7 +100,6 @@ pub(super) fn verify_local_password(username: &str, password: &str) -> Result<()
     let cf_user = CFString::new(username);
     let cf_pass = CFString::new(password);
 
-    let mut saw_record = false;
     for node_type in [OD_NODE_TYPE_AUTHENTICATION, OD_NODE_TYPE_LOCAL_NODES] {
         let mut node_err: CFErrorRef = ptr::null_mut();
         let node = unsafe {
@@ -146,7 +130,8 @@ pub(super) fn verify_local_password(username: &str, password: &str) -> Result<()
             continue;
         }
 
-        saw_record = true;
+        // Retry lookup on another node only if the record is missing. A second
+        // authentication attempt can increment the account lockout counter.
         let mut auth_err: CFErrorRef = ptr::null_mut();
         let ok =
             unsafe { ODRecordVerifyPassword(record, cf_pass.as_concrete_TypeRef(), &mut auth_err) };
@@ -157,54 +142,52 @@ pub(super) fn verify_local_password(username: &str, password: &str) -> Result<()
             CFRelease(record);
             CFRelease(node);
         }
-        if ok {
-            return Ok(());
-        }
+        return password_result(ok);
     }
+    Err("unlock_invalid_username: could not locate local macOS user record".to_string())
+}
 
-    if saw_record {
+fn password_result(verified: bool) -> Result<(), String> {
+    if verified {
+        Ok(())
+    } else {
         Err("unlock_invalid_password: the entered macOS login password is incorrect".to_string())
-    } else {
-        Err("unlock_invalid_username: could not locate local macOS user record".to_string())
     }
 }
 
-/// Returns `true` when the macOS `LaunchDaemon` (`com.openbitfun.remote-desktop`) is running.
-pub(super) fn is_helper_ready() -> bool {
-    system_service::is_service_running()
-}
-
-pub(super) fn setup_reason() -> Option<String> {
-    if is_helper_ready() {
-        None
-    } else {
-        Some("unlock_macos_service_required".to_string())
+pub(super) async fn setup_reason() -> Option<String> {
+    match system_service::macos::ping_service().await {
+        Ok(s) if s.has_aqua_agent() && s.accessibility_trusted => None,
+        Ok(s) if s.has_aqua_agent() => Some("unlock_macos_accessibility_required".into()),
+        _ => Some("unlock_macos_service_required".into()),
     }
 }
 
-/// Installs and starts OpenBitFun's native macOS `LaunchDaemon` + `LaunchAgent` (`LoginWindow` &
-/// `Aqua`) via one standard macOS administrator authorization prompt.
+/// Installs and starts OpenBitFun's native macOS `LaunchDaemon` + `LaunchAgent` (`Aqua`) via one standard macOS administrator authorization prompt.
 pub(super) async fn ensure_helper_ready(username: &str) -> Result<(), String> {
     system_service::ensure_service_installed(username).await
 }
 
-/// Requests the native macOS `LaunchDaemon` + `LoginWindow`/`Aqua` `LaunchAgent` to unlock the
+/// Requests the native macOS `LaunchDaemon` + `Aqua` `LaunchAgent` to unlock the
 /// locked Mac with strict bounded timeout (never hangs in "Connecting").
-pub(super) async fn unlock_screen(username: &str, password: &str) -> Result<(), String> {
-    if !is_screen_locked() {
+pub(super) async fn unlock_screen(
+    username: &str,
+    password: &str,
+    allowed: &(dyn Fn() -> bool + Sync),
+) -> Result<(), String> {
+    if !screen_state().needs_unlock()? {
         return Ok(());
     }
-    if !is_helper_ready() {
-        return Err(
-            "unlock_macos_service_required: OpenBitFun macOS system service is not running; re-enable Allow unlocking this device in Settings"
-                .to_string(),
-        );
+    if !allowed() || screen_state() != ScreenState::Locked {
+        return Err("unlock_disabled".into());
     }
-
-    system_service::unlock_via_service(username, password).await?;
+    system_service::unlock_via_service(username, password, allowed).await?;
 
     for _ in 0..20 {
-        if !is_screen_locked() {
+        if !allowed() {
+            return Err("unlock_disabled".into());
+        }
+        if screen_state() == ScreenState::Available {
             log::info!("macOS remote unlock succeeded via system LaunchDaemon/LaunchAgent");
             return Ok(());
         }
@@ -224,14 +207,31 @@ mod tests {
     #[test]
     fn resolves_current_username_and_queries_lock_state() {
         assert!(!current_username().is_empty());
-        let _locked = is_screen_locked();
+        let _state = screen_state();
     }
 
     #[test]
-    fn opendirectory_rejects_obviously_invalid_password() {
-        let user = current_username();
-        let err = verify_local_password(&user, "__openbitfun_definitely_wrong_password_12345__")
-            .unwrap_err();
-        assert!(err.contains("unlock_invalid_password"), "got: {err}");
+    fn missing_or_switched_out_session_is_never_an_unlock_target() {
+        for console in [None, Some(false)] {
+            for locked in [false, true] {
+                assert_eq!(session_state(console, locked), ScreenState::Unavailable);
+            }
+        }
+        assert_eq!(session_state(Some(true), true), ScreenState::Locked);
+        assert_eq!(session_state(Some(true), false), ScreenState::Available);
+    }
+
+    #[test]
+    fn maps_opendirectory_errors_without_authenticating_the_real_user() {
+        assert!(password_result(true).is_ok());
+        assert!(password_result(false)
+            .unwrap_err()
+            .starts_with("unlock_invalid_password"));
+        assert!(verify_local_password("fixture", "")
+            .unwrap_err()
+            .starts_with("unlock_password_required"));
+        assert!(verify_local_password("", "fixture")
+            .unwrap_err()
+            .starts_with("unlock_invalid_username"));
     }
 }

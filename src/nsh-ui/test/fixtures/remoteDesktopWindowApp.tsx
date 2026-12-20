@@ -1,5 +1,5 @@
 // Headless harness verifying standalone Remote Desktop native window geometry and state isolation.
-import { mount, signal, View, type JSX } from "nsh";
+import { host, mount, signal, View, type JSX } from "nsh";
 import type { BackendConnection } from "../../src/backendConnection";
 import { installBackendConnection } from "../../src/bridge";
 import { openRemoteDesktop } from "../../src/remoteDesktopStore";
@@ -16,13 +16,16 @@ const fakeConn: BackendConnection = {
   async ready() {
     return { version: "2.0.0", platform: "macos", dataDir: "/tmp" };
   },
-  async invoke<T>(command: string): Promise<T> {
+  async invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
     if (command === "remote_desktop_local_viewer_open") {
+      const config = (args?.request as { config: { viewOnly: boolean } }).config;
+      if (host.params.controlError && !config.viewOnly) throw new Error(String(host.params.controlError));
       return {
         viewerId: "rdv-harness",
         sessionId: "rd-harness",
-        viewerUrl: "http://127.0.0.1:49998/api/session-login?token=harness&redirect=%2Fstream.html%3FhostId%3D0%26appId%3D1",
-        transportMode: "sunshine_moonlight",
+        viewerUrl: config.viewOnly ? "http://127.0.0.1:49998/#" + "a".repeat(64)
+          : "http://127.0.0.1:49998/api/session-login?token=harness&redirect=%2Fstream.html%3FhostId%3D0%26appId%3D1",
+        transportMode: config.viewOnly ? "glass_link" : "sunshine_moonlight",
         routeTier: "direct_lan",
         codec: "h264",
         chroma444: false,

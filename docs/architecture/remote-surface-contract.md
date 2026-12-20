@@ -180,8 +180,10 @@ The registry carries what the fleet needs:
   device-scoped command that takes the UI's device context (`reason` explains a
   row whose args carry an id that is not an owner key). `EntryLocal` covers the
   `ControllerLocal` and `HostControlPlane` rows, which run on the client's own
-  backend. The `fleet_*` verbs have no row: wrapping one in `fleet_call` is
-  refused (`fleet_nested_call`).
+  backend. The `fleet_*` verbs have no row. The entry rejects them and the local
+  device settings (`remote_desktop_local_setup`, `remote_desktop_unlock_status`,
+  `remote_desktop_set_unlock`) inside `fleet_call` with `fleet_nested_call`
+  before any peer receives the request.
 - **Gates.** `pnpm run desktop-nsh:check-dispatch` proves every `ByOwner` path
   against the handler's parameters and rejects a forwarded command whose request
   carries a session or workspace id without a `ByOwner` row (or a `ByTarget`

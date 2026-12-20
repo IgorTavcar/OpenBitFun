@@ -15,6 +15,7 @@
 //! hand-off or when remote control is turned off.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ use async_trait::async_trait;
 use openbitfun_product_domains::account::{
     validate_github_authorization_url, AccountDevice, AccountInfo, AccountSnapshotProjection,
 };
+use openbitfun_remote_desktop::host::RemoteDesktopHostManager;
 
 use openbitfun_core::service::remote_connect::account_runtime::{
     AccountRoutingStartRequest, AccountRuntime, AccountRuntimeHost,
@@ -230,6 +232,9 @@ pub(crate) struct CliAccountRoutingHost {
     permission_monitor: OnceLock<tokio::task::AbortHandle>,
     /// This process's claim on serving the device; `None` while not claimed.
     lease: Mutex<Option<DeviceRoutingLease>>,
+    /// Desktop sessions belong to the serving account, including while Link redials.
+    desktop: OnceLock<Arc<RemoteDesktopHostManager>>,
+    desktop_identity_expired: AtomicBool,
     /// Where test claims keep their lock files (the real claim sits next to
     /// the device identity).
     #[cfg(test)]
@@ -251,6 +256,8 @@ impl CliAccountRoutingHost {
             runtime: OnceLock::new(),
             permission_monitor: OnceLock::new(),
             lease: Mutex::new(None),
+            desktop: OnceLock::new(),
+            desktop_identity_expired: AtomicBool::new(false),
             #[cfg(test)]
             lease_dir: None,
         })
@@ -279,7 +286,7 @@ impl CliAccountRoutingHost {
                     let Some(host) = host.upgrade() else { return };
                     let Ok(runtime) = host.runtime() else { return };
                     if !allowed {
-                        host.stop_routing();
+                        host.stop_routing().await;
                     }
                     if let Some(daemon) = crate::remote_control::daemon_host() {
                         if let Err(error) = daemon.apply_remote_control_permission(allowed).await {
@@ -340,12 +347,12 @@ impl CliAccountRoutingHost {
             return Err(anyhow!("account context changed"));
         }
         if !device::remote_control_allowed()? {
-            self.stop_routing();
+            self.stop_routing().await;
             return Ok(());
         }
         let claimed = self.hold_lease()?;
         if !runtime.device_routing_requested(request.account_generation) {
-            self.stop_routing();
+            self.stop_routing().await;
             return Err(anyhow!("account context changed"));
         }
         if claimed {
@@ -376,12 +383,48 @@ impl CliAccountRoutingHost {
         Ok(())
     }
 
-    /// Releases the claim so the next host in line serves the device.
-    fn stop_routing(&self) {
+    pub(crate) fn desktop_manager(&self) -> &Arc<RemoteDesktopHostManager> {
+        self.desktop.get_or_init(|| {
+            let host = self.self_ref.clone();
+            Arc::new(RemoteDesktopHostManager::with_permission_check(move || {
+                host.upgrade().is_some_and(|host| host.desktop_allowed())
+            }))
+        })
+    }
+
+    pub(crate) fn desktop_allowed(&self) -> bool {
+        self.desktop_authorized() && device::remote_control_allowed().unwrap_or(false)
+    }
+
+    fn desktop_authorized(&self) -> bool {
+        !self.desktop_identity_expired.load(Ordering::Acquire)
+            && self.serving_state() == DeviceServingState::Serving
+    }
+
+    /// Link may keep the old transport while trying to refresh. An explicitly
+    /// absent credential must also block new desktop opens on that transport.
+    pub(crate) async fn desktop_identity_changed(&self, signed_in: bool) {
+        self.desktop_identity_expired
+            .store(!signed_in, Ordering::Release);
+        if !signed_in {
+            self.close_remote_desktop().await;
+        }
+    }
+
+    pub(crate) async fn close_remote_desktop(&self) {
+        if let Some(desktop) = self.desktop.get() {
+            desktop.close_all(false).await;
+        }
+    }
+
+    /// Drop the claim before draining streams so late opens cannot slip in.
+    /// Ordinary credential rotation keeps the claim and only calls start_routing.
+    async fn stop_routing(&self) {
         let released = self.lease_slot().take().is_some();
         if released {
             crate::obp_host::wake();
         }
+        self.close_remote_desktop().await;
     }
 
     fn lease_serves(&self) -> Option<bool> {
@@ -417,7 +460,7 @@ impl CliAccountRoutingHost {
         if let Ok(runtime) = self.runtime() {
             runtime.cancel_device_routing();
         }
-        self.stop_routing();
+        self.stop_routing().await;
     }
 }
 
@@ -467,8 +510,8 @@ impl AccountRuntimeHost for CliAccountRoutingHost {
     }
 
     async fn stop_device_routing(&self) {
+        self.stop_routing().await;
         crate::remote_control::retire_daemon_account().await;
-        self.stop_routing();
     }
 
     async fn device_routing_is_active(&self) -> bool {
@@ -490,8 +533,63 @@ mod tests {
             runtime: OnceLock::new(),
             permission_monitor: OnceLock::new(),
             lease: Mutex::new(None),
+            desktop: OnceLock::new(),
+            desktop_identity_expired: AtomicBool::new(false),
             lease_dir: Some(dir.to_path_buf()),
         })
+    }
+
+    fn desktop_closures(host: &CliAccountRoutingHost) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        host.desktop_manager()
+            .set_indicator_callback(Arc::new(move |status| {
+                assert!(!status.remote_control_allowed);
+                assert!(status.active_sessions.is_empty());
+                tx.send(()).unwrap();
+            }));
+        rx
+    }
+
+    #[tokio::test]
+    async fn desktop_retired_when_account_or_remote_permission_releases_the_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_in(dir.path());
+        host.stop_routing().await;
+        assert!(host.desktop.get().is_none(), "a non-desktop CLI stays lazy");
+        host.hold_lease().unwrap();
+        let closed = desktop_closures(&host);
+        assert!(host.desktop_authorized());
+        assert!(!host.hold_lease().unwrap(), "renewal keeps the same lease");
+        assert!(closed.try_recv().is_err());
+
+        AccountRuntimeHost::stop_device_routing(host.as_ref()).await;
+        assert!(!host.desktop_authorized());
+        closed.try_recv().unwrap();
+        host.hold_lease().unwrap();
+        assert!(host.desktop_authorized());
+        host.stop_routing().await;
+        assert!(!host.desktop_authorized());
+        closed.try_recv().unwrap();
+    }
+
+    #[tokio::test]
+    async fn desktop_expired_identity_blocks_reopening_until_signed_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_in(dir.path());
+        host.hold_lease().unwrap();
+        let closed = desktop_closures(&host);
+        host.desktop_identity_changed(true).await;
+        assert!(
+            closed.try_recv().is_err(),
+            "token rotation keeps the stream"
+        );
+        host.desktop_identity_changed(false).await;
+        closed.try_recv().unwrap();
+        assert!(!host.desktop_authorized());
+        assert_eq!(host.serving_state(), DeviceServingState::Serving);
+        host.desktop_identity_changed(true).await;
+        assert!(host.desktop_authorized());
+        assert!(closed.try_recv().is_err());
     }
 
     #[test]
@@ -531,8 +629,8 @@ mod tests {
         host.serving_state()
     }
 
-    #[test]
-    fn a_desktop_host_wins_and_the_cli_takes_over_when_it_exits() {
+    #[tokio::test]
+    async fn a_desktop_host_wins_and_the_cli_takes_over_when_it_exits() {
         let dir = tempfile::tempdir().unwrap();
         let host = host_in(dir.path());
         assert_eq!(host.serving_state(), DeviceServingState::Stopped);
@@ -542,16 +640,18 @@ mod tests {
         assert!(host.hold_lease().unwrap());
         assert!(!host.hold_lease().unwrap(), "an existing claim is kept");
         assert_eq!(host.serving_state(), DeviceServingState::Standby);
+        assert!(!host.desktop_authorized());
 
         drop(desktop);
         assert_eq!(eventually_serving(&host), DeviceServingState::Serving);
+        assert!(host.desktop_authorized());
 
-        host.stop_routing();
+        host.stop_routing().await;
         assert_eq!(host.serving_state(), DeviceServingState::Stopped);
     }
 
-    #[test]
-    fn a_second_cli_host_stands_by_until_the_first_releases_its_claim() {
+    #[tokio::test]
+    async fn a_second_cli_host_stands_by_until_the_first_releases_its_claim() {
         let dir = tempfile::tempdir().unwrap();
         let first = host_in(dir.path());
         let second = host_in(dir.path());
@@ -561,7 +661,7 @@ mod tests {
         assert_eq!(second.serving_state(), DeviceServingState::Standby);
 
         // A daemon hand-off: the chat releases, the daemon serves.
-        first.stop_routing();
+        first.stop_routing().await;
         assert_eq!(eventually_serving(&second), DeviceServingState::Serving);
     }
 

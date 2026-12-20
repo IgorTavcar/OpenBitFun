@@ -235,6 +235,18 @@ network namespaces).
     `socket_map_guard` under `tid_to_socket` inverted lock order with
     `sockets`).
 
+17. **Allow one userspace TCP window in connection writers**
+    (`tunnel/mpsc.rs`, `peers/conn/peer_conn.rs`). A 128 KiB smoltcp
+    send buffer can emit more than 100 packets before a connection writer
+    runs. Dropping at 32 caused multi-second retransmission stalls during
+    large OBP clipboard messages, including on loopback. Keep the yield
+    watermark at 32 and allow up to 128 entries for single data packets
+    of at most 2048 bytes. Fragment batches and internal RPC queues retain
+    their 32-entry admission limit. Ping/Pong keeps its separate eight
+    slots. Writers still drop ordinary traffic on overflow without waiting
+    or stalling unrelated peers. No wire or peer version change. Link also
+    paces large OBP writes on relayed routes for older relays.
+
 The data plane (`DataPlaneTcpStream`/`DataPlaneTcpListener`,
 `CoreInstance::data_plane_tcp_connect/bind`) is used unchanged: it is
 upstream's in-process virtual TCP over the node's smoltcp stack.

@@ -66,7 +66,8 @@ pub(crate) const FORBIDDEN: i64 = -32003;
 pub(crate) const PROTOCOL_MISMATCH: i64 = -32005;
 
 /// One inbound JSON-RPC message (request or notification).
-#[derive(Debug, Deserialize)]
+// Raw method arguments can include a device login. Never derive Debug.
+#[derive(Deserialize)]
 pub(crate) struct Incoming {
     #[serde(default)]
     pub jsonrpc: Option<String>,
@@ -152,7 +153,8 @@ pub(crate) fn passes_prefixes(prefixes: Option<&[String]>, event: &str) -> bool 
     }
 }
 
-#[derive(Debug, Deserialize)]
+// Raw method arguments can include a device login. Never derive Debug.
+#[derive(Deserialize)]
 pub(crate) struct CallParams {
     pub command: String,
     #[serde(default)]

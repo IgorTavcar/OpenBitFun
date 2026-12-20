@@ -57,6 +57,8 @@ export interface InvokeOptions {
 
 export interface BackendConnection {
   readonly kind: TransportKind;
+  /** Authenticated peer of a controller connection. A failover wrapper may change it. */
+  readonly deviceId?: string;
   /**
    * Runs one command. `args` is exactly the args object Tauri's
    * `core.invoke(command, args)` received (`{ request }` or the positional

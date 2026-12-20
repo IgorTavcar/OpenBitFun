@@ -16,7 +16,7 @@ import { errorMessageOf } from "../../../nsh-ui/src/backendConnection";
 import { installBackendConnection, installWindowShell } from "../../../nsh-ui/src/bridge";
 import { createIdleConnection } from "../../../nsh-ui/src/controller/controllerStore";
 import { createJsonWireConnection } from "../../../nsh-ui/src/jsonWireConnection";
-import { createMobileShell } from "./mobileShell";
+import { createMobileShell, discardDesktopSelection, pickDesktopSelection, shareDesktopSelection } from "./mobileShell";
 import {
   ControllerError,
   installControllerPort,
@@ -29,6 +29,8 @@ import {
   type ControllerDevice,
   type ControllerErrorCode,
   type ControllerPort,
+  type ControllerDesktopFiles,
+  type DesktopFileStatus,
 } from "../../../nsh-ui/src/controller/controllerPort";
 
 const PORT_CODES: readonly ControllerErrorCode[] = [
@@ -126,10 +128,25 @@ interface NativeEntryRanking {
   entryCandidates(): Promise<string>;
 }
 
+interface NativeOpeningDevices {
+  openingDevices(): Promise<string>;
+}
+
+export function readOpeningDevices(value: unknown): { devices: ControllerDevice[]; entryCandidates: string[] } {
+  const snapshot = record(value);
+  if (!Array.isArray(snapshot.devices) || !Array.isArray(snapshot.entryCandidates)) {
+    throw new ControllerError("unavailable", "The native controller returned an invalid device list.");
+  }
+  return { devices: readDevices(snapshot.devices), entryCandidates: readEntryCandidates(snapshot) };
+}
+
 /** The module's loopback TCP tunnel for Remote Desktop streaming over OpenBitFun Link. */
 interface NativeTcpTunnel {
-  openTcpTunnel(targetDeviceId: string, remotePort: number): Promise<string>;
+  openTcpTunnel(targetDeviceId: string, remotePort: number, fileSessionId?: string): Promise<string>;
   closeTcpTunnel(tunnelId: number): Promise<void>;
+  transferDesktopFile(tunnelId: number, operationJson: string): Promise<string>;
+  pickDesktopFile?(selection: string): Promise<string | null>;
+  stageDesktopSelection(selection: string, name: string, totalBytes: number, offset: number, bytes: Uint8Array | null): Promise<void>;
 }
 
 export function readTcpTunnel(value: unknown): { tunnelId: number; localPort: number } {
@@ -199,6 +216,23 @@ async function connect(deviceId: string, options?: ControllerConnectOptions): Pr
   };
 }
 
+const desktopFiles: ControllerDesktopFiles = {
+  pick: (id, kind, isCurrent) => {
+    const native = Controller as unknown as NativeTcpTunnel;
+    return pickDesktopSelection(id, kind,
+      (selection, name, total, offset, bytes) => native.stageDesktopSelection(selection, name, total, offset, bytes),
+      isCurrent, native.pickDesktopFile?.bind(native));
+  },
+  discard: discardDesktopSelection,
+  share: (id, name, title, isCurrent) => shareDesktopSelection(Share, id, name, title, isCurrent),
+  dispatch: (tunnelId, sessionId, selectionId, intent) => portCall(
+    () => (Controller as unknown as NativeTcpTunnel).transferDesktopFile(
+      tunnelId, JSON.stringify({ sessionId, selectionId, ...intent }),
+    ),
+    value => value as DesktopFileStatus,
+  ),
+};
+
 /** The phone app's controller port. */
 export const nativeController: ControllerPort = {
   kind: "native",
@@ -225,6 +259,9 @@ export const nativeController: ControllerPort = {
     }
   },
   listDevices: () => portCall(() => Controller.listDevices(), readDevices),
+  ...(typeof (Controller as { openingDevices?: unknown }).openingDevices === "function"
+    ? { openingDevices: () => portCall(() => (Controller as unknown as NativeOpeningDevices).openingDevices(), readOpeningDevices) }
+    : {}),
   connect,
   // The module ranks the account's runtime hosts (`rank_entry_candidates`); an
   // older module has no ranking and the app connects to one device as before.
@@ -234,9 +271,14 @@ export const nativeController: ControllerPort = {
   ...(typeof (Controller as { openTcpTunnel?: unknown }).openTcpTunnel === "function"
     ? {
         remoteDesktopTunnel: {
-          open: (targetDeviceId: string, remotePort: number) =>
+          files: typeof (Controller as { transferDesktopFile?: unknown }).transferDesktopFile === "function" &&
+            typeof (Controller as { stageDesktopSelection?: unknown }).stageDesktopSelection === "function"
+            ? desktopFiles : undefined,
+          open: (targetDeviceId: string, remotePort: number, fileSessionId?: string) =>
             portCall(
-              () => (Controller as unknown as NativeTcpTunnel).openTcpTunnel(targetDeviceId, remotePort),
+              () => fileSessionId
+                ? (Controller as unknown as NativeTcpTunnel).openTcpTunnel(targetDeviceId, remotePort, fileSessionId)
+                : (Controller as unknown as NativeTcpTunnel).openTcpTunnel(targetDeviceId, remotePort),
               readTcpTunnel,
             ),
           close: async (tunnelId: number) => {

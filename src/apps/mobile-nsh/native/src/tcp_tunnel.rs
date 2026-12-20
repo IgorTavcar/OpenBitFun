@@ -1,40 +1,28 @@
 //! Thin pure-Rust loopback TCP -> OpenBitFun Link virtual TCP tunnel for mobile
 //! Remote Desktop controllers (shared across iOS, Android, and HarmonyOS).
 //!
-//! Holds no product rules: validates the target port stays strictly inside Link's
-//! Sunshine/Remote-Desktop port range (`47984..=48175`), binds `127.0.0.1:0`, and
-//! pipes accepted loopback connections transparently over `Link::connect`.
+//! The services crate owns target validation, Link retries and cancellation.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use openbitfun_link::session::Link;
-use openbitfun_link::{MESH_SUNSHINE_PORT_FIRST, MESH_SUNSHINE_PORT_LAST};
-use tokio::net::TcpListener;
+use openbitfun_remote_desktop::sandbox_transfer::SandboxTransfer;
+use openbitfun_remote_desktop::viewer_tunnel::ViewerTunnel;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct ActiveTunnel {
-    shutdown_tx: watch::Sender<bool>,
-    accept_task: JoinHandle<()>,
-}
-
-impl ActiveTunnel {
-    fn close(self) {
-        let _ = self.shutdown_tx.send(true);
-        self.accept_task.abort();
-    }
+    target: String,
+    files: Option<SandboxTransfer>,
+    _viewer: ViewerTunnel,
 }
 
 /// Manages active loopback -> Link TCP tunnels for the mobile controller.
 pub(crate) struct TcpTunnelRegistry {
     tunnels: Mutex<HashMap<u32, ActiveTunnel>>,
     next_id: AtomicU32,
+    account: watch::Sender<()>,
 }
 
 impl Default for TcpTunnelRegistry {
@@ -42,11 +30,18 @@ impl Default for TcpTunnelRegistry {
         Self {
             tunnels: Mutex::new(HashMap::new()),
             next_id: AtomicU32::new(1),
+            account: watch::channel(()).0,
         }
     }
 }
 
 impl TcpTunnelRegistry {
+    /// Capture before checking account credentials. Signing out or switching
+    /// accounts invalidates pending opens and file calls, including redials.
+    pub(crate) fn account(&self) -> watch::Receiver<()> {
+        self.account.subscribe()
+    }
+
     /// Opens a loopback TCP listener on `127.0.0.1:0` forwarding to `(target_device_id, remote_port)`
     /// over OpenBitFun Link. Returns `(tunnel_id, local_port)`.
     pub(crate) async fn open(
@@ -54,76 +49,45 @@ impl TcpTunnelRegistry {
         link: Arc<Link>,
         target_device_id: String,
         remote_port: u16,
+        file_session_id: Option<String>,
+        account: watch::Receiver<()>,
     ) -> Result<(u32, u16), String> {
-        validate_tunnel_target(&target_device_id, remote_port)?;
-
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .map_err(|e| format!("unavailable: failed to bind local tunnel port: {e}"))?;
-        let local_port = listener
-            .local_addr()
-            .map_err(|e| format!("unavailable: failed to read local tunnel port: {e}"))?
-            .port();
-
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let accept_task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                    accepted = listener.accept() => {
-                        match accepted {
-                            Ok((mut local, _)) => {
-                                let _ = local.set_nodelay(true);
-                                let link_c = Arc::clone(&link);
-                                let target_c = target_device_id.clone();
-                                let mut conn_shutdown = shutdown_rx.clone();
-                                tokio::spawn(async move {
-                                    let remote = tokio::select! {
-                                        _ = conn_shutdown.changed() => return,
-                                        res = link_c.connect(&target_c, remote_port, CONNECT_TIMEOUT) => res,
-                                    };
-                                    match remote {
-                                        Ok(mut stream) => {
-                                            tokio::select! {
-                                                _ = conn_shutdown.changed() => {}
-                                                _ = tokio::io::copy_bidirectional(&mut local, &mut stream) => {}
-                                            }
-                                        }
-                                        Err(err) => {
-                                            log::debug!(
-                                                "Mobile remote-desktop Link TCP connect {target_c}:{remote_port} failed: {err}"
-                                            );
-                                        }
-                                    }
-                                });
-                            }
-                            Err(err) => {
-                                log::debug!("Mobile remote-desktop local TCP accept ended: {err}");
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        let target = target_device_id;
+        let files = file_session_id
+            .map(|session| SandboxTransfer::new(target.clone(), session))
+            .transpose()?;
+        let viewer = ViewerTunnel::open(link, target.clone(), remote_port).await?;
+        let local_port = viewer.port();
 
         let tunnel_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut guard = self
             .tunnels
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if account.has_changed().unwrap_or(true) {
+            return Err("session_closed".into());
+        }
         guard.insert(
             tunnel_id,
             ActiveTunnel {
-                shutdown_tx,
-                accept_task,
+                target,
+                files,
+                _viewer: viewer,
             },
         );
         Ok((tunnel_id, local_port))
+    }
+
+    /// Retain the original device binding and drop the transfer with its tunnel.
+    pub(crate) fn with_files<T>(
+        &self,
+        tunnel_id: u32,
+        f: impl FnOnce(&str, &mut SandboxTransfer, watch::Receiver<()>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut active = self.tunnels.lock().map_err(|_| "transfer_unavailable")?;
+        let tunnel = active.get_mut(&tunnel_id).ok_or("transfer_unknown")?;
+        let files = tunnel.files.as_mut().ok_or("transfer_unavailable")?;
+        f(&tunnel.target, files, self.account())
     }
 
     pub(crate) fn close(&self, tunnel_id: u32) {
@@ -132,38 +96,19 @@ impl TcpTunnelRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&tunnel_id);
-        if let Some(tunnel) = removed {
-            tunnel.close();
-        }
+        drop(removed);
     }
 
     pub(crate) fn close_all(&self) {
-        let drained: Vec<ActiveTunnel> = self
+        let mut active = self
             .tunnels
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drain()
-            .map(|(_, t)| t)
-            .collect();
-        for tunnel in drained {
-            tunnel.close();
-        }
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.account.send_replace(());
+        let drained = std::mem::take(&mut *active);
+        drop(active);
+        drop(drained);
     }
-}
-
-pub(crate) fn validate_tunnel_target(
-    target_device_id: &str,
-    remote_port: u16,
-) -> Result<(), String> {
-    if !openbitfun_link::handshake::valid_device_id(target_device_id) {
-        return Err("unsupported: invalid target device id for remote desktop tunnel".to_string());
-    }
-    if !(MESH_SUNSHINE_PORT_FIRST..=MESH_SUNSHINE_PORT_LAST).contains(&remote_port) {
-        return Err(format!(
-            "unsupported: remote desktop tunnel port {remote_port} is outside allowed range {MESH_SUNSHINE_PORT_FIRST}..={MESH_SUNSHINE_PORT_LAST}"
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -171,13 +116,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn account_change_invalidates_pending_tunnels_and_file_calls() {
+        let registry = TcpTunnelRegistry::default();
+        let opening = registry.account();
+        let transfer = opening.clone();
+        // A viewer close can still send its final Release under this account.
+        registry.close(1);
+        assert!(!transfer.has_changed().unwrap());
+        registry.close_all();
+        assert!(opening.has_changed().unwrap());
+        assert!(transfer.has_changed().unwrap());
+        assert!(!registry.account().has_changed().unwrap());
+    }
+
+    #[test]
     fn rejects_ports_outside_remote_desktop_range() {
         let valid_id = "0123456789abcdef0123456789abcdef";
-        assert!(validate_tunnel_target(valid_id, 47991).is_ok());
-        assert!(validate_tunnel_target(valid_id, 48031).is_ok());
-        assert!(validate_tunnel_target(valid_id, 22).is_err());
-        assert!(validate_tunnel_target(valid_id, 80).is_err());
-        assert!(validate_tunnel_target(valid_id, 50000).is_err());
-        assert!(validate_tunnel_target("bad id!", 47991).is_err());
+        assert!(ViewerTunnel::validate_target(valid_id, 47991).is_ok());
+        assert!(ViewerTunnel::validate_target(valid_id, 48031).is_ok());
+        assert!(ViewerTunnel::validate_target(valid_id, 48011).is_ok());
+        assert!(ViewerTunnel::validate_target(valid_id, 48171).is_ok());
+        assert!(ViewerTunnel::validate_target(valid_id, 48012).is_err());
+        assert!(ViewerTunnel::validate_target(valid_id, 47990).is_err());
+        assert!(ViewerTunnel::validate_target(valid_id, 22).is_err());
+        assert!(ViewerTunnel::validate_target(valid_id, 80).is_err());
+        assert!(ViewerTunnel::validate_target(valid_id, 50000).is_err());
+        assert!(ViewerTunnel::validate_target("bad id!", 47991).is_err());
     }
 }

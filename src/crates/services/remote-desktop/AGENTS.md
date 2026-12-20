@@ -6,10 +6,13 @@ Layer: **Services** (`src/crates/services/remote-desktop`).
 
 ## Ownership
 
-- **Sidecar binary discovery (`binaries`)**: Locates on-demand GPL-3.0 sidecar binaries (`sunshine` host and `moonlight-web` viewer, built via fork GitHub Releases and provisioned by `scripts/ci/install-remote-desktop.mjs`), keeping OpenBitFun itself MIT-licensed with zero static GPL linkage.
-- **Port-slot & EasyTier tunnel (`ports`, `tunnel`)**: Transparent 1:1 Tokio TCP & UDP forwarding between `127.0.0.1` and `openbitfun-link` virtual ports (`47984..=48175`), carrying Sunshine/Moonlight's native encrypted GameStream TCP (HTTPS/HTTP/RTSP) and UDP (Video+FEC / ENet Control / Opus Audio) traffic without re-implementing codecs or capture.
-- **Controlled host orchestration (`sunshine_host`, feature `host`)**: Spawns an isolated managed `sunshine` process (`origin_web_ui_allowed = pc`, `upnp = disabled`), enforces `device::remote_control_allowed()`, handles OBP-authenticated zero-PIN auto-pairing (`GET/POST https://127.0.0.1:<base+1>/api/pin`), and tears down Sunshine + tunnels immediately when control is disabled or sessions close.
-- **Viewer orchestration (`moonlight_viewer`, feature `viewer`)**: Spawns a managed `moonlight-web` (`web-server`) process bound strictly to `127.0.0.1`, auto-logs in, auto-pairs over OBP `fleet_call`, resolves the `"Desktop"` app, and returns a single `/api/session-login?...` URL for the standalone NSH `<WebView>` window.
+- **Negotiation and host lifetime** (`sunshine_host`, feature `host`). Authorize the active user session, negotiate Glass over Link from both peers' capabilities, supervise capture and close all resources on lock, revocation or disconnect. A read-only request must never downgrade to interactive control.
+- **Media process** (`stream_host`, sibling crate `remote-desktop-stream`). The parent controls launch, permission checks, stdin bootstrap, event parsing and teardown. The feature `media` on the helper owns capture, encoding, playback feedback, audio and input. Keep its private protocol versioned. The host build must work without linking native codecs.
+- **Controller** (`stream_viewer`, `viewer_tunnel`, feature `viewer`). Bind a local endpoint to a specific target and authenticated Link session. Keep the bearer in the fragment and initial socket handshake. Never log the URL. Treat viewer-local operations as controller-only, even during fleet failover.
+- **Data** (`clipboard_channel`, `transfer*`). Recheck the session on both directions. Keep clipboard write receipts associated with their connection, explicit file transfers scoped to approved roots, and transfer retries safe after a lost acknowledgement. The media process has no access to these command handlers.
+- **Compatibility** (`binaries`, `ports`, `tunnel`, `moonlight_viewer`). Preserve old 2.0 Sunshine and Moonlight-Web paths and virtual port assignments. Pair only through authenticated OBP. Keep admin endpoints off Link. Do not reuse or overwrite old pairing state.
+- **Unlock** (`unlock`, `system_service`). Local opt-in only. Keep credentials out of transport, logs and media. Validate the active OS session again after unlock. No privileged helper may launch a client-supplied process.
+
 
 ## Boundaries
 
@@ -20,4 +23,7 @@ Layer: **Services** (`src/crates/services/remote-desktop`).
 
 ```bash
 cargo test -p openbitfun-remote-desktop --features host,viewer --lib
+cargo test -p openbitfun-rd-stream --features media
+cargo test --manifest-path third_party/glass/Cargo.toml --lib
+node --test third_party/glass/tests/viewer-*.test.mjs
 ```

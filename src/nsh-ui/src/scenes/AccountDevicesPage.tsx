@@ -8,8 +8,11 @@
 // E2E peer migration, and live/offline unbind actions. Older 2.0 hosts fall
 // back cleanly to local status.
 
-import { cleanup, computed, platform, signal, Text, View } from "nsh";
-import { controllerPort } from "../controller/controllerPort";
+import { cleanup, computed, effect, platform, signal, Text, untracked, View } from "nsh";
+import {
+  backendConnection, invokeLocalDesktopSetup, localDesktopSettingsAvailable,
+  type DesktopSetupAction, type DesktopSetupStatus,
+} from "../bridge";
 import { formatCount } from "../format";
 import {
   connectorBusy,
@@ -1083,29 +1086,125 @@ function AllowControlRow() {
   );
 }
 
+/** The process that captures the screen owns its permissions. Visiting the
+ * page only checks them. Each OS prompt requires its own button press. */
+function DesktopAccessRow() {
+  const source = computed(() => localDesktopSettingsAvailable() && connectorStatus()?.remoteControlAllowed === true
+    ? backendConnection() : null);
+  const visible = () => source() !== null;
+  const status = signal<DesktopSetupStatus | null>(null);
+  const error = signal<string | null>(null);
+  const pending = signal(false);
+  let revision = 0;
+  async function run(action: DesktopSetupAction) {
+    if (!visible() || pending()) return;
+    const connection = backendConnection();
+    const ticket = ++revision;
+    const current = () => ticket === revision && visible() && connection === backendConnection();
+    pending.set(true);
+    error.set(null);
+    try {
+      const next = await invokeLocalDesktopSetup(connection, action);
+      if (current()) status.set(next);
+    } catch (cause) {
+      if (current()) {
+        status.set(null);
+        error.set(formatRemoteDesktopError(cause));
+      }
+    } finally {
+      if (current()) pending.set(false);
+    }
+  }
+  effect(() => {
+    const enabled = visible();
+    revision++;
+    status.set(null);
+    error.set(null);
+    pending.set(false);
+    if (enabled) untracked(() => void run("check"));
+  });
+  cleanup(() => { revision++; });
+  const description = () => {
+    switch (status()) {
+      case "ready": return tr("devices.screenAccessReady");
+      case "needs_screen": return tr("devices.screenAccessRecording");
+      case "needs_input": return tr("devices.screenAccessInput");
+      case "portal_consent": return tr("devices.screenAccessPortal");
+      default: return error() ?? tr("common.loading");
+    }
+  };
+  return (
+    <If when={visible()}>
+      <ConfigRow label={tr("devices.screenAccess")} description={description()} topDivider divider={false}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+          <If when={status() === "needs_screen"}>
+            <Button testID="remote-setup-recording" label={tr("devices.screenAccessAskRecording")}
+              variant="secondary" size="sm" disabled={pending()} onPress={() => void run("request_screen")} />
+          </If>
+          <If when={status() === "needs_input"}>
+            <Button testID="remote-setup-input" label={tr("devices.screenAccessAskInput")}
+              variant="secondary" size="sm" disabled={pending()} onPress={() => void run("request_input")} />
+          </If>
+          <Button testID="remote-setup-check" label={tr("devices.screenAccessCheck")}
+            variant="ghost" size="sm" loading={pending()} disabled={pending()} onPress={() => void run("check")} />
+        </View>
+      </ConfigRow>
+    </If>
+  );
+}
+
 /**
  * Local-only "Allow unlocking this device" sub-option directly under "Allow other devices to
  * control this device". Defaults to OFF; turning it ON opens a single direct password dialog
  * stating clearly that the password is stored strictly encrypted on this device only.
  */
 function AllowUnlockRow() {
-  if (!controllerPort()) {
-    void loadRemoteDesktopUnlockStatus();
-  }
   const modalOpen = signal(false);
   const updatingPassword = signal(false);
   const passwordDraft = signal("");
   const showPassword = signal(false);
   const modalError = signal<string | null>(null);
 
+  // A replacement connection cannot inherit an open credential dialog.
+  effect(() => {
+    const local = localDesktopSettingsAvailable();
+    modalOpen.set(false);
+    passwordDraft.set("");
+    showPassword.set(false);
+    modalError.set(null);
+    if (local) untracked(() => void loadRemoteDesktopUnlockStatus());
+  });
+  cleanup(() => passwordDraft.set(""));
+  const statusUnavailable = () => remoteDesktopUnlockLoaded() && remoteDesktopUnlockStatus() === null;
   const remoteControlEnabled = () => connectorStatus()?.remoteControlAllowed === true;
   const unlockEnabled = () => remoteDesktopUnlockStatus()?.enabled === true;
   const hostPlatform = () => remoteDesktopUnlockStatus()?.platform || platform.os;
   const helperReady = () => remoteDesktopUnlockStatus()?.helperReady === true;
-  const needsServiceInstall = () =>
+  const setupReason = () => remoteDesktopUnlockStatus()?.setupReason;
+  const needsSetup = () =>
     remoteDesktopUnlockLoaded() && unlockEnabled() && remoteControlEnabled() && !helperReady();
+  const needsServiceInstall = () => needsSetup() && (
+    setupReason() === "unlock_macos_service_required" || setupReason() === "unlock_windows_setup_required" ||
+    (!setupReason() && (hostPlatform() === "macos" || hostPlatform() === "windows"))
+  );
+  const hasSavedLogin = () => !unlockEnabled() && (
+    remoteDesktopUnlockStatus()?.hasPassword || setupReason() === "unlock_credential_unreadable" ||
+    setupReason() === "unlock_invalid_username"
+  );
+  const description = () => {
+    if (!remoteDesktopUnlockLoaded()) return tr("common.loading");
+    if (statusUnavailable()) return tr("devices.remoteUnlockStatusUnavailable");
+    if (remoteDesktopUnlockStatus()?.supported === false) return tr("remoteDesktop.error.unlockUnsupported");
+    if (hasSavedLogin()) return formatRemoteDesktopError(setupReason() ?? "unlock_reconfirmation_required");
+    if (needsSetup()) {
+      const reason = setupReason();
+      return reason ? formatRemoteDesktopError(reason) : tr("devices.remoteUnlockServiceMissingHint");
+    }
+    return tr("devices.remoteUnlockAllowedHint");
+  };
 
   const openModal = (isUpdate: boolean) => {
+    if (!localDesktopSettingsAvailable() || !remoteControlEnabled() || !remoteDesktopUnlockStatus()?.supported) return;
     updatingPassword.set(isUpdate);
     passwordDraft.set("");
     showPassword.set(false);
@@ -1116,22 +1215,29 @@ function AllowUnlockRow() {
   const closeModal = () => {
     if (remoteDesktopUnlockSaving()) return;
     modalOpen.set(false);
+    showPassword.set(false);
     passwordDraft.set("");
     modalError.set(null);
   };
 
   const submitUnlock = async () => {
+    if (remoteDesktopUnlockSaving() || !remoteControlEnabled()) return;
     const pw = passwordDraft();
     if (!pw) {
       modalError.set(tr("remoteDesktop.error.unlockPasswordRequired"));
       return;
     }
     modalError.set(null);
+    showPassword.set(false);
+    passwordDraft.set("");
     try {
-      await saveRemoteDesktopUnlock({ enabled: true, password: pw });
+      const status = await saveRemoteDesktopUnlock({ enabled: true, password: pw });
       modalOpen.set(false);
-      passwordDraft.set("");
-      pushToast(tr("devices.remoteUnlockEnabledToast"), "success");
+      if (status.helperReady && status.enabled) {
+        pushToast(tr("devices.remoteUnlockEnabledToast"), "success");
+      } else {
+        pushToast(description(), "info");
+      }
     } catch (error) {
       modalError.set(formatRemoteDesktopError(error));
     }
@@ -1153,10 +1259,15 @@ function AllowUnlockRow() {
   };
 
   const handleInstallService = () => {
+    if (!needsServiceInstall() || !localDesktopSettingsAvailable()) return;
     void (async () => {
       try {
-        await saveRemoteDesktopUnlock({ enabled: true });
-        pushToast(tr("devices.remoteUnlockServiceInstalledToast"), "success");
+        const status = await saveRemoteDesktopUnlock({ enabled: true });
+        if (status.helperReady && status.enabled) {
+          pushToast(tr("devices.remoteUnlockServiceInstalledToast"), "success");
+        } else {
+          pushToast(description(), "info");
+        }
       } catch (error) {
         pushToast(formatRemoteDesktopError(error), "error");
       }
@@ -1165,24 +1276,43 @@ function AllowUnlockRow() {
 
   const setupHint = () => {
     if (helperReady()) return "";
+    if (setupReason() === "unlock_macos_accessibility_required" || hostPlatform() === "linux") {
+      return setupReason() ? formatRemoteDesktopError(setupReason()) : "";
+    }
     if (hostPlatform() === "macos") return tr("devices.remoteUnlockMacosSetupHint");
     if (hostPlatform() === "windows") return tr("devices.remoteUnlockWindowsSetupHint");
     return "";
   };
 
   return (
-    <If when={!controllerPort() && connectorStatus()?.remoteControlAllowed !== undefined}>
+    <If when={localDesktopSettingsAvailable() && connectorStatus()?.remoteControlAllowed !== undefined}>
       <ConfigRow
         label={tr("devices.remoteUnlockAllowed")}
-        description={
-          needsServiceInstall()
-            ? tr("devices.remoteUnlockServiceMissingHint")
-            : tr("devices.remoteUnlockAllowedHint")
-        }
+        description={description()}
         topDivider
         divider={false}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+          <If when={hasSavedLogin()}>
+            <Button
+              testID="remote-unlock-clear-login"
+              label={tr("devices.remoteUnlockClearPassword")}
+              variant="ghost"
+              size="sm"
+              disabled={remoteDesktopUnlockSaving()}
+              onPress={() => handleToggle(false)}
+            />
+          </If>
+          <If when={statusUnavailable() || (needsSetup() && !needsServiceInstall())}>
+            <Button
+              testID="remote-unlock-refresh"
+              label={tr("common.refresh")}
+              variant="secondary"
+              size="sm"
+              disabled={remoteDesktopUnlockSaving()}
+              onPress={() => void loadRemoteDesktopUnlockStatus()}
+            />
+          </If>
           <If when={needsServiceInstall()}>
             <Button
               testID="remote-unlock-install-service"
@@ -1204,12 +1334,14 @@ function AllowUnlockRow() {
               onPress={() => openModal(true)}
             />
           </If>
-          <ToggleSwitch
-            value={unlockEnabled()}
-            disabled={!remoteControlEnabled() || remoteDesktopUnlockSaving()}
-            accessibilityLabel="remote-unlock-allowed"
-            onChange={handleToggle}
-          />
+          <If when={remoteDesktopUnlockLoaded() && remoteDesktopUnlockStatus() !== null}>
+            <ToggleSwitch
+              value={unlockEnabled()}
+              disabled={(!unlockEnabled() && (!remoteControlEnabled() || !remoteDesktopUnlockStatus()?.supported)) || remoteDesktopUnlockSaving()}
+              accessibilityLabel="remote-unlock-allowed"
+              onChange={handleToggle}
+            />
+          </If>
         </View>
       </ConfigRow>
 
@@ -1228,7 +1360,7 @@ function AllowUnlockRow() {
               size="sm"
               accessibilityLabel="remote-unlock-submit"
               loading={remoteDesktopUnlockSaving()}
-              disabled={remoteDesktopUnlockSaving() || !passwordDraft()}
+              disabled={remoteDesktopUnlockSaving() || !remoteControlEnabled() || !passwordDraft()}
               onPress={() => void submitUnlock()}
             />
           </View>
@@ -1378,6 +1510,7 @@ function AccountDevicesSection() {
       <ConfigSection title={tr("settings.devicesPage.access")} accessibilityLabel="account-this-device-group" flush notice={<PageError owner="device" />}>
         <AllowControlRow />
         <AllowUnlockRow />
+        <DesktopAccessRow />
         <ConfigRow
           label={tr("settings.devicesPage.phone")}
           accessibilityLabel="account-open-on-phone"

@@ -28,6 +28,7 @@ path = "src/lib.rs"
 nsh-core = { version = "=0.10.1", default-features = false }
 # OpenBitFun Link (the EasyTier fork), joined as a controller node.
 openbitfun-link = { path = "../../../crates/services/link" }
+openbitfun-remote-desktop = { path = "../../../crates/services/remote-desktop", features = ["sandbox-viewer"] }
 # The OBP client (handshake, `hello`/`call`/`ack`, events), shared with the
 # desktop's Peer Device Mode: one copy of the wire.
 openbitfun-obp = { path = "../../../crates/adapters/obp", features = ["client"] }

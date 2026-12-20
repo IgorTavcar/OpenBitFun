@@ -25,7 +25,7 @@ use super::protocol::{
     HELLO_REQUIRED, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND,
     OBP_PROTOCOL_VERSION, PARSE_ERROR, PROTOCOL_MISMATCH, SERVER_CAPABILITIES,
 };
-use super::scope::{check_cloud_agent_call, check_command_rpc, event_visible, Scope};
+use super::scope::{check_cloud_agent_call, check_wire_command_rpc, event_visible, Scope};
 use super::ObpBackend;
 use crate::events::{BackendEvent, EventHub, EVENTS_DROPPED_EVENT};
 
@@ -136,6 +136,8 @@ pub(crate) fn mesh_capabilities(backend: &dyn ObpBackend) -> Vec<&'static str> {
 pub(crate) struct ConnectionContext {
     pub backend: Arc<dyn ObpBackend>,
     pub scope: Scope,
+    /// True only for a direct connection to the local web listener.
+    pub direct_loopback: bool,
     pub instance_id: String,
     pub registry_digest: String,
     pub limits: ConnectionLimits,
@@ -1035,7 +1037,12 @@ async fn handle_message(
             }
             let backend = Arc::clone(&context.backend);
             let host_verb = |command: &str| backend.is_account_device_host_verb(command);
-            if let Err(error) = check_command_rpc(&context.scope, &params.command, &host_verb) {
+            if let Err(error) = check_wire_command_rpc(
+                &context.scope,
+                &params.command,
+                &host_verb,
+                context.direct_loopback,
+            ) {
                 log::info!(
                     "OBP call refused for scope: scope={}, command={}",
                     context.scope.wire_name(),
