@@ -256,9 +256,9 @@ pub(crate) fn video_packet(frame: &EncodedFrame, id: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(VIDEO_HEADER_LEN + frame.data.len());
     out.resize(VIDEO_HEADER_LEN, 0);
     VideoHeader {
-        flags: u8::from(frame.keyframe) * FLAG_KEYFRAME
-            | u8::from(frame.hevc) * FLAG_HEVC
-            | u8::from(frame.refresh) * FLAG_REFRESH,
+        flags: (u8::from(frame.keyframe) * FLAG_KEYFRAME)
+            | (u8::from(frame.hevc) * FLAG_HEVC)
+            | (u8::from(frame.refresh) * FLAG_REFRESH),
         stream: 0,
         frag_idx: 0,
         frag_count: 1,
@@ -297,7 +297,7 @@ pub(crate) async fn raster_packet(
             bounds,
         )?;
         let mut rgb = Vec::with_capacity(frame.width * frame.height * 3);
-        for px in frame.bgra.chunks_exact(4) {
+        for px in frame.bgra.as_chunks::<4>().0 {
             rgb.extend_from_slice(&[px[2], px[1], px[0]]);
         }
         let mut out = vec![0; VIDEO_HEADER_LEN];
@@ -312,8 +312,8 @@ pub(crate) async fn raster_packet(
         } else {
             let quality = match kbps {
                 ..=800 => 49,
-                ..=1800 => 62,
-                ..=4000 => 70,
+                801..=1800 => 62,
+                1801..=4000 => 70,
                 _ => 77,
             };
             JpegEncoder::new_with_quality(&mut out, quality)

@@ -65,17 +65,18 @@ pub(crate) struct TouchFrame {
 impl TouchFrame {
     fn decode(packet: &[u8]) -> Option<Self> {
         let (&flags, bytes) = packet.split_first()?;
-        if bytes.len() > 50
-            || bytes.len() % 5 != 0
+        let (points, remainder) = bytes.as_chunks::<5>();
+        if points.len() > 10
+            || !remainder.is_empty()
             || flags > 1
             || (flags == 1 && !bytes.is_empty())
         {
             return None;
         }
         let mut used = 0u16;
-        let mut contacts = Vec::with_capacity(bytes.len() / 5);
+        let mut contacts = Vec::with_capacity(points.len());
         let unit = |a, b| f32::from(u16::from_le_bytes([a, b])) / 65535.0;
-        for point in bytes.chunks_exact(5) {
+        for point in points {
             let id = point[0];
             if !(1..=10).contains(&id) || used & (1 << id) != 0 {
                 return None;
@@ -486,16 +487,14 @@ fn drive(
 
 fn decode(packet: &[u8]) -> Option<Vec<Record>> {
     use InputEvent::*;
-    if packet.is_empty()
-        || packet.len() > INPUT_EVENT_LEN * 512
-        || packet.len() % INPUT_EVENT_LEN != 0
-    {
+    let (events, remainder) = packet.as_chunks::<INPUT_EVENT_LEN>();
+    if events.is_empty() || events.len() > 512 || !remainder.is_empty() {
         return None;
     }
-    packet
-        .chunks_exact(INPUT_EVENT_LEN)
+    events
+        .iter()
         .map(|bytes| {
-            let ev = InputEvent::read(bytes.try_into().ok()?)?;
+            let ev = InputEvent::read(bytes)?;
             let valid = match ev {
                 MouseMove { x, y, stream } => {
                     stream == 0 && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)
