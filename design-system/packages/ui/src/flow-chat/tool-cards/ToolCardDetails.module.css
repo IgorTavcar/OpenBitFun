@@ -138,10 +138,6 @@
     padding-block: var(--openbitfun-space-2) 0;
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .disclosureIndicator { transition: none; }
-  }
-
   @container tool-card-fields (max-width: 22rem) {
     .field {
       grid-template-columns: minmax(0, 1fr);

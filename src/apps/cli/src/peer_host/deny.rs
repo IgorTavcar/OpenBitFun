@@ -9,8 +9,7 @@
 //! See `docs/architecture/remote-surface-contract.md`.
 
 use openbitfun_product_domains::remote_surface::{
-    peer_host_verdict, peer_stance, retired_reason, PeerHostKind, PeerHostVerdict, PeerRefusal,
-    PeerStance,
+    peer_host_verdict, peer_stance, PeerHostKind, PeerHostVerdict, PeerRefusal, PeerStance,
 };
 
 /// Whether this host must refuse the command on a controller's behalf
@@ -20,11 +19,6 @@ pub(crate) fn is_local_only_command(command: &str) -> bool {
         peer_stance(command),
         Some(PeerStance::ControllerLocal | PeerStance::OperatorOnly)
     )
-}
-
-/// Commands kept as protocol tombstones after their runtime owner was removed.
-pub(crate) fn is_retired_command(command: &str) -> bool {
-    retired_reason(command).is_some()
 }
 
 /// Whether the registry declares the command unsupported on a CLI peer host
@@ -38,18 +32,13 @@ pub(crate) fn is_cli_unsupported_command(command: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_cli_unsupported_command, is_local_only_command, is_retired_command};
-
-    #[test]
-    fn retired_lsp_commands_are_matched_without_overmatching_external_names() {
-        assert!(is_retired_command("lsp_open_workspace"));
-        assert!(!is_retired_command("custom_lsp_wrapper"));
-    }
+    use super::{is_cli_unsupported_command, is_local_only_command};
 
     #[test]
     fn session_content_search_executes_on_the_peer_host() {
         assert!(!is_cli_unsupported_command("search_session_content"));
-        assert!(is_cli_unsupported_command("search_files"));
+        assert!(!is_cli_unsupported_command("search_files"));
+        assert!(is_cli_unsupported_command("create_miniapp"));
     }
 
     #[test]
@@ -57,10 +46,6 @@ mod tests {
         for command in [
             "dispatch_list_targets",
             "dispatch_probe_target",
-            "dispatch_install_cli_start",
-            "dispatch_install_cli_poll",
-            "dispatch_install_cli_cancel",
-            "dispatch_provision_target",
             "dispatch_sync_model_config",
             "dispatch_submit",
             "dispatch_status",
@@ -83,15 +68,6 @@ mod tests {
     #[test]
     fn speech_capture_stays_on_the_controller_device() {
         for command in [
-            "speech_list_models",
-            "speech_download_model",
-            "speech_cancel_model_download",
-            "speech_delete_model",
-            "speech_verify_model",
-            "speech_start_input_session",
-            "speech_append_audio_chunk",
-            "speech_finish_input_session",
-            "speech_cancel_input_session",
             "speech_start_realtime_session",
             "speech_append_realtime_audio",
             "speech_commit_realtime_audio",
@@ -111,14 +87,6 @@ mod tests {
         assert!(is_local_only_command(
             "browser_webview_set_agent_target_state"
         ));
-    }
-
-    #[test]
-    fn frontend_update_decisions_stay_on_the_controller_device() {
-        assert!(is_local_only_command("frontend_update_candidate_ready"));
-        assert!(is_local_only_command("get_frontend_update_status"));
-        assert!(is_local_only_command("confirm_frontend_update"));
-        assert!(is_local_only_command("rollback_frontend_update"));
     }
 
     #[test]
@@ -143,13 +111,15 @@ mod tests {
         assert!(!is_local_only_command("git_get_repository_trust"));
     }
 
-    /// GitHub identity belongs to the controller across all three surfaces.
+    /// The account identity belongs to the controller across all three surfaces.
     #[test]
-    fn github_identity_stays_on_the_controller_device() {
+    fn account_identity_stays_on_the_controller_device() {
         for command in [
+            "account_email_start",
+            "account_email_verify",
+            "account_identity",
             "account_github_start",
             "account_github_poll",
-            "account_github_info",
             "account_logout",
         ] {
             assert!(is_local_only_command(command), "{command}");
@@ -164,7 +134,7 @@ mod tests {
         for command in [
             "browser_control_launch",
             "computer_use_get_status",
-            "computer_use_request_permissions",
+            "computer_use_request_permission",
         ] {
             assert!(!is_local_only_command(command), "{command}");
             assert!(is_cli_unsupported_command(command), "{command}");

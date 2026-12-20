@@ -21,10 +21,10 @@ pub(crate) async fn dispatch(
             let session =
                 super::session::read_session_header_for_selector(state, request, &session_id)
                     .await?;
-            return serde_json::to_value(openbitfun_core::agentic::session::session_model_target(
-                session,
-            ))
-            .map_err(|error| error.to_string());
+            let target = openbitfun_core::agentic::session::read_session_model_target(session)
+                .await
+                .map_err(|error| error.to_string())?;
+            return serde_json::to_value(target).map_err(|error| error.to_string());
         }
         super::session::ensure_session_workspace_runtime_ownership(state, request).await?;
         if state

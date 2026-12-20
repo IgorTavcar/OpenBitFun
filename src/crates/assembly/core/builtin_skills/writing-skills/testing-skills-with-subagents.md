@@ -12,8 +12,6 @@ You run scenarios without the skill (RED - watch agent fail), write skill addres
 
 **CORE PRINCIPLE:** This skill applies the RED-GREEN-REFACTOR cycle to skill testing. It provides skill-specific test formats (pressure scenarios, rationalization tables).
 
-**Complete worked example:** See examples/CLAUDE_MD_TESTING.md for a full test campaign testing CLAUDE.md documentation variants.
-
 ## When to Use
 
 Test skills that:

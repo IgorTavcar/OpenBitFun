@@ -112,7 +112,7 @@
     50% { opacity: 1; transform: scaleY(1); }
   }
 
-  @media (prefers-reduced-motion: reduce), (forced-colors: active), print {
+  @media print {
     .glyph {
       transform: none !important;
       filter: none !important;

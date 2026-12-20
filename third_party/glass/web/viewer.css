@@ -1,0 +1,56 @@
+/* The video surface uses system colours and a transparent letterbox over the NSH canvas. */
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+* { box-sizing: border-box; -webkit-user-select: none; user-select: none; }
+html, body, #screens, #screen {
+  width: 100%; height: 100%; margin: 0; padding: 0; overscroll-behavior: none; overflow: hidden;
+}
+#screens { position: absolute; inset: 0; touch-action: none; transform-origin: top left; }
+#screen { display: block; object-fit: contain; touch-action: none; cursor: none; }
+#screen.local { cursor: default; }
+#key-sink { position: fixed; left: 0; top: 0; height: 1px; width: 1px; padding: 0; border: none;
+  outline: none; opacity: 0; font-size: 16px; pointer-events: none; -webkit-user-select: text; user-select: text; }
+#tp-cursor { color: CanvasText; position: fixed; left: -2px; top: -2px; transform-origin: 2px 2px; pointer-events: none; }
+#tp-cursor.down { color: Highlight; }
+#input-bar, #stats, #capture { position: fixed; }
+#input-bar {
+  left: max(8px, env(safe-area-inset-left)); right: max(8px, env(safe-area-inset-right));
+  bottom: max(8px, env(safe-area-inset-bottom), var(--keyboard-bottom, 0px));
+  display: flex; justify-content: flex-end; gap: 6px; pointer-events: none;
+}
+#keys, #mouse, #stats, #capture {
+  padding: 4px; border: 1px solid color-mix(in srgb, CanvasText 16%, transparent);
+  border-radius: 12px; background: color-mix(in srgb, Canvas 93%, transparent); color: CanvasText;
+}
+#keys, #mouse, #key-strip { display: flex; gap: 4px; pointer-events: auto; }
+#keys { min-width: 0; max-width: 100%; }
+#key-strip { overflow-x: auto; touch-action: pan-x; scrollbar-width: none; }
+#key-strip button { flex-shrink: 0; padding-inline: 5px; }
+#key-strip button[aria-pressed=true] {
+  position: sticky; z-index: 1; box-shadow: 0 0 0 2px Canvas;
+  min-width: var(--held-width, 42px); width: var(--held-width, 42px); padding-inline: 0;
+  background: CanvasText; color: Canvas; font-size: min(14px, calc(var(--held-width, 42px) / 2));
+}
+#key-strip::-webkit-scrollbar { display: none; }
+#key-page { min-width: 36px; font-size: 22px; }
+#mouse { flex-shrink: 0; }
+#keyboard-launcher {
+  position: absolute; bottom: 0; left: 0; pointer-events: auto;
+  width: 50px; height: 50px; border-radius: 12px; font-size: 22px;
+}
+/* Android's clipboard preview covers the lower-left corner after a remote copy. */
+#input-bar.android #keyboard-launcher { position: static; flex-shrink: 0; }
+/* Side by side at 320dp leaves just 13dp between the fixed keys and the mouse. */
+@media (max-width: 472px), (max-width: 540px) and (min-height: 330px) {
+  #input-bar { flex-direction: column-reverse; align-items: flex-end; }
+}
+button {
+  min-width: 42px; height: 40px; background: ButtonFace; color: ButtonText;
+  border: none; border-radius: 8px; font: 500 14px system-ui, sans-serif;
+  -webkit-tap-highlight-color: transparent; white-space: nowrap;
+}
+#mouse button { touch-action: none; }
+button:active, button[aria-pressed=true] { color: HighlightText; background: Highlight; }
+#capture { top: 12px; left: 50%; transform: translateX(-50%); }
+#stats { left: max(8px, env(safe-area-inset-left)); top: 8px; padding: 6px 10px;
+  white-space: pre-line; max-width: calc(100vw - 16px); font: 12px/1.35 ui-monospace, monospace; pointer-events: none; }
+.hidden, #stats:empty, .compact-input #stats { display: none !important; }

@@ -1,5 +1,14 @@
-use crate::agentic::agents::{Agent, UserContextPolicy};
+use crate::agentic::agents::{Agent, AgentToolPolicyOverrides, UserContextPolicy};
+use crate::agentic::tools::framework::ToolExposure;
 use async_trait::async_trait;
+use std::sync::LazyLock;
+
+static PAPER_WRITING_OVERRIDES: LazyLock<AgentToolPolicyOverrides> = LazyLock::new(|| {
+    let mut overrides = AgentToolPolicyOverrides::default();
+    overrides.insert("WebSearch".to_string(), ToolExposure::Direct);
+    overrides.insert("WebFetch".to_string(), ToolExposure::Direct);
+    overrides
+});
 
 pub(crate) struct PaperWritingAgent;
 
@@ -30,8 +39,10 @@ impl Agent for PaperWritingAgent {
             "Glob",
             "Grep",
             "Read",
+            "view_image",
             "Edit",
             "Write",
+            "Delete",
             "WebSearch",
             "WebFetch",
             "ExecCommand",
@@ -46,8 +57,21 @@ impl Agent for PaperWritingAgent {
             "update_goal",
         ]
         .into_iter()
+        .chain(
+            openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS
+                .iter()
+                .copied(),
+        )
         .map(String::from)
         .collect()
+    }
+
+    fn tool_exposure_overrides(&self) -> &AgentToolPolicyOverrides {
+        &PAPER_WRITING_OVERRIDES
+    }
+
+    fn include_dynamic_mcp_tools(&self) -> bool {
+        false
     }
 
     fn user_context_policy(&self) -> UserContextPolicy {

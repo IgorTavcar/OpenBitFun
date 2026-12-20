@@ -243,5 +243,4 @@
     background: color-mix(in srgb, currentColor 12%, transparent);
   }
   .compactControls .control [data-openbitfun-part="icon"] { inline-size: 16px; block-size: 16px; }
-  @media (prefers-reduced-motion: reduce) { .controls, .controls .control { transition: none; } }
 }

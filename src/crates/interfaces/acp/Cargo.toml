@@ -8,6 +8,7 @@ description = "OpenBitFun Agent Client Protocol surface"
 [features]
 default = ["client", "server"]
 client = [
+    "dep:axum",
     "openbitfun-agent-tools/acp-bridge",
     "dep:futures",
     "dep:serde",
@@ -27,7 +28,6 @@ server = [
     "dep:sha2",
     "openbitfun-core/agent-runtime",
     "openbitfun-core/document-read",
-    "openbitfun-core/subscription-auth",
     "openbitfun-core/external-sources",
     "openbitfun-core/tools-basic",
     "openbitfun-core/tools-git",
@@ -44,6 +44,7 @@ server = [
 name = "openbitfun_acp"
 
 [dependencies]
+axum = { workspace = true, optional = true }
 openbitfun-core = { path = "../../assembly/core", optional = true }
 openbitfun-agent-runtime = { path = "../../execution/agent-runtime", optional = true }
 openbitfun-agent-tools = { path = "../../execution/tool-contracts", optional = true }
@@ -67,7 +68,9 @@ uuid = { workspace = true }
 sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+openbitfun-core = { path = "../../assembly/core", features = ["test-support"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

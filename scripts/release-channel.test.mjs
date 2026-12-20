@@ -70,9 +70,7 @@ test('build version projection and verification work without npm workspace lockf
   const root = mkdtempSync(path.join(tmpdir(), 'openbitfun-build-version-'));
   const jsonFiles = [
     'package.json',
-    'OpenBitFun-Installer/package.json',
-    'src/web-ui/package.json',
-    'src/mobile-web/package.json',
+    'src/apps/desktop-nsh/nsh.json',
     'src/miniapp-market-web/package.json',
   ];
   for (const relative of jsonFiles) {
@@ -85,21 +83,32 @@ test('build version projection and verification work without npm workspace lockf
     'Cargo.toml',
     `[package]
 name = "build-version-fixture"
-version = "1.0.0" # x-release-please-version
+version.workspace = true
 edition = "2021"
 
 [workspace]
-members = []
-exclude = ["src/apps/relay-server", "OpenBitFun-Installer/src-tauri"]
+members = ["src/crates/execution/runtime", "src/crates/execution/stream"]
+exclude = ["src/apps/relay-server"]
+
+[workspace.package]
+version = "1.0.0" # x-release-please-version
 `,
   );
   writeFixture(root, 'src/lib.rs', 'pub fn fixture() {}\n');
+  for (const name of ['runtime', 'stream']) {
+    const member = `src/crates/execution/${name}`;
+    const deps = name === 'runtime'
+      ? '[dependencies]\nopenbitfun-stream = { version = "1.0.0", path = "../stream", optional = true }\n'
+      : '';
+    writeFixture(root, `${member}/Cargo.toml`,
+      `[package]\nname = "openbitfun-${name}"\nversion.workspace = true\nedition = "2021"\n${deps}`);
+    writeFixture(root, `${member}/src/lib.rs`, '');
+  }
   writeFixture(
     root,
     'src/apps/relay-server/Cargo.toml',
     'version = "1.0.0" # x-release-please-version\n',
   );
-  writeFixture(root, 'OpenBitFun-Installer/src-tauri/Cargo.toml', 'version = "1.0.0"\n');
   writeFixture(root, 'src/crates/services/relay-service/Cargo.toml', 'version = "1.0.0"\n');
   writeFixture(
     root,
@@ -136,9 +145,6 @@ exclude = ["src/apps/relay-server", "OpenBitFun-Installer/src-tauri"]
   }
   for (const relative of [
     'package-lock.json',
-    'OpenBitFun-Installer/package-lock.json',
-    'src/mobile-web/package-lock.json',
-    'tests/e2e/package-lock.json',
   ]) {
     assert.equal(existsSync(path.join(root, relative)), false, relative);
   }
@@ -148,6 +154,10 @@ exclude = ["src/apps/relay-server", "OpenBitFun-Installer/src-tauri"]
   ], { cwd: root, encoding: 'utf8', windowsHide: true });
   assert.equal(versionCheck.status, 0, versionCheck.stderr);
   assert.match(readFileSync(path.join(root, 'Cargo.toml'), 'utf8'), /1\.1\.0-beta\.2/);
+  assert.match(
+    readFileSync(path.join(root, 'src/crates/execution/runtime/Cargo.toml'), 'utf8'),
+    /openbitfun-stream = \{ version = "1\.1\.0-beta\.2", path = "\.\.\/stream", optional = true \}/,
+  );
   assert.match(
     readFileSync(path.join(root, 'src/apps/relay-server/Cargo.toml'), 'utf8'),
     /1\.1\.0-beta\.2/,
@@ -191,18 +201,18 @@ function writeFixture(root, relative, content) {
 }
 
 
-test('Desktop, CLI and SSH dispatch consume only the versioned stable feeds', () => {
+test('Desktop and CLI updaters consume the versioned stable feeds', () => {
   const stable = resolveReleaseChannel('stable');
-  for (const file of [
-    'src/apps/desktop/src/api/system_api.rs',
-    'src/crates/services/services-integrations/src/remote_ssh/dispatch_ssh.rs',
-  ]) {
-    const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
-    assert.ok(source.includes(stable.primaryUpdaterEndpoint), file);
-    assert.ok(source.includes(stable.fallbackUpdaterEndpoint), file);
-    assert.doesNotMatch(source, /https:[^"\s]+\/latest\.json/);
-  }
+  const desktop = readFileSync(new URL('../src/apps/desktop/src/api/system_api.rs', import.meta.url), 'utf8');
+  assert.ok(desktop.includes(stable.primaryUpdaterEndpoint));
+  assert.ok(desktop.includes(stable.fallbackUpdaterEndpoint));
+  assert.doesNotMatch(desktop, /https:[^"\s]+\/latest\.json/);
+  const dispatch = readFileSync(new URL('../src/crates/services/services-integrations/src/remote_ssh/dispatch_ssh.rs', import.meta.url), 'utf8');
+  assert.ok(!dispatch.includes(stable.primaryUpdaterEndpoint));
+  assert.ok(!dispatch.includes(stable.fallbackUpdaterEndpoint));
   const cli = readFileSync(new URL('../src/apps/cli/src/self_update.rs', import.meta.url), 'utf8');
   assert.ok(cli.includes(new URL('linux-binaries-v1.json', stable.primaryUpdaterEndpoint).href));
   assert.ok(cli.includes('https://openbitfun.com/release/linux-binaries-v1.json'));
+  assert.ok(cli.includes(new URL('cli-binaries-v1.json', stable.primaryUpdaterEndpoint).href));
+  assert.ok(cli.includes('https://openbitfun.com/release/cli-binaries-v1.json'));
 });

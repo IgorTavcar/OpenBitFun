@@ -5,6 +5,7 @@
 //! Core only preserves the legacy static API, injects OpenBitFun storage paths, and
 //! connects the product remote-workspace classifier.
 
+pub mod operations;
 use crate::infrastructure::try_get_path_manager_arc;
 use std::sync::Arc;
 
@@ -244,6 +245,17 @@ impl ReviewPlatformService {
     ) -> Result<ReviewPlatformPullRequestReviewTarget, ReviewPlatformError> {
         owner_service()?
             .pull_request_review_target(repository, remote_id, pull_request_id)
+            .await
+    }
+
+    pub async fn pull_request_review_target_with_remote(
+        repository: &ReviewRepositoryLocator,
+        remote_id: &str,
+        pull_request_id: &str,
+    ) -> Result<(ReviewPlatformRemote, ReviewPlatformPullRequestReviewTarget), ReviewPlatformError>
+    {
+        owner_service()?
+            .pull_request_review_target_with_remote(repository, remote_id, pull_request_id)
             .await
     }
 

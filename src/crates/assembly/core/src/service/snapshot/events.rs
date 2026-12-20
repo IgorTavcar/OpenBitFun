@@ -3,7 +3,7 @@
 //! Defines all event types for the snapshot/operation history system, for real-time push to the frontend.
 
 use crate::infrastructure::events::EventEmitter;
-use log::{debug, info};
+use log::info;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -266,10 +266,6 @@ impl SnapshotEventEmitter for SnapshotEmitterAdapter {
                 .emit_snapshot("global", event_data)
                 .await
                 .map_err(|e| format!("Failed to emit event: {}", e))?;
-
-            debug!("Emitted snapshot event: event_type={:?}", event);
-        } else {
-            debug!("EventEmitter not configured, skipping event emission");
         }
         Ok(())
     }
@@ -289,13 +285,6 @@ impl SnapshotEventEmitter for SnapshotEmitterAdapter {
                 .emit(&session_event_name, event_data)
                 .await
                 .map_err(|e| format!("Failed to emit session event: {}", e))?;
-
-            debug!(
-                "Emitted session event: session_id={} event_type={:?}",
-                session_id, event
-            );
-        } else {
-            debug!("EventEmitter not configured, skipping event emission");
         }
         Ok(())
     }

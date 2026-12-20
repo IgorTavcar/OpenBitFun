@@ -4,8 +4,8 @@
     color: var(--openbitfun-color-content-primary);
   }
 
-  /* Keep ordinary text as the fallback for print, reduced motion and high contrast. */
-  @media screen and (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  /* Keep ordinary text as the fallback for print. */
+  @media screen {
     @supports ((mask-image: linear-gradient(currentColor, currentColor)) or (-webkit-mask-image: linear-gradient(currentColor, currentColor))) and (color: color-mix(in srgb, currentColor 40%, transparent)) {
       .root[data-active="true"] {
         /* One alpha mask also covers composed text and its overflow viewports,

@@ -8,13 +8,7 @@ export class VoiceParticleFormation {
 
   constructor(initial: number) { this.from = this.target = Math.max(0, Math.min(1, initial)); }
 
-  sample(time: number, reducedMotion = false): number {
-    if (reducedMotion) {
-      this.from = this.target;
-      this.duration = 0;
-      this.moving = false;
-      return this.target;
-    }
+  sample(time: number): number {
     const progress = !this.duration ? 1 : Math.max(0, Math.min(1, (time - this.startedAt) / this.duration));
     if (progress === 1) this.moving = false;
     return this.from + (this.target - this.from) * (1 - Math.pow(1 - progress, 3));

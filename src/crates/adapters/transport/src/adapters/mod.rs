@@ -1,5 +1,3 @@
-#[cfg(feature = "tauri-adapter")]
-pub mod tauri;
+pub mod sink;
 
-#[cfg(feature = "tauri-adapter")]
-pub use tauri::TauriTransportAdapter;
+pub use sink::{EventSink, SinkTransportAdapter};

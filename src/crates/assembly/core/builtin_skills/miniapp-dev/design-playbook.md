@@ -6,9 +6,9 @@
 
 ## 一、生成流程（必走）
 
-### 1. 先问，再做（不少于 4 个问题）
+### 1. 先澄清关键约束（仅在真正含糊时提问）
 
-在动笔之前，至少确认以下几件事；任何一项含糊，**先用 AskUserQuestion 工具问清楚**，不要替用户决定：
+在动笔之前，先评估以下维度；**如果请求清晰，直接选定合理方案、简要说明后推进**；只有在影响架构或权限边界的关键项含糊时，用 `AskUserQuestion` 提 1–2 个精炼问题确认：
 
 - **目的与受众**：这个小应用解决什么具体问题？谁会反复使用？
 - **形态**：偏工具型（信息密集 / 冷静）还是展示型（视觉激进）？
@@ -25,7 +25,7 @@
 
 1. 用户提供的截图 / 品牌资料 / 现成代码
 2. `references/examples/` 中**最贴近形态**的内置/示例应用——直接 `Read` 它的 `meta.json`、`index.html`、`style.css`、`ui.js`，识别它的视觉语言（间距、圆角、卡片密度、配色）
-3. `--openbitfun-*` 主题变量（见 SKILL.md 的"主题集成"章节）——所有颜色都优先 `var(--openbitfun-xxx, fallback)`
+3. `--openbitfun-*` 主题变量（见 SKILL.md 的"外观与主题"章节）——所有颜色都优先 `var(--openbitfun-xxx, fallback)`
 
 **从零生成是最后选择**——它直接导致千篇一律的"AI 味"产出。
 
@@ -71,9 +71,8 @@
 - 保留一份尚未持久化的用户输入，通过语义动作完成真实任务，检查未修改字段、实例和文档身份不变
 - 确认桥接结果与 UI 一致，未知动作/错误参数没有部分写入；日常操作不调用源码更新或重载
 
-- `cargo build`（如果改到了 Rust 端）
-- 在 Toolbox 里启动应用，分别截图 4 种状态：light + zh / light + en / dark + zh / dark + en
-- 用 Task subagent fork 一个"fresh eyes" review，让它对截图列 issue
+- 在 Toolbox 里启动应用（或通过 `MiniAppBrowser` 验证），分别检查 light/dark 与中英文显示状态
+- 需要独立视角审阅时，从 `<available_agents>` 选择审阅子代理，用 `AgentSpawn` 启动并提供截图与交互说明，让它列出问题。需要继承当前对话时用 `AgentFork`
 - 检查清单见本文末"视觉 QA Checklist"
 
 ---

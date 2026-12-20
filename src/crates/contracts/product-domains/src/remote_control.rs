@@ -46,6 +46,9 @@ pub enum RemoteControlRequest {
     Stop {
         method: RemoteControlMethod,
     },
+    Unbind {
+        method: RemoteControlMethod,
+    },
     ConfigureBot {
         method: RemoteControlMethod,
         credentials_file: String,
@@ -99,6 +102,7 @@ impl RemoteControlRequest {
             Self::Status => "status",
             Self::Start { .. } => "start",
             Self::Stop { .. } => "stop",
+            Self::Unbind { .. } => "unbind",
             Self::ConfigureBot { .. } => "configure-bot",
             Self::WeixinLoginStart => "weixin-login-start",
             Self::WeixinLoginPoll { .. } => "weixin-login-poll",

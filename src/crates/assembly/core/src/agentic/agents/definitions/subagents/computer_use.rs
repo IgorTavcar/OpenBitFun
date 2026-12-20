@@ -2,11 +2,13 @@
 //!
 //! Dedicated agent for perceiving and operating the user's local computer.
 
-use crate::agentic::agents::{Agent, UserContextPolicy};
+use crate::agentic::agents::{Agent, AgentToolPolicyOverrides, UserContextPolicy};
+use crate::agentic::tools::framework::ToolExposure;
 use async_trait::async_trait;
 
 pub struct ComputerUseMode {
     default_tools: Vec<String>,
+    tool_exposure_overrides: AgentToolPolicyOverrides,
 }
 
 impl Default for ComputerUseMode {
@@ -17,12 +19,14 @@ impl Default for ComputerUseMode {
 
 impl ComputerUseMode {
     pub fn new() -> Self {
+        let mut tool_exposure_overrides = AgentToolPolicyOverrides::default();
+        tool_exposure_overrides.insert("ComputerUse".to_string(), ToolExposure::Direct);
+        tool_exposure_overrides.insert("ControlHub".to_string(), ToolExposure::Direct);
         Self {
             default_tools: vec![
-                "TodoWrite".to_string(),
+                "FindSkill".to_string(),
                 "Skill".to_string(),
                 "view_image".to_string(),
-                "analyze_image".to_string(),
                 "ExecCommand".to_string(),
                 "WriteStdin".to_string(),
                 "ExecControl".to_string(),
@@ -30,6 +34,7 @@ impl ComputerUseMode {
                 "OpenBitFunControl".to_string(),
                 "ComputerUse".to_string(),
             ],
+            tool_exposure_overrides,
         }
     }
 }
@@ -60,8 +65,14 @@ impl Agent for ComputerUseMode {
         self.default_tools.clone()
     }
 
+    fn tool_exposure_overrides(&self) -> &AgentToolPolicyOverrides {
+        &self.tool_exposure_overrides
+    }
+
     fn user_context_policy(&self) -> UserContextPolicy {
-        UserContextPolicy::empty().with_workspace_instructions()
+        UserContextPolicy::empty()
+            .with_workspace_context()
+            .with_workspace_instructions()
     }
 
     fn is_readonly(&self) -> bool {

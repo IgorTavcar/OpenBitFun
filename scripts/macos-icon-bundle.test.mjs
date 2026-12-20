@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import { COMPOSER_ICON, ROOT, macosSourceDigest, readMacosFallback } from './macos-icon-assets.mjs';
 import { requireModernIconTools, verifyMacosIconBundle } from './macos-icon-bundle.mjs';
-import { prepareTauriConfig } from './desktop-tauri-build.mjs';
 
 const json = path => JSON.parse(readFileSync(path, 'utf8'));
 const run = (command, args, options = {}) => execFileSync(command, args, {
@@ -67,35 +66,15 @@ test('Windows autocrlf checkout preserves the committed macOS icon source digest
   }
 });
 
-test('CLI is locked and macOS overlays preserve the same dev/legacy icon', () => {
-  for (const packagePath of ['package.json', 'OpenBitFun-Installer/package.json']) {
-    assert.equal(json(join(ROOT, packagePath)).devDependencies['@tauri-apps/cli'], '2.11.4');
-  }
-  for (const app of ['src/apps/desktop', 'OpenBitFun-Installer/src-tauri']) {
-    const directory = join(ROOT, app);
-    const base = json(join(directory, 'tauri.conf.json'));
-    const mac = json(join(directory, 'tauri.macos.conf.json'));
-    assert.deepEqual(mac.bundle.icon.filter(icon => !icon.endsWith('.icon')), base.bundle.icon);
-    assert.equal(resolve(directory, mac.bundle.icon.find(icon => icon.endsWith('.icon'))), COMPOSER_ICON);
-    assert.match(mac.build.beforeBundleCommand, /check:macos-icons/);
-  }
-  assert.equal(json(join(ROOT, 'src/apps/desktop/tauri.dev.conf.json')).bundle.icon, undefined);
-});
-
-test('generated release config cannot overwrite platform icon selection', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'openbitfun-icon-config-'));
-  const updaterEnabled = process.env.OPENBITFUN_ENABLE_UPDATER_ARTIFACTS;
-  process.env.OPENBITFUN_ENABLE_UPDATER_ARTIFACTS = 'false';
-  try {
-    const configPath = join(directory, 'tauri.conf.json');
-    writeFileSync(configPath, JSON.stringify({ bundle: { icon: ['legacy.icns', 'windows.ico'] } }));
-    const generated = prepareTauriConfig(configPath, { desktopDir: directory });
-    assert.equal(json(generated).bundle.icon, undefined);
-  } finally {
-    if (updaterEnabled === undefined) delete process.env.OPENBITFUN_ENABLE_UPDATER_ARTIFACTS;
-    else process.env.OPENBITFUN_ENABLE_UPDATER_ARTIFACTS = updaterEnabled;
-    rmSync(directory, { recursive: true, force: true });
-  }
+test('the native desktop bundle uses the committed legacy ICNS export', () => {
+  const packaging = readFileSync(join(ROOT, 'scripts/package-desktop-nsh-macos.mjs'), 'utf8');
+  const common = readFileSync(join(ROOT, 'scripts/desktop-nsh-package-common.mjs'), 'utf8');
+  // A product definition may declare its own icons; the default product uses the committed export.
+  assert.match(packaging, /\[productIcon\(identity, "macos"\), "AppIcon\.icns"\]/);
+  assert.match(common, /macos: "icns"/);
+  assert.match(common, /src\/apps\/desktop\/icons\/openbitfun-app-icon\.\$\{extension\}/);
+  assert.match(packaging, /<key>CFBundleIconFile<\/key><string>AppIcon<\/string>/);
+  assert.deepEqual(readFileSync(join(ROOT, 'src/apps/desktop/icons/openbitfun-app-icon.icns')), readMacosFallback());
 });
 
 test('missing, old, and unparseable actool fail instead of silently dropping modern icons', () => {
@@ -170,52 +149,4 @@ test('Apple iconutil decodes all ten legacy/Retina representations with Dock mar
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
-});
-
-function bundleFixture(modern) {
-  const directory = mkdtempSync(join(tmpdir(), 'openbitfun-icon-bundle-'));
-  try {
-    for (const name of ['src', 'frontend', 'target/release']) mkdirSync(join(directory, name), { recursive: true });
-    writeFileSync(join(directory, 'src/main.rs'), 'fn main() {}');
-    writeFileSync(join(directory, 'frontend/index.html'), '<html></html>');
-    writeFileSync(join(directory, 'Cargo.toml'), '[package]\nname="icon-probe"\nversion="0.1.0"\nedition="2021"\n');
-    // Bundle a real Mach-O without building/launching the application. This
-    // exercises the locked Tauri bundler and Apple asset tools, not Dock UI.
-    copyFileSync('/usr/bin/true', join(directory, 'target/release/icon-probe'));
-    const desktop = join(ROOT, 'src/apps/desktop');
-    const selected = json(join(desktop, modern ? 'tauri.macos.conf.json' : 'tauri.conf.json'));
-    writeFileSync(join(directory, 'tauri.conf.json'), JSON.stringify({
-      productName: 'Icon Probe', version: '0.1.0', identifier: 'com.openbitfun.iconprobe',
-      build: { frontendDist: 'frontend' },
-      bundle: { active: true, targets: ['app'], icon: selected.bundle.icon.map(icon => resolve(desktop, icon)) },
-    }));
-    const env = { ...process.env, CI: 'true', CARGO_TARGET_DIR: join(directory, 'target') };
-    // Release runners have signing/notarization credentials. Disposable icon
-    // fixtures must never submit to Apple's notary service or use those keys.
-    for (const key of Object.keys(env)) {
-      if (key.startsWith('APPLE_') || key.startsWith('TAURI_SIGNING_')) delete env[key];
-    }
-    delete env.TAURI_CONFIG;
-    delete env.CARGO_BUILD_TARGET;
-    run(process.execPath, [join(ROOT, 'node_modules/@tauri-apps/cli/tauri.js'), 'bundle', '--bundles', 'app'], { cwd: directory, env });
-    const app = join(directory, 'target/release/bundle/macos/Icon Probe.app');
-    const plist = JSON.parse(run('/usr/bin/plutil', ['-convert', 'json', '-o', '-', join(app, 'Contents/Info.plist')]));
-    assert.deepEqual(readFileSync(join(app, 'Contents/Resources', plist.CFBundleIconFile)), readMacosFallback());
-    if (modern) verifyMacosIconBundle(app);
-    else assert.equal(existsSync(join(app, 'Contents/Resources/Assets.car')), false);
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-}
-
-test('locked Tauri CLI bundles the legacy ICNS without modifying it', {
-  skip: process.platform !== 'darwin',
-}, () => bundleFixture(false));
-
-test('locked Tauri CLI compiles the modern source and emits both Info.plist icon keys', {
-  skip: process.platform !== 'darwin' || process.env.OPENBITFUN_TEST_MACOS_BUNDLE !== '1'
-    ? 'Requires full Xcode; enabled explicitly on both macOS packaging runners.' : false,
-}, () => {
-  requireModernIconTools();
-  bundleFixture(true);
 });

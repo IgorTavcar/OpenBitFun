@@ -134,6 +134,10 @@ pub enum RuntimeIpcOperation {
     ReloadSessionContext {
         request: AgentContextReloadRequest,
     },
+    PruneSession {
+        session_id: String,
+        keep: usize,
+    },
     CompactSession {
         request: AgentSessionCompactionRequest,
     },
@@ -217,6 +221,7 @@ impl RuntimeIpcOperation {
             } => Some(session_id),
             Self::RestoreSession { request } => Some(&request.session_id),
             Self::DeleteSession { session_id } => Some(session_id),
+            Self::PruneSession { session_id, .. } => Some(session_id),
             Self::UpdateSessionMode { request } => Some(&request.session_id),
             Self::UpdateSessionModel { request } => Some(&request.session_id),
             Self::RenameSession { request } => Some(&request.session_id),
@@ -274,6 +279,7 @@ impl RuntimeIpcOperation {
             Self::UpdateSessionMode { .. }
             | Self::UpdateSessionModel { .. }
             | Self::RenameSession { .. }
+            | Self::PruneSession { .. }
             | Self::CompactSession { .. }
             | Self::SubmitTurn { .. }
             | Self::RunUserShellCommand { .. } => {
@@ -352,6 +358,9 @@ impl RuntimeIpcOperationRules {
     deny_unknown_fields
 )]
 pub enum RuntimeIpcOperationResult {
+    SessionPruned {
+        prune: openbitfun_product_domains::context_prune::ContextPruneResult,
+    },
     Health {
         instance_identity: String,
         process_id: u32,

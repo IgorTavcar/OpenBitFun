@@ -26,7 +26,7 @@ Pop Infographic。鲜艳波普配色加信息图版式，提供两种方言：�
 - 数字和百分比用超大字号强调（font-size: 64-96px）。
 - 信息拆成短句、标签或卡片；文案短、直接、有主见，避免营销腔；少量英文标签不抢占主体信息。
 
-## 推荐版式（960×540pt）
+## 推荐版式（1280×720px）
 - 数据波普：可组合结论文字、排序条形图、分段构成条、大数字、环形图或更自由的信息图构图；根据数据意图和页面节奏选择，不固定左右模板。
 - 系统架构：堆叠彩色图层（div 堆叠 + 粗边框），每层含图标、标题和一句说明。
 - 时间线：横向方框或波浪线串联节点，最后一步放大高亮。
@@ -34,10 +34,8 @@ Pop Infographic。鲜艳波普配色加信息图版式，提供两种方言：�
 
 ## CSS 实现要点
 - 有机形状：`border-radius: 40% 60% 70% 30% / 40% 50% 60% 50%;`
-- 圆点背景：`background-image: radial-gradient(#ec4899 2px, transparent 2px); background-size: 20px 20px;`
-- 高亮笔触：`background: linear-gradient(120deg, transparent 10%, #facc15 10%, #facc15 90%, transparent 90%);`
+- 高亮与点缀：使用纯色 `div` 色块或下划线强调（不使用 `radial-gradient`/`linear-gradient`/`background-image`）。
 - 像素硬阴影：`box-shadow: 4px 4px 0 #171717;` + `border: 3px solid #171717;`
-- 默认可编辑 PPTX 路径把上述 gradient 装饰降级为纯色 `div`/离散色块；图表形式仍由内容决定，并优先采用能稳定导出的实现。
 
 ## 避免
 - 不使用僵硬商务图表、暗沉配色、真实照片或玻璃拟态。

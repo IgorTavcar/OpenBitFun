@@ -1,5 +1,5 @@
 //! Real SSH + SFTP protocol regressions with small advertised handle limits.
-use super::*;
+use super::super::*;
 use russh_sftp::protocol::{
     Attrs, Data, ExtendedReply, FileAttributes, Handle as FileHandle, Name, OpenFlags, Packet,
     Status, Version,
@@ -1430,4 +1430,40 @@ async fn openssh_streaming_upload_create_is_exclusive_and_closes_handle() {
     let data = f.manager.sftp_read("sftp-test", &path).await.unwrap();
     assert_eq!(data.len(), chunk.len() * 32);
     assert!(data.iter().all(|byte| *byte == 29));
+}
+
+#[tokio::test]
+#[ignore = "Set OPENBITFUN_TEST_SFTP_SERVER to the OpenSSH sftp-server executable"]
+async fn openssh_clipboard_folder_publication_preserves_existing_destination() {
+    let executable = std::env::var("OPENBITFUN_TEST_SFTP_SERVER").unwrap();
+    let f = Fixture::with_openssh(Some(executable)).await;
+    let fs = crate::remote_ssh::RemoteFileService::new(Arc::new(tokio::sync::RwLock::new(Some(
+        f.manager.as_ref().clone(),
+    ))));
+    let root = f._dir.path().canonicalize().unwrap();
+    let staged = root.join(".staged");
+    let target = root.join("folder");
+    std::fs::create_dir(&staged).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    std::fs::create_dir(staged.join("empty")).unwrap();
+    std::fs::write(staged.join("bytes"), [0, 255]).unwrap();
+    assert!(fs
+        .rename_new(
+            "sftp-test",
+            staged.to_str().unwrap(),
+            target.to_str().unwrap()
+        )
+        .await
+        .is_err());
+    assert!(target.read_dir().unwrap().next().is_none());
+    let numbered = root.join("folder (1)");
+    fs.rename_new(
+        "sftp-test",
+        staged.to_str().unwrap(),
+        numbered.to_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(numbered.join("bytes")).unwrap(), [0, 255]);
+    assert!(numbered.join("empty").is_dir());
 }

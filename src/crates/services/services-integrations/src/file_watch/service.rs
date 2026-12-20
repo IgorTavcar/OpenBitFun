@@ -229,6 +229,7 @@ pub struct FileWatchService {
     event_buffer: Arc<StdMutex<Vec<FileWatchEvent>>>,
     event_sender: broadcast::Sender<Vec<FileWatchEvent>>,
     status_sender: broadcast::Sender<FileWatchStatus>,
+    status_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     health: Arc<FileWatchHealth>,
     active_watcher_instance: Arc<AtomicU64>,
     config: FileWatcherConfig,
@@ -258,6 +259,7 @@ impl FileWatchService {
             event_buffer: Arc::new(StdMutex::new(Vec::new())),
             event_sender,
             status_sender,
+            status_task: StdMutex::new(None),
             health: Arc::new(FileWatchHealth::new()),
             active_watcher_instance: Arc::new(AtomicU64::new(0)),
             config,
@@ -305,7 +307,7 @@ impl FileWatchService {
         });
 
         let mut status_events = self.status_sender.subscribe();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             while let Ok(status) = status_events.recv().await {
                 if let Err(error) = emitter
                     .emit(
@@ -318,6 +320,13 @@ impl FileWatchService {
                 }
             }
         });
+        let mut slot = self
+            .status_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(previous) = slot.replace(handle) {
+            previous.abort();
+        }
     }
 
     fn set_emitter_dispatch<F, Fut>(&self, mut emit: F)
@@ -541,11 +550,20 @@ impl FileWatchService {
         let worker = std::thread::Builder::new()
             .name("openbitfun-file-watch".to_string())
             .spawn(move || {
-                let poll = std::time::Duration::from_millis(50);
+                // Idle means blocked on the channel: a watcher exists per watched
+                // owner, and a poll in each of them keeps waking an idle process.
+                // Only events waiting out their debounce need a deadline.
+                const DEBOUNCE_CHECK: std::time::Duration = std::time::Duration::from_millis(50);
                 let mut last_event_time: Option<std::time::Instant> = None;
 
                 loop {
-                    match rx.recv_timeout(poll) {
+                    let received = if last_event_time.is_some() {
+                        rx.recv_timeout(DEBOUNCE_CHECK)
+                    } else {
+                        rx.recv()
+                            .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+                    };
+                    match received {
                         Ok(Ok(event)) => {
                             // Synchronous path-table snapshot: no block_on needed
                             // per event.

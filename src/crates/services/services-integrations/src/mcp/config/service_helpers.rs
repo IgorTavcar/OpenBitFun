@@ -124,6 +124,23 @@ pub fn normalize_mcp_authorization_value(value: &str) -> Option<String> {
         return None;
     }
 
+    let token = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+        .unwrap_or(trimmed)
+        .trim();
+    let token_lower = token.to_ascii_lowercase();
+    // Treat copy-paste placeholders as absent so OAuth or manual authorization can take over.
+    if token_lower.starts_with("your_")
+        || token_lower.starts_with("your-")
+        || token_lower.starts_with("replace_")
+        || token_lower.starts_with("replace-")
+        || token_lower == "your token"
+        || (token.starts_with('<') && token.ends_with('>'))
+    {
+        return None;
+    }
+
     if trimmed.to_ascii_lowercase().starts_with("bearer ") || trimmed.contains(char::is_whitespace)
     {
         return Some(trimmed.to_string());
@@ -136,7 +153,7 @@ fn authorization_from_map(map: &HashMap<String, String>) -> Option<String> {
     AUTHORIZATION_KEYS
         .iter()
         .find_map(|key| map.get(*key).cloned())
-        .filter(|value| !value.trim().is_empty())
+        .filter(|value| normalize_mcp_authorization_value(value).is_some())
 }
 
 pub fn remove_mcp_authorization_keys(map: &mut HashMap<String, String>) {

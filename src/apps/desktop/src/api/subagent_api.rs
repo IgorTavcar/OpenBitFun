@@ -1,6 +1,7 @@
 //! Subagent API
 
 use crate::api::app_state::AppState;
+use crate::host::State;
 use log::warn;
 use openbitfun_core::agentic::agents::{
     AgentInfo, CustomSubagent, CustomSubagentDetail, CustomSubagentKind, SubAgentSource,
@@ -9,8 +10,6 @@ use openbitfun_core::agentic::agents::{
 use openbitfun_core::service::config::model_pool::AgentModelSelection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use tauri::State;
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListSubagentsRequest {
@@ -64,14 +63,25 @@ async fn query_workspace_from_request(
     Ok((Some(record.id), local))
 }
 
-pub(super) async fn local_workspace_from_request(
+pub(super) async fn optional_local_workspace_from_request(
+    state: &AppState,
+    workspace_id: Option<&str>,
+    legacy_path: Option<&str>,
+) -> Result<(Option<String>, bool), String> {
+    let (id, local) = query_workspace_from_request(state, workspace_id, legacy_path).await?;
+    Ok((local.then_some(id).flatten(), local))
+}
+
+async fn local_workspace_from_request(
     state: &AppState,
     workspace_id: Option<&str>,
     legacy_path: Option<&str>,
 ) -> Result<Option<String>, String> {
     let (id, local) = query_workspace_from_request(state, workspace_id, legacy_path).await?;
     if !local {
-        return Err("Custom Agent management is unsupported for remote workspaces".into());
+        return Err(
+            "Project-level custom agents are not supported for remote workspaces yet".into(),
+        );
     }
     Ok(id)
 }
@@ -92,11 +102,21 @@ fn reject_external_subagent_mutation(
     Ok(())
 }
 
-#[tauri::command]
+/// A subagent row with the capability flags the backend decides (logic batch 4).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentListItem {
+    #[serde(flatten)]
+    pub info: AgentInfo,
+    #[serde(flatten)]
+    pub mutability: openbitfun_core::agentic::agents::AgentMutability,
+}
+
+// @backend-command
 pub async fn list_subagents(
     state: State<'_, AppState>,
     request: ListSubagentsRequest,
-) -> Result<Vec<AgentInfo>, String> {
+) -> Result<Vec<SubagentListItem>, String> {
     let (workspace, external_sources_supported) = query_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
@@ -117,7 +137,7 @@ pub async fn list_subagents(
         })
         .await;
 
-    let result = match request.source {
+    let result: Vec<AgentInfo> = match request.source {
         Some(source) => list
             .into_iter()
             .filter(|a| a.subagent_source == Some(source))
@@ -125,10 +145,17 @@ pub async fn list_subagents(
         None => list,
     };
 
-    Ok(result)
+    let local_workspace = external_sources_supported;
+    Ok(result
+        .into_iter()
+        .map(|info| SubagentListItem {
+            mutability: info.source.mutability(local_workspace),
+            info,
+        })
+        .collect())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn list_visible_subagents(
     state: State<'_, AppState>,
     request: ListVisibleSubagentsRequest,
@@ -154,7 +181,7 @@ pub async fn list_visible_subagents(
         .await)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn list_manageable_subagents(
     state: State<'_, AppState>,
     request: ListManageableSubagentsRequest,
@@ -190,12 +217,12 @@ pub struct GetSubagentDetailRequest {
     pub workspace_path: Option<String>,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_subagent_detail(
     state: State<'_, AppState>,
     request: GetSubagentDetailRequest,
 ) -> Result<CustomSubagentDetail, String> {
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
@@ -219,13 +246,13 @@ pub struct DeleteSubagentRequest {
     pub workspace_path: Option<String>,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn delete_subagent(
     state: State<'_, AppState>,
     request: DeleteSubagentRequest,
 ) -> Result<(), String> {
     let subagent_id = request.subagent_id;
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
@@ -269,7 +296,7 @@ pub struct UpdateSubagentRequest {
     pub workspace_path: Option<String>,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn update_subagent(
     state: State<'_, AppState>,
     request: UpdateSubagentRequest,
@@ -280,7 +307,7 @@ pub async fn update_subagent(
     if request.prompt.trim().is_empty() {
         return Err("Prompt cannot be empty".to_string());
     }
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
@@ -373,22 +400,29 @@ fn validate_agent_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn create_subagent(
     state: State<'_, AppState>,
     request: CreateSubagentRequest,
 ) -> Result<(), String> {
     let name = request.name.trim();
     validate_agent_name(name)?;
-    let workspace = local_workspace_from_request(
+    let (workspace, is_local_workspace) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
     )
     .await?;
 
-    if request.level == SubagentLevel::Project && workspace.is_none() {
-        return Err("Project-level Agent requires opening a workspace first".to_string());
+    if request.level == SubagentLevel::Project {
+        if !is_local_workspace {
+            return Err(
+                "Project-level custom agents are not supported for remote workspaces yet".into(),
+            );
+        }
+        if workspace.is_none() {
+            return Err("Project-level Agent requires opening a workspace first".to_string());
+        }
     }
 
     let modes = state.agent_registry.get_modes_info().await;
@@ -481,7 +515,7 @@ pub struct ReloadSubagentsRequest {
     pub workspace_path: Option<String>,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn reload_subagents(
     state: State<'_, AppState>,
     request: ReloadSubagentsRequest,
@@ -500,7 +534,7 @@ pub async fn reload_subagents(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn list_agent_tool_names(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     let names: Vec<String> = state
         .tool_registry
@@ -532,13 +566,13 @@ pub struct UpdateSubagentConfigResponse {
     pub model_updated: bool,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn update_subagent_config(
     state: State<'_, AppState>,
     request: UpdateSubagentConfigRequest,
 ) -> Result<UpdateSubagentConfigResponse, String> {
     let subagent_id = &request.subagent_id;
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),

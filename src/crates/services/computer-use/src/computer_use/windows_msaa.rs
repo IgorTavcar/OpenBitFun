@@ -2,56 +2,29 @@
 //!
 //! Ported from cua-driver-rs v0.6.8 (`platform-windows/src/msaa.rs`).
 //!
-//! Fallback for SAL/VCL window classes (LibreOffice, OpenOffice) where the UIA
-//! walker hangs on `BuildUpdatedCache(Subtree)` or returns an empty tree. MSAA
-//! via oleacc.dll's `AccessibleObjectFromWindow` (`OBJID_CLIENT`) + recursive
-//! `accChild` traversal walks these windows cleanly because it avoids the
-//! bulk-cache cross-process RPC that VCL's UIA provider deadlocks on under a
-//! multi-threaded COM apartment.
-//!
-//! Bonus payoff: MSAA preserves the `ROLE_SYSTEM_BUTTONDROPDOWN` role (0x38)
-//! that Windows' built-in MSAA→UIA proxy collapses to a featureless
-//! `SplitButton` (no `ExpandCollapse` pattern, no separable dropdown child).
-//! For `BUTTONDROPDOWN` this walker emits `actions=["invoke","expand"]` so a
-//! follow-up click step can route `action:"expand"` to a right-edge click that
-//! opens the dropdown half (e.g. LO Writer "Font Color" → color picker) instead
-//! of just re-firing the press half.
-//!
-//! Produces the same [`UiaNode`] shape as the UIA path in [`super::windows_ax_ui`];
-//! the `msaa_role` field is `Some(role)` on every node emitted here (it is
-//! `None` on the UIA primary path) so a downstream click dispatcher can tell the
-//! two sources apart and route `expand` to a coordinate click rather than a UIA
-//! pattern lookup.
-//!
-//! [`is_sal_vcl_window`] flags SAL/VCL windows (LibreOffice / OpenOffice) so the
-//! desktop host can route them to this MSAA walker instead of the UIA path.
-//!
-//! # Build requirements
-//!
-//! `IAccessible`'s VARIANT-taking methods (`get_accRole` / `get_accName` /
-//! `accLocation` / `get_accChild` / `get_accDefaultAction`) and the `VARIANT`
-//! struct itself are gated in the `windows` 0.61 crate behind
-//! `Win32_System_Ole` + `Win32_System_Variant`. The desktop crate enables both
-//! (see `src/apps/desktop/Cargo.toml`); `AccessibleObjectFromWindow` and the
-//! `IAccessible` type come from the already-enabled `Win32_UI_Accessibility`
-//! feature (the `windows` crate links them from `oleacc.dll`), so no manual
-//! `extern "system"` FFI declarations are needed. The module is kept
-//! `#![allow(dead_code)]` and unwired until the fallback is connected by the
-//! desktop host.
-
-#![allow(dead_code)]
+//! SAL/VCL can return an empty UIA tree. Read legacy roles and states through
+//! oleacc.dll on the existing provider worker when a UIA request returns
+//! without a usable tree. A blocked UIA provider still owns that worker.
+//! MSAA role hints describe the control. They do not grant input authority or
+//! permit retrying a failed UIA action at screen coordinates.
 
 use std::ptr::null_mut;
 
 use openbitfun_agent_tools::computer_use_host::error::{OpenBitFunError, OpenBitFunResult};
 use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
-use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, STATE_SYSTEM_COLLAPSED, STATE_SYSTEM_EXPANDED, STATE_SYSTEM_FOCUSED,
+    STATE_SYSTEM_SELECTABLE, STATE_SYSTEM_SELECTED,
+};
 
-use super::windows_ax_ui::UiaNode;
+use super::windows_ax_ui::{request_checkpoint, TreeBudget, UiaNode};
+
+// winuser.h. The generated STATE_SYSTEM_UNAVAILABLE binding belongs to the
+// otherwise unused Win32_UI_Controls feature.
+const STATE_SYSTEM_UNAVAILABLE: u32 = 0x1;
 
 /// `OBJID_CLIENT` — request the `IAccessible` for the window's client area.
 const OBJID_CLIENT: u32 = 0xFFFFFFFC;
@@ -100,25 +73,11 @@ const MAX_TOTAL_ELEMENTS: usize = 5000;
 
 /// Walk the MSAA tree for the window with the given HWND.
 ///
-/// Used as a fallback for SAL/VCL targets (LibreOffice / OpenOffice) where the
-/// UIA walker hangs or yields an empty tree. Returns the same `UiaNode` shape as
-/// the UIA path; every emitted node carries `msaa_role = Some(role)` so a
-/// downstream dispatcher can distinguish MSAA-sourced nodes from UIA-sourced
-/// ones.
-pub(super) fn walk_msaa_tree(hwnd: isize) -> OpenBitFunResult<Vec<UiaNode>> {
-    unsafe { walk_bounded(hwnd, MAX_TOTAL_ELEMENTS, MAX_DEPTH) }
-}
-
-unsafe fn walk_bounded(
-    hwnd: isize,
-    max_total: usize,
-    max_depth: usize,
-) -> OpenBitFunResult<Vec<UiaNode>> {
-    // OpenBitFun is a Tauri GUI app; match the UIA path's apartment threading.
-    // SAFETY: initializes COM for the current thread; the result is intentionally
-    // ignored because an already initialized apartment is acceptable here.
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-
+/// Used when UIA returned no usable tree for a SAL/VCL target.
+pub(super) fn walk_msaa_tree(hwnd: isize, max_depth: usize) -> OpenBitFunResult<Vec<UiaNode>> {
+    // run_uia owns the MTA and its retained interfaces for the whole worker
+    // lifetime. Do not try to switch this thread to an STA for the fallback.
+    request_checkpoint("msaa_window")?;
     let hwnd_win = HWND(hwnd as *mut _);
     let mut raw_root: *mut std::ffi::c_void = null_mut();
     // `AccessibleObjectFromWindow` returns the IAccessible for the window's
@@ -144,38 +103,19 @@ unsafe fn walk_bounded(
     let root: IAccessible = unsafe { IAccessible::from_raw(raw_root) };
 
     let mut nodes: Vec<UiaNode> = Vec::new();
-    let mut counter = 0usize;
-    let mut total = 0usize;
-
-    unsafe {
-        walk(
-            &root,
-            0,
-            None,
-            &mut nodes,
-            &mut counter,
-            &mut total,
-            max_depth,
-            max_total,
-        )
-    };
+    let mut budget = TreeBudget::new(MAX_TOTAL_ELEMENTS, max_depth.min(MAX_DEPTH));
+    walk(&root, 0, None, &mut nodes, &mut budget)?;
 
     log::debug!(
         "MSAA walk for hwnd 0x{hwnd:x} produced {} nodes ({} actionable).",
         nodes.len(),
-        nodes.iter().filter(|n| n.element_index.is_some()).count()
+        nodes.iter().filter(|n| !n.actions.is_empty()).count()
     );
 
     Ok(nodes)
 }
 
-/// Returns `true` when `hwnd` belongs to a LibreOffice / OpenOffice VCL window
-/// whose UIA provider is known to hang on `BuildUpdatedCache(Subtree)` or return
-/// an empty tree. VCL registers its windows under `SAL`-prefixed class names
-/// (`SALFRAME`, `SALTMPSUBFRAME`, ...) on Windows; MSAA via `oleacc.dll` walks
-/// these cleanly because it sidesteps the bulk-cache cross-process RPC that the
-/// UIA provider deadlocks on. Callers should prefer [`walk_msaa_tree`] over the
-/// UIA path when this returns `true`.
+/// SAL/VCL window classes (LibreOffice and OpenOffice) support legacy observation.
 pub(super) fn is_sal_vcl_window(hwnd: isize) -> bool {
     match window_class_name(hwnd) {
         Some(class) if class.starts_with("SAL") => {
@@ -209,22 +149,36 @@ fn window_class_name(hwnd: isize) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn walk(
+#[derive(Debug, PartialEq)]
+struct LegacyState {
+    enabled: bool,
+    focused: bool,
+    selected: Option<bool>,
+    expanded: Option<bool>,
+}
+
+fn legacy_state(flags: u32) -> LegacyState {
+    LegacyState {
+        enabled: flags & STATE_SYSTEM_UNAVAILABLE == 0,
+        focused: flags & STATE_SYSTEM_FOCUSED != 0,
+        selected: (flags & (STATE_SYSTEM_SELECTABLE | STATE_SYSTEM_SELECTED) != 0)
+            .then_some(flags & STATE_SYSTEM_SELECTED != 0),
+        expanded: match flags & (STATE_SYSTEM_EXPANDED | STATE_SYSTEM_COLLAPSED) {
+            STATE_SYSTEM_EXPANDED => Some(true),
+            STATE_SYSTEM_COLLAPSED => Some(false),
+            _ => None,
+        },
+    }
+}
+
+fn walk(
     acc: &IAccessible,
     depth: usize,
-    parent_index: Option<usize>,
+    parent_idx: Option<u32>,
     nodes: &mut Vec<UiaNode>,
-    counter: &mut usize,
-    total: &mut usize,
-    max_depth: usize,
-    max_total: usize,
-) {
-    if depth >= max_depth || *total >= max_total {
-        return;
-    }
-    *total += 1;
-
+    budget: &mut TreeBudget,
+) -> OpenBitFunResult<()> {
+    request_checkpoint("msaa_role")?;
     // SAFETY: constructs the documented `VT_I4` representation used by MSAA
     // for `CHILDID_SELF` and the child indices below.
     let self_var = unsafe { child_id_variant(CHILDID_SELF) };
@@ -233,144 +187,79 @@ unsafe fn walk(
     let role_int: Option<i32> = unsafe { acc.get_accRole(&self_var) }
         .ok()
         .and_then(|v| unsafe { variant_to_i32(&v) });
+    request_checkpoint("msaa_name")?;
     let name: Option<String> = unsafe { acc.get_accName(&self_var) }
         .ok()
         .map(|b| b.to_string())
         .filter(|s| !s.trim().is_empty());
+    request_checkpoint("msaa_default_action")?;
     let default_action: Option<String> = unsafe { acc.get_accDefaultAction(&self_var) }
         .ok()
         .map(|b| b.to_string())
         .filter(|s| !s.trim().is_empty());
 
-    // accLocation: out left, top, width, height (screen coords).
-    let rect: Option<(i32, i32, i32, i32)> = {
-        let mut l = 0i32;
-        let mut t = 0i32;
-        let mut w = 0i32;
-        let mut h = 0i32;
-        if unsafe { acc.accLocation(&mut l, &mut t, &mut w, &mut h, &self_var) }.is_ok()
+    request_checkpoint("msaa_state")?;
+    let state = legacy_state(
+        unsafe { acc.get_accState(&self_var) }
+            .ok()
+            .and_then(|v| unsafe { variant_to_i32(&v) })
+            .unwrap_or(0) as u32,
+    );
+    let role = role_int.unwrap_or(0);
+    let actions = actions_for(role, default_action.as_deref());
+    let mut next_parent = parent_idx;
+    if !actions.is_empty() || name.is_some() || state.focused {
+        request_checkpoint("msaa_location")?;
+        let (mut l, mut t, mut w, mut h) = (0i32, 0i32, 0i32, 0i32);
+        let rect = if unsafe { acc.accLocation(&mut l, &mut t, &mut w, &mut h, &self_var) }.is_ok()
             && w > 0
             && h > 0
         {
-            Some((l, t, l + w, t + h))
+            l.checked_add(w)
+                .zip(t.checked_add(h))
+                .map(|(r, b)| (l, t, r, b))
         } else {
             None
-        }
-    };
-
-    let role = role_int.unwrap_or(0);
-    let control_type = role_to_control_type(role);
-    let actions = actions_for(role, default_action.as_deref());
-    let is_actionable = !actions.is_empty();
-    let has_content = name.is_some();
-
-    if is_actionable || has_content {
-        let (center_x, center_y) = rect
-            .map(|(l, t, r, b)| ((l + r) / 2, (t + b) / 2))
-            .unwrap_or((0, 0));
-
-        // MSAA does not expose a cheap enabled flag in the cua port; default
-        // true. `get_accState` & `STATE_SYSTEM_UNAVAILABLE` could refine this
-        // later if a caller needs disabled-state fidelity on the fallback path.
-        let enabled = true;
-
-        let node = if is_actionable {
-            let idx = *counter;
-            *counter += 1;
-            UiaNode {
-                element_index: Some(idx),
-                control_type: control_type.clone(),
-                name: name.clone(),
-                value: None,
-                automation_id: None,
-                help_text: None,
-                actions: actions.clone(),
-                element: acc.cast().ok(),
-                center_x,
-                center_y,
-                rect,
-                msaa_role: role_int,
-                depth,
-                parent_element_index: parent_index,
-                enabled,
-                focused: false,
-                selected: None,
-                expanded: None,
-            }
-        } else {
-            UiaNode {
-                element_index: None,
-                control_type: control_type.clone(),
-                name: name.clone(),
-                value: None,
-                automation_id: None,
-                help_text: None,
-                actions: Vec::new(),
-                element: acc.cast().ok(),
-                center_x: 0,
-                center_y: 0,
-                rect,
-                msaa_role: role_int,
-                depth,
-                parent_element_index: parent_index,
-                enabled,
-                focused: false,
-                selected: None,
-                expanded: None,
-            }
         };
-        // Track this node as the parent for its descendants only when it
-        // received an element_index (only indexed rows are addressable).
-        let next_parent = node.element_index.or(parent_index);
-        nodes.push(node);
-
-        // Recurse via accChildCount + get_accChild.
-        let child_count = unsafe { acc.accChildCount() }.unwrap_or(0);
-        for i in 1..=child_count {
-            let child_var = unsafe { child_id_variant(i) };
-            // accChild returns IDispatch — query for IAccessible.
-            if let Ok(child_disp) = unsafe { acc.get_accChild(&child_var) } {
-                if let Ok(child_acc) = child_disp.cast::<IAccessible>() {
-                    unsafe {
-                        walk(
-                            &child_acc,
-                            depth + 1,
-                            next_parent,
-                            nodes,
-                            counter,
-                            total,
-                            max_depth,
-                            max_total,
-                        )
-                    };
-                }
-            }
-        }
-        return;
+        next_parent = Some(nodes.len() as u32);
+        nodes.push(UiaNode {
+            control_type: role_to_control_type(role),
+            name,
+            value: None,
+            automation_id: None,
+            help_text: None,
+            actions: if state.enabled { actions } else { vec![] },
+            element: acc.cast().ok(),
+            rect,
+            msaa_role: role_int,
+            depth,
+            parent_idx,
+            enabled: state.enabled,
+            focused: state.focused,
+            selected: state.selected,
+            expanded: state.expanded,
+        });
     }
 
-    // Non-emitting path (filtered out by !is_actionable && !has_content): still
-    // recurse, propagating the same parent_index.
+    if !budget.can_descend(depth) {
+        return Ok(());
+    }
+    request_checkpoint("msaa_child_count")?;
     let child_count = unsafe { acc.accChildCount() }.unwrap_or(0);
     for i in 1..=child_count {
+        if !budget.take_child(depth) {
+            break;
+        }
+        request_checkpoint("msaa_child")?;
         let child_var = unsafe { child_id_variant(i) };
         if let Ok(child_disp) = unsafe { acc.get_accChild(&child_var) } {
+            request_checkpoint("msaa_child_interface")?;
             if let Ok(child_acc) = child_disp.cast::<IAccessible>() {
-                unsafe {
-                    walk(
-                        &child_acc,
-                        depth + 1,
-                        parent_index,
-                        nodes,
-                        counter,
-                        total,
-                        max_depth,
-                        max_total,
-                    )
-                };
+                walk(&child_acc, depth + 1, next_parent, nodes, budget)?;
             }
         }
     }
+    Ok(())
 }
 
 /// Construct a `VT_I4` VARIANT carrying `id` (used for `CHILDID_SELF` and child
@@ -446,11 +335,7 @@ fn role_to_control_type(role: i32) -> String {
     .into()
 }
 
-/// Compute `actions=[...]` for an MSAA element. Roles with a meaningful default
-/// action get `invoke`. Dropdown-flavored roles ALSO get `expand` so callers can
-/// address the dropdown half separately — a click step routes `action:"expand"`
-/// to a right-edge click rather than just calling `accDoDefaultAction` (which
-/// fires the press half).
+/// Preserve observed dropdown semantics separately from the default action.
 fn actions_for(role: i32, default_action: Option<&str>) -> Vec<String> {
     let has_action = default_action
         .map(|s| !s.trim().is_empty())
@@ -483,4 +368,33 @@ fn actions_for(role: i32, default_action: Option<&str>) -> Vec<String> {
         actions.push("expand".into());
     }
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_state_distinguishes_unknown_from_disabled_or_collapsed() {
+        assert_eq!(
+            legacy_state(0),
+            LegacyState {
+                enabled: true,
+                focused: false,
+                selected: None,
+                expanded: None,
+            }
+        );
+        let state = legacy_state(
+            STATE_SYSTEM_UNAVAILABLE | STATE_SYSTEM_SELECTABLE | STATE_SYSTEM_COLLAPSED,
+        );
+        assert!(!state.enabled);
+        assert_eq!(state.selected, Some(false));
+        assert_eq!(state.expanded, Some(false));
+        let state =
+            legacy_state(STATE_SYSTEM_FOCUSED | STATE_SYSTEM_SELECTED | STATE_SYSTEM_EXPANDED);
+        assert!(state.focused);
+        assert_eq!(state.selected, Some(true));
+        assert_eq!(state.expanded, Some(true));
+    }
 }

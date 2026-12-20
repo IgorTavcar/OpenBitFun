@@ -71,26 +71,6 @@ fn ownership_key_is_stable_and_scoped_by_workspace_and_product() {
     assert!(first.as_str().bytes().all(|byte| byte.is_ascii_hexdigit()));
 }
 
-#[cfg(unix)]
-#[test]
-fn ownership_key_preserves_non_utf8_workspace_bytes() {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
-
-    let root = tempdir().expect("workspace root");
-    let first_path = root.path().join(OsString::from_vec(vec![b'w', 0x80]));
-    let second_path = root.path().join(OsString::from_vec(vec![b'w', 0x81]));
-    std::fs::create_dir(&first_path).expect("first non-UTF-8 workspace");
-    std::fs::create_dir(&second_path).expect("second non-UTF-8 workspace");
-
-    let first =
-        RuntimeOwnershipKey::for_workspace(&first_path, "openbitfun").expect("first ownership key");
-    let second = RuntimeOwnershipKey::for_workspace(&second_path, "openbitfun")
-        .expect("second ownership key");
-
-    assert_ne!(first, second);
-}
-
 #[test]
 fn embedded_owners_can_coexist_but_shared_ownership_is_exclusive() {
     let workspace = tempdir().expect("workspace");

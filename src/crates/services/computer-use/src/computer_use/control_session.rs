@@ -1,6 +1,7 @@
 //! Desktop GUI resource admission. Runtime remains the task/permission owner.
 use openbitfun_agent_tools::computer_use_control::{
-    ControlClick, ControlMode, ControlPointer, ControlSnapshot, ObservationScope,
+    ControlActionPolicy, ControlClick, ControlMode, ControlPointer, ControlSnapshot,
+    ObservationScope,
 };
 use openbitfun_agent_tools::computer_use_host::ComputerUseActionLease;
 use std::cell::Cell;
@@ -36,6 +37,9 @@ thread_local! { static TOKEN: Cell<Option<ControlToken>> = const { Cell::new(Non
 struct Resource {
     admission: Admission<Executor>,
     preview: Option<ControlPreview>,
+    // One action may publish several frames. Action sequence alone cannot
+    // distinguish those frames, or tell a client when a capture has finished.
+    preview_revision: u64,
     process: Option<super::process_identity::ProcessIdentity>,
 }
 static RESOURCE: OnceLock<Mutex<Resource>> = OnceLock::new();
@@ -160,6 +164,9 @@ fn projected(r: &Resource) -> ControlSnapshot {
         "observation-id-v1".into(),
         "app-sharing-v1".into(),
         "permission-requests-v1".into(),
+        "ax-tree-diff-v1".into(),
+        "rel-xy-v1".into(),
+        "app-semantic-actions-v1".into(),
     ];
     // Backend routes, not a claim that every control implements them. These
     // facts let the agent plan before sending unsupported canvas operations.
@@ -168,7 +175,9 @@ fn projected(r: &Resource) -> ControlSnapshot {
         [
             "window-capture",
             "window-target-v1",
+            "window-frame-feedback-v1",
             "activate-app-v1",
+            "show-window-v1",
             "app-zoom-v1",
             "background-ax-semantic-input",
             "background-directed-keyboard",
@@ -183,10 +192,14 @@ fn projected(r: &Resource) -> ControlSnapshot {
         [
             "window-capture",
             "window-target-v1",
+            "window-frame-feedback-v1",
             "activate-app-v1",
+            "show-window-v1",
             "app-zoom-v1",
             "background-uia-semantic-input",
             "background-window-messages",
+            "background-image-scroll-v1",
+            "foreground-only-key-chords-v1",
             "foreground-seat-input",
         ]
         .map(str::to_owned),
@@ -195,6 +208,7 @@ fn projected(r: &Resource) -> ControlSnapshot {
     s.capabilities.extend(
         [
             "portal-capture",
+            "app-zoom-v1",
             "background-atspi-semantic-input",
             "foreground-portal-seat-input",
         ]
@@ -251,10 +265,18 @@ async fn wait_for_snapshot_change(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn start(owner: &str, mode: ControlMode) -> Result<ControlSnapshot, String> {
+    start_for_turn(owner, None, mode)
+}
+pub(crate) fn start_for_turn(
+    owner: &str,
+    turn: Option<&str>,
+    mode: ControlMode,
+) -> Result<ControlSnapshot, String> {
     let generation = {
         let mut r = locked()?;
-        let generation = r.admission.begin_start(owner, mode)?;
+        let generation = r.admission.begin_start_for_turn(owner, turn, mode)?;
         r.preview = None;
         r.process = None;
         SCOPE_CHANGED.notify_waiters();
@@ -421,21 +443,25 @@ pub(crate) fn target_allowed(target: &str) -> Result<(), String> {
     }
     Ok(())
 }
-pub(crate) fn record_pointer(x: f64, y: f64, click: bool) {
-    if !x.is_finite() || !y.is_finite() || input_allowed().is_err() {
-        return;
-    }
-    let target = if let Ok(mut r) = locked() {
-        if check_context(&r).is_err() || !r.admission.busy {
-            return;
+
+fn is_directed_input(action: &str) -> bool {
+    ControlActionPolicy::for_action(action)
+        .is_some_and(|policy| policy.target && !policy.foreground && !policy.observation)
+}
+
+impl Resource {
+    fn record_pointer(&mut self, x: f64, y: f64, click: bool) {
+        let snapshot = &mut self.admission.snapshot;
+        // OCR can publish a frame while locating the target inside this same
+        // lease. Once input lands, only a subsequent capture can show its result.
+        if snapshot.action.as_deref().is_some_and(is_directed_input) {
+            self.preview = None;
         }
         let occurred_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let sequence = r
-            .admission
-            .snapshot
+        let sequence = snapshot
             .pointer
             .as_ref()
             .map_or(1, |p| p.sequence.saturating_add(1));
@@ -447,13 +473,9 @@ pub(crate) fn record_pointer(x: f64, y: f64, click: bool) {
                 occurred_at_ms,
             })
         } else {
-            r.admission
-                .snapshot
-                .pointer
-                .as_ref()
-                .and_then(|p| p.last_click.clone())
+            snapshot.pointer.as_ref().and_then(|p| p.last_click.clone())
         };
-        r.admission.snapshot.pointer = Some(ControlPointer {
+        snapshot.pointer = Some(ControlPointer {
             x,
             y,
             click,
@@ -461,6 +483,18 @@ pub(crate) fn record_pointer(x: f64, y: f64, click: bool) {
             occurred_at_ms,
             last_click,
         });
+    }
+}
+
+pub(crate) fn record_pointer(x: f64, y: f64, click: bool) {
+    if !x.is_finite() || !y.is_finite() || input_allowed().is_err() {
+        return;
+    }
+    let target = if let Ok(mut r) = locked() {
+        if check_context(&r).is_err() || !r.admission.busy {
+            return;
+        }
+        r.record_pointer(x, y, click);
         r.admission.snapshot.target.clone()
     } else {
         return;
@@ -487,7 +521,14 @@ pub(crate) fn record_pointer(x: f64, y: f64, click: bool) {
     let _ = target;
 }
 pub fn acquire(owner: &str, action: &str) -> Result<Box<dyn ComputerUseActionLease>, String> {
-    let token = admit_action(&mut *locked()?, owner, action, &SCOPE_CHANGED)?;
+    acquire_for_turn(owner, None, action)
+}
+pub(crate) fn acquire_for_turn(
+    owner: &str,
+    turn: Option<&str>,
+    action: &str,
+) -> Result<Box<dyn ComputerUseActionLease>, String> {
+    let token = admit_action(&mut *locked()?, owner, turn, action, &SCOPE_CHANGED)?;
     Ok(Box::new(Lease {
         token,
         complete: false,
@@ -496,11 +537,31 @@ pub fn acquire(owner: &str, action: &str) -> Result<Box<dyn ComputerUseActionLea
 fn admit_action(
     resource: &mut Resource,
     owner: &str,
+    turn: Option<&str>,
     action: &str,
     changed: &tokio::sync::Notify,
 ) -> Result<ControlToken, String> {
     let generation = resource.admission.snapshot.generation;
-    let token = resource.admission.admit(owner, action, executor())?;
+    let token = resource
+        .admission
+        .admit_for_turn(owner, turn, action, executor())?;
+    // Invalidate only after admission, while holding the resource lock. All
+    // directed inputs (including the one-step aliases of app_batch) finish
+    // with an observation, which can fail or return AX only. Global pointer
+    // and keyboard operations keep the last observed image until a new read.
+    let observes_window = matches!(
+        action,
+        "get_app_state"
+            | "screenshot"
+            | "describe_screen"
+            | "app_wait_for"
+            | "activate_app"
+            | "build_interactive_view"
+            | "build_visual_mark_view"
+    ) || (action == "wait" && resource.admission.snapshot.target.is_some());
+    if is_directed_input(action) || observes_window {
+        resource.preview = None;
+    }
     // The first action may implicitly start control without start_control or
     // a bound target. Wake idle observers before native work can block.
     if resource.admission.snapshot.generation != generation {
@@ -566,6 +627,7 @@ fn stop_native(ticket: u64) -> Result<(), String> {
 
 #[derive(Clone, serde::Serialize)]
 pub struct ControlPreview {
+    pub preview_revision: u64,
     pub target: String,
     pub image_base64: String,
     pub mime_type: &'static str,
@@ -579,28 +641,55 @@ pub struct ControlPreview {
     pub target_revision: u64,
 }
 
+/// JPEG made from this capture only. A visual decision can consume it directly
+/// without encoding the full-sized frame again or reading the UI preview cache.
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+pub(super) struct WindowJpeg {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+pub(super) fn encode_window_preview(bytes: &[u8], width: u32, height: u32) -> Option<WindowJpeg> {
+    use image::buffer::ConvertBuffer;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    // Borrow native pixels. Avoid copying the whole window before downsizing
+    // and never enlarge a small window just to send it back to the model.
+    let source = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, bytes)?;
+    let scale = (1280.0 / f64::from(width)).min(800.0 / f64::from(height));
+    let rgb: image::RgbImage = if scale < 1.0 {
+        let fit = |n| ((f64::from(n) * scale).round() as u32).max(1);
+        image::imageops::thumbnail(&source, fit(width), fit(height)).convert()
+    } else {
+        source.convert()
+    };
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75)
+        .encode_image(&rgb)
+        .ok()?;
+    Some(WindowJpeg {
+        bytes: jpeg,
+        width: rgb.width(),
+        height: rgb.height(),
+    })
+}
+
 /// Capture callers pass the identity saved before native work, never retag a
 /// late frame with snapshot() after a new task has acquired the device.
-pub(crate) fn publish_rgba(
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(super) fn publish_rgba(
     scope: &ObservationScope,
     bytes: &[u8],
     width: u32,
     height: u32,
     bounds: [f64; 4],
-) {
-    let Some(image) = image::RgbaImage::from_raw(width, height, bytes.to_vec()) else {
-        return;
-    };
-    let image = image::DynamicImage::ImageRgba8(image)
-        .thumbnail(1280, 800)
-        .to_rgb8();
-    let mut jpeg = Vec::new();
-    if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75)
-        .encode_image(&image)
-        .is_ok()
-    {
-        publish_jpeg(scope, &jpeg, [image.width(), image.height()], bounds);
-    }
+) -> Option<WindowJpeg> {
+    let jpeg = encode_window_preview(bytes, width, height)?;
+    publish_jpeg(scope, &jpeg.bytes, [jpeg.width, jpeg.height], bounds);
+    Some(jpeg)
 }
 pub(crate) fn publish_jpeg(
     scope: &ObservationScope,
@@ -618,7 +707,8 @@ pub(crate) fn publish_jpeg(
     if dimensions.contains(&0) {
         return;
     }
-    let frame = ControlPreview {
+    let mut frame = ControlPreview {
+        preview_revision: 0,
         target: target.clone(),
         image_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         mime_type: "image/jpeg",
@@ -635,26 +725,180 @@ pub(crate) fn publish_jpeg(
         if check_context(&r).is_ok()
             && ObservationScope::from_control(&r.admission.snapshot) == *scope
         {
+            r.preview_revision = r.preview_revision.saturating_add(1);
+            frame.preview_revision = r.preview_revision;
             r.preview = Some(frame);
         }
     }
 }
+fn matching_frame<'a>(
+    resource: &'a Resource,
+    status: &ControlSnapshot,
+) -> Option<&'a ControlPreview> {
+    resource.preview.as_ref().filter(|frame| {
+        active(resource)
+            && frame.generation == status.generation
+            && frame.target_revision == status.target_revision
+            && Some(&frame.target) == status.target.as_ref()
+    })
+}
+
+/// Zero means no current frame. Read just the revision for status observers
+/// without copying or transferring the JPEG on every status update.
+pub fn preview_revision(status: &ControlSnapshot) -> Result<u64, String> {
+    Ok(matching_frame(&*locked()?, status).map_or(0, |frame| frame.preview_revision))
+}
+
 pub fn preview(generation: u64) -> Result<Option<ControlPreview>, String> {
     let r = locked()?;
     if r.admission.snapshot.generation != generation || !active(&r) {
         return Err("[CONTROL_STALE] Control session changed".into());
     }
-    Ok(r.preview
-        .as_ref()
-        .filter(|p| {
-            p.generation == generation && p.target_revision == r.admission.snapshot.target_revision
-        })
-        .cloned())
+    Ok(matching_frame(&r, &r.admission.snapshot).cloned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn preview_fixture() -> Resource {
+        let mut resource = Resource::default();
+        let changed = tokio::sync::Notify::new();
+        let generation = resource
+            .admission
+            .begin_start("task", ControlMode::Foreground)
+            .unwrap();
+        resource.admission.finish_start(generation).unwrap();
+        let token = admit_action(&mut resource, "task", None, "screenshot", &changed).unwrap();
+        resource.admission.bind("window".into()).unwrap();
+        resource.admission.release(token, true);
+        let status = projected(&resource);
+        resource.preview = Some(ControlPreview {
+            preview_revision: 3,
+            target: "window".into(),
+            image_base64: String::new(),
+            mime_type: "image/jpeg",
+            width: 1,
+            height: 1,
+            origin_x: 0.,
+            origin_y: 0.,
+            span_width: 1.,
+            span_height: 1.,
+            generation: status.generation,
+            target_revision: status.target_revision,
+        });
+        resource
+    }
+
+    #[test]
+    fn computer_use_preview_is_scoped_and_cleared_on_reobservation() {
+        let mut resource = preview_fixture();
+        let mut status = projected(&resource);
+        let changed = tokio::sync::Notify::new();
+        assert_eq!(
+            matching_frame(&resource, &status).unwrap().preview_revision,
+            3
+        );
+        status.target_revision += 1;
+        assert!(matching_frame(&resource, &status).is_none());
+        admit_action(&mut resource, "task", None, "get_app_state", &changed).unwrap();
+        assert!(resource.preview.is_none());
+    }
+
+    #[test]
+    fn failed_or_ax_only_observation_cannot_reuse_a_previous_actions_preview() {
+        let changed = tokio::sync::Notify::new();
+        for action in [
+            "get_app_state",
+            "screenshot",
+            "describe_screen",
+            "wait",
+            "app_wait_for",
+            "activate_app",
+            "build_interactive_view",
+            "build_visual_mark_view",
+            "app_batch",
+            "app_click",
+            "app_type_text",
+            "app_key_chord",
+            "app_scroll",
+            "app_drag",
+            "interactive_click",
+            "interactive_type_text",
+            "interactive_scroll",
+            "visual_click",
+        ] {
+            let mut resource = preview_fixture();
+            let scope = ObservationScope::from_control(&projected(&resource));
+            let token = admit_action(&mut resource, "task", None, action, &changed).unwrap();
+            assert!(resource.preview.is_none(), "{action}");
+            // The lease completes normally even when no new image was obtained.
+            resource.admission.release(token, true);
+            let status = projected(&resource);
+            assert!(matching_frame(&resource, &status).is_none(), "{action}");
+            assert_eq!(ObservationScope::from_control(&status), scope, "{action}");
+            assert!(active(&resource), "{action}");
+        }
+    }
+
+    #[test]
+    fn directed_pointer_discards_ocr_preview_but_keeps_the_post_input_capture() {
+        let changed = tokio::sync::Notify::new();
+        for action in ["app_click", "app_scroll", "app_type_text", "app_batch"] {
+            let mut resource = preview_fixture();
+            let mut frame = resource.preview.clone().unwrap();
+            let token = admit_action(&mut resource, "task", None, action, &changed).unwrap();
+            frame.preview_revision += 1;
+            resource.preview = Some(frame.clone());
+            resource.record_pointer(1., 2., action != "app_scroll");
+            assert!(resource.preview.is_none(), "{action}");
+            let pointer = resource.admission.snapshot.pointer.as_ref().unwrap();
+            assert_eq!((pointer.x, pointer.y), (1., 2.));
+            assert_eq!(pointer.last_click.is_some(), action != "app_scroll");
+            if action == "app_batch" {
+                // Each step can perform its own OCR lookup before the final read.
+                resource.preview = Some(frame.clone());
+                resource.record_pointer(3., 4., false);
+                assert!(resource.preview.is_none());
+            }
+            frame.preview_revision += 1;
+            resource.preview = Some(frame);
+            resource.admission.release(token, true);
+            let status = projected(&resource);
+            assert_eq!(
+                matching_frame(&resource, &status).unwrap().preview_revision,
+                5
+            );
+        }
+    }
+
+    #[test]
+    fn global_input_and_rejected_reads_keep_the_owners_last_preview() {
+        let mut resource = preview_fixture();
+        let changed = tokio::sync::Notify::new();
+        assert!(admit_action(&mut resource, "other", None, "get_app_state", &changed).is_err());
+        for action in [
+            "click",
+            "click_target",
+            "key_chord",
+            "type_text",
+            "paste",
+            "scroll",
+            "drag",
+        ] {
+            let token = admit_action(&mut resource, "task", None, action, &changed).unwrap();
+            assert!(admit_action(&mut resource, "task", None, "app_batch", &changed).is_err());
+            if matches!(action, "click" | "click_target" | "scroll" | "drag") {
+                resource.record_pointer(1., 2., matches!(action, "click" | "click_target"));
+            }
+            resource.admission.release(token, true);
+            let status = projected(&resource);
+            assert_eq!(
+                matching_frame(&resource, &status).unwrap().preview_revision,
+                3,
+                "{action}"
+            );
+        }
+    }
     #[tokio::test(start_paused = true)]
     async fn implicit_first_action_wakes_idle_status_without_notifying_later_actions() {
         let changed = tokio::sync::Notify::new();
@@ -665,7 +909,14 @@ mod tests {
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(std::future::Future::poll(wait.as_mut(), &mut context).is_pending());
 
-        let first = admit_action(&mut resource.lock().unwrap(), "task", "wait", &changed).unwrap();
+        let first = admit_action(
+            &mut resource.lock().unwrap(),
+            "task",
+            None,
+            "wait",
+            &changed,
+        )
+        .unwrap();
         let std::task::Poll::Ready(snapshot) =
             std::future::Future::poll(wait.as_mut(), &mut context)
         else {
@@ -687,7 +938,14 @@ mod tests {
         let notification = changed.notified();
         tokio::pin!(notification);
         notification.as_mut().enable();
-        let next = admit_action(&mut resource.lock().unwrap(), "task", "wait", &changed).unwrap();
+        let next = admit_action(
+            &mut resource.lock().unwrap(),
+            "task",
+            None,
+            "wait",
+            &changed,
+        )
+        .unwrap();
         assert!(std::future::Future::poll(notification.as_mut(), &mut context).is_pending());
         assert!(resource
             .lock()

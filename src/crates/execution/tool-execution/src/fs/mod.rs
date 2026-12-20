@@ -3,7 +3,7 @@ pub mod delete_path;
 pub mod document;
 pub mod edit_file;
 pub mod listing;
-pub mod read_file;
+pub use obf_agent_runtime::host::tools::read_file;
 pub mod write_file;
 
 pub use backend::{FileSystem, LocalFileSystem};

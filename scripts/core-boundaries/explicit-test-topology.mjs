@@ -224,6 +224,7 @@ export const aiAdaptersIntegrationTestTargets = [
     path: 'tests/ai_protocol_contracts.rs',
     leaves: [
       'tests/ai_protocol_contracts/model_selector.rs',
+      'tests/ai_protocol_contracts/request_logging.rs',
       'tests/ai_protocol_contracts/openai_empty_content_parts.rs',
     ],
     forbidRequiredFeatures: true,

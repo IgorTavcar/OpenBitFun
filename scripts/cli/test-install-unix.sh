@@ -11,6 +11,8 @@ TARGET="$1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 TEST_ROOT="$(mktemp -d)"
+# install.sh resolves the physical directory, including /var -> /private/var.
+TEST_ROOT="$(cd "$TEST_ROOT" && pwd -P)"
 trap 'rm -rf "$TEST_ROOT"' EXIT
 
 ORIGINAL_HOME="$HOME"
@@ -19,6 +21,7 @@ export CARGO_HOME="${CARGO_HOME:-${ORIGINAL_HOME}/.cargo}"
 export HOME="${TEST_ROOT}/home"
 export OPENBITFUN_CLI_BIN_DIR="${TEST_ROOT}/bin"
 export CARGO_BUILD_TARGET="$TARGET"
+export OPENBITFUN_CLI_REMOTE_DESKTOP=1
 mkdir -p "$HOME"
 
 hash_file() {
@@ -34,6 +37,11 @@ bash "${REPO_ROOT}/src/apps/cli/install.sh"
 
 "${OPENBITFUN_CLI_BIN_DIR}/openbitfun" --version >/dev/null
 [ -f "${OPENBITFUN_CLI_BIN_DIR}/resources/ext-host/extension-host.js" ]
+[ -x "${OPENBITFUN_CLI_BIN_DIR}/resources/openbitfun-rd-stream/openbitfun-rd-stream" ]
+verify_media() {
+  node "$SCRIPT_DIR/stage-remote-desktop.mjs" --verify "${OPENBITFUN_CLI_BIN_DIR}/resources/openbitfun-rd-stream" --probe
+}
+verify_media
 
 for rc_file in "$HOME/.bashrc" "$HOME/.zshrc"; do
   [ "$(grep -Fc '# >>> OpenBitFun CLI PATH (managed by src/apps/cli/install.sh) >>>' "$rc_file")" -eq 1 ]
@@ -62,3 +70,4 @@ if PATH="${SHIM_DIR}:$PATH" \
 fi
 
 [ "$(hash_file "${OPENBITFUN_CLI_BIN_DIR}/openbitfun")" = "$PRIMARY_HASH" ]
+verify_media

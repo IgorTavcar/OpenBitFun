@@ -1,6 +1,7 @@
 [package]
 name = "openbitfun-runtime-services"
 version.workspace = true
+license-file.workspace = true
 authors.workspace = true
 edition.workspace = true
 description = "Typed runtime service assembly for OpenBitFun runtimes"
@@ -11,11 +12,12 @@ crate-type = ["rlib"]
 
 [features]
 default = []
-test-support = []
+test-support = ["obf-agent-runtime/test-support"]
 
 [dependencies]
-openbitfun-events = { path = "../../contracts/events" }
-openbitfun-runtime-ports = { path = "../../contracts/runtime-ports", features = ["git-port", "remote-exec-port", "remote-workspace-ports", "runtime-event-port", "terminal-port", "workspace-ports"] }
+obf-agent-runtime = { workspace = true }
+openbitfun-events = { version = "2.0.0", path = "../../contracts/events" }
+openbitfun-runtime-ports = { version = "2.0.0", path = "../../contracts/runtime-ports", features = ["git-port", "remote-exec-port", "remote-workspace-ports", "runtime-event-port", "terminal-port", "workspace-ports"] }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 log = { workspace = true }

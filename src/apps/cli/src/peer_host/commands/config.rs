@@ -33,6 +33,13 @@ pub(crate) async fn get_config(args: &Value) -> Result<Value, String> {
         .await
         .map_err(|e| format!("Failed to get config service: {e}"))?;
 
+    if optional_bool(request, "modelApiSettings") == Some(true) {
+        return config_service
+            .model_api_settings(path.as_deref().unwrap_or_default())
+            .await
+            .map_err(|e| e.to_string());
+    }
+
     match config_service.get_config::<Value>(path.as_deref()).await {
         Ok(config) => Ok(config),
         Err(e) => {
@@ -88,6 +95,18 @@ pub(crate) async fn get_configs(args: &Value) -> Result<Value, String> {
     Ok(json!(configs))
 }
 
+pub(crate) async fn get_image_generation_providers() -> Result<Value, String> {
+    serde_json::to_value(openbitfun_core::agentic::image_generation::image_provider_presets())
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn test_image_generation_service(args: &Value) -> Result<Value, String> {
+    let request = serde_json::from_value(request_value(args).clone())
+        .map_err(|error| format!("Invalid image service test: {error}"))?;
+    let result = openbitfun_core::agentic::image_generation::test_service_request(request).await;
+    serde_json::to_value(result).map_err(|error| error.to_string())
+}
+
 pub(crate) async fn set_config(state: &PeerHostState, args: &Value) -> Result<Value, String> {
     let request = request_value(args);
     let path = request
@@ -101,9 +120,16 @@ pub(crate) async fn set_config(state: &PeerHostState, args: &Value) -> Result<Va
         .cloned()
         .ok_or_else(|| "Missing 'value' field".to_string())?;
 
+    let expected_media = request
+        .get("expectedMedia")
+        .filter(|value| !value.is_null())
+        .cloned();
+    if expected_media.is_some() && path != "media" {
+        return Err("An image service snapshot requires the media path".into());
+    }
     let outcome = global_shared_product_control_executor()
         .await?
-        .configure_legacy_path(&path, value)
+        .configure_legacy_path_with_snapshot(&path, value, expected_media)
         .await
         .map_err(|error| {
             tracing::error!(
@@ -198,4 +224,106 @@ pub(crate) async fn get_agent_profile_configs() -> Result<Value, String> {
             .map_err(|e| format!("Failed to get agent profile configs: {e}"))?;
     serde_json::to_value(configs)
         .map_err(|e| format!("Failed to serialize agent profile configs: {e}"))
+}
+
+pub(crate) async fn export_config() -> Result<Value, String> {
+    let config_service = get_global_config_service()
+        .await
+        .map_err(|error| format!("Failed to get config service: {error}"))?;
+    let export = config_service
+        .export_config()
+        .await
+        .map_err(|error| format!("Failed to export config: {error}"))?;
+    serde_json::to_value(export)
+        .map_err(|error| format!("Failed to serialize config export: {error}"))
+}
+
+pub(crate) async fn import_config(args: &Value) -> Result<Value, String> {
+    let request = request_value(args);
+    let config_data = request
+        .get("configData")
+        .or_else(|| request.get("config_data"))
+        .cloned()
+        .ok_or_else(|| "Missing 'config_data' field".to_string())?;
+    let export: openbitfun_core::service::config::ConfigExport =
+        serde_json::from_value(config_data)
+            .map_err(|error| format!("Failed to parse OpenBitFun config export: {error}"))?;
+    let config_service = get_global_config_service()
+        .await
+        .map_err(|error| format!("Failed to get config service: {error}"))?;
+    let result = config_service
+        .import_config(export)
+        .await
+        .map_err(|error| format!("Failed to import config: {error}"))?;
+    if result.success {
+        if let Ok(factory) =
+            openbitfun_core::infrastructure::ai::AIClientFactory::get_global().await
+        {
+            factory.invalidate_cache();
+        }
+    }
+    serde_json::to_value(result)
+        .map_err(|error| format!("Failed to serialize import result: {error}"))
+}
+
+pub(crate) async fn get_global_config_status() -> Result<Value, String> {
+    Ok(json!(
+        openbitfun_core::service::config::GlobalConfigManager::is_initialized()
+    ))
+}
+
+pub(crate) async fn get_global_config_health() -> Result<Value, String> {
+    Ok(json!(
+        openbitfun_core::service::config::GlobalConfigManager::is_initialized()
+    ))
+}
+
+pub(crate) async fn validate_config() -> Result<Value, String> {
+    let config_service = get_global_config_service()
+        .await
+        .map_err(|error| format!("Failed to get config service: {error}"))?;
+    let report = config_service
+        .validate_config()
+        .await
+        .map_err(|error| format!("Failed to validate config: {error}"))?;
+    serde_json::to_value(report)
+        .map_err(|error| format!("Failed to serialize validation report: {error}"))
+}
+
+pub(crate) async fn reset_config(args: &Value) -> Result<Value, String> {
+    let request = request_value(args);
+    let path = request
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|s| !s.is_empty());
+    let config_service = get_global_config_service()
+        .await
+        .map_err(|error| format!("Failed to get config service: {error}"))?;
+    config_service
+        .reset_config(path.as_deref())
+        .await
+        .map_err(|error| format!("Failed to reset config: {error}"))?;
+    let should_invalidate = path.as_deref().is_none_or(|p| p.starts_with("ai"));
+    if should_invalidate {
+        if let Ok(factory) =
+            openbitfun_core::infrastructure::ai::AIClientFactory::get_global().await
+        {
+            factory.invalidate_cache();
+        }
+    }
+    let message = match path {
+        Some(path) => format!("Configuration '{path}' reset successfully"),
+        None => "All configurations reset successfully".to_string(),
+    };
+    Ok(Value::String(message))
+}
+
+pub(crate) async fn canonicalize_agent_profile_configs() -> Result<Value, String> {
+    let report =
+        openbitfun_core::service::config::mode_config_canonicalizer::canonicalize_agent_profile_configs()
+            .await
+            .map_err(|error| format!("Failed to canonicalize agent profile configs: {error}"))?;
+    serde_json::to_value(report)
+        .map_err(|error| format!("Failed to serialize canonicalization report: {error}"))
 }

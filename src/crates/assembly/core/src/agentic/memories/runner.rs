@@ -3,7 +3,6 @@ use crate::agentic::memories::db::{
     MemoryDatabase, MemoryPhase2CandidateRow, MemoryPhase2ClaimOutcome,
     MEMORY_PHASE2_GLOBAL_JOB_KEY,
 };
-use crate::agentic::memories::transcript::redact_memory_secrets;
 use crate::agentic::memories::workspace::{
     memory_workspace_diff, prepare_memory_workspace, reset_memory_workspace_baseline,
     sync_phase2_workspace_inputs, write_workspace_diff, MemoryWorkspaceDiff, AD_HOC_EXTENSION_NAME,
@@ -100,12 +99,11 @@ impl MemoryPhase2Consolidator for InternalAgentMemoryPhase2Consolidator {
             .execute_internal_agent(request, None, Some(20 * 60))
             .await?;
         info!(
-            "Memory phase2 internal agent raw response: workspace_root={}, model_id={:?}, output_bytes={}, duration_ms={}, raw_response=\n{}",
+            "Memory phase2 internal agent response: workspace_root={}, model_id={:?}, output_bytes={}, duration_ms={}",
             memory_root.display(),
             model_id,
             result.text.len(),
-            started_at.elapsed().as_millis(),
-            redact_memory_secrets(&result.text)
+            started_at.elapsed().as_millis()
         );
         Ok(result.text)
     }

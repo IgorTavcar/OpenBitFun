@@ -560,13 +560,31 @@ INSERT INTO background_tasks (
         error_code: Option<String>,
         error_message: Option<String>,
     ) -> OpenBitFunResult<bool> {
+        self.update_task_status_for_owner(
+            task_pk,
+            status,
+            error_code,
+            error_message,
+            self.execution_owner_token.clone(),
+        )
+        .await
+    }
+
+    pub(super) async fn update_task_status_for_owner(
+        &self,
+        task_pk: i64,
+        status: BackgroundTaskStatus,
+        error_code: Option<String>,
+        error_message: Option<String>,
+        expected_owner: String,
+    ) -> OpenBitFunResult<bool> {
         self.with_connection(move |connection| {
             let changed = connection
                 .execute(
                     r#"
 UPDATE background_tasks
 SET status = ?1, error_code = ?2, error_message = ?3, terminal_at_ms = ?4
-WHERE task_pk = ?5 AND status = 'running'
+WHERE task_pk = ?5 AND status = 'running' AND execution_owner_token = ?6
                     "#,
                     params![
                         status.as_str(),
@@ -574,6 +592,7 @@ WHERE task_pk = ?5 AND status = 'running'
                         error_message,
                         status.is_terminal().then(|| unix_time_ms() as i64),
                         task_pk,
+                        expected_owner,
                     ],
                 )
                 .map_err(db_error)?;
@@ -752,6 +771,28 @@ WHERE task_pk = ?3
             }
             transaction.commit().map_err(db_error)?;
             Ok(claimed)
+        })
+        .await
+    }
+
+    /// Transfer only the exact stale execution observed under the parent writer lease.
+    pub(crate) async fn take_stale_task(
+        &self,
+        record: &BackgroundTaskRecord,
+    ) -> OpenBitFunResult<bool> {
+        let pk = record.task_pk;
+        let parent = record.parent_session_id.clone();
+        let old_owner = record.execution_owner_token.clone();
+        let owner = self.execution_owner_token.clone();
+        self.with_connection(move |db| {
+            db.execute(
+                "UPDATE background_tasks SET execution_owner_token = ?1
+                 WHERE task_pk = ?2 AND parent_session_id = ?3 AND status = 'running'
+                   AND execution_owner_token = ?4 AND execution_owner_token != ?1",
+                params![owner, pk, parent, old_owner],
+            )
+            .map(|changed| changed == 1)
+            .map_err(db_error)
         })
         .await
     }
@@ -2068,11 +2109,12 @@ PRAGMA user_version = 2;
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].task_pk, task.task_pk);
         assert!(second_owner
-            .update_task_status(
+            .update_task_status_for_owner(
                 task.task_pk,
                 BackgroundTaskStatus::Interrupted,
                 Some("execution_interrupted".to_string()),
                 Some("execution interrupted".to_string()),
+                stale[0].execution_owner_token.clone(),
             )
             .await
             .expect("reconcile stale task"));
@@ -2080,6 +2122,42 @@ PRAGMA user_version = 2;
             .update_task_status(task.task_pk, BackgroundTaskStatus::Completed, None, None)
             .await
             .expect("late original owner completion"));
+    }
+
+    #[tokio::test]
+    async fn stale_task_can_be_taken_once_and_old_snapshot_cannot_interrupt_it() {
+        let (_root, original) = test_store();
+        let task = original
+            .register_background_task(registration("parent", "child", "turn", None))
+            .await
+            .unwrap();
+        let successor = CoordinationStore::new(original.db_path.clone());
+        let old = successor
+            .stale_running_tasks("parent")
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(successor.take_stale_task(&old).await.unwrap());
+        assert!(!successor.take_stale_task(&old).await.unwrap());
+        assert!(!original
+            .update_task_status(task.task_pk, BackgroundTaskStatus::Completed, None, None)
+            .await
+            .unwrap());
+        assert!(!successor
+            .update_task_status_for_owner(
+                task.task_pk,
+                BackgroundTaskStatus::Interrupted,
+                None,
+                None,
+                old.execution_owner_token
+            )
+            .await
+            .unwrap());
+        assert!(successor
+            .stale_running_tasks("parent")
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

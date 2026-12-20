@@ -196,6 +196,7 @@ pub(crate) struct StartupPage {
     provider_selector: ProviderSelectorState,
     model_config_form: ModelConfigFormState,
     login_form: LoginFormState,
+    github_poller: Option<super::github_login::GitHubAutoPoller>,
     theme_preview_original: Option<Theme>,
 
     // ── System context ──
@@ -285,6 +286,7 @@ impl StartupPage {
             provider_selector: ProviderSelectorState::new(),
             model_config_form: ModelConfigFormState::new(),
             login_form: LoginFormState::new(),
+            github_poller: None,
             theme_preview_original: None,
             agent,
             account_runtime,
@@ -378,6 +380,7 @@ impl StartupPage {
         let mut event_reader = crate::ui::input::EventReader::default();
 
         loop {
+            self.poll_github_login_events();
             terminal.draw(|f| self.render(f))?;
 
             if let Some(events) = event_reader.read_event_batch(Duration::from_millis(50))? {
@@ -1108,6 +1111,7 @@ impl StartupPage {
             | ActionHandler::ExternalHooks
             | ActionHandler::Status
             | ActionHandler::WorkspaceDiff
+            | ActionHandler::PruneSession
             | ActionHandler::CompactSession
             | ActionHandler::GoalPrompt
             | ActionHandler::Editor
@@ -1422,12 +1426,102 @@ impl StartupPage {
             self.login_form.show();
             return;
         };
-        self.login_form.show_account(info, snapshot.devices);
+        self.login_form
+            .show_account(info, snapshot.identity, snapshot.devices);
+    }
+
+    fn cancel_github_poller(&mut self, transaction_id: Option<String>) {
+        let tx = transaction_id.or_else(|| {
+            self.github_poller
+                .as_ref()
+                .map(|poller| poller.transaction_id().to_string())
+        });
+        self.github_poller = None;
+        if let (Some(account), Some(tx_id)) = (self.account_runtime.as_ref(), tx) {
+            let account = Arc::clone(account);
+            tokio::runtime::Handle::current().spawn(async move {
+                account.cancel_github_auth(Some(tx_id)).await;
+            });
+        }
+    }
+
+    fn poll_github_login_events(&mut self) {
+        use super::github_login::GitHubPollEvent;
+        if !self.login_form.is_visible() {
+            if self.github_poller.is_some() {
+                self.cancel_github_poller(None);
+            }
+            return;
+        }
+        let Some(event) = self.github_poller.as_mut().and_then(|p| p.try_recv()) else {
+            return;
+        };
+        match event {
+            GitHubPollEvent::Complete(login) => {
+                self.github_poller = None;
+                self.status = Some(account_login_status_message(&login));
+                self.show_login_form();
+            }
+            GitHubPollEvent::Expired(message) => {
+                self.github_poller = None;
+                self.login_form.set_error(message);
+            }
+            GitHubPollEvent::TransientError(error) => {
+                tracing::debug!(
+                    "Background GitHub sign-in poll hit a transient error: {}",
+                    crate::account::bounded_account_error(&error)
+                );
+            }
+        }
     }
 
     fn handle_login_form_action(&mut self, action: LoginFormAction) -> Option<StartupResult> {
         match action {
-            LoginFormAction::Submit(transaction_id) => {
+            LoginFormAction::SendCode(email) => {
+                self.cancel_github_poller(None);
+                let result = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let account = self.account_runtime.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("Account management is unavailable for this TUI Host")
+                        })?;
+                        account.start_email_sign_in(email, None).await
+                    })
+                });
+                match result {
+                    Ok(challenge) => self.login_form.set_challenge(challenge),
+                    Err(error) => self
+                        .login_form
+                        .set_error(crate::account::email_sign_in_failure(&error.to_string())),
+                }
+            }
+            LoginFormAction::VerifyCode { challenge_id, code } => {
+                let result = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let account = self.account_runtime.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("Account management is unavailable for this TUI Host")
+                        })?;
+                        account.verify_email_sign_in(challenge_id, code).await
+                    })
+                });
+                match result {
+                    Ok(login) => {
+                        self.status = Some(account_login_status_message(&login));
+                        self.show_login_form();
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "Email sign-in failed: {}",
+                            crate::account::bounded_account_error(&error.to_string())
+                        );
+                        self.login_form
+                            .set_error(crate::account::email_sign_in_failure(&error.to_string()))
+                    }
+                }
+            }
+            LoginFormAction::GitHub(transaction_id) => {
+                if transaction_id.is_none() {
+                    self.cancel_github_poller(None);
+                }
                 let result = tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(async {
                         let account = self.account_runtime.as_ref().ok_or_else(|| {
@@ -1439,16 +1533,30 @@ impl StartupPage {
                 use openbitfun_core::service::remote_connect::account_runtime::AccountLoginProgress;
                 match result {
                     Ok(AccountLoginProgress::Authorization(authorization)) => {
-                        self.login_form.set_authorization(authorization)
+                        let status = super::github_login::deliver_github_authorization_link(
+                            &authorization.authorization_url,
+                        );
+                        if let Some(account) = self.account_runtime.as_ref() {
+                            self.github_poller =
+                                Some(super::github_login::GitHubAutoPoller::start(
+                                    &tokio::runtime::Handle::current(),
+                                    Arc::clone(account),
+                                    &authorization,
+                                ));
+                        }
+                        self.login_form
+                            .set_authorization_with_status(authorization, status);
                     }
                     Ok(AccountLoginProgress::Waiting) => self.login_form.set_status(
-                        "Waiting for sign-in. Complete it in your browser, then press Enter.",
+                        "Still waiting for browser authorization… (O Open again, C Copy link)",
                     ),
                     Ok(AccountLoginProgress::Complete(login)) => {
+                        self.github_poller = None;
                         self.status = Some(account_login_status_message(&login));
                         self.show_login_form();
                     }
                     Err(error) => {
+                        self.github_poller = None;
                         tracing::warn!(
                             "Login failed: {}",
                             crate::account::bounded_account_error(&error.to_string())
@@ -1460,7 +1568,30 @@ impl StartupPage {
                     }
                 }
             }
+            LoginFormAction::OpenBrowser(url) => {
+                match super::github_login::open_github_url_in_browser(&url) {
+                    Ok(()) => self.login_form.set_status(
+                        "Opened GitHub sign-in in your browser. Waiting for authorization…",
+                    ),
+                    Err(error) => {
+                        let copied = super::github_login::copy_url_to_clipboard(&url);
+                        self.login_form.set_error(format!(
+                            "{error}. {}",
+                            super::github_login::format_copy_status(copied)
+                        ));
+                    }
+                }
+            }
+            LoginFormAction::CopyLink(url) => {
+                let outcome = super::github_login::copy_url_to_clipboard(&url);
+                self.login_form
+                    .set_status(super::github_login::format_copy_status(outcome));
+            }
+            LoginFormAction::CancelGitHub(tx) => {
+                self.cancel_github_poller(tx);
+            }
             LoginFormAction::Logout => {
+                self.cancel_github_poller(None);
                 match tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(async {
                         let account = self.account_runtime.as_ref().ok_or_else(|| {
@@ -1489,6 +1620,7 @@ impl StartupPage {
                 }
             }
             LoginFormAction::Cancel => {
+                self.cancel_github_poller(None);
                 self.status = Some("Account panel closed".to_string());
             }
             LoginFormAction::None => {}
@@ -1582,17 +1714,8 @@ impl StartupPage {
                     profile_model_id,
                     catalog.mode_default_model_id.clone(),
                 );
-                let model_items: Vec<ModelItem> = catalog
-                    .models
-                    .into_iter()
-                    .filter(|model| model.enabled)
-                    .map(|model| ModelItem {
-                        id: model.id,
-                        name: model.name,
-                        provider: model.provider,
-                        model_name: model.model_name,
-                    })
-                    .collect();
+                let model_items: Vec<ModelItem> =
+                    crate::model_selection::tui_model_items(&catalog.models);
 
                 Some((model_items, current_model_id))
             })
@@ -1610,7 +1733,7 @@ impl StartupPage {
 
     fn apply_model_selection(&mut self, selected: &ModelItem) {
         let selected_id = selected.id.clone();
-        let selected_display_name = format!("{} / {}", selected.model_name, selected.name);
+        let selected_display_name = selected.display_name();
         let selected_agent_mode = self.selected_agent_mode();
         let persist_shared_default =
             should_persist_shared_model_default(selected_agent_mode.as_ref());
@@ -1630,12 +1753,12 @@ impl StartupPage {
                     };
                 if let Err(error) = config_service
                     .set_config(
-                        "ai.agent_model_selections.mode",
-                        serde_json::json!({"kind":"model", "model_ref": &selected_id}),
+                        "app.flow_chat.last_model_selection",
+                        serde_json::json!({ "model_id": &selected_id }),
                     )
                     .await
                 {
-                    tracing::error!("Failed to set future mode model: {error}");
+                    tracing::error!("Failed to persist last session model: {error}");
                     return false;
                 }
 
@@ -1666,12 +1789,11 @@ impl StartupPage {
     fn handle_provider_selection(&mut self, selection: ProviderSelection) {
         match selection {
             ProviderSelection::Provider(template) => {
-                let default_model = template.models.first().cloned().unwrap_or_default();
                 self.model_config_form.show_from_provider(
                     &template.name,
                     &template.base_url,
                     &template.format,
-                    &default_model,
+                    "",
                 );
             }
             ProviderSelection::Custom => {
@@ -2451,11 +2573,7 @@ impl StartupPage {
                     profile_model_id,
                     catalog.mode_default_model_id.clone(),
                 )?;
-                catalog
-                    .models
-                    .iter()
-                    .find(|model| model.id == model_id)
-                    .map(crate::model_selection::tui_model_display_name)
+                crate::model_selection::tui_model_display_name(&catalog.models, &model_id)
             })
         });
 

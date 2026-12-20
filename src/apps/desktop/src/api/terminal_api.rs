@@ -1,10 +1,11 @@
 //! Terminal API
 
+use crate::host::HostHandle;
+use crate::host::State;
 use log::{error, warn};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 
 use openbitfun_core::infrastructure::try_get_path_manager_arc;
@@ -28,6 +29,10 @@ use openbitfun_core::service::terminal::{
 
 use super::app_state::AppState;
 
+/// Cloning shares the same lazily initialized API: every user of the
+/// managed state must initialize through one guard, or concurrent first
+/// calls race to create the global terminal session manager.
+#[derive(Clone)]
 pub struct TerminalState {
     api: Arc<Mutex<Option<TerminalApi>>>,
     initialized: Arc<Mutex<bool>>,
@@ -48,12 +53,14 @@ impl TerminalState {
         if !*initialized {
             let mut config = TerminalConfig::default();
 
-            // Set scripts directory to app data dir: {config_dir}/openbitfun/temp/scripts
-            let scripts_dir = Self::get_scripts_dir();
-            config.shell_integration.scripts_dir = Some(scripts_dir);
-
             match try_get_path_manager_arc() {
                 Ok(path_manager) => {
+                    // The shell resolves its startup script from its workspace cwd.
+                    let scripts_dir = std::path::absolute(path_manager.temp_dir().join("scripts"))
+                        .map_err(|error| {
+                            format!("Failed to resolve terminal script directory: {error}")
+                        })?;
+                    config.shell_integration.scripts_dir = Some(scripts_dir);
                     config.transcript.root_dir =
                         Some(path_manager.user_data_dir().join("terminals"));
                 }
@@ -93,16 +100,6 @@ impl TerminalState {
 
         TerminalApi::from_singleton().map_err(|e| format!("Terminal API not initialized: {}", e))
     }
-
-    /// Get the scripts directory path for shell integration
-    /// Uses the same path structure as PathManager
-    fn get_scripts_dir() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(openbitfun_core_types::product_identity::data_namespace())
-            .join("temp")
-            .join("scripts")
-    }
 }
 
 impl Default for TerminalState {
@@ -111,18 +108,22 @@ impl Default for TerminalState {
     }
 }
 
+pub use openbitfun_core::service::workspace::terminal_target::{self, HostTerminalWorkspaceTarget};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSessionRequest {
     #[serde(default)]
     pub workspace_id: Option<String>,
+    /// A workspace snapshot to validate before opening a PTY on the host itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_workspace_target: Option<HostTerminalWorkspaceTarget>,
     pub session_id: Option<String>,
     pub name: Option<String>,
     pub shell_type: Option<String>,
     pub shell_id: Option<String>,
     pub working_directory: Option<String>,
-    /// When set, open a remote PTY on this SSH connection without requiring a
-    /// registered remote workspace (used by Relay Deploy wizard).
+    /// Explicit SSH connection without a workspace, or an empty string for the host.
     pub connection_id: Option<String>,
     pub env: Option<std::collections::HashMap<String, String>>,
     pub cols: Option<u16>,
@@ -174,6 +175,8 @@ impl From<CoreSessionResponse> for SessionResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellInfo {
+    #[serde(default)]
+    pub id: String,
     pub shell_type: String,
     pub name: String,
     pub path: String,
@@ -184,6 +187,7 @@ pub struct ShellInfo {
 impl From<CoreShellInfo> for ShellInfo {
     fn from(info: CoreShellInfo) -> Self {
         Self {
+            id: info.id,
             shell_type: format!("{:?}", info.shell_type),
             name: info.name,
             path: info.path,
@@ -336,7 +340,7 @@ fn format_session_source(source: &CoreSessionSource) -> String {
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn terminal_get_shells(
     state: State<'_, TerminalState>,
 ) -> Result<Vec<ShellInfo>, String> {
@@ -356,102 +360,14 @@ async fn is_remote_session(session_id: &str) -> bool {
     false
 }
 
-/// Coalesce PTY notifications; terminal bytes remain in the owning replay buffer.
-fn notify_terminal_replay(session_id: &str) {
-    use std::{
-        collections::HashSet,
-        sync::{Mutex as StdMutex, OnceLock},
-    };
-    static PENDING: OnceLock<(StdMutex<HashSet<String>>, tokio::sync::Notify)> = OnceLock::new();
-    let pending =
-        PENDING.get_or_init(|| (StdMutex::new(HashSet::new()), tokio::sync::Notify::new()));
-    static WORKER: std::sync::Once = std::sync::Once::new();
-    WORKER.call_once(|| {
-        tokio::spawn(async {
-            loop {
-                let pending = PENDING
-                    .get()
-                    .expect("Terminal notification state initialized");
-                pending.1.notified().await;
-                tokio::time::sleep(std::time::Duration::from_millis(75)).await;
-                let ids: Vec<_> = pending
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .drain()
-                    .collect();
-                let hubs = super::remote_connect_api::host_stream_hubs().await;
-                if hubs.is_empty() {
-                    continue;
-                }
-                for id in ids {
-                    let mut cursor = None;
-                    if let Some(state) = get_remote_workspace_manager() {
-                        if let Some(manager) = state.get_terminal_manager().await {
-                            cursor = manager.replay_cursor(&id).await;
-                        }
-                    }
-                    if cursor.is_none() {
-                        if let Ok(api) = TerminalApi::from_singleton() {
-                            cursor = api.session_manager().replay_cursor(&id).await;
-                        }
-                    }
-                    for hub in &hubs {
-                        if let Err(error) = hub
-                            .append(
-                                format!("terminal-{id}"),
-                                "terminal-output".into(),
-                                serde_json::json!({"terminal_id":id,"cursor":cursor}),
-                            )
-                            .await
-                        {
-                            warn!("Failed to publish terminal stream notification: {}", error);
-                        }
-                    }
-                }
-            }
-        });
-    });
-    pending
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(session_id.to_string());
-    pending.1.notify_one();
-}
-
-async fn register_terminal_stream(id: &str) -> Result<(), String> {
-    for hub in super::remote_connect_api::host_stream_hubs().await {
-        hub.append(
-            format!("terminal-{id}"),
-            "terminal-created".into(),
-            serde_json::json!({"terminal_id":id}),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-fn emit_terminal_event(app_handle: &AppHandle, event: &TerminalEvent) -> bool {
-    if let TerminalEvent::Data { session_id, .. } | TerminalEvent::Exit { session_id, .. } = event {
-        notify_terminal_replay(session_id);
-    }
-    let event_name = "terminal_event";
-    let local_emit_succeeded = match app_handle.emit(event_name, event) {
+fn emit_terminal_event(app_handle: &HostHandle, event: &TerminalEvent) -> bool {
+    match app_handle.emit("terminal_event", event) {
         Ok(()) => true,
         Err(error) => {
             warn!("Failed to emit terminal event: {}", error);
             false
         }
-    };
-    // Only serialize the event for peer fanout when it will actually be sent.
-    if super::remote_connect_api::peer_ui_event_fanout_active(event_name) {
-        if let Ok(payload) = serde_json::to_value(event) {
-            super::remote_connect_api::maybe_fanout_peer_ui_event(event_name, payload);
-        }
     }
-    local_emit_succeeded
 }
 
 fn remote_terminal_signal_bytes(signal: &str) -> Option<&'static [u8]> {
@@ -463,7 +379,7 @@ fn remote_terminal_signal_bytes(signal: &str) -> Option<&'static [u8]> {
 }
 
 async fn spawn_remote_pty_session(
-    app: &AppHandle,
+    app: &HostHandle,
     terminal_manager: &openbitfun_core::service::remote_ssh::RemoteTerminalManager,
     connection_id: &str,
     request: &CreateSessionRequest,
@@ -553,13 +469,27 @@ async fn spawn_remote_pty_session(
         );
     });
 
-    register_terminal_stream(&session_id).await?;
     Ok(response)
 }
 
-#[tauri::command]
+fn resolve_terminal_workspace_target(
+    request: &mut CreateSessionRequest,
+    root_path: &Path,
+    connection_id: Option<&str>,
+) -> Result<(), String> {
+    let connection = terminal_target::resolve(
+        request.host_workspace_target.as_ref(),
+        root_path,
+        connection_id,
+        &mut request.working_directory,
+    )?;
+    request.connection_id = Some(connection.unwrap_or_default());
+    Ok(())
+}
+
+// @backend-command
 pub async fn terminal_create(
-    _app: AppHandle,
+    _app: HostHandle,
     mut request: CreateSessionRequest,
     state: State<'_, TerminalState>,
     app_state: State<'_, AppState>,
@@ -571,18 +501,17 @@ pub async fn terminal_create(
             .require_workspace(id)
             .await
             .map_err(|e| e.to_string())?;
-        request.connection_id = match workspace.workspace_kind {
+        let connection_id = match workspace.workspace_kind {
             openbitfun_core::service::workspace::WorkspaceKind::Remote => Some(
                 workspace
                     .remote_ssh_connection_id()
-                    .ok_or("Remote workspace is missing its saved SSH connection ID")?
-                    .to_owned(),
+                    .ok_or("Remote workspace is missing its saved SSH connection ID")?,
             ),
-            _ => Some(String::new()),
+            _ => None,
         };
-        request
-            .working_directory
-            .get_or_insert_with(|| workspace.root_path.to_string_lossy().into_owned());
+        resolve_terminal_workspace_target(&mut request, &workspace.root_path, connection_id)?;
+    } else if request.host_workspace_target.is_some() {
+        return Err("Host terminal workspace ID is required".into());
     } else if request.connection_id.is_none() {
         // Upgrade-only pre-ID terminal payload. Never infer a target from cwd.
         let service = openbitfun_core::service::workspace::get_global_workspace_service()
@@ -684,11 +613,10 @@ pub async fn terminal_create(
             .map_err(|e| e.to_string())?;
         session.workspace_id = Some(workspace_id);
     }
-    register_terminal_stream(&session.id).await?;
     Ok(SessionResponse::from(session))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn terminal_get(
     session_id: String,
     state: State<'_, TerminalState>,
@@ -725,7 +653,7 @@ pub async fn terminal_get(
     Ok(SessionResponse::from(session))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn terminal_list(
     state: State<'_, TerminalState>,
 ) -> Result<Vec<SessionResponse>, String> {
@@ -763,7 +691,7 @@ pub async fn terminal_list(
     Ok(all_sessions)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn terminal_close(
     request: CloseSessionRequest,
     state: State<'_, TerminalState>,
@@ -798,7 +726,7 @@ pub async fn terminal_close(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn terminal_write(
     request: WriteRequest,
     state: State<'_, TerminalState>,
@@ -833,7 +761,7 @@ pub async fn terminal_write(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn terminal_resize(
     request: ResizeRequest,
     state: State<'_, TerminalState>,
@@ -869,7 +797,7 @@ pub async fn terminal_resize(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn terminal_signal(
     request: SignalRequest,
     state: State<'_, TerminalState>,
@@ -908,7 +836,7 @@ pub async fn terminal_signal(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn terminal_ack(
     request: AcknowledgeRequest,
     state: State<'_, TerminalState>,
@@ -932,7 +860,7 @@ pub async fn terminal_ack(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn terminal_execute(
     request: ExecuteCommandRequest,
     state: State<'_, TerminalState>,
@@ -968,7 +896,7 @@ pub async fn terminal_execute(
     Ok(ExecuteCommandResponse::from(result))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn terminal_send_command(
     request: SendCommandRequest,
     state: State<'_, TerminalState>,
@@ -1006,7 +934,7 @@ pub async fn terminal_send_command(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn terminal_has_shell_integration(
     session_id: String,
     state: State<'_, TerminalState>,
@@ -1023,7 +951,7 @@ pub async fn terminal_has_shell_integration(
 ///
 /// Remote sessions live in the remote terminal manager, so stopping only the local API would leave
 /// shells running on the host after the caller was told everything was shut down.
-#[tauri::command]
+// @backend-command
 pub async fn terminal_shutdown_all(state: State<'_, TerminalState>) -> Result<(), String> {
     if let Some(remote_manager) = get_remote_workspace_manager() {
         if let Some(terminal_manager) = remote_manager.get_terminal_manager().await {
@@ -1044,7 +972,7 @@ pub async fn terminal_shutdown_all(state: State<'_, TerminalState>) -> Result<()
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn terminal_get_history(
     session_id: String,
     after_offset: Option<u64>,
@@ -1085,7 +1013,7 @@ pub async fn terminal_get_history(
     })
 }
 
-pub fn start_terminal_event_loop(terminal_state: TerminalState, app_handle: AppHandle) {
+pub fn start_terminal_event_loop(terminal_state: TerminalState, app_handle: HostHandle) {
     tokio::spawn(async move {
         let api = match terminal_state.get_or_init_api().await {
             Ok(api) => api,
@@ -1105,7 +1033,78 @@ pub fn start_terminal_event_loop(terminal_state: TerminalState, app_handle: AppH
 
 #[cfg(test)]
 mod tests {
-    use super::remote_terminal_signal_bytes;
+    use super::{
+        remote_terminal_signal_bytes, resolve_terminal_workspace_target, CoreShellInfo,
+        CreateSessionRequest, ShellInfo,
+    };
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn shell_list_preserves_the_id_used_to_create_a_terminal() {
+        let core = serde_json::from_value::<CoreShellInfo>(json!({
+            "id": "pwsh:/opt/powershell/7/pwsh", "shellType": "PowerShellCore",
+            "name": "PowerShell 7", "path": "/opt/powershell/7/pwsh", "version": "7.5",
+            "discoverySource": "path", "available": true
+        }))
+        .unwrap();
+        let id = core.id.clone();
+        let listed = serde_json::to_value(ShellInfo::from(core)).unwrap();
+        let request: CreateSessionRequest = serde_json::from_value(json!({
+            "shellId": listed["id"], "shellType": listed["shellType"]
+        }))
+        .unwrap();
+        assert_eq!(request.shell_id.as_deref(), Some(id.as_str()));
+        assert_eq!(request.shell_type.as_deref(), Some("PowerShellCore"));
+    }
+
+    #[test]
+    fn terminal_workspace_target_rejects_rebound_connection_or_root() {
+        for (root, connection) in [
+            ("/repo", Some("ssh-b")),
+            ("/new-repo", Some("ssh-a")),
+            ("/repo", None),
+        ] {
+            let mut request: CreateSessionRequest = serde_json::from_value(json!({
+                "workspaceId": "workspace-1",
+                "hostWorkspaceTarget": { "rootPath": "/repo", "connectionId": "ssh-a" },
+            }))
+            .unwrap();
+            let error =
+                resolve_terminal_workspace_target(&mut request, Path::new(root), connection)
+                    .unwrap_err();
+            assert_eq!(error, "Terminal owner workspace changed");
+        }
+    }
+
+    #[test]
+    fn ssh_workspace_auth_terminal_uses_the_host_and_discards_the_remote_directory() {
+        let mut request: CreateSessionRequest = serde_json::from_value(json!({
+            "workspaceId": "workspace-1",
+            "hostWorkspaceTarget": { "rootPath": "/repo", "connectionId": "ssh-a" },
+            "workingDirectory": "/repo/src",
+        }))
+        .unwrap();
+        resolve_terminal_workspace_target(&mut request, Path::new("/repo"), Some("ssh-a")).unwrap();
+        assert_eq!(request.connection_id.as_deref(), Some(""));
+        assert!(request.working_directory.is_none());
+        assert_eq!(request.workspace_id.as_deref(), Some("workspace-1"));
+    }
+
+    #[test]
+    fn legacy_workspace_terminal_still_routes_over_ssh() {
+        let mut request: CreateSessionRequest = serde_json::from_value(json!({
+            "workspaceId": "workspace-1",
+        }))
+        .unwrap();
+        assert!(serde_json::to_value(&request)
+            .unwrap()
+            .get("hostWorkspaceTarget")
+            .is_none());
+        resolve_terminal_workspace_target(&mut request, Path::new("/repo"), Some("ssh-a")).unwrap();
+        assert_eq!(request.connection_id.as_deref(), Some("ssh-a"));
+        assert_eq!(request.working_directory.as_deref(), Some("/repo"));
+    }
 
     #[test]
     fn maps_supported_remote_terminal_signals_to_control_bytes() {

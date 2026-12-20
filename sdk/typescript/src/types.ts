@@ -95,10 +95,17 @@ export type Input = string | readonly UserInput[];
 
 export type JsonSchema = Record<string, unknown>;
 
+export interface StructuredOutputCapabilities {
+  schemaValidation: boolean;
+  outputCorrections: boolean;
+}
+
 export interface QueryInput {
   prompt: Input;
   agent?: string;
   outputSchema?: JsonSchema;
+  /** Maximum tool-free corrections for an invalid final answer. Defaults to zero. */
+  maxOutputRetries?: number;
 }
 
 export interface SessionCreateInput {
@@ -106,9 +113,29 @@ export interface SessionCreateInput {
   agent?: string;
 }
 
+export interface InterruptedToolCall {
+  sessionId: string;
+  turnId: string;
+  roundId: string;
+  toolCallId: string;
+  toolName: string;
+  arguments: unknown;
+}
+
+export interface NativeToolRecovery {
+  sessionId: string;
+  turnId: string;
+  roundId: string;
+  executionGeneration: number;
+  reconciliationRequired: InterruptedToolCall | null;
+  awaitingApproval: readonly InterruptedToolCall[];
+}
+
 export interface TurnInput {
   prompt: Input;
   outputSchema?: JsonSchema;
+  /** Maximum tool-free corrections for an invalid final answer. Defaults to zero. */
+  maxOutputRetries?: number;
 }
 
 export interface Turn {

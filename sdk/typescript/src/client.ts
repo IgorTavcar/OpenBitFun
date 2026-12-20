@@ -1,7 +1,8 @@
-import type { InitializeResult, QueryStartParams, QueryStartResult } from "./internal/wire/index.js";
+import { resolve } from "node:path";
+import type { InitializeResult, QueryStartParams, QueryStartResult, RecoveryCapabilities } from "./internal/wire/index.js";
 import type { JsonRpcConnection } from "./internal/json-rpc.js";
 import { resolveHostPath } from "./internal/host-path.js";
-import { normalizeInput } from "./internal/input.js";
+import { normalizeInput, outputOptions, structuredOutputCapabilities } from "./internal/input.js";
 import { SdkError } from "./errors.js";
 import { Query } from "./query.js";
 import { Session, Sessions } from "./session.js";
@@ -10,6 +11,7 @@ import type {
   AgentClientOptions,
   AgentModelOptions,
   QueryInput,
+  StructuredOutputCapabilities,
 } from "./types.js";
 
 const SUPPORTED_MODEL_PROVIDERS = new Set([
@@ -37,12 +39,13 @@ export class AgentClient {
       import("./internal/client.js"),
       import("./internal/managed-host.js"),
     ]);
+    const cwd = resolve(options.cwd);
     const transport = await startManagedHost({
       executable: hostPath,
-      cwd: options.cwd,
+      cwd,
     });
     try {
-      return await createAgentClient(transport, options);
+      return await createAgentClient(transport, { ...options, cwd });
     } catch (error) {
       await transport.close();
       throw error;
@@ -90,13 +93,43 @@ export class AgentClient {
     return new AgentClient(connection, options, initialized);
   }
 
+  /** Query the Host for the required native recovery capability. */
+  async supportsNativeToolBatchRecovery(options: { structuredOutput?: boolean; extendedTools?: boolean } = {}): Promise<boolean> {
+    this.#ensureOpen();
+    try {
+      if (options.extendedTools) {
+        const extended = await this.#connection.request<RecoveryCapabilities>("capabilities/extendedNativeToolRecovery", {});
+        if (!extended.nativeToolBatchRecovery || !options.structuredOutput) return extended.nativeToolBatchRecovery;
+      }
+      const result = await this.#connection.request<RecoveryCapabilities>(
+        options.structuredOutput ? "capabilities/structuredToolRecovery" : "capabilities/recovery", {},
+      );
+      return result.nativeToolBatchRecovery;
+    } catch (error) {
+      if (
+        error instanceof SdkError &&
+        error.stage === "protocol" &&
+        error.code === "capability_unavailable"
+      ) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  /** Query independently versioned Host support before relying on schema validation or correction. */
+  async getStructuredOutputCapabilities(): Promise<StructuredOutputCapabilities> {
+    this.#ensureOpen();
+    return structuredOutputCapabilities(this.#connection);
+  }
+
   async query(input: QueryInput): Promise<Query> {
     this.#ensureOpen();
     const normalized = normalizeInput(input.prompt);
     const params: QueryStartParams = {
       prompt: normalized.prompt,
       images: normalized.images,
-      outputSchema: input.outputSchema,
+      ...await outputOptions(this.#connection, input),
       sessionId: null,
       sessionName: null,
       agent: input.agent ?? null,

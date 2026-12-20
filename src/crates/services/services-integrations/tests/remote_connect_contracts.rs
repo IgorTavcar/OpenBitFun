@@ -10,8 +10,8 @@ use openbitfun_runtime_ports::{
     AgentSubmissionSource, RemoteControlSessionState, RemoteControlStateSnapshot,
 };
 use openbitfun_services_integrations::remote_connect::{
-    agent_input_attachment_from_remote_image_context, build_lan_relay_url_with_ip,
-    build_remote_chat_messages, build_remote_image_attachment, build_remote_image_contexts,
+    agent_input_attachment_from_remote_image_context, build_remote_chat_messages,
+    build_remote_image_attachment, build_remote_image_contexts,
     build_remote_image_submission_request, build_remote_model_catalog,
     build_remote_session_create_request, build_remote_submission_request, cancel_remote_task,
     handle_remote_command, handle_remote_workspace_file_command, make_slim_tool_params,
@@ -34,7 +34,7 @@ use openbitfun_services_integrations::remote_connect::{
     resolve_remote_execution_image_contexts, resolve_remote_file_chunk_range,
     resolve_remote_model_default_slot, resolve_remote_workspace_path,
     should_send_remote_model_catalog, submit_remote_dialog, ActiveTurnSnapshot,
-    ChatImageAttachment, ChatMessage, ChatMessageItem, ImageAttachment, QrGenerator,
+    ChatImageAttachment, ChatMessage, ChatMessageItem, ImageAttachment,
     RemoteAssistantWorkspaceFacts, RemoteCancelDecision, RemoteCancelRuntimeHost,
     RemoteCancelTaskRequest, RemoteChatHistoryRound, RemoteChatHistoryTextItem,
     RemoteChatHistoryThinkingItem, RemoteChatHistoryToolCall, RemoteChatHistoryToolItem,
@@ -57,47 +57,6 @@ use openbitfun_services_integrations::remote_connect::{
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-
-#[test]
-fn relay_invitations_and_authentication_use_the_same_protocol_for_all_endpoints() {
-    for endpoint in [
-        "https://remote.openbitfun.com/v/1.0.2",
-        "http://192.168.1.8:9700",
-    ] {
-        assert_eq!(
-            QrGenerator::build_device_url(endpoint, "desktop-1").unwrap(),
-            format!("{endpoint}/#/pair?did=desktop-1")
-        );
-    }
-    use openbitfun_services_integrations::remote_connect::realtime_client::account_auth_payload;
-    // Every handshake reports the build string and control-contract protocol
-    // number, including on reconnect.
-    assert_eq!(
-        account_auth_payload("test-token", true),
-        serde_json::json!({
-            "token":"test-token",
-            "clientType":"machine-scoped",
-            "clientVersion": openbitfun_product_domains::account::client_version(),
-            "clientProtocol": openbitfun_product_domains::account::CLIENT_PROTOCOL_VERSION,
-        })
-    );
-    assert_eq!(
-        account_auth_payload("test-token", false),
-        serde_json::json!({
-            "token":"test-token",
-            "clientType":"user-scoped",
-            "clientVersion": openbitfun_product_domains::account::client_version(),
-            "clientProtocol": openbitfun_product_domains::account::CLIENT_PROTOCOL_VERSION,
-        })
-    );
-}
-
-#[test]
-fn remote_connect_lan_url_builder_lives_in_services_owner() {
-    let url = build_lan_relay_url_with_ip(9700, "192.168.1.8").unwrap();
-
-    assert_eq!(url, "http://192.168.1.8:9700");
-}
 
 #[test]
 fn remote_connect_submission_contract_preserves_relay_source_and_turn_id() {
@@ -509,7 +468,8 @@ fn relay_records_carry_attachment_pixels_on_the_turn_record_alone() {
 
 #[test]
 fn relay_item_records_carry_the_subagent_session_link() {
-    let turn: openbitfun_services_core::session::DialogTurnData = serde_json::from_value(
+    for tool_name in ["AgentSpawn", "AgentFork"] {
+        let turn: openbitfun_services_core::session::DialogTurnData = serde_json::from_value(
         serde_json::json!({
             "turnId": "turn-1",
             "turnIndex": 0,
@@ -533,7 +493,7 @@ fn relay_item_records_carry_the_subagent_session_link() {
                 "thinkingItems": [],
                 "toolItems": [{
                     "id": "tool-call-agent-spawn",
-                    "toolName": "AgentSpawn",
+                    "toolName": tool_name,
                     "toolCall": {"id": "tool-call-agent-spawn", "input": {"run_in_background": true}},
                     "toolResult": {"result": {"status": "started"}, "success": true},
                     "startTime": 1_700_000_000_u64,
@@ -549,32 +509,33 @@ fn relay_item_records_carry_the_subagent_session_link() {
     )
     .expect("turn fixture deserializes");
 
-    let records =
-        openbitfun_services_integrations::remote_connect::session_records::records_from_turns(
-            std::slice::from_ref(&turn),
-            &|_| None,
-        )
-        .expect("records build");
-    let item_record = records
-        .iter()
-        .find(|record| record["id"] == "item/tool-call-agent-spawn")
-        .expect("the spawning tool item is published as its own record");
+        let records =
+            openbitfun_services_integrations::remote_connect::session_records::records_from_turns(
+                std::slice::from_ref(&turn),
+                &|_| None,
+            )
+            .expect("records build");
+        let item_record = records
+            .iter()
+            .find(|record| record["id"] == "item/tool-call-agent-spawn")
+            .expect("the spawning tool item is published as its own record");
 
-    // The record keeps the persisted item shape, so the child Session link rides
-    // the wire without a protocol change and without a client-side join.
-    assert_eq!(item_record["item"]["type"], "tool");
-    assert_eq!(
-        item_record["item"]["data"]["subagentSessionId"],
-        "child-session"
-    );
-    assert_eq!(
-        item_record["item"]["data"]["subagentDialogTurnId"],
-        "child-turn"
-    );
-    assert_eq!(
-        item_record["item"]["data"]["subagentModelId"],
-        "child-model"
-    );
+        // The record keeps the persisted item shape, so the child Session link rides
+        // the wire without a protocol change and without a client-side join.
+        assert_eq!(item_record["item"]["type"], "tool");
+        assert_eq!(
+            item_record["item"]["data"]["subagentSessionId"],
+            "child-session"
+        );
+        assert_eq!(
+            item_record["item"]["data"]["subagentDialogTurnId"],
+            "child-turn"
+        );
+        assert_eq!(
+            item_record["item"]["data"]["subagentModelId"],
+            "child-model"
+        );
+    }
 }
 
 #[test]
@@ -803,17 +764,20 @@ fn remote_history_contract_turn(is_in_progress: bool) -> RemoteChatHistoryTurn {
                     content: "hidden text".to_string(),
                     order_index: Some(1),
                     is_subagent: true,
+                    ..Default::default()
                 },
                 RemoteChatHistoryTextItem {
                     content: "visible text".to_string(),
                     order_index: Some(1),
                     is_subagent: false,
+                    ..Default::default()
                 },
             ],
             thinking_items: vec![RemoteChatHistoryThinkingItem {
                 content: "visible thought".to_string(),
                 order_index: Some(0),
                 is_subagent: false,
+                ..Default::default()
             }],
             tool_items: vec![RemoteChatHistoryToolItem {
                 id: "tool-1".to_string(),
@@ -829,8 +793,11 @@ fn remote_history_contract_turn(is_in_progress: bool) -> RemoteChatHistoryTurn {
                 start_ms: 1_130,
                 order_index: Some(2),
                 is_subagent: false,
+                ..Default::default()
             }],
+            ..Default::default()
         }],
+        ..Default::default()
     }
 }
 
@@ -1652,7 +1619,7 @@ async fn remote_connect_dialog_runtime_preserves_explicit_turn_without_restore()
             session_id: "session-1".to_string(),
             content: "from bot".to_string(),
             display_content: None,
-            agent_type: Some("Cowork".to_string()),
+            agent_type: Some("Ultimate".to_string()),
             image_contexts: Vec::new(),
             policy: RemoteDialogSubmissionPolicy::for_source(RemoteConnectSubmissionSource::Bot),
             turn_id: Some("turn-bot".to_string()),
@@ -1680,7 +1647,7 @@ async fn remote_connect_dialog_runtime_preserves_explicit_turn_without_restore()
     );
 
     let submitted = host.submitted();
-    assert_eq!(submitted.resolved_agent_type, "Cowork");
+    assert_eq!(submitted.resolved_agent_type, "Ultimate");
     assert_eq!(submitted.turn_id, "turn-bot");
     assert_eq!(submitted.policy.source, RemoteConnectSubmissionSource::Bot);
 }
@@ -1889,10 +1856,11 @@ fn make_temp_remote_workspace() -> (PathBuf, PathBuf, PathBuf) {
 }
 
 #[test]
-fn remote_connect_file_path_resolution_stays_within_workspace_root() {
+fn remote_connect_file_path_resolution_allows_paths_outside_workspace_root() {
     let (base, workspace, report) = make_temp_remote_workspace();
-    let secret = base.join("secret.md");
-    std::fs::write(&secret, b"outside workspace").expect("write outside file");
+    let external = base.join("external.md");
+    std::fs::write(&external, b"outside workspace").expect("write outside file");
+    let canonical_external = external.canonicalize().expect("canonical external");
 
     let resolved =
         resolve_remote_workspace_path("computer://artifacts/report.md", Some(&workspace))
@@ -1907,12 +1875,21 @@ fn remote_connect_file_path_resolution_stays_within_workspace_root() {
         report.canonicalize().expect("canonical report")
     );
 
-    assert!(resolve_remote_workspace_path("../secret.md", Some(&workspace)).is_none());
-    assert!(resolve_remote_workspace_path(
-        secret.to_str().expect("UTF-8 test path"),
-        Some(&workspace)
-    )
-    .is_none());
+    assert_eq!(
+        resolve_remote_workspace_path("../external.md", Some(&workspace)),
+        Some(canonical_external.clone())
+    );
+    assert_eq!(
+        resolve_remote_workspace_path(
+            external.to_str().expect("UTF-8 test path"),
+            Some(&workspace)
+        ),
+        Some(canonical_external.clone())
+    );
+    assert_eq!(
+        resolve_remote_workspace_path(external.to_str().expect("UTF-8 test path"), None),
+        Some(canonical_external)
+    );
     assert!(resolve_remote_workspace_path("artifacts/report.md", None).is_none());
 
     std::fs::remove_dir_all(base).expect("cleanup remote workspace");
@@ -2295,6 +2272,25 @@ fn remote_connect_execution_response_helpers_preserve_wire_shape() {
             turn_id: "turn-2".to_string(),
         }
     );
+
+    // The host's mid-turn policy steered the message into the running turn.
+    // Older clients read only `turn_id`, which this answer carries too.
+    let steered = remote_dialog_submit_response(Ok(RemoteDialogSubmitOutcome::Steered {
+        session_id: "session-1".to_string(),
+        turn_id: "turn-running".to_string(),
+        steering_id: "steering-9".to_string(),
+    }));
+    assert_eq!(
+        steered,
+        RemoteResponse::SteeringAccepted {
+            session_id: "session-1".to_string(),
+            turn_id: "turn-running".to_string(),
+            steering_id: "steering-9".to_string(),
+        }
+    );
+    let wire = serde_json::to_value(&steered).unwrap();
+    assert_eq!(wire["resp"], "steering_accepted");
+    assert_eq!(wire["turn_id"], "turn-running");
 
     assert_eq!(
         remote_dialog_steer_response(Ok(RemoteDialogSteerOutcome {
@@ -2712,8 +2708,8 @@ fn remote_connect_agent_type_mapping_preserves_current_mobile_aliases() {
     assert_eq!(resolve_remote_agent_type(Some("MINIMAL")), "Minimal");
     assert_eq!(resolve_remote_agent_type(Some("ultimate")), "Ultimate");
     assert_eq!(resolve_remote_agent_type(Some("Ultimate")), "Ultimate");
-    assert_eq!(resolve_remote_agent_type(Some("cowork")), "Cowork");
-    assert_eq!(resolve_remote_agent_type(Some("Cowork")), "Cowork");
+    assert_eq!(resolve_remote_agent_type(Some("cowork")), "Standard");
+    assert_eq!(resolve_remote_agent_type(Some("Cowork")), "Standard");
     assert_eq!(
         resolve_remote_agent_type(Some("PaperWriting")),
         "PaperWriting"
@@ -3074,6 +3070,8 @@ fn sample_remote_model_catalog(version: u64) -> RemoteModelCatalog {
             enabled: true,
             capabilities: vec!["text_chat".to_string()],
             reasoning: None,
+            label: "gpt-test".to_string(),
+            detail: "Model One".to_string(),
         }],
         provider_catalog: Default::default(),
         models_dev_reasoning_catalog: None,
@@ -3081,6 +3079,7 @@ fn sample_remote_model_catalog(version: u64) -> RemoteModelCatalog {
             primary: Some("model-1".to_string()),
             ..RemoteDefaultModelsConfig::default()
         },
+        mode_default_model_id: None,
         reasoning_preset_selection_supported: true,
         session_model_write_fence_supported: false,
         session_model_write_token: None,
@@ -3091,7 +3090,7 @@ fn sample_remote_model_catalog(version: u64) -> RemoteModelCatalog {
 
 #[test]
 fn remote_connect_model_catalog_builder_preserves_config_shape() {
-    let catalog = build_remote_model_catalog(RemoteModelCatalogFacts {
+    let mut facts = RemoteModelCatalogFacts {
         last_modified_ms: -7,
         source_version: Some(7),
         models: vec![RemoteModelFacts {
@@ -3122,6 +3121,7 @@ fn remote_connect_model_catalog_builder_preserves_config_shape() {
                     execution_provider: None,
                     execution_model: None,
                 }],
+                manual_only_preset_ids: Vec::new(),
                 unavailable_presets: Vec::new(),
             }),
         }],
@@ -3146,7 +3146,24 @@ fn remote_connect_model_catalog_builder_preserves_config_shape() {
         },
         session_model_id: Some("session-model".to_string()),
         session_reasoning_preset: Some("high".to_string()),
-    });
+    };
+    let catalog = build_remote_model_catalog(facts.clone());
+    facts.models[0]
+        .reasoning
+        .as_mut()
+        .unwrap()
+        .manual_only_preset_ids
+        .push("high".into());
+    let updated = build_remote_model_catalog(facts);
+    assert_ne!(updated.version, catalog.version);
+    assert_eq!(
+        updated.models[0]
+            .reasoning
+            .as_ref()
+            .unwrap()
+            .manual_only_preset_ids,
+        ["high"]
+    );
 
     assert!(catalog.reasoning_preset_selection_supported);
     assert_eq!(catalog.session_model_id.as_deref(), Some("session-model"));
@@ -3164,6 +3181,11 @@ fn remote_connect_model_catalog_builder_preserves_config_shape() {
     let model = catalog.models.first().expect("model config");
     assert_eq!(model.id, "model-1");
     assert_eq!(model.context_window, Some(128_000));
+    // Every list leads with the model and follows with its provider.
+    assert_eq!(
+        (model.label.as_str(), model.detail.as_str()),
+        ("gpt-test", "Model One")
+    );
     assert_eq!(
         model.capabilities,
         vec![
@@ -4048,4 +4070,17 @@ fn device_model_defaults_capability_is_advertised_by_the_host() {
         panic!("workspace info response");
     };
     assert!(capabilities.contains(&REMOTE_CAPABILITY_DEVICE_MODEL_DEFAULTS_V1.to_string()));
+}
+
+#[test]
+fn remote_model_catalog_reads_a_catalog_of_a_host_before_model_labels() {
+    // An older host's catalog has no labels: it still reads, labels empty.
+    let mut wire = serde_json::to_value(sample_remote_model_catalog(3)).unwrap();
+    let model = wire["models"][0].as_object_mut().unwrap();
+    model.remove("label");
+    model.remove("detail");
+    let decoded: RemoteModelCatalog = serde_json::from_value(wire.clone()).unwrap();
+    assert!(decoded.models[0].label.is_empty() && decoded.models[0].detail.is_empty());
+    // And writes back without inventing them.
+    assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
 }

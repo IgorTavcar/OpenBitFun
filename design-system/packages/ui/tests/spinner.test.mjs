@@ -55,7 +55,7 @@ test("Spinner styling uses public system, motion, and semantic tokens", async ()
   assert.match(styles, /--openbitfun-motion-duration-loop/);
   assert.match(styles, /--openbitfun-color-content-muted/);
   assert.doesNotMatch(styles, /openbitfun-spinner-matrix-pulse/);
-  assert.match(styles, /prefers-reduced-motion/);
+  assert.doesNotMatch(styles, /prefers-reduced-motion/);
 });
 
 test("logo motion keeps a continuous coupled cycle with a fixed double-hexagon silhouette", async () => {

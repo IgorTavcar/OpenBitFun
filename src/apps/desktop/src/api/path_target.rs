@@ -3,7 +3,7 @@
 use crate::api::app_state::AppState;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use openbitfun_core::agentic::tools::workspace_paths::{
-    is_openbitfun_runtime_uri, parse_openbitfun_runtime_uri,
+    is_openbitfun_current_session_uri, is_openbitfun_runtime_uri, parse_openbitfun_runtime_uri,
 };
 use openbitfun_core::infrastructure::get_path_manager_arc;
 use openbitfun_core::infrastructure::FileOperationOptions;
@@ -130,6 +130,17 @@ async fn resolve_runtime_artifact_path(
     Ok(Some(resolved))
 }
 
+fn unresolved_openbitfun_uri_error(raw_path: &str) -> String {
+    if is_openbitfun_current_session_uri(raw_path) {
+        format!(
+            "Session-scoped URI '{}' requires a session context (use openbitfun://runtime/<workspaceId>/sessions/<sessionId>/...)",
+            raw_path
+        )
+    } else {
+        format!("Unsupported OpenBitFun URI '{}'", raw_path)
+    }
+}
+
 pub async fn resolve_desktop_path_target(
     app_state: &AppState,
     raw_path: &str,
@@ -145,7 +156,11 @@ pub async fn resolve_desktop_path_target(
             is_runtime_artifact: true,
         });
     }
+    if raw_path.starts_with("openbitfun://") {
+        return Err(unresolved_openbitfun_uri_error(raw_path));
+    }
 
+    let workspace_id = workspace_id.map(str::trim).filter(|id| !id.is_empty());
     let connection = match workspace_id {
         Some(id) => app_state
             .workspace_service
@@ -304,13 +319,21 @@ pub fn stat_local_path_metadata(
     })
 }
 
+#[derive(Debug, serde::Serialize)]
+#[serde(untagged)]
+pub enum ReadFileContent {
+    Text(String),
+    Decoded(openbitfun_services_core::file_text_encoding::DecodedTextFile),
+}
+
 pub async fn read_text_file(
     app_state: &AppState,
     raw_path: &str,
     encoding: Option<&str>,
+    text_encoding: Option<openbitfun_services_core::file_text_encoding::TextFileEncoding>,
     preferred_remote_connection_id: Option<&str>,
     workspace_id: Option<&str>,
-) -> Result<String, String> {
+) -> Result<ReadFileContent, String> {
     let target = resolve_desktop_path_target(
         app_state,
         raw_path,
@@ -320,13 +343,18 @@ pub async fn read_text_file(
     .await?;
     match &target {
         DesktopPathTarget::Local { resolved_path, .. } => {
-            if encoding.is_some_and(|value| value.eq_ignore_ascii_case("base64")) {
+            if text_encoding.is_some()
+                || encoding.is_some_and(|value| value.eq_ignore_ascii_case("base64"))
+            {
                 let bytes = app_state
                     .filesystem_service
                     .read_file_bytes(&resolved_path.to_string_lossy())
                     .await
                     .map_err(|e| format!("Failed to read file content: {}", e))?;
-                return Ok(BASE64.encode(bytes));
+                return match text_encoding {
+                    Some(codec) => codec.decode(&bytes).map(ReadFileContent::Decoded),
+                    None => Ok(ReadFileContent::Text(BASE64.encode(bytes))),
+                };
             }
 
             let result = app_state
@@ -334,7 +362,7 @@ pub async fn read_text_file(
                 .read_file(&resolved_path.to_string_lossy())
                 .await
                 .map_err(|e| format!("Failed to read file content: {}", e))?;
-            Ok(result.content)
+            Ok(ReadFileContent::Text(result.content))
         }
         DesktopPathTarget::Remote {
             requested_path,
@@ -348,8 +376,90 @@ pub async fn read_text_file(
                 .read_file(&entry.connection_id, requested_path)
                 .await
                 .map_err(|e| format!("Failed to read remote file: {}", e))?;
-            encode_remote_file_bytes(bytes, encoding)
+            match text_encoding {
+                Some(codec) => codec.decode(&bytes).map(ReadFileContent::Decoded),
+                None => encode_remote_file_bytes(bytes, encoding).map(ReadFileContent::Text),
+            }
         }
+    }
+}
+
+/// Reads a bounded base64-encoded byte range from a local, runtime-URI, or
+/// remote SSH file target without loading the entire file into memory.
+pub async fn read_file_chunk_target(
+    app_state: &AppState,
+    raw_path: &str,
+    offset: u64,
+    limit: u64,
+    expected_revision: Option<&str>,
+    preferred_remote_connection_id: Option<&str>,
+    workspace_id: Option<&str>,
+) -> Result<openbitfun_core::service::filesystem::path_operations::ReadFileChunkResult, String> {
+    let target = resolve_desktop_path_target(
+        app_state,
+        raw_path,
+        preferred_remote_connection_id,
+        workspace_id,
+    )
+    .await?;
+    match &target {
+        DesktopPathTarget::Local {
+            requested_path,
+            resolved_path,
+            ..
+        } => {
+            openbitfun_core::service::filesystem::path_operations::read_local_chunk(
+                requested_path,
+                resolved_path,
+                offset,
+                limit,
+                expected_revision,
+            )
+            .await
+        }
+        DesktopPathTarget::Remote {
+            requested_path,
+            entry,
+        } => {
+            let remote_fs = app_state
+                .get_remote_file_service_async()
+                .await
+                .map_err(|e| format!("Remote file service not available: {}", e))?;
+            openbitfun_core::service::filesystem::path_operations::read_remote_chunk(
+                &remote_fs,
+                &entry.connection_id,
+                requested_path,
+                offset,
+                limit,
+                expected_revision,
+            )
+            .await
+        }
+    }
+}
+
+/// A workspace file's bytes, from this machine or the workspace's SSH host.
+pub async fn read_file_bytes(
+    app_state: &AppState,
+    raw_path: &str,
+    workspace_id: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    match resolve_desktop_path_target(app_state, raw_path, None, workspace_id).await? {
+        DesktopPathTarget::Local { resolved_path, .. } => app_state
+            .filesystem_service
+            .read_file_bytes(&resolved_path.to_string_lossy())
+            .await
+            .map_err(|e| format!("Failed to read file content: {}", e)),
+        DesktopPathTarget::Remote {
+            requested_path,
+            entry,
+        } => app_state
+            .get_remote_file_service_async()
+            .await
+            .map_err(|e| format!("Remote file service not available: {}", e))?
+            .read_file(&entry.connection_id, &requested_path)
+            .await
+            .map_err(|e| format!("Failed to read remote file: {}", e)),
     }
 }
 
@@ -418,7 +528,9 @@ pub async fn path_exists(
     )
     .await?
     {
-        DesktopPathTarget::Local { resolved_path, .. } => Ok(resolved_path.exists()),
+        DesktopPathTarget::Local { resolved_path, .. } => {
+            Ok(tokio::fs::try_exists(&resolved_path).await.unwrap_or(false))
+        }
         DesktopPathTarget::Remote {
             requested_path,
             entry,
@@ -454,8 +566,11 @@ pub async fn get_path_metadata(
             resolved_path,
             is_runtime_artifact,
         } => {
-            let metadata =
-                stat_local_path_metadata(&requested_path, &resolved_path, is_runtime_artifact)?;
+            let metadata = tokio::task::spawn_blocking(move || {
+                stat_local_path_metadata(&requested_path, &resolved_path, is_runtime_artifact)
+            })
+            .await
+            .map_err(|e| format!("Failed to stat local file: {}", e))??;
             serde_json::to_value(metadata)
                 .map_err(|e| format!("Failed to serialize file metadata: {}", e))
         }
@@ -494,6 +609,79 @@ pub async fn get_path_metadata(
                 is_remote: true,
             })
             .map_err(|e| format!("Failed to serialize remote file metadata: {}", e))
+        }
+    }
+}
+
+/// Cheap metadata summary obtained via `stat` without reading file contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathStatSummary {
+    pub size_bytes: Option<u64>,
+    pub is_file: bool,
+    pub is_dir: bool,
+    pub is_remote: bool,
+}
+
+pub async fn stat_path_summary(
+    app_state: &AppState,
+    raw_path: &str,
+    preferred_remote_connection_id: Option<&str>,
+    workspace_id: Option<&str>,
+) -> Result<PathStatSummary, String> {
+    match resolve_desktop_path_target(
+        app_state,
+        raw_path,
+        preferred_remote_connection_id,
+        workspace_id,
+    )
+    .await?
+    {
+        DesktopPathTarget::Local {
+            requested_path,
+            resolved_path,
+            ..
+        } => tokio::task::spawn_blocking(move || {
+            let metadata = std::fs::metadata(&resolved_path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    format!("File does not exist: {}", requested_path)
+                } else {
+                    format!(
+                        "Failed to stat local file '{}': {}",
+                        resolved_path.display(),
+                        e
+                    )
+                }
+            })?;
+            Ok(PathStatSummary {
+                size_bytes: metadata.is_file().then_some(metadata.len()),
+                is_file: metadata.is_file(),
+                is_dir: metadata.is_dir(),
+                is_remote: false,
+            })
+        })
+        .await
+        .map_err(|e| format!("Failed to stat local file: {}", e))?,
+        DesktopPathTarget::Remote {
+            requested_path,
+            entry,
+        } => {
+            let remote_fs = app_state
+                .get_remote_file_service_async()
+                .await
+                .map_err(|e| format!("Remote file service not available: {}", e))?;
+            let stat_entry = remote_fs
+                .stat(&entry.connection_id, &requested_path)
+                .await
+                .map_err(|e| format!("Failed to stat remote file: {}", e))?;
+            let Some(stat_entry) = stat_entry else {
+                return Err(format!("File does not exist: {}", requested_path));
+            };
+            Ok(PathStatSummary {
+                size_bytes: stat_entry.is_file.then(|| stat_entry.size.unwrap_or(0)),
+                is_file: stat_entry.is_file,
+                is_dir: stat_entry.is_dir,
+                is_remote: true,
+            })
         }
     }
 }
@@ -773,5 +961,17 @@ mod tests {
             super::workspace_path_target(&record).unwrap(),
             super::DesktopPathTarget::Remote { .. }
         ));
+    }
+
+    #[test]
+    fn unresolved_openbitfun_uris_fail_loudly_instead_of_falling_back_to_local_paths() {
+        let session_uri = "openbitfun://current-session/artifacts/visualizations/v2/demo.html";
+        let err = super::unresolved_openbitfun_uri_error(session_uri);
+        assert!(err.contains("requires a session context"));
+        assert!(err.contains(session_uri));
+
+        let other_uri = "openbitfun://unknown-scope/foo.txt";
+        let err = super::unresolved_openbitfun_uri_error(other_uri);
+        assert!(err.contains("Unsupported OpenBitFun URI"));
     }
 }

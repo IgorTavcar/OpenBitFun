@@ -1,0 +1,177 @@
+# `openbitfun/native` and the native desktop runner.
+#
+# A workspace of its own, excluded from the repository root workspace: NSH's
+# crates need `unicode-width ^0.2.2`, which the CLI's `ratatui 0.29`
+# (`=0.2.0`) cannot share one resolution with. NSH also builds the library
+# inside its generated workspace (`../.nsh/rust`), so the package inherits
+# nothing from a workspace.
+#
+# The backend is NOT a Cargo dependency: the runner loads the desktop
+# backend library (`libopenbitfun_desktop_lib`, built by the root workspace)
+# at runtime and speaks its C ABI (`backend_protocol::ffi`), the same
+# dispatch + event-stream protocol every client uses.
+
+[workspace]
+
+[package]
+name = "openbitfun-nsh-native"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97"
+description = "OpenBitFun native NSH module (`openbitfun/native`) and desktop runner"
+publish = false
+
+[lib]
+name = "openbitfun_nsh_native"
+path = "src/lib.rs"
+
+[[bin]]
+name = "openbitfun-nsh"
+path = "src/runner/main.rs"
+required-features = ["runner"]
+
+[dependencies]
+nsh-core = { version = "=0.10.1", default-features = false }
+serde_json = "1.0"
+tokio = { version = "1.52", default-features = false, features = ["sync"] }
+
+# Runner-only dependencies (`--features runner`); the module library that
+# NSH builds for type generation stays thin.
+serde = { version = "1.0", features = ["derive"], optional = true }
+base64 = { version = "0.22", optional = true }
+libloading = { version = "0.8", optional = true }
+log = { version = "0.4", optional = true }
+nsh-base = { version = "=0.10.1", default-features = false, optional = true }
+nsh-engine = { version = "=0.10.1", default-features = false, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-macos-app = { version = "=0.10.1", default-features = false, optional = true }
+nsh-platform-macos = { version = "=0.10.1", default-features = false, optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"], optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSWindow"], optional = true }
+dispatch = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+nsh-windows-app = { version = "=0.10.1", default-features = false, optional = true }
+nsh-platform-windows = { version = "=0.10.1", default-features = false, optional = true }
+windows = { version = "0.62", default-features = false, features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem",
+    "Win32_System_Com", "Win32_System_IO", "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop", "Win32_System_Threading",
+    "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",
+], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-linux-app = { version = "=0.10.1", default-features = false, optional = true }
+nsh-platform-linux = { version = "=0.10.1", default-features = false, optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.52", default-features = false, features = ["macros", "rt", "time"] }
+
+[features]
+default = []
+dev-server = [
+    "nsh-platform-macos?/dev",
+    "nsh-platform-windows?/dev",
+    "nsh-platform-linux?/dev",
+]
+# The runner with the NSH feature set `nsh` generates for a JS app.
+runner = [
+    "dep:serde",
+    "dep:base64",
+    "dep:libloading",
+    "dep:log",
+    "dep:nsh-base",
+    "dep:nsh-macos-app",
+    "dep:nsh-platform-macos",
+    "dep:nsh-engine",
+    # All desktop shells use SHA-256 for file revisions and whiteboard reviews.
+    "nsh-engine/crypto",
+    "dep:objc2",
+    "dep:objc2-foundation",
+    "dep:objc2-app-kit",
+    "dep:dispatch",
+    "nsh-macos-app?/js",
+    "nsh-macos-app?/editor",
+    "nsh-macos-app?/highlight",
+    "nsh-macos-app?/plot",
+    "nsh-macos-app?/rich-editor",
+    "nsh-macos-app?/term",
+    "nsh-macos-app?/svg",
+    # Windows (`nsh-windows-app`, WebView2) and Linux (`nsh-linux-app`, GTK).
+    "dep:nsh-windows-app",
+    "dep:nsh-platform-windows",
+    "dep:windows",
+    "nsh-windows-app?/js",
+    "nsh-windows-app?/editor",
+    "nsh-windows-app?/highlight",
+    "nsh-windows-app?/plot",
+    "nsh-windows-app?/rich-editor",
+    "nsh-windows-app?/term",
+    "nsh-windows-app?/svg",
+    "nsh-windows-app?/webp",
+    "nsh-windows-app?/net",
+    "nsh-windows-app?/webview",
+    "nsh-windows-app?/media",
+    "dep:nsh-linux-app",
+    "dep:nsh-platform-linux",
+    "nsh-linux-app?/js",
+    "nsh-linux-app?/editor",
+    "nsh-linux-app?/highlight",
+    "nsh-linux-app?/plot",
+    "nsh-linux-app?/rich-editor",
+    "nsh-linux-app?/term",
+    "nsh-linux-app?/svg",
+    "nsh-linux-app?/webp",
+    "nsh-linux-app?/net",
+    "nsh-linux-app?/webview",
+    "nsh-linux-app?/sound",
+]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# The native desktop's development loop (`pnpm run desktop:dev`): dependencies
+# (NSH, QuickJS, tokio, serde...) optimized, because every frame runs through
+# them; the workspace's own crates stay unoptimized so rebuilds stay incremental.
+# `scripts/desktop-nsh-dev.mjs` runs `target/desktop-dev/openbitfun-nsh`.
+[profile.desktop-dev]
+inherits = "dev"
+
+# objc2 verifies every AppKit call's encoding under debug assertions, on the
+# main thread, on every frame; the workspace's own assertions stay on.
+[profile.desktop-dev.package."*"]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+# Same release profiles as the root workspace, so the runner and the backend
+# library it loads are built alike (`scripts/package-desktop-nsh-macos.mjs`).
+# Keep crate-local ThinLTO (`lto = false`) to avoid cross-crate bitcode bloat
+# and multi-minute LTO link bottlenecks in release packaging.
+[profile.release]
+opt-level = "s"
+lto = false
+strip = true
+
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false
+incremental = true
+
+[[example]]
+name = "genui_card_preview"
+required-features = ["runner"]

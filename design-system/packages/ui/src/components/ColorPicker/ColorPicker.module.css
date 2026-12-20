@@ -61,5 +61,4 @@
   .swatch:disabled, .edit:disabled, .petal:disabled { cursor: not-allowed; }
   @keyframes bloom { from { opacity: 0; transform: scale(.3) rotate(-12deg); } to { opacity: 1; transform: scale(1) rotate(0); } }
   @keyframes unfold { from { opacity: 0; translate: 0 12%; scale: .6; } to { opacity: 1; translate: 0 0; scale: 1; } }
-  @media (prefers-reduced-motion: reduce) { .wheel, .petal { animation: none; } .swatch, .petal { transition: none; } }
 }

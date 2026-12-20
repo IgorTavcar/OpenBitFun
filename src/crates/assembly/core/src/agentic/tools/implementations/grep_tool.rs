@@ -490,22 +490,12 @@ impl Tool for GrepTool {
     }
 
     async fn description(&self) -> OpenBitFunResult<String> {
-        Ok(r#"Search file contents in the active workspace with OpenBitFun's built-in structured search.
-
-Usage:
-- Use Grep by default for codebase content search because it preserves workspace-aware permissions and consistent output.
-- Grep is a tool API, not the shell command `grep` or `rg`. It does not require `rg` to be installed on the workspace host. Use ExecCommand for shell-specific workflows or an explicitly requested shell command.
-- For simple literal names or symbols, start with the literal text before trying broad regexes.
-- Narrow searches with `path`, `glob`, or `type` when you know the likely area or language, and use `head_limit` to keep exploratory searches readable.
-- A common workflow is `output_mode: "files_with_matches"` to locate candidate files, followed by `output_mode: "content"` with `-n` and small context when exact lines are needed.
-- Uses Rust regex syntax (e.g., "log.*Error", "function\s+\w+"); look-around and backreferences are not supported.
-- Filter files with glob parameter (e.g., "*.js", "**/*.tsx") or type parameter (e.g., "js", "py", "rust")
-- The path parameter may be workspace-relative, an absolute path inside the current workspace, or an exact `openbitfun://...` URI returned by another tool
-- Omit path to search the current workspace. Do not search host roots or placeholder paths such as `/workspace`.
-- Output modes: "content" shows matching lines, "files_with_matches" shows only file paths (default), "count" shows match counts
-- Use Task tool for open-ended searches requiring multiple rounds
-- Escape regex metacharacters when matching literal text (use `interface\{\}` to find `interface{}` in Go code).
-- Multiline matching: By default patterns match within single lines only. For cross-line patterns like `struct \{[\s\S]*?field`, use `multiline: true`"#.to_string())
+        Ok(r#"Built-in structured content search across workspace files (does not require shell `rg`; prefer over shell `grep`/`rg`).
+- Uses Rust regex syntax (no look-around or backreferences); escape literal metacharacters (e.g. `interface\{\}`).
+- Omit `path` to search the active workspace; narrow with `path`, `glob`, `type`, and `head_limit` (default 250).
+- `output_mode`: `files_with_matches` (default), `content` (supports `-A`/`-B`/`-C`, `-n` defaults to true), or `count`.
+- Single-line matching by default; set `multiline: true` for cross-line patterns. For open-ended multi-round exploration, delegate via `AgentSpawn` (`Explore`) when available."#
+            .to_string())
     }
 
     fn short_description(&self) -> String {
@@ -515,37 +505,41 @@ Usage:
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": ["pattern", "path", "glob", "type", "output_mode", "-i", "-n", "-C", "-A", "-B", "multiline", "head_limit", "offset"],
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Rust regular expression to search for in file contents. Escape literal regex metacharacters. Look-around and backreferences are not supported."
+                    "minLength": 1,
+                    "description": "Rust regex pattern (no look-around/backreferences; escape literal metacharacters)."
                 },
                 "path": {
                     "type": "string",
-                    "description": "File or directory to search in. Omit to search the current workspace. If provided, use a workspace-relative path, an absolute path inside the current workspace, or an exact openbitfun:// URI."
+                    "description": "File or directory to search; omit for the active workspace."
                 },
                 "glob": {
                     "type": "string",
-                    "description": "Glob pattern to filter files (e.g. \"*.js\", \"*.{ts,tsx}\")."
+                    "description": "Glob filter (e.g. `*.ts`, `*.{rs,toml}`)."
+                },
+                "type": {
+                    "type": "string",
+                    "description": "File-type filter (e.g. `rust`, `ts`, `py`, `go`)."
                 },
                 "output_mode": {
                     "type": "string",
-                    "enum": ["content", "files_with_matches", "count"],
-                    "description": "Output mode: \"content\" shows matching lines (supports -A/-B/-C context, -n line numbers, head_limit), \"files_with_matches\" shows file paths (supports head_limit), \"count\" shows match counts (supports head_limit). Defaults to \"files_with_matches\"."
+                    "enum": ["files_with_matches", "content", "count"],
+                    "description": "Result format (default `files_with_matches`)."
                 },
-                "-B": { "type": "number", "description": "Number of lines to show before each match. Requires output_mode: \"content\", ignored otherwise." },
-                "-A": { "type": "number", "description": "Number of lines to show after each match. Requires output_mode: \"content\", ignored otherwise." },
-                "-C": { "type": "number", "description": "Number of lines to show before and after each match. Requires output_mode: \"content\", ignored otherwise." },
-                "context": { "type": "number", "description": "Alias for -C. Number of lines to show before and after each match." },
-                "-n": { "type": "boolean", "description": "Show line numbers in output. Requires output_mode: \"content\", ignored otherwise." },
-                "-i": { "type": "boolean", "description": "Case insensitive search." },
-                "type": { "type": "string", "description": "File-type filter. Common types: js, py, rust, go, java, etc." },
-                "head_limit": { "type": "number", "description": "Limit output to first N lines/entries." },
-                "offset": { "type": "number", "description": "Skip the first N lines/entries before applying head_limit." },
-                "multiline": { "type": "boolean", "description": "Enable multiline mode where . matches newlines and patterns can span lines. Default: false." }
+                "-i": { "type": "boolean", "description": "Case-insensitive search." },
+                "-n": { "type": "boolean", "description": "Show line numbers in `content` mode (default true)." },
+                "-C": { "type": "integer", "minimum": 0, "description": "Context lines before and after each match (`content` mode)." },
+                "-A": { "type": "integer", "minimum": 0, "description": "Context lines after each match (`content` mode)." },
+                "-B": { "type": "integer", "minimum": 0, "description": "Context lines before each match (`content` mode)." },
+                "multiline": { "type": "boolean", "description": "Allow `.` to match newlines for cross-line patterns (default false)." },
+                "head_limit": { "type": "integer", "minimum": 0, "description": "Max output entries/lines (default 250; 0 for unlimited)." },
+                "offset": { "type": "integer", "minimum": 0, "description": "Skip first N entries/lines before `head_limit`." }
             },
             "required": ["pattern"],
-            "additionalProperties": false,
+            "additionalProperties": false
         })
     }
 
@@ -559,7 +553,8 @@ Usage:
                 "file_count": {"type": "integer"},
                 "total_matches": {"type": "integer"},
                 "result": {"type": "string"},
-                "truncated": {"type": "boolean"}
+                "applied_limit": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                "applied_offset": {"type": "integer"}
             },
             "required": ["pattern", "path", "output_mode", "file_count", "total_matches", "result"],
             "additionalProperties": false
@@ -677,7 +672,17 @@ Usage:
         let context_lines_requested = Self::context_lines_requested(input);
 
         if resolved.uses_remote_workspace_backend() {
-            if !context_lines_requested && workspace_search_feature_enabled().await {
+            let remote_within_workspace = context.workspace.as_ref().is_some_and(|workspace| {
+                crate::agentic::tools::restrictions::is_remote_posix_path_within_root(
+                    &resolved.resolved_path,
+                    &workspace.root_path_string(),
+                )
+            });
+            if remote_within_workspace
+                && focused_excluded_paths.is_none()
+                && !context_lines_requested
+                && workspace_search_feature_enabled().await
+            {
                 let remote_workspace_search_result = async {
                     let (request, output_mode, show_line_numbers, offset, head_limit) =
                         self.build_workspace_search_request(input, context)?;
@@ -767,7 +772,15 @@ Usage:
             return self.call_workspace_io(input, context).await;
         }
 
-        if focused_excluded_paths.is_none()
+        let local_within_workspace = context.workspace_root().is_some_and(|workspace_root| {
+            crate::agentic::tools::restrictions::is_local_path_within_root(
+                std::path::Path::new(&resolved.resolved_path),
+                workspace_root,
+            )
+            .unwrap_or(false)
+        });
+        if local_within_workspace
+            && focused_excluded_paths.is_none()
             && !context_lines_requested
             && workspace_search_runtime_available().await
         {

@@ -96,7 +96,7 @@ impl SSHConnectionConfig {
     }
 
     pub fn uses_local_process(&self) -> bool {
-        self.wsl.is_some() || self.uses_local_docker()
+        uses_local_process(self.wsl.as_ref(), self.container.as_ref())
     }
 
     pub fn uses_shell_filesystem(&self) -> bool {
@@ -390,6 +390,20 @@ pub struct SavedConnection {
     pub wsl: Option<WslWorkspaceConfig>,
     #[serde(default)]
     pub options: SSHConnectionOptions,
+}
+
+impl SavedConnection {
+    /// A local container or WSL distribution belongs to the runtime that saved it.
+    pub fn uses_local_process(&self) -> bool {
+        uses_local_process(self.wsl.as_ref(), self.container.as_ref())
+    }
+}
+
+fn uses_local_process(
+    wsl: Option<&WslWorkspaceConfig>,
+    container: Option<&ContainerWorkspaceConfig>,
+) -> bool {
+    wsl.is_some() || container.is_some_and(|container| container.local)
 }
 
 /// Saved auth type (excludes sensitive credentials; password ciphertext is in `ssh_password_vault.json`)

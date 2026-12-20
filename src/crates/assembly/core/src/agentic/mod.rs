@@ -35,21 +35,27 @@ pub mod round_preempt;
 pub mod image_analysis;
 #[cfg(feature = "tools-image-generation")]
 pub mod image_generation;
+pub mod inline_figure;
 pub(crate) mod keyed_lock;
 pub mod memories;
 pub(crate) mod permission_policy;
 
 // Ephemeral side-question module (used by desktop /btw overlay)
+pub mod editor_ai;
 pub mod side_question;
 
 // Session goal mode (/goal command)
 pub mod goal_mode;
 pub(crate) mod init_agents_md;
+/// Turn and session policy shared by every client surface
+pub mod session_policy;
 pub mod system;
 
 // Agents module
 pub mod agents;
 pub mod workspace;
+#[cfg(feature = "ssh-remote")]
+pub mod workspace_latex;
 
 mod util;
 

@@ -52,10 +52,4 @@
       opacity: 1;
     }
   }
-
-  @media (prefers-reduced-motion: reduce) {
-    .action > button {
-      transition: none;
-    }
-  }
 }

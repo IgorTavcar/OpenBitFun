@@ -477,6 +477,18 @@ impl RuntimeIpcRequestHandler for SharedRuntimeHandler {
                     .map_err(core_ipc_error)?;
                 Ok(RuntimeIpcOperationResult::Unit)
             }
+            RuntimeIpcOperation::PruneSession { session_id, keep } => {
+                let runtime = self.compatibility.as_ref().ok_or_else(|| RuntimeIpcError {
+                    code: RuntimeIpcErrorCode::OperationUnsupported,
+                    message: "Context pruning is unavailable on this runtime".into(),
+                })?;
+                let prune = runtime
+                    .dialog_scheduler()
+                    .prune_session(&session_id, keep)
+                    .await
+                    .map_err(core_ipc_error)?;
+                Ok(RuntimeIpcOperationResult::SessionPruned { prune })
+            }
             RuntimeIpcOperation::CompactSession { request } => self
                 .runtime
                 .start_session_compaction(request)

@@ -61,6 +61,12 @@ test("a Query streams tool and permission events before the terminal Result", as
   );
 
   assert.ok(client instanceof AgentClient);
+  assert.equal(await client.supportsNativeToolBatchRecovery(), false);
+  assert.equal(await client.supportsNativeToolBatchRecovery({ structuredOutput: true }), false);
+  assert.equal(await client.supportsNativeToolBatchRecovery({ extendedTools: true }), false);
+  assert.deepEqual(await client.getStructuredOutputCapabilities(), { schemaValidation: false, outputCorrections: false });
+  await assert.rejects(client.query({ prompt: "repair", outputSchema: {}, maxOutputRetries: 1 }),
+    /does not support structured output corrections/);
   assert.equal(initializeRequests.length, 1);
   assert.deepEqual(initializeRequests[0], {
     protocolVersion: 6,
@@ -612,6 +618,25 @@ async function runFixtureHost(
             prestartedTransport: false,
           },
           modelId: "sdk:openai:resolved",
+        },
+      });
+      continue;
+    }
+    if (request.method.startsWith("capabilities/")) {
+      // The original v6 Host rejects unknown methods after initialization.
+      write(responses, {
+        jsonrpc: "2.0",
+        id: request.id,
+        error: {
+          code: -32601,
+          message: "method is not supported by this SDK Host",
+          data: {
+            code: "capability_unavailable",
+            stage: "protocol",
+            retryable: false,
+            correlationId: "request:recovery",
+            outcomeCertainty: "not_started",
+          },
         },
       });
       continue;

@@ -24,7 +24,17 @@ impl ExecutionEngine {
                 "The external agent does not expose its current model context".into(),
             ));
         }
-        if session.kind != openbitfun_core_types::SessionKind::Standard {
+        // BTW inherits a normal conversation's catalog and carries host-assigned
+        // parent ownership, even before its first turn. Other ephemeral workers
+        // may have execution-only restrictions that inspection cannot reconstruct.
+        let has_conversation_parent = session
+            .created_by
+            .as_deref()
+            .and_then(|owner| owner.strip_prefix("session-"))
+            .is_some_and(|parent_id| !parent_id.is_empty());
+        if session.kind == openbitfun_core_types::SessionKind::EphemeralChild
+            && !has_conversation_parent
+        {
             return Err(OpenBitFunError::NotImplemented(
                 "Delegated session context requires its execution-scoped tool restrictions".into(),
             ));
@@ -50,38 +60,28 @@ impl ExecutionEngine {
                     "Model configuration is unavailable for context inspection",
                 )
             })?;
-        let (model_id, pool_window) =
-            if session.config.model_binding_policy == SessionModelBindingPolicy::Pool {
-                let pool_id = session.config.model_pool_id.as_deref().ok_or_else(|| {
-                    OpenBitFunError::validation("Pool session has no pool selection")
-                })?;
+        let (model_id, pool_budget) =
+            if let openbitfun_core_types::model_pool::ModelSelection::Pool { pool_id } =
+                crate::agentic::session::session_model_selection(session, Some(&ai_config))?
+            {
                 // preview does not reserve a member or advance the pool cursor.
                 let (id, _) = self
                     .model_pools
                     .preview(
                         &session.session_id,
                         session.config.model_pool_selection_revision,
-                        pool_id,
+                        &pool_id,
                         session.config.enable_tools,
                         ImageInputRequirement::None,
                     )
                     .await?;
-                (
-                    id,
-                    Some(
-                        self.model_pools
-                            .context_budget(pool_id)
-                            .await?
-                            .context_window as usize,
-                    ),
-                )
+                (id, Some(self.model_pools.context_budget(&pool_id).await?))
             } else {
                 let (id, _) = self
-                    .resolve_model_id_for_turn(
+                    .session_manager
+                    .resolve_session_model_binding(
                         session,
-                        &session.agent_type,
-                        Some(&workspace),
-                        inputs.turn_index,
+                        &ai_config,
                         None,
                         None,
                         ImageInputRequirement::None,
@@ -108,8 +108,10 @@ impl ExecutionEngine {
             &model_config.format,
             supports_images,
         );
-        let context_window = pool_window.unwrap_or(
-            (model_config.context_window as usize).min(session.config.max_context_tokens),
+        let budget = request_budget_with_override(
+            &model_config,
+            pool_budget,
+            session.config.context_window_override,
         );
         let policy = registry
             .get_agent_tool_policy(&session.agent_type, workspace.workspace_id.as_deref())
@@ -121,18 +123,10 @@ impl ExecutionEngine {
             ),
             ("turn_index".to_string(), inputs.turn_index.to_string()),
         ]);
-        if session.config.tool_presentation_mode.is_ptc() {
-            vars.insert("tool_presentation_mode".into(), "ptc".into());
-            vars.insert(
-                "ptc_language".into(),
-                session
-                    .config
-                    .tool_presentation_mode
-                    .language()
-                    .as_str()
-                    .into(),
-            );
-        }
+        let mode =
+            SessionManager::resolve_tool_presentation_mode(session.config.tool_presentation_mode)
+                .await;
+        tool_context_runtime::set_tool_presentation_context(&mut vars, mode);
 
         let tool_context = tool_context_runtime::build_tool_description_context(
             &session.agent_type,
@@ -147,12 +141,13 @@ impl ExecutionEngine {
         );
         let manifest = if session.config.enable_tools {
             Some(
-                resolve_tool_manifest(
-                    &policy.allowed_tools,
-                    &policy.exposure_overrides,
-                    &tool_context,
-                )
-                .await,
+                self.round_executor
+                    .tool_manifest(
+                        &policy.allowed_tools,
+                        &policy.exposure_overrides,
+                        &tool_context,
+                    )
+                    .await,
             )
         } else {
             None
@@ -163,9 +158,7 @@ impl ExecutionEngine {
         };
         let needs = manifest
             .as_ref()
-            .map(|manifest| {
-                RuntimeContextNeeds::from_tool_names(manifest.allowed_tool_names.iter())
-            })
+            .map(runtime_context_needs_for_manifest)
             .unwrap_or_default();
         let user_policy = agent.user_context_policy();
         let prompt_context = build_prompt_context_for_workspace(
@@ -181,10 +174,7 @@ impl ExecutionEngine {
         .await
         .ok_or_else(|| OpenBitFunError::service("Prompt context is unavailable"))?;
         let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
-        let mut system_identity = agent.system_prompt_cache_identity(Some(&model_config.model));
-        system_identity
-            .scope_key
-            .push_str("|genui-profile:disabled");
+        let system_identity = agent.system_prompt_cache_identity(Some(&model_config.model));
         let system_prompt = match inputs
             .prompt_cache
             .system_prompt
@@ -253,7 +243,7 @@ impl ExecutionEngine {
             &messages,
             &reminders,
             tools,
-            context_window,
+            budget,
             &inputs.turn_id,
             supports_images,
             options.include_contents,
@@ -266,7 +256,7 @@ impl ExecutionEngine {
         messages: &[Message],
         reminders: &PrependedPromptReminders,
         tools: Option<&[ToolDefinition]>,
-        context_window: usize,
+        budget: CompressionTriggerBudget,
         turn_id: &str,
         supports_images: bool,
         include_contents: bool,
@@ -276,7 +266,7 @@ impl ExecutionEngine {
             messages,
             reminders,
             tools,
-            context_window,
+            budget,
             turn_id,
             supports_images,
         );
@@ -315,7 +305,7 @@ mod tests {
             &[system.clone(), old],
             &reminders,
             None,
-            128_000,
+            CompressionTriggerBudget::for_model(128_000, 32_000),
             "turn-1",
             false,
             true,
@@ -328,7 +318,7 @@ mod tests {
             &[system, summary],
             &reminders,
             None,
-            128_000,
+            CompressionTriggerBudget::for_model(128_000, 32_000),
             "turn-1",
             false,
             true,
@@ -351,7 +341,7 @@ mod tests {
             std::slice::from_ref(&rules),
             &reminders,
             None,
-            128_000,
+            CompressionTriggerBudget::for_model(128_000, 32_000),
             "turn-1",
             false,
             false,
@@ -363,7 +353,7 @@ mod tests {
             &[rules.clone()],
             &reminders,
             None,
-            128_000,
+            CompressionTriggerBudget::for_model(128_000, 32_000),
             "turn-1",
             false,
             true,

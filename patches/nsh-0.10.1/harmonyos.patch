@@ -1,0 +1,189 @@
+--- a/src/project.rs
++++ b/src/project.rs
+@@ -1306,5 +1306,5 @@
+             } else {
+                 Ok(StagedIcon {
+-                    app_icon_ref: "$media:app_icon",
++                    app_icon_ref: "$media:layered_icon",
+                     files: vec![("app_icon.png", bytes)],
+                 })
+--- a/template/entry/hvigorfile.ts
++++ b/template/entry/hvigorfile.ts
+@@ -1,2 +1,25 @@
+-import { hapTasks } from "@ohos/hvigor-ohos-plugin";
++import { hvigor } from "@ohos/hvigor";
++import { hapTasks, OhosHapContext, OhosPluginId } from "@ohos/hvigor-ohos-plugin";
++import { copyFileSync } from "node:fs";
++import { join } from "node:path";
++
++hvigor.afterNodeEvaluate(node => {
++  const context = node.getContext(OhosPluginId.OHOS_HAP_PLUGIN) as OhosHapContext;
++  context.targets(target => {
++    const name = target.getTargetName();
++    node.registerTask({
++      name: name + "@PreserveLauncherLayers",
++      dependencies: [name + "@CompileResource"],
++      postDependencies: [name + "@ProcessCompiledResources"],
++      run() {
++        // restool downscales launcher PNGs to 512px. Package the two original layers.
++        const output = target.getModulePathDetails().getIntermediatesRes();
++        for (const layer of ["icon_foreground.png", "icon_background.png"]) {
++          copyFileSync(join(__dirname, "../AppScope/resources/base/media", layer),
++            join(output, "resources/base/media", layer));
++        }
++      },
++    });
++  });
++});
+ export default { system: hapTasks, plugins: [] };
+--- a/template/entry/src/main/module.json5
++++ b/template/entry/src/main/module.json5
+@@ -1,13 +1,9 @@
+ {
+   "module": {
+     "name": "entry",
+     "type": "entry",
+     "mainElement": "EntryAbility",
+-    "deviceTypes": [
+-      "default",
+-      "tablet",
+-      "2in1"
+-    ],
++    "deviceTypes": ["phone", "tablet"],
+     "deliveryWithInstall": true,
+     "installationFree": false,
+     "requestPermissions": {{requestPermissions}},
+--- a/arkts/src/main/module.json5
++++ b/arkts/src/main/module.json5
+@@ -1 +1 @@
+-{ "module": { "name": "nsh_harmonyos", "type": "har", "deviceTypes": ["default", "tablet", "2in1"] } }
++{ "module": { "name": "nsh_harmonyos", "type": "har", "deviceTypes": ["phone", "tablet"] } }
+--- a/template/entry/src/main/ets/pages/Index.ets
++++ b/template/entry/src/main/ets/pages/Index.ets
+@@ -1,3 +1,3 @@
+ import { common } from "@kit.AbilityKit";
+-import { KeyboardAvoidMode } from "@kit.ArkUI";
++import { KeyboardAvoidMode, window } from "@kit.ArkUI";
+ import { bindLaunchSurface, NshSurface{{webViewImport}} } from "@nsh/harmonyos";
+@@ -9,4 +9,9 @@
+ struct Index {
+   private surface: NshSurface = new NshSurface(this.getUIContext());
++  private surfaceHeight: number = 0;
++  private videoFullscreen: boolean = false;
++  private readonly onVideoFullscreen = (enabled: boolean): void => {
++    this.videoFullscreen = enabled;
++  };
+   private unbindLaunch?: () => void;
+   private readonly onOpenUrl = (url: string): void => {
+@@ -19,8 +24,9 @@
+   aboutToAppear(): void {
+     try {
+-      this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.NONE);
++      this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+     } catch {}
+     const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+     host?.eventHub.on("nsh.devUrl", this.onDevUrl);
++    host?.eventHub.on("nsh.videoFullscreen", this.onVideoFullscreen);
+     this.unbindLaunch = host ? bindLaunchSurface(host, this.onOpenUrl) : undefined;
+     const devUrl = AppStorage.get<string>("nsh.devUrl");
+@@ -37,4 +43,5 @@
+     const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+     host?.eventHub.off("nsh.devUrl", this.onDevUrl);
++    host?.eventHub.off("nsh.videoFullscreen", this.onVideoFullscreen);
+     this.unbindLaunch?.();
+     this.unbindLaunch = undefined;
+@@ -51,5 +58,17 @@
+     }
+     .width("100%")
+-    .height("100%")
++    .height(LayoutPolicy.matchParent)
++    .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.BOTTOM])
++    .onAreaChange((_old, area) => { this.surfaceHeight = Number(area.height); })
++    .parallelGesture(PanGesture({ direction: PanDirection.Up, distance: 12 })
++      .onActionStart(event => {
++        if (!this.videoFullscreen || !event || !event.fingerList.length) return;
++        const startY = event.fingerList[0].localY - event.offsetY;
++        if (startY < this.surfaceHeight - 48) return;
++        const win = window.findWindow(this.getUIContext().getWindowName());
++        win.setSpecificSystemBarEnabled("navigationIndicator", true).catch((error: Error) => {
++          console.warn(`[NSH] Cannot reveal the navigation indicator: ${error.message}`);
++        });
++      }))
+   }
+ }
+--- a/src/input/keyboard.rs
++++ b/src/input/keyboard.rs
+@@ -249,7 +249,7 @@
+         } else if held.last_editor_key.take() == Some((input.timestamp, action, code)) {
+             return false;
+         }
+-        if action == 1
++        let keyboard_key = action == 1
+             && !matches!(
+                 code,
+                 N::ShiftLeft
+@@ -260,12 +260,7 @@
+                     | N::AltRight
+                     | N::MetaLeft
+                     | N::MetaRight
+-            )
+-        {
+-            owner
+-                .control
+-                .set_input_modality(nsh_core::platform::InputModality::Keyboard);
+-        }
++            );
+         // Focus may have entered while modifiers were held in the host. Sync from
+         // the event's pressed set or modifier state instead of relying solely on
+         // prior keydowns inside our tree.
+@@ -287,6 +282,16 @@
+         let held_before = held.keys.iter().any(|(old, _)| *old == code);
+         let modifiers = held.modifiers();
+         let stroke = key(code).map(|key| Keystroke { key, modifiers });
++        let ctrl = Modifiers {
++            ctrl: true,
++            ..Default::default()
++        };
++        let copy = modifiers == ctrl && matches!(code, N::C | N::Insert);
++        if keyboard_key && !copy {
++            owner
++                .control
++                .set_input_modality(nsh_core::platform::InputModality::Keyboard);
++        }
+         let repeat = action == 1 && held_before;
+         let kind = if action == 1 {
+             nsh_core::EventKind::KeyDown
+--- a/arkts/src/main/ets/core/NshHost.ets
++++ b/arkts/src/main/ets/core/NshHost.ets
+@@ -1240,4 +1240,5 @@
+         }
+         if (command.kind === "video-fullscreen") {
++          this.abilityContext.eventHub.emit("nsh.videoFullscreen", command.enabled === true);
+           await this.mainWindow.setSpecificSystemBarEnabled(
+             "status",
+@@ -1255,4 +1256,5 @@
+           );
+           await this.mainWindow.setWindowSystemBarProperties({
++            navigationBarContentColor: command.lightContent ? "#FFFFFFFF" : "#FF000000",
+             statusBarContentColor: command.lightContent ? "#FFFFFFFF" : "#FF000000",
+           });
+--- a/src/media/video/player.rs
++++ b/src/media/video/player.rs
+@@ -829,4 +829,17 @@
+             .map_err(|e| e.to_string());
+     }
++    // Workspace previews carry the media bytes in a base64 data URL.
++    if let Some((header, encoded)) = source.strip_prefix("data:").and_then(|uri| uri.split_once(','))
++        && header.ends_with(";base64")
++    {
++        let reader = base64::read::DecoderReader::new(
++            encoded.as_bytes(),
++            &base64::engine::general_purpose::STANDARD,
++        );
++        let directory = host.video_cache_directory().map_err(|e| e.to_string())?;
++        return SourceFile::copy(&directory, reader, &is_live)
++            .map(|file| (Some(file), None))
++            .map_err(|e| e.to_string());
++    }
+     if source.starts_with("asset:/") {
+         if let Some(file) = assets.open_file(source) {

@@ -23,7 +23,7 @@ const repositoryRoot = path.resolve(path.dirname(scriptPath), '..');
 
 const retiredProductToken = `${'bit'}${'fun'}`;
 const shortPrefix = `${'b'}${'f'}`;
-const productIdentityOwner = 'src/crates/contracts/core-types/src/product_identity.rs';
+const productIdentityOwner = 'third_party/agent-sdk/src/crates/core/src/types/product_identity.rs';
 const retiredIdentityDataBoundaryFiles = new Set([
   'OPENBITFUN_LEGACY_DATA_MIGRATION_IMPLEMENTATION_PLAN.md',
   'OPENBITFUN_LEGACY_DATA_MIGRATION_INVENTORY.md',
@@ -41,7 +41,6 @@ const retiredIdentityDataBoundaryFiles = new Set([
   'src/apps/mobile/harmonyos/entry/src/main/resources/base/profile/backup_config.json',
 ]);
 const retiredIdentityDataBoundaryPrefixes = Object.freeze([
-  'src/apps/data-tools/',
   'src/crates/assembly/core/src/legacy_migration/',
   'src/crates/services/legacy-migration/',
   'src/crates/services/legacy-migration-adapters/',
@@ -252,7 +251,8 @@ const ignoredPaths = Object.freeze([
   /(^|\/)build\//,
   /(^|\/)coverage\//,
   /^docs\/superpowers\//,
-  /^src\/web-ui\/public\/monaco-editor\//,
+  // Third-party renderer builds the NSH UI ships byte for byte (Mermaid, KaTeX).
+  /^src\/(?:nsh-ui|apps\/(?:desktop-nsh|mobile-nsh))\/assets\/vendor\//,
 ]);
 
 export function normalizeRepositoryPath(file) {

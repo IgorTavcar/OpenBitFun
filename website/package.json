@@ -4,6 +4,7 @@
   "type": "module",
   "dependencies": {
     "@openbitfun/design-tokens": "workspace:^",
+    "@openbitfun/nsh-ui": "workspace:*",
     "@openbitfun/theme-openbitfun": "workspace:^"
   },
   "scripts": {

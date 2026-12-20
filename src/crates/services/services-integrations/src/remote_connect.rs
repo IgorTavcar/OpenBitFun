@@ -8,41 +8,37 @@
 //! session/runtime hosts stay in `openbitfun-core` until their ports are explicit.
 
 pub mod account;
+pub mod account_records;
 pub mod bot;
 mod chat_projection;
 pub mod device;
 pub mod device_crypto;
+pub mod directory_session;
 pub mod encryption;
 pub mod file_projection;
 pub mod host_stream;
-pub mod host_stream_subscriber;
 pub mod html_preview;
-mod lan;
+pub mod mesh_route;
 pub mod message_encoding;
 mod model_write_fence;
 mod page_upload;
 pub mod pairing;
 pub mod qr_generator;
-pub mod realtime_client;
-mod realtime_payload;
-pub mod relay_client;
-pub mod relay_failure;
 mod relay_http;
 pub mod routing_lease;
 pub mod rpc_execution;
 pub mod session_records;
 pub mod session_store;
+pub mod settings_sync;
+pub mod transcript_view;
 
 pub use chat_projection::{
     agent_input_attachment_from_remote_image_context, no_host_image_pixels,
-    project_remote_chat_user, RemoteChatUserProjection,
+    project_remote_chat_user, remote_chat_user_display_text, transcript_user_images,
+    RemoteChatUserProjection,
 };
 pub use device::DeviceIdentity;
 pub use encryption::{decrypt_from_base64, encrypt_to_base64, KeyPair};
-pub use lan::{
-    build_lan_relay_url, build_lan_relay_url_with_ip, get_local_ip, list_local_ips,
-    LocalNetworkInterface,
-};
 use log::info;
 use openbitfun_core_types::{
     ModelsDevReasoningCatalog, ProviderCatalog, ReasoningCatalogProjection,
@@ -71,7 +67,10 @@ pub use page_upload::{
 };
 pub use pairing::PairingState;
 pub use qr_generator::QrGenerator;
-pub use relay_client::{ensure_rustls_crypto_provider, ConnectionState, RelayClient, RelayEvent};
+/// Installs the process-wide rustls crypto provider (TLS for HTTPS clients).
+pub fn ensure_rustls_crypto_provider() {
+    openbitfun_services_core::tls_provider::ensure_ring_crypto_provider();
+}
 pub use routing_lease::DeviceRoutingPriority;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -79,6 +78,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+pub use transcript_view::{
+    build_transcript_view, chat_messages_from_transcript, session_transcript_view,
+    session_transcript_view_before, ExternalTranscriptHistory, SessionTranscriptView,
+    TranscriptFigureBindingRefresh, TranscriptFigureBindingRefreshRequest,
+    TranscriptFigureSourceRequest, TranscriptImage, TranscriptItemView, TranscriptPromptSuggestion,
+    TranscriptPublishedFigure, TranscriptTokenUsage, TranscriptToolView, TranscriptTurnFileChange,
+    TranscriptTurnRecovery, TranscriptTurnView, TranscriptUserMessage,
+    TRANSCRIPT_TOOL_DETAIL_SUMMARY,
+};
 
 fn deserialize_present_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -443,8 +451,21 @@ pub struct RemoteDialogSteerOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteDialogSubmitOutcome {
-    Started { session_id: String, turn_id: String },
-    Queued { session_id: String, turn_id: String },
+    Started {
+        session_id: String,
+        turn_id: String,
+    },
+    Queued {
+        session_id: String,
+        turn_id: String,
+    },
+    /// The host's mid-turn policy injected the message into the running turn
+    /// `turn_id` instead of starting or queueing a new one.
+    Steered {
+        session_id: String,
+        turn_id: String,
+        steering_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -627,20 +648,12 @@ fn is_remote_absolute_workspace_path(path: &str) -> bool {
 
 pub fn resolve_remote_workspace_path(raw: &str, workspace_root: Option<&Path>) -> Option<PathBuf> {
     let stripped = strip_remote_workspace_path_prefix(raw);
+    if is_remote_absolute_workspace_path(stripped) {
+        return std::fs::canonicalize(PathBuf::from(stripped)).ok();
+    }
     let workspace_root = workspace_root?;
     let canonical_root = std::fs::canonicalize(workspace_root).ok()?;
-    let candidate = if is_remote_absolute_workspace_path(stripped) {
-        PathBuf::from(stripped)
-    } else {
-        canonical_root.join(stripped)
-    };
-    let canonical_candidate = std::fs::canonicalize(candidate).ok()?;
-
-    if canonical_candidate.starts_with(&canonical_root) {
-        Some(canonical_candidate)
-    } else {
-        None
-    }
+    std::fs::canonicalize(canonical_root.join(stripped)).ok()
 }
 
 pub fn detect_remote_mime_type(path: &Path) -> &'static str {
@@ -1002,6 +1015,16 @@ pub fn remote_dialog_submit_response(
             session_id,
             turn_id,
         },
+        // Older clients read only `turn_id`, which both shapes carry.
+        Ok(RemoteDialogSubmitOutcome::Steered {
+            session_id,
+            turn_id,
+            steering_id,
+        }) => RemoteResponse::SteeringAccepted {
+            session_id,
+            turn_id,
+            steering_id,
+        },
         Err(message) => RemoteResponse::Error { message },
     }
 }
@@ -1277,7 +1300,7 @@ pub fn remote_initial_sync_response(
 
 pub async fn handle_remote_workspace_command<H>(host: &H, command: &RemoteCommand) -> RemoteResponse
 where
-    H: RemoteWorkspaceRuntimeHost + ?Sized,
+    H: RemoteWorkspaceRuntimeHost + openbitfun_runtime_ports::RemoteWorkspaceIconHost + ?Sized,
 {
     match command {
         RemoteCommand::GetWorkspaceInfo => {
@@ -1338,7 +1361,7 @@ pub async fn generate_remote_initial_sync<H>(
     authenticated_user_id: Option<String>,
 ) -> RemoteResponse
 where
-    H: RemoteInitialSyncRuntimeHost + ?Sized,
+    H: RemoteInitialSyncRuntimeHost + openbitfun_runtime_ports::RemoteWorkspaceIconHost + ?Sized,
 {
     let workspace = host.current_workspace().await;
     let workspace_path = workspace
@@ -2105,6 +2128,15 @@ pub struct RemoteModelConfig {
     pub capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningCatalogProjection>,
+    /// What every list shows first: the model
+    /// (`openbitfun_product_domains::fleet::configured_model_label`). Absent
+    /// from a catalog of an older host.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// The secondary text beside the label: the provider, numbered when two
+    /// models would read the same.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
 }
 
 /// Model catalog facts for one host.
@@ -2128,6 +2160,10 @@ pub struct RemoteModelCatalog {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models_dev_reasoning_catalog: Option<ModelsDevReasoningCatalog>,
     pub default_models: RemoteDefaultModelsConfig,
+    /// Concrete configured model ID resolved from `ai.agent_model_selections.mode`
+    /// (what a newly created session starts on when no explicit model is passed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_default_model_id: Option<String>,
     #[serde(default)]
     pub reasoning_preset_selection_supported: bool,
     /// Offers per-intent preparation and targeted barriers on catalog reads.
@@ -2214,19 +2250,45 @@ pub struct RemoteSessionModelSelection {
 }
 
 pub fn build_remote_model_catalog(facts: RemoteModelCatalogFacts) -> RemoteModelCatalog {
-    let version = catalog_version(
+    let mut version = catalog_version(
         facts.last_modified_ms,
         facts.source_version,
         &facts.provider_catalog.revision,
         facts.session_model_id.as_deref(),
         facts.session_reasoning_preset.as_deref(),
     );
+    // Gateway declarations can change independently of config and models.dev.
+    let reasoning = facts
+        .models
+        .iter()
+        .filter_map(|model| {
+            model
+                .reasoning
+                .as_ref()
+                .map(|projection| (&model.id, projection))
+        })
+        .collect::<Vec<_>>();
+    if !reasoning.is_empty() {
+        let snapshot = serde_json::to_string(&reasoning).unwrap_or_default();
+        version ^= stable_selection_hash(Some(&snapshot), None) & ((1_u64 << 53) - 1);
+    }
+    let labels = openbitfun_product_domains::fleet::label_configured_models(
+        facts.models.iter().map(|model| {
+            (
+                model.name.as_str(),
+                model.model_name.as_str(),
+                model.provider.as_str(),
+                model.id.as_str(),
+            )
+        }),
+    );
     RemoteModelCatalog {
         version,
         models: facts
             .models
             .into_iter()
-            .map(|model| RemoteModelConfig {
+            .zip(labels)
+            .map(|(model, label)| RemoteModelConfig {
                 id: model.id,
                 name: model.name,
                 provider: model.provider,
@@ -2240,11 +2302,14 @@ pub fn build_remote_model_catalog(facts: RemoteModelCatalogFacts) -> RemoteModel
                     .map(|capability| capability.wire_value().to_string())
                     .collect(),
                 reasoning: model.reasoning,
+                label: label.label,
+                detail: label.detail,
             })
             .collect(),
         provider_catalog: facts.provider_catalog,
         models_dev_reasoning_catalog: facts.models_dev_reasoning_catalog,
         default_models: facts.default_models,
+        mode_default_model_id: None,
         reasoning_preset_selection_supported: true,
         session_model_write_fence_supported: false,
         session_model_write_token: None,
@@ -2386,7 +2451,6 @@ pub fn resolve_remote_agent_type(mobile_type: Option<&str>) -> &'static str {
             "Standard"
         }
         Some("code") => "Standard",
-        Some("cowork") | Some("Cowork") => "Cowork",
         Some("PaperWriting") => "PaperWriting",
         Some("claw") | Some("Claw") | Some("assistant") | Some("chat") => "Claw",
         _ => "Standard",
@@ -2406,10 +2470,7 @@ pub struct SessionInfo {
     pub workspace_id: Option<String>,
     pub session_id: String,
     pub name: String,
-    #[serde(
-        serialize_with = "openbitfun_core_types::agent_identity_wire::serialize_legacy_agent_id",
-        deserialize_with = "openbitfun_core_types::agent_identity::deserialize_agent_id"
-    )]
+    #[serde(deserialize_with = "openbitfun_core_types::agent_identity::deserialize_agent_id")]
     pub agent_type: String,
     pub created_at: String,
     pub updated_at: String,
@@ -2475,272 +2536,108 @@ pub struct ChatMessageItem {
     pub is_subagent: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// One persisted turn, as the transcript projection reads it. Hosts build it
+/// from their own turn records; [`transcript_view`] projects it once for every
+/// client.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RemoteChatHistoryTurn {
     pub background_delivery: Option<openbitfun_core_types::background_delivery::BackgroundDelivery>,
     pub turn_id: String,
     pub turn_index: usize,
+    pub agent_type: Option<String>,
+    /// `user_dialog` (the default) or `manual_compaction`.
+    pub kind: Option<String>,
     pub user_message_id: String,
     pub user_display_content: String,
+    pub user_composer_presentation: Option<serde_json::Value>,
     pub user_timestamp_ms: u64,
+    /// Mobile thumbnails, when the caller re-encoded attachments.
     pub user_images: Vec<ChatImageAttachment>,
+    /// Attachments as recorded (inline pixels and/or the host path), used by the
+    /// transcript view in preference to `user_images`.
+    pub user_image_refs: Vec<transcript_view::TranscriptImage>,
     pub is_in_progress: bool,
     pub status: String,
     pub error: Option<String>,
+    pub error_detail: Option<serde_json::Value>,
+    pub duration_ms: Option<u64>,
+    pub token_usage: Option<transcript_view::TranscriptTokenUsage>,
+    pub recovery: Option<transcript_view::TranscriptTurnRecovery>,
     pub start_time_ms: u64,
     pub rounds: Vec<RemoteChatHistoryRound>,
+    /// Figures the turn's final reply published, sealed at completion.
+    pub published_figures: Vec<transcript_view::TranscriptPublishedFigure>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RemoteChatHistoryRound {
+    pub id: String,
     pub start_time_ms: u64,
     pub end_time_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    /// Request start to first effective output of the accepted attempt,
+    /// carried into the turn view's timing for footer rate metrics.
+    pub ttft_ms: Option<u64>,
+    /// Attempts the round needed; a retried round makes an aggregate rate
+    /// unreliable because timing covers one attempt while tokens cover all.
+    pub attempt_count: Option<u32>,
+    pub effective_model_name: Option<String>,
     pub text_items: Vec<RemoteChatHistoryTextItem>,
     pub thinking_items: Vec<RemoteChatHistoryThinkingItem>,
     pub tool_items: Vec<RemoteChatHistoryToolItem>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteChatHistoryTextItem {
+    pub id: String,
     pub content: String,
     pub order_index: Option<usize>,
     pub is_subagent: bool,
+    pub parent_task_tool_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteChatHistoryThinkingItem {
+    pub id: String,
     pub content: String,
     pub order_index: Option<usize>,
     pub is_subagent: bool,
+    pub parent_task_tool_id: Option<String>,
+    /// `reasoning` or `summary`, when the provider said.
+    pub reasoning_kind: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RemoteChatHistoryToolItem {
+    pub subagent_session_id: Option<String>,
     pub id: String,
     pub name: String,
     pub call: RemoteChatHistoryToolCall,
     pub result: Option<serde_json::Value>,
     pub has_result: bool,
+    pub success: Option<bool>,
+    pub error: Option<String>,
+    pub result_for_assistant: Option<String>,
     pub status: Option<String>,
     pub duration_ms: Option<u64>,
     pub start_ms: u64,
     pub order_index: Option<usize>,
     pub is_subagent: bool,
+    pub parent_task_tool_id: Option<String>,
+    pub subagent_model_id: Option<String>,
+    pub subagent_model_display_name: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RemoteChatHistoryToolCall {
     pub id: String,
     pub input: serde_json::Value,
 }
 
+/// The mobile/bot `ChatMessage` history, derived from the shared transcript
+/// view so remote clients and the desktop read one projection.
 pub fn build_remote_chat_messages(turns: Vec<RemoteChatHistoryTurn>) -> Vec<ChatMessage> {
-    let mut result = Vec::new();
-
-    for turn in turns {
-        let delivery_metadata = turn
-            .background_delivery
-            .as_ref()
-            .map(|delivery| serde_json::json!({"backgroundDelivery":delivery}));
-        result.push(ChatMessage {
-            id: turn.user_message_id,
-            role: "user".to_string(),
-            content: turn.user_display_content,
-            timestamp: (turn.user_timestamp_ms / 1000).to_string(),
-            metadata: delivery_metadata.clone(),
-            turn_id: Some(turn.turn_id.clone()),
-            turn_index: Some(turn.turn_index),
-            status: turn
-                .background_delivery
-                .as_ref()
-                .map(|_| turn.status.clone()),
-            error: None,
-            tools: None,
-            thinking: None,
-            items: None,
-            images: if turn.user_images.is_empty() {
-                None
-            } else {
-                Some(turn.user_images)
-            },
-        });
-
-        struct OrderedEntry {
-            order_index: Option<usize>,
-            sequence: usize,
-            round_idx: usize,
-            item: ChatMessageItem,
-        }
-
-        let mut ordered = Vec::new();
-        let mut tools_flat = Vec::new();
-        let mut thinking_parts = Vec::new();
-        let mut text_parts = Vec::new();
-        let mut sequence = 0usize;
-        let assistant_ts = turn
-            .rounds
-            .last()
-            .map(|round| round.end_time_ms.unwrap_or(round.start_time_ms))
-            .unwrap_or(turn.start_time_ms);
-
-        for (round_idx, round) in turn.rounds.into_iter().enumerate() {
-            for item in round.thinking_items {
-                if item.is_subagent || item.content.is_empty() {
-                    continue;
-                }
-                thinking_parts.push(item.content.clone());
-                ordered.push(OrderedEntry {
-                    order_index: item.order_index,
-                    sequence,
-                    round_idx,
-                    item: ChatMessageItem {
-                        item_type: "thinking".to_string(),
-                        steering_id: None,
-                        round_index: None,
-                        content: Some(item.content.clone()),
-                        tool: None,
-                        is_subagent: None,
-                    },
-                });
-                sequence += 1;
-            }
-
-            for item in round.text_items {
-                if item.is_subagent || item.content.is_empty() {
-                    continue;
-                }
-                text_parts.push(item.content.clone());
-                ordered.push(OrderedEntry {
-                    order_index: item.order_index,
-                    sequence,
-                    round_idx,
-                    item: ChatMessageItem {
-                        item_type: "text".to_string(),
-                        steering_id: None,
-                        round_index: None,
-                        content: Some(item.content.clone()),
-                        tool: None,
-                        is_subagent: None,
-                    },
-                });
-                sequence += 1;
-            }
-
-            for item in round.tool_items {
-                if item.is_subagent {
-                    continue;
-                }
-                let status = item.status.as_deref().unwrap_or(if item.has_result {
-                    "completed"
-                } else {
-                    "running"
-                });
-                let tool_status = RemoteToolStatus {
-                    id: item.id,
-                    name: item.name.clone(),
-                    status: status.to_string(),
-                    duration_ms: item.duration_ms,
-                    start_ms: Some(item.start_ms),
-                    input_preview: make_slim_tool_params(&item.call.input),
-                    tool_input: if matches!(
-                        item.name.as_str(),
-                        "AskUserQuestion"
-                            | "Task"
-                            | "AgentSpawn"
-                            | "AgentSendInput"
-                            | "AgentControl"
-                            | "TodoWrite"
-                    ) {
-                        Some(item.call.input.clone())
-                    } else {
-                        None
-                    },
-                    plan: project_remote_plan_tool(
-                        &item.name,
-                        Some(&item.call.input),
-                        item.result.as_ref(),
-                    ),
-                };
-                tools_flat.push(tool_status.clone());
-                ordered.push(OrderedEntry {
-                    order_index: item.order_index,
-                    sequence,
-                    round_idx,
-                    item: ChatMessageItem {
-                        item_type: "tool".to_string(),
-                        steering_id: None,
-                        round_index: None,
-                        content: None,
-                        tool: Some(tool_status),
-                        is_subagent: None,
-                    },
-                });
-                sequence += 1;
-            }
-        }
-
-        ordered.sort_by(|a, b| {
-            let round_cmp = a.round_idx.cmp(&b.round_idx);
-            if round_cmp != std::cmp::Ordering::Equal {
-                return round_cmp;
-            }
-            match (a.order_index, b.order_index) {
-                (Some(a_idx), Some(b_idx)) => a_idx.cmp(&b_idx),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => a.sequence.cmp(&b.sequence),
-            }
-        });
-
-        let items: Vec<ChatMessageItem> = ordered.into_iter().map(|entry| entry.item).collect();
-
-        // A turn is persisted as soon as it starts, before the assistant has
-        // produced any content. That durable turn shell is not an assistant
-        // message: while the turn is running, its live state is carried by
-        // `active_turn`. Materializing the empty shell here would expose the
-        // same turn through both history and live state and make clients render
-        // two pending replies.
-        let has_assistant_message = text_parts
-            .iter()
-            .chain(thinking_parts.iter())
-            .any(|content| !content.trim().is_empty())
-            || !tools_flat.is_empty()
-            || turn
-                .error
-                .as_deref()
-                .is_some_and(|error| !error.trim().is_empty());
-        if !has_assistant_message {
-            continue;
-        }
-
-        result.push(ChatMessage {
-            id: format!("{}_assistant", turn.turn_id),
-            role: "assistant".to_string(),
-            content: text_parts.join("\n\n"),
-            timestamp: (assistant_ts / 1000).to_string(),
-            metadata: delivery_metadata,
-            turn_id: Some(turn.turn_id),
-            // Rollback targets user turns only, so the assistant projection
-            // deliberately carries no storage index.
-            turn_index: None,
-            status: Some(turn.status),
-            error: turn.error,
-            tools: if tools_flat.is_empty() {
-                None
-            } else {
-                Some(tools_flat)
-            },
-            thinking: if thinking_parts.is_empty() {
-                None
-            } else {
-                Some(thinking_parts.join("\n\n"))
-            },
-            items: if items.is_empty() { None } else { Some(items) },
-            images: None,
-        });
-    }
-
-    result
+    transcript_view::chat_messages_from_transcript(transcript_view::build_transcript_view(turns))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3760,6 +3657,16 @@ pub enum TrackerEvent {
     TextChunk(String),
     ThinkingChunk(String),
     ThinkingEnd,
+    ModelRoundStarted {
+        turn_id: String,
+    },
+    ModelRoundCompleted {
+        turn_id: String,
+        has_tool_calls: bool,
+    },
+    ModelRoundAttemptSuperseded {
+        turn_id: String,
+    },
     ToolStarted {
         tool_id: String,
         tool_name: String,
@@ -4194,7 +4101,9 @@ impl RemoteSessionStateTracker {
                 }
                 drop(state);
                 self.bump_version();
-                let _ = self.event_tx.send(TrackerEvent::TextChunk(text.clone()));
+                if !is_subagent {
+                    let _ = self.event_tx.send(TrackerEvent::TextChunk(text.clone()));
+                }
             }
             AE::ThinkingChunk {
                 content, is_end, ..
@@ -4297,6 +4206,7 @@ impl RemoteSessionStateTracker {
                                 "AskUserQuestion"
                                     | "Task"
                                     | "AgentSpawn"
+                                    | "AgentFork"
                                     | "AgentSendInput"
                                     | "AgentControl"
                                     | "TodoWrite"
@@ -4521,11 +4431,35 @@ impl RemoteSessionStateTracker {
                     turn_id: turn_id.clone(),
                 });
             }
-            AE::ModelRoundStarted { round_index, .. } if is_direct => {
+            AE::ModelRoundStarted {
+                turn_id,
+                round_index,
+                ..
+            } if is_direct => {
                 let mut state = self.state.write().unwrap();
                 state.round_index = *round_index;
                 drop(state);
                 self.bump_version();
+                let _ = self.event_tx.send(TrackerEvent::ModelRoundStarted {
+                    turn_id: turn_id.clone(),
+                });
+            }
+            AE::ModelRoundCompleted {
+                turn_id,
+                has_tool_calls,
+                ..
+            } if is_direct => {
+                let _ = self.event_tx.send(TrackerEvent::ModelRoundCompleted {
+                    turn_id: turn_id.clone(),
+                    has_tool_calls: *has_tool_calls,
+                });
+            }
+            AE::ModelRoundAttemptSuperseded { turn_id, .. } if is_direct => {
+                let _ = self
+                    .event_tx
+                    .send(TrackerEvent::ModelRoundAttemptSuperseded {
+                        turn_id: turn_id.clone(),
+                    });
             }
             AE::SessionStateChanged { new_state, .. } if is_direct => {
                 let mut state = self.state.write().unwrap();
@@ -4843,10 +4777,12 @@ mod tests {
         }
     }
 
+    impl openbitfun_runtime_ports::RemoteWorkspaceIconHost for FakeWorkspaceHost {}
+
     struct IconWorkspaceHost;
 
     #[async_trait::async_trait]
-    impl RemoteWorkspaceRuntimeHost for IconWorkspaceHost {
+    impl openbitfun_runtime_ports::RemoteWorkspaceIconHost for IconWorkspaceHost {
         fn supports_workspace_icons(&self) -> bool {
             true
         }
@@ -4876,6 +4812,10 @@ mod tests {
                 },
             )
         }
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteWorkspaceRuntimeHost for IconWorkspaceHost {
         async fn current_workspace(&self) -> Option<RemoteWorkspaceFacts> {
             FakeWorkspaceHost.current_workspace().await
         }
@@ -5271,6 +5211,7 @@ mod tests {
                 provider_catalog: Default::default(),
                 models_dev_reasoning_catalog: None,
                 default_models: RemoteDefaultModelsConfig::default(),
+                mode_default_model_id: None,
                 reasoning_preset_selection_supported: true,
                 session_model_write_fence_supported: false,
                 session_model_write_token: None,
@@ -5462,7 +5403,7 @@ mod tests {
             &host,
             &RemoteCommand::CreateSession {
                 workspace_id: None,
-                agent_type: Some("Cowork".to_string()),
+                agent_type: Some("Ultimate".to_string()),
                 session_name: None,
                 workspace_path: Some("/workspace/project".to_string()),
                 remote_connection_id: Some("conn-1".to_string()),
@@ -5482,7 +5423,7 @@ mod tests {
         );
         let created_requests = host.created_requests.lock().unwrap();
         assert_eq!(created_requests[0].session_name, "");
-        assert_eq!(created_requests[0].agent_type, "Cowork");
+        assert_eq!(created_requests[0].agent_type, "Ultimate");
         assert_eq!(
             created_requests[0].workspace_id.as_deref(),
             Some("workspace-project")

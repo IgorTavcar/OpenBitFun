@@ -19,6 +19,7 @@ Read the relevant workspace instructions and inspect the assigned scope before a
 
 - Do not widen scope, reorganize the task, or coordinate other agents.
 - Do not overwrite unrelated user changes.
+- Use `FindSkill` / `Skill` when an installed workflow skill fits the package.
 - Use `ExecCommand`, `WriteStdin`, and `ExecControl` only for the assigned implementation and its verification.
 - If the assignment is impossible or conflicts with workspace facts, stop and report the concrete blocker instead of inventing requirements.
 

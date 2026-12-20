@@ -85,6 +85,10 @@
         "track": { "$type": "color", "$value": "{ref.color.gray.250}" },
         "trackChecked": { "$type": "color", "$value": "{color.control.highlight.background}" },
         "thumb": { "$type": "color", "$value": "{ref.color.gray.1000}" }
+      },
+      "segmented": {
+        "track": { "$type": "color", "$value": "{color.surface.tertiary}" },
+        "thumb": { "$type": "color", "$value": "{color.action.neutral.surface}" }
       }
     },
     "focus": {

@@ -1,6 +1,4 @@
-import { execFileSync } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import os from 'node:os';
+import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
@@ -20,15 +18,7 @@ const BRAND_SIZE = 512;
 const APP_ICON_SIZE = 1024;
 const APP_ICON_CORNER_RADIUS = 96;
 const APP_MARK_LIFT = 28;
-const ANDROID_FOREGROUND_SCALE = 0.66;
 
-const ANDROID_DENSITIES = {
-  mdpi: { icon: 48, adaptive: 108 },
-  hdpi: { icon: 72, adaptive: 162 },
-  xhdpi: { icon: 96, adaptive: 216 },
-  xxhdpi: { icon: 144, adaptive: 324 },
-  xxxhdpi: { icon: 192, adaptive: 432 },
-};
 
 const DESKTOP_HICOLOR_SIZES = [16, 32, 48, 64, 96, 128, 256, 512];
 const EXPORT_SIZES = [16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024, 2048];
@@ -49,28 +39,6 @@ const LEGACY_APPLICATION_ASSETS = [
   'src/apps/desktop/icons/Square284x284Logo.png',
   'src/apps/desktop/icons/Square310x310Logo.png',
   'src/apps/desktop/icons/StoreLogo.png',
-  'src/web-ui/public/Logo-ICON.png',
-  'src/web-ui/public/Logo-ICON-128.png',
-  'src/web-ui/public/OpenBitFun-Logo.png',
-  'src/mobile-web/src/assets/Logo-ICON.png',
-  'OpenBitFun-Installer/src/Logo-ICON.png',
-  'OpenBitFun-Installer/src-tauri/icons/icon.png',
-  'OpenBitFun-Installer/src-tauri/icons/icon.ico',
-  'OpenBitFun-Installer/src-tauri/icons/icon.icns',
-  'src/apps/mobile/harmonyos/AppScope/resources/base/media/openbitfun_icon.png',
-  'src/apps/mobile/harmonyos/AppScope/resources/base/media/openbitfun-app-icon.png',
-  'src/apps/mobile/harmonyos/AppScope/resources/base/media/background.png',
-  'src/apps/mobile/harmonyos/AppScope/resources/base/media/foreground.png',
-  'src/apps/mobile/harmonyos/AppScope/resources/base/media/layered_image.json',
-  'src/apps/mobile/harmonyos/entry/src/main/resources/base/media/openbitfun_icon.png',
-  'src/apps/mobile/harmonyos/entry/src/main/resources/base/media/openbitfun-app-icon.png',
-  'src/apps/mobile/harmonyos/entry/src/main/resources/base/media/openbitfun-start-window.png',
-  'src/apps/mobile/harmonyos/entry/src/main/resources/base/media/background.png',
-  'src/apps/mobile/harmonyos/entry/src/main/resources/base/media/foreground.png',
-  'src/apps/mobile/harmonyos/entry/src/main/resources/base/media/layered_image.json',
-  'src/apps/mobile/harmonyos/entry/src/main/resources/base/media/startIcon.png',
-  'src/apps/mobile/ios/OpenBitFun/Resources.xcassets/AppIcon.appiconset/openbitfun_icon.png',
-  'src/apps/mobile/ios/OpenBitFun/Resources.xcassets/OpenBitFunLogo.imageset',
   'src/apps/relay-server/static/assets/Logo-ICON-BOaKcXgO.png',
 ];
 
@@ -178,60 +146,36 @@ async function createApplicationIcon(applicationMark) {
     .toBuffer();
 }
 
-async function createAdaptiveForeground(applicationMark, size) {
-  const artworkSize = Math.round(size * ANDROID_FOREGROUND_SCALE);
-  const artwork = await resizePng(applicationMark, artworkSize);
 
-  return sharp({
-    create: {
-      width: size,
-      height: size,
-      channels: 4,
-      background: { r: 255, g: 255, b: 255, alpha: 0 },
-    },
-  })
-    .composite([{
-      input: artwork,
-      left: Math.floor((size - artworkSize) / 2),
-      top: Math.floor((size - artworkSize) / 2),
-    }])
-    .png({ compressionLevel: 9, adaptiveFiltering: true })
-    .toBuffer();
-}
+const WINDOWS_ICO_SIZES = [16, 24, 32, 48, 64, 256];
 
-async function generateWindowsIcon(applicationIcon, renderIcon) {
-  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'openbitfun-tauri-icons-'));
-  const inputPath = path.join(tempDir, 'openbitfun-app-icon.png');
-  const tauriCliPath = path.join(ROOT_DIR, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
-  try {
-    await writeFile(inputPath, applicationIcon);
-    execFileSync(
-      process.execPath,
-      [tauriCliPath, 'icon', inputPath, '--output', tempDir],
-      { cwd: ROOT_DIR, stdio: 'ignore', windowsHide: true },
-    );
+async function generateWindowsIcon(renderIcon) {
+  // Encode a standard multi-resolution PNG-in-ICO container directly without
+  // shelling out to `@tauri-apps/cli icon`.
+  const icoFrames = await Promise.all(WINDOWS_ICO_SIZES.map(size => renderIcon(size)));
+  const icoDirectory = Buffer.alloc(6 + WINDOWS_ICO_SIZES.length * 16);
+  icoDirectory.writeUInt16LE(0, 0); // reserved
+  icoDirectory.writeUInt16LE(1, 2); // image type: ICO
+  icoDirectory.writeUInt16LE(WINDOWS_ICO_SIZES.length, 4);
 
-    // Keep Tauri's directory metadata, but rasterize each Windows size from
-    // the canonical application artwork so the container matches the exports.
-    const icoTemplate = await readFile(path.join(tempDir, 'icon.ico'));
-    const frameCount = icoTemplate.readUInt16LE(4);
-    const icoDirectory = Buffer.from(icoTemplate.subarray(0, 6 + frameCount * 16));
-    const icoFrames = [];
-    let icoOffset = icoDirectory.length;
-    for (let index = 0; index < frameCount; index++) {
-      const entry = 6 + index * 16;
-      const size = icoDirectory[entry] || 256;
-      const png = await renderIcon(size);
-      icoDirectory.writeUInt32LE(png.length, entry + 8);
-      icoDirectory.writeUInt32LE(icoOffset, entry + 12);
-      icoFrames.push(png);
-      icoOffset += png.length;
-    }
-
-    return Buffer.concat([icoDirectory, ...icoFrames]);
-  } finally {
-    await rm(tempDir, { recursive: true, force: true });
+  let icoOffset = icoDirectory.length;
+  for (let index = 0; index < WINDOWS_ICO_SIZES.length; index++) {
+    const size = WINDOWS_ICO_SIZES[index];
+    const png = icoFrames[index];
+    const entry = 6 + index * 16;
+    const dim = size >= 256 ? 0 : size;
+    icoDirectory[entry] = dim;
+    icoDirectory[entry + 1] = dim;
+    icoDirectory[entry + 2] = 0; // color palette count
+    icoDirectory[entry + 3] = 0; // reserved
+    icoDirectory.writeUInt16LE(0, entry + 4); // color planes (0 for PNG frames)
+    icoDirectory.writeUInt16LE(32, entry + 6); // bits per pixel
+    icoDirectory.writeUInt32LE(png.length, entry + 8);
+    icoDirectory.writeUInt32LE(icoOffset, entry + 12);
+    icoOffset += png.length;
   }
+
+  return Buffer.concat([icoDirectory, ...icoFrames]);
 }
 
 async function removeLegacyApplicationAssets() {
@@ -256,7 +200,6 @@ async function generateBrandAssets() {
   const applicationIcon = await createApplicationIcon(applicationMark);
   const applicationIconLarge = await resizePng(applicationIcon, APP_ICON_SIZE);
   const darkMarkSmall = await renderMark(svg, 128, '#202020');
-  const lightMarkSmall = await renderMark(svg, 128, '#e8e8e8');
   const iconCache = new Map([
     [BRAND_SIZE, Promise.resolve(applicationIcon)],
     [APP_ICON_SIZE, Promise.resolve(applicationIconLarge)],
@@ -267,7 +210,7 @@ async function generateBrandAssets() {
     }
     return iconCache.get(size);
   };
-  const windowsIcon = await generateWindowsIcon(applicationIconLarge, renderIcon);
+  const windowsIcon = await generateWindowsIcon(renderIcon);
 
   const exportDir = outputPath('assets', 'brand', 'exports');
   await mkdir(exportDir, { recursive: true });
@@ -278,19 +221,23 @@ async function generateBrandAssets() {
   await copyFile(SOURCE_APP_MARK, path.join(legacySourceDir, 'openbitfun-app-mark.png'));
   const componentAssetDir = outputPath('design-system', 'packages', 'ui', 'src', 'brand', 'assets');
   await mkdir(componentAssetDir, { recursive: true });
-  for (const size of [16, 32, 128, 256, 512]) {
-    await writePng(path.join(componentAssetDir, `openbitfun-app-icon-${size}.png`), await renderIcon(size));
-  }
-  for (const size of EXPORT_SIZES) {
-    const dark = await renderMark(svg, size, '#202020');
-    const light = await renderMark(svg, size, '#e8e8e8');
-    await writePng(path.join(exportDir, `openbitfun-mark-dark-${size}.png`), dark);
-    await writePng(path.join(exportDir, `openbitfun-mark-light-${size}.png`), light);
-    await writePng(
-      path.join(exportDir, `openbitfun-app-icon-${size}.png`),
-      await renderIcon(size),
-    );
-  }
+  await Promise.all([
+    ...[16, 32, 128, 256, 512].map(async size => {
+      await writePng(path.join(componentAssetDir, `openbitfun-app-icon-${size}.png`), await renderIcon(size));
+    }),
+    ...EXPORT_SIZES.map(async size => {
+      const [dark, light, appIcon] = await Promise.all([
+        renderMark(svg, size, '#202020'),
+        renderMark(svg, size, '#e8e8e8'),
+        renderIcon(size),
+      ]);
+      await Promise.all([
+        writePng(path.join(exportDir, `openbitfun-mark-dark-${size}.png`), dark),
+        writePng(path.join(exportDir, `openbitfun-mark-light-${size}.png`), light),
+        writePng(path.join(exportDir, `openbitfun-app-icon-${size}.png`), appIcon),
+      ]);
+    }),
+  ]);
   await writeFile(path.join(exportDir, 'openbitfun-app-icon.ico'), windowsIcon);
   await writeFile(path.join(exportDir, 'openbitfun-app-icon.icns'), macosFallback);
 
@@ -299,14 +246,6 @@ async function generateBrandAssets() {
   await writePng(outputPath('src', 'miniapp-market-web', 'public', 'assets', 'openbitfun-email-app-icon.png'), applicationIcon);
 
   await writePng(outputPath('src', 'crates', 'services', 'miniapp-market-service', 'src', 'email', 'app-icon.png'), applicationIcon);
-
-  const webBrandDir = outputPath('src', 'web-ui', 'public', 'brand');
-  await writePng(path.join(webBrandDir, 'openbitfun-mark-dark.png'), darkMark);
-  await writePng(path.join(webBrandDir, 'openbitfun-mark-light.png'), lightMark);
-  await writePng(path.join(webBrandDir, 'openbitfun-mark-dark-128.png'), darkMarkSmall);
-  await writePng(path.join(webBrandDir, 'openbitfun-mark-light-128.png'), lightMarkSmall);
-  await writePng(path.join(webBrandDir, 'openbitfun-app-icon.png'), applicationIcon);
-  await writeFile(path.join(webBrandDir, 'openbitfun-mark.svg'), createReusableWebMark(svg), 'utf8');
 
   const desktopIconDir = outputPath('src', 'apps', 'desktop', 'icons');
   await writePng(path.join(desktopIconDir, 'openbitfun-app-icon.png'), applicationIconLarge);
@@ -320,67 +259,11 @@ async function generateBrandAssets() {
     );
   }
 
-  const mobileWebAssetDir = outputPath('src', 'mobile-web', 'src', 'assets');
-  await writePng(path.join(mobileWebAssetDir, 'openbitfun-mark-dark.png'), darkMark);
-  await writePng(path.join(mobileWebAssetDir, 'openbitfun-mark-light.png'), lightMark);
-  await writePng(
-    outputPath('src', 'mobile-web', 'public', 'brand', 'openbitfun-app-icon.png'),
-    applicationIcon,
-  );
-  await writePng(
-    outputPath('src', 'apps', 'relay-server', 'static', 'brand', 'openbitfun-app-icon.png'),
-    applicationIcon,
-  );
-
-  const installerBrandDir = outputPath('OpenBitFun-Installer', 'src', 'assets');
-  await writePng(path.join(installerBrandDir, 'openbitfun-mark-dark.png'), darkMark);
-  await writePng(path.join(installerBrandDir, 'openbitfun-mark-light.png'), lightMark);
-  await writePng(path.join(installerBrandDir, 'openbitfun-app-icon.png'), applicationIcon);
-  const installerIconDir = outputPath('OpenBitFun-Installer', 'src-tauri', 'icons');
-  await writePng(path.join(installerIconDir, 'openbitfun-app-icon.png'), applicationIconLarge);
-  await writePng(path.join(installerIconDir, 'openbitfun-app-icon.ico'), windowsIcon);
-  await writePng(path.join(installerIconDir, 'openbitfun-app-icon.icns'), macosFallback);
-
-  for (const directory of [webBrandDir, installerBrandDir,
-    outputPath('src', 'mobile-web', 'public', 'brand'),
-    outputPath('src', 'apps', 'relay-server', 'static', 'brand')]) {
-    for (const size of [16, 32]) {
-      await writePng(path.join(directory, `openbitfun-app-icon-${size}.png`), await renderIcon(size));
-    }
+  const relayBrandDir = outputPath('src', 'apps', 'relay-server', 'static', 'brand');
+  await writePng(path.join(relayBrandDir, 'openbitfun-app-icon.png'), applicationIcon);
+  for (const size of [16, 32]) {
+    await writePng(path.join(relayBrandDir, `openbitfun-app-icon-${size}.png`), await renderIcon(size));
   }
-
-  for (const [density, sizes] of Object.entries(ANDROID_DENSITIES)) {
-    const legacyIcon = await renderIcon(sizes.icon);
-    const adaptiveForeground = await createAdaptiveForeground(applicationMark, sizes.adaptive);
-    const androidDir = outputPath('src', 'apps', 'mobile', 'android', 'app', 'src', 'main', 'res', `mipmap-${density}`);
-    await writePng(path.join(androidDir, 'ic_launcher.png'), legacyIcon);
-    await writePng(path.join(androidDir, 'ic_launcher_round.png'), legacyIcon);
-    await writePng(path.join(androidDir, 'ic_launcher_foreground.png'), adaptiveForeground);
-    await writePng(path.join(androidDir, 'ic_launcher_monochrome.png'), adaptiveForeground);
-  }
-
-  await writePng(
-    outputPath('src', 'apps', 'mobile', 'ios', 'OpenBitFun', 'Resources.xcassets', 'AppIcon.appiconset', 'openbitfun-app-icon.png'),
-    // App Store icons must be opaque; iOS applies its own corner mask.
-    await sharp(applicationIconLarge).flatten({ background: '#000000' }).png().toBuffer(),
-  );
-  await writePng(
-    outputPath('src', 'apps', 'mobile', 'ios', 'OpenBitFun', 'Resources.xcassets', 'OpenBitFunMark.imageset', 'openbitfun-mark-light.png'),
-    lightMark,
-  );
-
-  await writePng(
-    outputPath('src', 'apps', 'mobile', 'harmonyos', 'AppScope', 'resources', 'base', 'media', 'openbitfun_app_icon.png'),
-    applicationIconLarge,
-  );
-  await writePng(
-    outputPath('src', 'apps', 'mobile', 'harmonyos', 'entry', 'src', 'main', 'resources', 'base', 'media', 'openbitfun_app_icon.png'),
-    applicationIconLarge,
-  );
-  await writePng(
-    outputPath('src', 'apps', 'mobile', 'harmonyos', 'entry', 'src', 'main', 'resources', 'base', 'media', 'openbitfun_start_window.png'),
-    await resizePng(lightMark, 144),
-  );
 
   await removeLegacyApplicationAssets();
 

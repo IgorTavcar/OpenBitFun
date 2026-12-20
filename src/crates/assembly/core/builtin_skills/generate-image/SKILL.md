@@ -31,7 +31,7 @@ Constraints: required invariants and important exclusions
 | Posters and infographics | Supply exact copy, verified data, relationships, hierarchy, and reading order. Do not let the model invent facts. |
 | Illustrations and sets | Repeat concrete medium, palette, lighting, and subject descriptions. Give each image one clear purpose. |
 
-Use `view_image` or `analyze_image` to describe visual references when available. The generation tool accepts no reference images, masks, or editing inputs; do not promise preserved identity, exact product details, or unchanged pixels.
+Use `view_image` to inspect visual references when available. The generation tool accepts no reference images, masks, or editing inputs; do not promise preserved identity, exact product details, or unchanged pixels.
 
 ## Generate and inspect
 
@@ -40,7 +40,7 @@ Use `view_image` or `analyze_image` to describe visual references when available
 - Use `size` and `negative_prompt` only when supported by the service. Put style and layout in `prompt`; do not invent tool arguments.
 - When inspection is available, check subject and count, structure and cropping, verbatim text, and consistency across sets. Verify actual dimensions, format, and alpha when required; a white or checkerboard background is not transparency. Disclose unverified requirements.
 - Refine one specific defect at a time, retaining the original goal, valid constraints, and previous versions for comparison. Regeneration is not a local edit. Stop when the goal is met and stay within the user's quantity and budget.
-- Report configuration, authentication, quota, or transport failures without automatically switching services or retrying without cause. For configuration issues, point to Settings → Models → Image generation model.
+- Report configuration, authentication, quota, or transport failures without automatically switching services or retrying without cause. For configuration issues, inspect or open image-generation settings via `OpenBitFunControl` when available, or point to Settings → Image Generation.
 
 ## Deliver
 

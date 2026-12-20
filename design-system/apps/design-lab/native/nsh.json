@@ -1,0 +1,14 @@
+{
+  "name": "OpenBitFun Design Lab",
+  "id": "com.openbitfun.design-lab",
+  "entry": "App.tsx",
+  "capabilities": {
+    "host": ["lab.*"],
+    "picker": true,
+    "openUrl": { "schemes": ["https", "mailto"] }
+  },
+  "web": {
+    "host": "./host.js",
+    "history": false
+  }
+}

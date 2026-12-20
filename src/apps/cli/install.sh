@@ -6,7 +6,10 @@
 #   bash install.sh                 # when cwd is src/apps/cli
 #
 # What it does:
-#   1. cargo build -p openbitfun-cli --release (native host arch)
+#   1. cargo build -p openbitfun-cli --release (native host arch), with the
+#      NSH web UI of this tree compiled in when `nsh` is installed (browsers
+#      that control this CLI load exactly that UI; without it they get an
+#      explicit "update OpenBitFun on this device" state)
 #   2. Install openbitfun to ~/.local/bin (override with OPENBITFUN_CLI_BIN_DIR)
 #   3. Idempotently append a PATH block to ~/.bashrc and ~/.zshrc
 #   4. Print explicit current-shell and new-terminal instructions
@@ -20,6 +23,10 @@
 #   OPENBITFUN_CLI_SKIP_SHELLRC  Set to 1 to skip bashrc/zshrc edits
 #   CARGO_TARGET_DIR         Optional cargo target dir (e.g. $HOME/openbitfun-build/target)
 #   CARGO_BUILD_JOBS         Optional rustc parallelism limit for small VPS
+#   OPENBITFUN_CLI_WEB_UI_DIR    A prebuilt web UI bundle to embed (with ui-bundle.json)
+#   OPENBITFUN_CLI_WEB_UI        Set to off to build without the web UI
+#   OPENBITFUN_CLI_SKIP_BUILD    Set to 1 to install an already-built binary without running cargo build
+#   OPENBITFUN_CLI_REMOTE_DESKTOP Set to 1 to include the graphical remote desktop host (needs Node)
 
 set -euo pipefail
 
@@ -142,7 +149,7 @@ print_path_guidance() {
 
 assert_entrypoint() {
   local executable="$1"
-  "$executable" --version >/dev/null
+  "$executable" --version >/dev/null || return 1
   "$executable" --help >/dev/null
 }
 
@@ -159,6 +166,7 @@ assert_plugin_host_resources() {
 
 install_bundle() (
   local primary_source="$1" plugin_host_source="$2" destination="$3"
+  local -x media_stager="${4:-}"
   mkdir -p "$destination"
   destination="$(cd "$destination" && pwd -P)"
   local lock="$destination/.openbitfun-cli-install.lock"
@@ -209,8 +217,14 @@ install_bundle_locked() (
   local primary_backup plugin_host_backup
   local primary_backed_up=0 plugin_host_backed_up=0
   local primary_committed=0 plugin_host_committed=0
+  local media_target="${destination}/resources/openbitfun-rd-stream"
+  local media_backed_up=0 media_committed=0
   local failed=0
 
+  if [ -n "${media_stager:-}" ] && [ -L "$destination/resources" ]; then
+    echo "Error: resources is a symbolic link. Install the complete CLI in a directory with local resources." >&2
+    return 1
+  fi
   stage_dir="$(mktemp -d "${destination}/.openbitfun-install.XXXXXX")" || return 1
   staged_primary="${stage_dir}/openbitfun"
   staged_plugin_host="${stage_dir}/ext-host"
@@ -220,9 +234,12 @@ install_bundle_locked() (
   plugin_host_backup="${stage_dir}/previous-ext-host"
 
   install -m 755 "$primary_source" "$staged_primary" || failed=1
+  if [ -n "${media_stager:-}" ] && [ "$failed" -eq 0 ]; then
+    node "$media_stager" "$(dirname "$primary_source")" "$stage_dir/stream" || failed=1
+  fi
   if [ "$failed" -eq 0 ]; then
-    mkdir -p "$staged_plugin_host"
-    cp "$plugin_host_source/extension-host.js" "$staged_plugin_host/" || failed=1
+    mkdir -p "$staged_plugin_host" &&
+      cp "$plugin_host_source/extension-host.js" "$staged_plugin_host/" || failed=1
   fi
   if [ "$failed" -eq 0 ]; then
     assert_entrypoint "$staged_primary" || failed=1
@@ -240,8 +257,11 @@ install_bundle_locked() (
     if mv "$staged_primary" "$primary_target"; then primary_committed=1; else failed=1; fi
   fi
   if [ "$failed" -eq 0 ]; then
-    mkdir -p "$(dirname "$plugin_host_target")"
-    if mv "$staged_plugin_host" "$plugin_host_target"; then plugin_host_committed=1; else failed=1; fi
+    if mkdir -p "$(dirname "$plugin_host_target")" && mv "$staged_plugin_host" "$plugin_host_target"; then
+      plugin_host_committed=1
+    else
+      failed=1
+    fi
   fi
   if [ "$failed" -eq 0 ]; then
     assert_entrypoint "$primary_target" || failed=1
@@ -249,9 +269,27 @@ install_bundle_locked() (
   if [ "$failed" -eq 0 ]; then
     assert_plugin_host_resources "$plugin_host_target" || failed=1
   fi
+  # Last publish step so any earlier rollback leaves the old media unit intact.
+  if [ -n "${media_stager:-}" ] && [ "$failed" -eq 0 ]; then
+    if [ -e "$media_target" ] || [ -L "$media_target" ]; then
+      if mv "$media_target" "$stage_dir/previous-stream"; then media_backed_up=1; else failed=1; fi
+    fi
+    if [ "$failed" -eq 0 ]; then
+      if mv "$stage_dir/stream" "$media_target"; then
+        media_committed=1
+        node "$media_stager" --verify "$media_target" --source "$(dirname "$primary_source")" || failed=1
+      else
+        failed=1
+      fi
+    fi
+  fi
 
   if [ "$failed" -ne 0 ]; then
     local recovery_failed=0
+    if [ "$media_committed" -eq 1 ]; then rm -rf "$media_target" || recovery_failed=1; fi
+    if [ "$media_backed_up" -eq 1 ]; then
+      if [ -e "$media_target" ] || ! mv "$stage_dir/previous-stream" "$media_target"; then recovery_failed=1; fi
+    fi
     if [ "$plugin_host_committed" -eq 1 ]; then rm -rf "$plugin_host_target" || recovery_failed=1; fi
     if [ "$primary_committed" -eq 1 ]; then rm -f "$primary_target" || recovery_failed=1; fi
     if [ "$primary_backed_up" -eq 1 ]; then mv "$primary_backup" "$primary_target" || recovery_failed=1; fi
@@ -334,6 +372,8 @@ Environment:
   OPENBITFUN_CLI_SKIP_SHELLRC  Set to 1 to skip ~/.bashrc and ~/.zshrc edits
   CARGO_TARGET_DIR         Cargo target directory override
   CARGO_BUILD_JOBS         Limit rustc parallelism (useful on small VPS)
+  OPENBITFUN_CLI_SKIP_BUILD    Set to 1 to skip cargo build and install an existing binary
+  OPENBITFUN_CLI_REMOTE_DESKTOP Set to 1 to build and install the graphical remote desktop host
 EOF
 }
 
@@ -362,15 +402,45 @@ echo "Host:   ${HOST_OS} / ${HOST_ARCH} ($(uname -m))"
 echo "Install dir: $BIN_DIR"
 
 assert_supported_host
-require_cargo
+if [ "${OPENBITFUN_CLI_SKIP_BUILD:-0}" != "1" ]; then
+  require_cargo
+fi
 
 mkdir -p "$BIN_DIR"
 
 echo ""
-echo "[1/4] Building openbitfun (release)..."
-cd "$REPO_ROOT"
-# Build from workspace root so path deps resolve.
-cargo build -p openbitfun-cli --release --bin openbitfun
+if [ "${OPENBITFUN_CLI_SKIP_BUILD:-0}" = "1" ]; then
+  echo "[1/4] Using prebuilt openbitfun binary (OPENBITFUN_CLI_SKIP_BUILD=1)..."
+else
+  echo "[1/4] Building openbitfun (release)..."
+  cd "$REPO_ROOT"
+  # The web UI browsers load from this CLI (src/apps/cli/src/ui_bundle.rs),
+  # built from this tree and embedded by build.rs.
+  if [ -z "${OPENBITFUN_CLI_WEB_UI_DIR:-}" ] && [ "${OPENBITFUN_CLI_WEB_UI:-}" != "off" ]; then
+    if command -v nsh >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+      WEB_UI_OUT="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/cli-web-ui"
+      rm -rf "$WEB_UI_OUT"
+      node scripts/nsh-motion-runtime.mjs package src/nsh-ui/WebApp.tsx --target web -o "$WEB_UI_OUT"
+      node scripts/write-ui-bundle-manifest.mjs "$WEB_UI_OUT"
+      for candidate in "$WEB_UI_OUT"/*/; do
+        if [ -f "${candidate}ui-bundle.json" ]; then
+          export OPENBITFUN_CLI_WEB_UI_DIR="${candidate%/}"
+        fi
+      done
+    else
+      echo "Note: nsh or node not found; this CLI is built without the web UI, so"
+      echo "      browsers cannot open it (install the NSH toolchain and re-run)."
+    fi
+  fi
+  # Build from workspace root so path deps resolve.
+  cargo build -p openbitfun-cli --release --bin openbitfun
+  if [ "${OPENBITFUN_CLI_REMOTE_DESKTOP:-0}" = "1" ]; then
+    cargo build -p openbitfun-rd-stream --features media --release
+    if [ "$HOST_OS" = Linux ]; then
+      node "$REPO_ROOT/scripts/cli/stage-remote-desktop.mjs" --build-linux-gst "${CARGO_BUILD_TARGET:-}"
+    fi
+  fi
+fi
 
 TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 if [ -n "${CARGO_BUILD_TARGET:-}" ]; then
@@ -388,7 +458,11 @@ assert_plugin_host_resources "$PLUGIN_HOST_DIST"
 
 echo ""
 echo "[2/4] Installing binaries..."
-install_bundle "$BUILT_BIN" "$PLUGIN_HOST_DIST" "$BIN_DIR"
+MEDIA_STAGER=""
+if [ "${OPENBITFUN_CLI_REMOTE_DESKTOP:-0}" = "1" ]; then
+  MEDIA_STAGER="$REPO_ROOT/scripts/cli/stage-remote-desktop.mjs"
+fi
+install_bundle "$BUILT_BIN" "$PLUGIN_HOST_DIST" "$BIN_DIR" "$MEDIA_STAGER"
 echo "Installed: ${BIN_DIR}/openbitfun"
 assert_entrypoint "${BIN_DIR}/openbitfun"
 assert_plugin_host_resources "${BIN_DIR}/resources/ext-host"

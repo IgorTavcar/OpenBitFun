@@ -1,9 +1,9 @@
 use super::types::AgentCategory;
 use super::visibility::SubagentVisibilityPolicy;
 use crate::agentic::agents::{
-    Agent, ClawMode, CodeReviewAgent, ComputerUseMode, CoworkMode, CreativeHarness,
-    DeepResearchMode, DeepReviewAgent, ExploreAgent, GeneralPurposeAgent, MinimalHarness,
-    OpenBitFunAgent, PaperWritingAgent, ResearchSpecialistAgent, ReviewFixerAgent,
+    Agent, ClawMode, CodeReviewAgent, ComputerUseMode, CreativeHarness, DeepResearchMode,
+    DeepReviewAgent, ExploreAgent, GeneralPurposeAgent, MinimalHarness, OpenBitFunAgent,
+    PaperWritingAgent, PersonalWhiteboardAgent, ResearchSpecialistAgent, ReviewFixerAgent,
     ReviewJudgeAgent, ReviewWorkerAgent, StandardHarness, SwarmPlannerAgent, SwarmReviewerAgent,
     SwarmWorkerAgent, UltimateHarness,
 };
@@ -45,10 +45,10 @@ pub(crate) fn builtin_agent_specs_for_ids<'a>(
 
 fn builtin_agent_factory(id: &str) -> fn() -> Arc<dyn Agent> {
     match id {
+        "PersonalWhiteboard" => || Arc::new(PersonalWhiteboardAgent),
         "OpenBitFun" => || Arc::new(OpenBitFunAgent),
         "Minimal" => || Arc::new(MinimalHarness::new()),
         "Standard" => || Arc::new(StandardHarness::new()),
-        "Cowork" => || Arc::new(CoworkMode::new()),
         "Creative" => || Arc::new(CreativeHarness::new()),
         "Claw" => || Arc::new(ClawMode::new()),
         "DeepResearch" => || Arc::new(DeepResearchMode::new()),

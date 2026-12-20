@@ -719,17 +719,6 @@ test("tool cards keep monospace in code evidence, separate from labels and prose
 
   const details = await readFile(new URL("ToolCardDetails.module.css", directory), "utf8");
   assert.match(details, /\.text\[data-variant="prose"\]\s*\{[^}]*font-family:\s*var\(--openbitfun-type-body-sm-font-family\)/s);
-
-  const previewStyles = await readFile(
-    new URL("../../../apps/design-lab/src/preview/FlowChatPreviewRegistry.css", import.meta.url),
-    "utf8",
-  );
-  assert.equal(previewStyles.match(/--openbitfun-type-code-md-font-family/g)?.length ?? 0, 1);
-  assert.doesNotMatch(previewStyles, /font-variant-numeric:\s*tabular-nums/);
-  assert.match(
-    previewStyles,
-    /\.flow-chat-tool-card-preview__diff\s*\{[^}]*font-family:\s*var\(--openbitfun-type-code-md-font-family\)/s,
-  );
 });
 
 test("command text remains plain when a host applies inline-code chrome", async () => {

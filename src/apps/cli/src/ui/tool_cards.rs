@@ -87,9 +87,9 @@ enum ToolDisplayMode {
 fn tool_display_mode(tool_name: &str, tool_state: &ToolDisplayState) -> ToolDisplayMode {
     match normalize_tool_name(tool_name) {
         // Always inline tools
-        "Read" | "Grep" | "Glob" | "LS" | "WebSearch" | "WebFetch" | "Skill" | "ReadLints"
-        | "Git" | "GetFileDiff" | "IdeControl" | "MermaidInteractive" | "ContextCompression"
-        | "AnalyzeImage" => ToolDisplayMode::Inline,
+        "Read" | "Grep" | "Glob" | "LS" | "WebSearch" | "WebFetch" | "FindSkill" | "Skill"
+        | "ReadLints" | "Git" | "GetFileDiff" | "IdeControl" | "MermaidInteractive"
+        | "ContextCompression" | "ViewImage" => ToolDisplayMode::Inline,
 
         // Phase-aware: Inline when pending, Block when has output/result
         "Bash" => {
@@ -126,7 +126,7 @@ fn tool_display_mode(tool_name: &str, tool_state: &ToolDisplayState) -> ToolDisp
         }
         // Agent launches always render as Block — even during early detection / params streaming,
         // we want to show the subagent card with real-time progress rather than inline "Delegating...".
-        "Task" | "AgentSpawn" => ToolDisplayMode::Block,
+        "Task" | "AgentSpawn" | "AgentFork" => ToolDisplayMode::Block,
 
         // Always block tools
         "TodoWrite" | "AskUserQuestion" | "CreatePlan" => ToolDisplayMode::Block,
@@ -153,10 +153,11 @@ fn normalize_tool_name(name: &str) -> &str {
         "read_file" | "read_file_tool" => "Read",
         "write_file" | "write_file_tool" => "Write",
         "search_replace" => "Edit",
-        "bash_tool" | "run_terminal_cmd" => "Bash",
+        "bash_tool" | "run_terminal_cmd" | "ExecCommand" | "RunCode" => "Bash",
         "codebase_search" => "Glob",
         "grep" => "Grep",
         "list_dir" | "ls" => "LS",
+        "view_image" | "analyze_image" | "AnalyzeImage" => "ViewImage",
         other => other,
     }
 }
@@ -426,15 +427,17 @@ fn inline_pending_text(canonical: &str, tool_state: &ToolDisplayState) -> String
         "LS" => "Listing directory...".to_string(),
         "WebSearch" => "Searching web...".to_string(),
         "WebFetch" => "Fetching from the web...".to_string(),
-        "Task" | "AgentSpawn" => "Launching agent...".to_string(),
+        "Task" | "AgentSpawn" | "AgentFork" => "Launching agent...".to_string(),
         "TodoWrite" => "Updating todos...".to_string(),
         "HmosCompilation" => "Compiling HarmonyOS project...".to_string(),
+        "FindSkill" => "Searching skills...".to_string(),
         "Skill" => "Loading skill...".to_string(),
         "Git" => "Running git...".to_string(),
         "ReadLints" => "Checking lints...".to_string(),
         "AskUserQuestion" => "Asking questions...".to_string(),
         "CreatePlan" => "Creating plan...".to_string(),
         "GetFileDiff" => "Computing diff...".to_string(),
+        "ViewImage" => "Inspecting image...".to_string(),
         _ => {
             if tool_state.tool_name.starts_with("mcp_") {
                 // Parse mcp_{server}_{tool} to show a cleaner name
@@ -531,6 +534,14 @@ fn inline_complete_text(canonical: &str, tool_state: &ToolDisplayState) -> Strin
             let url = param_str(&tool_state.parameters, &["url"]);
             format!("WebFetch {}", truncate_str(&url, 60))
         }
+        "FindSkill" => {
+            let query = param_str(&tool_state.parameters, &["query"]);
+            if query.is_empty() {
+                "FindSkill".to_string()
+            } else {
+                format!("FindSkill \"{}\"", truncate_str(&query, 50))
+            }
+        }
         "Skill" => {
             let name = skill_display_name(&tool_state.parameters);
             format!("Skill \"{}\"", name)
@@ -556,9 +567,9 @@ fn inline_complete_text(canonical: &str, tool_state: &ToolDisplayState) -> Strin
         }
         "MermaidInteractive" => "Mermaid Diagram".to_string(),
         "ContextCompression" => "Context Compressed".to_string(),
-        "AnalyzeImage" => {
-            let path = param_str(&tool_state.parameters, &["image_path", "path"]);
-            format!("Analyze Image {}", path)
+        "ViewImage" => {
+            let path = param_str(&tool_state.parameters, &["path", "image_path"]);
+            format!("View Image {}", path)
         }
         "HmosCompilation" => {
             let path = param_str(
@@ -640,7 +651,7 @@ fn render_block_dispatch(
         "OpenBitFunControl" if login_qr_result(tool_state).is_some() => {
             render_login_qr_block(tool_state, theme, focused, spinner_frame, available_width)
         }
-        "Task" | "AgentSpawn" => {
+        "Task" | "AgentSpawn" | "AgentFork" => {
             render_task_block(tool_state, theme, focused, spinner_frame, available_width)
         }
         "TodoWrite" => {
@@ -1118,7 +1129,7 @@ fn render_bash_block(
     spinner_frame: &str,
     available_width: u16,
 ) -> ToolCardRenderOutput {
-    let command = param_str(&tool_state.parameters, &["command"]);
+    let command = param_str(&tool_state.parameters, &["command", "cmd", "code"]);
     let description = param_str_opt(&tool_state.parameters, &["description"]);
     let workdir = param_str_opt(&tool_state.parameters, &["working_directory", "workdir"]);
     let is_running = matches!(
@@ -1139,13 +1150,37 @@ fn render_bash_block(
         _ => base_title,
     };
 
-    // Command line with syntax highlighting
+    // Command line(s) with syntax highlighting (handles single- and multi-line commands/scripts)
     let hl_theme = HighlightTheme::Dark; // TODO: derive from theme
-    let cmd_line = syntax_highlight::highlight_bash_command(&command, hl_theme);
-    let mut cmd_spans = vec![Span::styled("$ ", theme.style(StyleKind::CommandText))];
-    cmd_spans.extend(cmd_line.spans);
-
-    let mut content_lines = vec![Line::from(cmd_spans)];
+    let mut content_lines: Vec<Line> = Vec::new();
+    let cmd_lines: Vec<&str> = command.lines().collect();
+    if cmd_lines.is_empty() {
+        content_lines.push(Line::from(Span::styled(
+            "$ ",
+            theme.style(StyleKind::CommandText),
+        )));
+    } else {
+        let max_cmd_lines = if expanded { usize::MAX } else { 6 };
+        for (idx, line) in cmd_lines.iter().take(max_cmd_lines).enumerate() {
+            let hl = syntax_highlight::highlight_bash_command(line, hl_theme);
+            let mut spans = if idx == 0 {
+                vec![Span::styled("$ ", theme.style(StyleKind::CommandText))]
+            } else {
+                vec![Span::raw("  ")]
+            };
+            spans.extend(hl.spans);
+            content_lines.push(Line::from(spans));
+        }
+        if cmd_lines.len() > max_cmd_lines {
+            content_lines.push(Line::from(Span::styled(
+                format!(
+                    "\u{2026} ({} more lines, Ctrl+O to expand)",
+                    cmd_lines.len() - max_cmd_lines
+                ),
+                theme.style(StyleKind::Muted),
+            )));
+        }
+    }
 
     // Extract output: prefer metadata.output (structured), fallback to result (display summary)
     let output_text = tool_state
@@ -1514,7 +1549,11 @@ fn render_task_block(
         ToolDisplayStatus::Running | ToolDisplayStatus::Streaming
     );
 
-    let title = format!("{} Agent", capitalize_first(&subagent_type));
+    let title = if tool_state.tool_name == "AgentFork" {
+        tool_state.tool_name.clone()
+    } else {
+        format!("{} Agent", capitalize_first(&subagent_type))
+    };
 
     // Build description line with tool call count (if available)
     let desc_text = if let Some(ref progress) = tool_state.subagent_progress {
@@ -2139,7 +2178,12 @@ fn param_str(params: &serde_json::Value, keys: &[&str]) -> String {
 
 /// Extract the Skill tool's command, retaining legacy parameter aliases.
 fn skill_display_name(params: &serde_json::Value) -> String {
-    param_str(params, &["command", "name", "skill_name"])
+    ["command", "skill", "name", "skill_name"]
+        .iter()
+        .filter_map(|key| params.get(*key)?.as_str().map(str::trim))
+        .find(|name| !name.is_empty())
+        .unwrap_or("unknown")
+        .to_string()
 }
 
 /// Extract an optional string parameter
@@ -2199,6 +2243,26 @@ fn capitalize_first(s: &str) -> String {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, style::Color, widgets::List, Terminal};
+
+    #[test]
+    fn agent_fork_renders_a_launch_without_an_agent_type() {
+        let state = ToolDisplayState {
+            tool_id: "fork-call".into(),
+            tool_name: "AgentFork".into(),
+            parameters: serde_json::json!({"agent_id":"review", "prompt":"Check the inherited findings"}),
+            status: ToolDisplayStatus::Running,
+            result: None,
+            progress_message: None,
+            duration_ms: None,
+            metadata: None,
+            subagent_progress: None,
+        };
+        let rendered = render_tool_card_inner(&state, &Theme::dark(), false, false, "", 80);
+        let text = rendered.plain_lines.join("\n");
+        assert!(text.contains("AgentFork"));
+        assert!(text.contains("Check the inherited findings"));
+        assert!(!text.contains("Unknown"));
+    }
 
     fn login_qr_state() -> ToolDisplayState {
         let qr = openbitfun_core::service::remote_connect::QrGenerator::present_content(
@@ -2299,6 +2363,20 @@ mod tests {
     fn skill_name_is_read_from_command_parameter() {
         let params = serde_json::json!({"command": "arkts-error-fixes"});
 
+        for command in [
+            serde_json::Value::Null,
+            serde_json::json!(" "),
+            serde_json::json!(3),
+        ] {
+            assert_eq!(
+                skill_display_name(&serde_json::json!({"command":command,"skill":" visualize "})),
+                "visualize"
+            );
+        }
         assert_eq!(skill_display_name(&params), "arkts-error-fixes");
+        assert_eq!(
+            skill_display_name(&serde_json::json!({"skill": "visualize"})),
+            "visualize"
+        );
     }
 }

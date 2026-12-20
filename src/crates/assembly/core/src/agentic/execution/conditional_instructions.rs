@@ -150,17 +150,35 @@ pub(crate) fn successful_workspace_read_paths(
             continue;
         };
         let effective_name = effective_tool_name.as_deref().unwrap_or(tool_name);
-        if *is_error || effective_name != "Read" {
+        if *is_error {
             continue;
         }
-        let Some(file_path) = result.get("file_path").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let Some(relative_path) = workspace_relative_path(workspace, file_path) else {
-            continue;
-        };
-        if seen.insert(relative_path.clone()) {
-            paths.push(relative_path);
+        if effective_name == "Read" {
+            let Some(file_path) = result.get("file_path").and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let Some(relative_path) = workspace_relative_path(workspace, file_path) else {
+                continue;
+            };
+            if seen.insert(relative_path.clone()) {
+                paths.push(relative_path);
+            }
+        } else if effective_name == openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME {
+            let Some(read_paths) = result
+                .get("__ptc_read_paths")
+                .and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+            for file_path in read_paths.iter().filter_map(serde_json::Value::as_str) {
+                let Some(relative_path) = workspace_relative_path(workspace, file_path) else {
+                    continue;
+                };
+                if seen.insert(relative_path.clone()) {
+                    paths.push(relative_path);
+                }
+            }
         }
     }
     paths
@@ -371,6 +389,30 @@ mod tests {
 
         assert!(reminder.content.to_string().contains("New rule"));
         assert!(!reminder.content.to_string().contains("Old rule"));
+    }
+
+    #[test]
+    fn successful_workspace_read_paths_extracts_nested_ptc_run_code_reads() {
+        let workspace = WorkspaceBinding::new(None, std::path::PathBuf::from("/repo"));
+        let messages = vec![tool_result(
+            openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME,
+            None,
+            false,
+            serde_json::json!({
+                "value": "ok",
+                "__ptc_language": "typescript",
+                "__ptc_read_paths": [
+                    "/repo/src/lib.rs",
+                    "src/main.rs",
+                    "openbitfun://internal/foo"
+                ]
+            }),
+        )];
+
+        assert_eq!(
+            successful_workspace_read_paths(&messages, &workspace),
+            vec!["src/lib.rs".to_string(), "src/main.rs".to_string()]
+        );
     }
 
     fn tool_result(

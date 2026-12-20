@@ -5,6 +5,8 @@ use openbitfun_agent_tools::computer_use_control::{
     ControlActionPolicy, ControlMode, ControlSharing, ControlSnapshot, SharingPhase,
 };
 
+const USER_STOPPED: &str = "[CONTROL_STOPPED] The user stopped computer control. End GUI work now. Do not restart or retry until the user gives a new instruction.";
+
 const FOREGROUND_GUIDANCE: &str = "Prefer app_batch, app_click, app_type_text, app_key_chord, app_scroll or app_drag when supported; they deliver to the bound window without activating it. For the user's requested GUI task, you may call start_control with mode=foreground when background delivery is unavailable or verified ineffective, unless the user required background-only/no-disruption. Then activate_app on a supported native target and observe it again, or use the consented Linux portal surface. Respect Stop and permission denial; never replay input with an uncertain outcome.";
 
 /// The rejected action is named so the caller can tell a mode mismatch from a
@@ -55,6 +57,9 @@ pub(super) struct Admission<E> {
     pub(super) busy: bool,
     cleaning: bool,
     last_revoked_generation: Option<u64>,
+    // The trusted turn ID never travels in model arguments or in the public snapshot.
+    current_turn: Option<String>,
+    user_stopped_turn: Option<(String, String)>,
 }
 
 impl<E> Default for Admission<E> {
@@ -65,6 +70,8 @@ impl<E> Default for Admission<E> {
             busy: false,
             cleaning: false,
             last_revoked_generation: None,
+            current_turn: None,
+            user_stopped_turn: None,
         }
     }
 }
@@ -235,6 +242,9 @@ impl<E: Copy + PartialEq> Admission<E> {
 
     pub(super) fn check(&self, token: Option<ControlToken>) -> Result<(), String> {
         if !self.active() {
+            if self.snapshot.reason.as_deref() == Some("user_stopped") {
+                return Err(USER_STOPPED.into());
+            }
             return Err("[CONTROL_STOPPED] Start a new control session before capturing".into());
         }
         if token.is_some_and(|token| !self.matches_token(token)) {
@@ -278,6 +288,27 @@ impl<E: Copy + PartialEq> Admission<E> {
     }
 
     pub(super) fn begin_start(&mut self, owner: &str, mode: ControlMode) -> Result<u64, String> {
+        self.begin_start_for_turn(owner, None, mode)
+    }
+
+    fn check_turn(&self, owner: &str, turn: Option<&str>) -> Result<(), String> {
+        if self
+            .user_stopped_turn
+            .as_ref()
+            .is_some_and(|(session, stopped)| session == owner && turn == Some(stopped.as_str()))
+        {
+            return Err(USER_STOPPED.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin_start_for_turn(
+        &mut self,
+        owner: &str,
+        turn: Option<&str>,
+        mode: ControlMode,
+    ) -> Result<u64, String> {
+        self.check_turn(owner, turn)?;
         if owner.trim().is_empty() {
             return Err("[CONTROL_OWNER_REQUIRED] A runtime session is required".into());
         }
@@ -300,6 +331,7 @@ impl<E: Copy + PartialEq> Admission<E> {
         .flatten();
         self.cleaning = true;
         self.last_revoked_generation = None;
+        self.current_turn = turn.map(str::to_owned);
         self.snapshot.generation = generation;
         self.snapshot.target_revision = 0;
         self.snapshot.owner = Some(owner.into());
@@ -356,6 +388,11 @@ impl<E: Copy + PartialEq> Admission<E> {
     }
 
     pub(super) fn revoke(&mut self, reason: &str) -> u64 {
+        if let (Some(owner), Some(turn)) = (&self.snapshot.owner, self.current_turn.take()) {
+            if reason == "user_stopped" {
+                self.user_stopped_turn = Some((owner.clone(), turn));
+            }
+        }
         // Saturation is safe only for revocation: admission uses checked_add
         // and can never restart an exhausted generation.
         self.last_revoked_generation = Some(self.snapshot.generation);
@@ -418,6 +455,17 @@ impl<E: Copy + PartialEq> Admission<E> {
         action: &str,
         execution: E,
     ) -> Result<ControlToken, String> {
+        self.admit_for_turn(owner, None, action, execution)
+    }
+
+    pub(super) fn admit_for_turn(
+        &mut self,
+        owner: &str,
+        turn: Option<&str>,
+        action: &str,
+        execution: E,
+    ) -> Result<ControlToken, String> {
+        self.check_turn(owner, turn)?;
         let policy = ControlActionPolicy::for_action(action)
             .filter(|policy| policy.lease)
             .ok_or_else(|| format!("[CONTROL_ACTION_INVALID] {action} is not a resource action"))?;
@@ -432,6 +480,12 @@ impl<E: Copy + PartialEq> Admission<E> {
             return Err("[SHARE_REQUIRED] This optional manual share has no target. Agent tasks use start_control to select applications through their tool requests.".into());
         }
         if !initial && !self.active() {
+            if turn.is_none()
+                && self.snapshot.owner.as_deref() == Some(owner)
+                && self.snapshot.reason.as_deref() == Some("user_stopped")
+            {
+                return Err(USER_STOPPED.into());
+            }
             return Err("[CONTROL_STOPPED] Use start_control to begin a new session".into());
         }
         if self.busy || (!initial && self.snapshot.owner.as_deref() != Some(owner)) {
@@ -469,6 +523,9 @@ impl<E: Copy + PartialEq> Admission<E> {
             self.snapshot.mode = mode;
             self.snapshot.state = "active".into();
         }
+        if let Some(turn) = turn {
+            self.current_turn = Some(turn.to_owned());
+        }
         self.busy = true;
         self.executor = Some(execution);
         self.snapshot.sequence = sequence;
@@ -500,6 +557,52 @@ impl<E: Copy + PartialEq> Admission<E> {
 mod tests {
     use super::*;
     use openbitfun_agent_tools::computer_use_control::ObservationScope;
+
+    #[test]
+    fn user_stop_blocks_the_revoked_turn_including_implicit_start_and_mode_switch() {
+        for explicit in [false, true] {
+            let mut state = Admission::<u8>::default();
+            if explicit {
+                let id = state
+                    .begin_start_for_turn("task", Some("one"), ControlMode::Background)
+                    .unwrap();
+                state.finish_start(id).unwrap();
+            }
+            let lease = state
+                .admit_for_turn("task", Some("one"), "get_app_state", 1)
+                .unwrap();
+            let ticket = state.revoke("user_stopped");
+            state.finish_cleanup(ticket);
+            assert_eq!(state.check(Some(lease)).unwrap_err(), USER_STOPPED);
+            assert_eq!(
+                state
+                    .admit_for_turn("task", Some("one"), "wait", 1)
+                    .unwrap_err(),
+                USER_STOPPED
+            );
+            assert_eq!(
+                state
+                    .begin_start_for_turn("task", Some("one"), ControlMode::Foreground)
+                    .unwrap_err(),
+                USER_STOPPED
+            );
+            assert_eq!(state.snapshot.generation, ticket);
+            let next = state
+                .begin_start_for_turn("task", Some("two"), ControlMode::Background)
+                .unwrap();
+            state.finish_start(next).unwrap();
+            assert_eq!(
+                state
+                    .admit_for_turn("task", Some("one"), "app_click", 1)
+                    .unwrap_err(),
+                USER_STOPPED
+            );
+            state
+                .admit_for_turn("task", Some("two"), "get_app_state", 1)
+                .unwrap();
+        }
+    }
+
     #[test]
     fn changing_mode_preserves_exact_target_but_revokes_old_observations() {
         let mut state = Admission::<u8>::default();

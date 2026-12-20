@@ -13,6 +13,6 @@
 - `observeBusinessState` 从当前实例读取输入、错误、匹配与选择，长内容显式标记截断。
 - `updateInputs` 是 UI 和 Agent 共用的局部更新函数；省略字段不覆盖。
 - `app.agent.expose()` 暴露 `set-input`、`apply-pattern`、`select-match`，返回结果状态。
-- 示例：保留用户输入的测试文本，调用 `{ type: 'apply-pattern', id: 'email' }`，
-  再调用 `{ type: 'set-input', input: { replacement: '[email]' } }` 得到替换预览。
+- 示例：保留用户输入的测试文本，通过 `MiniAppBrowser` `action: "act_bridge"`（带 `sessionId`）传入 `bridgeAction: { type: 'apply-pattern', id: 'email' }`，
+  再传入 `bridgeAction: { type: 'set-input', input: { replacement: '[email]' } }` 得到替换预览。
   不修改源码、不重载，也不需要截图或模拟点击。

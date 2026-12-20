@@ -28,6 +28,11 @@ pub(crate) fn tool_task_state_kind(state: &ToolExecutionState) -> ToolTaskStateK
     }
 }
 
+/// Maximum number of completed/terminal tool tasks retained in memory before
+/// older finished tasks (which carry full arguments, context, and results) are
+/// evicted. Active/running/queued/waiting tasks are never evicted.
+const MAX_RETAINED_TERMINAL_TASKS: usize = 64;
+
 /// Tool state manager
 pub struct ToolStateManager {
     /// Tool task status (by tool ID)
@@ -57,33 +62,65 @@ impl ToolStateManager {
 
     /// Update task state
     pub async fn update_state(&self, tool_id: &str, new_state: ToolExecutionState) {
-        let task_for_event = if let Some(mut task) = self.tasks.get_mut(tool_id) {
-            let old_state = task.state.clone();
-            task.state = new_state.clone();
-
+        let mut reached_terminal = false;
+        let event = if let Some(mut task) = self.tasks.get_mut(tool_id) {
             // Update timestamp
             let new_state_kind = tool_task_state_kind(&new_state);
+            task.state = new_state;
             if new_state_kind.starts_execution_timer() {
                 task.started_at = Some(std::time::SystemTime::now());
             }
             if new_state_kind.completes_execution_timer() {
                 task.completed_at = Some(std::time::SystemTime::now());
+                reached_terminal = true;
             }
 
-            debug!(
-                "Tool state changed: tool_id={}, old_state={:?}, new_state={:?}",
-                tool_id,
-                format!("{:?}", old_state).split('{').next().unwrap_or(""),
-                format!("{:?}", new_state).split('{').next().unwrap_or("")
-            );
-
-            Some(task.clone())
+            // Build the wire event directly from `&ToolTask` without cloning the
+            // entire `ToolTask` (execution context, model client, 3x arguments).
+            Some(Self::build_state_change_event(&task))
         } else {
             None
         };
 
-        if let Some(task) = task_for_event {
-            self.emit_state_change_event(task).await;
+        if reached_terminal {
+            self.prune_terminal_tasks(tool_id);
+        }
+
+        if let Some(event) = event {
+            self.event_sink.enqueue(event, None).await;
+        }
+    }
+
+    /// Evict oldest completed/failed/rejected/cancelled tasks past the cap so
+    /// long-running sessions do not pin unbounded tool results and attachments.
+    fn prune_terminal_tasks(&self, keep_tool_id: &str) {
+        let mut terminal: Vec<(String, std::time::SystemTime)> = self
+            .tasks
+            .iter()
+            .filter_map(|entry| {
+                let task = entry.value();
+                if tool_task_state_kind(&task.state).completes_execution_timer()
+                    && entry.key() != keep_tool_id
+                {
+                    let ts = task
+                        .completed_at
+                        .or(task.started_at)
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    Some((entry.key().clone(), ts))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if terminal.len() < MAX_RETAINED_TERMINAL_TASKS {
+            return;
+        }
+
+        // Keep the newest (MAX_RETAINED_TERMINAL_TASKS - 1) plus `keep_tool_id`.
+        terminal.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        for (stale_id, _) in terminal.into_iter().skip(MAX_RETAINED_TERMINAL_TASKS - 1) {
+            self.tasks.remove(&stale_id);
         }
     }
 
@@ -122,6 +159,13 @@ impl ToolStateManager {
         } else {
             false
         }
+    }
+
+    pub(in crate::agentic) fn has_unfinished_tasks(&self, session_id: &str) -> bool {
+        self.tasks.iter().any(|task| {
+            task.context.session_id == session_id
+                && !tool_task_state_kind(&task.state).is_terminal()
+        })
     }
 
     /// Get all tasks of a session
@@ -163,8 +207,22 @@ impl ToolStateManager {
         debug!("Cleared session tool tasks: session_id={}", session_id);
     }
 
-    /// Send state change event (full version)
-    async fn emit_state_change_event(&self, task: ToolTask) {
+    /// Clear all tasks of a dialog turn
+    pub fn clear_dialog_turn(&self, dialog_turn_id: &str) {
+        let to_remove: Vec<_> = self
+            .tasks
+            .iter()
+            .filter(|entry| entry.value().context.dialog_turn_id == dialog_turn_id)
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        for tool_id in to_remove {
+            self.tasks.remove(&tool_id);
+        }
+    }
+
+    /// Build state change event without cloning the entire `ToolTask`
+    fn build_state_change_event(task: &ToolTask) -> AgenticEvent {
         let state = match &task.state {
             ToolExecutionState::Queued { position } => ToolStateEventKind::Queued {
                 position: *position,
@@ -254,16 +312,14 @@ impl ToolStateManager {
             state,
         });
 
-        let event = AgenticEvent::ToolEvent {
-            session_id: task.context.session_id,
-            turn_id: task.context.dialog_turn_id,
-            round_id: task.context.round_id,
-            attempt_id: task.context.attempt_id,
+        AgenticEvent::ToolEvent {
+            session_id: task.context.session_id.clone(),
+            turn_id: task.context.dialog_turn_id.clone(),
+            round_id: task.context.round_id.clone(),
+            attempt_id: task.context.attempt_id.clone(),
             attempt_index: task.context.attempt_index,
             tool_event,
-        };
-
-        self.event_sink.enqueue(event, None).await;
+        }
     }
 
     /// Get statistics
@@ -364,6 +420,19 @@ mod tests {
             },
             ToolExecutionOptions::default(),
         )
+    }
+
+    #[tokio::test]
+    async fn unfinished_tool_tasks_block_only_their_own_session_eviction() {
+        let manager = ToolStateManager::new(Arc::new(BlockingEventSink {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }));
+        let id = manager.create_task(test_task("pending")).await;
+        assert!(manager.has_unfinished_tasks("session-1"));
+        assert!(!manager.has_unfinished_tasks("session-2"));
+        manager.remove_task(&id);
+        assert!(!manager.has_unfinished_tasks("session-1"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

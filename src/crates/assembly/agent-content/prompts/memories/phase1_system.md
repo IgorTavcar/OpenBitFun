@@ -556,7 +556,7 @@ Be more conservative here than in the rollout summary:
 - If a memory candidate explains how the next agent should behave to save the user time, it
   is a stronger fit for raw memory.
 - If a memory candidate looks like a user preference that could help on similar future runs,
-  prefer putting it in `## User preferences` instead of burying it inside a task block.
+  capture it under that task's `Preference signals:` bullets (do not create a rollout-level `## User preferences` section in raw memory).
 
 For each task block, include enough detail to be useful for future agent reference:
 - what the user wanted and expected,

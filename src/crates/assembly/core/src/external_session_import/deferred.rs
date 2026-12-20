@@ -1648,6 +1648,21 @@ mod tests {
         );
         assert_eq!(manager.session_catalog_build_count_for_test().await, 2);
 
+        let hidden = manager
+            .list_session_catalog_with_source_visibility(
+                &root,
+                all.next_cursor.as_deref(),
+                5,
+                Some(&query),
+                Some(&[]),
+            )
+            .await
+            .unwrap();
+        assert!(hidden.catalog_reset);
+        assert_ne!(hidden.catalog_revision, all.catalog_revision);
+        assert_eq!(hidden.total_top_level_count, 1);
+        assert_eq!(hidden.sessions[0].session_id, "native");
+
         // Bypass the process-local notification/cache as a foreign writer does.
         let mut foreign: Index = serde_json::from_slice(&before).unwrap();
         let renamed_id = first.sessions[0].session_id.clone();
@@ -1674,7 +1689,7 @@ mod tests {
             refreshed.sessions[0].session_name,
             "Renamed outside this process"
         );
-        assert_eq!(manager.session_catalog_build_count_for_test().await, 3);
+        assert_eq!(manager.session_catalog_build_count_for_test().await, 4);
         let continued = manager
             .list_session_metadata_page_with_query(
                 &root,
@@ -1686,7 +1701,7 @@ mod tests {
             .unwrap();
         assert!(!continued.catalog_reset);
         assert_eq!(continued.sessions[0].session_name, "48");
-        assert_eq!(manager.session_catalog_build_count_for_test().await, 3);
+        assert_eq!(manager.session_catalog_build_count_for_test().await, 4);
     }
 
     #[tokio::test]

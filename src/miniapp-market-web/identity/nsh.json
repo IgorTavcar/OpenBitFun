@@ -1,0 +1,15 @@
+{
+  "name": "OpenBitFun MiniApp Market",
+  "id": "com.openbitfun.market",
+  "entry": "App.tsx",
+  "capabilities": {
+    "host": ["identity.*", "market.call"],
+    "network": {
+      "http": [{"host": "*", "schemes": ["https", "http"], "methods": ["GET", "HEAD"]}]
+    },
+    "openUrl": { "schemes": ["https", "http"] }
+  },
+  "web": {
+    "host": "./.nsh/host.js"
+  }
+}

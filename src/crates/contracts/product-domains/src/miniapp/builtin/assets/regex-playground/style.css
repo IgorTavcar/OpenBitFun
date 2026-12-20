@@ -658,11 +658,6 @@ button, input, textarea, select { font-family: inherit; color: inherit; }
   background: var(--openbitfun-scrollbar-thumb-hover);
 }
 
-/* ── Reduced motion ─────────────────────────────────── */
-@media (prefers-reduced-motion: reduce) {
-  * { transition-duration: 0ms !important; animation-duration: 0ms !important; }
-}
-
 /* ── Responsive ─────────────────────────────────────── */
 /*
  * 关键修复：窄屏下不再让任何 column 单独滚动，整个 .rx 改为 auto 高度

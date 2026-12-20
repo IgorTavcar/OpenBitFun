@@ -8,7 +8,9 @@ use crate::agentic::tools::desktop_card_host::{
     DesktopCardPatch, DesktopCardSize, DesktopCardTemplateKind, DESKTOP_CARD_CHART_STYLES,
     DESKTOP_CARD_ICONS,
 };
-use crate::agentic::tools::framework::{PermissionIntent, Tool, ToolResult, ToolUseContext};
+use crate::agentic::tools::framework::{
+    PermissionIntent, Tool, ToolExposure, ToolResult, ToolUseContext,
+};
 use crate::agentic::tools::implementations::ExecCommandTool;
 use crate::service::config::global::GlobalConfigManager;
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
@@ -906,21 +908,34 @@ Cards are shown only on this desktop. They are unavailable for remote mobile, bo
     }
 
     fn short_description(&self) -> String {
-        "Show persistent desktop cards (reminders, PR/CI status, progress, charts of usage or results, weather, prices, checklists) the user can glance at."
+        "Show persistent desktop cards (reminders, PR/CI status, progress, charts, checklists) on this desktop."
             .to_string()
+    }
+
+    fn default_exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
     }
 
     fn input_schema(&self) -> Value {
         let tones = json!(["neutral", "accent", "info", "success", "warning", "danger"]);
         let template_item = json!({
             "type": "object",
+            "x-property-order": ["id", "text", "done", "label", "value", "path", "format", "digits", "currency", "prefix", "suffix", "tone", "toneMap", "signTone", "hint", "hintPath", "emphasis"],
             "description": "checklist item {id, text, done}, metrics item {label, value | path, ...}, or chart item {label, value, tone, hint}.",
             "properties": {
                 "id": { "type": "string", "description": "checklist: stable item id." },
                 "text": { "type": "string", "description": "checklist: item text." },
                 "done": { "type": "boolean", "description": "checklist: ticked state." },
                 "label": { "type": "string", "description": "metrics: row label. chart: bar, segment, or point label." },
-                "value": { "description": "metrics: static value; use path for fetched data. chart: the number to plot (non-negative except on line charts)." },
+                "value": {
+                    "anyOf": [
+                        { "type": "number" },
+                        { "type": "string" },
+                        { "type": "boolean" },
+                        { "type": "null" }
+                    ],
+                    "description": "metrics: static value; use path for fetched data. chart: the number to plot (non-negative except on line charts)."
+                },
                 "path": { "type": "string", "description": "metrics: JSON Pointer into the card data, such as /stars." },
                 "format": { "type": "string", "enum": ["text", "number", "percent", "currency", "datetime", "relativeTime"] },
                 "digits": { "type": "integer", "minimum": 0, "maximum": 8 },
@@ -937,6 +952,7 @@ Cards are shown only on this desktop. They are unavailable for remote mobile, bo
         });
         let template = json!({
             "type": "object",
+            "x-property-order": ["kind", "chart", "items", "itemsPath", "labelsPath", "labelKey", "valueKey", "hintKey", "total", "totalPath", "remainderLabel", "format", "digits", "currency", "prefix", "suffix", "labelFormat", "caption", "layout", "durationSeconds", "targetAt", "targetAtMs", "message", "notify", "text", "value", "max", "valuePath", "maxPath", "status", "statusPath", "jobId", "html"],
             "description": "Template object. All template fields, including items and layout, go here (not in data).",
             "properties": {
                 "kind": { "type": "string", "enum": ["countdown", "checklist", "note", "progress", "metrics", "chart", "cronJob", "custom"], "description": "Pick by the shape of the information: chart for amounts that compare, add up, or change over time; metrics for a few separate values; note only for text without measured amounts." },
@@ -977,6 +993,7 @@ Cards are shown only on this desktop. They are unavailable for remote mobile, bo
         });
         let data_source = json!({
             "type": ["object", "null"],
+            "x-property-order": ["kind", "url", "headers", "command", "cwd", "timeoutSeconds", "intervalSeconds", "parse"],
             "description": "Periodic data source; the latest value becomes the card data.",
             "properties": {
                 "kind": { "type": "string", "enum": ["http", "command"] },
@@ -985,51 +1002,66 @@ Cards are shown only on this desktop. They are unavailable for remote mobile, bo
                 "command": { "type": "string", "description": format!("command: run with {} on this computer; should print one JSON object.", desktop_card_command_shell_label()) },
                 "cwd": { "type": "string", "description": "command: working directory (defaults to the local workspace)." },
                 "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 120, "description": "command: default 20." },
-                "intervalSeconds": { "type": "integer", "minimum": 30, "maximum": 86400 },
+                "intervalSeconds": { "type": "integer", "minimum": 30, "maximum": 86400, "description": "Refresh interval in seconds (required for http and command dataSource)." },
                 "parse": { "type": "string", "enum": ["json", "text"], "description": "Default json." }
             },
-            "required": ["kind"]
+            "required": ["kind", "intervalSeconds"]
         });
         let card_properties = json!({
             "title": { "type": "string" },
             "subtitle": { "type": ["string", "null"] },
-            "icon": { "type": ["string", "null"], "enum": DESKTOP_CARD_ICONS.iter().map(|icon| Value::String((*icon).to_string())).chain(std::iter::once(Value::Null)).collect::<Vec<_>>() },
-            "accent": { "type": ["string", "null"], "enum": ["neutral", "accent", "info", "success", "warning", "danger", null] },
+            "icon": {
+                "anyOf": [
+                    { "type": "string", "enum": DESKTOP_CARD_ICONS.iter().map(|icon| Value::String((*icon).to_string())).collect::<Vec<_>>() },
+                    { "type": "null" }
+                ],
+                "description": "Icon name (or null in patch to clear)."
+            },
+            "accent": {
+                "anyOf": [
+                    { "type": "string", "enum": ["neutral", "accent", "info", "success", "warning", "danger"] },
+                    { "type": "null" }
+                ],
+                "description": "Accent tone (or null in patch to clear)."
+            },
             "template": template,
-            "data": { "description": "Static values read by template paths when there is no dataSource, such as {\"done\": 3, \"total\": 10}." },
+            "data": { "type": "object", "additionalProperties": true, "description": "Static JSON values read by template paths when there is no dataSource." },
             "dataSource": data_source,
             "link": { "type": ["string", "null"], "description": "http(s) URL opened from the card." },
             "width": { "type": "number" },
             "height": { "type": "number" },
             "alwaysOnTop": { "type": "boolean" }
         });
-        let mut patch_properties = card_properties.clone();
-        if let Some(object) = patch_properties.as_object_mut() {
-            object.insert(
-                "dataMerge".to_string(),
-                json!({ "type": "object", "description": "Shallow-merged into data; null removes a key." }),
-            );
-        }
         json!({
             "type": "object",
             "additionalProperties": false,
             "required": ["action"],
+            "x-property-order": ["action", "cardId", "card", "patch"],
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["presets", "create", "update", "list", "get", "show", "hide", "delete", "refresh"]
+                    "enum": ["presets", "create", "update", "list", "get", "show", "hide", "delete", "refresh"],
+                    "description": "DesktopCard action to perform."
                 },
                 "cardId": { "type": "string", "description": "Required for update, get, show, hide, delete, and refresh." },
                 "card": {
                     "type": "object",
+                    "x-property-order": ["title", "subtitle", "icon", "accent", "template", "data", "dataSource", "link", "width", "height", "alwaysOnTop"],
                     "description": "Required for create.",
                     "properties": card_properties,
                     "required": ["title", "template"]
                 },
                 "patch": {
                     "type": "object",
-                    "description": "Required for update.",
-                    "properties": patch_properties
+                    "description": "Required for update. Accepts any subset of `card` fields (null clears optional fields) plus `dataMerge`.",
+                    "properties": {
+                        "dataMerge": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "Shallow-merged into card data; null removes a key."
+                        }
+                    },
+                    "additionalProperties": true
                 }
             }
         })
@@ -1039,14 +1071,11 @@ Cards are shown only on this desktop. They are unavailable for remote mobile, bo
         json!({
             "type": "object",
             "properties": {
-                "success": {"type": "boolean"},
-                "action": {"type": "string", "enum": ["create", "update", "list", "get", "show", "hide", "delete", "refresh", "presets"]},
                 "card": {"type": "object", "additionalProperties": true},
                 "cards": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
                 "presets": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
-                "card_id": {"type": "string"},
-                "visible": {"type": "boolean"},
-                "data": {"type": "object", "additionalProperties": true}
+                "enabled": {"type": "boolean"},
+                "deleted": {"type": "boolean"}
             },
             "additionalProperties": true
         })
@@ -1608,9 +1637,11 @@ mod tests {
                 "{field}"
             );
         }
-        let patch = &schema["properties"]["patch"]["properties"];
-        assert!(patch["template"]["properties"].get("items").is_some());
-        assert!(patch.get("dataMerge").is_some());
+        let patch = &schema["properties"]["patch"];
+        assert!(patch["description"]
+            .as_str()
+            .is_some_and(|description| description.contains("card")));
+        assert!(patch["properties"].get("dataMerge").is_some());
     }
 
     #[test]

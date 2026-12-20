@@ -16,6 +16,9 @@
 | `miniapp-market-service` | MiniApp market 的具体 SQLite、artifact 存储、GitHub OAuth、包校验和 HTTP 行为 | [README.md](miniapp-market-service/README.md) |
 | `skin-market-service` | Skin market 的具体 SQLite、artifact 存储、Appearance 包校验、审核和 HTTP 行为 | [README.md](skin-market-service/README.md) |
 | `relay-service` | standalone 与 embedded 宿主共享的 Remote Connect relay 状态、存储及 HTTP/WebSocket 路由 | [AGENTS.md](relay-service/AGENTS.md) |
+| `link`（`openbitfun-link`） | OpenBitFun Link：嵌入每个宿主的设备网络。进程内运行 EasyTier 分支（`third_party/easytier`，无 TUN、无 sidecar、无代理端口），账号登录生命周期与 join token 刷新，供 OBP 使用的虚拟 TCP 流，按设备的路由状态，中继节点的准入门禁，以及 account-device 握手证明 | [AGENTS.md](link/AGENTS.md) |
+| `remote-desktop`（`openbitfun-remote-desktop`） | 管理远程桌面权限、会话、进程、Link 隧道和剪贴板，兼容使用 Sunshine 和 Moonlight-Web 的旧设备 | [AGENTS-CN.md](remote-desktop/AGENTS-CN.md) |
+| `remote-desktop-stream`（`openbitfun-rd-stream`） | 定义私有管道消息，为每个会话启动使用 Glass 采集、编码和输入模块的媒体进程 | [AGENTS-CN.md](remote-desktop/AGENTS-CN.md) |
 | `page-function-runtime` | OpenBitFun Pages 嵌入式 JS Page Function runtime（rquickjs） | [AGENTS.md](page-function-runtime/AGENTS.md) |
 | `terminal` | PTY、shell integration 与 terminal session infrastructure | [AGENTS.md](terminal/AGENTS.md) |
 

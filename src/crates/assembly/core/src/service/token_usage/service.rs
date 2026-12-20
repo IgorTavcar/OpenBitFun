@@ -9,7 +9,8 @@ use crate::infrastructure::PathManager;
 use crate::service::config::types::AIModelConfig;
 use anyhow::Result;
 use openbitfun_services_core::token_usage::{
-    TokenUsageStatisticsRequest, UsageGranularity, UsageStatistics, UsageStatisticsFilter,
+    TokenUsageActivity, TokenUsageActivityRequest, TokenUsageStatisticsRequest, UsageGranularity,
+    UsageStatistics, UsageStatisticsFilter,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -124,6 +125,16 @@ impl TokenUsageService {
             .map_err(anyhow::Error::msg)
     }
 
+    pub(super) async fn usage_resolver() -> Result<UsageAttributionResolver> {
+        let configs = crate::service::config::get_global_config_service()
+            .await
+            .map_err(anyhow::Error::msg)?
+            .get_config::<Vec<AIModelConfig>>(Some("ai.models"))
+            .await
+            .unwrap_or_default();
+        Ok(UsageAttributionResolver::new(&configs))
+    }
+
     /// Aggregate persisted records into dashboard statistics.
     ///
     /// Attribution resolves the current model configuration for each record's
@@ -142,13 +153,7 @@ impl TokenUsageService {
             .await
             .map_err(anyhow::Error::msg)?;
 
-        let configs = crate::service::config::get_global_config_service()
-            .await
-            .map_err(anyhow::Error::msg)?
-            .get_config::<Vec<AIModelConfig>>(Some("ai.models"))
-            .await
-            .unwrap_or_default();
-        let resolver = UsageAttributionResolver::new(&configs);
+        let resolver = Self::usage_resolver().await?;
         if let Some(filter) = filter {
             let normalized_query = filter.query.trim().to_lowercase();
             if !normalized_query.is_empty() {
@@ -180,6 +185,18 @@ impl TokenUsageService {
             .await
     }
 
+    /// The calendar heatmap both Home and the Usage page draw: days keyed in the
+    /// request's zone, shades and streaks computed here.
+    pub async fn get_activity(
+        &self,
+        request: TokenUsageActivityRequest,
+    ) -> Result<TokenUsageActivity> {
+        self.inner
+            .get_activity(request)
+            .await
+            .map_err(anyhow::Error::msg)
+    }
+
     pub async fn clear_model_stats(&self, model_id: &str) -> Result<()> {
         self.inner
             .clear_model_stats(model_id)
@@ -200,7 +217,7 @@ static GLOBAL_TOKEN_USAGE_SERVICE: std::sync::OnceLock<Arc<TokenUsageService>> =
 
 /// Install the process-wide token usage service. The canonical Agent Runtime
 /// initializer calls this after constructing the service; tools that call the
-/// model outside the round executor (e.g. `analyze_image`) use it to persist
+/// model outside the round executor (e.g. `view_image` delegated analysis) use it to persist
 /// usage that would otherwise never reach the token usage store.
 pub fn set_global_token_usage_service(service: Arc<TokenUsageService>) {
     match GLOBAL_TOKEN_USAGE_SERVICE.set(service) {

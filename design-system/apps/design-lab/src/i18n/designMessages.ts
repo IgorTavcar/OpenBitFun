@@ -24,6 +24,9 @@ export const designEn = {
   "design.character.robot-20": "Oat",
 
   "design.components": "Components",
+  "components.preview.activityHeatmap": "Activity heatmap",
+  "components.preview.activityLess": "Less",
+  "components.preview.activityMore": "More",
   "design.componentIndex": "Component index",
   "design.foundations": "Foundations",
   "design.brand": "Brand resources",
@@ -35,7 +38,7 @@ export const designEn = {
   /* The line under the brand line, in the same English in every locale: it explains the sentence
      above it (what the blocks are) and what this site is for, in the register the reference
      products use for the same job. */
-  "design.sloganSupport": "Tokens, components, and motion every OpenBitFun surface is assembled from. Neutral by default, connected across surfaces, live in this Lab.",
+  "design.sloganSupport": "Tokens, components, and motion every OpenBitFun surface is assembled from.\nNeutral by default, connected across surfaces, live in this Lab.",
   /* Homepage product picture. The showcase frame repeats the product's own welcome screen, so its
      chrome labels stay English in every locale — the same rule as the brand line above. Sample data
      inside that frame (session and repository names, machine, version, model) is not copy: it lives
@@ -112,7 +115,7 @@ export const designEn = {
   "design.typeNote": "Use semantic type roles for headings, body, labels, and code. Scale and leading come from the same token system.",
   "design.spaceNote": "Use the shared spacing scale to express relationships. Closely related content sits closer together.",
   "design.shapeNote": "Corners describe the surface; borders and shadows clarify its relationship to the content below.",
-  "design.motionNote": "Motion explains a state change. Keep it purposeful, interruptible, and respectful of reduced-motion preferences.",
+  "design.motionNote": "Motion explains a state change. Keep it purposeful and interruptible.",
   "design.accessibilityNote": "Keep keyboard focus visible, give controls accessible names, and communicate status with text as well as color. Verify narrow layouts, touch targets, and high contrast.",
   "design.tokenNote": "Components consume semantic and system tokens. Edit a draft and inspect the affected component in its own preview.",
   "design.identity": "Logo and identity",
@@ -163,6 +166,9 @@ export const designZhCN = {
   "design.character.robot-20": "燕麦",
 
   "design.components": "组件库",
+  "components.preview.activityHeatmap": "活跃度热图",
+  "components.preview.activityLess": "少",
+  "components.preview.activityMore": "多",
   "design.componentIndex": "组件索引",
   "design.foundations": "设计规范",
   "design.brand": "品牌资源",
@@ -170,7 +176,7 @@ export const designZhCN = {
   /* Brand line; kept English in every locale on purpose. See designEn above. */
   "design.slogan": "Neutral, connected, intelligent AI Core Blocks.",
   /* Support line; kept English in every locale on purpose. See designEn above. */
-  "design.sloganSupport": "Tokens, components, and motion every OpenBitFun surface is assembled from. Neutral by default, connected across surfaces, live in this Lab.",
+  "design.sloganSupport": "Tokens, components, and motion every OpenBitFun surface is assembled from.\nNeutral by default, connected across surfaces, live in this Lab.",
   /* Homepage product picture; kept English in every locale on purpose. See designEn above. */
   "design.homePreview.search": "Search",
   "design.homePreview.newSession": "New session",
@@ -240,7 +246,7 @@ export const designZhCN = {
   "design.typeNote": "标题、正文、标签与代码使用对应的语义排版角色，字号与行高来自同一套令牌。",
   "design.spaceNote": "用共享间距表达内容关系。关系越紧密，距离越近。",
   "design.shapeNote": "圆角表达表面形态，边框与阴影说明表面之间的层级关系。",
-  "design.motionNote": "用动效解释状态变化。动效应有明确目的、可以中断，并尊重减少动态效果的偏好。",
+  "design.motionNote": "用动效解释状态变化。动效应有明确目的、可以中断。",
   "design.accessibilityNote": "保留清晰的键盘焦点，为控件提供可访问名称，同时用文字和颜色传达状态。检查窄屏布局、触控目标与高对比模式。",
   "design.tokenNote": "组件直接消费语义令牌与系统令牌。编辑草稿时，可在对应组件中查看影响。",
   "design.identity": "Logo 与品牌标识",
@@ -292,6 +298,9 @@ export const designZhTW = {
   "design.character.robot-20": "燕麥",
 
   "design.components": "元件庫",
+  "components.preview.activityHeatmap": "活躍度熱圖",
+  "components.preview.activityLess": "少",
+  "components.preview.activityMore": "多",
   "design.componentIndex": "元件索引",
   "design.foundations": "設計規範",
   "design.brand": "品牌資源",
@@ -299,7 +308,7 @@ export const designZhTW = {
   /* Brand line; kept English in every locale on purpose. See designEn above. */
   "design.slogan": "Neutral, connected, intelligent AI Core Blocks.",
   /* Support line; kept English in every locale on purpose. See designEn above. */
-  "design.sloganSupport": "Tokens, components, and motion every OpenBitFun surface is assembled from. Neutral by default, connected across surfaces, live in this Lab.",
+  "design.sloganSupport": "Tokens, components, and motion every OpenBitFun surface is assembled from.\nNeutral by default, connected across surfaces, live in this Lab.",
   /* Homepage product picture; kept English in every locale on purpose. See designEn above. */
   "design.homePreview.search": "Search",
   "design.homePreview.newSession": "New session",
@@ -351,7 +360,7 @@ export const designZhTW = {
   "design.typeNote": "標題、內文、標籤與程式碼使用對應的語意排版角色，字級與行高來自同一套權杖。",
   "design.spaceNote": "用共享間距表達內容關係。關係越緊密，距離越近。",
   "design.shapeNote": "圓角表達表面形態，邊框與陰影說明表面之間的層級關係。",
-  "design.motionNote": "用動效解釋狀態變化。動效應有明確目的、可以中斷，並尊重減少動態效果的偏好。",
+  "design.motionNote": "用動效解釋狀態變化。動效應有明確目的、可以中斷。",
   "design.accessibilityNote": "保留清晰的鍵盤焦點，為控制項提供無障礙名稱，同時用文字和色彩傳達狀態。檢查窄螢幕版面、觸控目標與高對比模式。",
   "design.tokenNote": "元件直接使用語意權杖與系統權杖。編輯草稿時，可在對應元件中查看影響。",
   "design.identity": "Logo 與品牌標誌", "design.characters": "角色與 IP",

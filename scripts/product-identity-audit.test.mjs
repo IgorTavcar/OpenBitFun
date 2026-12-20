@@ -140,7 +140,7 @@ test('limits retired identity data to the one-time production migration boundary
   }
   for (const file of [
     'src/apps/desktop/src/lib.rs',
-    'src/web-ui/src/locales/en-US/settings.json',
+    'src/nsh-ui/src/locales/en-US.ts',
     'src/shared/interactive-capabilities/catalog.json',
   ]) {
     assert.equal(violationsFor(retiredName, file).length, 1);
@@ -168,13 +168,6 @@ test('limits retired identity data to the one-time production migration boundary
     violationsFor(
       `const SOURCE_PRODUCT: &str = "${retiredLowerName}";`,
       'src/crates/assembly/core/src/legacy_migration/source.rs',
-    ),
-    [],
-  );
-  assert.deepEqual(
-    violationsFor(
-      `const sourceLabel = "${retiredName}";`,
-      'src/apps/data-tools/ui/app.js',
     ),
     [],
   );
@@ -318,7 +311,7 @@ test('keeps compile-time product identity reads in the canonical contract owner'
   assert.equal(violations.length, 1);
   assert.equal(violations[0].rule, 'duplicate-product-identity-owner');
   assert.deepEqual(
-    violationsFor(source, 'src/crates/contracts/core-types/src/product_identity.rs'),
+    violationsFor(source, 'third_party/agent-sdk/src/crates/core/src/types/product_identity.rs'),
     [],
   );
 });
@@ -344,16 +337,18 @@ test('rejects pre-1.0 minimum versions and OpenBitFun release assets', () => {
 });
 
 test('normalizes Windows separators and skips dependency and generated output roots', () => {
-  assert.equal(normalizeRepositoryPath('src\\web-ui\\index.ts'), 'src/web-ui/index.ts');
+  assert.equal(normalizeRepositoryPath('src\\nsh-ui\\index.ts'), 'src/nsh-ui/index.ts');
   assert.equal(shouldAuditPath('packages/ui/src/index.ts'), true);
   assert.equal(shouldAuditContent('packages/ui/src/index.ts'), true);
 
   for (const file of [
     'node_modules/example/index.js',
     'target/debug/generated.rs',
-    'src/web-ui/dist/index.js',
+    'src/nsh-ui/dist/index.js',
     'docs/superpowers/archive.md',
-    'src/web-ui/public/monaco-editor/vs/loader.js',
+    'src/nsh-ui/assets/vendor/mermaid-11.17.2/mermaid.min.js',
+    'src/apps/desktop-nsh/assets/vendor/mermaid-11.17.2/mermaid.min.js',
+    'src/apps/mobile-nsh/assets/vendor/mermaid-11.17.2/mermaid.min.js',
   ]) {
     assert.equal(shouldAuditPath(file), false, file);
     assert.equal(shouldAuditContent(file), false, file);

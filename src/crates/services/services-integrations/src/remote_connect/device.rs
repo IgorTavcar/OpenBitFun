@@ -241,6 +241,88 @@ fn load_persisted() -> Result<Option<DeviceIdentity>> {
         .map_err(|error| error.context(path.display().to_string()))
 }
 
+/// Device-scoped, shared by Desktop and the CLI daemon. An old installation
+/// has no opt-out marker. Reading a marker never rewrites the device identity.
+fn remote_control_marker() -> Result<PathBuf> {
+    Ok(identity_file_path()?.with_extension("remote-control-disabled"))
+}
+
+pub fn remote_control_allowed() -> Result<bool> {
+    Ok(!remote_control_marker()?
+        .try_exists()
+        .context("read device remote control setting")?)
+}
+
+pub fn require_remote_control() -> Result<()> {
+    anyhow::ensure!(
+        remote_control_allowed()?,
+        "Remote control is disabled on this device"
+    );
+    Ok(())
+}
+
+pub fn set_remote_control_allowed(allowed: bool) -> Result<()> {
+    let path = remote_control_marker()?;
+    if allowed {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).context("enable device remote control"),
+        }
+    } else {
+        crate::remote_persistence::write_private_bytes(&path, b"")?;
+    }
+    REMOTE_CONTROL_CHANGED.notify_waiters();
+    Ok(())
+}
+
+static REMOTE_CONTROL_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Fallback polling interval when OS filesystem watching is unavailable.
+const REMOTE_CONTROL_FALLBACK_POLL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Local writes wake listeners immediately. Other hosts share the same marker
+/// file, observed via filesystem watch (or a slow fallback poll if watching is
+/// unavailable).
+pub async fn wait_for_remote_control_change(previous: bool) -> bool {
+    let fs_changed = std::sync::Arc::new(tokio::sync::Notify::new());
+    #[cfg(feature = "file-watch")]
+    let _watcher = remote_control_marker()
+        .ok()
+        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+        .and_then(|dir| {
+            let signal = std::sync::Arc::clone(&fs_changed);
+            crate::file_watch::PathChangeWatcher::watch_paths(&[(dir, false)], move || {
+                signal.notify_one();
+            })
+        });
+    #[cfg(feature = "file-watch")]
+    let watching = _watcher.is_some();
+    #[cfg(not(feature = "file-watch"))]
+    let watching = false;
+
+    loop {
+        let notified = REMOTE_CONTROL_CHANGED.notified();
+        let fs_notified = fs_changed.notified();
+        let allowed = remote_control_allowed().unwrap_or(false);
+        if allowed != previous {
+            return allowed;
+        }
+        let fallback_poll = async {
+            if watching {
+                std::future::pending::<()>().await;
+            } else {
+                tokio::time::sleep(REMOTE_CONTROL_FALLBACK_POLL).await;
+            }
+        };
+        tokio::select! {
+            _ = notified => {},
+            _ = fs_notified => {},
+            _ = fallback_poll => {},
+        }
+    }
+}
+
 fn save_persisted(identity: &DeviceIdentity) -> Result<()> {
     let path = identity_file_path()?;
     crate::remote_persistence::write_device_identity(&path, identity)
@@ -302,6 +384,25 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         format!("{nanos:x}")
+    }
+
+    #[test]
+    fn legacy_device_allows_remote_control_and_keeps_its_identity_across_toggles() {
+        with_temp_identity_path(|| {
+            let path = identity_file_path().unwrap();
+            let legacy = br#"{"device_id":"0123456789abcdef0123456789abcdef","device_name":"host","mac_address":"aa:bb:cc:dd:ee:ff"}"#;
+            std::fs::write(&path, legacy).unwrap();
+            assert!(require_remote_control().is_ok());
+            for _ in 0..2 {
+                set_remote_control_allowed(false).unwrap();
+                assert!(require_remote_control().is_err());
+            }
+            for _ in 0..2 {
+                set_remote_control_allowed(true).unwrap();
+                assert!(require_remote_control().is_ok());
+            }
+            assert_eq!(std::fs::read(path).unwrap(), legacy);
+        });
     }
 
     #[test]

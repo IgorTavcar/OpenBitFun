@@ -59,7 +59,7 @@ impl Tool for LSTool {
         Ok(r#"Recursively lists files and directories in a given path.
 
 Usage:
-- The path parameter must be relative to the current workspace, an absolute path inside the current workspace, or an exact `openbitfun://...` URI returned by another tool
+- The path parameter accepts a workspace-relative path, an absolute path on the workspace host, or an exact `openbitfun://...` URI returned by another tool
 - Do not list host roots such as `/`, `/Users`, `/home`, or placeholder paths such as `/workspace`
 - Hidden files (files starting with '.') are automatically excluded
 - Results are sorted by modification time (newest first)"#
@@ -73,10 +73,11 @@ Usage:
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": ["path", "limit"],
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Directory to list. Use a workspace-relative path, an absolute path inside the current workspace, or an exact openbitfun:// URI returned by another tool."
+                    "description": "Directory to list. Use a workspace-relative path, an absolute path on the workspace host, or an exact openbitfun:// URI returned by another tool."
                 },
                 "limit": {
                     "type": "integer",
@@ -100,10 +101,13 @@ Usage:
                         "type": "object",
                         "properties": {
                             "name": {"type": "string"},
+                            "relative_path": {"type": "string"},
                             "path": {"type": "string"},
-                            "is_dir": {"type": "boolean"}
+                            "is_dir": {"type": "boolean"},
+                            "is_symlink": {"type": "boolean"},
+                            "modified_time": {"anyOf": [{"type": "string"}, {"type": "null"}]}
                         },
-                        "required": ["name", "path", "is_dir"],
+                        "required": ["name", "relative_path", "path", "is_dir"],
                         "additionalProperties": false
                     }
                 },
@@ -288,13 +292,13 @@ Usage:
         let entries_json = listing
             .entries
             .iter()
-            .filter(|entry| entry.components.len() == 1)
             .map(|entry| {
                 let entry_path = resolved
                     .logical_child_path(Path::new(&entry.path))
                     .unwrap_or_else(|| entry.path.clone());
                 json!({
                     "name": entry.name,
+                    "relative_path": entry.components.join("/"),
                     "path": entry_path,
                     "is_dir": entry.is_dir,
                     "is_symlink": false,
@@ -532,9 +536,9 @@ mod tests {
             let mut comparable = data.clone();
             comparable["path"] = json!("<workspace>");
             for item in comparable["entries"].as_array_mut().unwrap() {
-                let name = item["name"].as_str().unwrap().to_string();
-                assert_eq!(item["path"], path(&name));
-                item["path"] = json!(name);
+                let rel = item["relative_path"].as_str().unwrap().to_string();
+                assert_eq!(item["path"], path(&rel));
+                item["path"] = json!(rel);
             }
             outcomes.push((comparable, text.strip_prefix(&root).unwrap().to_string()));
         }

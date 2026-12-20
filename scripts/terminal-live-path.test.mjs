@@ -53,7 +53,7 @@ test('static desktop remote branch returns before local init and never forwards 
   const remote = between(create, 'if let Some(connection_id) = request', 'let api = state.get_or_init_api()');
   assert.match(remote, /return spawn_remote_pty_session\(/);
   assert.doesNotMatch(remote, /request\.env|build_session_env|session_path_baseline|merged_path_env|set_session_path_entries/);
-  const spawn = between(source, 'async fn spawn_remote_pty_session(', '#[tauri::command]');
+  const spawn = between(source, 'async fn spawn_remote_pty_session(', 'pub async fn terminal_create(');
   assert.doesNotMatch(spawn, /request\.env|build_session_env|session_path_baseline|merged_path_env|set_session_path_entries/);
   assert.match(spawn, /terminal_manager\s*\.create_session\(/);
 });

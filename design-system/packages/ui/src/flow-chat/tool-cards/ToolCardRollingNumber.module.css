@@ -37,7 +37,7 @@
     white-space: nowrap;
   }
 
-  @media print, (prefers-reduced-motion: reduce) {
+  @media print {
     .wheels { display: none; }
     .accessibleValue {
       position: static;

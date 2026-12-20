@@ -2,6 +2,7 @@
 //!
 //! Defines all configuration-related types shared between backend and frontend.
 
+pub use openbitfun_core_types::token_estimate::automatic_max_output_tokens;
 use openbitfun_core_types::{product_identity, ToolPresentationMode, WorktreeSettings};
 pub use openbitfun_core_types::{
     ImageDialect, ReasoningConfig, ReasoningPreset, ReasoningPresetAction,
@@ -72,6 +73,12 @@ pub struct GlobalConfig {
     pub tool_permissions: ToolPermissionConfig,
     #[serde(default)]
     pub memories: MemoriesConfig,
+    /// This device's switches for the account's cloud agent (OpenBitFun
+    /// superagent). Always serialized (the settings surface reads the path
+    /// through the dot-path getter); a document without it reads the
+    /// defaults, and builds that predate it ignore it.
+    #[serde(default)]
+    pub superagent: SuperagentConfig,
     /// Project-scoped overlays stored in the shared config document.
     #[serde(default, skip_serializing_if = "ProjectConfig::is_empty")]
     pub project: ProjectConfig,
@@ -127,6 +134,30 @@ impl Default for DecisionModelConfig {
 }
 
 impl GlobalConfig {
+    /// Values exposed by settings reads. The persisted representation omits
+    /// some concrete preferences when they equal their defaults. Optional
+    /// selections still stay absent until configured.
+    pub fn settings_value(&self) -> serde_json::Result<serde_json::Value> {
+        use serde_json::to_value;
+
+        let mut value = to_value(self)?;
+        let flow_chat = &mut value["app"]["flow_chat"];
+        flow_chat["show_permission_mode_control"] =
+            self.app.flow_chat.show_permission_mode_control.into();
+        flow_chat["send_during_turn"] = to_value(self.app.flow_chat.send_during_turn)?;
+        flow_chat["file_link_open_behavior"] =
+            to_value(self.app.flow_chat.file_link_open_behavior)?;
+        flow_chat["turn_footer"] = to_value(&self.app.flow_chat.turn_footer)?;
+        let ai = &mut value["ai"];
+        ai["enable_context_compression_prefetch"] =
+            self.ai.enable_context_compression_prefetch.into();
+        ai["enable_edit_constraint_guard"] = self.ai.enable_edit_constraint_guard.into();
+        ai["task_models"]["session_title"] = to_value(&self.ai.task_models.session_title)?;
+        ai["task_models"]["git_commit"] = to_value(&self.ai.task_models.git_commit)?;
+        value["tool_permissions"]["approval"] = to_value(&self.tool_permissions.approval)?;
+        Ok(value)
+    }
+
     pub fn has_configured_plugins(&self) -> bool {
         self.plugin
             .iter()
@@ -246,6 +277,25 @@ pub struct AppConfig {
     /// Unknown ecosystem keys survive upgrades; only installed readers consume them.
     #[serde(default)]
     pub external_session_discovery: HashMap<String, bool>,
+    /// This device's account settings sync switch (Settings › Account). A
+    /// document without it reads the default (on); the switch itself never
+    /// syncs.
+    #[serde(default)]
+    pub account_sync: AccountSyncConfig,
+}
+
+/// Account settings sync (Preferences and permission configuration follow
+/// the signed-in account; `services-integrations` `remote_connect::settings_sync`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccountSyncConfig {
+    pub enabled: bool,
+}
+
+impl Default for AccountSyncConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// An explicit empty source list stays empty; defaults apply only to absent settings.
@@ -452,6 +502,35 @@ pub struct ModelExchangeTracingConfig {
     pub mode: ModelExchangeTracingMode,
 }
 
+/// Metadata shown below a settled assistant reply.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TurnFooterConfig {
+    pub model: bool,
+    pub duration: bool,
+    pub token_usage: bool,
+    pub ttft: bool,
+    pub output_rate: bool,
+}
+
+impl Default for TurnFooterConfig {
+    fn default() -> Self {
+        Self {
+            model: true,
+            duration: true,
+            token_usage: true,
+            ttft: false,
+            output_rate: false,
+        }
+    }
+}
+
+impl TurnFooterConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// FlowChat UI preferences.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -475,6 +554,11 @@ pub struct AppFlowChatConfig {
         deserialize_with = "openbitfun_core_types::agent_identity::deserialize_optional_agent_id"
     )]
     pub last_mode_id: Option<String>,
+    /// Most recent session model selection explicitly chosen on this device.
+    /// Used as the default when creating the next normal session; omitted when
+    /// unset so older builds deserialize cleanly and fall back to primary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model_selection: Option<LastSessionModelSelection>,
     /// Whether the chat input exposes the global permission-mode shortcut.
     ///
     /// The default is visible, but that value is omitted from persisted config
@@ -487,23 +571,45 @@ pub struct AppFlowChatConfig {
     /// Automatically show excerpt actions after selecting transcript text.
     #[serde(default = "default_auto_show_selection_toolbar")]
     pub auto_show_selection_toolbar: bool,
+    #[serde(skip_serializing_if = "TurnFooterConfig::is_default")]
+    pub turn_footer: TurnFooterConfig,
     /// How the shared composer submits follow-ups to a running native session.
-    #[serde(skip_serializing_if = "ChatInputSendDuringTurn::is_immediate")]
+    #[serde(skip_serializing_if = "ChatInputSendDuringTurn::is_queue")]
     pub send_during_turn: ChatInputSendDuringTurn,
+    /// How clicked file links in session messages are opened (`auto`,
+    /// `inline_preview`, or `external_app`). Omitted when `auto` so legacy
+    /// configs remain untouched.
+    #[serde(default, skip_serializing_if = "SessionFileLinkOpenBehavior::is_auto")]
+    pub file_link_open_behavior: SessionFileLinkOpenBehavior,
+}
+
+pub use openbitfun_product_domains::file_open_policy::FileOpenBehaviorPreference as SessionFileLinkOpenBehavior;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LastSessionModelSelection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_pool_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_preset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window_override: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatInputSendDuringTurn {
-    Queue,
+    Immediate,
     #[default]
     #[serde(other)]
-    Immediate,
+    Queue,
 }
 
 impl ChatInputSendDuringTurn {
-    fn is_immediate(&self) -> bool {
-        *self == Self::Immediate
+    fn is_queue(&self) -> bool {
+        *self == Self::Queue
     }
 }
 
@@ -532,9 +638,12 @@ impl Default for AppFlowChatConfig {
             default_mode_strategy: None,
             default_mode_id: None,
             last_mode_id: None,
+            last_model_selection: None,
             show_permission_mode_control: default_show_permission_mode_control(),
             auto_show_selection_toolbar: default_auto_show_selection_toolbar(),
+            turn_footer: TurnFooterConfig::default(),
             send_during_turn: ChatInputSendDuringTurn::default(),
+            file_link_open_behavior: SessionFileLinkOpenBehavior::default(),
         }
     }
 }
@@ -664,11 +773,14 @@ pub struct AIExperienceConfig {
     /// Optional Petdex-compatible companion package selected by the user.
     #[serde(
         default = "default_agent_companion_pet",
+        deserialize_with = "deserialize_agent_companion_pet",
         skip_serializing_if = "Option::is_none"
     )]
     pub agent_companion_pet: Option<AgentCompanionPetSelection>,
     /// Whether to enable flashgrep-backed accelerated workspace search.
     pub enable_workspace_search: bool,
+    /// Shared disk budget for local workspace search indexes, in GiB.
+    pub workspace_search_budget_gib: std::num::NonZeroU32,
     /// Local speech-to-text settings for the chat composer.
     pub voice_input: VoiceInputConfig,
     /// User-defined quick actions (post-coding menu); persisted for the web UI.
@@ -720,19 +832,80 @@ pub struct AgentCompanionPetSelection {
     pub sprite_version_number: Option<u32>,
 }
 
+/// Logical path prefix of a built-in companion pet (`builtin:<id>` and
+/// `builtin:<id>/<file>`); the backend resolves it in its own resources, so a
+/// selection never names an install location.
+pub const AGENT_COMPANION_BUILTIN_PREFIX: &str = "builtin:";
+/// The web path 1.x selections named (`/agent-companion-pets/<id>/<file>`),
+/// served by the retired web UI.
+pub const AGENT_COMPANION_LEGACY_WEB_PREFIX: &str = "/agent-companion-pets/";
+/// The pet a selection falls back to; never "no pet".
+pub const AGENT_COMPANION_DEFAULT_PET_ID: &str = "bitblob";
+
 fn default_agent_companion_pet() -> Option<AgentCompanionPetSelection> {
     Some(AgentCompanionPetSelection {
-        id: "bitblob".to_string(),
+        id: AGENT_COMPANION_DEFAULT_PET_ID.to_string(),
         display_name: "BitBlob".to_string(),
         description: Some(
             "Rounded lavender companion with a soft antenna and curious eyes.".to_string(),
         ),
-        source: "preset".to_string(),
-        package_path: "/agent-companion-pets/bitblob".to_string(),
-        spritesheet_path: "/agent-companion-pets/bitblob/spritesheet.webp".to_string(),
+        source: "builtin".to_string(),
+        package_path: format!("{AGENT_COMPANION_BUILTIN_PREFIX}{AGENT_COMPANION_DEFAULT_PET_ID}"),
+        spritesheet_path: format!(
+            "{AGENT_COMPANION_BUILTIN_PREFIX}{AGENT_COMPANION_DEFAULT_PET_ID}/spritesheet.webp"
+        ),
         spritesheet_mime_type: "image/webp".to_string(),
         sprite_version_number: Some(2),
     })
+}
+
+/// Reads a 1.x selection that names the retired web path as the same built-in
+/// pet (`builtin:<id>/<file>`). An id with characters a pet id never has falls
+/// back to the default pet. Imported pets (absolute paths) are left alone.
+pub fn migrate_agent_companion_pet_selection(
+    mut selection: AgentCompanionPetSelection,
+) -> AgentCompanionPetSelection {
+    let legacy_part = |path: &str| {
+        path.strip_prefix(AGENT_COMPANION_LEGACY_WEB_PREFIX)
+            .map(str::to_string)
+    };
+    let Some(rest) =
+        legacy_part(&selection.spritesheet_path).or_else(|| legacy_part(&selection.package_path))
+    else {
+        return selection;
+    };
+    let (id, file) = match rest.split_once('/') {
+        Some((id, file)) if !file.is_empty() => (id.to_string(), file.to_string()),
+        Some((id, _)) => (id.to_string(), "spritesheet.webp".to_string()),
+        None => (rest.clone(), "spritesheet.webp".to_string()),
+    };
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    };
+    if !valid(&id) || !valid(&file) {
+        return default_agent_companion_pet().unwrap_or(selection);
+    }
+    selection.source = "builtin".to_string();
+    selection.package_path = format!("{AGENT_COMPANION_BUILTIN_PREFIX}{id}");
+    selection.spritesheet_path = format!("{AGENT_COMPANION_BUILTIN_PREFIX}{id}/{file}");
+    selection
+}
+
+fn deserialize_agent_companion_pet<'de, D>(
+    deserializer: D,
+) -> Result<Option<AgentCompanionPetSelection>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(
+        Option::<AgentCompanionPetSelection>::deserialize(deserializer)?
+            .map(migrate_agent_companion_pet_selection),
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -773,12 +946,23 @@ pub struct NotificationConfig {
 pub struct AppearanceConfig {
     /// Selected appearance/theme ID or `system`.
     pub selection: String,
+    /// How wide the conversation column grows, in px (`None`: the UI's
+    /// default). Absent from documents that never set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_width: Option<u32>,
+    /// Ordered IDs of pinned top-level entries in the left navigation bar
+    /// (`None`: the UI's default). Absent from documents that never set it.
+    /// Unknown non-empty IDs are preserved across versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_pinned_items: Option<Vec<String>>,
 }
 
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
             selection: "system".to_string(),
+            content_width: None,
+            sidebar_pinned_items: None,
         }
     }
 }
@@ -836,6 +1020,31 @@ pub struct TerminalConfig {
     pub cursor_blink: bool,
     pub cursor_style: String,
     pub scrollback: u32,
+    /// Saved terminal profiles keyed by workspace id. Older configs have none;
+    /// the rules that edit it live in `settings_mutations::terminal_profiles`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub profiles: std::collections::BTreeMap<String, Vec<TerminalProfileConfig>>,
+}
+
+/// One saved terminal profile: a shell plus the command it starts with.
+/// Fields this build does not know are kept in `extra`, so a profile written by
+/// a newer build survives an edit made here.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalProfileConfig {
+    pub id: String,
+    pub name: String,
+    /// The discovered shell this profile starts, by its own id.
+    #[serde(alias = "shellId")]
+    pub shell_id: String,
+    /// A plain shell type name, for a host that names shells instead of numbering them.
+    #[serde(alias = "shellType")]
+    pub shell_type: String,
+    /// Written into the shell once it is up, without the trailing newline.
+    #[serde(alias = "startupCommand")]
+    pub startup_command: String,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Workspace configuration.
@@ -920,6 +1129,25 @@ pub struct DefaultModelsConfig {
     pub speech_recognition: Option<String>,
 }
 
+impl DefaultModelsConfig {
+    /// Shares role fallback semantics between runtime selection and settings projections.
+    pub(crate) fn resolve_model_selection_with(
+        &self,
+        model_ref: &str,
+        resolve: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        match model_ref {
+            "primary" => self.primary.as_deref().and_then(|value| resolve(value)),
+            "fast" => self
+                .fast
+                .as_deref()
+                .and_then(|value| resolve(value))
+                .or_else(|| self.primary.as_deref().and_then(|value| resolve(value))),
+            _ => resolve(model_ref),
+        }
+    }
+}
+
 /// Per-service generation parameters. They act as `generate_image` tool defaults
 /// and can be overridden per call.
 ///
@@ -955,6 +1183,28 @@ pub struct ImageGenerationParams {
     pub prompt_extend: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
+    /// SiliconFlow inference step count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_inference_steps: Option<u32>,
+    /// SiliconFlow prompt guidance scale.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guidance_scale: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+}
+
+/// Explicit provider binding. Keep it separate from legacy URLs so an older
+/// runtime cannot accidentally send these credentials using another protocol.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImageProviderBinding {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 /// One independently configured image generation service.
@@ -969,6 +1219,8 @@ pub struct ImageServiceConfig {
     pub id: String,
     pub name: String,
     pub dialect: ImageDialect,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ImageProviderBinding>,
     /// Service root without the dialect's endpoint path.
     pub base_url: String,
     /// Full request URL override. When set it replaces `base_url` + dialect path.
@@ -1002,7 +1254,131 @@ pub struct MediaConfig {
     pub default_image_service: Option<String>,
 }
 
+impl ImageServiceConfig {
+    pub fn uses_retired_subscription(&self) -> bool {
+        !matches!(self.auth, AuthConfig::ApiKey) || self.dialect.requires_subscription()
+    }
+}
+
+impl ImageServiceConfig {
+    fn model_api_url(&self) -> Option<url::Url> {
+        if let Some(provider) = &self.provider {
+            let endpoint = provider
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|endpoint| !endpoint.is_empty())
+                .unwrap_or_else(|| {
+                    openbitfun_core_types::ai::image_provider_default_endpoint(&provider.id)
+                });
+            let endpoint = endpoint.replace("{model}", self.model_name.trim());
+            let mut api = model_api_url(&endpoint, true)?;
+            if provider.id == "azure" && api.path() == "/" {
+                api.set_path("/openai/v1");
+            }
+            return Some(api);
+        }
+        let endpoint = self
+            .request_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(&self.base_url);
+        model_api_url(endpoint, true)
+    }
+}
+
+/// Remove known request resources while retaining the gateway path and routing
+/// query. Two deployments on different paths under one host remain distinct.
+fn model_api_url(endpoint: &str, image: bool) -> Option<url::Url> {
+    let mut url = url::Url::parse(endpoint.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return None;
+    }
+    let path = url.path().trim_end_matches('/');
+    let resource_paths: &[&str] = if image {
+        &[
+            ImageDialect::OpenAiImages.endpoint_path(),
+            ImageDialect::DashScopeNative.endpoint_path(),
+            "/images",
+        ]
+    } else {
+        &["/chat/completions", "/responses", "/messages"]
+    };
+    let root = resource_paths
+        .iter()
+        .find_map(|resource| path.strip_suffix(resource))
+        .unwrap_or(path);
+
+    // Gemini's chat and image APIs use different resources on the same API.
+    let root = if url.host_str() == Some("generativelanguage.googleapis.com") {
+        let root = root.strip_suffix("/interactions").unwrap_or(root);
+        let root = crate::conversion::gemini_stored_base_url(root);
+        if !image && url.query() == Some("alt=sse") {
+            url.set_query(None);
+        }
+        root
+    } else {
+        root.to_owned()
+    };
+    url.set_path(&root);
+    url.set_fragment(None);
+    Some(url)
+}
+
 impl MediaConfig {
+    /// Whether an enabled image service uses this model name on the same API.
+    pub fn is_image_service_model(&self, model: &AIModelConfig) -> bool {
+        let name = model.model_name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let mut services = self
+            .image_services
+            .iter()
+            .filter(|service| {
+                service.enabled
+                    && !service.uses_retired_subscription()
+                    && service.model_name.trim() == name
+            })
+            .peekable();
+        if services.peek().is_none() {
+            return false;
+        }
+        let request_url = model
+            .request_url
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                crate::conversion::resolve_request_url(&model.base_url, &model.provider, name)
+            });
+        let Some(model_api) = model_api_url(&request_url, false) else {
+            return false;
+        };
+        services.any(|service| service.model_api_url().as_ref() == Some(&model_api))
+    }
+
+    pub fn disable_image_service_models(&self, ai: &mut AIConfig) {
+        for model in &mut ai.models {
+            if model.enabled && self.is_image_service_model(model) {
+                model.enabled = false;
+            }
+        }
+    }
+
+    pub fn into_api_settings(mut self) -> Self {
+        if self.image_services.iter().any(|service| {
+            service.uses_retired_subscription()
+                && Some(&service.id) == self.default_image_service.as_ref()
+        }) {
+            self.default_image_service = None;
+        }
+        self.image_services
+            .retain(|service| !service.uses_retired_subscription());
+        self
+    }
+
     pub fn enabled_image_service(&self, id: &str) -> Option<&ImageServiceConfig> {
         self.image_services
             .iter()
@@ -1015,11 +1391,15 @@ impl MediaConfig {
             .default_image_service
             .as_deref()
             .and_then(|id| self.enabled_image_service(id))
+            .filter(|service| !service.uses_retired_subscription())
         {
             return Some(service);
         }
 
-        let mut enabled = self.image_services.iter().filter(|service| service.enabled);
+        let mut enabled = self
+            .image_services
+            .iter()
+            .filter(|service| service.enabled && !service.uses_retired_subscription());
         let first = enabled.next()?;
         enabled.next().is_none().then_some(first)
     }
@@ -1287,7 +1667,7 @@ pub struct AIConfig {
     /// All configured models.
     pub models: Vec<AIModelConfig>,
 
-    /// Tool presentation used by sessions created after this setting changes.
+    /// Default tool presentation bound when an ordinary session accepts its first message.
     /// Existing sessions retain their persisted presentation mode.
     #[serde(default)]
     pub tool_presentation_mode: ToolPresentationMode,
@@ -1298,6 +1678,10 @@ pub struct AIConfig {
     /// Model selectors for product-owned AI tasks.
     #[serde(default, skip_serializing_if = "TaskModelsConfig::is_default")]
     pub task_models: TaskModelsConfig,
+
+    /// Opaque, host-owned defaults for new BTW sessions; unknown choices stay readable.
+    #[serde(default = "crate::btw::default_btw_config")]
+    pub btw: serde_json::Value,
 
     /// Default model configuration.
     #[serde(default)]
@@ -1337,6 +1721,10 @@ pub struct AIConfig {
     /// Runtime rate-limit snapshot for Review Team launches.
     #[serde(default = "default_review_team_rate_limit_status")]
     pub review_team_rate_limit_status: serde_json::Value,
+
+    /// Allow model-issued collaboration calls to override configured subagent models.
+    #[serde(default = "default_true")]
+    pub allow_subagent_model_override: bool,
 
     /// Maximum number of subagents that may execute concurrently.
     #[serde(default = "default_subagent_max_concurrency")]
@@ -1472,6 +1860,8 @@ impl Default for WebSearchConfig {
 pub struct WebSearchProviderConfigs {
     pub exa_search_api: WebSearchCredentialProviderConfig,
     pub tavily: WebSearchCredentialProviderConfig,
+    pub parallel: WebSearchCredentialProviderConfig,
+    pub octen: WebSearchCredentialProviderConfig,
     pub deepseek: WebSearchCredentialProviderConfig,
     pub keenable: WebSearchCredentialProviderConfig,
     pub openbitfun_search_http: OpenBitFunSearchHttpConfig,
@@ -1488,6 +1878,14 @@ impl Default for WebSearchProviderConfigs {
             },
             tavily: WebSearchCredentialProviderConfig {
                 credential_id: default_tavily_credential_id(),
+                unknown: serde_json::Map::new(),
+            },
+            parallel: WebSearchCredentialProviderConfig {
+                credential_id: "parallel-search-api".to_string(),
+                unknown: serde_json::Map::new(),
+            },
+            octen: WebSearchCredentialProviderConfig {
+                credential_id: "octen-search-api".to_string(),
                 unknown: serde_json::Map::new(),
             },
             deepseek: WebSearchCredentialProviderConfig {
@@ -1588,6 +1986,32 @@ pub enum MemoryExternalContextPolicy {
     SkipSession,
 }
 
+/// The device switches for the account's cloud agent (config path
+/// `superagent`). Both are on by default; a user fences a machine off by
+/// turning `accept_dispatch` off, and keeps prompts for themself with
+/// `allow_auto_approval` off. The device enforces them on every cloud-agent
+/// call (`obp::server::scope::check_cloud_agent_call`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SuperagentConfig {
+    /// The cloud agent may dispatch work to this device.
+    #[serde(alias = "accept_dispatch")]
+    pub accept_dispatch: bool,
+    /// The cloud agent may submit jobs with automatic approval and answer
+    /// this device's prompts.
+    #[serde(alias = "allow_auto_approval")]
+    pub allow_auto_approval: bool,
+}
+
+impl Default for SuperagentConfig {
+    fn default() -> Self {
+        Self {
+            accept_dispatch: true,
+            allow_auto_approval: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MemoriesConfig {
@@ -1630,6 +2054,50 @@ pub struct MemoriesConfig {
 }
 
 impl AIConfig {
+    pub fn api_model_pools(&self) -> crate::model_pool::ModelPoolDocument {
+        let mut pools = self.model_pools.clone();
+        let retired: std::collections::HashSet<_> = self
+            .models
+            .iter()
+            .filter(|model| model.uses_retired_subscription())
+            .map(|model| model.id.as_str())
+            .collect();
+        if !retired.is_empty() {
+            for pool in &mut pools.pools {
+                if let Some(ids) = pool
+                    .get_mut("member_model_ids")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    ids.retain(|id| !id.as_str().is_some_and(|id| retired.contains(id)));
+                }
+            }
+        }
+        pools
+    }
+
+    /// Hide references to retired bindings in settings without changing stored routing decisions.
+    pub fn api_default_models(&self) -> DefaultModelsConfig {
+        let mut defaults = self.default_models.clone();
+        for slot in [
+            &mut defaults.primary,
+            &mut defaults.fast,
+            &mut defaults.economy,
+            &mut defaults.search,
+            &mut defaults.image_understanding,
+            &mut defaults.image_generation,
+            &mut defaults.speech_recognition,
+        ] {
+            if slot.as_ref().is_some_and(|id| {
+                self.models
+                    .iter()
+                    .any(|model| model.id == *id && model.uses_retired_subscription())
+            }) {
+                *slot = None;
+            }
+        }
+        defaults
+    }
+
     /// Resolves a canonical configured model ID.
     ///
     /// Returns the model id only when the matched model is `enabled`. This is the
@@ -1673,25 +2141,8 @@ impl AIConfig {
     /// the target model to be enabled — disabled models are treated as if they did
     /// not exist.
     pub fn resolve_model_selection(&self, model_ref: &str) -> Option<String> {
-        match model_ref {
-            "primary" => self
-                .default_models
-                .primary
-                .as_deref()
-                .and_then(|value| self.resolve_model_reference(value)),
-            "fast" => self
-                .default_models
-                .fast
-                .as_deref()
-                .and_then(|value| self.resolve_model_reference(value))
-                .or_else(|| {
-                    self.default_models
-                        .primary
-                        .as_deref()
-                        .and_then(|value| self.resolve_model_reference(value))
-                }),
-            _ => self.resolve_model_reference(model_ref),
-        }
+        self.default_models
+            .resolve_model_selection_with(model_ref, |id| self.resolve_model_reference(id))
     }
 }
 
@@ -1878,22 +2329,6 @@ pub type AgentSubagentOverrideConfig = HashMap<String, ParentSubagentOverrideCon
 pub const DEFAULT_MODEL_CONTEXT_WINDOW_TOKENS: u32 = 128_128;
 pub const MIN_MODEL_CONTEXT_WINDOW_TOKENS: u32 = 32_000;
 pub const MAX_CONFIGURED_OUTPUT_TOKENS_RATIO_PERCENT: u32 = 40;
-const AUTOMATIC_MAX_OUTPUT_TOKEN_TIERS: [u32; 5] = [8_000, 16_000, 24_000, 32_000, 64_000];
-const MAX_OUTPUT_64K_MIN_CONTEXT_WINDOW: u32 = 400_000;
-
-/// Chooses the largest supported output tier that does not exceed one quarter
-/// of the model context window. The 64k tier requires a context window of at
-/// least 400k.
-pub fn automatic_max_output_tokens(context_window: u32) -> u32 {
-    let quarter_context = context_window / 4;
-    AUTOMATIC_MAX_OUTPUT_TOKEN_TIERS
-        .iter()
-        .rev()
-        .copied()
-        .filter(|tier| *tier != 64_000 || context_window >= MAX_OUTPUT_64K_MIN_CONTEXT_WINDOW)
-        .find(|tier| *tier <= quarter_context)
-        .unwrap_or(quarter_context)
-}
 
 /// A configured output cap may use up to 40% of the model context window.
 pub fn is_valid_configured_max_output_tokens(context_window: u32, max_tokens: u32) -> bool {
@@ -2182,6 +2617,7 @@ impl Default for GlobalConfig {
             ai: AIConfig::default(),
             media: MediaConfig::default(),
             memories: MemoriesConfig::default(),
+            superagent: SuperagentConfig::default(),
             project: ProjectConfig::default(),
             tool_permissions: ToolPermissionConfig::default(),
             mcp_servers: None,
@@ -2237,6 +2673,7 @@ impl Default for AppConfig {
             hooks: AgentHooksConfig::default(),
             worktrees: WorktreeSettings::default(),
             external_session_discovery: HashMap::new(),
+            account_sync: AccountSyncConfig::default(),
         }
     }
 }
@@ -2269,6 +2706,7 @@ impl Default for AIExperienceConfig {
             enable_agent_companion: true,
             agent_companion_pet: default_agent_companion_pet(),
             enable_workspace_search: false,
+            workspace_search_budget_gib: std::num::NonZeroU32::new(2).unwrap(),
             voice_input: VoiceInputConfig::default(),
             quick_actions: default_quick_actions(),
             enable_git_commit_coauthor: true,
@@ -2322,6 +2760,7 @@ impl Default for TerminalConfig {
             cursor_blink: true,
             cursor_style: "block".to_string(),
             scrollback: 1000,
+            profiles: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -2359,6 +2798,7 @@ impl Default for AIConfig {
             models: vec![],
             tool_presentation_mode: ToolPresentationMode::default(),
             task_models: TaskModelsConfig::default(),
+            btw: crate::btw::default_btw_config(),
             default_models: DefaultModelsConfig::default(),
             model_routing: ModelRoutingConfig::default(),
             agent_model_defaults: AgentModelDefaultsConfig::default(),
@@ -2367,6 +2807,7 @@ impl Default for AIConfig {
             skill_settings: SkillSettingsConfig::default(),
             review_teams: default_review_team_configs(),
             review_team_rate_limit_status: default_review_team_rate_limit_status(),
+            allow_subagent_model_override: true,
             subagent_max_concurrency: default_subagent_max_concurrency(),
             swarm_max_concurrency: default_swarm_max_concurrency(),
             subagent_batch_execution_policy: default_subagent_batch_execution_policy(),
@@ -2499,6 +2940,28 @@ impl AIModelConfig {
             self.capabilities.contains(&capability)
         }
     }
+    pub fn uses_retired_subscription(&self) -> bool {
+        !matches!(self.auth, AuthConfig::ApiKey)
+            || openbitfun_core_types::ai::is_retired_subscription_format(&self.provider)
+            || self
+                .metadata
+                .as_ref()
+                .and_then(|metadata| {
+                    metadata.get(crate::protected_account_models::ACCOUNT_MODEL_GUARD_KEY)
+                })
+                .is_some_and(crate::protected_account_models::guarded_subscription)
+    }
+
+    /// Older configuration stays readable, including guarded account bindings.
+    pub fn validate_api_auth(&self) -> Result<(), String> {
+        if crate::protected_account_models::is_guarded_account_model(self) {
+            return Err("The saved model binding could not be restored. Check its configuration before using this model.".into());
+        }
+        if self.uses_retired_subscription() {
+            return Err(openbitfun_core_types::ai::UNSUPPORTED_MODEL_AUTH.into());
+        }
+        Ok(())
+    }
 
     pub fn supports_text_generation(&self) -> bool {
         self.supports_capability(ModelCapability::TextChat)
@@ -2565,6 +3028,108 @@ impl AIModelConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn account_sync_defaults_on_for_a_document_without_the_section() {
+        let mut legacy = serde_json::to_value(super::GlobalConfig::default()).unwrap();
+        let app = legacy["app"].as_object_mut().unwrap();
+        assert!(app.remove("account_sync").is_some());
+        // An older document has no content width or sidebar pins either.
+        assert!(legacy["appearance"].get("content_width").is_none());
+        assert!(legacy["appearance"].get("sidebar_pinned_items").is_none());
+        legacy["appearance"] = serde_json::json!({ "selection": "openbitfun-dark" });
+        let read: super::GlobalConfig = serde_json::from_value(legacy).unwrap();
+        assert!(read.app.account_sync.enabled);
+        assert_eq!(read.appearance.content_width, None);
+        assert_eq!(read.appearance.sidebar_pinned_items, None);
+        assert_eq!(read.appearance.selection, "openbitfun-dark");
+
+        let mut saved = serde_json::to_value(&read).unwrap();
+        assert!(saved["appearance"].get("sidebar_pinned_items").is_none());
+        assert_eq!(
+            saved["app"]["account_sync"],
+            serde_json::json!({ "enabled": true })
+        );
+        saved["app"]["account_sync"] = serde_json::json!({ "enabled": false, "future": 1 });
+        saved["appearance"]["content_width"] = serde_json::json!(880);
+        saved["appearance"]["sidebar_pinned_items"] =
+            serde_json::json!(["builtin.task-board", "builtin.future-scene"]);
+        let read: super::GlobalConfig = serde_json::from_value(saved).unwrap();
+        assert!(!read.app.account_sync.enabled);
+        assert_eq!(read.appearance.content_width, Some(880));
+        assert_eq!(
+            read.appearance.sidebar_pinned_items,
+            Some(vec![
+                "builtin.task-board".to_string(),
+                "builtin.future-scene".to_string(),
+            ])
+        );
+
+        // An explicit empty list round-trips as `Some([])` rather than unset `None`.
+        let mut empty_pins = serde_json::to_value(&read).unwrap();
+        empty_pins["appearance"]["sidebar_pinned_items"] = serde_json::json!([]);
+        let read_empty: super::GlobalConfig = serde_json::from_value(empty_pins).unwrap();
+        assert_eq!(read_empty.appearance.sidebar_pinned_items, Some(vec![]));
+        let saved_empty = serde_json::to_value(&read_empty).unwrap();
+        assert_eq!(
+            saved_empty["appearance"]["sidebar_pinned_items"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn superagent_switches_default_on_and_a_legacy_document_round_trips() {
+        let defaults = super::SuperagentConfig::default();
+        assert!(defaults.accept_dispatch && defaults.allow_auto_approval);
+
+        // A document written before the section existed.
+        let mut legacy = serde_json::to_value(super::GlobalConfig::default()).unwrap();
+        assert!(legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("superagent")
+            .is_some());
+        let read: super::GlobalConfig = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(read.superagent, defaults);
+        let saved = serde_json::to_value(&read).unwrap();
+        assert_eq!(
+            saved["superagent"],
+            serde_json::json!({"acceptDispatch": true, "allowAutoApproval": true}),
+            "always written, so the dot-path getter finds it"
+        );
+
+        // A user's choice survives a save; a partial section keeps the other
+        // default; the snake_case spelling reads too; fields a newer build
+        // adds are ignored.
+        for (section, accept, auto) in [
+            (
+                serde_json::json!({"acceptDispatch": false, "allowAutoApproval": false}),
+                false,
+                false,
+            ),
+            (serde_json::json!({"allowAutoApproval": false}), true, false),
+            (serde_json::json!({"accept_dispatch": false}), false, true),
+            (
+                serde_json::json!({"acceptDispatch": false, "futureSwitch": 3}),
+                false,
+                true,
+            ),
+            (serde_json::json!({}), true, true),
+        ] {
+            let mut document = legacy.clone();
+            document["superagent"] = section.clone();
+            let read: super::GlobalConfig = serde_json::from_value(document).unwrap();
+            assert_eq!(read.superagent.accept_dispatch, accept, "{section}");
+            assert_eq!(read.superagent.allow_auto_approval, auto, "{section}");
+            let again: super::GlobalConfig =
+                serde_json::from_value(serde_json::to_value(&read).unwrap()).unwrap();
+            assert_eq!(again.superagent, read.superagent, "{section}");
+        }
+        // A wrongly typed write is refused rather than silently flipped.
+        let mut document = legacy;
+        document["superagent"] = serde_json::json!({"acceptDispatch": "no"});
+        assert!(serde_json::from_value::<super::GlobalConfig>(document).is_err());
+    }
+
     #[test]
     fn decision_model_name_defaults_under_ai_configuration() {
         let config: super::AIConfig = serde_json::from_value(serde_json::json!({
@@ -3406,13 +3971,75 @@ mod tests {
             .expect("default companion pet should be present");
         assert_eq!(pet.id, "bitblob");
         assert_eq!(pet.display_name, "BitBlob");
-        assert_eq!(pet.package_path, "/agent-companion-pets/bitblob");
-        assert_eq!(
-            pet.spritesheet_path,
-            "/agent-companion-pets/bitblob/spritesheet.webp"
-        );
+        assert_eq!(pet.source, "builtin");
+        assert_eq!(pet.package_path, "builtin:bitblob");
+        assert_eq!(pet.spritesheet_path, "builtin:bitblob/spritesheet.webp");
         assert_eq!(pet.spritesheet_mime_type, "image/webp");
         assert_eq!(pet.sprite_version_number, Some(2));
+    }
+
+    #[test]
+    fn legacy_web_pet_selections_migrate_to_built_in_paths_and_round_trip() {
+        use super::{
+            default_agent_companion_pet, migrate_agent_companion_pet_selection,
+            AgentCompanionPetSelection,
+        };
+        // The 1.x default, exactly as 1.x wrote it.
+        let legacy = serde_json::json!({
+            "enable_agent_companion": true,
+            "agent_companion_pet": {
+                "id": "bitblob",
+                "displayName": "BitBlob",
+                "description": "Rounded lavender companion with a soft antenna and curious eyes.",
+                "source": "preset",
+                "packagePath": "/agent-companion-pets/bitblob",
+                "spritesheetPath": "/agent-companion-pets/bitblob/spritesheet.webp",
+                "spritesheetMimeType": "image/webp",
+                "spriteVersionNumber": 2
+            }
+        });
+        let config: AIExperienceConfig = serde_json::from_value(legacy).unwrap();
+        assert!(config.enable_agent_companion);
+        let pet = config.agent_companion_pet.clone().unwrap();
+        assert_eq!(pet, default_agent_companion_pet().unwrap());
+
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            saved["agent_companion_pet"]["spritesheetPath"],
+            "builtin:bitblob/spritesheet.webp"
+        );
+        let again: AIExperienceConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(again.agent_companion_pet, Some(pet));
+
+        // A legacy path with a broken id falls back to BitBlob, never to off.
+        let broken = migrate_agent_companion_pet_selection(AgentCompanionPetSelection {
+            id: "x".to_string(),
+            display_name: "X".to_string(),
+            description: None,
+            source: "preset".to_string(),
+            package_path: "/agent-companion-pets/../etc".to_string(),
+            spritesheet_path: "/agent-companion-pets/../etc/passwd".to_string(),
+            spritesheet_mime_type: "image/webp".to_string(),
+            sprite_version_number: None,
+        });
+        assert_eq!(broken.id, "bitblob");
+        assert_eq!(broken.spritesheet_path, "builtin:bitblob/spritesheet.webp");
+
+        // An imported pet keeps its own paths.
+        let imported = AgentCompanionPetSelection {
+            id: "cat".to_string(),
+            display_name: "Cat".to_string(),
+            description: None,
+            source: "user".to_string(),
+            package_path: "/Users/me/agent-companions/cat".to_string(),
+            spritesheet_path: "/Users/me/agent-companions/cat/sheet.png".to_string(),
+            spritesheet_mime_type: "image/png".to_string(),
+            sprite_version_number: Some(1),
+        };
+        assert_eq!(
+            migrate_agent_companion_pet_selection(imported.clone()),
+            imported
+        );
     }
 
     #[test]
@@ -3439,13 +4066,14 @@ mod tests {
             .expect("selected companion pet should be retained");
         assert_eq!(pet.id, "boxcat");
         assert_eq!(pet.display_name, "Boxcat");
-        assert_eq!(pet.package_path, "/agent-companion-pets/boxcat");
+        // The 1.x web path reads as the same built-in pet.
+        assert_eq!(pet.package_path, "builtin:boxcat");
 
         let serialized = serde_json::to_value(&config).expect("config should serialize");
         assert_eq!(serialized["agent_companion_pet"]["displayName"], "Boxcat");
         assert_eq!(
             serialized["agent_companion_pet"]["spritesheetPath"],
-            "/agent-companion-pets/boxcat/spritesheet.webp"
+            "builtin:boxcat/spritesheet.webp"
         );
     }
 
@@ -3635,6 +4263,57 @@ mod tests {
     }
 
     #[test]
+    fn app_flow_chat_last_model_selection_is_upgrade_tolerant() {
+        let legacy: GlobalConfig =
+            serde_json::from_value(current_global_config_with(serde_json::json!({
+                "app": {
+                    "flow_chat": {}
+                }
+            })))
+            .expect("legacy config without last_model_selection should deserialize");
+        assert_eq!(legacy.app.flow_chat.last_model_selection, None);
+        let serialized_legacy = serde_json::to_value(&legacy).expect("serialize legacy");
+        assert!(serialized_legacy["app"]["flow_chat"]
+            .get("last_model_selection")
+            .is_none());
+
+        let populated: GlobalConfig =
+            serde_json::from_value(current_global_config_with(serde_json::json!({
+                "app": {
+                    "flow_chat": {
+                        "last_model_selection": {
+                            "model_id": "fleet:peer-a/claude-sonnet",
+                            "reasoning_preset": "high",
+                            "context_window_override": 300000
+                        }
+                    }
+                }
+            })))
+            .expect("config with last_model_selection should deserialize");
+        let saved = populated
+            .app
+            .flow_chat
+            .last_model_selection
+            .as_ref()
+            .expect("last_model_selection should be present");
+        assert_eq!(
+            saved.model_id.as_deref(),
+            Some("fleet:peer-a/claude-sonnet")
+        );
+        assert_eq!(saved.model_pool_id, None);
+        assert_eq!(saved.reasoning_preset.as_deref(), Some("high"));
+        assert_eq!(saved.context_window_override, Some(300_000));
+
+        let round_trip: GlobalConfig =
+            serde_json::from_value(serde_json::to_value(&populated).expect("serialize"))
+                .expect("round-trip deserialize");
+        assert_eq!(
+            round_trip.app.flow_chat.last_model_selection,
+            populated.app.flow_chat.last_model_selection
+        );
+    }
+
+    #[test]
     fn app_flow_chat_permission_mode_control_defaults_to_visible_without_persisting_default() {
         let default_config: GlobalConfig =
             serde_json::from_value(current_global_config_with(serde_json::json!({
@@ -3672,16 +4351,34 @@ mod tests {
 
     #[test]
     fn ai_tool_presentation_defaults_to_native_and_round_trips_ptc() {
-        let legacy: super::AIConfig = serde_json::from_value(serde_json::json!({
+        let default_cfg: super::AIConfig = serde_json::from_value(serde_json::json!({
             "models": []
         }))
         .expect("AI config without tool presentation should deserialize");
         assert_eq!(
-            legacy.tool_presentation_mode,
+            default_cfg.tool_presentation_mode,
             openbitfun_core_types::ToolPresentationMode::Native
         );
         assert_eq!(
-            serde_json::to_value(&legacy).unwrap()["tool_presentation_mode"],
+            serde_json::to_value(&default_cfg).unwrap()["tool_presentation_mode"],
+            "native"
+        );
+        assert_eq!(
+            super::AIConfig::default().tool_presentation_mode,
+            openbitfun_core_types::ToolPresentationMode::Native
+        );
+
+        let native: super::AIConfig = serde_json::from_value(serde_json::json!({
+            "models": [],
+            "tool_presentation_mode": "native"
+        }))
+        .expect("Native AI config should deserialize");
+        assert_eq!(
+            native.tool_presentation_mode,
+            openbitfun_core_types::ToolPresentationMode::Native
+        );
+        assert_eq!(
+            serde_json::to_value(&native).unwrap()["tool_presentation_mode"],
             "native"
         );
 
@@ -3731,6 +4428,37 @@ mod tests {
     }
 
     #[test]
+    fn app_flow_chat_turn_footer_defaults_and_round_trips() {
+        use super::{AppFlowChatConfig, GlobalConfig};
+        use serde_json::json;
+
+        let legacy = json!({ "auto_show_selection_toolbar": false });
+        let config: AppFlowChatConfig = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&config).unwrap(), legacy);
+        let mut global = GlobalConfig::default();
+        global.app.flow_chat = config;
+        let defaults = json!({
+            "model": true, "duration": true, "token_usage": true,
+            "ttft": false, "output_rate": false
+        });
+        assert_eq!(
+            global.settings_value().unwrap()["app"]["flow_chat"]["turn_footer"],
+            defaults
+        );
+
+        let partial: AppFlowChatConfig = serde_json::from_value(json!({
+            "turn_footer": { "token_usage": false, "output_rate": true }
+        }))
+        .unwrap();
+        assert!(partial.turn_footer.model && partial.turn_footer.duration);
+        assert!(!partial.turn_footer.token_usage && !partial.turn_footer.ttft);
+        assert!(partial.turn_footer.output_rate);
+        let saved = serde_json::to_value(&partial).unwrap();
+        let restored: AppFlowChatConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.turn_footer, partial.turn_footer);
+    }
+
+    #[test]
     fn app_flow_chat_selection_toolbar_defaults_and_round_trips() {
         // Old payloads retain automatic display and remain readable after saving.
         let legacy = serde_json::json!({ "default_mode_id": "Standard" });
@@ -3772,39 +4500,88 @@ mod tests {
 
         assert_eq!(
             AppFlowChatConfig::default().send_during_turn,
-            ChatInputSendDuringTurn::Immediate
+            ChatInputSendDuringTurn::Queue
         );
         let legacy = serde_json::json!({
             "default_mode_id": "Standard",
             "auto_show_selection_toolbar": false
         });
         let config: AppFlowChatConfig = serde_json::from_value(legacy.clone()).unwrap();
-        assert_eq!(config.send_during_turn, ChatInputSendDuringTurn::Immediate);
+        assert_eq!(config.send_during_turn, ChatInputSendDuringTurn::Queue);
         let written = serde_json::to_value(config).unwrap();
         assert_eq!(written, legacy);
+        let reloaded: AppFlowChatConfig = serde_json::from_value(written).unwrap();
+        assert_eq!(reloaded.send_during_turn, ChatInputSendDuringTurn::Queue);
+
+        let immediate = serde_json::json!({
+            "send_during_turn": "immediate",
+            "auto_show_selection_toolbar": true
+        });
+        let config: AppFlowChatConfig = serde_json::from_value(immediate.clone()).unwrap();
+        assert_eq!(config.send_during_turn, ChatInputSendDuringTurn::Immediate);
+        let written = serde_json::to_value(config).unwrap();
+        assert_eq!(written, immediate);
         let reloaded: AppFlowChatConfig = serde_json::from_value(written).unwrap();
         assert_eq!(
             reloaded.send_during_turn,
             ChatInputSendDuringTurn::Immediate
         );
 
-        let queued = serde_json::json!({
-            "send_during_turn": "queue",
-            "auto_show_selection_toolbar": true
-        });
-        let config: AppFlowChatConfig = serde_json::from_value(queued.clone()).unwrap();
-        assert_eq!(config.send_during_turn, ChatInputSendDuringTurn::Queue);
-        let written = serde_json::to_value(config).unwrap();
-        assert_eq!(written, queued);
-        let reloaded: AppFlowChatConfig = serde_json::from_value(written).unwrap();
-        assert_eq!(reloaded.send_during_turn, ChatInputSendDuringTurn::Queue);
-
-        for value in ["immediate", "future_policy"] {
+        for value in ["queue", "future_policy"] {
             let config: AppFlowChatConfig = serde_json::from_value(serde_json::json!({
                 "send_during_turn": value
             }))
             .unwrap();
-            assert_eq!(config.send_during_turn, ChatInputSendDuringTurn::Immediate);
+            assert_eq!(config.send_during_turn, ChatInputSendDuringTurn::Queue);
+        }
+    }
+
+    #[test]
+    fn app_flow_chat_file_link_open_behavior_defaults_and_round_trips() {
+        use super::{AppFlowChatConfig, SessionFileLinkOpenBehavior};
+
+        assert_eq!(
+            AppFlowChatConfig::default().file_link_open_behavior,
+            SessionFileLinkOpenBehavior::Auto
+        );
+
+        // Legacy configs missing `file_link_open_behavior` default to `auto` and keep wire shape.
+        let legacy = serde_json::json!({
+            "default_mode_id": "Standard",
+            "auto_show_selection_toolbar": false
+        });
+        let config: AppFlowChatConfig = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(
+            config.file_link_open_behavior,
+            SessionFileLinkOpenBehavior::Auto
+        );
+        let written = serde_json::to_value(config).unwrap();
+        assert_eq!(written, legacy);
+
+        for (wire, expected) in [
+            ("inline_preview", SessionFileLinkOpenBehavior::InlinePreview),
+            ("external_app", SessionFileLinkOpenBehavior::ExternalApp),
+        ] {
+            let payload = serde_json::json!({
+                "file_link_open_behavior": wire,
+                "auto_show_selection_toolbar": true
+            });
+            let parsed: AppFlowChatConfig = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(parsed.file_link_open_behavior, expected);
+            let serialized = serde_json::to_value(parsed).unwrap();
+            assert_eq!(serialized, payload);
+        }
+
+        // Unknown / future enum values deserialize tolerantly to `auto`.
+        for value in ["auto", "future_open_mode"] {
+            let parsed: AppFlowChatConfig = serde_json::from_value(serde_json::json!({
+                "file_link_open_behavior": value
+            }))
+            .unwrap();
+            assert_eq!(
+                parsed.file_link_open_behavior,
+                SessionFileLinkOpenBehavior::Auto
+            );
         }
     }
 
@@ -4683,6 +5460,11 @@ mod tests {
             config.providers.deepseek.credential_id,
             "deepseek-search-api"
         );
+        assert_eq!(
+            config.providers.parallel.credential_id,
+            "parallel-search-api"
+        );
+        assert_eq!(config.providers.octen.credential_id, "octen-search-api");
         let round_trip = serde_json::to_value(&config).unwrap();
         assert_eq!(round_trip["provider"], legacy["provider"]);
         assert_eq!(
@@ -5019,6 +5801,94 @@ mod media_config_tests {
     }
 
     #[test]
+    fn siliconflow_params_round_trip_and_legacy_services_keep_their_shape() {
+        let mut service = service("siliconflow", true);
+        service.dialect = ImageDialect::OpenAiImages;
+        service.base_url = "https://api.siliconflow.cn/v1".to_string();
+        service.model_name = "OpenMOSS-Team/MOSS-Image".to_string();
+        let legacy = serde_json::to_value(&service).unwrap();
+        assert!(legacy["params"].get("num_inference_steps").is_none());
+        assert!(legacy["params"].get("guidance_scale").is_none());
+        assert_eq!(
+            serde_json::from_value::<ImageServiceConfig>(legacy).unwrap(),
+            service
+        );
+
+        service.params.num_inference_steps = Some(20);
+        service.params.guidance_scale = Some(7.5);
+        let saved = serde_json::to_value(&service).unwrap();
+        assert_eq!(saved["params"]["num_inference_steps"], 20);
+        assert_eq!(saved["params"]["guidance_scale"], 7.5);
+        assert_eq!(
+            serde_json::from_value::<ImageServiceConfig>(saved).unwrap(),
+            service
+        );
+    }
+
+    #[test]
+    fn saved_gemini_service_only_blocks_the_same_active_api_model() {
+        let saved = serde_json::json!({
+            "image_services": [{
+                "id": "gemini-image",
+                "provider": {"id": "gemini"},
+                "model_name": "gemini-nano-banana-2.1",
+                "enabled": true
+            }]
+        });
+        let media: MediaConfig = serde_json::from_value(saved.clone()).unwrap();
+        let mut model = AIModelConfig {
+            provider: "gemini".into(),
+            model_name: "gemini-nano-banana-2.1".into(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+            ..Default::default()
+        };
+        assert!(media.is_image_service_model(&model));
+        let round_trip = serde_json::to_value(&media).unwrap();
+        let reloaded: MediaConfig = serde_json::from_value(round_trip).unwrap();
+        assert!(reloaded.is_image_service_model(&model));
+
+        model.request_url =
+            Some("https://different.test/v1beta/models/fixture:streamGenerateContent".into());
+        assert!(!media.is_image_service_model(&model));
+        model.request_url = None;
+
+        let mut disabled = saved.clone();
+        disabled["image_services"][0]["enabled"] = false.into();
+        let disabled: MediaConfig = serde_json::from_value(disabled).unwrap();
+        assert!(!disabled.is_image_service_model(&model));
+
+        let mut retired = saved;
+        retired["image_services"][0]["dialect"] = "chatgpt_codex".into();
+        let retired: MediaConfig = serde_json::from_value(retired).unwrap();
+        assert!(!retired.is_image_service_model(&model));
+        assert_eq!(retired.image_services.len(), 1);
+        assert!(retired.into_api_settings().image_services.is_empty());
+    }
+
+    #[test]
+    fn named_image_provider_round_trips_without_setting_the_legacy_endpoint() {
+        let config = serde_json::json!({
+            "image_services": [{
+                "id": "named-image",
+                "enabled": true,
+                "provider": { "id": "azure", "endpoint": "https://example.test" },
+                "model_name": "deployment",
+                "api_key": "fixture-key"
+            }],
+            "default_image_service": "named-image"
+        });
+        let media: MediaConfig = serde_json::from_value(config).unwrap();
+        let image = media.effective_image_service().unwrap();
+        assert_eq!(image.provider.as_ref().unwrap().id, "azure");
+        assert!(image.base_url.is_empty());
+        assert!(image.request_url.is_none());
+        assert_eq!(
+            serde_json::from_value::<MediaConfig>(serde_json::to_value(&media).unwrap()).unwrap(),
+            media
+        );
+    }
+
+    #[test]
     fn dialect_wire_names_are_stable() {
         for (dialect, wire) in [
             (ImageDialect::OpenAiImages, "openai_images"),
@@ -5065,5 +5935,41 @@ mod media_config_tests {
         };
 
         assert!(media.effective_image_service().is_none());
+    }
+}
+
+#[cfg(test)]
+mod subagent_model_override_tests {
+    use super::AIConfig;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_ai_payload_defaults_to_allowed_and_round_trips() {
+        let legacy = json!({"subagent_max_concurrency": 3, "max_rounds": 12});
+        let config: AIConfig = serde_json::from_value(legacy).unwrap();
+        assert!(config.allow_subagent_model_override);
+        assert!(AIConfig::default().allow_subagent_model_override);
+        let restored: AIConfig =
+            serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+        assert!(restored.allow_subagent_model_override);
+        assert_eq!(restored.subagent_max_concurrency, 3);
+        assert_eq!(restored.max_rounds, 12);
+    }
+
+    #[test]
+    fn explicit_opt_out_survives_serialization() {
+        let config: AIConfig = serde_json::from_value(json!({
+            "allow_subagent_model_override": false,
+            "agent_model_defaults": {"subagents": {"default": {"kind": "fixed", "model_id": "fast"}}}
+        })).unwrap();
+        assert!(!config.allow_subagent_model_override);
+        let encoded = serde_json::to_value(&config).unwrap();
+        assert_eq!(encoded["allow_subagent_model_override"], false);
+        let restored: AIConfig = serde_json::from_value(encoded).unwrap();
+        assert!(!restored.allow_subagent_model_override);
+        assert_eq!(
+            serde_json::to_value(restored.agent_model_defaults).unwrap(),
+            serde_json::to_value(config.agent_model_defaults).unwrap()
+        );
     }
 }

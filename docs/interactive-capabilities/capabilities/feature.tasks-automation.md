@@ -3,45 +3,70 @@
 id: feature.tasks-automation
 kind: feature
 category: automation
-title_zh: "任务板与定时任务"
-title_en: "Task board & scheduled jobs"
+title_zh: "定时任务"
+title_en: "Routines"
 ---
 
-# 任务板与定时任务 / Task board & scheduled jobs
+# 定时任务 / Routines
 
 > 功能 / Feature
 
-集中查看待办事项，并让任务在指定时间或目标主机上持续运行。
+为工作区安排单次、固定间隔或 Cron 任务。查看未来 24 小时的安排，或在日历上选择一天查看当天的执行计划。
 
-Track work in one task board and let scheduled jobs run at a chosen time or host.
+Schedule one-time, interval, or Cron jobs for a workspace. Check the next 24 hours or pick a day on the calendar to see its scheduled runs.
+
+## 适用场景 / When to use it
+
+- 每个工作日早上 9:00 自动检查仓库最新提交、昨晚 CI 结果与未合并 PR，汇总成早报放进项目会话
+  - Every weekday at 9:00 AM, summarize overnight commits, CI status, and open PRs into a morning briefing session
+- 每隔 1 小时运行一次健康巡检脚本，一旦发现接口报错立刻分析日志并定位问题代码
+  - Run a health check every 2 hours on a connected workspace and investigate logs automatically if a check fails
+- 正在写代码怕忘事，随口跟 AI 说“45 分钟后在当前会话提醒我切分支发版”，到点自动唤醒执行
+  - Ask in chat: "In 45 minutes, remind me in this session to tag the release and verify changelog entries"
 
 ## 完整功能清单 / Everything included
 
-- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 按待处理、日历和已停用视图浏览任务
-  - Browse tasks in Pending, Calendar, and Inactive views
-- **由专用智能体工具控制 / Delegated Agent tool** · `Cron` · 创建、编辑、启用、停用和删除定时任务
-  - Create, edit, enable, disable, and delete scheduled jobs
-- **由专用智能体工具控制 / Delegated Agent tool** · `GetTime` / `Cron` · 设置一次性、每日、每周或自定义 Cron 时间表
-  - Choose one-time, daily, weekly, or custom cron schedules
-- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 在日历中预览任务的下一次与后续运行时间
-  - Preview the next and future job occurrences on a calendar
-- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 为任务选择智能体、模型、工作模式和工作区
-  - Choose the agent, model, work mode, and workspace for a job
-- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 把任务安排在当前主机或已连接的远程目标上运行
-  - Schedule jobs to run on the current host or a connected remote target
-- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 查看任务列表并等待桌面 Host 就绪后可靠执行
-  - List jobs and wait for desktop-host readiness before reliable execution
+- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 按状态筛选定时任务并查看接下来的安排
+  - Filter routines by status and check upcoming runs
+  - 说明：在同一份列表中查看全部、已启用或已暂停的任务。日历默认列出未来 24 小时内即将执行的任务。
+  - Why & how: Switch between all, enabled, and paused routines in one list. The agenda starts with tasks due in the next 24 hours.
+- **由专用智能体工具控制 / Delegated Agent tool** · `Cron` · 创建、编辑、暂停/启用、删除或立即运行定时任务
+  - Create, edit, pause/enable, delete, or immediately trigger scheduled jobs
+  - 说明：无论是点开编辑器细调参数，还是在对话里让 AI 帮你新增、改时间或先手动试跑一次，都能顺畅完成。
+  - Why & how: Manage schedules in the routine editor or ask the agent in chat to add, update, pause, remove, or test-run a job.
+- **由专用智能体工具控制 / Delegated Agent tool** · `Cron` · 设置单次、固定间隔或自定义 Cron 时间表
+  - Choose one-time, interval, or custom Cron schedule types
+  - 说明：既支持“今天 17:30 跑一次”和“每 2 小时跑一次”，也支持标准 Cron 表达式与时区感知，AI 创建前会先核对当前准确时间。5 段表达式的星期字段按标准 Unix 规则：0 和 7 是周日，1-5 是周一到周五（升级说明：旧版本把 1-5 当成周日到周四执行，升级后改为周一到周五；曾用 2-6 凑工作日的任务请改回 1-5）。
+  - Why & how: Supports exact one-off timestamps, simple intervals (every N minutes/hours/days), and full timezone-aware Cron expressions verified against live system time. In 5-field expressions the day of week follows standard Unix cron: 0 and 7 are Sunday, 1-5 is Monday to Friday (upgrade note: earlier versions ran 1-5 on Sunday to Thursday; after upgrading it runs Monday to Friday, so jobs that used 2-6 to get weekdays should go back to 1-5).
+- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 在月度日历上点选日期，直观预览下一次与未来排期分布
+  - Click any date on the calendar to preview next and future run occurrences
+  - 说明：选择日期查看当天的执行时间。高频任务的日历标记可能不全，未标记的日期也可以点开查看。点击「返回近期」可查看未来 24 小时的安排。
+  - Why & how: Select a date to see its run times. For frequent routines, some dates with runs may have no marker. Select Upcoming to return to the next 24 hours.
+- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 为任务指定工作区、智能体模式和目标会话
+  - Choose the workspace, agent mode, and session for a routine
+  - 说明：你可以让例行巡检每次新建干净的会话，也可以让提醒和跟进消息直接追加到你正在聊的那条会话里。
+  - Why & how: Run recurring checks in fresh sessions each time, or route reminders and follow-ups straight into an existing conversation thread.
+- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 支持为本机工作区或已连接的远程环境安排定时执行
+  - Schedule automated work for local projects or connected remote environments
+  - 说明：任务严格绑定创建时选定的工作区环境，远端环境不可达时明确记录状态，绝不错误落到本机目录执行。
+  - Why & how: Each job stays bound to its owning local or remote workspace context and reports unavailability explicitly rather than running in the wrong folder.
+- **智能体可定位入口，需交互完成 / Agent opens; interaction required** · 应用启动就绪后再可靠恢复调度，确保任务环境完整可用
+  - Wait for host runtime readiness on startup before firing due schedules
+  - 说明：桌面端或守护进程启动时会先等核心服务与配置加载完毕再拉起调度器，避免刚开机时环境未就绪导致误报失败。
+  - Why & how: On startup, OpenBitFun waits until core runtime services are initialized before resuming the scheduler so early runs don’t fail half-booted.
 
 ## 怎么用 / How to use it
 
-1. 打开任务板
-   Open the Task Board
-2. 选择待办或定时任务
-   Choose todos or scheduled jobs
-3. 创建任务并确认运行目标与时间
-   Create the job and confirm its target and timing
+1. 打开目标工作区，在侧栏或手机底部选择「定时任务」。也可以按 ⌘K / Ctrl+K 搜索「定时任务」
+   Open the target workspace and select Routines in the sidebar or phone tab bar. You can also press ⌘K / Ctrl+K and search for Routines
+2. 选择「新建定时任务」或加号，填写任务名称和指令，选择智能体模式以及使用已有会话还是新建会话
+   Select New routine or the plus icon, enter a name and prompt, and choose the agent mode and session target
+3. 选择单次、固定间隔或 Cron 执行计划，保存并启用任务
+   Choose a one-time, interval, or Cron schedule, then save and enable the routine
+4. 在日历上选择日期查看当天的安排，或在任务列表中编辑、暂停和恢复任务
+   Select a date on the calendar to see planned runs, or edit, pause, and resume routines in the list
 
-入口 / Entry: OpenBitFun 功能入口
+入口 / Entry: 侧栏或手机底部「定时任务」，也可按 ⌘K / Ctrl+K 搜索「定时任务」 / Select Routines in the sidebar or phone tab bar, or press ⌘K / Ctrl+K and search for Routines (`⌘K / Ctrl+K`)
 
 ## 智能体可替你做什么 / What an agent can do for you
 
@@ -57,10 +82,23 @@ Track work in one task board and let scheduled jobs run at a chosen time or host
 
 ## 可以直接对智能体说 / Try saying
 
-- “打开任务板”
-  - “Open the task board”
-- “带我去看定时任务”
-  - “Take me to scheduled jobs”
+- “每天早上 9 点帮我检查这个仓库的失败测试并生成汇总报告”
+  - “Every morning at 9 AM, check failing tests in this repo and write a short summary”
+- “每 30 分钟巡检一次开发服接口状态，有问题就在当前会话告诉我”
+  - “Check the staging API health every 30 minutes and post in this session if anything breaks”
+- “列出我目前所有的定时任务，把周报那个任务先暂停”
+  - “List all my scheduled jobs and pause the weekly report job for now”
+
+## 实用贴士 / Good to know
+
+- 保持执行宿主在线：定时任务由所属主机（打开中的桌面端，或在后台运行 `openbitfun daemon` 的 CLI）按时触发；电脑关机期间不会隔空运行，重新启动后会恢复后续计划。
+  - Keep the host running: schedules fire on the owning machine (an open Desktop app or `openbitfun daemon` on CLI); if the machine was asleep, scheduling resumes cleanly once it starts again.
+- 单次失败不盲目死循环重试：某次定时触发若因模型网络或环境报错失败，会如实记录状态并等待下一次计划时间，不会无限刷爆你的 Token。
+  - No runaway retry storms: if a scheduled occurrence fails, OpenBitFun records the failure cleanly rather than endlessly retrying and burning tokens.
+- 助理也有专属日程：在「个人助理」详情页和「项目资源」页，都可以只看归属于该助理或该项目的定时任务。
+  - Scoped views everywhere: both Personal Assistant pages and Project Resources show filtered views of just the jobs owned by that assistant or project.
+
+关联条目 / Related: `feature.personal-assistants`, `feature.projects`, `setting.tools.automation`
 
 智能体会先查找相关功能或设置，确认目标后再替你打开、执行或修改。完整能力目录不会预先塞进对话上下文。
 

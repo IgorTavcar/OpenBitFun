@@ -19,18 +19,6 @@ pub(crate) enum FileLockError {
 }
 
 impl FileLock {
-    #[cfg(feature = "local-storage")]
-    pub(crate) fn acquire(path: &Path, mode: FileLockMode) -> Result<Self, FileLockError> {
-        let file = open_lock_file(path)?;
-        match mode {
-            #[cfg(feature = "runtime-ownership")]
-            FileLockMode::Shared => FileExt::lock_shared(&file),
-            FileLockMode::Exclusive => FileExt::lock_exclusive(&file),
-        }
-        .map_err(FileLockError::Unavailable)?;
-        Ok(Self { file })
-    }
-
     pub(crate) fn try_acquire(path: &Path, mode: FileLockMode) -> Result<Self, FileLockError> {
         let file = open_lock_file(path)?;
         match mode {
@@ -49,6 +37,7 @@ impl FileLock {
 /// A contended `flock` reports `EAGAIN`/`EWOULDBLOCK`, which `std` already
 /// surfaces as [`std::io::ErrorKind::WouldBlock`] on every supported platform,
 /// so this stays free of platform crates.
+#[cfg(not(feature = "local-storage"))]
 pub(crate) fn is_lock_contention(error: &std::io::Error) -> bool {
     if error.kind() == std::io::ErrorKind::WouldBlock {
         return true;

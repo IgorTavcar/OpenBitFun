@@ -27,17 +27,15 @@ Dark Neon。深色背景加霓虹强调，提供两种方言：故障艺术（�
 - 标题用粗体无衬线（font-weight: 900; font-size: 32-48px; letter-spacing: 0.05em），可带霓虹光晕。
 - 正文小字号（14-16px）严格对齐；编号、图注、坐标标签用等宽字体（monospace）增加科技感。
 
-## 推荐版式（960×540pt）
-- 故障标题：大标题带颜色分离（多层 text-shadow）。
-- 霓虹数据：巨大数字 + 霓虹色 + 扫描线背景。
+## 推荐版式（1280×720px）
+- 高对比标题：大标题配青/品红纯色底条或偏移色块层（不依赖 `text-shadow`）。
+- 霓虹数据：巨大数字 + 霓虹色边框卡片。
 - 技术制图：线框图居中（多层 div 边框嵌套），周围细线标注模块。
 - 几何流程：点线/虚线（border-style: dashed）连接霓虹几何表达逻辑流。
 
 ## CSS 实现要点
-- 故障：`text-shadow: 2px 0 #22d3ee, -2px 0 #f472b6;`；光晕：`text-shadow: 0 0 10px #22d3ee, 0 0 20px #22d3ee;`
-- 扫描线：`background: repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(0,0,0,0.3) 2px, rgba(0,0,0,0.3) 4px);`
-- 网格背景：`background-image: linear-gradient(rgba(255,255,255,0.05) 1px, transparent 1px); background-size: 40px 40px;`
-- 霓虹线条：`border: 1px solid #facc15` + `text-shadow: 0 0 10px rgba(250,204,21,0.3)`。
+- 高对比层次：使用纯色文字与 `border: 1px solid #22d3ee` / `#f472b6` / `#facc15` 框线区分层级（不使用 `text-shadow`、gradient 或 `background-image`）。
+- 技术网格与分隔线：用显式 1px 纯色 `div` 线条或卡片边框呈现结构。
 
 ## 避免
 - 不使用明亮背景或传统商务配色，破坏暗黑氛围。

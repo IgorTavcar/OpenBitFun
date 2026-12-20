@@ -11,6 +11,7 @@ name = "openbitfun_agent_workflows"
 crate-type = ["rlib"]
 
 [dependencies]
+pulldown-cmark = { workspace = true }
 regex = { workspace = true }
 
 [[test]]

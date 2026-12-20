@@ -8,24 +8,21 @@ parameters:
     description: "What to accomplish in the application"
     required: true
 steps:
-  - domain: system
+  - domain: computer_use
+    action: start_control
+    params:
+      mode: background
+    description: "Start a background ComputerUse session for the task"
+
+  - domain: computer_use
     action: open_app
     params:
       app_name: "{{app_name}}"
-    description: "Launch or bring the target application to front"
+    description: "Launch or reveal the target application"
 
-  - domain: desktop
-    action: wait
+  - domain: computer_use
+    action: get_app_state
     params:
-      ms: 2000
-    description: "Wait for the application to become ready"
-
-  - domain: desktop
-    action: screenshot
-    description: "Take a screenshot to observe the current state"
-
-  - domain: desktop
-    action: locate
-    params:
-      text_query: "{{task_description}}"
-    description: "Use accessibility tree to locate relevant UI elements"
+      app:
+        name: "{{app_name}}"
+    description: "Observe the app's AX tree and screenshot before acting on '{{task_description}}'"

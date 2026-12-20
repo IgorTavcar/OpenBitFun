@@ -1,7 +1,5 @@
 use openbitfun_services_integrations::remote_ssh::{
-    dispatch_ssh::{
-        self, DispatchCliRelease, DispatchInstallPoll, DispatchInstallStart, DispatchSshProbe,
-    },
+    dispatch_ssh::{self, DispatchSshProbe},
     SSHConnectionManager,
 };
 use serde::{Deserialize, Serialize};
@@ -26,7 +24,10 @@ pub(super) const MAX_DISPATCH_TEXT_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DispatchListTargetsRequest {}
+pub struct DispatchListTargetsRequest {
+    #[serde(default)]
+    pub ssh_only: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,21 +39,6 @@ pub struct DispatchProbeTargetRequest {
 #[serde(rename_all = "camelCase")]
 pub struct DispatchConnectionRequest {
     pub connection_id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DispatchInstallStartRequest {
-    pub connection_id: String,
-    pub release: DispatchCliRelease,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DispatchInstallPollRequest {
-    pub connection_id: String,
-    #[serde(default)]
-    pub cursor: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,30 +266,9 @@ pub async fn probe_target(
     dispatch_ssh::probe(manager, &connection_id, nonempty(&workspace_path)).await
 }
 
-pub async fn install_cli_start(
-    manager: &SSHConnectionManager,
-    request: DispatchInstallStartRequest,
-) -> anyhow::Result<DispatchInstallStart> {
-    dispatch_ssh::install_cli_start(manager, request.connection_id.trim(), &request.release).await
-}
-
-pub async fn install_cli_poll(
-    manager: &SSHConnectionManager,
-    request: DispatchInstallPollRequest,
-) -> anyhow::Result<DispatchInstallPoll> {
-    dispatch_ssh::install_cli_poll(manager, request.connection_id.trim(), request.cursor).await
-}
-
-pub async fn install_cli_cancel(
-    manager: &SSHConnectionManager,
-    request: DispatchConnectionRequest,
-) -> anyhow::Result<()> {
-    dispatch_ssh::install_cli_cancel(manager, request.connection_id.trim()).await
-}
-
 #[derive(Debug, thiserror::Error)]
 #[error("{reason}")]
-struct SubscriptionModelSyncUnsupported {
+struct ModelSyncUnsupported {
     reason: String,
 }
 
@@ -329,27 +294,93 @@ fn protected_model_sync_payload(config: &Value) -> anyhow::Result<Value> {
     Ok(Value::Object(payload))
 }
 
-fn subscription_model_sync_requirements(
-    payload: &Value,
-) -> Result<Vec<&'static str>, SubscriptionModelSyncUnsupported> {
+/// Export callable models only. An explicit route to a retired binding must be
+/// changed by the owner before sync, so a peer cannot silently substitute a model.
+fn api_model_sync_payload(config: &crate::service::config::GlobalConfig) -> anyhow::Result<Value> {
+    use openbitfun_config_contracts::protected_account_models::is_retired_subscription_model;
+    let mut payload = protected_model_sync_payload(&serde_json::to_value(config)?)?;
+    let retired: std::collections::HashSet<_> = config
+        .ai
+        .models
+        .iter()
+        .filter(|model| model.uses_retired_subscription())
+        .map(|model| model.id.as_str())
+        .collect();
+
+    if retired.is_empty() {
+        return Ok(payload);
+    }
+
+    fn selects_retired(value: &Value, ids: &std::collections::HashSet<&str>) -> bool {
+        value.as_object().is_some_and(|fields| {
+            fields.iter().any(|(key, value)| {
+                (matches!(key.as_str(), "mode" | "model_id" | "model_ref")
+                    && value.as_str().is_some_and(|id| ids.contains(id)))
+                    || selects_retired(value, ids)
+            })
+        })
+    }
+    for field in ["agent_model_defaults", "agent_model_selections"] {
+        if selects_retired(&payload[field], &retired) {
+            anyhow::bail!("Choose an available API model in {field} before syncing models");
+        }
+    }
+    if let Some(defaults) = payload["default_models"].as_object() {
+        for (role, value) in defaults {
+            if value.as_str().is_some_and(|id| retired.contains(id)) {
+                anyhow::bail!(
+                    "Choose an available API model for the {role} default before syncing models"
+                );
+            }
+        }
+    }
+    if let Some(models) = payload["models"].as_array_mut() {
+        models.retain(|model| !is_retired_subscription_model(model));
+        for model in models {
+            let guard =
+                openbitfun_config_contracts::protected_account_models::ACCOUNT_MODEL_GUARD_KEY;
+            let route = &model["metadata"][guard].get("model").unwrap_or(model)["channel_routing"];
+            if route["manual_channel"]
+                .as_str()
+                .is_some_and(|id| retired.contains(id))
+                || route["fallback_model_ids"]
+                    .as_array()
+                    .is_some_and(|members| {
+                        members
+                            .iter()
+                            .any(|value| value.as_str().is_some_and(|id| retired.contains(id)))
+                    })
+            {
+                anyhow::bail!(
+                    "Choose available API models for the channels of '{}' before syncing models",
+                    model["id"].as_str().unwrap_or_default()
+                );
+            }
+        }
+    }
+    payload["model_pools"] = serde_json::to_value(config.ai.api_model_pools())?;
+    Ok(payload)
+}
+
+fn model_sync_requirements(payload: &Value) -> Result<Vec<&'static str>, ModelSyncUnsupported> {
     use crate::service::config::AuthConfig;
-    use openbitfun_services_core::dispatch_contract::{
-        DISPATCH_SUBSCRIPTION_ACCOUNT_BINDINGS_CAPABILITY,
-        DISPATCH_SUBSCRIPTION_ACCOUNT_FAILOVER_CAPABILITY,
-    };
-    // The codec owns guard versions and opaque-source restoration. Inspect its
-    // supported live auth facts instead of duplicating version rules here.
-    let mut provider_accounts = false;
+    if payload["models"].as_array().is_some_and(|models| {
+        models.iter().any(
+            openbitfun_config_contracts::protected_account_models::is_retired_subscription_model,
+        )
+    }) {
+        return Err(ModelSyncUnsupported {
+            reason: openbitfun_core_types::ai::UNSUPPORTED_MODEL_AUTH.into(),
+        });
+    }
     let mut restored = json!({"ai":payload});
     if !openbitfun_config_contracts::protected_account_models::restore_account_models(&mut restored)
         .is_empty()
     {
-        return Err(SubscriptionModelSyncUnsupported {
-            reason: "The controller has an unsupported subscription binding version or invalid record; the source and target configurations were preserved. Update OpenBitFun before syncing this model.".into(),
+        return Err(ModelSyncUnsupported {
+            reason: "The saved model channel configuration cannot be read. Check the model configuration before syncing.".into(),
         });
     }
-    let mut bindings = false;
-    let mut failover = false;
     let mut channels = false;
     for model in restored
         .pointer("/ai/models")
@@ -362,14 +393,12 @@ fn subscription_model_sync_requirements(
             .filter(|value| !value.is_null())
         {
             let route: openbitfun_config_contracts::channel_routing::ModelChannelRouting =
-                serde_json::from_value(route.clone()).map_err(|_| {
-                    SubscriptionModelSyncUnsupported {
-                        reason: "Unsupported channel routing record; configuration was preserved"
-                            .into(),
-                    }
+                serde_json::from_value(route.clone()).map_err(|_| ModelSyncUnsupported {
+                    reason: "Unsupported channel routing record; configuration was preserved"
+                        .into(),
                 })?;
             if route.version != 1 {
-                return Err(SubscriptionModelSyncUnsupported {
+                return Err(ModelSyncUnsupported {
                     reason: "Unsupported channel routing version; configuration was preserved"
                         .into(),
                 });
@@ -378,54 +407,36 @@ fn subscription_model_sync_requirements(
         }
         let auth = match model.get("auth") {
             Some(auth) => serde_json::from_value::<AuthConfig>(auth.clone()).map_err(|_| {
-                SubscriptionModelSyncUnsupported {
+                ModelSyncUnsupported {
                     reason: "The controller has unsupported model authentication; its configuration was preserved and no model sync was attempted.".into(),
                 }
             })?,
             None => AuthConfig::ApiKey,
         };
-        match auth {
-            AuthConfig::SubscriptionPool { provider, .. } => {
-                provider_accounts |=
-                    provider != crate::service::config::types::SubscriptionProvider::Codex;
-                bindings = true;
-                failover = true;
-            }
-            AuthConfig::Subscription {
-                provider,
-                account_id: Some(_),
-                ..
-            } => {
-                bindings = true;
-                provider_accounts |=
-                    provider != crate::service::config::types::SubscriptionProvider::Codex;
-            }
-            _ => {}
+        if !matches!(auth, AuthConfig::ApiKey)
+            || model["provider"]
+                .as_str()
+                .is_some_and(openbitfun_core_types::ai::is_retired_subscription_format)
+        {
+            return Err(ModelSyncUnsupported {
+                reason: openbitfun_core_types::ai::UNSUPPORTED_MODEL_AUTH.into(),
+            });
         }
     }
     let mut required = Vec::new();
-    if provider_accounts {
-        required.push(openbitfun_services_core::dispatch_contract::DISPATCH_SUBSCRIPTION_PROVIDER_ACCOUNTS_CAPABILITY);
-    }
     if channels {
         required.push(
             openbitfun_services_core::dispatch_contract::DISPATCH_MODEL_CHANNEL_ROUTING_CAPABILITY,
         );
     }
-    if bindings {
-        required.push(DISPATCH_SUBSCRIPTION_ACCOUNT_BINDINGS_CAPABILITY);
-    }
-    if failover {
-        required.push(DISPATCH_SUBSCRIPTION_ACCOUNT_FAILOVER_CAPABILITY);
-    }
     Ok(required)
 }
 
-fn validate_subscription_model_sync(
+fn validate_model_sync(
     payload: &Value,
     protocol: Option<&Value>,
-) -> Result<(), SubscriptionModelSyncUnsupported> {
-    let required = subscription_model_sync_requirements(payload)?;
+) -> Result<(), ModelSyncUnsupported> {
+    let required = model_sync_requirements(payload)?;
     let needs_routing_support = !required.is_empty();
     let advertised = protocol
         .and_then(|protocol| protocol.get("capabilities"))
@@ -441,19 +452,19 @@ fn validate_subscription_model_sync(
         })
         .collect();
     if !missing.is_empty() {
-        return Err(SubscriptionModelSyncUnsupported {
+        return Err(ModelSyncUnsupported {
             reason: format!(
-                "The target OpenBitFun host does not support the configured model routing (missing {}). Update the target before syncing; OAuth credentials are not transferred and must be authorized on the executing host.",
+                "The target OpenBitFun host does not support the configured model routing (missing {}). Update the target before syncing.",
                 missing.join(", "),
             ),
         });
     }
     if needs_routing_support {
-        let protocol = protocol.ok_or_else(|| SubscriptionModelSyncUnsupported {
+        let protocol = protocol.ok_or_else(|| ModelSyncUnsupported {
             reason: "The target returned no dispatch protocol for routed model sync".into(),
         })?;
         dispatch_ssh::validate_dispatch_protocol(protocol, None).map_err(|error| {
-            SubscriptionModelSyncUnsupported {
+            ModelSyncUnsupported {
                 reason: format!(
                     "The target is incompatible with routed model configuration sync: {error}"
                 ),
@@ -471,9 +482,7 @@ fn validate_subscription_model_sync(
 /// user's OpenBitFun configuration. Callers are the explicit UI command and the
 /// automatic submit-time repair in [`ensure_target_model_config`]; both leave
 /// a durable record of having done it.
-/// Explicit account bindings use the protected export codec and require the
-/// target's runtime capability before any model config is written. OAuth
-/// credentials are not included; referenced slots belong to the executing host.
+/// Validate channel compatibility and reject retired credential bindings before transfer.
 pub(super) async fn push_model_config(
     manager: &SSHConnectionManager,
     connection_id: &str,
@@ -491,14 +500,17 @@ pub(super) async fn push_model_config(
         .export_config()
         .await
         .map_err(|error| anyhow::anyhow!("export controller model configuration: {error}"))?;
-    if !export.config.ai.models.iter().any(|model| model.enabled) {
+    if !export
+        .config
+        .ai
+        .models
+        .iter()
+        .any(|model| model.enabled && !model.uses_retired_subscription())
+    {
         anyhow::bail!("no enabled AI model is configured on this device to sync");
     }
-    let payload = protected_model_sync_payload(
-        &serde_json::to_value(export.config)
-            .map_err(|error| anyhow::anyhow!("encode controller model configuration: {error}"))?,
-    )?;
-    let needs_routing_support = !subscription_model_sync_requirements(&payload)?.is_empty();
+    let payload = api_model_sync_payload(&export.config)?;
+    let needs_routing_support = !model_sync_requirements(&payload)?.is_empty();
     // Reuse the submit-time probe. Explicit sync probes only when the new
     // routing semantics require negotiation; ordinary fixed API-key sync stays unchanged.
     let probe = if needs_routing_support && target_protocol.is_none() {
@@ -506,7 +518,7 @@ pub(super) async fn push_model_config(
     } else {
         None
     };
-    validate_subscription_model_sync(
+    validate_model_sync(
         &payload,
         target_protocol.or_else(|| probe.as_ref().and_then(|probe| probe.protocol.as_ref())),
     )?;
@@ -549,7 +561,7 @@ pub async fn submit(
         WorktreeService::resolve_project_workspace_path(source_workspace_path)
             .await
             .map_err(|error| anyhow::anyhow!("resolve the dispatch project workspace: {error}"))?;
-    // One controller process at a time may install/provision/submit a job. The
+    // One controller process at a time may prepare and submit a job. The
     // JSON journal uses a different lock, so audit events can still be appended
     // atomically while this long-lived guard is held.
     let _preparation_run_lock = store.acquire_preparation_run_lock(&request.job_id).await?;
@@ -576,40 +588,7 @@ pub async fn submit(
         })
         .await?;
 
-    // Re-check the executable that will receive this submission, installing it
-    // when missing. The picker probe can be stale, and headless callers bypass
-    // the UI entirely. Every audit event is durably journaled before the
-    // corresponding remote mutation, then replayed into the target event log.
-    let audit_attempt = uuid::Uuid::new_v4().as_simple().to_string();
-    let mut audit_sequence = 0_u32;
-    let audit_store = store.clone();
-    let audit_job_id = request.job_id.clone();
-    let cli_probe =
-        dispatch_ssh::ensure_target_cli(manager, connection_id, move |stage, release| {
-            audit_sequence = audit_sequence.saturating_add(1);
-            let event_id = format!("{audit_attempt}:{audit_sequence}");
-            let stage = stage.to_string();
-            let audit_store = audit_store.clone();
-            let audit_job_id = audit_job_id.clone();
-            async move {
-                log::info!("Dispatch SSH CLI install: stage={stage} details={release}");
-                audit_store
-                    .append_preparation_setup_audit(
-                        &audit_job_id,
-                        &event_id,
-                        json!({
-                            "timestamp": chrono::Utc::now().to_rfc3339(),
-                            "action": "cli-install",
-                            "details": {
-                                "stage": stage,
-                                "release": release,
-                            },
-                        }),
-                    )
-                    .await
-            }
-        })
-        .await?;
+    let cli_probe = dispatch_ssh::probe(manager, connection_id, None).await?;
     recover_interrupted_cli_install_audit(store, &request.job_id, &cli_probe).await?;
     let cli_protocol = cli_probe.protocol.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
@@ -926,10 +905,7 @@ async fn ensure_target_model_config(
         .await?;
         // A known unsupported binding is actionable preflight failure, not a
         // transport repair miss that can fall back to a generic readiness error.
-        if error
-            .downcast_ref::<SubscriptionModelSyncUnsupported>()
-            .is_some()
-        {
+        if error.downcast_ref::<ModelSyncUnsupported>().is_some() {
             return Err(error);
         }
         return Ok(probe);
@@ -1916,7 +1892,7 @@ fn nonempty(value: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
-    fn subscription_sync_protocol(extra: &[&str]) -> Value {
+    fn model_sync_protocol(extra: &[&str]) -> Value {
         let mut capabilities: Vec<_> =
             openbitfun_services_core::dispatch_contract::dispatch_required_target_capabilities()
                 .collect();
@@ -1926,7 +1902,7 @@ mod tests {
             "protocolVersion":DISPATCH_PROTOCOL_VERSION,"capabilities":capabilities})
     }
 
-    fn subscription_sync_fixture(auth: crate::service::config::AuthConfig) -> Value {
+    fn model_sync_fixture(auth: crate::service::config::AuthConfig) -> Value {
         let mut config = crate::service::config::GlobalConfig::default();
         config.ai.models = vec![crate::service::config::AIModelConfig {
             id: "sync-model".into(),
@@ -1945,7 +1921,7 @@ mod tests {
 
     #[test]
     fn model_sync_payload_keeps_legacy_absence_without_copying_host_settings() {
-        let original = subscription_sync_fixture(crate::service::config::AuthConfig::ApiKey);
+        let original = model_sync_fixture(crate::service::config::AuthConfig::ApiKey);
         let payload = protected_model_sync_payload(&original).unwrap();
         let keys: std::collections::BTreeSet<_> = payload
             .as_object()
@@ -1968,87 +1944,10 @@ mod tests {
     }
 
     #[test]
-    fn subscription_model_sync_uses_guarded_export_and_restores_the_exact_binding() {
-        use crate::service::config::{AuthConfig, SubscriptionProvider};
-        use openbitfun_config_contracts::protected_account_models::{
-            restore_account_models, ACCOUNT_MODEL_GUARD_KEY, ACCOUNT_MODEL_GUARD_URL,
-        };
-        for auth in [
-            AuthConfig::Subscription {
-                provider: SubscriptionProvider::Codex,
-                plan: None,
-                account_id: Some("codex-account-58134808-15a6-45db-ae33-2ad7d85cc570".into()),
-            },
-            AuthConfig::SubscriptionPool {
-                provider: SubscriptionProvider::Codex,
-                accounts: vec![
-                    "codex".into(),
-                    "codex-account-58134808-15a6-45db-ae33-2ad7d85cc570".into(),
-                ],
-                revision: 7,
-            },
-        ] {
-            let mut original = subscription_sync_fixture(auth);
-            original["ai"]["agent_model_selections"] = json!({"mode":{"kind":"model","model_ref":"sync-model"},"subagents":{"default":{"kind":"inherit"},"builtin":{},"fork":{"kind":"inherit"}}});
-            original["ai"]["model_pools"] = json!({"version":1,"pools":[{"id":"sync-pool","name":"Sync pool","strategy":"ordered","member_model_ids":["sync-model"]}]});
-            original["ai"]["proxy"] = json!({"url":"https://private-proxy.invalid"});
-            let mut payload = protected_model_sync_payload(&original).unwrap();
-            let keys: std::collections::BTreeSet<_> = payload
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect();
-            assert_eq!(
-                keys,
-                std::collections::BTreeSet::from([
-                    "models",
-                    "default_models",
-                    "agent_model_defaults",
-                    "agent_model_selections",
-                    "model_pools",
-                ]),
-                "sync must carry only model settings"
-            );
-            for key in [
-                "agent_model_defaults",
-                "agent_model_selections",
-                "model_pools",
-            ] {
-                assert_eq!(payload[key], original["ai"][key]);
-            }
-            assert_eq!(payload["models"][0]["auth"]["type"], "api_key");
-            assert_eq!(payload["models"][0]["base_url"], ACCOUNT_MODEL_GUARD_URL);
-            assert_eq!(
-                payload["models"][0]["metadata"][ACCOUNT_MODEL_GUARD_KEY]["model"]["auth"],
-                original["ai"]["models"][0]["auth"]
-            );
-            payload["models"][0]["metadata"][ACCOUNT_MODEL_GUARD_KEY]["model"]
-                ["future_source_field"] = json!({"retained":true});
-            let mut target = json!({"ai":payload});
-            let repeated = protected_model_sync_payload(&target).unwrap();
-            assert_eq!(
-                repeated["models"][0]["metadata"][ACCOUNT_MODEL_GUARD_KEY]["model"]
-                    ["future_source_field"],
-                json!({"retained":true})
-            );
-            assert!(restore_account_models(&mut target).is_empty());
-            assert_eq!(
-                target["ai"]["models"][0]["auth"],
-                original["ai"]["models"][0]["auth"]
-            );
-            assert_eq!(
-                target["ai"]["default_models"],
-                original["ai"]["default_models"]
-            );
-        }
-    }
-
-    #[test]
     fn channel_model_sync_negotiates_channels_independently_and_preserves_unsupported_records() {
         use crate::service::config::AuthConfig;
         use openbitfun_services_core::dispatch_contract::DISPATCH_MODEL_CHANNEL_ROUTING_CAPABILITY as CHANNELS;
-        let mut original = subscription_sync_fixture(AuthConfig::ApiKey);
+        let mut original = model_sync_fixture(AuthConfig::ApiKey);
         let mut backup = original["ai"]["models"][0].clone();
         backup["id"] = json!("sync-backup");
         backup["api_key"] = json!("synthetic-backup-key");
@@ -2059,200 +1958,83 @@ mod tests {
             .push(backup);
         original["ai"]["models"][0]["channel_routing"] = json!({"version":1,"fallback_model_ids":["sync-backup"],"manual_channel":"sync-backup"});
         let payload = protected_model_sync_payload(&original).unwrap();
-        assert_eq!(
-            subscription_model_sync_requirements(&payload).unwrap(),
-            vec![CHANNELS]
-        );
+        assert_eq!(model_sync_requirements(&payload).unwrap(), vec![CHANNELS]);
         assert!(
-            validate_subscription_model_sync(&payload, Some(&subscription_sync_protocol(&[])))
+            validate_model_sync(&payload, Some(&model_sync_protocol(&[])))
                 .unwrap_err()
                 .to_string()
                 .contains(CHANNELS)
         );
         assert!(
-            validate_subscription_model_sync(
-                &payload,
-                Some(&subscription_sync_protocol(&[CHANNELS]))
-            )
-            .is_ok(),
+            validate_model_sync(&payload, Some(&model_sync_protocol(&[CHANNELS]))).is_ok(),
             "API-key channels must not require subscription-account capabilities"
         );
         let before = payload.clone();
-        assert!(validate_subscription_model_sync(&payload, None).is_err());
+        assert!(validate_model_sync(&payload, None).is_err());
         assert_eq!(
             payload, before,
             "unsupported targets cannot rewrite or downgrade the protected source"
         );
         original["ai"]["models"][0]["channel_routing"]["version"] = json!(99);
         let future = protected_model_sync_payload(&original).unwrap();
-        assert!(validate_subscription_model_sync(
-            &future,
-            Some(&subscription_sync_protocol(&[CHANNELS]))
+        assert!(validate_model_sync(&future, Some(&model_sync_protocol(&[CHANNELS]))).is_err());
+    }
+
+    #[test]
+    fn api_sync_omits_unused_subscription_models_and_rejects_an_explicit_default() {
+        let mut config: crate::service::config::GlobalConfig = serde_json::from_value(
+            model_sync_fixture(crate::service::config::AuthConfig::ApiKey),
         )
-        .is_err());
-    }
-
-    #[test]
-    fn other_provider_model_sync_requires_explicit_support_before_any_remote_write() {
-        use crate::service::config::{AuthConfig, SubscriptionProvider};
-        use openbitfun_services_core::dispatch_contract::{
-            DISPATCH_SUBSCRIPTION_ACCOUNT_BINDINGS_CAPABILITY as BINDINGS,
-            DISPATCH_SUBSCRIPTION_ACCOUNT_FAILOVER_CAPABILITY as FAILOVER,
-            DISPATCH_SUBSCRIPTION_PROVIDER_ACCOUNTS_CAPABILITY as PROVIDERS,
-        };
-        for provider in [
-            SubscriptionProvider::Antigravity,
-            SubscriptionProvider::Opencode,
-            SubscriptionProvider::Grok,
-            SubscriptionProvider::Hermes,
-        ] {
-            let source = subscription_sync_fixture(AuthConfig::SubscriptionPool {
-                provider,
-                accounts: vec![provider.key().into()],
-                revision: 1,
-            });
-            let payload = protected_model_sync_payload(&source).unwrap();
-            let before = payload.clone();
-            assert!(validate_subscription_model_sync(
-                &payload,
-                Some(&subscription_sync_protocol(&[BINDINGS, FAILOVER]))
-            )
-            .unwrap_err()
-            .to_string()
-            .contains(PROVIDERS));
-            assert_eq!(payload, before);
-            assert!(validate_subscription_model_sync(
-                &payload,
-                Some(&subscription_sync_protocol(&[
-                    BINDINGS, FAILOVER, PROVIDERS
-                ]))
-            )
-            .is_ok());
-        }
-    }
-
-    #[test]
-    fn subscription_model_sync_requires_runtime_bindings_and_failover_independently() {
-        use crate::service::config::{AuthConfig, SubscriptionProvider};
-        use openbitfun_services_core::dispatch_contract::{
-            DISPATCH_SUBSCRIPTION_ACCOUNT_BINDINGS_CAPABILITY as BINDINGS,
-            DISPATCH_SUBSCRIPTION_ACCOUNT_FAILOVER_CAPABILITY as FAILOVER,
-        };
-        let fixed =
-            protected_model_sync_payload(&subscription_sync_fixture(AuthConfig::Subscription {
-                provider: SubscriptionProvider::Codex,
-                plan: None,
-                account_id: Some("codex".into()),
-            }))
-            .unwrap();
-        let pool = protected_model_sync_payload(&subscription_sync_fixture(
-            AuthConfig::SubscriptionPool {
-                provider: SubscriptionProvider::Codex,
-                accounts: vec!["codex".into()],
-                revision: 1,
-            },
-        ))
         .unwrap();
-        let fixed_only = subscription_sync_protocol(&[BINDINGS]);
-        assert!(validate_subscription_model_sync(&fixed, Some(&fixed_only)).is_ok());
-        assert!(validate_subscription_model_sync(&pool, Some(&fixed_only))
+        let mut retired = config.ai.models[0].clone();
+        retired.id = "retired".into();
+        retired.auth = crate::service::config::AuthConfig::Subscription {
+            provider: crate::service::config::SubscriptionProvider::Codex,
+            plan: None,
+            account_id: Some("old".into()),
+        };
+        config.ai.models.push(retired);
+        let payload = api_model_sync_payload(&config).unwrap();
+        assert_eq!(payload["models"].as_array().unwrap().len(), 1);
+        assert_eq!(payload["models"][0]["id"], "sync-model");
+        assert!(validate_model_sync(&payload, None).is_ok());
+        config.ai.default_models.primary = Some("retired".into());
+        assert!(api_model_sync_payload(&config)
             .unwrap_err()
             .to_string()
-            .contains(FAILOVER));
-        assert!(validate_subscription_model_sync(
-            &pool,
-            Some(&subscription_sync_protocol(&[FAILOVER]))
-        )
-        .unwrap_err()
-        .to_string()
-        .contains(BINDINGS));
-        assert!(validate_subscription_model_sync(
-            &pool,
-            Some(&subscription_sync_protocol(&[BINDINGS, FAILOVER]))
-        )
-        .is_ok());
-        for unsupported in [
-            None,
-            Some(
-                json!({"protocolVersion":DISPATCH_PROTOCOL_VERSION,"capabilities":["subscription_account_management_v1"]}),
-            ),
-            Some(json!({"capabilities":[]})),
-        ] {
-            let error = validate_subscription_model_sync(&pool, unsupported.as_ref()).unwrap_err();
-            let wrapped = anyhow::Error::new(error);
-            assert!(wrapped
-                .downcast_ref::<SubscriptionModelSyncUnsupported>()
-                .is_some());
-            assert!(!wrapped.to_string().contains("synthetic-static-key"));
-        }
+            .contains("primary default"));
+        assert_eq!(config.ai.models.len(), 2);
     }
 
     #[test]
-    fn subscription_model_sync_rejects_incompatible_data_spaces_even_with_runtime_flags() {
-        use crate::service::config::{AuthConfig, SubscriptionProvider};
-        let payload =
-            protected_model_sync_payload(&subscription_sync_fixture(AuthConfig::Subscription {
-                provider: SubscriptionProvider::Codex,
-                plan: None,
-                account_id: Some("codex".into()),
-            }))
-            .unwrap();
-        let valid = subscription_sync_protocol(
-            openbitfun_services_core::dispatch_contract::DISPATCH_SUBSCRIPTION_ACCOUNT_CAPABILITIES,
-        );
-        assert!(validate_subscription_model_sync(&payload, Some(&valid)).is_ok());
-        for (field, value) in [
-            ("productId", json!("another-product")),
-            ("dataNamespace", json!("another-data-space")),
-            ("protocolVersion", json!(0)),
-        ] {
-            let mut incompatible = valid.clone();
-            incompatible[field] = value;
-            let error =
-                validate_subscription_model_sync(&payload, Some(&incompatible)).unwrap_err();
-            assert!(error.to_string().contains("incompatible"));
-        }
-    }
-
-    #[test]
-    fn subscription_model_sync_keeps_api_key_and_legacy_default_sync_compatible() {
+    fn model_sync_rejects_all_legacy_bindings_before_transport() {
         use crate::service::config::{AuthConfig, SubscriptionProvider};
         for auth in [
-            AuthConfig::ApiKey,
             AuthConfig::Subscription {
                 provider: SubscriptionProvider::Codex,
                 plan: None,
                 account_id: None,
             },
-        ] {
-            let original = subscription_sync_fixture(auth);
-            let payload = protected_model_sync_payload(&original).unwrap();
-            assert_eq!(payload["models"], original["ai"]["models"]);
-            assert!(subscription_model_sync_requirements(&payload)
-                .unwrap()
-                .is_empty());
-            assert!(validate_subscription_model_sync(&payload, None).is_ok());
-        }
-    }
-
-    #[test]
-    fn subscription_model_sync_preserves_but_rejects_future_guards_before_transport() {
-        use crate::service::config::{AuthConfig, SubscriptionProvider};
-        use openbitfun_config_contracts::protected_account_models::ACCOUNT_MODEL_GUARD_KEY;
-        let mut payload =
-            protected_model_sync_payload(&subscription_sync_fixture(AuthConfig::Subscription {
+            AuthConfig::Subscription {
                 provider: SubscriptionProvider::Codex,
                 plan: None,
-                account_id: Some("codex".into()),
-            }))
-            .unwrap();
-        payload["models"][0]["metadata"][ACCOUNT_MODEL_GUARD_KEY]["version"] = json!(99);
-        let original = payload.clone();
-        assert!(validate_subscription_model_sync(&payload, None)
-            .unwrap_err()
-            .to_string()
-            .contains("unsupported subscription binding version"));
-        assert_eq!(payload, original);
+                account_id: Some("old".into()),
+            },
+            AuthConfig::SubscriptionPool {
+                provider: SubscriptionProvider::Codex,
+                accounts: vec!["old".into()],
+                revision: 1,
+            },
+        ] {
+            let payload = protected_model_sync_payload(&model_sync_fixture(auth)).unwrap();
+            assert!(validate_model_sync(&payload, None)
+                .unwrap_err()
+                .to_string()
+                .contains("provider API key"));
+        }
+        let payload =
+            protected_model_sync_payload(&model_sync_fixture(AuthConfig::ApiKey)).unwrap();
+        assert!(validate_model_sync(&payload, None).is_ok());
     }
 
     #[test]
@@ -2565,6 +2347,7 @@ mod tests {
             release: None,
             protocol: Some(json!({ "cliVersion": "1.2.3" })),
             prebuilt_incompatible: None,
+            readiness: Default::default(),
         };
 
         recover_interrupted_cli_install_audit(&store, "job-install-recovery", &probe)

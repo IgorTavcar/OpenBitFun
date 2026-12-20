@@ -1,17 +1,33 @@
 packages:
   - "packages/flow-chat-presentation"
+  - "packages/personal-whiteboard"
   - "sdk/typescript"
   - "design-system"
   - "design-system/packages/*"
   - "design-system/tooling/*"
   - "design-system/apps/*"
-  - "src/web-ui"
-  - "src/mobile-web"
   - "src/miniapp-market-web"
-  - "OpenBitFun-Installer"
   - "website"
-  - "tests/e2e"
+
+shamefullyHoist: false
+strictPeerDependencies: false
+autoInstallPeers: true
+
+# Keep `pnpm install` running root `postinstall` even when `pnpm-lock.yaml` is
+# unchanged, so existing checkouts still upgrade the pinned native NSH CLI and
+# sync vendor assets after pulling an NSH version bump.
+optimisticRepeatInstall: false
+
+allowBuilds:
+  "@parcel/watcher": false
+  esbuild: false
+  sharp: false
+
+# Reusing the patched Excalidraw build applies its appended locale exports twice in pnpm 12.26.0.
+sideEffectsCache:
+  exclude:
+    - "@excalidraw/excalidraw@0.18.1"
 
 patchedDependencies:
+  "@excalidraw/excalidraw@0.18.1": patches/@excalidraw__excalidraw@0.18.1.patch
   "@xterm/xterm@6.1.0-beta.141": patches/@xterm__xterm@6.1.0-beta.141.patch
-  mdast-util-gfm-autolink-literal@2.0.1: patches/mdast-util-gfm-autolink-literal@2.0.1.patch

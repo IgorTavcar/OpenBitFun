@@ -4,19 +4,18 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{io::Write, path::Path, sync::OnceLock};
-use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_updater::UpdaterBuilder;
 
-const PROGRESS_EVENT: &str = "openbitfun-update-progress";
+pub(crate) const PROGRESS_EVENT: &str = "openbitfun-update-progress";
 const RECORD_NAME: &str = "pending.json";
-const RECEIPT_NAME: &str = "install-result.json";
+pub(crate) const RECEIPT_NAME: &str = "install-result.json";
 
 // Serialize downloads and installs at the host, including calls from multiple windows.
-static UPDATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-static CANCEL_DOWNLOAD: OnceLock<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
-    OnceLock::new();
+pub(crate) static UPDATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+pub(crate) static CANCEL_DOWNLOAD: OnceLock<
+    std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+> = OnceLock::new();
 
-struct DownloadCancellation;
+pub(crate) struct DownloadCancellation;
 impl Drop for DownloadCancellation {
     fn drop(&mut self) {
         if let Ok(mut sender) = CANCEL_DOWNLOAD.get_or_init(Default::default).lock() {
@@ -25,7 +24,7 @@ impl Drop for DownloadCancellation {
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn cancel_app_update_download(request: PendingUpdateRequest) -> Result<(), String> {
     let _ = request;
     let sender = CANCEL_DOWNLOAD
@@ -50,16 +49,22 @@ pub struct PendingUpdateRequest {}
 pub struct DownloadUpdateRequest {
     #[serde(default)]
     pub expected_version: Option<String>,
+    #[serde(default)]
+    pub allow_newer_version: bool,
 }
 
 impl DownloadUpdateRequest {
-    fn validate_version(&self, available: &str) -> Result<(), String> {
+    pub(crate) fn validate_version(&self, available: &semver::Version) -> Result<(), String> {
         if let Some(expected) = &self.expected_version {
-            if expected != available {
-                return Err(format!(
-                    "Update version changed from {expected} to {available}; check for updates again"
-                ));
+            if semver::Version::parse(expected).is_ok_and(|expected| {
+                *available == expected
+                    || (self.allow_newer_version && available.cmp_precedence(&expected).is_gt())
+            }) {
+                return Ok(());
             }
+            return Err(format!(
+                "Update version changed from {expected} to {available}; check for updates again"
+            ));
         }
         Ok(())
     }
@@ -83,17 +88,17 @@ pub struct PendingUpdateResponse {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PendingUpdateRecord {
-    version: String,
-    platform: String,
-    signature: String,
-    sha256: String,
+pub(crate) struct PendingUpdateRecord {
+    pub(crate) version: String,
+    pub(crate) platform: String,
+    pub(crate) signature: String,
+    pub(crate) sha256: String,
     #[serde(default)]
-    package_kind: Option<String>,
+    pub(crate) package_kind: Option<String>,
 }
 
 impl PendingUpdateRecord {
-    fn response(&self) -> PendingUpdateResponse {
+    pub(crate) fn response(&self) -> PendingUpdateResponse {
         PendingUpdateResponse {
             version: self.version.clone(),
             install_error: None,
@@ -106,7 +111,7 @@ impl PendingUpdateRecord {
         Ok(version > *current && self.platform == platform)
     }
 
-    fn package_name(&self) -> Result<String, String> {
+    pub(crate) fn package_name(&self) -> Result<String, String> {
         if self.sha256.len() != 64 || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("Invalid pending update checksum".into());
         }
@@ -114,21 +119,8 @@ impl PendingUpdateRecord {
     }
 }
 
-fn platform() -> String {
+pub(crate) fn platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
-}
-
-fn package_kind() -> &'static str {
-    use tauri::utils::config::BundleType;
-    match tauri::utils::platform::bundle_type() {
-        Some(BundleType::Deb) => "deb",
-        Some(BundleType::Rpm) => "rpm",
-        Some(BundleType::AppImage) => "appimage",
-        Some(BundleType::App) => "app",
-        Some(BundleType::Nsis) => "nsis",
-        Some(BundleType::Msi) => "msi",
-        _ => "unbundled",
-    }
 }
 
 #[derive(Deserialize)]
@@ -142,7 +134,7 @@ struct InstallationReceipt {
     reboot_required: bool,
 }
 
-fn pending_response(
+pub(crate) fn pending_response(
     dir: &Path,
     record: PendingUpdateRecord,
 ) -> Result<PendingUpdateResponse, String> {
@@ -174,22 +166,12 @@ fn pending_response(
     Ok(response)
 }
 
-fn cache_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    if crate::e2e_storage_guard_enabled() {
-        return Ok(openbitfun_core::infrastructure::get_path_manager_arc()
-            .user_data_dir()
-            .join("app-updates"));
-    }
-    app.path()
-        .app_cache_dir()
-        .map(|p| p.join("app-updates"))
-        .map_err(|e| e.to_string())
-}
-
-fn read_record(
+/// Reads the staged update record of `kind` from the update cache `dir`.
+pub(crate) fn read_record_for_kind(
     dir: &Path,
     current: &semver::Version,
     platform: &str,
+    kind: &str,
 ) -> Result<Option<PendingUpdateRecord>, String> {
     let bytes = match std::fs::read(dir.join(RECORD_NAME)) {
         Ok(bytes) => bytes,
@@ -205,7 +187,7 @@ fn read_record(
     if record
         .package_kind
         .as_deref()
-        .is_some_and(|kind| kind != package_kind())
+        .is_some_and(|recorded| recorded != kind)
     {
         return Err(
             "Update package belongs to another installation format; download it again".into(),
@@ -218,24 +200,6 @@ fn read_record(
     Ok(Some(record))
 }
 
-fn migrate_verified_legacy_record(
-    dir: &Path,
-    record: &mut PendingUpdateRecord,
-    bytes: &[u8],
-    kind: &str,
-) -> Result<(), String> {
-    if record.package_kind.is_some() {
-        return Ok(());
-    }
-    crate::update_maintenance::validate_cached_package(bytes, kind)?;
-    record.package_kind = Some(kind.to_string());
-    atomic_write(
-        dir,
-        RECORD_NAME,
-        &serde_json::to_vec(record).map_err(|error| error.to_string())?,
-    )
-}
-
 fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
@@ -245,7 +209,12 @@ fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn save_package(dir: &Path, record: &PendingUpdateRecord, bytes: &[u8]) -> Result<(), String> {
+#[cfg(test)]
+pub(crate) fn save_package(
+    dir: &Path,
+    record: &PendingUpdateRecord,
+    bytes: &[u8],
+) -> Result<(), String> {
     // Commit the metadata last. A partial download can never become installable.
     atomic_write(dir, &record.package_name()?, bytes)?;
     atomic_write(
@@ -255,12 +224,94 @@ fn save_package(dir: &Path, record: &PendingUpdateRecord, bytes: &[u8]) -> Resul
     )
 }
 
-fn verify_package(bytes: &[u8], record: &PendingUpdateRecord, pubkey: &str) -> Result<(), String> {
+/// Persists an already-written temporary package file into `dir` and commits
+/// `pending.json` last, avoiding buffering the archive in RAM.
+pub(crate) fn commit_package_file(
+    dir: &Path,
+    record: &PendingUpdateRecord,
+    temp_file: tempfile::NamedTempFile,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    temp_file
+        .as_file()
+        .sync_all()
+        .map_err(|e| format!("Failed to sync update package: {e}"))?;
+    temp_file
+        .persist(dir.join(record.package_name()?))
+        .map_err(|e| format!("Failed to commit update package: {}", e.error))?;
+    atomic_write(
+        dir,
+        RECORD_NAME,
+        &serde_json::to_vec(record).map_err(|e| e.to_string())?,
+    )
+}
+
+pub(crate) fn verify_package(
+    bytes: &[u8],
+    record: &PendingUpdateRecord,
+    pubkey: &str,
+) -> Result<(), String> {
     if format!("{:x}", Sha256::digest(bytes)) != record.sha256 {
         return Err(
             "Pending update signature verification failed: package checksum mismatch".into(),
         );
     }
+    let (public_key, signature) = decode_minisign_key_and_sig(pubkey, &record.signature)?;
+    public_key
+        .verify(bytes, &signature, true)
+        .map_err(|e| format!("Update signature verification failed: {e}"))
+}
+
+/// Streams a package file from disk to verify both its SHA-256 digest and its
+/// minisign signature without loading the archive into RAM.
+pub(crate) fn verify_package_file(
+    path: &Path,
+    record: &PendingUpdateRecord,
+    pubkey: &str,
+) -> Result<(), String> {
+    use std::io::Read;
+
+    let (public_key, signature) = decode_minisign_key_and_sig(pubkey, &record.signature)?;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("Failed to open update package: {e}"))?;
+    let mut sha = Sha256::new();
+    match public_key.verify_stream(&signature) {
+        Ok(mut stream_verifier) => {
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .map_err(|e| format!("Failed to read update package: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                sha.update(&buf[..n]);
+                stream_verifier.update(&buf[..n]);
+            }
+            if format!("{:x}", sha.finalize()) != record.sha256 {
+                return Err(
+                    "Pending update signature verification failed: package checksum mismatch"
+                        .into(),
+                );
+            }
+            stream_verifier
+                .finalize()
+                .map_err(|e| format!("Update signature verification failed: {e}"))
+        }
+        Err(minisign_verify::Error::UnsupportedLegacyMode) => {
+            // Legacy (non-prehashed) minisign signatures require the full byte slice.
+            let bytes =
+                std::fs::read(path).map_err(|e| format!("Failed to read update package: {e}"))?;
+            verify_package(&bytes, record, pubkey)
+        }
+        Err(e) => Err(format!("Update signature verification failed: {e}")),
+    }
+}
+
+fn decode_minisign_key_and_sig(
+    pubkey: &str,
+    sig: &str,
+) -> Result<(minisign_verify::PublicKey, minisign_verify::Signature), String> {
     // The official downloader verified the original transfer. Re-verify cached
     // bytes against the bundled trust root before handing them to our adapter.
     let decode = |value: &str| -> Result<String, String> {
@@ -271,221 +322,52 @@ fn verify_package(bytes: &[u8], record: &PendingUpdateRecord, pubkey: &str) -> R
     };
     let public_key = minisign_verify::PublicKey::decode(&decode(pubkey)?)
         .map_err(|e| format!("Update signature public key is invalid: {e}"))?;
-    let signature = minisign_verify::Signature::decode(&decode(&record.signature)?)
+    let signature = minisign_verify::Signature::decode(&decode(sig)?)
         .map_err(|e| format!("Update signature is invalid: {e}"))?;
-    public_key
-        .verify(bytes, &signature, true)
-        .map_err(|e| format!("Update signature verification failed: {e}"))
-}
-
-pub(super) fn configure_updater(builder: UpdaterBuilder) -> UpdaterBuilder {
-    // Public official-plugin API: bound stalls without a total download deadline.
-    builder.configure_client(|client| {
-        client
-            .connect_timeout(std::time::Duration::from_secs(20))
-            .read_timeout(std::time::Duration::from_secs(60))
-    })
-}
-
-#[cfg(windows)]
-pub(crate) fn windows_installation_scope(
-    directory: &Path,
-) -> Result<openbitfun_services_core::installation_scope::InstallationScope, String> {
-    openbitfun_services_core::installation_scope::windows_installation_scope(
-        directory,
-        "OpenBitFun",
-        None,
-    )
-}
-
-#[tauri::command]
-pub async fn get_pending_update(
-    app: AppHandle,
-    request: PendingUpdateRequest,
-) -> Result<Option<PendingUpdateResponse>, String> {
-    let _ = request;
-    let dir = cache_dir(&app)?;
-    let current = app.package_info().version.clone();
-    tokio::task::spawn_blocking(move || {
-        read_record(&dir, &current, &platform())?
-            .map(|r| pending_response(&dir, r))
-            .transpose()
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn download_update(
-    app: AppHandle,
-    request: DownloadUpdateRequest,
-) -> Result<PendingUpdateResponse, String> {
-    let _operation = UPDATE
-        .get_or_init(Default::default)
-        .try_lock()
-        .map_err(|_| "An update operation is already in progress".to_string())?;
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-    *CANCEL_DOWNLOAD
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|_| "Download cancellation state is unavailable".to_string())? = Some(cancel_tx);
-    let cancellation = DownloadCancellation;
-    let transfer = async {
-        let updater = super::system_api::ranked_updater(&app).await?;
-        let update = updater
-            .check()
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "No update available".to_string())?;
-        request.validate_version(&update.version)?;
-        let mut downloaded = 0u64;
-        let bytes = update
-            .download(
-                |chunk, total| {
-                    downloaded = downloaded.saturating_add(chunk as u64);
-                    let _ = app.emit(
-                        PROGRESS_EVENT,
-                        serde_json::json!({ "downloaded": downloaded, "total": total }),
-                    );
-                },
-                || {},
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok::<_, String>((update, bytes))
-    };
-    let (update, bytes) = tokio::select! {
-        result = transfer => result?,
-        _ = cancel_rx => return Err("Update download canceled".into()),
-    };
-    // Finalization cannot be canceled midway through committing pending.json.
-    drop(cancellation);
-    let record = PendingUpdateRecord {
-        version: update.version.clone(),
-        platform: platform(),
-        signature: update.signature.clone(),
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
-        package_kind: Some(package_kind().into()),
-    };
-    let response = record.response();
-    let dir = cache_dir(&app)?;
-    tokio::task::spawn_blocking(move || save_package(&dir, &record, &bytes))
-        .await
-        .map_err(|e| e.to_string())??;
-    Ok(response)
-}
-
-#[tauri::command]
-pub async fn install_pending_update(
-    app: AppHandle,
-    request: InstallPendingUpdateRequest,
-) -> Result<(), String> {
-    let _operation = UPDATE
-        .get_or_init(Default::default)
-        .try_lock()
-        .map_err(|_| "An update operation is already in progress".to_string())?;
-    let dir = cache_dir(&app)?;
-    let receipt = dir.join(RECEIPT_NAME);
-    let current = app.package_info().version.clone();
-    let pubkey = app
-        .config()
-        .plugins
-        .0
-        .get("updater")
-        .and_then(|v| v.get("pubkey"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Update signature public key is unavailable".to_string())?
-        .to_owned();
-    let (record, bytes) = tokio::task::spawn_blocking(move || {
-        let mut record = read_record(&dir, &current, &platform())?
-            .ok_or_else(|| "No downloaded update is available".to_string())?;
-        if record.version != request.version {
-            return Err(
-                "The downloaded update has changed; reopen About before installing".to_string(),
-            );
-        }
-        let bytes = std::fs::read(dir.join(record.package_name()?)).map_err(|e| e.to_string())?;
-        verify_package(&bytes, &record, &pubkey)?;
-        migrate_verified_legacy_record(&dir, &mut record, &bytes, package_kind())?;
-        Ok::<_, String>((record, bytes))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    let maintenance_app = app.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::update_maintenance::install(
-            &maintenance_app,
-            &bytes,
-            &record.version,
-            record
-                .package_kind
-                .as_deref()
-                .ok_or("Verified update format was not retained")?,
-            &receipt,
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    #[cfg(windows)]
-    {
-        // A ready supervisor now owns the handoff. It waits for this process,
-        // retains post-exit errors and restarts with the original user's token.
-        crate::save_main_window_state(&app, "install_update");
-        crate::perform_process_exit_cleanup().await;
-        crate::crash_diagnostics::mark_clean_shutdown("install_update");
-        app.cleanup_before_exit();
-        std::process::exit(0);
-    }
-    #[cfg(not(windows))]
-    super::system_api::restart_app(app, Default::default()).await
+    Ok((public_key, signature))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[cfg(windows)]
-    #[test]
-    fn machine_installs_request_elevation_even_in_writable_custom_directories() {
-        let root = tempfile::tempdir().unwrap();
-        assert!(!windows_installation_scope(root.path())
-            .unwrap()
-            .requires_machine_access());
-        std::fs::write(
-            root.path().join(".openbitfun-installed.json"),
-            br#"{"allUsers":true}"#,
-        )
-        .unwrap();
-        assert!(windows_installation_scope(root.path())
-            .unwrap()
-            .requires_machine_access());
-        std::fs::remove_file(root.path().join(".openbitfun-installed.json")).unwrap();
-        std::fs::create_dir(root.path().join(".openbitfun-maintenance")).unwrap();
-        std::fs::write(
-            root.path().join(".openbitfun-maintenance/journal.json"),
-            br#"{"integrations":{"registry":{"machine":true}}}"#,
-        )
-        .unwrap();
-        assert!(windows_installation_scope(root.path())
-            .unwrap()
-            .requires_machine_access());
+    fn package_kind() -> &'static str {
+        "nsh-app"
     }
+
+    fn read_record(
+        dir: &Path,
+        current: &semver::Version,
+        platform: &str,
+    ) -> Result<Option<PendingUpdateRecord>, String> {
+        read_record_for_kind(dir, current, platform, package_kind())
+    }
+
+    use super::*;
 
     #[test]
     fn download_request_preserves_legacy_payloads_and_checks_the_selected_version() {
         let legacy: DownloadUpdateRequest = serde_json::from_str("{}").unwrap();
-        assert!(legacy.validate_version("2.0.0").is_ok());
+        let expected = semver::Version::parse("2.0.0-beta.10").unwrap();
+        let newer = semver::Version::parse("2.0.0-beta.12").unwrap();
+        assert!(legacy.validate_version(&expected).is_ok());
         let roundtrip: DownloadUpdateRequest =
             serde_json::from_str(&serde_json::to_string(&legacy).unwrap()).unwrap();
         assert!(roundtrip.expected_version.is_none());
+        assert!(!roundtrip.allow_newer_version);
         let request: DownloadUpdateRequest =
-            serde_json::from_str(r#"{"expectedVersion":"2.0.0","futureField":true}"#).unwrap();
-        assert!(request.validate_version("2.0.0").is_ok());
+            serde_json::from_str(r#"{"expectedVersion":"2.0.0-beta.10","futureField":true}"#)
+                .unwrap();
+        assert!(request.validate_version(&expected).is_ok());
         assert!(request
-            .validate_version("2.1.0")
+            .validate_version(&newer)
             .unwrap_err()
             .contains("Update version changed"));
+        let request: DownloadUpdateRequest =
+            serde_json::from_str(r#"{"expectedVersion":"2.0.0-beta.10","allowNewerVersion":true}"#)
+                .unwrap();
+        assert!(request.validate_version(&expected).is_ok());
+        assert!(request.validate_version(&newer).is_ok());
+        let older = semver::Version::parse("2.0.0-beta.9").unwrap();
+        assert!(request.validate_version(&older).is_err());
     }
 
     fn record(bytes: &[u8]) -> PendingUpdateRecord {
@@ -584,65 +466,6 @@ mod tests {
         let roundtrip: PendingUpdateRecord =
             serde_json::from_slice(&serde_json::to_vec(&decoded).unwrap()).unwrap();
         assert_eq!(roundtrip.version, "2.0.0");
-    }
-
-    #[test]
-    fn legacy_cache_is_readable_and_only_verified_matching_packages_are_migrated() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut record = record(b"package");
-        record.package_kind = None;
-        save_package(dir.path(), &record, b"package").unwrap();
-        let mut old = serde_json::to_value(&record).unwrap();
-        old.as_object_mut().unwrap().remove("packageKind");
-        std::fs::write(
-            dir.path().join(RECORD_NAME),
-            serde_json::to_vec(&old).unwrap(),
-        )
-        .unwrap();
-        assert!(read_record(dir.path(), &"1.0.0".parse().unwrap(), "test")
-            .unwrap()
-            .is_some());
-        let original = std::fs::read(dir.path().join(RECORD_NAME)).unwrap();
-        assert!(
-            migrate_verified_legacy_record(dir.path(), &mut record, b"ambiguous", "nsis").is_err()
-        );
-        assert_eq!(
-            std::fs::read(dir.path().join(RECORD_NAME)).unwrap(),
-            original
-        );
-        let bytes = b"MZfixture-OPENBITFUN_MAINTENANCE_V1";
-        record = self::record(bytes);
-        record.package_kind = None;
-        save_package(dir.path(), &record, bytes).unwrap();
-        assert!(verify_package(bytes, &record, "invalid-key").is_err());
-        assert_eq!(
-            serde_json::from_slice::<PendingUpdateRecord>(
-                &std::fs::read(dir.path().join(RECORD_NAME)).unwrap()
-            )
-            .unwrap()
-            .package_kind,
-            None
-        );
-        migrate_verified_legacy_record(dir.path(), &mut record, bytes, "nsis").unwrap();
-        assert_eq!(
-            serde_json::from_slice::<PendingUpdateRecord>(
-                &std::fs::read(dir.path().join(RECORD_NAME)).unwrap()
-            )
-            .unwrap()
-            .package_kind
-            .as_deref(),
-            Some("nsis")
-        );
-        record.package_kind = Some("other-format".into());
-        save_package(dir.path(), &record, b"package").unwrap();
-        assert!(read_record(dir.path(), &"1.0.0".parse().unwrap(), "test")
-            .unwrap_err()
-            .contains("installation format"));
-        assert!(dir.path().join(record.package_name().unwrap()).is_file());
-        let mut legacy = serde_json::to_value(&record).unwrap();
-        legacy.as_object_mut().unwrap().remove("packageKind");
-        let decoded: PendingUpdateRecord = serde_json::from_value(legacy).unwrap();
-        assert!(decoded.package_kind.is_none());
     }
 
     #[test]

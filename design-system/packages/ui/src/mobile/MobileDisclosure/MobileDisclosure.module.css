@@ -13,5 +13,4 @@
   .chevron { inline-size: 16px; block-size: 16px; flex: 0 0 16px; transition: transform var(--openbitfun-motion-duration-fast) var(--openbitfun-motion-easing-standard); }
   .root[data-open="true"] .chevron { transform: rotate(90deg); }
   .body { padding: 0 0 var(--openbitfun-space-3) calc(20px + var(--openbitfun-space-2)); }
-  @media (prefers-reduced-motion: reduce) { .chevron { transition: none; } }
 }

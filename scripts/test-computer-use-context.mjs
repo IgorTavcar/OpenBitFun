@@ -27,12 +27,13 @@ sha1 = "0.10"
   await writeFile(join(dir, 'lib.rs'), `#![allow(dead_code)]
 extern crate self as openbitfun_core;
 extern crate self as openbitfun_agent_tools;
-#[path = ${source('src/crates/execution/tool-contracts/src/computer_use.rs')}]
+extern crate self as tool_contracts;
+#[path = ${source('third_party/agent-sdk/src/crates/runtime/src/tool_contracts/computer_use.rs')}]
 pub mod computer_use_contract;
 pub use computer_use_contract as computer_use;
-#[path = ${source('src/crates/execution/tool-contracts/src/computer_use_control.rs')}]
+#[path = ${source('third_party/agent-sdk/src/crates/runtime/src/tool_contracts/computer_use_control.rs')}]
 pub mod computer_use_control;
-#[path = ${source('src/crates/execution/tool-contracts/src/computer_use_geometry.rs')}]
+#[path = ${source('third_party/agent-sdk/src/crates/runtime/src/tool_contracts/computer_use_geometry.rs')}]
 pub mod computer_use_geometry;
 #[path = ${source('src/crates/services/computer-use/src/computer_use/control_session/admission.rs')}]
 mod control_admission;
@@ -47,6 +48,8 @@ mod ocr_context;
 mod interactive_filter;
 #[path = ${source('src/crates/services/computer-use/src/computer_use/ax_snapshot_digest.rs')}]
 mod ax_snapshot_digest;
+#[path = ${source('src/crates/services/computer-use/src/computer_use/ax_tree_diff.rs')}]
+mod ax_tree_diff;
 #[path = ${source('src/crates/services/computer-use/src/computer_use/windows_window_target.rs')}]
 mod windows_window_target;
 #[path = ${source('src/crates/assembly/core/src/agentic/tools/browser_control/snapshot_context.rs')}]

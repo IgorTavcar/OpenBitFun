@@ -69,6 +69,7 @@ fn pending_session_operation_blocks_runtime_action(
                 ActionHandler::Sessions
                     | ActionHandler::ForkSession
                     | ActionHandler::RenameSession
+                    | ActionHandler::PruneSession
                     | ActionHandler::CompactSession
                     | ActionHandler::Init
             ))
@@ -96,6 +97,7 @@ pub(crate) fn pending_workspace_diff_blocks_runtime_action(
                 | ActionHandler::Reload
                 | ActionHandler::Init
                 | ActionHandler::WorkspaceDiff
+                | ActionHandler::PruneSession
                 | ActionHandler::CompactSession
                 | ActionHandler::SubmitInput
                 | ActionHandler::Interrupt
@@ -132,7 +134,11 @@ fn native_command_reconfirmation_is_required(
 }
 
 fn builtin_arguments_route(route: CommandRoute, handler: ActionHandler) -> bool {
-    route == CommandRoute::Builtin && handler == ActionHandler::RenameSession
+    route == CommandRoute::Builtin
+        && matches!(
+            handler,
+            ActionHandler::RenameSession | ActionHandler::PruneSession
+        )
 }
 
 fn builtin_arguments_error(
@@ -470,8 +476,9 @@ impl ChatMode {
             native_choice_is_active,
         );
         let route = if selected_native_once
-            && builtin_action.is_some_and(|action| action.handler == ActionHandler::RenameSession)
-        {
+            && builtin_action.is_some_and(|action| {
+                builtin_arguments_route(CommandRoute::Builtin, action.handler)
+            }) {
             CommandRoute::Builtin
         } else {
             command_route(
@@ -494,6 +501,10 @@ impl ChatMode {
                 let state = self.action_state(chat_state.is_processing, false);
                 if !action.available(state) {
                     chat_view.set_status(Some(action.unavailable_message(state)));
+                    return Ok(None);
+                }
+                if action.handler == ActionHandler::PruneSession {
+                    self.prune_session(arguments, chat_view, chat_state, rt_handle);
                     return Ok(None);
                 }
                 return self.start_session_rename(arguments, chat_view, chat_state, rt_handle);
@@ -1172,6 +1183,7 @@ impl ChatMode {
                 chat_view.set_input("/goal ");
                 chat_view.set_status(Some("Usage: /goal <objective>. Goal controls are available in the desktop goal menu.".to_string()));
             }
+            ActionHandler::PruneSession => self.prune_session("", chat_view, chat_state, rt_handle),
             ActionHandler::CompactSession => {
                 self.start_session_compaction(chat_view, chat_state, rt_handle);
             }
@@ -1418,6 +1430,43 @@ impl ChatMode {
             editor_error,
             overwrite_confirmed,
         });
+    }
+
+    fn prune_session(
+        &self,
+        arguments: &str,
+        chat_view: &mut ChatView,
+        chat_state: &ChatState,
+        rt_handle: &tokio::runtime::Handle,
+    ) {
+        if self.pending_session_operation.is_some() || self.pending_workspace_diff.is_some() {
+            chat_view.set_status(Some(
+                "Wait for the current session operation to finish.".into(),
+            ));
+            return;
+        }
+        let keep = match openbitfun_core::agentic::session_policy::prune_turn_count(Some(arguments))
+        {
+            Ok(keep) => keep,
+            Err(usage) => {
+                chat_view.set_status(Some(usage.into()));
+                return;
+            }
+        };
+        let result = tokio::task::block_in_place(|| {
+            rt_handle.block_on(self.agent.prune_session(&chat_state.core_session_id, keep))
+        });
+        let message = match result {
+            Ok(stats) => {
+                let mut message = format!("Pruned context: kept {} recent turns and {} earlier user messages, replaced {} images. Original chat history is available.", stats.recent_turns, stats.earlier_user_messages, stats.images_replaced);
+                if stats.exceeds_window {
+                    message.push_str(" Context still too large. Try /prune 1 or /prune 0.");
+                }
+                message
+            }
+            Err(error) => format!("Could not prune context: {error}"),
+        };
+        chat_view.set_status(Some(message));
     }
 
     fn start_session_compaction(

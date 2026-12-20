@@ -73,6 +73,7 @@ export const noCoreDependencyCrates = [
   'terminal',
   'tool-runtime',
   'office-documents',
+  'native-ui',
   'transport',
   'webdriver',
 ];
@@ -80,15 +81,15 @@ export const noCoreDependencyCrates = [
 export const forbiddenManifestDependencyRules = [
   {
     dependencyNames: ['openbitfun-miniapp-ipc'],
-    scanRoots: ['src/apps', 'src/crates', 'OpenBitFun-Installer/src-tauri'],
+    scanRoots: ['src/apps', 'src/crates'],
     workspaceManifestPath: 'Cargo.toml',
-    allowManifestPaths: ['src/apps/desktop/Cargo.toml', 'src/apps/miniapp-shell/Cargo.toml'],
-    reason: 'the private MiniApp window protocol has two local Desktop consumers',
-    message: 'miniapp-ipc is private to Desktop and its lightweight MiniApp shell',
+    allowManifestPaths: ['src/apps/desktop/Cargo.toml'],
+    reason: 'the private MiniApp window protocol is owned by the local Desktop backend',
+    message: 'miniapp-ipc is private to Desktop',
   },
   {
     dependencyNames: ['rmcp'],
-    scanRoots: ['src/apps', 'src/crates', 'OpenBitFun-Installer/src-tauri'],
+    scanRoots: ['src/apps', 'src/crates'],
     workspaceManifestPath: 'Cargo.toml',
     forbidWorkspaceAliases: false,
     allowManifestPaths: [
@@ -99,7 +100,7 @@ export const forbiddenManifestDependencyRules = [
   },
   {
     dependencyNames: ['openbitfun-agent-runtime-ipc'],
-    scanRoots: ['src/apps', 'src/crates', 'OpenBitFun-Installer/src-tauri'],
+    scanRoots: ['src/apps', 'src/crates'],
     workspaceManifestPath: 'Cargo.toml',
     allowManifestPaths: ['src/apps/cli/Cargo.toml'],
     reason: 'the private local IPC protocol has one reviewed first-party Shared TUI consumer',
@@ -107,20 +108,8 @@ export const forbiddenManifestDependencyRules = [
       'agent-runtime-ipc may only be consumed by the CLI Shared TUI adapter; SDK Host, GUI, remote, and other products require separate review',
   },
   {
-    dependencyNames: ['sherpa-onnx'],
-    scanRoots: ['src/apps', 'src/crates', 'OpenBitFun-Installer/src-tauri'],
-    forbidWorkspaceAliases: false,
-    allowManifestPaths: [
-      'src/crates/services/services-integrations/Cargo.toml',
-    ],
-    reason:
-      'speech recognition engines are concrete integration service dependencies',
-    message:
-      'sherpa-onnx must stay in services-integrations and be injected by a product composition root',
-  },
-  {
     dependencyNames: ['openbitfun-opencode-adapter'],
-    scanRoots: ['src/apps', 'src/crates', 'OpenBitFun-Installer/src-tauri'],
+    scanRoots: ['src/apps', 'src/crates'],
     workspaceManifestPath: 'Cargo.toml',
     allowManifestPaths: [
       'src/crates/adapters/opencode-adapter/Cargo.toml',
@@ -134,7 +123,7 @@ export const forbiddenManifestDependencyRules = [
   },
   {
     dependencyNames: ['openbitfun-dsh-adapter'],
-    scanRoots: ['src/apps', 'src/crates', 'OpenBitFun-Installer/src-tauri'],
+    scanRoots: ['src/apps', 'src/crates'],
     workspaceManifestPath: 'Cargo.toml',
     allowManifestPaths: [
       'src/crates/adapters/dsh-adapter/Cargo.toml',
@@ -147,7 +136,7 @@ export const forbiddenManifestDependencyRules = [
   },
   {
     dependencyNames: ['openbitfun-opencode-plugin-host'],
-    scanRoots: ['src/apps', 'src/crates', 'OpenBitFun-Installer/src-tauri'],
+    scanRoots: ['src/apps', 'src/crates'],
     workspaceManifestPath: 'Cargo.toml',
     allowManifestPaths: [
       'src/crates/adapters/opencode-plugin-host/Cargo.toml',
@@ -166,7 +155,7 @@ export const forbiddenManifestDependencyRules = [
     ['openbitfun-pi-adapter', 'pi-adapter'],
   ].map(([dependencyName, crateName]) => ({
     dependencyNames: [dependencyName],
-    scanRoots: ['src/apps', 'src/crates', 'OpenBitFun-Installer/src-tauri'],
+    scanRoots: ['src/apps', 'src/crates'],
     workspaceManifestPath: 'Cargo.toml',
     allowManifestPaths: [
       `src/crates/adapters/${crateName}/Cargo.toml`,
@@ -177,7 +166,7 @@ export const forbiddenManifestDependencyRules = [
   })),
   {
     dependencyNames: ['openbitfun-static-hook-support'],
-    scanRoots: ['src/apps', 'src/crates', 'OpenBitFun-Installer/src-tauri'],
+    scanRoots: ['src/apps', 'src/crates'],
     workspaceManifestPath: 'Cargo.toml',
     allowManifestPaths: [
       'src/crates/adapters/static-hook-support/Cargo.toml',

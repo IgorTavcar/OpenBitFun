@@ -13,6 +13,7 @@ chrono = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 log = { workspace = true }
+url = { workspace = true }
 ts-rs = { workspace = true, optional = true }
 
 [features]

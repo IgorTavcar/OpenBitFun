@@ -38,6 +38,8 @@ struct Request {
     account_user_id: String,
     #[serde(default)]
     shutdown: bool,
+    #[serde(default)]
+    web_url: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Response {
@@ -188,6 +190,13 @@ async fn serve(stream: TcpStream, token: &str, host: Arc<CliRemoteControlHost>) 
             );
             host.request_shutdown();
             Ok(json!({"shutdownRequested":true}))
+        } else if request.web_url {
+            anyhow::ensure!(
+                matches!(request.command, RemoteControlRequest::Status),
+                "Invalid web_url envelope"
+            );
+            let info = crate::obp_host::start_web_loopback().await?;
+            Ok(serde_json::to_value(info)?)
         } else {
             host.execute_for_account(request.command, &request.account_user_id)
                 .await
@@ -240,16 +249,12 @@ pub(crate) async fn invoke(
     runtime: &Arc<CliRuntimeContext>,
     command: RemoteControlRequest,
 ) -> Result<Value> {
-    if matches!(
-        &command,
-        RemoteControlRequest::Start {
-            method: openbitfun_product_domains::remote_control::RemoteControlMethod::Lan,
-            ..
-        } | RemoteControlRequest::Stop {
-            method: openbitfun_product_domains::remote_control::RemoteControlMethod::Lan
+    if let RemoteControlRequest::Start { method, .. } | RemoteControlRequest::Stop { method } =
+        &command
+    {
+        if method.bot_type().is_none() {
+            anyhow::bail!("unsupported: OpenBitFun 2.0 has no Mobile Web or LAN relay. Other devices of this account control this host over OpenBitFun Link while remote control is on (`openbitfun remote-control on|off`); nothing was started or stopped");
         }
-    ) {
-        anyhow::bail!("unsupported: This CLI host has no embedded LAN Relay; use Mobile Web with the configured account Relay");
     }
     if let Some(host) = crate::remote_control::daemon_host() {
         return host.execute(command).await;
@@ -299,7 +304,10 @@ pub(crate) async fn invoke(
                     }
                 }
                 let mut child = match process.spawn().context("start CLI Remote Connect daemon") {
-                    Ok(child) => child,
+                    Ok(child) => {
+                        let _ = super::pid::write_detached_pid_file(child.id());
+                        child
+                    }
                     Err(error) => {
                         restore_caller_routing(runtime).await;
                         return Err(error);
@@ -336,6 +344,7 @@ pub(crate) async fn invoke(
         command,
         account_user_id,
         shutdown: false,
+        web_url: false,
     };
     let result = tokio::time::timeout(TIMEOUT, async {
         write_frame(&mut stream, &request).await?;
@@ -401,12 +410,68 @@ pub(crate) fn request_shutdown() -> bool {
             command: RemoteControlRequest::Status,
             account_user_id: String::new(),
             shutdown: true,
+            web_url: false,
         })?;
         stream.write_all(&(bytes.len() as u32).to_be_bytes())?;
         stream.write_all(&bytes)?;
         Ok(())
     })();
     result.is_ok()
+}
+
+/// Result of asking a running CLI daemon for its local/LAN Web UI URLs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DaemonWebUrl {
+    Running(crate::obp_host::WebLoopbackInfo),
+    OutdatedDaemon,
+    NotRunning,
+}
+
+fn parse_web_url_response(response: Response) -> Result<DaemonWebUrl> {
+    match (response.result, response.error) {
+        (Some(result), None) => {
+            if result.get("ownerUrl").and_then(Value::as_str).is_some() {
+                let info: crate::obp_host::WebLoopbackInfo =
+                    serde_json::from_value(result).context("unreadable daemon web UI response")?;
+                Ok(DaemonWebUrl::Running(info))
+            } else {
+                // An older daemon ignores the `web_url` field and answers Status instead.
+                Ok(DaemonWebUrl::OutdatedDaemon)
+            }
+        }
+        (_, Some(error)) => Err(anyhow!(error)),
+        _ => Err(anyhow!("Invalid daemon management response")),
+    }
+}
+
+/// Ask the running background CLI daemon for its live Web UI URLs (starting its
+/// local/LAN listener on demand if not yet bound).
+pub(crate) async fn query_web_url() -> Result<DaemonWebUrl> {
+    let (mut stream, discovery) = match connect().await {
+        Ok(connection) => connection,
+        Err(_) => {
+            return Ok(if super::is_daemon_running() {
+                DaemonWebUrl::OutdatedDaemon
+            } else {
+                DaemonWebUrl::NotRunning
+            });
+        }
+    };
+    let request = Request {
+        version: VERSION,
+        token: discovery.token,
+        command: RemoteControlRequest::Status,
+        account_user_id: String::new(),
+        shutdown: false,
+        web_url: true,
+    };
+    let response = tokio::time::timeout(Duration::from_secs(10), async {
+        write_frame(&mut stream, &request).await?;
+        read_frame::<Response>(&mut stream).await
+    })
+    .await
+    .map_err(|_| anyhow!("Timed out waiting for daemon Web UI status"))??;
+    parse_web_url_response(response)
 }
 
 async fn restore_caller_routing(runtime: &Arc<CliRuntimeContext>) {
@@ -510,6 +575,7 @@ mod tests {
                     command: RemoteControlRequest::Status,
                     account_user_id: "account".into(),
                     shutdown: false,
+                    web_url: false,
                 },
             )
             .await
@@ -541,5 +607,35 @@ mod tests {
             .to_string()
             .contains("length"));
         client.await.unwrap();
+    }
+
+    #[test]
+    fn parse_web_url_response_handles_running_and_outdated_daemon() {
+        let running = parse_web_url_response(Response {
+            result: Some(json!({
+                "loopbackUrl": "http://127.0.0.1:47610/",
+                "ownerUrl": "http://127.0.0.1:47610/?token=abc",
+                "lanUrl": "http://192.168.43.30:47610/",
+                "lanOwnerUrl": "http://192.168.43.30:47610/?token=abc",
+            })),
+            error: None,
+        })
+        .unwrap();
+        assert_eq!(
+            running,
+            DaemonWebUrl::Running(crate::obp_host::WebLoopbackInfo {
+                loopback_url: "http://127.0.0.1:47610/".into(),
+                owner_url: "http://127.0.0.1:47610/?token=abc".into(),
+                lan_url: Some("http://192.168.43.30:47610/".into()),
+                lan_owner_url: Some("http://192.168.43.30:47610/?token=abc".into()),
+            })
+        );
+
+        let outdated = parse_web_url_response(Response {
+            result: Some(json!({ "daemonRunning": true })),
+            error: None,
+        })
+        .unwrap();
+        assert_eq!(outdated, DaemonWebUrl::OutdatedDaemon);
     }
 }

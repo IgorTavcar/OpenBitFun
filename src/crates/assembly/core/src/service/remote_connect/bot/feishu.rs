@@ -19,12 +19,10 @@ use tokio::sync::RwLock;
 use super::command_router::{
     complete_im_bot_pairing, current_bot_language, execute_forwarded_turn, handle_command,
     parse_command, BotAction, BotChatState, BotInteractionHandler, BotInteractiveRequest,
-    BotLanguage, BotMessageSender, HandleResult,
+    BotLanguage, BotTurnMessage, BotTurnMessageSender, HandleResult,
 };
 use super::pairing_gate::{PairingGate, UnpairedDecision};
-use super::{
-    load_bot_persistence, BotConfig, BotRuntimeFence, SavedBotConnection, WorkspaceFileContent,
-};
+use super::{BotConfig, BotRuntimeFence, SavedBotConnection, WorkspaceFileContent};
 use crate::service::remote_connect::remote_server::ImageAttachment;
 
 /// Feishu Open Platform calls this adapter makes. The provider client is the
@@ -109,6 +107,8 @@ pub struct FeishuBot {
     /// Final replies that could not be delivered, resent with the chat's next
     /// message.
     held_replies: super::HeldReplies<String>,
+    /// Last `(bound_device_id, bound_session_id)` announced to Fleet digests.
+    last_published_binding: std::sync::Mutex<Option<(Option<String>, Option<String>)>>,
 }
 
 /// Bound on one ping write. A half-open socket can accept writes for a while,
@@ -196,6 +196,204 @@ impl FeishuBot {
             runtime_fence,
             event_deduper: Default::default(),
             held_replies: Default::default(),
+            last_published_binding: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Returns `(bound_device_id, bound_session_id)` for this channel's paired
+    /// chat so Fleet digests expose which device/session this channel follows.
+    pub async fn active_bound_target(&self) -> Option<(Option<String>, Option<String>)> {
+        let states = self.chat_states.read().await;
+        states.values().find(|state| state.paired).map(|state| {
+            (
+                state
+                    .active_remote_device
+                    .as_ref()
+                    .map(|dev| dev.device_id.clone()),
+                state.current_session_id.clone(),
+            )
+        })
+    }
+
+    /// Handles a direct push from any runtime device in the account
+    /// (`fleet_bot_deliver` -> `bot_channel_deliver`).
+    pub async fn handle_channel_delivery(
+        &self,
+        chat_id_override: Option<&str>,
+        payload: openbitfun_product_domains::fleet::BotChannelDeliveryPayload,
+    ) -> std::result::Result<bool, String> {
+        use openbitfun_product_domains::fleet::BotChannelDeliveryPayload;
+
+        if !self.runtime_fence.is_lifecycle_current() {
+            return Ok(false);
+        }
+        let epoch = self.runtime_fence.identity_epoch();
+        let requested_chat = chat_id_override.map(str::trim).filter(|id| !id.is_empty());
+
+        let resolve_chat = |states: &HashMap<String, BotChatState>| -> Option<String> {
+            match requested_chat {
+                Some(chat_id) => states
+                    .get(chat_id)
+                    .filter(|state| state.paired)
+                    .map(|_| chat_id.to_string()),
+                None => states
+                    .iter()
+                    .find(|(_, state)| state.paired)
+                    .map(|(chat_id, _)| chat_id.clone()),
+            }
+        };
+
+        let local_device_id = match super::bot_fleet_port() {
+            Some(port) => port.local_device_id().await,
+            None => None,
+        };
+
+        match payload {
+            BotChannelDeliveryPayload::ProcessSegment { text, .. }
+            | BotChannelDeliveryPayload::SystemNotice { text, .. } => {
+                let Some(chat_id) = resolve_chat(&*self.chat_states.read().await) else {
+                    return Ok(false);
+                };
+                if text.trim().is_empty() {
+                    return Ok(false);
+                }
+                self.send_message(&chat_id, &text)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                Ok(true)
+            }
+            BotChannelDeliveryPayload::Interaction {
+                session_id,
+                source_device_id,
+                source_device_name,
+                tool_id,
+                tool_name,
+                status,
+                input_preview,
+                tool_input,
+                ..
+            } => {
+                let Some(chat_id) = resolve_chat(&*self.chat_states.read().await) else {
+                    return Ok(false);
+                };
+                let language = current_bot_language().await;
+                let Some(interaction) = super::command_router::build_pushed_interaction(
+                    &session_id,
+                    &source_device_id,
+                    &source_device_name,
+                    local_device_id.as_deref(),
+                    tool_id,
+                    tool_name,
+                    status,
+                    input_preview,
+                    tool_input,
+                    language,
+                ) else {
+                    return Ok(false);
+                };
+                self.deliver_interaction(&chat_id, interaction, epoch).await;
+                Ok(true)
+            }
+            BotChannelDeliveryPayload::FinalResult {
+                session_id,
+                source_device_id,
+                display_text,
+                full_text,
+                completed_tool_ids,
+                ..
+            } => {
+                let Some(chat_id) = resolve_chat(&*self.chat_states.read().await) else {
+                    return Ok(false);
+                };
+                if !self.runtime_fence.is_lifecycle_current()
+                    || self.runtime_fence.identity_epoch() != epoch
+                    || !super::chat_is_paired(&self.chat_states, chat_id.as_str()).await
+                {
+                    return Ok(false);
+                }
+                let remote_target = (!source_device_id.trim().is_empty()
+                    && local_device_id.as_deref() != Some(source_device_id.as_str()))
+                .then(|| {
+                    super::command_router::remote_target_for_pushed_device(
+                        source_device_id.clone(),
+                        String::new(),
+                        session_id.clone(),
+                    )
+                });
+                if let Some(next) = super::retire_remote_interactions(
+                    &self.chat_states,
+                    &chat_id,
+                    remote_target.as_ref(),
+                    &completed_tool_ids,
+                    &self.runtime_fence,
+                    epoch,
+                )
+                .await
+                {
+                    self.deliver_interaction(&chat_id, next, epoch).await;
+                }
+                if !display_text.trim().is_empty() {
+                    self.deliver_final_reply(&chat_id, &display_text).await;
+                }
+                self.notify_files_ready(
+                    &chat_id,
+                    &session_id,
+                    remote_target.as_ref(),
+                    &full_text,
+                    epoch,
+                )
+                .await;
+                Ok(true)
+            }
+            BotChannelDeliveryPayload::ProactiveResult {
+                session_id,
+                turn_id,
+                source_device_id,
+                text,
+            } => {
+                if text.trim().is_empty() || super::is_bot_owned_turn(&turn_id) {
+                    return Ok(false);
+                }
+                let remote_source = (!source_device_id.trim().is_empty()
+                    && local_device_id.as_deref() != Some(source_device_id.as_str()))
+                .then(|| source_device_id.clone());
+                let chats: Vec<String> = {
+                    let states = self.chat_states.read().await;
+                    states
+                        .iter()
+                        .filter(|(chat_id, state)| {
+                            if let Some(requested) = requested_chat {
+                                if chat_id.as_str() != requested {
+                                    return false;
+                                }
+                            }
+                            if !state.paired
+                                || state.current_session_id.as_deref() != Some(session_id.as_str())
+                            {
+                                return false;
+                            }
+                            match remote_source.as_deref() {
+                                None => {
+                                    !state.account_remote_context
+                                        && state.active_remote_device.is_none()
+                                }
+                                Some(device_id) => state
+                                    .active_remote_device
+                                    .as_ref()
+                                    .is_some_and(|dev| dev.device_id == device_id),
+                            }
+                        })
+                        .map(|(chat_id, _)| chat_id.clone())
+                        .collect()
+                };
+                if chats.is_empty() {
+                    return Ok(false);
+                }
+                for chat_id in chats {
+                    self.deliver_final_reply(&chat_id, &text).await;
+                }
+                Ok(true)
+            }
         }
     }
 
@@ -764,6 +962,29 @@ impl FeishuBot {
         self.send_handle_result(chat_id, &result).await.ok();
 
         if let Some(forward) = result.forward_to_session {
+            super::mark_bot_owned_turn(&forward.turn_id);
+            if forward.remote_target.is_some() {
+                match super::command_router::try_start_remote_push_turn(&forward, "feishu", chat_id)
+                    .await
+                {
+                    Some(Ok(resp)) if resp.status == "steered" => {
+                        let s = super::locale::strings_for(current_bot_language().await);
+                        let _ = self.send_message(chat_id, s.message_steered).await;
+                        return;
+                    }
+                    Some(Ok(_)) => {
+                        return;
+                    }
+                    Some(Err(err)) => {
+                        let s = super::locale::strings_for(current_bot_language().await);
+                        let _ = self
+                            .send_message(chat_id, &format!("{}{err}", s.send_failed_prefix))
+                            .await;
+                        return;
+                    }
+                    None => {}
+                }
+            }
             let output_session_id = forward.session_id.clone();
             let output_remote_target = forward.remote_target.clone();
             let output_identity_epoch = command_identity_epoch;
@@ -788,27 +1009,33 @@ impl FeishuBot {
                     });
                 let msg_bot = bot.clone();
                 let msg_cid = cid.clone();
-                let sender: BotMessageSender = std::sync::Arc::new(move |text: String| {
-                    let msg_bot = msg_bot.clone();
-                    let msg_cid = msg_cid.clone();
-                    Box::pin(async move {
-                        if !msg_bot.runtime_fence.is_lifecycle_current()
-                            || msg_bot.runtime_fence.identity_epoch() != output_identity_epoch
-                            || !super::chat_is_paired(&msg_bot.chat_states, msg_cid.as_str()).await
-                        {
-                            return;
-                        }
-                        if let Err(err) = msg_bot.send_message(&msg_cid, &text).await {
-                            warn!("Failed to send Feishu intermediate message to {msg_cid}: {err}");
-                        }
-                    })
-                });
-                let verbose_mode = load_bot_persistence().verbose_mode;
+                let sender: BotTurnMessageSender =
+                    std::sync::Arc::new(move |msg: BotTurnMessage| {
+                        let msg_bot = msg_bot.clone();
+                        let msg_cid = msg_cid.clone();
+                        Box::pin(async move {
+                            if !msg_bot.runtime_fence.is_lifecycle_current()
+                                || msg_bot.runtime_fence.identity_epoch() != output_identity_epoch
+                                || !super::chat_is_paired(&msg_bot.chat_states, msg_cid.as_str())
+                                    .await
+                            {
+                                return;
+                            }
+                            let text = match msg {
+                                BotTurnMessage::TextSegment(text)
+                                | BotTurnMessage::SystemNotice(text) => text,
+                            };
+                            if let Err(err) = msg_bot.send_message(&msg_cid, &text).await {
+                                warn!(
+                                    "Failed to send Feishu intermediate message to {msg_cid}: {err}"
+                                );
+                            }
+                        })
+                    });
                 let result = execute_forwarded_turn(
                     forward,
                     Some(handler),
                     Some(sender),
-                    verbose_mode,
                     &bot.runtime_fence,
                     output_identity_epoch,
                 )
@@ -899,6 +1126,31 @@ impl FeishuBot {
             connected_at: chrono::Utc::now().timestamp(),
         };
         self.runtime_fence.persist_connection(connection);
+
+        let binding = state.paired.then(|| {
+            (
+                state
+                    .active_remote_device
+                    .as_ref()
+                    .map(|dev| dev.device_id.clone()),
+                state.current_session_id.clone(),
+            )
+        });
+        let changed = {
+            let mut last = self
+                .last_published_binding
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *last != binding {
+                *last = binding;
+                true
+            } else {
+                false
+            }
+        };
+        if changed && self.runtime_fence.is_lifecycle_current() {
+            super::super::control::notify_bot_state_changed();
+        }
     }
 }
 
@@ -1391,6 +1643,81 @@ mod tests {
         assert_eq!(
             parsed,
             Some(("oc_actual".to_string(), "/switch_workspace".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_delivery_pushes_segments_final_result_and_proactive_output() {
+        use openbitfun_product_domains::fleet::BotChannelDeliveryPayload;
+
+        let (fake, bot) = connected_bot().await;
+        {
+            let mut states = bot.chat_states.write().await;
+            let state = states.get_mut(OWNER).unwrap();
+            state.select_remote_device(super::super::RemoteDeviceTarget {
+                device_id: "mac-dev".into(),
+                device_name: "MacBookPro".into(),
+            });
+            state.current_session_id = Some("sess-mac".into());
+        }
+        assert_eq!(
+            bot.active_bound_target().await,
+            Some((Some("mac-dev".into()), Some("sess-mac".into())))
+        );
+
+        assert!(bot
+            .handle_channel_delivery(
+                Some(OWNER),
+                BotChannelDeliveryPayload::ProcessSegment {
+                    turn_id: "fs-push-1".into(),
+                    text: "Inspecting files".into(),
+                },
+            )
+            .await
+            .unwrap());
+        assert!(bot
+            .handle_channel_delivery(
+                Some(OWNER),
+                BotChannelDeliveryPayload::FinalResult {
+                    turn_id: "fs-push-1".into(),
+                    session_id: "sess-mac".into(),
+                    source_device_id: "mac-dev".into(),
+                    display_text: "Done".into(),
+                    full_text: "Inspecting files\n\nDone".into(),
+                    completed_tool_ids: vec![],
+                },
+            )
+            .await
+            .unwrap());
+        assert!(bot
+            .handle_channel_delivery(
+                None,
+                BotChannelDeliveryPayload::ProactiveResult {
+                    session_id: "sess-mac".into(),
+                    turn_id: "fs-sched-1".into(),
+                    source_device_id: "mac-dev".into(),
+                    text: "Nightly job succeeded".into(),
+                },
+            )
+            .await
+            .unwrap());
+
+        assert_eq!(
+            fake.sent_to(OWNER),
+            vec![
+                Sent::Text {
+                    chat_id: OWNER.into(),
+                    text: "Inspecting files".into(),
+                },
+                Sent::Text {
+                    chat_id: OWNER.into(),
+                    text: "Done".into(),
+                },
+                Sent::Text {
+                    chat_id: OWNER.into(),
+                    text: "Nightly job succeeded".into(),
+                },
+            ]
         );
     }
 }

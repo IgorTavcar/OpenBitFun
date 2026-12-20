@@ -1,5 +1,6 @@
 //! Desktop transport for execution-host-owned model pools.
 
+use crate::host::State;
 use crate::runtime::DesktopRuntimeContext;
 use openbitfun_core::agentic::coordination::ConversationCoordinator;
 use openbitfun_core::service::config::get_global_config_service;
@@ -9,8 +10,6 @@ use openbitfun_core_types::model_pool::{
 };
 use serde::Deserialize;
 use std::sync::Arc;
-use tauri::State;
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveModelPoolRequest {
@@ -41,7 +40,7 @@ pub struct SessionModelTargetRequest {
     pub include_internal: bool,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_model_pools() -> Result<ModelPoolDocument, String> {
     let service = get_global_config_service()
         .await
@@ -54,7 +53,7 @@ pub async fn get_model_pools() -> Result<ModelPoolDocument, String> {
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn save_model_pool(request: SaveModelPoolRequest) -> Result<ModelPoolDocument, String> {
     let service = get_global_config_service()
         .await
@@ -67,7 +66,7 @@ pub async fn save_model_pool(request: SaveModelPoolRequest) -> Result<ModelPoolD
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn delete_model_pool(request: ModelPoolRequest) -> Result<ModelPoolDocument, String> {
     let service = get_global_config_service()
         .await
@@ -80,7 +79,7 @@ pub async fn delete_model_pool(request: ModelPoolRequest) -> Result<ModelPoolDoc
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_model_pool_status(
     coordinator: State<'_, Arc<ConversationCoordinator>>,
     request: ModelPoolRequest,
@@ -108,7 +107,7 @@ async fn ensure_session(
     .await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_session_model_target(
     runtime: State<'_, DesktopRuntimeContext>,
     request: SessionModelTargetRequest,
@@ -123,12 +122,12 @@ pub async fn get_session_model_target(
         request.include_internal,
     )
     .await?;
-    Ok(openbitfun_core::agentic::session::session_model_target(
-        session,
-    ))
+    openbitfun_core::agentic::session::read_session_model_target(session)
+        .await
+        .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn update_session_model_target(
     runtime: State<'_, DesktopRuntimeContext>,
     request: SessionModelTargetRequest,
@@ -150,7 +149,7 @@ pub struct RetryModelPoolMemberRequest {
     pub model_id: String,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn retry_model_pool_member(
     coordinator: State<'_, Arc<ConversationCoordinator>>,
     request: RetryModelPoolMemberRequest,

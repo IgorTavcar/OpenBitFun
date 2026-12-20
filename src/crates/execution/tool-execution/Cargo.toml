@@ -1,28 +1,33 @@
 [package]
 name = "tool-runtime"
 version.workspace = true
+license-file.workspace = true
 edition.workspace = true
+description = "OpenBitFun tool execution primitives"
 
 [features]
 default = []
 shell-analysis = []
-document-read = ["dep:anydoc", "dep:pdf-inspector", "dep:roxmltree", "dep:sha2", "dep:zip"]
+document-read = ["dep:anydoc", "dep:pdf-inspector", "dep:roxmltree", "dep:sha2", "dep:zip", "dep:tar", "dep:flate2", "dep:csv"]
 web-readable = ["dep:htmd", "dep:legible", "dep:readability-js"]
 
 [dependencies]
+obf-agent-runtime = { workspace = true }
 anydoc = { workspace = true, optional = true }
-openbitfun-agent-tools = { path = "../tool-contracts", features = ["computer-use-contract"] }
-openbitfun-core-types = { path = "../../contracts/core-types" }
-openbitfun-events = { path = "../../contracts/events" }
-openbitfun-runtime-ports = { path = "../../contracts/runtime-ports", features = ["workspace-ports"] }
+csv = { workspace = true, optional = true }
+openbitfun-agent-tools = { version = "2.0.0", path = "../tool-contracts", features = ["computer-use-contract"] }
+openbitfun-core-types = { version = "2.0.0", path = "../../contracts/core-types" }
+openbitfun-events = { version = "2.0.0", path = "../../contracts/events" }
+openbitfun-runtime-ports = { version = "2.0.0", path = "../../contracts/runtime-ports", features = ["workspace-ports"] }
 dashmap = { workspace = true }
+futures = { workspace = true }
 globset = { workspace = true }
 dunce = { workspace = true }
 grep-regex = { workspace = true }
 grep-searcher = { workspace = true }
-htmd = { version = "0.5.4", optional = true }
+htmd = { version = "0.6.1", optional = true }
 ignore = { workspace = true }
-legible = { version = "0.4.2", optional = true }
+legible = { version = "0.5.1", optional = true }
 log = { workspace = true }
 pdf-inspector = { workspace = true, optional = true }
 regex = { workspace = true }
@@ -34,6 +39,8 @@ tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time
 tokio-util = { workspace = true, features = ["io-util"] }
 vte = { workspace = true, features = ["ansi"] }
 zip = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
@@ -42,7 +49,7 @@ windows = { workspace = true, features = [
 ] }
 
 [target.'cfg(not(target_env = "ohos"))'.dependencies]
-readability-js = { version = "0.1.5", optional = true }
+readability-js = { version = "0.1.6", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros"] }

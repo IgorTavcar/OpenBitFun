@@ -26,6 +26,8 @@ export const segmentedControlMeta = {
     "color.action.neutral.surfacePressed",
     "space.3",
     "color.content.primary",
+    "color.control.segmented.track",
+    "color.control.segmented.thumb",
     "color.focus.ring",
     "color.surface.raised",
     "color.surface.subtle",

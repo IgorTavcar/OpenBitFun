@@ -17,7 +17,7 @@ use crate::service::session::{SessionMemoryMode, SessionMetadata, SessionStatus}
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use chrono::{SecondsFormat, Utc};
 use futures::future::BoxFuture;
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 use openbitfun_ai_adapters::Message;
 use std::path::Path;
 use std::sync::Arc;
@@ -119,21 +119,7 @@ impl MemoryPhase1Service {
     ) -> OpenBitFunResult<MemoryPhase1RunStats> {
         let started_at = Instant::now();
         let config = MemoryPhase1RuntimeConfig::from_global(&load_global_config().await);
-        info!(
-            "Memory phase1 run started: generate_memories={}, external_context_policy={:?}, max_scan_sessions={}, max_claimed_sessions={}, min_idle_hours={}, max_session_age_days={}, max_running_jobs={}, retry_backoff_seconds={}, lease_seconds={}, extract_model_selector={}",
-            config.generate_memories,
-            config.external_context_policy,
-            config.max_scan_sessions,
-            config.max_claimed_sessions,
-            config.min_idle_hours,
-            config.max_session_age_days,
-            config.max_running_jobs,
-            config.retry_backoff_seconds,
-            config.lease_seconds,
-            config.extract_model_selector
-        );
         if !config.generate_memories {
-            info!("Memory phase1 run skipped because generate_memories is disabled");
             return Ok(MemoryPhase1RunStats::default());
         }
         let path_manager = get_path_manager_arc();
@@ -143,16 +129,10 @@ impl MemoryPhase1Service {
             .await?;
         let scanned_sessions = collection.scanned_sessions;
         let sessions = collection.candidates;
-        info!(
-            "Memory phase1 candidate collection completed: scanned_sessions={}, claimed_candidates={}",
-            scanned_sessions,
-            sessions.len()
-        );
-
         if sessions.is_empty() {
-            info!(
-                "Memory phase1 run completed with no candidates: duration_ms={}",
-                started_at.elapsed().as_millis()
+            log::trace!(
+                "Memory phase1 scan found no candidates: scanned_sessions={}",
+                scanned_sessions
             );
             return Ok(MemoryPhase1RunStats::default());
         }
@@ -238,11 +218,6 @@ impl MemoryPhase1Service {
         let mut candidates = Vec::new();
         let mut scanned_sessions = 0usize;
         for root in collect_local_session_storage_roots().await {
-            debug!(
-                "Memory phase1 scanning workspace sessions: workspace_path={}, session_storage_path={}",
-                root.workspace_path.display(),
-                root.session_storage_path.display()
-            );
             let metadata_list = match persistence
                 .list_session_metadata(&root.session_storage_path)
                 .await
@@ -258,101 +233,36 @@ impl MemoryPhase1Service {
                     continue;
                 }
             };
-            debug!(
-                "Memory phase1 workspace metadata loaded: workspace_path={}, session_storage_path={}, session_count={}",
-                root.workspace_path.display(),
-                root.session_storage_path.display(),
-                metadata_list.len()
-            );
 
             for metadata in metadata_list {
                 if candidates.len() >= config.max_claimed_sessions {
-                    debug!(
-                        "Memory phase1 claim limit reached: max_claimed_sessions={}",
-                        config.max_claimed_sessions
-                    );
                     break;
                 }
                 if scanned_sessions >= max_scan {
-                    debug!(
-                        "Memory phase1 scan limit reached: max_scan_sessions={}",
-                        max_scan
-                    );
                     break;
                 }
                 if excluded_session_id
                     .is_some_and(|excluded| metadata.session_id.as_str() == excluded)
                 {
-                    debug!(
-                        "Memory phase1 candidate skipped because it is the current startup session: session_id={}, workspace_path={}, session_storage_path={}",
-                        metadata.session_id,
-                        root.workspace_path.display(),
-                        root.session_storage_path.display()
-                    );
                     continue;
                 }
                 scanned_sessions += 1;
                 if phase1_status_gate_skips(&metadata) {
-                    debug!(
-                        "Memory phase1 candidate skipped because session is archived: session_id={}, workspace_path={}, session_storage_path={}, status={:?}",
-                        metadata.session_id,
-                        root.workspace_path.display(),
-                        root.session_storage_path.display(),
-                        metadata.status
-                    );
                     continue;
                 }
                 let Some(last_finished_at) = session_last_finished_at(&metadata) else {
-                    debug!(
-                        "Memory phase1 candidate skipped because session has no finish time: session_id={}, workspace_path={}, session_storage_path={}",
-                        metadata.session_id,
-                        root.workspace_path.display(),
-                        root.session_storage_path.display()
-                    );
                     continue;
                 };
                 if phase1_time_gate_skips(last_finished_at, cutoff_idle_ms, cutoff_age_ms) {
-                    debug!(
-                        "Memory phase1 candidate skipped by time gate: session_id={}, workspace_path={}, session_storage_path={}, last_finished_at={}, cutoff_idle_ms={}, created_at={}, cutoff_age_ms={}",
-                        metadata.session_id,
-                        root.workspace_path.display(),
-                        root.session_storage_path.display(),
-                        last_finished_at,
-                        cutoff_idle_ms,
-                        metadata.created_at,
-                        cutoff_age_ms
-                    );
                     continue;
                 }
                 if phase1_session_kind_gate_skips(&metadata) {
-                    debug!(
-                        "Memory phase1 candidate skipped by session kind: session_id={}, workspace_path={}, session_storage_path={}, session_kind={:?}",
-                        metadata.session_id,
-                        root.workspace_path.display(),
-                        root.session_storage_path.display(),
-                        metadata.session_kind
-                    );
                     continue;
                 }
                 if phase1_memory_mode_gate_skips(&metadata) {
-                    debug!(
-                        "Memory phase1 candidate skipped by memory mode: session_id={}, workspace_path={}, session_storage_path={}, memory_mode={:?}",
-                        metadata.session_id,
-                        root.workspace_path.display(),
-                        root.session_storage_path.display(),
-                        metadata.memory_mode
-                    );
                     continue;
                 }
                 if metadata.turn_count < 2 || !is_candidate_agent_type(&metadata.agent_type) {
-                    debug!(
-                        "Memory phase1 candidate skipped by content gate: session_id={}, workspace_path={}, session_storage_path={}, turn_count={}, agent_type={}",
-                        metadata.session_id,
-                        root.workspace_path.display(),
-                        root.session_storage_path.display(),
-                        metadata.turn_count,
-                        metadata.agent_type
-                    );
                     continue;
                 }
                 let session_finished_at_unix_secs = (last_finished_at / 1000) as i64;
@@ -400,16 +310,7 @@ impl MemoryPhase1Service {
                             ownership_token,
                         });
                     }
-                    outcome => {
-                        debug!(
-                            "Memory phase1 candidate claim skipped: session_id={}, workspace_path={}, session_storage_path={}, outcome={:?}",
-                            metadata.session_id,
-                            root.workspace_path.display(),
-                            root.session_storage_path.display(),
-                            outcome
-                        );
-                        continue;
-                    }
+                    _ => continue,
                 }
             }
 
@@ -783,16 +684,14 @@ where
         let reasoning_content = response.reasoning_content.as_deref().unwrap_or_default();
         info!(
             target: "ai::memories",
-            "Memory phase1 model raw response: session_id={}, workspace_path={}, attempt={}/{}, response_bytes={}, reasoning_bytes={}, duration_ms={}, raw_reasoning=\n{}\nraw_response=\n{}",
+            "Memory phase1 model response: session_id={}, workspace_path={}, attempt={}/{}, response_bytes={}, reasoning_bytes={}, duration_ms={}",
             source.session_id,
             source.workspace_path,
             attempt_number,
             PHASE1_EXTRACTION_MAX_ATTEMPTS,
             response.text.len(),
             reasoning_content.len(),
-            model_call_started_at.elapsed().as_millis(),
-            redact_memory_secrets(reasoning_content),
-            redact_memory_secrets(&response.text)
+            model_call_started_at.elapsed().as_millis()
         );
 
         match parse_extraction_response(source, transcript, &response.text) {

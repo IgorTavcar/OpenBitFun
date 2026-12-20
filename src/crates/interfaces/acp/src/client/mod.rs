@@ -1,6 +1,8 @@
 mod builtin_clients;
 mod config;
 mod dsh_profile;
+mod execution;
+mod handoff_context;
 mod manager;
 mod prompt;
 mod remote_capability_store;
@@ -12,6 +14,7 @@ mod session_persistence;
 mod stream;
 mod tool;
 mod tool_card_bridge;
+mod transcript;
 mod transport;
 
 pub use config::{
@@ -19,6 +22,10 @@ pub use config::{
     AcpClientRequirementProbe, AcpClientStatus, AcpClientSubagentConfig, AcpRequirementProbeItem,
     RemoteAcpClientRequirementSnapshot,
 };
+pub use execution::{
+    AcpEventCursor, AcpEventProjectionSnapshot, AcpExecutionSnapshot, AcpProjectionJournal,
+};
+pub use handoff_context::AcpHandoffExcerpt;
 pub use manager::{
     AcpClientPermissionResponse, AcpClientService, AcpSessionConfigValue,
     CreateAcpFlowSessionRecordResponse, SetAcpSessionConfigOptionRequest,

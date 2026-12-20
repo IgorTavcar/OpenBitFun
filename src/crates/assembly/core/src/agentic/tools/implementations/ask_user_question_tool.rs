@@ -118,34 +118,10 @@ impl Tool for AskUserQuestionTool {
     }
 
     async fn description(&self) -> OpenBitFunResult<String> {
-        Ok(r#"Use this tool when you need to ask the user questions during execution. This allows you to:
-1. Gather user preferences or requirements
-2. Clarify ambiguous instructions
-3. Get decisions on implementation choices as you work
-4. Offer choices to the user about what direction to take
-
-WHEN TO USE:
-- The request is ambiguous or could be interpreted in multiple ways
-- Multiple valid approaches exist with different trade-offs
-- The change affects critical files or has significant impact
-- You are unsure about the user's intent or preferences
-- The decision has security, performance, or architectural implications
-
-WHEN NOT TO USE:
-- The request is clear and specific
-- You are following an already-approved plan exactly
-- The change is trivial and clearly correct
-
-RECOMMENDATION GUIDELINES:
-- Always state your recommendation and reasoning
-- Make your recommended option the first option in the list
-- Add "(Recommended)" at the end of the recommended option's label
-- Provide 2-4 clear options with descriptions of trade-offs
-
-Usage notes:
-- Put all questions you need into a single AskUserQuestion call instead of calling it repeatedly in one response
-- Users will always be able to select "Other" to provide custom text input
-- Use multiSelect: true to allow multiple answers to be selected for a question"#.to_string())
+        Ok(r#"Ask the user 1-4 structured questions during execution when requirements are genuinely ambiguous or a non-trivial design/trade-off decision needs user input. Do not use for clear requests, approved plans, or trivial choices.
+- Batch all needed questions into one call. Put your recommended option first with `(Recommended)` at the end of its label.
+- Provide 2-4 distinct options per question when possible (up to 10 supported; an "Other" free-text option is added automatically); set `multiSelect: true` when choices are not mutually exclusive."#
+            .to_string())
     }
 
     fn short_description(&self) -> String {
@@ -160,28 +136,30 @@ Usage notes:
                     "type": "array",
                     "items": {
                         "type": "object",
+                        "x-property-order": ["question", "header", "options", "multiSelect"],
                         "properties": {
                             "question": {
                                 "type": "string",
-                                "description": "The complete question to ask the user. Should be clear, specific, and end with a question mark. Example: \"Which library should we use for date formatting?\" If multiSelect is true, phrase it accordingly, e.g. \"Which features do you want to enable?\""
+                                "description": "Clear, specific question ending with `?`."
                             },
                             "header": {
                                 "type": "string",
                                 "maxLength": 20,
-                                "description": "Very short label displayed as a chip/tag (max 20 characters). Examples: \"Auth method\", \"Library\", \"Approach\"."
+                                "description": "Short chip label (max 20 chars, e.g. \"Auth method\")."
                             },
                             "options": {
                                 "type": "array",
                                 "items": {
                                     "type": "object",
+                                    "x-property-order": ["label", "description"],
                                     "properties": {
                                         "label": {
                                             "type": "string",
-                                            "description": "The display text for this option that the user will see and select. Should be concise (1-5 words) and clearly describe the choice."
+                                            "description": "Concise choice label (1-5 words)."
                                         },
                                         "description": {
                                             "type": "string",
-                                            "description": "Explanation of what this option means or what will happen if chosen. Useful for providing context about trade-offs or implications."
+                                            "description": "Brief explanation of implications or trade-offs."
                                         }
                                     },
                                     "required": [
@@ -192,12 +170,12 @@ Usage notes:
                                 },
                                 "minItems": 2,
                                 "maxItems": 10,
-                                "description": "The available choices for this question. Must have 2-10 options. Each option should be a distinct, mutually exclusive choice (unless multiSelect is enabled). There should be no 'Other' option, that will be provided automatically."
+                                "description": "2-10 distinct options (do not include an 'Other' option)."
                             },
                             "multiSelect": {
                                 "type": "boolean",
                                 "default": false,
-                                "description": "Optional. Defaults to false. Set to true to allow the user to select multiple options instead of just one. Use when choices are not mutually exclusive."
+                                "description": "Allow selecting multiple options (default false)."
                             }
                         },
                         "required": [
@@ -209,13 +187,13 @@ Usage notes:
                     },
                     "minItems": 1,
                     "maxItems": 4,
-                    "description": "Questions to ask the user (1-4 questions)"
+                    "description": "1-4 questions to ask the user."
                 }
             },
             "required": [
                 "questions"
             ],
-            "additionalProperties": false,
+            "additionalProperties": false
         })
     }
 
@@ -237,7 +215,15 @@ Usage notes:
                                 "additionalProperties": false
                             }
                         },
-                        "answers": {"type": "object"},
+                        "answers": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "anyOf": [
+                                    {"type": "string"},
+                                    {"type": "array", "items": {"type": "string"}}
+                                ]
+                            }
+                        },
                         "status": {"const": "answered"}
                     },
                     "required": ["questions", "answers", "status"],

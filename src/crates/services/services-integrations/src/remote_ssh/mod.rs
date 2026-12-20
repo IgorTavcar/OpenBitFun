@@ -3,13 +3,25 @@
 //! `openbitfun-core::service::remote_ssh` remains as the compatibility facade for
 //! the legacy public path.
 
+#[cfg(all(feature = "remote-ssh-concrete", feature = "workspace-archives"))]
+pub mod archives;
 mod file_name_search;
+// Backend-owned link liveness and reconnect policy (wave 4 remote link).
+#[cfg(feature = "remote-ssh-concrete")]
+pub mod connection;
+#[cfg(feature = "remote-ssh-concrete")]
+pub mod latex;
+#[cfg(feature = "remote-ssh-concrete")]
+pub mod link_supervisor;
 pub mod paths;
+#[cfg(any(feature = "remote-ssh-concrete", test))]
 mod product_paths;
 pub mod remote_git;
 #[cfg(feature = "remote-ssh-concrete")]
 mod sftp_file;
 mod shell;
+#[cfg(feature = "remote-ssh-concrete")]
+pub mod transfer;
 #[cfg(feature = "remote-ssh-concrete")]
 mod transport;
 pub mod types;
@@ -32,8 +44,6 @@ mod password_vault;
 mod port_forward;
 #[cfg(feature = "remote-ssh-concrete")]
 mod proxy_command;
-#[cfg(feature = "remote-ssh-concrete")]
-mod release_verify;
 #[cfg(feature = "remote-ssh-concrete")]
 mod remote_exec;
 #[cfg(feature = "remote-ssh-concrete")]

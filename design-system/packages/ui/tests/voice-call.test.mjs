@@ -16,7 +16,7 @@ const { VoiceParticleFormation } = await import(`data:text/javascript;base64,${B
 const labels = { back: "Back to chat", close: "Close window", mute: "Mute", unmute: "Unmute", settings: "Settings", end: "End call" };
 const props = { title: "Live Call", labels, onBack() {}, onClose() {}, onToggleMute() {}, onOpenSettings() {}, onEnd() {} };
 
-test("formation reverses from its current pose and reduced motion settles immediately", () => {
+test("formation reverses from its current pose", () => {
   const formation = new VoiceParticleFormation(0);
   formation.setTarget(1, 100);
   const midpoint = formation.sample(350);
@@ -27,9 +27,10 @@ test("formation reverses from its current pose and reduced motion settles immedi
   assert.equal(formation.sample(830), 0);
   assert.equal(formation.moving, false);
   formation.setTarget(1, 900);
-  assert.equal(formation.sample(901, true), 1);
+  assert.ok(formation.sample(901) < 1);
+  assert.equal(formation.moving, true);
+  assert.equal(formation.sample(1600), 1);
   assert.equal(formation.moving, false);
-  assert.equal(formation.sample(902), 1);
 });
 
 test("shared identity is an explicit keyboard action and transcript preserves authored entry identities", () => {

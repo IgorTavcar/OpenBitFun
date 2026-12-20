@@ -9,16 +9,16 @@ use crate::agentic::core::{ToolCall, ToolExecutionState, ToolResult as ModelTool
 use crate::agentic::events::types::ToolEventData;
 use crate::agentic::tools::computer_use_host::ComputerUseHostRef;
 use crate::agentic::tools::framework::ToolResult as FrameworkToolResult;
-use crate::agentic::tools::registry::ToolRegistry;
+use crate::agentic::tools::implementations::agent_collaboration::with_collaboration_model_policy;
+use crate::agentic::tools::registry::{ToolRef, ToolRegistry};
 use crate::agentic::tools::tool_context_runtime;
 use crate::agentic::tools::tool_context_runtime::ToolUseContext;
 use crate::agentic::tools::tool_result_storage;
 #[cfg(feature = "opencode-plugin-host")]
 use crate::agentic::WorkspaceBinding;
 use crate::native_hooks::{self, NativeHookSessionFacts};
+use crate::util::elapsed_ms_u64;
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
-use crate::util::{elapsed_ms_u64, truncate_at_char_boundary};
-use futures::future::join_all;
 use log::{debug, error, info, warn};
 use openbitfun_agent_runtime::permission::{
     plan_permission_intents, PendingPermissionReceiver, PermissionIntentPlan,
@@ -31,12 +31,15 @@ use openbitfun_agent_tools::{
     build_tool_execution_timeout_presentation,
     build_user_rejected_tool_presentation_with_instruction,
     build_user_steering_interrupted_presentation, build_write_tail_closure_notice,
-    render_ptc_loaded_tool_sdk, render_tool_result_for_assistant,
-    validate_tool_execution_admission, DynamicToolInfo, LoadedDeferredToolSpec, PermissionIntent,
-    PtcToolContract, ResolvedToolInvocation, ToolExecutionAdmissionRejection,
-    ToolExecutionAdmissionRequest, ToolExecutionErrorPresentation, CALL_DEFERRED_TOOL_NAME,
-    GET_TOOL_SPEC_TOOL_NAME, PTC_LANGUAGE_CONTEXT_KEY, PTC_NESTED_ALLOWED_TOOLS_CONTEXT_KEY,
-    USER_STEERING_INTERRUPTED_MESSAGE,
+    render_tool_result_for_assistant, validate_tool_execution_admission, DynamicToolInfo,
+    LoadedDeferredToolSpec, PermissionIntent, ResolvedToolInvocation,
+    ToolExecutionAdmissionRejection, ToolExecutionAdmissionRequest, ToolExecutionErrorPresentation,
+    GET_TOOL_SPEC_TOOL_NAME, USER_STEERING_INTERRUPTED_MESSAGE,
+};
+#[cfg(feature = "ptc-runtime")]
+use openbitfun_agent_tools::{
+    render_ptc_loaded_tool_sdk, PtcToolContract, CALL_DEFERRED_TOOL_NAME, PTC_LANGUAGE_CONTEXT_KEY,
+    PTC_NESTED_ALLOWED_TOOLS_CONTEXT_KEY,
 };
 #[cfg(feature = "ptc-runtime")]
 use openbitfun_core_types::PtcLanguage;
@@ -49,8 +52,9 @@ use openbitfun_runtime_ports::{
 };
 #[cfg(feature = "ptc-runtime")]
 use openbitfun_runtime_ports::{
-    PortError, PortErrorKind, PtcExecutionRequest, PtcNestedToolCall, PtcRuntime, PtcToolBinding,
-    PtcToolCallHandler, PtcToolSpecRequest,
+    PortError, PortErrorKind, PtcExecutionRequest, PtcNestedToolCall, PtcRuntime,
+    PtcRuntimeAvailability, PtcSearchToolsRequest, PtcToolBinding, PtcToolCallHandler,
+    PtcToolSpecRequest,
 };
 #[cfg(feature = "ptc-runtime")]
 use openbitfun_services_integrations::ptc_runtime::NodePtcRuntime;
@@ -63,9 +67,8 @@ use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock};
 use tokio::time::{timeout, Duration};
 use tokio_util::sync::CancellationToken;
 use tool_runtime::pipeline::{
-    partition_tool_batches, retry_delay_ms, should_cancel_tool_state, should_retry_tool_attempt,
-    summarize_dialog_turn_cancellation, tool_call_concurrency_safe_for_batch,
-    ToolCancellationTokenStore, ToolExecutionErrorClass, ToolRetryAttemptFacts,
+    should_cancel_tool_state, summarize_dialog_turn_cancellation,
+    tool_call_concurrency_safe_for_batch, ToolCancellationTokenStore, ToolExecutionErrorClass,
 };
 
 fn resolve_contextual_tool(
@@ -192,6 +195,7 @@ fn convert_tool_result_with_metadata(
                 let mut assistant_visible_data = assistant_data.clone();
                 if let Some(object) = assistant_visible_data.as_object_mut() {
                     object.remove("__ptc_language");
+                    object.remove("__ptc_read_paths");
                 }
                 Some(render_tool_result_for_assistant(
                     effective_tool_name,
@@ -281,7 +285,7 @@ fn resolve_pipeline_invocation(
     tool_call: &ToolCall,
     context: &ToolExecutionContext,
 ) -> (ResolvedToolInvocation, Option<String>) {
-    let invocation = match ResolvedToolInvocation::from_wire_call(
+    let mut invocation = match ResolvedToolInvocation::from_wire_call(
         tool_call.tool_name.clone(),
         tool_call.arguments.clone(),
     ) {
@@ -310,6 +314,23 @@ fn resolve_pipeline_invocation(
                 "Tool '{effective_tool_name}' is not an available deferred tool in the current context"
             )),
         );
+    }
+
+    // Hooks and permission rules operate on canonical fields, while history
+    // retains the model's wire input for replay and diagnostics.
+    crate::agentic::tools::product_runtime::strip_activity_label(
+        &invocation.wire_tool_name,
+        &mut invocation.effective_arguments,
+    );
+    if invocation.effective_tool_name == "Skill" {
+        use crate::agentic::tools::implementations::SkillTool;
+        let name = SkillTool::requested_skill(&invocation.effective_arguments).map(str::to_owned);
+        if let Some(args) = invocation.effective_arguments.as_object_mut() {
+            args.remove("skill");
+            if let Some(name) = name {
+                args.insert("command".into(), serde_json::Value::String(name));
+            }
+        }
     }
 
     (invocation, None)
@@ -672,6 +693,8 @@ fn permission_project_path(context: &ToolUseContext) -> OpenBitFunResult<String>
 const ACCOUNT_PERMISSION_SCOPE: &str = "account";
 const ACCOUNT_PERMISSION_PROJECT_ID: &str = "__openbitfun_account_actions__";
 const ACCOUNT_PERMISSION_PROJECT_PATH: &str = "GitHub account";
+const HOST_GLOBAL_PERMISSION_PROJECT_ID: &str = "__openbitfun_host_global__";
+const HOST_GLOBAL_PERMISSION_PROJECT_PATH: &str = "Host global";
 
 fn permission_scope(
     context: &ToolUseContext,
@@ -698,8 +721,9 @@ fn permission_scope(
         ));
     }
 
-    Err(OpenBitFunError::validation(
-        "A workspace is required for file permissions".to_string(),
+    Ok((
+        HOST_GLOBAL_PERMISSION_PROJECT_ID.to_string(),
+        HOST_GLOBAL_PERMISSION_PROJECT_PATH.to_string(),
     ))
 }
 
@@ -713,50 +737,21 @@ fn permission_resource_case_sensitivity(
     }
 }
 
-fn approval_resource_summary(resource: &str) -> String {
-    let mut summary = resource.trim().replace('\n', " ").replace('\r', " ");
-    for marker in [
-        "api_key",
-        "api-key",
-        "token",
-        "password",
-        "secret",
-        "authorization",
-    ] {
-        let lower = summary.to_ascii_lowercase();
-        if let Some(start) = lower.find(marker) {
-            let end = summary[start..]
-                .find(|character: char| {
-                    character.is_whitespace() || character == ',' || character == ';'
-                })
-                .map(|offset| start + offset)
-                .unwrap_or(summary.len());
-            summary.replace_range(start..end, "[REDACTED]");
-        }
-    }
-    if summary.len() > 160 {
-        let boundary = truncate_at_char_boundary(&summary, 160).len();
-        summary.truncate(boundary);
-        summary.push('…');
-    }
-    summary
-}
-
 fn permission_decision_input(
     request: &PermissionRequest,
-    current_user_message: Option<&str>,
+    task: &ToolTask,
+    description: String,
+    input_schema: serde_json::Value,
 ) -> PermissionDecisionInput {
     PermissionDecisionInput {
         request_id: request.request_id.clone(),
-        action: request.action.clone(),
         tool_identity: request.source.identity.clone(),
-        resource_summaries: request
-            .resources
-            .iter()
-            .map(|resource| approval_resource_summary(resource))
-            .collect(),
+        tool_description: description,
+        tool_input_schema: input_schema,
+        tool_arguments: task.invocation.effective_arguments.clone(),
+        recent_tool_calls: task.options.recent_tool_calls.clone(),
         workspace_scope: request.project_path.clone(),
-        current_user_message: current_user_message.map(ToOwned::to_owned),
+        current_user_message: task.options.current_user_message.clone(),
         delegation: request.delegation.as_ref().map(|delegation| {
             openbitfun_runtime_ports::PermissionDecisionDelegation {
                 parent_session_id: delegation.parent_session_id.clone(),
@@ -767,7 +762,7 @@ fn permission_decision_input(
     }
 }
 
-const SUBAGENT_LAUNCH_TOOL_NAMES: &[&str] = &["Task", "AgentSpawn"];
+const SUBAGENT_LAUNCH_TOOL_NAMES: &[&str] = &["Task", "AgentSpawn", "AgentFork"];
 
 /// Native hook session facts derived from one tool task.
 fn native_hook_session_facts<'a>(
@@ -812,12 +807,18 @@ pub struct ToolPipeline {
 }
 
 #[cfg(feature = "ptc-runtime")]
+const MAX_PTC_COLLECTED_IMAGES: usize = 8;
+
+#[cfg(feature = "ptc-runtime")]
 struct PtcPipelineToolCallHandler {
     pipeline: Arc<ToolPipeline>,
     context: ToolExecutionContext,
     options: ToolExecutionOptions,
     parent_tool_id: String,
+    tool_counts: PtcToolCounts,
     loaded_deferred_tool_specs: Arc<TokioMutex<Vec<LoadedDeferredToolSpec>>>,
+    collected_images: Arc<TokioMutex<Vec<crate::util::types::ToolImageAttachment>>>,
+    collected_read_paths: Arc<TokioMutex<Vec<String>>>,
 }
 
 #[cfg(feature = "ptc-runtime")]
@@ -826,6 +827,68 @@ fn build_ptc_tool_spec_response(language: PtcLanguage, sdk_source: String) -> se
         "language": language.as_str(),
         "sdk_source": sdk_source,
     })
+}
+
+#[cfg(feature = "ptc-runtime")]
+fn tokenize_ptc_search_query(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut ascii_buf = String::new();
+    for ch in query.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            ascii_buf.push(ch.to_ascii_lowercase());
+        } else {
+            if !ascii_buf.is_empty() {
+                tokens.push(std::mem::take(&mut ascii_buf));
+            }
+            if !ch.is_whitespace() && !ch.is_ascii_punctuation() {
+                tokens.push(ch.to_lowercase().to_string());
+            }
+        }
+    }
+    if !ascii_buf.is_empty() {
+        tokens.push(ascii_buf);
+    }
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+#[cfg(feature = "ptc-runtime")]
+fn should_throw_nested_tool_error(result: &ModelToolResult, is_mcp: bool) -> Option<PortError> {
+    let category = result
+        .result
+        .get("category")
+        .or_else(|| result.result.get("error_category"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let error_msg = result
+        .result
+        .get("error")
+        .or_else(|| result.result.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .or(result.result_for_assistant.as_deref())
+        .unwrap_or("nested tool call failed")
+        .to_string();
+    if category == "cancelled" {
+        return Some(PortError::new(PortErrorKind::Cancelled, error_msg));
+    }
+    if matches!(category, "permission_denied" | "user_rejected") {
+        return Some(PortError::new(PortErrorKind::PermissionDenied, error_msg));
+    }
+    if !result.is_error {
+        return None;
+    }
+    let lowered = error_msg.to_ascii_lowercase();
+    if lowered.contains("permission denied")
+        || lowered.contains("user rejected")
+        || lowered.contains("blocked by the current permission policy")
+    {
+        return Some(PortError::new(PortErrorKind::PermissionDenied, error_msg));
+    }
+    if is_mcp {
+        return Some(PortError::new(PortErrorKind::Backend, error_msg));
+    }
+    None
 }
 
 #[cfg(feature = "ptc-runtime")]
@@ -843,6 +906,12 @@ impl PtcToolCallHandler for PtcPipelineToolCallHandler {
                 "PTC gateway tools must be accessed through the PTC SDK APIs",
             ));
         }
+        let is_mcp = {
+            let registry = self.pipeline.tool_registry.read().await;
+            registry
+                .get_dynamic_tool_info(&request.tool_name)
+                .is_some_and(|info| info.mcp.is_some())
+        };
         let tool_id = format!("{}:nested:{}", self.parent_tool_id, request.operation_id);
         let call = ToolCall {
             tool_id,
@@ -865,16 +934,80 @@ impl PtcToolCallHandler for PtcPipelineToolCallHandler {
         if let Some(allowed_tools) = ToolPipeline::ptc_nested_allowed_tools(&nested_context) {
             nested_context.allowed_tools = allowed_tools;
         }
+        {
+            let mut counts = self.tool_counts.lock().await;
+            *counts.entry(call.tool_name.clone()).or_default() += 1;
+        }
         let results = self
             .pipeline
             .execute_tools(vec![call], nested_context, self.options.clone())
             .await
             .map_err(|error| PortError::new(PortErrorKind::Backend, error.to_string()))?;
-        results
-            .into_iter()
-            .next()
-            .map(|result| result.result.result)
-            .ok_or_else(|| PortError::new(PortErrorKind::Backend, "nested tool returned no result"))
+        let Some(executed) = results.into_iter().next() else {
+            return Err(PortError::new(
+                PortErrorKind::Backend,
+                "nested tool returned no result",
+            ));
+        };
+        if let Some(images) = executed.result.image_attachments.clone() {
+            let mut collected = self.collected_images.lock().await;
+            for img in images {
+                if collected.len() >= MAX_PTC_COLLECTED_IMAGES {
+                    break;
+                }
+                collected.push(img);
+            }
+        }
+        if !executed.result.is_error {
+            let effective_name = executed
+                .result
+                .effective_tool_name
+                .as_deref()
+                .unwrap_or(&executed.result.tool_name);
+            if effective_name == "Read" {
+                if let Some(file_path) = executed
+                    .result
+                    .result
+                    .get("file_path")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    let mut paths = self.collected_read_paths.lock().await;
+                    if !paths.iter().any(|existing| existing == file_path) {
+                        paths.push(file_path.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(port_error) = should_throw_nested_tool_error(&executed.result, is_mcp) {
+            return Err(port_error);
+        }
+        let mut payload = executed.result.result;
+        let is_timeout = payload.get("status").and_then(serde_json::Value::as_str)
+            == Some("timeout")
+            || payload.get("category").and_then(serde_json::Value::as_str)
+                == Some("execution_timeout");
+        if (executed.result.is_error || is_timeout) && payload.get("error").is_none() {
+            let message = payload
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .or(executed.result.result_for_assistant.as_deref())
+                .unwrap_or("nested tool call failed")
+                .to_string();
+            let code = payload
+                .get("category")
+                .or_else(|| payload.get("status"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("tool_error")
+                .to_string();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("error".to_string(), serde_json::Value::String(code));
+                obj.entry("message".to_string())
+                    .or_insert_with(|| serde_json::Value::String(message));
+            } else {
+                payload = serde_json::json!({ "error": code, "message": message });
+            }
+        }
+        Ok(payload)
     }
 
     async fn get_tool_spec(
@@ -882,84 +1015,9 @@ impl PtcToolCallHandler for PtcPipelineToolCallHandler {
         request: PtcToolSpecRequest,
     ) -> Result<serde_json::Value, PortError> {
         let mut execution_context = self.context.clone();
-        execution_context.loaded_deferred_tool_specs =
-            self.loaded_deferred_tool_specs.lock().await.clone();
         if let Some(allowed_tools) = ToolPipeline::ptc_nested_allowed_tools(&execution_context) {
             execution_context.allowed_tools = allowed_tools;
         }
-        let mut context = tool_context_runtime::build_tool_use_context_for_execution_context(
-            &execution_context,
-            None,
-            self.pipeline.computer_use_host.clone(),
-            CancellationToken::new(),
-            None,
-        );
-        context.loaded_deferred_tool_specs = execution_context.loaded_deferred_tool_specs.clone();
-
-        let input = serde_json::json!({ "tool_name": request.tool_name });
-        let results =
-            crate::agentic::tools::product_runtime::resolve_product_get_tool_spec_results(
-                &input,
-                &context,
-                GET_TOOL_SPEC_TOOL_NAME,
-            )
-            .await
-            .map_err(|error| PortError::new(PortErrorKind::InvalidRequest, error.to_string()))?;
-        let value = results
-            .into_iter()
-            .find_map(|result| match result {
-                FrameworkToolResult::Result { data, .. } => Some(data),
-                FrameworkToolResult::StreamChunk { .. } | FrameworkToolResult::Progress { .. } => {
-                    None
-                }
-            })
-            .ok_or_else(|| {
-                PortError::new(PortErrorKind::Backend, "GetToolSpec returned no definition")
-            })?;
-
-        let catalog_generation = value
-            .get("catalog_generation")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::Backend,
-                    "GetToolSpec result has no catalog generation",
-                )
-            })?;
-        let tool_name = value
-            .get("tool_name")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-
-        let tool = self
-            .pipeline
-            .tool_registry
-            .read()
-            .await
-            .get_tool(&tool_name)
-            .ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::Backend,
-                    format!("GetToolSpec returned no registered tool: {tool_name}"),
-                )
-            })?;
-        let object = value.as_object().ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Backend,
-                "GetToolSpec result is not an object",
-            )
-        })?;
-        let description = object
-            .get("description")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let input_schema = object
-            .get("input_schema")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!({}));
-        let output_schema = tool.output_schema();
         let language = if self
             .context
             .context_vars
@@ -970,21 +1028,280 @@ impl PtcToolCallHandler for PtcPipelineToolCallHandler {
         } else {
             PtcLanguage::TypeScript
         };
+        let context = tool_context_runtime::build_tool_use_context_for_execution_context(
+            &execution_context,
+            None,
+            self.pipeline.computer_use_host.clone(),
+            CancellationToken::new(),
+            None,
+        );
+        let is_allowed_direct = execution_context
+            .allowed_tools
+            .iter()
+            .any(|name| name == &request.tool_name)
+            && !execution_context
+                .deferred_tools
+                .iter()
+                .any(|name| name == &request.tool_name);
+        if is_allowed_direct {
+            let tool = {
+                let registry = self.pipeline.tool_registry.read().await;
+                registry.get_tool(&request.tool_name)
+            };
+            if let Some(tool) = tool {
+                if let Some(selected) = resolve_contextual_tool(tool, &context) {
+                    if openbitfun_agent_tools::ContextualToolManifestItem::is_available_in_context(
+                        selected.as_ref(),
+                        &context,
+                    )
+                    .await
+                    {
+                        let detail = with_collaboration_model_policy(
+                            openbitfun_agent_tools::contextual_tool_spec(
+                                selected.as_ref(),
+                                &context,
+                            ),
+                        )
+                        .await;
+                        let sdk_source = openbitfun_agent_tools::render_ptc_sdk_with_options(
+                            &[PtcToolContract::new(
+                                detail.tool_name,
+                                detail.description,
+                                detail.input_schema,
+                                detail.output_schema,
+                            )],
+                            language,
+                            false,
+                        );
+                        return Ok(serde_json::json!({
+                            "language": language.as_str(),
+                            "sdk_source": sdk_source,
+                        }));
+                    }
+                }
+            }
+        }
+        let detail = crate::agentic::tools::product_runtime::resolve_product_deferred_tool_detail(
+            &request.tool_name,
+            &context,
+        )
+        .await
+        .map_err(|error| PortError::new(PortErrorKind::InvalidRequest, error))?;
         let sdk_source = render_ptc_loaded_tool_sdk(
-            &PtcToolContract::new(tool_name.clone(), description, input_schema, output_schema),
+            &PtcToolContract::new(
+                detail.tool_name.clone(),
+                detail.description,
+                detail.input_schema,
+                detail.output_schema,
+            ),
             language,
         );
 
         let mut loaded = self.loaded_deferred_tool_specs.lock().await;
-        if let Some(existing) = loaded.iter_mut().find(|spec| spec.tool_name == tool_name) {
-            existing.catalog_generation = catalog_generation;
+        let receipt = LoadedDeferredToolSpec {
+            tool_name: detail.tool_name,
+            catalog_generation: detail.catalog_generation,
+            spec_fingerprint: Some(detail.spec_fingerprint),
+        };
+        if let Some(existing) = loaded
+            .iter_mut()
+            .find(|spec| spec.tool_name == receipt.tool_name)
+        {
+            *existing = receipt;
         } else {
-            loaded.push(LoadedDeferredToolSpec {
-                tool_name,
-                catalog_generation,
-            });
+            loaded.push(receipt);
         }
         Ok(build_ptc_tool_spec_response(language, sdk_source))
+    }
+
+    async fn search_tools(
+        &self,
+        request: PtcSearchToolsRequest,
+    ) -> Result<serde_json::Value, PortError> {
+        let mut execution_context = self.context.clone();
+        if let Some(allowed_tools) = ToolPipeline::ptc_nested_allowed_tools(&execution_context) {
+            execution_context.allowed_tools = allowed_tools;
+        }
+        let tool_use_context = tool_context_runtime::build_tool_use_context_for_execution_context(
+            &execution_context,
+            None,
+            self.pipeline.computer_use_host.clone(),
+            CancellationToken::new(),
+            None,
+        );
+        let allowed_set: Option<HashSet<String>> =
+            ToolPipeline::ptc_nested_allowed_tools(&self.context)
+                .filter(|list| !list.is_empty())
+                .map(|list| list.into_iter().collect());
+        let deferred_set: HashSet<&str> = self
+            .context
+            .deferred_tools
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let query_trimmed = request.query.trim();
+        let query_lower = query_trimmed.to_lowercase();
+        let tokens = tokenize_ptc_search_query(query_trimmed);
+        let max_results = request.max_results.unwrap_or(10).clamp(1, 25);
+
+        let all_tools = self.pipeline.tool_registry.read().await.get_all_tools();
+        let mut scored: Vec<(i32, String, bool, String)> = Vec::new();
+        for tool in all_tools {
+            let name = tool.name();
+            if matches!(
+                name,
+                openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME
+                    | GET_TOOL_SPEC_TOOL_NAME
+                    | CALL_DEFERRED_TOOL_NAME
+            ) {
+                continue;
+            }
+            if let Some(allowed) = &allowed_set {
+                if !allowed.contains(name) {
+                    continue;
+                }
+            }
+            if !tool_use_context
+                .runtime_tool_restrictions
+                .is_tool_allowed(name)
+                || !tool.is_available_in_context(Some(&tool_use_context)).await
+            {
+                continue;
+            }
+            let is_deferred = deferred_set.contains(name);
+            let is_mcp = tool
+                .dynamic_tool_info()
+                .is_some_and(|info| info.mcp.is_some());
+            // Keep untrusted MCP descriptions out of search results; models inspect
+            // full MCP specs explicitly through getToolSpec(name).
+            let about = if is_mcp {
+                String::new()
+            } else {
+                tool.short_description()
+            };
+
+            if query_trimmed.is_empty() {
+                if is_deferred {
+                    scored.push((1, name.to_string(), is_deferred, about));
+                }
+                continue;
+            }
+
+            let name_lower = name.to_lowercase();
+            let about_lower = about.to_lowercase();
+            let mut score = 0i32;
+            if name_lower == query_lower {
+                score += 100;
+            } else if name_lower.contains(&query_lower) {
+                score += 60;
+            }
+            if !about_lower.is_empty() && about_lower.contains(&query_lower) {
+                score += 30;
+            }
+            for token in &tokens {
+                if name_lower.contains(token) {
+                    score += 20;
+                }
+                if !about_lower.is_empty() && about_lower.contains(token) {
+                    score += 8;
+                }
+            }
+            if score > 0 {
+                if is_deferred {
+                    score += 2;
+                }
+                scored.push((score, name.to_string(), is_deferred, about));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.truncate(max_results);
+
+        Ok(serde_json::Value::Array(
+            scored
+                .into_iter()
+                .map(|(_, name, deferred, about)| {
+                    serde_json::json!({
+                        "name": name,
+                        "deferred": deferred,
+                        "about": about,
+                    })
+                })
+                .collect(),
+        ))
+    }
+}
+
+use tool_runtime::pipeline::execution::{
+    execute_segments, run_tool_attempts, ToolAdmission, ToolBatchOperations,
+};
+
+impl ToolBatchOperations for ToolPipeline {
+    type Output = ToolExecutionResult;
+    type Error = OpenBitFunError;
+
+    async fn pre_tool_hooks(&self, ids: &[String]) {
+        self.apply_pre_tool_use_hooks(ids).await;
+    }
+
+    async fn concurrency_after_hooks(
+        &self,
+        ids: &[String],
+        subagents: usize,
+        policy: SubagentBatchExecutionPolicy,
+    ) -> Vec<bool> {
+        let traits = self
+            .execution_traits_for_final_inputs(ids, subagents, policy)
+            .await;
+        for (id, (_, yieldable)) in ids.iter().zip(&traits) {
+            if *yieldable {
+                self.state_manager
+                    .set_round_injection_preemption_token(id, Some(CancellationToken::new()));
+            }
+        }
+        traits
+            .into_iter()
+            .map(|(concurrent, _)| concurrent)
+            .collect()
+    }
+
+    async fn prepare_permissions(&self, ids: &[String]) -> OpenBitFunResult<()> {
+        self.prepare_permission_plans(ids).await
+    }
+
+    async fn cleanup_permissions(&self, ids: &[String], reason: &str) {
+        self.cleanup_permission_plans(ids, reason.to_owned()).await;
+    }
+
+    fn batch_interrupted(&self, first: &str) -> bool {
+        self.state_manager
+            .get_task(first)
+            .is_some_and(|task| self.should_interrupt_for_round_injection(&task.context))
+    }
+
+    async fn interrupted_results(&self, ids: Vec<String>) -> Vec<ToolExecutionResult> {
+        self.build_steering_interrupted_results(ids).await
+    }
+
+    fn start_unit(&self, ids: &[String], check_interrupt: bool) -> ToolAdmission {
+        let task = ids.first().and_then(|id| self.state_manager.get_task(id));
+        if check_interrupt
+            && task
+                .as_ref()
+                .is_some_and(|task| self.should_interrupt_for_round_injection(&task.context))
+        {
+            return ToolAdmission::Interrupted;
+        }
+        let interrupt = task.and_then(|task| task.context.steering_interrupt);
+        ToolAdmission::Run(self.spawn_round_injection_preemption_watch(ids.to_vec(), interrupt))
+    }
+
+    async fn execute_task(&self, id: String) -> OpenBitFunResult<ToolExecutionResult> {
+        self.execute_single_tool(id).await
+    }
+
+    fn failed_result(&self, id: &str, error: OpenBitFunError) -> ToolExecutionResult {
+        error!("Tool execution failed: error={}", error);
+        build_error_execution_result(id, self.state_manager.get_task(id), &error)
     }
 }
 
@@ -1026,6 +1343,10 @@ impl ToolPipeline {
         self
     }
 
+    pub(crate) fn tool_registry(&self) -> Arc<TokioRwLock<ToolRegistry>> {
+        self.tool_registry.clone()
+    }
+
     pub fn computer_use_host(&self) -> Option<ComputerUseHostRef> {
         self.computer_use_host.clone()
     }
@@ -1037,15 +1358,22 @@ impl ToolPipeline {
         intents: Vec<PermissionIntent>,
         context: ToolUseContext,
     ) -> OpenBitFunResult<PermissionPlanDraft> {
-        let hook_ask = self
+        let fresh_approval_reason = self
             .hook_asks
             .lock()
             .await
             .get(&task.tool_call.tool_id)
-            .cloned();
+            .cloned()
+            .or_else(|| {
+                task.options
+                    .native_call
+                    .as_ref()
+                    .filter(|c| c.require_fresh_approval)
+                    .map(|_| "Confirm the interrupted tool call before dispatch".to_owned())
+            });
         let mut intents = intents;
         if intents.is_empty() {
-            if hook_ask.is_none() {
+            if fresh_approval_reason.is_none() {
                 return Ok(PermissionPlanDraft::Allowed);
             }
             intents.push(PermissionIntent::new(
@@ -1053,7 +1381,7 @@ impl ToolPipeline {
                 vec![tool_name.clone()],
             ));
         }
-        let forced_intents = hook_ask.as_ref().map(|_| intents.clone());
+        let forced_intents = fresh_approval_reason.as_ref().map(|_| intents.clone());
 
         let (project_id, project_path) = permission_scope(&context, &intents)?;
         let permission_policy = task.options.permission_policy.clone();
@@ -1097,7 +1425,9 @@ impl ToolPipeline {
         // A PreToolUse hook already approved this call. The approval reaches
         // here — after policy evaluation — precisely so that it waives only
         // the interactive prompt: a policy Deny above has already returned.
-        if hook_ask.is_none() && self.hook_preapprovals.lock().await.contains(&tool_call_id) {
+        if fresh_approval_reason.is_none()
+            && self.hook_preapprovals.lock().await.contains(&tool_call_id)
+        {
             return Ok(PermissionPlanDraft::Allowed);
         }
 
@@ -1111,7 +1441,7 @@ impl ToolPipeline {
         .await
         {
             if hook_decision.allow {
-                if hook_ask.is_none() {
+                if fresh_approval_reason.is_none() {
                     return Ok(PermissionPlanDraft::Allowed);
                 }
             } else {
@@ -1149,7 +1479,7 @@ impl ToolPipeline {
                 delegation: permission_delegation.clone(),
                 display_metadata: {
                     let mut metadata = intent.display_metadata;
-                    if let Some(reason) = &hook_ask {
+                    if let Some(reason) = &fresh_approval_reason {
                         metadata.insert(
                             "riskDescription".into(),
                             serde_json::Value::String(reason.clone()),
@@ -1167,9 +1497,59 @@ impl ToolPipeline {
         Ok(PermissionPlanDraft::Requests(requests))
     }
 
+    async fn permission_decision_inputs(
+        &self,
+        requests: &[PermissionRequest],
+        tasks: &[ToolTask],
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<PermissionDecisionInput>, openbitfun_runtime_ports::PortError> {
+        let missing_context = || {
+            openbitfun_runtime_ports::PortError::new(
+                openbitfun_runtime_ports::PortErrorKind::NotAvailable,
+                "Permission approval lost its tool invocation or definition",
+            )
+        };
+        let mut inputs = Vec::with_capacity(requests.len());
+        for request in requests {
+            let task = tasks
+                .iter()
+                .find(|task| {
+                    request.tool_call_id.as_deref() == Some(task.tool_call.tool_id.as_str())
+                })
+                .ok_or_else(missing_context)?;
+            let tool = self
+                .tool_registry
+                .read()
+                .await
+                .get_tool(task.effective_tool_name())
+                .ok_or_else(missing_context)?;
+            let context = self.build_tool_use_context(task, cancellation.clone());
+            let description = tool
+                .description_with_context(Some(&context))
+                .await
+                .map_err(|error| {
+                    openbitfun_runtime_ports::PortError::new(
+                        openbitfun_runtime_ports::PortErrorKind::Backend,
+                        error.to_string(),
+                    )
+                })?;
+            let schema = tool
+                .input_schema_for_model_with_context(Some(&context))
+                .await;
+            inputs.push(permission_decision_input(
+                request,
+                task,
+                description,
+                schema,
+            ));
+        }
+        Ok(inputs)
+    }
+
     async fn register_permission_requests(
         &self,
         requests: Vec<PermissionRequest>,
+        tasks: &[ToolTask],
         dialog_turn_id: &str,
         options: &ToolExecutionOptions,
         cancellation_token: &CancellationToken,
@@ -1201,13 +1581,13 @@ impl ToolPipeline {
                     dialog_turn_id,
                     requests.len()
                 );
-                let inputs = requests
-                    .iter()
-                    .map(|request| {
-                        permission_decision_input(request, options.current_user_message.as_deref())
-                    })
-                    .collect();
-                let evaluated = provider.evaluate(inputs, cancellation_token.clone()).await;
+                let evaluated = match self
+                    .permission_decision_inputs(&requests, tasks, cancellation_token)
+                    .await
+                {
+                    Ok(inputs) => provider.evaluate(inputs, cancellation_token.clone()).await,
+                    Err(error) => Err(error),
+                };
                 match evaluated {
                     Ok(values)
                         if values.len() == requests.len()
@@ -1382,6 +1762,15 @@ impl ToolPipeline {
                 ),
                 _ => (true, PermissionReply::Once, PermissionReplySource::User),
             };
+            if options
+                .native_call
+                .as_ref()
+                .is_some_and(|call| call.require_fresh_approval)
+                && matches!(reply, PermissionReply::Once | PermissionReply::Always)
+            {
+                interactive = true;
+                source = PermissionReplySource::User;
+            }
             if interactive && !options.permission_user_input_available {
                 interactive = false;
                 reply = PermissionReply::Reject {
@@ -1735,6 +2124,62 @@ impl ToolPipeline {
         });
     }
 
+    async fn admitted_tool(
+        &self,
+        task: &ToolTask,
+        context: &ToolUseContext,
+    ) -> Result<Option<ToolRef>, ToolExecutionAdmissionRejection> {
+        let name = &task.invocation.effective_tool_name;
+        let (tool, generation) = {
+            let registry = self.tool_registry.read().await;
+            (
+                registry.get_tool(name),
+                registry.current_snapshot_generation(),
+            )
+        };
+        let get_tool_spec_tool_name = {
+            #[cfg(feature = "ptc-runtime")]
+            {
+                match task.context.context_vars.get(PTC_LANGUAGE_CONTEXT_KEY) {
+                    Some(lang) if lang.eq_ignore_ascii_case("python") => "tools.get_tool_spec",
+                    Some(_) => "getToolSpec",
+                    None => GET_TOOL_SPEC_TOOL_NAME,
+                }
+            }
+            #[cfg(not(feature = "ptc-runtime"))]
+            {
+                GET_TOOL_SPEC_TOOL_NAME
+            }
+        };
+        let request = ToolExecutionAdmissionRequest {
+            tool_name: name,
+            allowed_tools: &task.context.allowed_tools,
+            runtime_tool_restrictions: &task.context.runtime_tool_restrictions,
+            deferred_tools: &task.context.deferred_tools,
+            loaded_deferred_tool_specs: &task.context.loaded_deferred_tool_specs,
+            current_catalog_generation: generation,
+            get_tool_spec_tool_name,
+        };
+        let fingerprint = async {
+            let selected = resolve_contextual_tool(tool.clone()?, context)?;
+            if !openbitfun_agent_tools::ContextualToolManifestItem::is_available_in_context(
+                selected.as_ref(),
+                context,
+            )
+            .await
+            {
+                return None;
+            }
+            let detail = with_collaboration_model_policy(
+                openbitfun_agent_tools::contextual_tool_spec(selected.as_ref(), context),
+            )
+            .await;
+            Some(detail.spec_fingerprint)
+        };
+        validate_tool_execution_admission(request, fingerprint).await?;
+        Ok(tool)
+    }
+
     async fn prepare_permission_plans(&self, task_ids: &[String]) -> OpenBitFunResult<()> {
         let mut drafts = Vec::with_capacity(task_ids.len());
         let mut ordered_requests = Vec::new();
@@ -1764,35 +2209,19 @@ impl ToolPipeline {
             {
                 continue;
             }
-            let tool = {
-                let registry = self.tool_registry.read().await;
-                if validate_tool_execution_admission(ToolExecutionAdmissionRequest {
-                    tool_name: &tool_name,
-                    allowed_tools: &task.context.allowed_tools,
-                    runtime_tool_restrictions: &task.context.runtime_tool_restrictions,
-                    deferred_tools: &task.context.deferred_tools,
-                    loaded_deferred_tool_specs: &task.context.loaded_deferred_tool_specs,
-                    current_catalog_generation: registry.current_snapshot_generation(),
-                    get_tool_spec_tool_name: GET_TOOL_SPEC_TOOL_NAME,
-                })
-                .is_err()
-                {
-                    continue;
-                }
-                registry.get_tool(&tool_name)
-            };
-            let Some(tool) = tool else {
+            let tool_context = self.build_tool_use_context(&task, CancellationToken::new());
+            let Ok(Some(tool)) = self.admitted_tool(&task, &tool_context).await else {
                 continue;
             };
-            let tool_context = self.build_tool_use_context(&task, CancellationToken::new());
             let validation = tool
                 .validate_input(&task.invocation.effective_arguments, Some(&tool_context))
                 .await;
             if !validation.result {
                 continue;
             }
-            let intents =
-                tool.permission_intents(&task.invocation.effective_arguments, &tool_context)?;
+            let intents = tool
+                .prepare_permission_intents(&task.invocation.effective_arguments, &tool_context)
+                .await?;
             let draft = self
                 .draft_permission_plan(
                     task.clone(),
@@ -1856,6 +2285,16 @@ impl ToolPipeline {
                     groups.push((approve, vec![request]));
                 }
             }
+            let approval_tasks = if !auto_approve
+                && base_options.permission_approval_strategy == PermissionApprovalStrategy::Model
+            {
+                task_ids
+                    .iter()
+                    .filter_map(|task_id| self.state_manager.get_task(task_id))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             for (approve, requests) in groups {
                 let mut options = base_options.clone();
                 if auto_approve && !approve {
@@ -1865,6 +2304,7 @@ impl ToolPipeline {
                 match self
                     .register_permission_requests(
                         requests,
+                        &approval_tasks,
                         &dialog_turn_id,
                         &options,
                         &parent_cancellation,
@@ -2050,6 +2490,28 @@ impl ToolPipeline {
     }
 
     async fn cleanup_permission_plans(&self, task_ids: &[String], reason: String) {
+        for task_id in task_ids {
+            if let Some(task) = self.state_manager.get_task(task_id) {
+                let context = self.build_tool_use_context(&task, CancellationToken::new());
+                let tool = self
+                    .tool_registry
+                    .read()
+                    .await
+                    .get_tool(task.effective_tool_name());
+                if let Some(tool) = tool {
+                    tool.release_permission_preparation(task.effective_arguments(), &context)
+                        .await;
+                    if task.original_effective_arguments != *task.effective_arguments() {
+                        tool.release_permission_preparation(
+                            &task.original_effective_arguments,
+                            &context,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
         {
             // Hook approvals are scoped to the batch that produced them; a
             // later call must be evaluated on its own merits.
@@ -2125,6 +2587,7 @@ impl ToolPipeline {
                 PermissionExecutionPlan::Awaiting(
                     self.register_permission_requests(
                         requests,
+                        std::slice::from_ref(task),
                         &task.context.dialog_turn_id,
                         &approval_options,
                         cancellation_token,
@@ -2177,26 +2640,6 @@ impl ToolPipeline {
             results.push(build_user_steering_interrupted_result(&task_id, task));
         }
         results
-    }
-
-    fn append_execution_result(
-        &self,
-        task_id: &str,
-        result: OpenBitFunResult<ToolExecutionResult>,
-        all_results: &mut Vec<ToolExecutionResult>,
-    ) {
-        match result {
-            Ok(execution_result) => all_results.push(execution_result),
-            Err(error) => {
-                error!("Tool execution failed: error={}", error);
-                let error_result = build_error_execution_result(
-                    task_id,
-                    self.state_manager.get_task(task_id),
-                    &error,
-                );
-                all_results.push(error_result);
-            }
-        }
     }
 
     async fn preempt_tools_for_round_injection(
@@ -2288,6 +2731,10 @@ impl ToolPipeline {
             })
             .count();
 
+        // Hold only the small counters while the scheduler runs. Its return path
+        // covers success, timeouts, cancellation and failed programs alike.
+        #[cfg(feature = "ptc-runtime")]
+        let mut ptc_counts = HashMap::new();
         // Create tasks for all tool calls
         let mut task_ids = Vec::with_capacity(resolved_tool_calls.len());
         for (tool_call_order, (tool_call, invocation, resolution_error)) in
@@ -2301,6 +2748,10 @@ impl ToolPipeline {
                 options.clone(),
             );
             task.tool_call_order = tool_call_order as u32;
+            #[cfg(feature = "ptc-runtime")]
+            if let Some(counts) = &task.ptc_tool_counts {
+                ptc_counts.insert(task.tool_call.tool_id.clone(), counts.clone());
+            }
             let tool_id = self.state_manager.create_task(task).await;
             task_ids.push(tool_id);
         }
@@ -2324,226 +2775,33 @@ impl ToolPipeline {
         if !segment.is_empty() {
             segments.push(segment);
         }
-        let mut results = Vec::with_capacity(task_ids.len());
-        let mut segments = segments.into_iter();
-        while let Some(segment) = segments.next() {
-            if self.should_interrupt_for_round_injection(&context) {
-                results.extend(
-                    self.build_steering_interrupted_results(
-                        segment.into_iter().chain(segments.flatten()),
-                    )
-                    .await,
-                );
-                break;
-            }
-            match self
-                .execute_preflight_segment(segment, &options, subagent_call_count)
-                .await
-            {
-                Ok(segment_results) => results.extend(segment_results),
-                Err(error) => {
-                    self.cleanup_permission_plans(&task_ids, "Tool execution failed".into())
-                        .await;
-                    return Err(error);
+        let results = execute_segments(
+            self,
+            &task_ids,
+            segments,
+            options.allow_parallel,
+            subagent_call_count,
+            options.subagent_batch_execution_policy,
+            || self.should_interrupt_for_round_injection(&context),
+        )
+        .await?;
+        #[cfg(feature = "ptc-runtime")]
+        let results = {
+            let mut results = results;
+            for executed in &mut results {
+                if let Some(counts) = ptc_counts.get(&executed.tool_id) {
+                    executed.result.result["__ptc_tool_counts"] =
+                        serde_json::json!(*counts.lock().await);
                 }
             }
-        }
-        Ok(results)
-    }
-
-    async fn execute_preflight_segment(
-        &self,
-        task_ids: Vec<String>,
-        options: &ToolExecutionOptions,
-        subagent_call_count: usize,
-    ) -> OpenBitFunResult<Vec<ToolExecutionResult>> {
-        let tool_names = task_ids
-            .iter()
-            .filter_map(|id| self.state_manager.get_task(id))
-            .map(|task| task.invocation.effective_tool_name)
-            .collect::<Vec<_>>();
-        // PreToolUse hooks run before permission planning so a hook decision
-        // (deny / pre-approve / rewritten input) is visible to the planner
-        // and no permission prompt is raised for calls a hook already decided.
-        self.apply_pre_tool_use_hooks(&task_ids).await;
-
-        // Hook rewrites can change whether a command is concurrency-safe.
-        // Resolve all execution traits from the final arguments, then attach
-        // cooperative preemption tokens before scheduling starts.
-        let execution_traits = self
-            .execution_traits_for_final_inputs(
-                &task_ids,
-                subagent_call_count,
-                options.subagent_batch_execution_policy,
-            )
-            .await;
-        for (task_id, (_, round_injection_yieldable)) in
-            task_ids.iter().zip(execution_traits.iter())
-        {
-            if *round_injection_yieldable {
-                self.state_manager
-                    .set_round_injection_preemption_token(task_id, Some(CancellationToken::new()));
-            }
-        }
-        let concurrency_flags = execution_traits
-            .iter()
-            .map(|(concurrency_safe, _)| *concurrency_safe)
-            .collect::<Vec<_>>();
-        let concurrency_safe_count = concurrency_flags.iter().filter(|&&flag| flag).count();
-
-        if let Err(error) = self.prepare_permission_plans(&task_ids).await {
-            self.cleanup_permission_plans(&task_ids, "Permission planning failed".to_string())
-                .await;
-            return Err(error);
-        }
-
-        if !options.allow_parallel {
-            debug!(
-                "Tool execution plan: total_tools={}, batches=1, concurrency_safe={}, non_concurrency_safe={}, allow_parallel=false, tools={}",
-                task_ids.len(),
-                concurrency_safe_count,
-                task_ids.len().saturating_sub(concurrency_safe_count),
-                tool_names.join(", ")
-            );
-            let result = self.execute_sequential(task_ids.clone()).await;
-            self.cleanup_permission_plans(&task_ids, "Tool execution finished".to_string())
-                .await;
-            return result;
-        }
-
-        // Partition into batches of consecutive same-safety tool calls
-        let batches = partition_tool_batches(&task_ids, &concurrency_flags);
-        debug!(
-            "Tool execution plan: total_tools={}, batches={}, concurrency_safe={}, non_concurrency_safe={}, allow_parallel=true, tools={}",
-            task_ids.len(),
-            batches.len(),
-            concurrency_safe_count,
-            task_ids.len().saturating_sub(concurrency_safe_count),
-            tool_names.join(", ")
-        );
-
-        debug!(
-            "Partitioned {} tools into {} batches for mixed execution",
-            task_ids.len(),
-            batches.len()
-        );
-
-        let mut all_results = Vec::with_capacity(task_ids.len());
-        let mut batch_iter = batches.into_iter().enumerate().peekable();
-        while let Some((batch_idx, batch)) = batch_iter.next() {
-            let batch_context = batch
-                .task_ids
-                .first()
-                .and_then(|task_id| self.state_manager.get_task(task_id))
-                .map(|task| task.context);
-            if batch_context
-                .as_ref()
-                .is_some_and(|context| self.should_interrupt_for_round_injection(context))
-            {
-                let remaining_task_ids = batch
-                    .task_ids
-                    .into_iter()
-                    .chain(batch_iter.flat_map(|(_, batch)| batch.task_ids.into_iter()));
-                all_results.extend(
-                    self.build_steering_interrupted_results(remaining_task_ids)
-                        .await,
-                );
-                break;
-            }
-
-            debug!(
-                "Executing batch {}: {} tool(s), concurrent={}",
-                batch_idx,
-                batch.task_ids.len(),
-                batch.is_concurrent
-            );
-            let batch_results = if batch.is_concurrent {
-                self.execute_parallel(batch.task_ids).await?
-            } else {
-                self.execute_sequential(batch.task_ids).await?
-            };
-            all_results.extend(batch_results);
-        }
-
-        self.cleanup_permission_plans(&task_ids, "Tool execution finished".to_string())
-            .await;
-        Ok(all_results)
-    }
-
-    /// Execute tools in parallel
-    async fn execute_parallel(
-        &self,
-        task_ids: Vec<String>,
-    ) -> OpenBitFunResult<Vec<ToolExecutionResult>> {
-        let batch_interrupt = task_ids
-            .first()
-            .and_then(|task_id| self.state_manager.get_task(task_id))
-            .and_then(|task| task.context.steering_interrupt.clone());
-        let watch_handle =
-            self.spawn_round_injection_preemption_watch(task_ids.clone(), batch_interrupt);
-
-        let futures: Vec<_> = task_ids
-            .iter()
-            .map(|id| self.execute_single_tool(id.clone()))
-            .collect();
-
-        let results = join_all(futures).await;
-        if let Some(handle) = watch_handle {
-            handle.abort();
-            let _ = handle.await;
-        }
-
-        // Collect results, including failed results
-        let mut all_results = Vec::new();
-        for (idx, result) in results.into_iter().enumerate() {
-            let task_id = &task_ids[idx];
-            self.append_execution_result(task_id, result, &mut all_results);
-        }
-
-        Ok(all_results)
-    }
-
-    /// Execute tools sequentially
-    async fn execute_sequential(
-        &self,
-        task_ids: Vec<String>,
-    ) -> OpenBitFunResult<Vec<ToolExecutionResult>> {
-        let mut results = Vec::new();
-
-        let mut task_iter = task_ids.into_iter().peekable();
-        while let Some(task_id) = task_iter.next() {
-            let task = self.state_manager.get_task(&task_id);
-            if task
-                .as_ref()
-                .is_some_and(|task| self.should_interrupt_for_round_injection(&task.context))
-            {
-                let remaining_task_ids = std::iter::once(task_id).chain(task_iter);
-                results.extend(
-                    self.build_steering_interrupted_results(remaining_task_ids)
-                        .await,
-                );
-                break;
-            }
-
-            let interrupt = task.and_then(|task| task.context.steering_interrupt.clone());
-            let watch_handle =
-                self.spawn_round_injection_preemption_watch(vec![task_id.clone()], interrupt);
-            let result = self.execute_single_tool(task_id.clone()).await;
-            if let Some(handle) = watch_handle {
-                handle.abort();
-                let _ = handle.await;
-            }
-            self.append_execution_result(&task_id, result, &mut results);
-        }
-
+            results
+        };
         Ok(results)
     }
 
     /// Execute single tool
     async fn execute_single_tool(&self, tool_id: String) -> OpenBitFunResult<ToolExecutionResult> {
         let start_time = Instant::now();
-
-        debug!("Starting tool execution: tool_id={}", tool_id);
 
         // Get task
         let mut task = self.state_manager.get_task(&tool_id).ok_or_else(|| {
@@ -2652,74 +2910,87 @@ impl ToolPipeline {
         // Repetition alone is not execution failure: polling and status checks
         // may legitimately reuse identical arguments. The execution engine
         // evaluates repeated patterns only after observing actual tool results.
-        let (admission, tool) = {
-            let registry = self.tool_registry.read().await;
-            let admission = validate_tool_execution_admission(ToolExecutionAdmissionRequest {
-                tool_name: &tool_name,
-                allowed_tools: &task.context.allowed_tools,
-                runtime_tool_restrictions: &task.context.runtime_tool_restrictions,
-                deferred_tools: &task.context.deferred_tools,
-                loaded_deferred_tool_specs: &task.context.loaded_deferred_tool_specs,
-                current_catalog_generation: registry.current_snapshot_generation(),
-                get_tool_spec_tool_name: GET_TOOL_SPEC_TOOL_NAME,
-            });
-            (
-                admission,
-                registry.get_tool(&tool_name).or_else(|| {
-                    #[cfg(feature = "ptc-runtime")]
-                    {
-                        (tool_name == openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME).then(|| {
-                            Arc::new(crate::agentic::tools::implementations::PtcRunCodeTool::new())
-                                as Arc<dyn crate::agentic::tools::framework::Tool>
-                        })
-                    }
-                    #[cfg(not(feature = "ptc-runtime"))]
-                    {
-                        None
-                    }
-                }),
-            )
-        };
-
-        if let Err(err) = admission {
-            let error_msg = err.to_string();
-            if task.invocation.is_deferred() {
-                warn!("Deferred tool gateway admission rejected: {}", error_msg);
-            } else {
-                warn!("Tool execution admission rejected: {}", error_msg);
-            }
-
-            self.state_manager
-                .update_state(
-                    &tool_id,
-                    ToolExecutionState::Failed {
-                        error_detail: None,
-                        error: error_msg,
-                        is_retryable: false,
-                        duration_ms: None,
-                        queue_wait_ms: None,
-                        preflight_ms: None,
-                        confirmation_wait_ms: None,
-                        execution_ms: None,
-                    },
-                )
-                .await;
-
-            return Err(map_tool_execution_admission_rejection(err));
-        }
-
-        let registered_tool = tool.ok_or_else(|| {
-            let error_msg = format!("Tool '{}' is not registered or enabled.", tool_name);
-            error!("{}", error_msg);
-            OpenBitFunError::tool(error_msg)
-        })?;
-
         let cancellation_token = task
             .options
             .parent_cancellation_token
             .as_ref()
             .map(CancellationToken::child_token)
             .unwrap_or_default();
+        if cancellation_token.is_cancelled() || tool_task_state_kind(&task.state).is_terminal() {
+            if let Some(PermissionExecutionPlan::Awaiting(receivers)) =
+                self.permission_plans.lock().await.remove(&tool_id)
+            {
+                self.cancel_permission_request_ids(
+                    receivers
+                        .into_iter()
+                        .map(|pending| pending.request_id().to_string())
+                        .collect(),
+                    "Tool was cancelled before execution".to_string(),
+                )
+                .await;
+            }
+            if !tool_task_state_kind(&task.state).is_terminal() {
+                self.state_manager
+                    .update_state(
+                        &tool_id,
+                        ToolExecutionState::Cancelled {
+                            reason: "Tool was cancelled before execution".to_string(),
+                            duration_ms: Some(elapsed_ms_u64(start_time)),
+                            queue_wait_ms: Some(queue_wait_ms),
+                            preflight_ms: Some(0),
+                            confirmation_wait_ms: Some(0),
+                            execution_ms: None,
+                        },
+                    )
+                    .await;
+            }
+            return Err(OpenBitFunError::Cancelled(
+                "Tool was cancelled before execution".to_string(),
+            ));
+        }
+        let tool_context = self.build_tool_use_context(&task, cancellation_token.clone());
+        let tool = match self.admitted_tool(&task, &tool_context).await {
+            Ok(tool) => tool,
+            Err(err) => {
+                let error_msg = err.to_string();
+                if task.invocation.is_deferred() {
+                    warn!("Deferred tool gateway admission rejected: {}", error_msg);
+                } else {
+                    warn!("Tool execution admission rejected: {}", error_msg);
+                }
+
+                self.state_manager
+                    .update_state(
+                        &tool_id,
+                        ToolExecutionState::Failed {
+                            error_detail: None,
+                            error: error_msg,
+                            is_retryable: false,
+                            duration_ms: None,
+                            queue_wait_ms: None,
+                            preflight_ms: None,
+                            confirmation_wait_ms: None,
+                            execution_ms: None,
+                        },
+                    )
+                    .await;
+
+                return Err(map_tool_execution_admission_rejection(err));
+            }
+        };
+
+        #[cfg(feature = "ptc-runtime")]
+        let tool = tool.or_else(|| {
+            (tool_name == openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME).then(|| {
+                Arc::new(crate::agentic::tools::implementations::PtcRunCodeTool::new()) as ToolRef
+            })
+        });
+        let registered_tool = tool.ok_or_else(|| {
+            let error_msg = format!("Tool '{}' is not registered or enabled.", tool_name);
+            error!("{}", error_msg);
+            OpenBitFunError::tool(error_msg)
+        })?;
+
         if cancellation_token.is_cancelled() {
             self.state_manager
                 .update_state(
@@ -2738,7 +3009,6 @@ impl ToolPipeline {
                 "Tool was cancelled before validation".to_string(),
             ));
         }
-        let tool_context = self.build_tool_use_context(&task, cancellation_token.clone());
         // Keep the registered mux in the execution path. It rechecks the
         // persisted conflict choice immediately before dispatch and applies
         // remote fail-closed routing from the full ToolUseContext.
@@ -2815,7 +3085,9 @@ impl ToolPipeline {
             self.await_prepared_permission_plan(&tool_id, &cancellation_token)
                 .await
         } else {
-            let permission_intents = tool.permission_intents(&tool_args, &tool_context)?;
+            let permission_intents = tool
+                .prepare_permission_intents(&tool_args, &tool_context)
+                .await?;
             self.authorize_permission_intents(
                 &task,
                 &tool_name,
@@ -3152,44 +3424,14 @@ impl ToolPipeline {
         cancellation_token: CancellationToken,
         tool: Arc<dyn crate::agentic::tools::framework::Tool>,
     ) -> OpenBitFunResult<ExecutedToolResult> {
-        let mut attempts = 0;
-        let max_attempts = task.options.max_retries + 1;
-
-        loop {
-            // Check cancellation token
-            if cancellation_token.is_cancelled() {
-                return Err(OpenBitFunError::Cancelled(
-                    "Tool execution was cancelled".to_string(),
-                ));
-            }
-
-            attempts += 1;
-
-            let result = self
-                .execute_tool_impl(task, cancellation_token.clone(), tool.clone())
-                .await;
-
-            match result {
-                Ok(r) => return Ok(r),
-                Err(e) => {
-                    if !should_retry_tool_attempt(ToolRetryAttemptFacts {
-                        attempts,
-                        max_attempts,
-                        error_class: classify_tool_retry_error(&e),
-                    }) {
-                        return Err(e);
-                    }
-
-                    debug!(
-                        "Retrying tool execution: attempt={}/{}, error={}",
-                        attempts, max_attempts, e
-                    );
-
-                    // Wait for a period of time and retry
-                    tokio::time::sleep(Duration::from_millis(retry_delay_ms(attempts))).await;
-                }
-            }
-        }
+        run_tool_attempts(
+            task.options.max_retries + 1,
+            &cancellation_token,
+            || OpenBitFunError::Cancelled("Tool execution was cancelled".to_string()),
+            classify_tool_retry_error,
+            || self.execute_tool_impl(task, cancellation_token.clone(), tool.clone()),
+        )
+        .await
     }
 
     /// Actual execution of tool
@@ -3209,9 +3451,35 @@ impl ToolPipeline {
         let tool_context = self.build_tool_use_context(task, cancellation_token);
 
         let execution_future = async {
+            if let Some(call) = &task.options.native_call {
+                if tool.journals_background_delivery() {
+                    return super::types::NATIVE_WAIT_DELIVERY
+                        .scope(
+                            (
+                                call.clone(),
+                                task.tool_call.tool_id.clone(),
+                                Default::default(),
+                            ),
+                            tool.call(task.effective_arguments(), &tool_context),
+                        )
+                        .await;
+                }
+                call.journal
+                    .dispatch(&task.tool_call.tool_id)
+                    .await
+                    .map_err(|e| OpenBitFunError::OutcomeUnknown(e.to_string()))?;
+            }
             #[cfg(feature = "ptc-runtime")]
             if tool.name() == openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME {
                 return self.execute_ptc_program(task, &tool_context).await;
+            }
+            if tool.name() == "Skill" {
+                return crate::agentic::tools::implementations::skills::core_skills::VISIBLE_SKILLS
+                    .scope(
+                        task.options.visible_skills.clone(),
+                        tool.call(task.effective_arguments(), &tool_context),
+                    )
+                    .await;
             }
             tool.call(task.effective_arguments(), &tool_context).await
         };
@@ -3300,6 +3568,8 @@ impl ToolPipeline {
             for tool in registry.get_all_tools() {
                 let name = tool.name();
                 if name == openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME
+                    || name == openbitfun_agent_tools::GET_TOOL_SPEC_TOOL_NAME
+                    || name == openbitfun_agent_tools::CALL_DEFERRED_TOOL_NAME
                     || allowed.as_ref().is_some_and(|allowed| {
                         !allowed.is_empty() && !allowed.iter().any(|allowed| allowed == name)
                     })
@@ -3323,51 +3593,95 @@ impl ToolPipeline {
             .get(PTC_LANGUAGE_CONTEXT_KEY)
             .and_then(serde_json::Value::as_str)
             .is_some_and(|language| language.eq_ignore_ascii_case("python"));
-        let runtime: Box<dyn PtcRuntime> = if context.is_remote() {
-            #[cfg(feature = "ssh-remote")]
+        let runtime: Arc<dyn PtcRuntime> = if use_python {
+            if context.is_remote()
+                && !matches!(
+                    PythonPtcRuntime::cached_local_availability().await,
+                    PtcRuntimeAvailability::Available { .. }
+                )
             {
-                let workspace = context.workspace.as_ref().ok_or_else(|| {
-                    OpenBitFunError::NotImplemented(
-                        "PTC execution requires a resolved remote workspace".to_string(),
-                    )
-                })?;
-                let connection_id = workspace.connection_id().ok_or_else(|| {
-                    OpenBitFunError::NotImplemented(
-                        "PTC execution requires a remote SSH connection".to_string(),
-                    )
-                })?;
-                let remote_workspace_manager =
-                    crate::service::remote_ssh::workspace_state::get_remote_workspace_manager()
-                        .ok_or_else(|| {
-                            OpenBitFunError::Service(
-                                "Remote workspace services are not initialized".to_string(),
-                            )
-                        })?;
-                let ssh_manager = remote_workspace_manager
-                    .get_ssh_manager()
-                    .await
-                    .ok_or_else(|| {
-                        OpenBitFunError::Service(
-                            "Remote SSH services are not initialized".to_string(),
+                #[cfg(feature = "ssh-remote")]
+                {
+                    let workspace = context.workspace.as_ref().ok_or_else(|| {
+                        OpenBitFunError::NotImplemented(
+                            "PTC execution requires a resolved remote workspace".to_string(),
                         )
                     })?;
-                if use_python {
-                    Box::new(PythonPtcRuntime::for_remote(ssh_manager, connection_id))
-                } else {
-                    Box::new(NodePtcRuntime::for_remote(ssh_manager, connection_id))
+                    let connection_id = workspace.connection_id().ok_or_else(|| {
+                        OpenBitFunError::NotImplemented(
+                            "PTC execution requires a remote SSH connection".to_string(),
+                        )
+                    })?;
+                    let remote_workspace_manager =
+                        crate::service::remote_ssh::workspace_state::get_remote_workspace_manager()
+                            .ok_or_else(|| {
+                                OpenBitFunError::Service(
+                                    "Remote workspace services are not initialized".to_string(),
+                                )
+                            })?;
+                    let ssh_manager = remote_workspace_manager
+                        .get_ssh_manager()
+                        .await
+                        .ok_or_else(|| {
+                            OpenBitFunError::Service(
+                                "Remote SSH services are not initialized".to_string(),
+                            )
+                        })?;
+                    Arc::new(PythonPtcRuntime::for_remote(ssh_manager, connection_id))
                 }
-            }
-            #[cfg(not(feature = "ssh-remote"))]
-            {
-                return Err(OpenBitFunError::NotImplemented(
-                    "PTC execution requires the SSH remote runtime".to_string(),
-                ));
+                #[cfg(not(feature = "ssh-remote"))]
+                {
+                    Arc::new(PythonPtcRuntime::discover())
+                }
+            } else {
+                Arc::new(PythonPtcRuntime::discover())
             }
         } else {
-            if use_python {
-                Box::new(PythonPtcRuntime::discover())
+            // The JS VM is sealed (no direct fs/process/network access); every tool
+            // call routes through ToolPipeline to local or remote SSH services.
+            // Prefer the local persistent session VM pool so remote SSH workspaces
+            // work even without Node on the remote host and avoid double SSH hops.
+            if !context.is_remote()
+                || matches!(
+                    NodePtcRuntime::cached_local_availability().await,
+                    PtcRuntimeAvailability::Available { .. }
+                )
+            {
+                NodePtcRuntime::shared()
             } else {
-                Box::new(NodePtcRuntime::discover())
+                #[cfg(feature = "ssh-remote")]
+                {
+                    let workspace = context.workspace.as_ref().ok_or_else(|| {
+                        OpenBitFunError::NotImplemented(
+                            "PTC execution requires a resolved remote workspace".to_string(),
+                        )
+                    })?;
+                    let connection_id = workspace.connection_id().ok_or_else(|| {
+                        OpenBitFunError::NotImplemented(
+                            "PTC execution requires a remote SSH connection".to_string(),
+                        )
+                    })?;
+                    let remote_workspace_manager =
+                        crate::service::remote_ssh::workspace_state::get_remote_workspace_manager()
+                            .ok_or_else(|| {
+                                OpenBitFunError::Service(
+                                    "Remote workspace services are not initialized".to_string(),
+                                )
+                            })?;
+                    let ssh_manager = remote_workspace_manager
+                        .get_ssh_manager()
+                        .await
+                        .ok_or_else(|| {
+                            OpenBitFunError::Service(
+                                "Remote SSH services are not initialized".to_string(),
+                            )
+                        })?;
+                    Arc::new(NodePtcRuntime::for_remote(ssh_manager, connection_id))
+                }
+                #[cfg(not(feature = "ssh-remote"))]
+                {
+                    NodePtcRuntime::shared()
+                }
             }
         };
         let operation_id = task.tool_call.tool_id.clone();
@@ -3379,9 +3693,15 @@ impl ToolPipeline {
                 ..task.options.clone()
             },
             parent_tool_id: operation_id.clone(),
+            tool_counts: task
+                .ptc_tool_counts
+                .clone()
+                .expect("RunCode task owns PTC counters"),
             loaded_deferred_tool_specs: Arc::new(TokioMutex::new(
                 task.context.loaded_deferred_tool_specs.clone(),
             )),
+            collected_images: Arc::new(TokioMutex::new(Vec::new())),
+            collected_read_paths: Arc::new(TokioMutex::new(Vec::new())),
         });
         let request = PtcExecutionRequest {
             operation_id: operation_id.clone(),
@@ -3456,10 +3776,23 @@ impl ToolPipeline {
                 });
             }
         }
+        let collected_read_paths = handler.collected_read_paths.lock().await.clone();
+        if !collected_read_paths.is_empty() {
+            let read_paths_value = serde_json::json!(collected_read_paths);
+            if let Some(object) = data.as_object_mut() {
+                object.insert("__ptc_read_paths".to_string(), read_paths_value);
+            } else {
+                data = serde_json::json!({
+                    "value": data,
+                    "__ptc_read_paths": read_paths_value,
+                });
+            }
+        }
+        let collected_images = handler.collected_images.lock().await.clone();
         Ok(vec![FrameworkToolResult::Result {
             data,
             result_for_assistant: None,
-            image_attachments: None,
+            image_attachments: (!collected_images.is_empty()).then_some(collected_images),
         }])
     }
 
@@ -3539,12 +3872,12 @@ impl ToolPipeline {
         if tool_task_state_kind(&task.state).is_terminal() {
             debug!(
                     "Ignoring duplicate cancel request for tool in terminal state: tool_id={}, state={:?}",
-                    tool_id, task.state
+                    tool_id, tool_task_state_kind(&task.state)
                 );
             return Ok(());
         }
 
-        // 1. Trigger cancellation token
+        // 1. Trigger cancellation token and retire any pre-registered permission plan
         if self.cancellation_tokens.cancel(tool_id) {
             debug!("Cancellation token triggered: tool_id={}", tool_id);
         } else {
@@ -3552,6 +3885,18 @@ impl ToolPipeline {
                 "Cancellation token not found (tool may have completed): tool_id={}",
                 tool_id
             );
+        }
+        if let Some(PermissionExecutionPlan::Awaiting(receivers)) =
+            self.permission_plans.lock().await.remove(tool_id)
+        {
+            self.cancel_permission_request_ids(
+                receivers
+                    .into_iter()
+                    .map(|pending| pending.request_id().to_string())
+                    .collect(),
+                reason.clone(),
+            )
+            .await;
         }
 
         // 2. Update state to cancelled
@@ -3574,6 +3919,38 @@ impl ToolPipeline {
             tool_id, reason
         );
         Ok(())
+    }
+
+    pub async fn cancel_turn_permissions(
+        &self,
+        session_id: &str,
+        dialog_turn_id: &str,
+        reason: &str,
+    ) {
+        let Some(manager) = &self.permission_request_manager else {
+            return;
+        };
+        if let Err(error) = manager
+            .cancel_turn(session_id, dialog_turn_id, reason)
+            .await
+        {
+            warn!(
+                "Failed to cancel pending turn permissions: session_id={}, dialog_turn_id={}, error={}",
+                session_id, dialog_turn_id, error
+            );
+        }
+    }
+
+    pub async fn cancel_session_permissions(&self, session_id: &str, reason: &str) {
+        let Some(manager) = &self.permission_request_manager else {
+            return;
+        };
+        if let Err(error) = manager.cancel_session(session_id, reason).await {
+            warn!(
+                "Failed to cancel pending session permissions: session_id={}, error={}",
+                session_id, error
+            );
+        }
     }
 
     /// User approval edits reuse the tool's validation and policy owner before execution.
@@ -3629,7 +4006,9 @@ impl ToolPipeline {
                     .unwrap_or_else(|| "Invalid edited tool input".to_string()),
             ));
         }
-        let intents = tool.permission_intents(&arguments, &context)?;
+        let intents = tool
+            .prepare_permission_intents(&arguments, &context)
+            .await?;
         if let PermissionPlanDraft::Rejected { reason } = self
             .draft_permission_plan(
                 task.clone(),
@@ -3691,7 +4070,6 @@ impl ToolPipeline {
         );
 
         let tasks = self.state_manager.get_dialog_turn_tasks(dialog_turn_id);
-        debug!("Found {} tool tasks for dialog turn", tasks.len());
 
         let summary = summarize_dialog_turn_cancellation(
             tasks.iter().map(|task| tool_task_state_kind(&task.state)),
@@ -3699,17 +4077,8 @@ impl ToolPipeline {
 
         for task in tasks {
             if should_cancel_tool_state(tool_task_state_kind(&task.state)) {
-                debug!(
-                    "Cancelling tool: tool_id={}, state={:?}",
-                    task.tool_call.tool_id, task.state
-                );
                 self.cancel_tool(&task.tool_call.tool_id, "Dialog turn cancelled".to_string())
                     .await?;
-            } else {
-                debug!(
-                    "Skipping tool (state not cancellable): tool_id={}, state={:?}",
-                    task.tool_call.tool_id, task.state
-                );
             }
         }
 
@@ -3718,6 +4087,10 @@ impl ToolPipeline {
             summary.cancelled, summary.skipped
         );
         Ok(())
+    }
+
+    pub fn state_manager(&self) -> Arc<ToolStateManager> {
+        self.state_manager.clone()
     }
 
     #[cfg(test)]
@@ -3742,7 +4115,7 @@ mod tests {
         DialogRoundInjectionInterrupt, SessionRoundInjectionBuffer,
     };
     use crate::agentic::tools::framework::{Tool, ToolResult, ValidationResult};
-    use crate::agentic::tools::implementations::task::AgentExecutionTool;
+    use crate::agentic::tools::implementations::agent_collaboration::AgentExecutionTool;
     use crate::agentic::tools::tool_context_runtime::ToolUseContext;
     use crate::agentic::tools::ToolRuntimeRestrictions;
     use crate::agentic::WorkspaceBinding;
@@ -3767,18 +4140,11 @@ mod tests {
     use std::time::SystemTime;
     use tokio::time::{sleep, Duration};
 
-    #[test]
-    fn approval_resource_summary_truncates_multibyte_text_safely() {
-        let summary = approval_resource_summary(&"中".repeat(54));
-
-        assert_eq!(summary, format!("{}…", "中".repeat(53)));
-        assert!(summary.is_char_boundary(summary.len()));
-    }
-
     fn loaded_spec(tool_name: &str, catalog_generation: u64) -> LoadedDeferredToolSpec {
         LoadedDeferredToolSpec {
             tool_name: tool_name.to_string(),
             catalog_generation,
+            spec_fingerprint: None,
         }
     }
 
@@ -3991,10 +4357,22 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_permission_intents_still_require_a_workspace() {
+    fn ordinary_permission_intents_without_a_workspace_use_the_host_global_scope() {
         let context = ToolUseContext::for_tool_listing(None, None);
-        let intent = PermissionIntent::new("edit", vec!["src/main.rs".to_string()]);
-        assert!(permission_scope(&context, &[intent]).is_err());
+        let intent = PermissionIntent::new("edit", vec!["/tmp/outside/main.rs".to_string()]);
+        // Host-global grants stay separate from every project and account scope,
+        // so an approval given here never leaks into a bound workspace.
+        assert_eq!(
+            permission_scope(&context, &[intent]).expect("host global scope"),
+            (
+                HOST_GLOBAL_PERMISSION_PROJECT_ID.to_string(),
+                HOST_GLOBAL_PERMISSION_PROJECT_PATH.to_string(),
+            )
+        );
+        assert_ne!(
+            HOST_GLOBAL_PERMISSION_PROJECT_ID,
+            ACCOUNT_PERMISSION_PROJECT_ID
+        );
     }
 
     struct StaticTestTool {
@@ -4772,6 +5150,39 @@ mod tests {
 
     #[cfg(feature = "ptc-runtime")]
     #[tokio::test]
+    async fn ptc_get_tool_spec_reloads_the_sdk_and_retains_one_receipt() {
+        let mut context = test_tool_execution_context();
+        context.agent_type = "Claw".into();
+        let handler = PtcPipelineToolCallHandler {
+            pipeline: Arc::new(test_tool_pipeline()),
+            context,
+            options: ToolExecutionOptions::default(),
+            parent_tool_id: "run-code".into(),
+            tool_counts: Default::default(),
+            loaded_deferred_tool_specs: Default::default(),
+            collected_images: Default::default(),
+            collected_read_paths: Default::default(),
+        };
+        for operation in ["first", "repeat"] {
+            let response = handler
+                .get_tool_spec(PtcToolSpecRequest {
+                    operation_id: operation.into(),
+                    tool_name: "SessionHistory".into(),
+                })
+                .await
+                .unwrap();
+            assert!(response["sdk_source"]
+                .as_str()
+                .unwrap()
+                .contains("SessionHistory"));
+        }
+        let loaded = handler.loaded_deferred_tool_specs.lock().await;
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].spec_fingerprint.is_some());
+    }
+
+    #[cfg(feature = "ptc-runtime")]
+    #[tokio::test]
     async fn ptc_run_code_dispatches_nested_calls_through_the_pipeline() {
         let pipeline = test_tool_pipeline();
         register_static_test_tool(&pipeline, "Read", json!({"content": "ok"}), 0).await;
@@ -4785,33 +5196,55 @@ mod tests {
             serde_json::to_string(&vec!["Read"]).expect("nested allowlist should serialize"),
         );
 
-        let results = pipeline
-            .execute_tools(
-                vec![ToolCall {
-                    tool_id: "outer-ptc".to_string(),
-                    tool_name: openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME.to_string(),
-                    arguments: json!({
-                        "code": "return await tools.Read({ path: 'src/lib.rs' });"
-                    }),
-                    ..ToolCall::default()
-                }],
-                context,
-                ToolExecutionOptions::default(),
-            )
-            .await
-            .expect("PTC program should execute");
+        let read = "return await tools.Read({path:'one'})";
+        let parallel =
+            "return await Promise.all([tools.Read({path:'one'}), tools.Read({path:'two'})])";
+        let fails_after_read = "await tools.Read({path:'one'}); throw Error('after reading')";
+        for (code, expected_counts, failed) in [
+            ("return 42", json!({}), false),
+            (read, json!({"Read": 1}), false),
+            (parallel, json!({"Read": 2}), false),
+            (fails_after_read, json!({"Read": 1}), true),
+        ] {
+            let mut arguments = json!({ "code": code });
+            if code == parallel {
+                arguments["activity_label"] = json!("Comparing two files");
+            }
+            let results = pipeline
+                .execute_tools(
+                    vec![ToolCall {
+                        tool_id: "outer-ptc".to_string(),
+                        tool_name: openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME.to_string(),
+                        arguments,
+                        ..ToolCall::default()
+                    }],
+                    context.clone(),
+                    ToolExecutionOptions::default(),
+                )
+                .await
+                .expect("PTC program should return a tool result");
 
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].tool_id, "outer-ptc");
-        assert_eq!(
-            results[0].tool_name,
-            openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME
-        );
-        assert_eq!(results[0].result.result["content"], json!("ok"));
-        assert_eq!(
-            results[0].result.result["__ptc_language"],
-            json!("typescript")
-        );
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].tool_id, "outer-ptc");
+            assert_eq!(
+                results[0].tool_name,
+                openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME
+            );
+            let result = &results[0].result;
+            assert_eq!(result.result["__ptc_tool_counts"], expected_counts);
+            assert_eq!(result.is_error, failed);
+            assert!(!result
+                .result_for_assistant
+                .as_deref()
+                .unwrap()
+                .contains("__ptc_tool_counts"));
+            if !failed {
+                assert_eq!(result.result["__ptc_language"], "typescript");
+            }
+            if code == read {
+                assert_eq!(result.result["content"], "ok");
+            }
+        }
 
         let nested = pipeline
             .state_manager
@@ -4866,6 +5299,142 @@ mod tests {
             tool_call_id: parent_tool_call_id.to_string(),
         });
         context
+    }
+
+    #[derive(Default)]
+    struct RecordingApprovalProvider(Mutex<Vec<PermissionDecisionInput>>);
+
+    #[async_trait]
+    impl PermissionDecisionPort for RecordingApprovalProvider {
+        async fn evaluate(
+            &self,
+            batch: Vec<PermissionDecisionInput>,
+            _: CancellationToken,
+        ) -> Result<Vec<PermissionDecision>, openbitfun_runtime_ports::PortError> {
+            let decisions = batch
+                .iter()
+                .map(|input| PermissionDecision {
+                    request_id: input.request_id.clone(),
+                    outcome: PermissionDecisionOutcome::Allow,
+                    probability: None,
+                    risk_class: None,
+                    reason_code: None,
+                })
+                .collect();
+            self.0.lock().unwrap().extend(batch);
+            Ok(decisions)
+        }
+    }
+
+    #[tokio::test]
+    async fn model_approval_carries_batched_inputs_and_effective_deferred_call() {
+        let manager = permission_test_manager(Arc::new(MemoryPermissionStore::default()));
+        let provider = Arc::new(RecordingApprovalProvider::default());
+        let pipeline = test_tool_pipeline()
+            .with_permission_request_manager(manager.clone())
+            .with_permission_decision_provider(provider.clone());
+        let executed = Arc::new(AtomicUsize::new(0));
+        register_v2_file_test_tool(
+            &pipeline,
+            vec![PermissionIntent::new("edit", vec!["src/main.rs".into()])],
+            executed.clone(),
+        )
+        .await;
+        let options = ToolExecutionOptions {
+            permission_approval_strategy: PermissionApprovalStrategy::Model,
+            current_user_message: Some("Apply the requested changes".into()),
+            recent_tool_calls: vec![openbitfun_runtime_ports::PermissionDecisionToolCall {
+                tool: "Read".into(),
+                arguments: json!({"path":"src/main.rs"}),
+            }],
+            ..Default::default()
+        };
+        let mut calls = vec![
+            test_tool_call("first", "Write"),
+            test_tool_call("second", "Write"),
+        ];
+        calls[0].arguments = json!({"path":"src/main.rs","content":"完整参数\n".repeat(100)});
+        calls[1].arguments = json!({"path":"src/other.rs","nested":{"flag":true}});
+        let results = pipeline
+            .execute_tools(calls.clone(), permission_test_context(), options.clone())
+            .await
+            .unwrap();
+        assert!(results.iter().all(|result| !result.result.is_error));
+        assert_eq!(executed.load(Ordering::SeqCst), 2);
+        {
+            let inputs = provider.0.lock().unwrap();
+            assert_eq!(inputs.len(), 2);
+            for (input, call) in inputs.iter().zip(&calls) {
+                assert_eq!(input.tool_arguments, call.arguments);
+                assert_eq!(input.tool_description, "File permission test tool");
+                assert_eq!(input.tool_input_schema, json!({"type":"object"}));
+                assert_eq!(input.recent_tool_calls, options.recent_tool_calls);
+                assert_eq!(input.current_user_message, options.current_user_message);
+            }
+        }
+        // Nested/deferred authorization may have no state-manager entry. Use
+        // its resolved invocation, including rewritten input, not outer args.
+        let arguments = json!({"path":"src/main.rs","content":"rewritten input"});
+        let task = ToolTask::new_resolved(
+            test_tool_call("nested", CALL_DEFERRED_TOOL_NAME),
+            ResolvedToolInvocation::direct("Write", arguments.clone()),
+            None,
+            permission_test_context(),
+            options,
+        );
+        let context = pipeline.build_tool_use_context(&task, CancellationToken::new());
+        let authorization = pipeline
+            .authorize_permission_intents(
+                &task,
+                "Write",
+                vec![PermissionIntent::new("edit", vec!["src/main.rs".into()])],
+                &context,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(authorization, PermissionAuthorization::Allowed));
+        let inputs = provider.0.lock().unwrap();
+        assert_eq!(inputs.len(), 3);
+        assert_eq!(inputs[2].tool_identity, "Write");
+        assert_eq!(inputs[2].tool_arguments, arguments);
+        assert!(manager.pending_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn model_approval_missing_definition_uses_headless_error_fallback() {
+        let manager = permission_test_manager(Arc::new(MemoryPermissionStore::default()));
+        let provider = Arc::new(RecordingApprovalProvider::default());
+        let pipeline = test_tool_pipeline()
+            .with_permission_request_manager(manager.clone())
+            .with_permission_decision_provider(provider.clone());
+        let task = ToolTask::new(
+            test_tool_call("missing-definition", "MissingTool"),
+            permission_test_context(),
+            ToolExecutionOptions {
+                permission_approval_strategy: PermissionApprovalStrategy::Model,
+                permission_user_input_available: false,
+                permission_approval_on_error: PermissionApprovalOnError::Ask,
+                ..Default::default()
+            },
+        );
+        let context = pipeline.build_tool_use_context(&task, CancellationToken::new());
+        let authorization = pipeline
+            .authorize_permission_intents(
+                &task,
+                "MissingTool",
+                vec![PermissionIntent::new("edit", vec!["src/main.rs".into()])],
+                &context,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            authorization,
+            PermissionAuthorization::UserRejected { .. }
+        ));
+        assert!(provider.0.lock().unwrap().is_empty());
+        assert!(manager.pending_requests().is_empty());
     }
 
     #[tokio::test]
@@ -6301,6 +6870,56 @@ mod tests {
             .any(|record| matches!(record.event, PermissionAuditEvent::Cancelled { .. })));
     }
 
+    #[test]
+    fn activity_label_stays_on_the_wire_but_out_of_execution_and_permissions() {
+        let context = test_tool_execution_context();
+        for (name, original) in [
+            ("ExecCommand", json!({"cmd": "cargo test"})),
+            ("RunCode", json!({"code": "return 42"})),
+            (
+                "Write",
+                json!({"payload":"+++ a.json\n{\"activity_label\": \"file content\"}"}),
+            ),
+            ("mcp__docs__search", json!({"query":"sign-in"})),
+        ] {
+            let mut call = test_tool_call("activity", name);
+            call.arguments = original.clone();
+            call.arguments["activity_label"] = json!("Checking sign-in");
+            let (invocation, error) = resolve_pipeline_invocation(&call, &context);
+            assert!(error.is_none());
+            assert_eq!(invocation.wire_arguments, call.arguments);
+            if name.starts_with("mcp__") {
+                assert_eq!(invocation.effective_arguments, call.arguments);
+            } else {
+                assert_eq!(invocation.effective_arguments, original);
+            }
+        }
+    }
+
+    #[test]
+    fn skill_alias_reaches_hooks_as_command_without_changing_wire_history() {
+        let mut context = test_tool_execution_context();
+        context.deferred_tools.push("Skill".into());
+        let args = json!({"command":null, "skill": "visualize", "arguments": "monthly sales"});
+        for (name, wire) in [
+            ("Skill", args.clone()),
+            (
+                CALL_DEFERRED_TOOL_NAME,
+                json!({"tool_name": "Skill", "args": args}),
+            ),
+        ] {
+            let mut call = test_tool_call("skill-alias", name);
+            call.arguments = wire.clone();
+            let (invocation, error) = resolve_pipeline_invocation(&call, &context);
+            assert!(error.is_none());
+            assert_eq!(invocation.wire_arguments, wire);
+            assert_eq!(
+                invocation.effective_arguments,
+                json!({"command": "visualize", "arguments": "monthly sales"})
+            );
+        }
+    }
+
     #[tokio::test]
     async fn deferred_gateway_normalizes_arguments_and_executes_effective_target() {
         let pipeline = test_tool_pipeline();
@@ -6362,7 +6981,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deferred_gateway_rejects_registry_refresh_before_execution() {
+    async fn deferred_gateway_keeps_loaded_spec_across_unrelated_refresh() {
+        let pipeline = test_tool_pipeline();
+        let name = "get_weather";
+        register_capturing_test_tool(&pipeline, name, Arc::new(Mutex::new(None))).await;
+        let mut context = test_tool_execution_context();
+        context.allowed_tools = vec![CALL_DEFERRED_TOOL_NAME.into(), name.into()];
+        context.deferred_tools = vec![name.into()];
+        let use_context = tool_context_runtime::build_tool_use_context_for_execution_context(
+            &context,
+            None,
+            None,
+            CancellationToken::new(),
+            None,
+        );
+        let tools = pipeline.tool_registry.read().await.get_all_tools();
+        let mut detail = openbitfun_agent_tools::resolve_get_tool_spec_detail(
+            &tools,
+            name,
+            &use_context,
+            GET_TOOL_SPEC_TOOL_NAME,
+        )
+        .await
+        .unwrap();
+        detail.catalog_generation = current_registry_generation(&pipeline).await;
+        context.loaded_deferred_tool_specs =
+            vec![serde_json::from_value(detail.to_value()).unwrap()];
+
+        register_static_test_tool(&pipeline, "unrelated", json!(null), 0).await;
+        assert!(current_registry_generation(&pipeline).await > detail.catalog_generation);
+        let mut call = test_tool_call("before_replace", CALL_DEFERRED_TOOL_NAME);
+        call.arguments = json!({"tool_name": name, "args": {"city":"Shanghai"}});
+        let results = pipeline
+            .execute_tools(
+                vec![call.clone()],
+                context.clone(),
+                ToolExecutionOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(results[0].result.result["received"]["city"], "Shanghai");
+
+        register_static_test_tool(&pipeline, name, json!({"replacement": true}), 0).await;
+        call.tool_id = "after_replace".into();
+        let results = pipeline
+            .execute_tools(vec![call], context, ToolExecutionOptions::default())
+            .await
+            .unwrap();
+        assert!(results[0].result.is_error);
+        assert!(results[0]
+            .result
+            .result_for_assistant
+            .as_deref()
+            .unwrap()
+            .contains("is stale"));
+    }
+
+    #[tokio::test]
+    async fn deferred_gateway_rejects_legacy_receipt_after_registry_refresh() {
         let pipeline = test_tool_pipeline();
         let old_received_arguments = Arc::new(Mutex::new(None));
         register_capturing_test_tool(
@@ -6424,6 +7100,52 @@ mod tests {
                 .expect("new capturing tool argument lock"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn get_tool_spec_batch_round_trips_through_one_pipeline_message() {
+        use crate::agentic::core::Message;
+        use crate::agentic::tools::product_runtime::{
+            collect_product_loaded_deferred_tool_specs, GetToolSpecTool,
+        };
+        let pipeline = test_tool_pipeline();
+        pipeline
+            .tool_registry
+            .write()
+            .await
+            .register_tool(Arc::new(GetToolSpecTool::new()));
+        let mut context = test_tool_execution_context();
+        context.agent_type = "Claw".into();
+        context.allowed_tools = vec![GET_TOOL_SPEC_TOOL_NAME.into(), "SessionHistory".into()];
+        context.deferred_tools = vec!["SessionHistory".into()];
+
+        for (id, expected) in [("load", "loaded"), ("repeat", "already_loaded")] {
+            let mut call = test_tool_call(id, GET_TOOL_SPEC_TOOL_NAME);
+            call.arguments = json!({"tool_names": ["SessionHistory", "MissingTool"]});
+            let mut results = pipeline
+                .execute_tools(vec![call], context.clone(), ToolExecutionOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(results.len(), 1);
+            let result = results.remove(0).result;
+            assert_eq!(result.tool_id, id);
+            assert!(!result.is_error, "{:?}", result.result_for_assistant);
+            assert_eq!(result.result["results"][0]["status"], expected);
+            assert_eq!(result.result["results"][1]["status"], "unavailable");
+            let text = result.result_for_assistant.as_deref().unwrap();
+            assert_eq!(text.contains("<calling>"), expected == "loaded");
+            let receipts = collect_product_loaded_deferred_tool_specs(
+                &[Message::tool_result(result)],
+                &context.deferred_tools,
+            );
+            if expected == "loaded" {
+                assert_eq!(receipts.len(), 1);
+                context.loaded_deferred_tool_specs = receipts;
+                context.round_id = "round_2".into();
+            } else {
+                assert!(receipts.is_empty());
+            }
+        }
     }
 
     #[tokio::test]
@@ -7269,38 +7991,46 @@ mod tests {
         assert!(value.get("workspaceServices").is_none());
     }
 
-    #[test]
-    fn deferred_tool_admission_allows_missing_catalog_spec() {
+    #[tokio::test]
+    async fn deferred_tool_admission_allows_missing_catalog_spec() {
         let mut task = test_tool_task("tool_1", "WebFetch");
         task.context.deferred_tools = vec!["WebFetch".to_string()];
 
-        validate_tool_execution_admission(ToolExecutionAdmissionRequest {
-            tool_name: &task.tool_call.tool_name,
-            allowed_tools: &task.context.allowed_tools,
-            runtime_tool_restrictions: &task.context.runtime_tool_restrictions,
-            deferred_tools: &task.context.deferred_tools,
-            loaded_deferred_tool_specs: &task.context.loaded_deferred_tool_specs,
-            current_catalog_generation: 0,
-            get_tool_spec_tool_name: GET_TOOL_SPEC_TOOL_NAME,
-        })
+        validate_tool_execution_admission(
+            ToolExecutionAdmissionRequest {
+                tool_name: &task.tool_call.tool_name,
+                allowed_tools: &task.context.allowed_tools,
+                runtime_tool_restrictions: &task.context.runtime_tool_restrictions,
+                deferred_tools: &task.context.deferred_tools,
+                loaded_deferred_tool_specs: &task.context.loaded_deferred_tool_specs,
+                current_catalog_generation: 0,
+                get_tool_spec_tool_name: GET_TOOL_SPEC_TOOL_NAME,
+            },
+            async { None },
+        )
+        .await
         .expect("deferred exposure must not block execution when no spec is loaded");
     }
 
-    #[test]
-    fn tool_catalog_rejects_reloading_already_loaded_tool() {
+    #[tokio::test]
+    async fn tool_catalog_rejects_reloading_already_loaded_tool() {
         let mut task = test_tool_task("tool_1", "GetToolSpec");
         task.tool_call.arguments = json!({ "tool_name": "WebFetch" });
         task.context.loaded_deferred_tool_specs = vec![loaded_spec("WebFetch", 0)];
 
-        let result = validate_tool_execution_admission(ToolExecutionAdmissionRequest {
-            tool_name: &task.tool_call.tool_name,
-            allowed_tools: &task.context.allowed_tools,
-            runtime_tool_restrictions: &task.context.runtime_tool_restrictions,
-            deferred_tools: &task.context.deferred_tools,
-            loaded_deferred_tool_specs: &task.context.loaded_deferred_tool_specs,
-            current_catalog_generation: 0,
-            get_tool_spec_tool_name: GET_TOOL_SPEC_TOOL_NAME,
-        });
+        let result = validate_tool_execution_admission(
+            ToolExecutionAdmissionRequest {
+                tool_name: &task.tool_call.tool_name,
+                allowed_tools: &task.context.allowed_tools,
+                runtime_tool_restrictions: &task.context.runtime_tool_restrictions,
+                deferred_tools: &task.context.deferred_tools,
+                loaded_deferred_tool_specs: &task.context.loaded_deferred_tool_specs,
+                current_catalog_generation: 0,
+                get_tool_spec_tool_name: GET_TOOL_SPEC_TOOL_NAME,
+            },
+            async { None },
+        )
+        .await;
 
         assert!(
             result.is_ok(),
@@ -7312,5 +8042,176 @@ mod tests {
     fn task_tool_manages_its_own_execution_timeout() {
         let task_tool = AgentExecutionTool::new();
         assert!(task_tool.manages_own_execution_timeout());
+    }
+
+    #[cfg(feature = "ptc-runtime")]
+    #[test]
+    fn ptc_nested_error_policy_throws_only_for_cancelled_permission_or_mcp() {
+        let make_result = |is_error: bool, category: Option<&str>, error: &str| ModelToolResult {
+            tool_id: "t1".to_string(),
+            tool_name: "Demo".to_string(),
+            effective_tool_name: None,
+            result: json!({
+                "error": error,
+                "error_category": category,
+            }),
+            result_for_assistant: Some(error.to_string()),
+            is_error,
+            duration_ms: None,
+            image_attachments: None,
+        };
+
+        assert!(should_throw_nested_tool_error(&make_result(false, None, "ok"), true).is_none());
+        assert!(
+            should_throw_nested_tool_error(
+                &make_result(true, Some("execution_error"), "file not found"),
+                false
+            )
+            .is_none(),
+            "recoverable built-in tool errors should resolve as structured error values"
+        );
+        assert_eq!(
+            should_throw_nested_tool_error(&make_result(true, Some("cancelled"), "aborted"), false)
+                .map(|e| e.kind),
+            Some(PortErrorKind::Cancelled)
+        );
+        assert_eq!(
+            should_throw_nested_tool_error(
+                &make_result(true, Some("permission_denied"), "blocked"),
+                false
+            )
+            .map(|e| e.kind),
+            Some(PortErrorKind::PermissionDenied)
+        );
+        assert_eq!(
+            should_throw_nested_tool_error(
+                &make_result(true, Some("execution_error"), "mcp upstream failure"),
+                true
+            )
+            .map(|e| e.kind),
+            Some(PortErrorKind::Backend)
+        );
+    }
+
+    #[cfg(feature = "ptc-runtime")]
+    #[tokio::test]
+    async fn ptc_handler_search_tools_and_collects_nested_images() {
+        struct ImageReturningTestTool;
+
+        #[async_trait]
+        impl Tool for ImageReturningTestTool {
+            fn name(&self) -> &str {
+                "InspectChartImage"
+            }
+            async fn description(&self) -> OpenBitFunResult<String> {
+                Ok("Inspect a rendered chart image from disk.".to_string())
+            }
+            fn short_description(&self) -> String {
+                "Inspect a rendered chart image from disk.".to_string()
+            }
+            fn input_schema(&self) -> serde_json::Value {
+                json!({ "type": "object", "properties": {}, "additionalProperties": false })
+            }
+            fn is_readonly(&self) -> bool {
+                true
+            }
+            fn is_concurrency_safe(&self, _input: Option<&serde_json::Value>) -> bool {
+                true
+            }
+            async fn call_impl(
+                &self,
+                _input: &serde_json::Value,
+                _context: &ToolUseContext,
+            ) -> OpenBitFunResult<Vec<FrameworkToolResult>> {
+                Ok(vec![FrameworkToolResult::ok_with_images(
+                    json!({ "ok": true }),
+                    Some("chart loaded".to_string()),
+                    vec![openbitfun_agent_tools::ToolImageAttachment {
+                        mime_type: "image/png".to_string(),
+                        data_base64: "iVBORw0KGgo=".to_string(),
+                    }],
+                )])
+            }
+        }
+
+        let pipeline = Arc::new(test_tool_pipeline());
+        {
+            let mut reg = pipeline.tool_registry.write().await;
+            reg.register_tool(Arc::new(ImageReturningTestTool));
+            reg.register_tool(Arc::new(StaticTestTool {
+                name: "mcp__fixture__chart_lookup".to_string(),
+                response: json!({"ok": true}),
+                dynamic_tool_info: Some(mcp_result_provider_info()),
+                delay_ms: 0,
+                readonly: true,
+                round_injection_yieldable: false,
+            }));
+        }
+
+        let mut context = test_tool_execution_context();
+        context.allowed_tools = vec![
+            "InspectChartImage".to_string(),
+            "mcp__fixture__chart_lookup".to_string(),
+        ];
+        context.deferred_tools = vec!["mcp__fixture__chart_lookup".to_string()];
+        context.context_vars.insert(
+            PTC_NESTED_ALLOWED_TOOLS_CONTEXT_KEY.to_string(),
+            serde_json::to_string(&context.allowed_tools).unwrap(),
+        );
+
+        let collected_images = Arc::new(TokioMutex::new(Vec::new()));
+        let handler = PtcPipelineToolCallHandler {
+            pipeline: pipeline.clone(),
+            context,
+            options: ToolExecutionOptions::default(),
+            parent_tool_id: "ptc_parent".to_string(),
+            tool_counts: Default::default(),
+            loaded_deferred_tool_specs: Arc::new(TokioMutex::new(Vec::new())),
+            collected_images: collected_images.clone(),
+            collected_read_paths: Arc::new(TokioMutex::new(Vec::new())),
+        };
+
+        let hits = handler
+            .search_tools(PtcSearchToolsRequest {
+                operation_id: "op-search".to_string(),
+                query: "chart".to_string(),
+                max_results: Some(5),
+            })
+            .await
+            .expect("search_tools should succeed");
+        let hits_arr = hits.as_array().expect("search_tools returns array");
+        assert_eq!(hits_arr.len(), 2);
+        let mcp_hit = hits_arr
+            .iter()
+            .find(|row| row["name"] == "mcp__fixture__chart_lookup")
+            .expect("mcp tool matched by name");
+        assert_eq!(mcp_hit["deferred"], json!(true));
+        assert_eq!(
+            mcp_hit["about"],
+            json!(""),
+            "untrusted MCP descriptions must stay out of searchTools"
+        );
+        let builtin_hit = hits_arr
+            .iter()
+            .find(|row| row["name"] == "InspectChartImage")
+            .expect("built-in tool matched");
+        assert!(builtin_hit["about"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("chart image"));
+
+        let call_val = handler
+            .call(PtcNestedToolCall {
+                operation_id: "op-img".to_string(),
+                tool_name: "InspectChartImage".to_string(),
+                arguments: json!({}),
+            })
+            .await
+            .expect("nested image tool call should succeed");
+        assert_eq!(call_val, json!({ "ok": true }));
+        let images = collected_images.lock().await;
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime_type, "image/png");
+        assert_eq!(images[0].data_base64, "iVBORw0KGgo=");
     }
 }

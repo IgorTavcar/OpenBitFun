@@ -3,7 +3,8 @@ use crate::agentic::coordination::{
     get_global_coordinator, get_global_scheduler, DialogSubmissionPolicy, DialogTriggerSource,
 };
 use crate::agentic::tools::framework::{
-    Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext, ValidationResult,
+    PermissionIntent, Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext,
+    ValidationResult,
 };
 use crate::agentic::tools::workspace_paths::posix_style_path_is_absolute;
 use crate::service_agent_runtime::CoreServiceAgentRuntime;
@@ -291,10 +292,23 @@ impl SessionMessageTool {
 
 #[derive(Debug, Clone, Deserialize)]
 enum SessionMessageAgentType {
-    #[serde(rename = "Standard", alias = "Standard", alias = "AGENTIC")]
+    #[serde(
+        rename = "Standard",
+        alias = "standard",
+        alias = "agentic",
+        alias = "AGENTIC",
+        alias = "Cowork",
+        alias = "cowork",
+        alias = "COWORK"
+    )]
     Agentic,
-    #[serde(rename = "Cowork", alias = "cowork", alias = "COWORK")]
-    Cowork,
+    #[serde(
+        rename = "Ultimate",
+        alias = "ultimate",
+        alias = "Ultra",
+        alias = "ultra"
+    )]
+    Ultimate,
     #[serde(
         rename = "DeepResearch",
         alias = "deepresearch",
@@ -307,7 +321,7 @@ impl SessionMessageAgentType {
     fn as_str(&self) -> &'static str {
         match self {
             Self::Agentic => "Standard",
-            Self::Cowork => "Cowork",
+            Self::Ultimate => "Ultimate",
             Self::DeepResearch => "DeepResearch",
         }
     }
@@ -337,8 +351,8 @@ Usage:
 - Reusing an existing session: provide "session_id" and "message". You may omit "workspace"; the tool will resolve it from the target session when possible.
 
 Allowed agent types when creating a session:
-- "Standard": Coding-focused agent for implementation, debugging, and code changes.
-- "Cowork": Collaborative agent for office-style work such as research, documentation, presentations, etc.
+- "Standard": General-purpose agent for implementation, debugging, documents, and project work.
+- "Ultimate": Swarm root planner for complex multi-file architecture and coordinated parallel tasks.
 - "DeepResearch": Research agent for systematic investigation and evidence-driven reports.
 "#
                 .to_string(),
@@ -356,10 +370,11 @@ Allowed agent types when creating a session:
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": ["session_id", "workspace", "session_name", "agent_type", "message"],
             "properties": {
                 "workspace": {
                     "type": "string",
-                    "description": "Required absolute target workspace path when creating a new session. Optional when session_id is provided."
+                    "description": "Required absolute target workspace path when creating a new session (omit when sending to an existing session_id)."
                 },
                 "session_id": {
                     "type": "string",
@@ -375,7 +390,7 @@ Allowed agent types when creating a session:
                 },
                 "agent_type": {
                     "type": "string",
-                    "enum": ["Standard", "Cowork", "DeepResearch"],
+                    "enum": ["Standard", "Ultimate", "DeepResearch"],
                     "description": "Required when session_id is omitted. Not allowed when sending to an existing session."
                 }
             },
@@ -401,6 +416,37 @@ Allowed agent types when creating a session:
 
     fn is_readonly(&self) -> bool {
         false
+    }
+
+    fn permission_intents(
+        &self,
+        input: &Value,
+        context: &ToolUseContext,
+    ) -> OpenBitFunResult<Vec<PermissionIntent>> {
+        let workspace = input
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                context
+                    .workspace
+                    .as_ref()
+                    .map(|workspace| workspace.root_path_string())
+            })
+            .unwrap_or_else(|| "current-workspace".into());
+        let target = input
+            .get("session_id")
+            .and_then(Value::as_str)
+            .or_else(|| input.get("session_name").and_then(Value::as_str))
+            .unwrap_or("new-session");
+        let mut intent = PermissionIntent::new(
+            "session.message",
+            vec![format!("{workspace}:session:{target}")],
+        );
+        if input.get("session_id").is_none() {
+            intent.save_resources.clear();
+        }
+        Ok(vec![intent])
     }
 
     async fn validate_input(

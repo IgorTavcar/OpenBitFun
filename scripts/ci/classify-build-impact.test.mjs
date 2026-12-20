@@ -101,12 +101,12 @@ test('maps representative changes to the smallest predictive validation', () => 
       }),
     },
     {
-      paths: ['src/web-ui/src/example.ts'],
-      result: expected({ rustRequired: false, reason: 'frontend-only' }),
-    },
-    {
-      paths: ['src/mobile-web/src/App.tsx'],
-      result: expected({ rustRequired: false, reason: 'frontend-only' }),
+      paths: ['src/nsh-ui/src/scenes/HomeScene.tsx'],
+      result: expected({
+        rustRequired: false,
+        desktopPlatforms: allPlatforms,
+        reason: 'platform-package-input',
+      }),
     },
     {
       paths: ['design-system/packages/ui/src/components/Input/Input.tsx'],
@@ -131,14 +131,6 @@ test('maps representative changes to the smallest predictive validation', () => 
       result: expected({ rustRequired: true, reason: 'rust-build-input' }),
     },
     {
-      paths: ['OpenBitFun-Installer/scripts/build-installer.cjs'],
-      result: expected({
-        rustRequired: true,
-        desktopPlatforms: ['windows-x64'],
-        reason: 'platform-package-input',
-      }),
-    },
-    {
       paths: ['scripts/ci/setup-macos-signing.sh'],
       result: expected({
         rustRequired: true,
@@ -147,20 +139,51 @@ test('maps representative changes to the smallest predictive validation', () => 
       }),
     },
     {
-      paths: ['scripts/ci/verify-appimage-fcitx.sh'],
+      paths: ['scripts/ci/package-native-macos-release.sh'],
+      result: expected({
+        rustRequired: true,
+        desktopPlatforms: ['macos-arm64', 'macos-x64'],
+        reason: 'platform-package-input',
+      }),
+    },
+    {
+      paths: ['scripts/ci/check-glibc-floor.sh'],
       result: expected({
         rustRequired: true,
         desktopPlatforms: ['linux-x64', 'linux-arm64'],
+        linuxBinariesRequired: true,
         reason: 'platform-package-input',
       }),
     },
     ...[
-      'scripts/prepare-flashgrep-resource.mjs',
-      'resources/flashgrep/VERSION.json',
-      'src/apps/desktop/scripts/post-install-icons.sh',
-      'src/apps/desktop/dmg/background.png',
-      'scripts/product-customization/projections.mjs',
-      'products/openbitfun/product.jsonc',
+      'scripts/remote-desktop-package.mjs',
+      'third_party/glass/web/input.js',
+      'third_party/glass/src/linux/mod.rs',
+      'src/crates/services/remote-desktop-stream/src/main.rs',
+    ].map((media) => ({
+      paths: [media],
+      result: expected({
+        rustRequired: true,
+        desktopPlatforms: allPlatforms,
+        linuxBinariesRequired: true,
+        reason: 'platform-package-input',
+      }),
+    })),
+    {
+      paths: ['scripts/cli/stage-remote-desktop.mjs'],
+      result: expected({
+        rustRequired: true,
+        linuxBinariesRequired: true,
+        reason: 'platform-package-input',
+      }),
+    },
+    ...[
+      'scripts/package-desktop-nsh-linux.mjs',
+      'scripts/desktop-nsh-package-common.mjs',
+      'scripts/ci/install-nsh.mjs',
+      'src/apps/desktop-nsh/nsh.json',
+      'src/apps/desktop/icons/openbitfun-app-icon.icns',
+      'src/apps/desktop/dmg-extras/If app is damaged read this.txt',
     ].map((desktopInput) => ({
       paths: [desktopInput],
       result: expected({
@@ -169,20 +192,6 @@ test('maps representative changes to the smallest predictive validation', () => 
         reason: 'platform-package-input',
       }),
     })),
-    {
-      paths: ['src/mobile-web/package.json'],
-      result: expected({
-        rustRequired: false,
-        reason: 'frontend-only',
-      }),
-    },
-    {
-      paths: ['scripts/mobile-web-build.cjs'],
-      result: expected({
-        rustRequired: false,
-        reason: 'frontend-only',
-      }),
-    },
     {
       paths: ['src/apps/relay-server/Dockerfile.release'],
       result: expected({
@@ -231,8 +240,15 @@ test('maps representative changes to the smallest predictive validation', () => 
         reason: 'full-package-input',
       }),
     },
-    {
-      paths: ['scripts/sign-release-assets.sh'],
+    ...[
+      'scripts/sign-release-assets.sh',
+      'scripts/cli/prepare-release.sh',
+      'scripts/cli/verify-release.sh',
+      'scripts/generate-cli-binaries-manifest.mjs',
+      'scripts/generate-release-downloads.mjs',
+      'scripts/release-assets.mjs',
+    ].map((releaseInput) => ({
+      paths: [releaseInput],
       result: expected({
         rustRequired: true,
         desktopPlatforms: allPlatforms,
@@ -241,7 +257,7 @@ test('maps representative changes to the smallest predictive validation', () => 
         dshProfileRequired: true,
         reason: 'full-package-input',
       }),
-    },
+    })),
     {
       paths: ['scripts/ci/classify-build-impact.mjs'],
       result: expected({
@@ -268,10 +284,10 @@ test('maps representative changes to the smallest predictive validation', () => 
   }
 });
 
-test('combines mobile-web with other surfaces without native-mobile noise', () => {
+test('combines frontend-only surfaces with others without native-mobile noise', () => {
   assert.deepEqual(
     classifyBuildImpact([
-      'src/mobile-web/src/App.tsx',
+      'design-system/packages/ui/src/components/Input/Input.tsx',
       'src/apps/mobile/android/app/src/main/kotlin/com/openbitfun/MainActivity.kt',
     ]),
     expected({
@@ -283,7 +299,7 @@ test('combines mobile-web with other surfaces without native-mobile noise', () =
 
   assert.deepEqual(
     classifyBuildImpact([
-      'src/mobile-web/src/App.tsx',
+      'design-system/packages/ui/src/components/Input/Input.tsx',
       'src/crates/services/services-core/src/lib.rs',
     ]),
     expected({
@@ -295,7 +311,7 @@ test('combines mobile-web with other surfaces without native-mobile noise', () =
 
   assert.deepEqual(
     classifyBuildImpact([
-      'src/mobile-web/src/App.tsx',
+      'design-system/packages/ui/src/components/Input/Input.tsx',
       'src/apps/mobile/shared/core-feature/src/commonMain/kotlin/Feature.kt',
       'src/apps/relay-server/Dockerfile.release',
     ]),
@@ -331,10 +347,10 @@ test('uses a merge-base range for pull requests and emits every workflow output'
   commit(root, 'baseline');
 
   git(root, ['switch', '-c', 'feature']);
-  const installer = path.join(root, 'OpenBitFun-Installer/scripts/build-installer.cjs');
-  mkdirSync(path.dirname(installer), { recursive: true });
-  writeFileSync(installer, 'export {};\n');
-  const head = commit(root, 'installer change');
+  const winPackager = path.join(root, 'scripts/cli/package-windows.ps1');
+  mkdirSync(path.dirname(winPackager), { recursive: true });
+  writeFileSync(winPackager, 'Write-Host "ok"\n');
+  const head = commit(root, 'windows packaging change');
 
   git(root, ['switch', 'main']);
   writeFileSync(path.join(root, 'Cargo.lock'), 'version = 4\n');

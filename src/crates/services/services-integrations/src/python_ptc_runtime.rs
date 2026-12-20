@@ -21,7 +21,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OnceCell, RwLock};
 use tokio::time::{timeout, Duration};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -316,7 +316,16 @@ impl Default for PythonPtcRuntime {
     }
 }
 
+static CACHED_LOCAL_PYTHON_AVAILABILITY: OnceCell<PtcRuntimeAvailability> = OnceCell::const_new();
+
 impl PythonPtcRuntime {
+    pub async fn cached_local_availability() -> PtcRuntimeAvailability {
+        CACHED_LOCAL_PYTHON_AVAILABILITY
+            .get_or_init(|| async { Self::discover().availability().await })
+            .await
+            .clone()
+    }
+
     pub fn discover() -> Self {
         Self {
             executable: RwLock::new(
@@ -356,15 +365,15 @@ impl PythonPtcRuntime {
     async fn spawn_local(
         &self,
         executable: &PathBuf,
-        cwd: &str,
     ) -> PortResult<(Arc<PtcProcess>, BufReader<PtcReader>)> {
+        // This process only orchestrates tool calls; the handler owns workspace
+        // IO. Inherit the host cwd because the workspace may live on another host.
         let mut command =
             openbitfun_services_core::process_manager::create_tokio_command(executable);
         command
             .arg("-u")
             .arg("-c")
             .arg(BOOTSTRAP)
-            .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -493,18 +502,15 @@ impl PythonPtcRuntime {
     async fn spawn_process(
         &self,
         executable: Option<&PathBuf>,
-        cwd: &str,
+        _cwd: &str,
     ) -> PortResult<(Arc<PtcProcess>, BufReader<PtcReader>)> {
         #[cfg(all(feature = "remote-ssh", feature = "remote-ssh-concrete"))]
         if let Some(target) = &self.remote_target {
-            return self.spawn_remote(target, cwd).await;
+            return self.spawn_remote(target, _cwd).await;
         }
 
-        self.spawn_local(
-            executable.expect("local PTC runtime should have an executable"),
-            cwd,
-        )
-        .await
+        self.spawn_local(executable.expect("local PTC runtime should have an executable"))
+            .await
     }
 
     async fn execute_inner(
@@ -778,6 +784,40 @@ mod tests {
         };
         let response = runtime.execute(request, Arc::new(Handler)).await.unwrap();
         assert_eq!(response.value["tool"], "Read");
+    }
+
+    #[tokio::test]
+    async fn local_runtime_executes_with_a_workspace_directory_absent_on_the_host() {
+        let runtime = PythonPtcRuntime::discover();
+        if !matches!(
+            runtime.availability().await,
+            openbitfun_runtime_ports::PtcRuntimeAvailability::Available { .. }
+        ) {
+            return;
+        }
+        let host_directory = tempfile::tempdir().unwrap();
+        let workspace_directory = host_directory.path().join("remote-only-workspace");
+        assert!(!workspace_directory.exists());
+        let request = PtcExecutionRequest {
+            operation_id: "ptc-remote-workspace-test".to_string(),
+            source: "result = await tools.Read({'path': 'remote-only.txt'})\nreturn {'value': 1, 'nested': result}"
+                .to_string(),
+            bindings: vec![PtcToolBinding {
+                name: "Read".to_string(),
+            }],
+            working_directory: workspace_directory.to_string_lossy().into_owned(),
+            session_id: Some("remote-workspace-session".to_string()),
+            timeout_ms: Some(30_000),
+            max_output_bytes: Some(1024 * 1024),
+        };
+        let response = runtime.execute(request, Arc::new(Handler)).await.unwrap();
+        assert_eq!(response.value["value"], 1);
+        assert_eq!(response.value["nested"]["tool"], "Read");
+        assert_eq!(
+            response.value["nested"]["arguments"],
+            json!({"path": "remote-only.txt"})
+        );
+        assert!(!workspace_directory.exists());
     }
 
     #[tokio::test]

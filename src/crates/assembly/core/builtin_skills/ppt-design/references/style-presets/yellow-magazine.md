@@ -26,14 +26,14 @@ Yellow Magazine。黄底黑字大排版加少量手写点缀，制造强烈杂�
 - 正文用短句、编号或小标签承载，不使用长段落。
 - 手写字体（font-family: cursive）仅用于批注和强调短语；字体总数控制在三类以内（标题/正文/手写）。
 
-## 推荐版式（960×540pt）
+## 推荐版式（1280×720px）
 - 巨大标题占半屏，色块从另一侧切入（grid: 1fr 1fr）。
 - 中央大色块，四周分布短标签或手写批注。
 - 单句宣言页：一个大词 + 一个小副标题。
 - 列表页：贴纸编号分隔要点，像杂志栏目。
 
 ## CSS 实现要点
-- 响应式大字：`font-size: clamp(32px, 6vw, 64px)`。
+- 固定画布大字：直接使用像素字号（如 `font-size: 48px`–`64px`，不使用 `vw`/`vh`）。
 - 反白色块：`background: #171717; color: #facc15; padding: 20px;`
 - 贴纸：`background: #ffffff; border: 2px solid #171717; transform: rotate(-5deg); box-shadow: 3px 3px 0 #171717;`
 - 圈注：`border: 2px solid #dc2626; border-radius: 50%;`；箭头用 CSS 三角形或 → ↗ ↓。

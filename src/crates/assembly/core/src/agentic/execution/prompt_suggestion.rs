@@ -9,7 +9,7 @@
 //! turn the turn's cached prefix into a full miss. A failed attempt retries once
 //! with the same request. Both attempts share the timeout and cancellation scope.
 
-use super::execution_engine::ExecutionEngine;
+use super::execution_engine::{ExecutionEngine, ImageHistory};
 use super::model_exchange_trace::{
     prepare_model_exchange_trace_for_workspace, ModelExchangeTraceOperation,
 };
@@ -20,6 +20,7 @@ use crate::agentic::workspace::WorkspaceServices;
 use crate::agentic::WorkspaceBinding;
 use crate::infrastructure::ai::AIClient;
 use crate::service::config::{subscribe_config_updates, ConfigUpdateEvent};
+use crate::service::session::SessionPromptSuggestion;
 use crate::util::types::{Message as AIMessage, ToolDefinition};
 use log::{debug, info, warn};
 use openbitfun_agent_runtime::prompt_suggestion::{
@@ -46,6 +47,7 @@ pub(super) struct PromptSuggestionRequest {
     pub workspace: Option<WorkspaceBinding>,
     pub workspace_services: Option<WorkspaceServices>,
     pub attach_images: bool,
+    pub omit_replayed_uploads: bool,
 }
 
 fn suggestion_request_context(context: &ModelRequestContext) -> ModelRequestContext {
@@ -56,7 +58,7 @@ fn suggestion_request_context(context: &ModelRequestContext) -> ModelRequestCont
     }
 }
 
-async fn prompt_suggestion_enabled() -> bool {
+pub(crate) async fn prompt_suggestion_enabled() -> bool {
     match crate::service::config::get_global_config_service().await {
         Ok(service) => service
             .get_config::<bool>(Some(PROMPT_SUGGESTION_CONFIG_PATH))
@@ -76,13 +78,19 @@ pub(super) async fn build_prompt_suggestion_messages(
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    let mut ai_messages = ExecutionEngine::build_ai_messages_for_send(
+    let mut image_context = crate::agentic::tools::ToolUseContext::for_tool_listing(
+        request.workspace.clone(),
+        request.workspace_services.clone(),
+    );
+    image_context.session_id = Some(request.session_id.clone());
+    let (mut ai_messages, _) = ExecutionEngine::build_ai_message_prefix_for_send(
         &request.messages,
         &request.ai_client.config.format,
-        request.workspace.as_ref(),
-        request.workspace_services.as_ref(),
+        image_context,
         &request.turn_id,
+        ImageHistory::for_turn(&request.messages, request.omit_replayed_uploads),
         request.attach_images,
+        true, // A suggestion cannot run a tool to reopen a missing snapshot.
         &reminders,
     )
     .await?;
@@ -222,11 +230,15 @@ pub(super) fn spawn_prompt_suggestion(
     session_manager: Arc<SessionManager>,
     request: PromptSuggestionRequest,
 ) {
-    spawn_prompt_suggestion_generation(
+    let session_id = request.session_id.clone();
+    let turn_id = request.turn_id.clone();
+    let persistence_manager = session_manager.clone();
+    spawn_prompt_suggestion_generation_with_persistence(
         runtime,
         event_queue,
-        request.session_id.clone(),
-        request.turn_id.clone(),
+        Some(persistence_manager),
+        session_id,
+        turn_id,
         generate_prompt_suggestion(request, session_manager),
     );
 }
@@ -234,9 +246,28 @@ pub(super) fn spawn_prompt_suggestion(
 /// Suggestions are best-effort: every expected failure stays inside this task.
 /// Only a successful suggestion may enqueue an event; failures never alter the
 /// completed dialog turn or emit an error to local/remote consumers.
+#[cfg(test)]
 fn spawn_prompt_suggestion_generation(
     runtime: &PromptSuggestionRuntime,
     event_queue: Arc<EventQueue>,
+    session_id: String,
+    turn_id: String,
+    generation: impl Future<Output = anyhow::Result<Option<String>>> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    spawn_prompt_suggestion_generation_with_persistence(
+        runtime,
+        event_queue,
+        None,
+        session_id,
+        turn_id,
+        generation,
+    )
+}
+
+fn spawn_prompt_suggestion_generation_with_persistence(
+    runtime: &PromptSuggestionRuntime,
+    event_queue: Arc<EventQueue>,
+    session_manager: Option<Arc<SessionManager>>,
     session_id: String,
     turn_id: String,
     generation: impl Future<Output = anyhow::Result<Option<String>>> + Send + 'static,
@@ -272,6 +303,23 @@ fn spawn_prompt_suggestion_generation(
                     turn_id,
                     suggestion.chars().count()
                 );
+                if let Some(session_manager) = session_manager.as_ref() {
+                    if let Err(error) = session_manager
+                        .persist_last_prompt_suggestion(
+                            &session_id,
+                            SessionPromptSuggestion {
+                                source_turn_id: turn_id.clone(),
+                                suggestion: suggestion.clone(),
+                            },
+                        )
+                        .await
+                    {
+                        warn!(
+                            "Failed to persist prompt suggestion to session metadata: session_id={}, turn_id={}, error={}",
+                            session_id, turn_id, error
+                        );
+                    }
+                }
                 if let Err(error) = event_queue
                     .enqueue(
                         AgenticEvent::PromptSuggestionGenerated {
@@ -300,7 +348,7 @@ mod tests {
     use super::*;
     use crate::agentic::events::EventQueueConfig;
     use crate::agentic::execution::round_executor::tests::RetryTestServer;
-    use crate::infrastructure::ai::reasoning_catalog::project_model_reasoning_catalog;
+    use crate::infrastructure::ai::reasoning_catalog::project_model_reasoning_catalog_without_gateway;
     use crate::service::config::types::AIModelConfig;
 
     async fn assert_silent_completion(
@@ -478,7 +526,7 @@ mod tests {
                 suggestion_response(text),
             ]);
             let client = server.client();
-            let projection = project_model_reasoning_catalog(
+            let projection = project_model_reasoning_catalog_without_gateway(
                 &AIModelConfig {
                     provider: "openai".into(),
                     model_name: client.config.model.clone(),
@@ -585,6 +633,7 @@ mod tests {
             workspace: None,
             workspace_services: None,
             attach_images: false,
+            omit_replayed_uploads: false,
         }
     }
 
@@ -696,6 +745,7 @@ mod tests {
             output_schema: Some(
                 serde_json::json!({"type": "object", "properties": {"report": {"type": "string"}}}),
             ),
+            ..Default::default()
         };
         let suggestion = suggestion_request_context(&context);
         assert_eq!(
@@ -763,6 +813,7 @@ mod tests {
             workspace: None,
             workspace_services: None,
             attach_images: false,
+            omit_replayed_uploads: false,
         };
         let suggestion_messages = build_prompt_suggestion_messages(&request)
             .await

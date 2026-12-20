@@ -104,15 +104,6 @@
     to { transform: rotate(360deg); }
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .root { transition: none; }
-    .root[data-loading="true"] .spinner {
-      animation: none;
-      border-inline-end-color: currentColor;
-      opacity: var(--openbitfun-opacity-hover);
-    }
-  }
-
   @media (forced-colors: active) {
     .root { border-color: ButtonText; }
     .root:focus-visible { outline-color: Highlight; }

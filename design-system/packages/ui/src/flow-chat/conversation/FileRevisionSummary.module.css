@@ -189,11 +189,6 @@
     }
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .page,
-    .front { transition: none; }
-  }
-
   @media (forced-colors: active) {
     .front,
     .page { border-color: CanvasText; }

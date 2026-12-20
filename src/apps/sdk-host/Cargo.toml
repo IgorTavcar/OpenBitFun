@@ -17,7 +17,6 @@ openbitfun-agent-runtime = { path = "../../crates/execution/agent-runtime", feat
 openbitfun-core = { path = "../../crates/assembly/core", features = [
     "agent-runtime",
     "document-read",
-    "subscription-auth",
     "external-sources",
     "tools-basic",
     "tools-git",

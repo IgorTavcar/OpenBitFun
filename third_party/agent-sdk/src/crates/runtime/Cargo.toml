@@ -1,0 +1,72 @@
+[package]
+name = "obf-agent-runtime"
+description = "Embed OpenBitFun agents, register tools, and restore sessions in Rust applications"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository = "https://github.com/OpenBitFun-AI/OpenBitFun-SDK"
+
+[features]
+default = ["providers"]
+providers = ["dep:obf-agent-providers"]
+# Compatibility with source installations of the application SDK.
+in-process = ["providers"]
+token-usage-statistics = ["dep:chrono-tz"]
+session-git = ["dep:git2"]
+acp-bridge = []
+element-token = []
+computer-use-contract = []
+mcp-bridge = []
+test-support = []
+
+[dependencies]
+obf-agent-core = { version = "0.1.0", path = "../core", features = ["host", "stream-assembly"] }
+obf-agent-providers = { version = "0.1.0", path = "../providers", optional = true }
+anyhow.workspace = true
+async-trait.workspace = true
+cap-std.workspace = true
+chrono.workspace = true
+chrono-tz = { workspace = true, optional = true }
+dashmap.workspace = true
+dunce.workspace = true
+fs2.workspace = true
+futures.workspace = true
+git2 = { workspace = true, optional = true }
+hex.workspace = true
+indexmap.workspace = true
+jsonschema.workspace = true
+log.workspace = true
+regex.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+tokio-util.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+axum.workspace = true
+filetime.workspace = true
+reqwest = { workspace = true, features = ["rustls-no-provider", "stream"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
+tokio-stream.workspace = true
+
+[[test]]
+name = "ai_stream_contracts"
+required-features = ["providers"]
+
+[lints]
+workspace = true

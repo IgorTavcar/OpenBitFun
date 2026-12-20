@@ -263,7 +263,16 @@ impl OpenBitFunError {
         }
         let category = self.error_category();
         let message = self.to_string();
-        ai_error_detail_from_message(&message, category)
+        let mut detail = ai_error_detail_from_message(&message, category);
+        if matches!(self, Self::OutcomeUnknown(_)) {
+            detail.recovery_constraint =
+                Some(openbitfun_core_types::errors::OUTCOME_UNKNOWN_CONSTRAINT.into());
+            detail.retryable = Some(false);
+            detail
+                .action_hints
+                .retain(|hint| hint == "copy_diagnostics");
+        }
+        detail
     }
 
     pub(crate) fn with_account_bound_replay(self) -> Self {

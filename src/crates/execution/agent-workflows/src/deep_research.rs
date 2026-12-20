@@ -5,18 +5,32 @@
 //! and optional citation registry content, then persist the returned report and
 //! display map in their own storage boundary.
 
+use pulldown_cmark::{Event, Parser, Tag};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 static CIT_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bcit_\d+\b").unwrap());
 static REGISTRY_ROW_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(cit_\d+)\b").unwrap());
 static REGISTRY_STATUS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"status\s*=\s*([A-Za-z_]+)").unwrap());
-static CITATION_INDEX_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^#{1,6}\s*(Citation Index|引用索引|引用列表)\s*$").unwrap());
+static CITATION_INDEX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^#{1,6}\s*(Citation Index|引用索引|引用列表|引文索引|引文列表)\s*$").unwrap()
+});
 static BRACKETED_GROUP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[(cit_\d+(?:\s*,\s*cit_\d+)*)\]").unwrap());
+static INDEX_DISPLAY_ROW_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^[ \t]*\|[ \t]*\[([1-9][0-9]*)\]").unwrap());
+static DISPLAY_NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[1-9][0-9]*").unwrap());
+static LITERAL_URL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:https?://|mailto:)[^\s<>]+").unwrap());
+static DISPLAY_CITATION_GROUP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let reference = r"\[[1-9][0-9]*(?:[ \t]*,[ \t]*[1-9][0-9]*)*\]";
+    Regex::new(&format!(
+        r"{reference}(?:[ \t]*(?:[,，\-–—][ \t]*)?{reference})*"
+    ))
+    .unwrap()
+});
 
 /// Outcome summary returned to the storage adapter for logging or telemetry.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -52,8 +66,11 @@ pub fn should_post_process_research_report(agent_type: &str, success: bool) -> b
 /// The numbering order is based on first appearance in the report body. Any
 /// citation marked `status=REJECTED` in the registry remains visible as a
 /// warning marker in body text but is removed from the user-facing Citation
-/// Index. This function is idempotent for reports that no longer contain
-/// internal citation ids.
+/// Index. After numbering, review prose citation groups: sort and deduplicate
+/// references, separate them with commas, and collapse runs of three or more
+/// into `[N]-[M]`. Already-numbered reports use their index to validate display
+/// numbers. Code, links, and the index itself are preserved during this review.
+/// Running the post-processor again leaves the reviewed report unchanged.
 pub fn renumber_research_report(
     report: &str,
     registry_content: Option<&str>,
@@ -65,8 +82,13 @@ pub fn renumber_research_report(
     let (display_map, order, rejected_refs_in_body) = build_display_map(body, &registry_status);
 
     if display_map.is_empty() {
+        let known_numbers = INDEX_DISPLAY_ROW_RE
+            .captures_iter(index_section.unwrap_or_default())
+            .filter_map(|caps| caps[1].parse().ok())
+            .collect();
+        let reviewed_body = review_citation_groups(body, &known_numbers);
         return ResearchCitationRenumberOutput {
-            report: report.to_string(),
+            report: format!("{reviewed_body}{}", index_section.unwrap_or_default()),
             display_map: Vec::new(),
             stats: ResearchCitationRenumberStats {
                 citations_renumbered: 0,
@@ -76,7 +98,10 @@ pub fn renumber_research_report(
         };
     }
 
-    let new_body = renumber_body(body, &display_map);
+    let new_body = review_citation_groups(
+        &renumber_body(body, &display_map),
+        &display_map.values().copied().collect(),
+    );
     let (new_index, rejected_index_rows_dropped) = match index_section {
         Some(section) => renumber_index_section(section, &display_map),
         None => (String::new(), 0),
@@ -182,6 +207,106 @@ fn renumber_body(body: &str, display_map: &HashMap<String, usize>) -> String {
             }
         })
         .to_string()
+}
+
+fn review_citation_groups(body: &str, known_numbers: &HashSet<usize>) -> String {
+    if known_numbers.is_empty() {
+        return body.to_string();
+    }
+    let protected = Parser::new(body)
+        .into_offset_iter()
+        .filter_map(|(event, range)| match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. })
+            | Event::Code(_)
+            | Event::Html(_)
+            | Event::InlineHtml(_) => Some(range),
+            _ => None,
+        })
+        .chain(LITERAL_URL_RE.find_iter(body).map(|url| url.range()))
+        .collect::<Vec<_>>();
+
+    DISPLAY_CITATION_GROUP_RE
+        .replace_all(body, |caps: &regex::Captures| {
+            let group = caps.get(0).unwrap();
+            let escaped = body[..group.start()]
+                .bytes()
+                .rev()
+                .take_while(|byte| *byte == b'\\')
+                .count()
+                % 2
+                != 0;
+            if escaped
+                || protected
+                    .iter()
+                    .any(|range| range.start < group.end() && range.end > group.start())
+            {
+                return group.as_str().to_string();
+            }
+            match parse_display_citation_group(group.as_str(), known_numbers) {
+                Some(numbers) => format_display_citation_group(&numbers),
+                None => group.as_str().to_string(),
+            }
+        })
+        .into_owned()
+}
+
+fn parse_display_citation_group(
+    group: &str,
+    known_numbers: &HashSet<usize>,
+) -> Option<BTreeSet<usize>> {
+    let matches = DISPLAY_NUMBER_RE.find_iter(group).collect::<Vec<_>>();
+    let is_range = |left: usize, right: usize| {
+        group[matches[left].end()..matches[right].start()].contains(['-', '–', '—'])
+    };
+    let mut numbers = BTreeSet::new();
+    let mut i = 0;
+    while i < matches.len() {
+        let start = matches[i].as_str().parse::<usize>().ok()?;
+        let end = if i + 1 < matches.len() && is_range(i, i + 1) {
+            if i + 2 < matches.len() && is_range(i + 1, i + 2) {
+                return None;
+            }
+            i += 1;
+            matches[i].as_str().parse::<usize>().ok()?
+        } else {
+            start
+        };
+        // Validate against the registry before expanding a range supplied by a model.
+        if end.checked_sub(start)?.checked_add(1)? > known_numbers.len() {
+            return None;
+        }
+        for number in start..=end {
+            if !known_numbers.contains(&number) {
+                return None;
+            }
+            numbers.insert(number);
+        }
+        i += 1;
+    }
+    Some(numbers)
+}
+
+fn format_display_citation_group(numbers: &BTreeSet<usize>) -> String {
+    let mut numbers = numbers.iter().copied().peekable();
+    let mut groups = Vec::new();
+    while let Some(start) = numbers.next() {
+        let mut end = start;
+        while end
+            .checked_add(1)
+            .is_some_and(|next| numbers.peek() == Some(&next))
+        {
+            end = numbers.next().unwrap();
+        }
+        if end - start >= 2 {
+            groups.push(format!("[{start}]-[{end}]"));
+        } else {
+            groups.push(format!("[{start}]"));
+            if end != start {
+                groups.push(format!("[{end}]"));
+            }
+        }
+    }
+    groups.join(",")
 }
 
 fn renumber_index_section(section: &str, display_map: &HashMap<String, usize>) -> (String, usize) {

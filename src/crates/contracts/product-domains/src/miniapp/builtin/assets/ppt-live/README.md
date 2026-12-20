@@ -25,8 +25,8 @@ PPT Live 同时是 OpenBitFun **Agentic MiniApp** 的样板间：它自己**没�
   → agent 按文件协议写 project.json / slides/*.html，PPT Live 渐进式读文件上屏
 ```
 
-涉及的 `app.chat.*` API（`bridge_builder.rs` 生成，宿主端在
-`web-ui/src/app/scenes/miniapps/hooks/useMiniAppBridge.ts`，需要
+涉及的 `app.chat.*` API（`bridge_builder.rs` 生成，宿主端在 MiniApp Shell
+`src/apps/miniapp-shell/src/shell.html`，需要
 `permissions.agent.enabled = true`）：
 
 | API | 作用 |
@@ -52,8 +52,8 @@ node --test src/crates/contracts/product-domains/src/miniapp/builtin/assets/ppt-
 ```
 
 Hi 气泡与普通会话共用 ChatInput，支持文字加最多五张粘贴或选择的图片，也支持仅图片提交。
-图片沿用普通会话的模型配置：多模态主模型直接接收图片；文本主模型通过 `analyze_image`
-调用已配置的读图模型。prompt 中直接写文件路径仍按原有 Agent 工具权限读取。
+图片沿用普通会话的模型配置：多模态主模型直接接收图片；文本主模型通过 `view_image`
+调用已配置的读图模型（或回退到多模态主力/快速模型）。prompt 中直接写文件路径仍按原有 Agent 工具权限读取。
 宿主先复用聊天图片处理器，把用户选中的图片转换为
 `imageContexts`（`id`、`data_url`、`mime_type`、可选 `metadata`），再交给 MiniApp；
 模型输入会移除 `#img:` 展示标记，`displayText` 保留原始输入。PPT Live 将图片放在
@@ -126,8 +126,8 @@ ppt-live/
 ### ⚠ 重要：`pnpm run desktop:dev` 不会构建 PPT Live 的 JS
 
 PPT Live 的 JS 是**预构建的静态资源**，通过 Rust 的 `include_str!` 在编译时
-直接嵌入到二进制中。`desktop:dev` 只提供 web-ui 前端的 Vite HMR 和 Rust 代码的
-自动重新编译，**不会运行 `build-openbitfun.mjs`**。
+直接嵌入到二进制中。`desktop:dev` 只重新构建桌面界面和 Rust 代码，
+**不会运行 `build-openbitfun.mjs`**。
 
 修改 PPT Live 的 JS 源码后，必须**手动**运行构建脚本。
 

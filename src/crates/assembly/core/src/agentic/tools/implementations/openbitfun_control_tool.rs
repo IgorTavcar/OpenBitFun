@@ -2,14 +2,14 @@
 
 use crate::agentic::agents::get_agent_registry;
 use crate::agentic::tools::framework::{
-    PermissionIntent, Tool, ToolResult, ToolUseContext, ValidationResult,
+    PermissionIntent, Tool, ToolExposure, ToolResult, ToolUseContext, ValidationResult,
 };
 use crate::agentic::tools::openbitfun_control_config::{
     global_shared_product_control_executor, SharedProductControlExecutor,
 };
 use crate::agentic::tools::openbitfun_control_host::{
-    invoke_openbitfun_control, openbitfun_control_host_available, OpenBitFunControlHostRequest,
-    ProductControlAction,
+    invoke_openbitfun_control, openbitfun_control_host_available, with_caller_model_id,
+    OpenBitFunControlHostRequest, ProductControlAction,
 };
 #[cfg(test)]
 use crate::service::config::ConfigService;
@@ -280,8 +280,27 @@ impl OpenBitFunControlTool {
         )
     }
 
+    fn target_device(input: &Value) -> Option<&str> {
+        input
+            .get("target")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    fn targets_remote_device(target: Option<&str>) -> bool {
+        target.is_some_and(|value| {
+            !value.eq_ignore_ascii_case("self") && !value.eq_ignore_ascii_case("local")
+        })
+    }
+
     fn validate_operation_scope(input: &Value, context: &ToolUseContext) -> Result<(), String> {
         if Self::action(input) != Some("execute") {
+            return Ok(());
+        }
+        // When explicitly targeting a peer device over Fleet, host-local paths
+        // are evaluated on that target device rather than this SSH workspace host.
+        if Self::targets_remote_device(Self::target_device(input)) {
             return Ok(());
         }
         let capability_id = Self::capability_id(input).unwrap_or_default();
@@ -310,13 +329,18 @@ impl Tool for OpenBitFunControlTool {
 
     async fn description(&self) -> OpenBitFunResult<String> {
         Ok(
-            "Control OpenBitFun features and settings, including MCP servers, Remote Connect bots/Mobile Web, and same-account devices with Detached Dispatch to other hosts. Prefer this tool over ComputerUse. Use the two-step flow: `list` or `search`, then `get` the matching capability and follow its schema and availability to `configure`, `execute`, or `open`. Open a root with capability_id only. destination.actionId is presentation metadata, never an item_id or operation_id. The catalog loads on demand; never guess IDs or values."
+            "Control OpenBitFun features, settings, and Fleet peers. Set top-level target on get/configure/execute to control any capability on an online peer (e.g. feature.computer-use, setting.tools.mcp). Use feature.fleet for topology (navigator) and direct remote peer commands/files/Git/PTY/sessions; use built-in tools (ExecCommand/Read/Write) for this device. Prefer direct ops over remote sessions. Use a two-step flow: list or search, then get and follow its schema."
                 .to_string(),
         )
     }
 
     fn short_description(&self) -> String {
-        "Discover and control OpenBitFun features and settings, including MCP servers.".to_string()
+        "Discover and control OpenBitFun features, settings, and same-account Fleet devices."
+            .to_string()
+    }
+
+    fn default_exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
     }
 
     fn input_schema(&self) -> Value {
@@ -324,11 +348,34 @@ impl Tool for OpenBitFunControlTool {
             "type": "object",
             "additionalProperties": false,
             "required": ["action"],
+            "x-property-order": [
+                "action",
+                "target",
+                "query",
+                "capability_id",
+                "item_id",
+                "operation_id",
+                "arguments",
+                "option_id",
+                "value_boolean",
+                "value_string",
+                "value_integer",
+                "value_number",
+                "value_object",
+                "value_array",
+                "value_null",
+                "cursor",
+                "limit"
+            ],
             "properties": {
                 "action": {
                     "type": "string",
                     "enum": ACTIONS,
                     "description": "Discovery: list/search/get. Control: open/execute/configure. Discover a capability before controlling it."
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Optional target runtime device for get/configure/execute ('self'/'local' default for this device, or a peer deviceId, 'device:<id>', or exact device name/alias)."
                 },
                 "query": {
                     "type": "string",
@@ -348,6 +395,7 @@ impl Tool for OpenBitFunControlTool {
                 },
                 "arguments": {
                     "type": "object",
+                    "additionalProperties": true,
                     "description": "Arguments for execute, following the operation input schema returned by get. Omit for operations with no arguments."
                 },
                 "option_id": {
@@ -372,6 +420,7 @@ impl Tool for OpenBitFunControlTool {
                 },
                 "value_object": {
                     "type": "object",
+                    "additionalProperties": true,
                     "description": "Configure value when get returns valueSchema.type=object."
                 },
                 "value_array": {
@@ -432,9 +481,14 @@ impl Tool for OpenBitFunControlTool {
     }
 
     fn is_concurrency_safe(&self, input: Option<&Value>) -> bool {
-        input
-            .and_then(Self::action)
-            .is_some_and(|action| matches!(action, "list" | "search" | "get"))
+        let Some(input) = input else {
+            return false;
+        };
+        match Self::action(input) {
+            Some("list" | "search" | "get") => true,
+            Some("execute") => Self::operation_is_readonly(input),
+            _ => false,
+        }
     }
 
     fn permission_intents(
@@ -467,9 +521,15 @@ impl Tool for OpenBitFunControlTool {
                 .unwrap_or_else(|| capability_id.to_string()),
             _ => capability_id.to_string(),
         };
+        let scoped_target = match Self::target_device(input) {
+            Some(device) if Self::targets_remote_device(Some(device)) => {
+                format!("{device}/{target}")
+            }
+            _ => target,
+        };
         Ok(vec![PermissionIntent::new(
             "openbitfun_control",
-            vec![format!("{action}:{target}")],
+            vec![format!("{action}:{scoped_target}")],
         )])
     }
 
@@ -497,6 +557,27 @@ impl Tool for OpenBitFunControlTool {
             return invalid(
                 "action must be one of list, search, get, open, execute, or configure.",
             );
+        }
+        if let Some(raw_target) = input.get("target") {
+            let Some(target) = raw_target.as_str().map(str::trim).filter(|v| !v.is_empty()) else {
+                return invalid("target must be a non-empty string when provided.");
+            };
+            if Self::targets_remote_device(Some(target))
+                && !matches!(action, "get" | "configure" | "execute")
+            {
+                return invalid(
+                    "remote target is only supported for get, configure, and execute; omit target for list/search/open.",
+                );
+            }
+            if Self::targets_remote_device(Some(target))
+                && action == "execute"
+                && Self::capability_id(input)
+                    == Some(openbitfun_product_domains::fleet_control::FLEET_CONTROL_CAPABILITY)
+            {
+                return invalid(
+                    "feature.fleet already orchestrates remote devices from this controller; omit top-level target and pass target inside arguments instead.",
+                );
+            }
         }
         if action == "search"
             && !input
@@ -665,8 +746,11 @@ impl Tool for OpenBitFunControlTool {
             ));
         }
 
+        let target = Self::target_device(input).map(str::to_string);
+        let remote_target = Self::targets_remote_device(target.as_deref());
         let request = OpenBitFunControlHostRequest {
             action: typed_action,
+            target,
             query: input
                 .get("query")
                 .and_then(Value::as_str)
@@ -702,97 +786,119 @@ impl Tool for OpenBitFunControlTool {
             source: ProductControlSource::Agent,
         };
 
-        let result = match typed_action {
-            ProductControlAction::List | ProductControlAction::Search => {
-                discover_product_capabilities(&request).map_err(OpenBitFunError::tool)?
-            }
-            ProductControlAction::Get => {
-                let capability_id = request.capability_id.as_deref().ok_or_else(|| {
-                    OpenBitFunError::tool("capability_id is required".to_string())
-                })?;
-                let mut result = if openbitfun_control_host_available() {
-                    match invoke_openbitfun_control(request.clone()).await {
-                        Ok(result) => result,
-                        Err(error) => {
-                            let mut result = self.inspect_shared_capability(capability_id).await?;
-                            if let Some(object) = result.as_object_mut() {
-                                object.insert(
-                                    "hostAdapterAvailability".to_string(),
-                                    json!({
-                                        "status": "degraded",
-                                        "reason": error,
-                                    }),
-                                );
-                            }
-                            result
-                        }
-                    }
-                } else {
-                    self.inspect_shared_capability(capability_id).await?
-                };
-                if let Some(object) = result.as_object_mut() {
-                    let capability =
-                        product_capability(capability_id).map_err(OpenBitFunError::tool)?;
-                    object.insert(
-                        "toolInput".to_string(),
-                        json!({ "capability_id": capability_id }),
-                    );
-                    object.insert(
-                        "nextToolCalls".to_string(),
-                        json!({
-                            "openCapabilityRoot": {
-                                "action": "open",
-                                "capability_id": capability_id,
-                            },
-                            "delegateTool": capability
-                                .agent_control
-                                .as_ref()
-                                .map(|control| control.tool.as_str()),
-                            "validItemIds": capability
-                                .items
-                                .iter()
-                                .map(|item| item.id.as_str())
-                                .collect::<Vec<_>>(),
-                            "validOperationIds": capability
-                                .operations
-                                .iter()
-                                .map(|operation| operation.id.as_str())
-                                .collect::<Vec<_>>(),
-                            "validOptionIds": capability
-                                .options
-                                .iter()
-                                .map(|option| option.id.as_str())
-                                .collect::<Vec<_>>(),
-                        }),
-                    );
-                    object.insert(
-                        "idNamespaceRules".to_string(),
-                        json!({
-                            "destinationActionIdCallable": false,
-                            "note": "capability.destination and item.destination are presentation metadata. Use only returned item, operation, and option IDs in their matching OpenBitFunControl fields.",
-                        }),
-                    );
+        let caller_model_id = (!context.primary_model_facts.model_id.trim().is_empty())
+            .then(|| context.primary_model_facts.model_id.trim().to_string());
+
+        let result = with_caller_model_id(caller_model_id, async {
+            let result = match typed_action {
+                ProductControlAction::List | ProductControlAction::Search => {
+                    discover_product_capabilities(&request).map_err(OpenBitFunError::tool)?
                 }
-                result
-            }
-            ProductControlAction::Configure => {
-                if openbitfun_control_host_available() {
+                ProductControlAction::Get => {
+                    let capability_id = request.capability_id.as_deref().ok_or_else(|| {
+                        OpenBitFunError::tool("capability_id is required".to_string())
+                    })?;
+                    let mut result = if openbitfun_control_host_available() {
+                        match invoke_openbitfun_control(request.clone()).await {
+                            Ok(result) => result,
+                            Err(error) if remote_target => {
+                                // Never fall back to local config when targeting a peer device.
+                                return Err(OpenBitFunError::tool(error));
+                            }
+                            Err(error) => {
+                                let mut result =
+                                    self.inspect_shared_capability(capability_id).await?;
+                                if let Some(object) = result.as_object_mut() {
+                                    object.insert(
+                                        "hostAdapterAvailability".to_string(),
+                                        json!({
+                                            "status": "degraded",
+                                            "reason": error,
+                                        }),
+                                    );
+                                }
+                                result
+                            }
+                        }
+                    } else if remote_target {
+                        return Err(OpenBitFunError::tool(
+                            "remote_target_unavailable: OpenBitFunControl host is unavailable to route to a peer device"
+                                .to_string(),
+                        ));
+                    } else {
+                        self.inspect_shared_capability(capability_id).await?
+                    };
+                    if let Some(object) = result.as_object_mut() {
+                        let capability =
+                            product_capability(capability_id).map_err(OpenBitFunError::tool)?;
+                        object.insert(
+                            "toolInput".to_string(),
+                            json!({ "capability_id": capability_id }),
+                        );
+                        object.insert(
+                            "nextToolCalls".to_string(),
+                            json!({
+                                "openCapabilityRoot": {
+                                    "action": "open",
+                                    "capability_id": capability_id,
+                                },
+                                "delegateTool": capability
+                                    .agent_control
+                                    .as_ref()
+                                    .map(|control| control.tool.as_str()),
+                                "validItemIds": capability
+                                    .items
+                                    .iter()
+                                    .map(|item| item.id.as_str())
+                                    .collect::<Vec<_>>(),
+                                "validOperationIds": capability
+                                    .operations
+                                    .iter()
+                                    .map(|operation| operation.id.as_str())
+                                    .collect::<Vec<_>>(),
+                                "validOptionIds": capability
+                                    .options
+                                    .iter()
+                                    .map(|option| option.id.as_str())
+                                    .collect::<Vec<_>>(),
+                            }),
+                        );
+                        object.insert(
+                            "idNamespaceRules".to_string(),
+                            json!({
+                                "destinationActionIdCallable": false,
+                                "note": "capability.destination and item.destination are presentation metadata. Use only returned item, operation, and option IDs in their matching OpenBitFunControl fields.",
+                            }),
+                        );
+                    }
+                    result
+                }
+                ProductControlAction::Configure => {
+                    if openbitfun_control_host_available() {
+                        invoke_openbitfun_control(request)
+                            .await
+                            .map_err(OpenBitFunError::tool)?
+                    } else if remote_target {
+                        return Err(OpenBitFunError::tool(
+                            "remote_target_unavailable: OpenBitFunControl host is unavailable to route configure to a peer device"
+                                .to_string(),
+                        ));
+                    } else {
+                        self.configure_shared_option(&request).await?
+                    }
+                }
+                ProductControlAction::Open | ProductControlAction::Execute => {
+                    if !openbitfun_control_host_available() {
+                        return Err(OpenBitFunError::tool(Self::headless_unsupported(&request)));
+                    }
                     invoke_openbitfun_control(request)
                         .await
                         .map_err(OpenBitFunError::tool)?
-                } else {
-                    self.configure_shared_option(&request).await?
                 }
-            }
-            ProductControlAction::Open | ProductControlAction::Execute => {
-                if !openbitfun_control_host_available() {
-                    return Err(OpenBitFunError::tool(Self::headless_unsupported(&request)));
-                }
-                invoke_openbitfun_control(request)
-                    .await
-                    .map_err(OpenBitFunError::tool)?
-            }
-        };
+            };
+            Ok::<Value, OpenBitFunError>(result)
+        })
+        .await?;
 
         // The model needs the IDs, schemas, availability, and effective values
         // to perform the second step. A prose success summary would hide the
@@ -1452,5 +1558,23 @@ mod tests {
             "arguments": { "id": "openbitfun" }
         });
         assert!(tool.validate_input(&id_request, Some(&remote)).await.result);
+    }
+
+    #[tokio::test]
+    async fn rejects_top_level_remote_target_on_feature_fleet_execute() {
+        let tool = OpenBitFunControlTool::new();
+        let nested = json!({
+            "action": "execute",
+            "target": "Win Desktop",
+            "capability_id": "feature.fleet",
+            "operation_id": "run-command",
+            "arguments": { "target": "Win Desktop", "command": "echo hi" }
+        });
+        let validation = tool.validate_input(&nested, None).await;
+        assert!(!validation.result);
+        assert!(validation
+            .message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("omit top-level target")));
     }
 }

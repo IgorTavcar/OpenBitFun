@@ -877,8 +877,8 @@
     },
     "splitView": {
       "contentPanelRadius": {
-        "$description": "Corner radius for the content panel where it meets a companion navigation panel.",
-        "$value": "{radius.3xl}"
+        "$description": "Corner radius for the inset content panel in a split-view shell.",
+        "$value": "{radius.lg}"
       }
     }
   },

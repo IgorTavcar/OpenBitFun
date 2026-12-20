@@ -16,7 +16,7 @@
 #![cfg(target_os = "windows")]
 #![allow(dead_code)]
 
-use crate::computer_use::windows_ax_ui::build_updated_cache_with_retry;
+use super::windows_ax_ui::{build_updated_cache_with_retry, request_checkpoint, TreeBudget};
 use openbitfun_agent_tools::computer_use_host::error::{OpenBitFunError, OpenBitFunResult};
 use openbitfun_agent_tools::computer_use_host::{
     parse_windows_accelerator_display, AppMenuShortcut,
@@ -24,19 +24,20 @@ use openbitfun_agent_tools::computer_use_host::{
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationTogglePattern,
-    ToggleState_On, TreeScope_Subtree, UIA_AcceleratorKeyPropertyId, UIA_ControlTypePropertyId,
-    UIA_IsEnabledPropertyId, UIA_MenuBarControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_NamePropertyId, UIA_TogglePatternId,
+    ToggleState, ToggleState_Off, ToggleState_On, TreeScope_Subtree, UIA_AcceleratorKeyPropertyId,
+    UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId, UIA_MenuBarControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_TogglePatternId,
+    UIA_ToggleToggleStatePropertyId,
 };
 
 /// Menu-tree recursion depth cap (menu bar → menu → item → submenu → …).
-const MAX_DEPTH: u32 = 12;
+const MAX_DEPTH: usize = 12;
 /// Total UIA elements visited cap, mirroring the macOS walker's defense.
 const MAX_VISITED: usize = 3_000;
 /// Bound on how deep we search from the window root to *find* the menu
 /// bar before concluding the window has none (a legitimate result for
 /// modern Fluent/Electron apps with no classic menu bar).
-const MENU_BAR_SEARCH_DEPTH: u32 = 6;
+const MENU_BAR_SEARCH_DEPTH: usize = 6;
 const MENU_BAR_SEARCH_MAX_VISITED: usize = 4_000;
 
 unsafe fn build_shortcuts_cache_request(
@@ -51,6 +52,7 @@ unsafe fn build_shortcuts_cache_request(
         UIA_NamePropertyId,
         UIA_AcceleratorKeyPropertyId,
         UIA_IsEnabledPropertyId,
+        UIA_ToggleToggleStatePropertyId,
     ] {
         let _ = unsafe { cache_req.AddProperty(prop) };
     }
@@ -101,21 +103,33 @@ fn read_cached_toggle_state(element: &IUIAutomationElement) -> Option<bool> {
             .GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
             .ok()?;
         let state = tp.CachedToggleState().ok()?;
-        Some(state == ToggleState_On)
+        toggle_checked(state)
+    }
+}
+
+fn toggle_checked(state: ToggleState) -> Option<bool> {
+    if state == ToggleState_On {
+        Some(true)
+    } else if state == ToggleState_Off {
+        Some(false)
+    } else {
+        None
     }
 }
 
 struct WalkState {
     out: Vec<AppMenuShortcut>,
     without_shortcut: u32,
-    visited: usize,
+    budget: TreeBudget,
 }
 
-fn walk(element: &IUIAutomationElement, path: &[String], depth: u32, state: &mut WalkState) {
-    if depth > MAX_DEPTH || state.visited >= MAX_VISITED {
-        return;
-    }
-    state.visited += 1;
+fn walk(
+    element: &IUIAutomationElement,
+    path: &[String],
+    depth: usize,
+    state: &mut WalkState,
+) -> OpenBitFunResult<()> {
+    request_checkpoint("menu_shortcuts")?;
 
     let control_type = read_cached_control_type(element);
     let is_menu_item = control_type == UIA_MenuItemControlTypeId.0;
@@ -162,17 +176,22 @@ fn walk(element: &IUIAutomationElement, path: &[String], depth: u32, state: &mut
         }
     }
 
+    if !state.budget.can_descend(depth) {
+        return Ok(());
+    }
     if let Ok(children) = unsafe { element.GetCachedChildren() } {
         let len = unsafe { children.Length() }.unwrap_or(0);
         for i in 0..len {
-            if state.visited >= MAX_VISITED {
+            if !state.budget.take_child(depth) {
                 break;
             }
+            request_checkpoint("menu_shortcut_child")?;
             if let Ok(child) = unsafe { children.GetElement(i) } {
-                walk(&child, &next_path, depth + 1, state);
+                walk(&child, &next_path, depth + 1, state)?;
             }
         }
     }
+    Ok(())
 }
 
 fn capitalize(s: &str) -> String {
@@ -187,29 +206,31 @@ fn capitalize(s: &str) -> String {
 /// descendant. Separate from the shortcut walk's depth/visited budget
 /// since a menu bar can sit a few levels below the window root (title
 /// bar, ribbon container, ...).
-fn find_menu_bar(root: &IUIAutomationElement) -> Option<IUIAutomationElement> {
-    let mut queue: std::collections::VecDeque<(IUIAutomationElement, u32)> =
-        std::collections::VecDeque::new();
-    queue.push_back((root.clone(), 0));
-    let mut visited = 0usize;
+fn find_menu_bar(root: &IUIAutomationElement) -> OpenBitFunResult<Option<IUIAutomationElement>> {
+    let mut queue = std::collections::VecDeque::from([(root.clone(), 0usize)]);
+    let mut budget = TreeBudget::new(MENU_BAR_SEARCH_MAX_VISITED, MENU_BAR_SEARCH_DEPTH);
     while let Some((elem, depth)) = queue.pop_front() {
-        if depth > MENU_BAR_SEARCH_DEPTH || visited >= MENU_BAR_SEARCH_MAX_VISITED {
-            continue;
-        }
-        visited += 1;
+        request_checkpoint("find_menu_bar")?;
         if read_cached_control_type(&elem) == UIA_MenuBarControlTypeId.0 {
-            return Some(elem);
+            return Ok(Some(elem));
+        }
+        if !budget.can_descend(depth) {
+            continue;
         }
         if let Ok(children) = unsafe { elem.GetCachedChildren() } {
             let len = unsafe { children.Length() }.unwrap_or(0);
             for i in 0..len {
+                if !budget.take_child(depth) {
+                    break;
+                }
+                request_checkpoint("menu_bar_child")?;
                 if let Ok(child) = unsafe { children.GetElement(i) } {
                     queue.push_back((child, depth + 1));
                 }
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Walk `hwnd`'s UIA tree and return `(shortcuts, menu_items_without_shortcut)`.
@@ -217,10 +238,19 @@ fn find_menu_bar(root: &IUIAutomationElement) -> Option<IUIAutomationElement> {
 /// Returns an empty result (not an error) when no `MenuBar` element is
 /// found — modern Fluent/Electron apps frequently have no classic menu
 /// bar, which is a legitimate "no shortcuts (via this mechanism)" answer.
-pub(super) fn get_app_menu_shortcuts(hwnd: HWND) -> OpenBitFunResult<(Vec<AppMenuShortcut>, u32)> {
+pub(super) fn get_app_menu_shortcuts(
+    hwnd: HWND,
+    expected_pid: u32,
+) -> OpenBitFunResult<(Vec<AppMenuShortcut>, u32)> {
     let hwnd = hwnd.0 as isize;
     super::windows_ax_ui::run_read("shortcuts", move || unsafe {
+        let scope = super::control_session::observation_scope().map_err(OpenBitFunError::tool)?;
+        super::control_session::target_admissible(&format!("pid:{expected_pid}/window:{hwnd}"))
+            .map_err(OpenBitFunError::tool)?;
         let hwnd = HWND(hwnd as *mut _);
+        if !super::windows_ax_ui::target_window_matches(hwnd, expected_pid) {
+            return Err(OpenBitFunError::tool("[TARGET_WINDOW_UNAVAILABLE] The menu window no longer belongs to this application."));
+        }
         let automation = super::windows_ax_ui::create_automation()?;
 
         let cache_req = build_shortcuts_cache_request(&automation)?;
@@ -231,16 +261,22 @@ pub(super) fn get_app_menu_shortcuts(hwnd: HWND) -> OpenBitFunResult<(Vec<AppMen
 
         let root = build_updated_cache_with_retry(&uncached, &cache_req)?;
 
-        let Some(menu_bar) = find_menu_bar(&root) else {
-            return Ok((Vec::new(), 0));
-        };
-
         let mut state = WalkState {
             out: Vec::new(),
             without_shortcut: 0,
-            visited: 0,
+            budget: TreeBudget::new(MAX_VISITED, MAX_DEPTH),
         };
-        walk(&menu_bar, &[], 0, &mut state);
+        if let Some(menu_bar) = find_menu_bar(&root)? {
+            walk(&menu_bar, &[], 0, &mut state)?;
+        }
+        // A missing menu is valid only if the same authorized window survived.
+        super::control_session::validate_observation_scope(&scope)
+            .map_err(OpenBitFunError::tool)?;
+        if !super::windows_ax_ui::target_window_matches(hwnd, expected_pid) {
+            return Err(OpenBitFunError::tool(
+                "[TARGET_WINDOW_UNAVAILABLE] The target changed during menu discovery.",
+            ));
+        }
         Ok((state.out, state.without_shortcut))
     })
 }
@@ -248,6 +284,14 @@ pub(super) fn get_app_menu_shortcuts(hwnd: HWND) -> OpenBitFunResult<(Vec<AppMen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_toggle_preserves_indeterminate_state() {
+        use windows::Win32::UI::Accessibility::ToggleState_Indeterminate;
+        assert_eq!(toggle_checked(ToggleState_On), Some(true));
+        assert_eq!(toggle_checked(ToggleState_Off), Some(false));
+        assert_eq!(toggle_checked(ToggleState_Indeterminate), None);
+    }
 
     #[test]
     fn capitalize_lowercases_are_titled() {

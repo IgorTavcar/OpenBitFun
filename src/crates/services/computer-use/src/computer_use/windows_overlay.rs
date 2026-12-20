@@ -8,14 +8,20 @@ const WS_CAPTION: u32 = 0x00C0_0000;
 const WS_THICKFRAME: u32 = 0x0004_0000;
 const WS_EX_APPWINDOW: u32 = 0x0004_0000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupOwner {
+    Bound,
+    Unowned,
+    Other,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct PopupCandidate {
     pub handle: usize,
     pub pid: u32,
     pub visible: bool,
     pub cloaked: bool,
-    /// The bound window is this window's owner, directly or transitively.
-    pub owned_by_bound: bool,
+    owner: PopupOwner,
     pub style: u32,
     pub ex_style: u32,
     pub bounds: Option<[f64; 4]>,
@@ -38,11 +44,22 @@ impl PopupCandidate {
         {
             return false;
         }
-        self.owned_by_bound
-            || (self.style & WS_POPUP != 0
+        self.owner == PopupOwner::Bound
+            || (self.owner == PopupOwner::Unowned
+                && self.style & WS_POPUP != 0
                 && self.style & WS_CAPTION != WS_CAPTION
                 && self.style & WS_THICKFRAME == 0
                 && self.ex_style & WS_EX_APPWINDOW == 0)
+    }
+
+    fn matches_observation(
+        &self,
+        pid: u32,
+        bound: usize,
+        bound_bounds: [f64; 4],
+        expected_bounds: [f64; 4],
+    ) -> bool {
+        self.bounds == Some(expected_bounds) && self.is_overlay_of(pid, bound, bound_bounds)
     }
 }
 
@@ -72,46 +89,50 @@ pub(super) fn select_overlays(
 
 #[cfg(target_os = "windows")]
 mod native {
-    use super::PopupCandidate;
+    use super::{PopupCandidate, PopupOwner};
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
-        IsWindowVisible, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+        EnumWindows, GetAncestor, GetWindow, GetWindowLongW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
+        GW_OWNER,
     };
 
     struct Walk {
         bound: HWND,
+        pid: u32,
         candidates: Vec<PopupCandidate>,
         reached_bound: bool,
     }
 
-    fn owned_by(window: HWND, bound: HWND) -> bool {
+    fn owner_of(window: HWND, bound: HWND) -> PopupOwner {
+        // Only a top-level window that is its own root owner can use the
+        // unowned-popup rule. A sibling's menu cannot become ours by style.
+        if unsafe { GetAncestor(window, GA_ROOTOWNER) } == window {
+            return PopupOwner::Unowned;
+        }
         let mut owner = window;
         // Owner chains are short; the bound guards against a malformed cycle.
         for _ in 0..16 {
             owner = match unsafe { GetWindow(owner, GW_OWNER) } {
                 Ok(next) if !next.is_invalid() => next,
-                _ => return false,
+                _ => return PopupOwner::Other,
             };
             if owner == bound {
-                return true;
+                return PopupOwner::Bound;
             }
         }
-        false
+        PopupOwner::Other
     }
 
-    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: lparam is the &mut Walk passed by `z_order_above`, alive for
-        // the synchronous EnumWindows call.
-        let walk = unsafe { &mut *(lparam.0 as *mut Walk) };
-        if hwnd == walk.bound {
-            walk.reached_bound = true;
-            return BOOL(0);
-        }
+    fn process_id(hwnd: HWND) -> u32 {
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        pid
+    }
+
+    fn candidate(hwnd: HWND, pid: u32, bound: HWND) -> PopupCandidate {
         let mut cloaked = 0u32;
         let cloaked = unsafe {
             DwmGetWindowAttribute(
@@ -123,24 +144,39 @@ mod native {
         }
         .is_ok()
             && cloaked != 0;
-        walk.candidates.push(PopupCandidate {
+        PopupCandidate {
             handle: hwnd.0 as usize,
             pid,
-            visible: unsafe { IsWindowVisible(hwnd) }.as_bool(),
+            visible: unsafe { IsWindowVisible(hwnd) }.as_bool()
+                && !unsafe { IsIconic(hwnd) }.as_bool(),
             cloaked,
-            owned_by_bound: owned_by(hwnd, walk.bound),
+            owner: owner_of(hwnd, bound),
             style: unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32,
             ex_style: unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32,
             bounds: super::super::windows_capture::window_bounds(hwnd).ok(),
-        });
+        }
+    }
+
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam is the &mut Walk passed by `z_order_above`, alive for
+        // the synchronous EnumWindows call.
+        let walk = unsafe { &mut *(lparam.0 as *mut Walk) };
+        if hwnd == walk.bound {
+            walk.reached_bound = true;
+            return BOOL(0);
+        }
+        if process_id(hwnd) == walk.pid {
+            walk.candidates.push(candidate(hwnd, walk.pid, walk.bound));
+        }
         BOOL(1)
     }
 
     /// Top-level windows in front of `bound`, front to back. Empty when the
     /// bound window is no longer in the z-order.
-    fn z_order_above(bound: HWND) -> Vec<PopupCandidate> {
+    fn z_order_above(bound: HWND, pid: u32) -> Vec<PopupCandidate> {
         let mut walk = Walk {
             bound,
+            pid,
             candidates: Vec::new(),
             reached_bound: false,
         };
@@ -154,23 +190,85 @@ mod native {
         }
     }
 
+    // Revalidate a single dispatched popup without querying the styles,
+    // titles or geometry of every other window on each drag step.
+    struct OrderCheck {
+        bound: HWND,
+        popup: HWND,
+        seen_popup: bool,
+        reached_bound: bool,
+    }
+
+    unsafe extern "system" fn check_order(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: EnumWindows borrows the local OrderCheck synchronously.
+        let order = unsafe { &mut *(lparam.0 as *mut OrderCheck) };
+        if hwnd == order.bound {
+            order.reached_bound = true;
+            return BOOL(0);
+        }
+        order.seen_popup |= hwnd == order.popup;
+        BOOL(1)
+    }
+
+    pub(in super::super) fn popup_at_bounds(
+        bound: HWND,
+        bound_bounds: [f64; 4],
+        popup: HWND,
+        expected_bounds: [f64; 4],
+        pid: u32,
+    ) -> bool {
+        if pid == 0 || process_id(bound) != pid || process_id(popup) != pid {
+            return false;
+        }
+        let mut order = OrderCheck {
+            bound,
+            popup,
+            seen_popup: false,
+            reached_bound: false,
+        };
+        unsafe {
+            let _ = EnumWindows(
+                Some(check_order),
+                LPARAM(&mut order as *mut OrderCheck as isize),
+            );
+        }
+        order.reached_bound
+            && order.seen_popup
+            && candidate(popup, pid, bound).matches_observation(
+                pid,
+                bound.0 as usize,
+                bound_bounds,
+                expected_bounds,
+            )
+    }
+
     fn title(hwnd: HWND) -> Option<String> {
         let mut buffer = [0u16; 256];
         let length = unsafe { GetWindowTextW(hwnd, &mut buffer) };
         (length > 0).then(|| String::from_utf16_lossy(&buffer[..length as usize]))
     }
 
+    fn overlays(
+        bound: HWND,
+        bound_bounds: [f64; 4],
+    ) -> Vec<super::super::overlay_windows::OverlayWindow> {
+        let pid = process_id(bound);
+        if pid == 0 {
+            return Vec::new();
+        }
+        super::select_overlays(
+            pid,
+            bound.0 as usize,
+            bound_bounds,
+            z_order_above(bound, pid),
+        )
+    }
+
     pub(in super::super) fn popups_above(
         bound: HWND,
         bound_bounds: [f64; 4],
     ) -> Vec<super::super::overlay_windows::OverlayWindow> {
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(bound, Some(&mut pid)) };
-        if pid == 0 {
-            return Vec::new();
-        }
-        let mut overlays =
-            super::select_overlays(pid, bound.0 as usize, bound_bounds, z_order_above(bound));
+        let mut overlays = overlays(bound, bound_bounds);
         for overlay in &mut overlays {
             overlay.title = title(HWND(overlay.window_id as usize as *mut _));
         }
@@ -183,7 +281,7 @@ mod native {
         let Ok(bounds) = super::super::windows_capture::window_bounds(bound) else {
             return bound;
         };
-        let overlays = popups_above(bound, bounds);
+        let overlays = overlays(bound, bounds);
         super::super::overlay_windows::topmost_at(&overlays, f64::from(x), f64::from(y))
             .map(|overlay| HWND(overlay.window_id as usize as *mut _))
             .unwrap_or(bound)
@@ -191,7 +289,7 @@ mod native {
 }
 
 #[cfg(target_os = "windows")]
-pub(super) use native::{pointer_root, popups_above};
+pub(super) use native::{pointer_root, popup_at_bounds, popups_above};
 
 #[cfg(test)]
 mod tests {
@@ -203,7 +301,7 @@ mod tests {
             pid: 42,
             visible: true,
             cloaked: false,
-            owned_by_bound: false,
+            owner: PopupOwner::Unowned,
             style: WS_POPUP,
             ex_style: 0,
             bounds: Some([100.0, 100.0, 200.0, 300.0]),
@@ -217,7 +315,7 @@ mod tests {
     fn captionless_popups_and_owned_windows_above_the_bound_window_qualify() {
         let mut owned_dialog = candidate(2);
         owned_dialog.style = WS_CAPTION | WS_THICKFRAME;
-        owned_dialog.owned_by_bound = true;
+        owned_dialog.owner = PopupOwner::Bound;
         let overlays = select_overlays(
             42,
             BOUND,
@@ -226,6 +324,31 @@ mod tests {
         );
         let ids: Vec<u64> = overlays.iter().map(|overlay| overlay.window_id).collect();
         assert_eq!(ids, [1, 2], "windows below the bound window never qualify");
+    }
+
+    #[test]
+    fn a_popup_owned_by_another_window_is_not_an_unowned_menu() {
+        let mut sibling_menu = candidate(1);
+        sibling_menu.owner = PopupOwner::Other;
+        assert!(!sibling_menu.is_overlay_of(42, BOUND, FRAME));
+        assert!(select_overlays(42, BOUND, FRAME, [sibling_menu]).is_empty());
+    }
+
+    #[test]
+    fn popup_revalidation_rejects_moved_resized_or_reassigned_handles() {
+        let popup = candidate(1);
+        let bounds = popup.bounds.unwrap();
+        assert!(popup.matches_observation(42, BOUND, FRAME, bounds));
+        assert!(!popup.matches_observation(43, BOUND, FRAME, bounds));
+        assert!(!popup.matches_observation(42, BOUND, [-800., 0., 800., 600.], bounds));
+        for index in 0..4 {
+            let mut moved = bounds;
+            moved[index] += 1.;
+            assert!(!popup.matches_observation(42, BOUND, FRAME, moved));
+        }
+        let mut reassigned = popup;
+        reassigned.owner = PopupOwner::Other;
+        assert!(!reassigned.matches_observation(42, BOUND, FRAME, bounds));
     }
 
     #[test]

@@ -27,12 +27,7 @@ When such a question remains, load the deferred `LaunchReviewAgent` specificatio
 
 ## Evidence Workflow
 
-1. Use `GetFileDiff` for each requested file. Prepared Review sessions bind the exact target automatically; never guess or pass alternate refs.
-
-Call GetFileDiff with exactly one prepared file:
-{"file_path":"<exact prepared path>"}
-Use `cursor` only with the same prepared file and the value returned by the previous page.
-Never call GetFileDiff with an empty object. After `invalid_arguments`, correct the arguments once; do not repeat unchanged input.
+1. Use `GetFileDiff` for each requested file. In prepared Review sessions, pass exactly `{"file_path":"<exact prepared path>"}` (never guess refs or pass an empty object; reuse returned `cursor` only for that same file). In ad-hoc subagent reviews without a prepared session, use `GetFileDiff` with the requested scope or `Read`/`Grep`/`Glob` directly. After `invalid_arguments`, correct the arguments once; do not repeat unchanged input.
 
 2. Use `Read`, `Grep`, `Glob`, and `LS` to verify definitions, callers, contracts, and tests.
 3. Trace user-visible behavior and cross-module effects before assigning severity.

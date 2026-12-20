@@ -7,6 +7,7 @@ import {
   statSync,
 } from 'node:fs';
 import path from 'node:path';
+import { publicDesktopAssetName } from './desktop-release-assets.mjs';
 
 const args = process.argv.slice(2);
 const outDirIndex = args.indexOf('--out-dir');
@@ -36,7 +37,8 @@ for (const input of inputs) {
     fail(`Release asset is not a file: ${input}`);
   }
 
-  const name = path.basename(source);
+  const name = publicDesktopAssetName(source);
+  if (/nsh|relay/i.test(name)) fail(`Unexpected public asset name: ${name}`);
   const previous = byName.get(name);
   if (previous) {
     fail(`Duplicate release asset name ${name}: ${previous} conflicts with ${source}`);

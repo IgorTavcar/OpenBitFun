@@ -276,20 +276,6 @@
 .flow-thinking-item[data-thinking-motion='initial'] .thinking-expand-container {
   transition: none !important;
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .flow-thinking-item,
-  .thinking-header-slot,
-  .thinking-collapsed-header,
-  .thinking-toggle,
-  .thinking-label-target,
-  .thinking-collapsed-header .thinking-leading-icon,
-  .thinking-collapsed-header .thinking-leading-icon > :is([data-openbitfun-component=icon], [data-openbitfun-component=thinking-indicator]),
-  .thinking-collapsed-header .thinking-label,
-  .thinking-expand-container {
-    transition: none !important;
-  }
-}
 .thinking-content {
   font-size: var(--openbitfun-type-flow-control-font-size);
   font-weight: var(--openbitfun-type-flow-control-font-weight);
@@ -649,13 +635,10 @@
   margin-inline-end: var(--openbitfun-space-2);
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .explore-region--collapsible :is(.explore-region__content, .flow-group-content-segment) > .flowchat-flow-item:has(> .flow-tool-card-wrapper[data-capsule-row=true]) {
-    transition:
-      inline-size 520ms var(--openbitfun-motion-easing-smooth),
-      max-inline-size 520ms var(--openbitfun-motion-easing-smooth);
-  }
-
+.explore-region--collapsible :is(.explore-region__content, .flow-group-content-segment) > .flowchat-flow-item:has(> .flow-tool-card-wrapper[data-capsule-row=true]) {
+  transition:
+    inline-size 520ms var(--openbitfun-motion-easing-smooth),
+    max-inline-size 520ms var(--openbitfun-motion-easing-smooth);
 }
 @media (pointer: coarse) {
   .explore-region--collapsible .explore-region__header {
@@ -819,19 +802,6 @@
   transform: none;
   will-change: auto;
 }
-
-@media (prefers-reduced-motion: reduce) {
-  .explore-region--collapsible .explore-region__skin,
-  .explore-region--collapsible .explore-region__pill,
-  .explore-region--collapsible .explore-region__leading-icon > * {
-    transition: none;
-  }
-  .smooth-height-collapse {
-    transition: none;
-    transform: none;
-    will-change: auto;
-  }
-}
 .thinking-collapsed-header:focus-visible {
   outline: var(--openbitfun-focus-width) solid var(--openbitfun-color-focus-ring);
   outline-offset: var(--openbitfun-focus-offset);
@@ -874,11 +844,4 @@
   align-items: center;
   justify-content: center;
   color: var(--openbitfun-color-content-caption);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .runtime-status-slot__content {
-    transform: none;
-    transition: none;
-  }
 }

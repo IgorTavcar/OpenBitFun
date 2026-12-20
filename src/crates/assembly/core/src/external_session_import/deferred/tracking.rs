@@ -28,6 +28,21 @@ pub(crate) fn is_followed(metadata: &SessionMetadata) -> bool {
         .is_some_and(|value| value[MODE] == "follow")
 }
 
+/// Discovery preferences affect navigation only. Cached source views,
+/// independently imported records and existing branches keep their identities.
+pub(crate) fn retain_enabled_sources(rows: &mut Vec<SessionMetadata>, enabled: Option<&[String]>) {
+    let Some(enabled) = enabled else { return };
+    rows.retain(|row| {
+        !is_followed(row)
+            || row
+                .custom_metadata
+                .as_ref()
+                .and_then(|custom| custom.get("importedFrom"))
+                .and_then(Value::as_str)
+                .is_some_and(|source| enabled.iter().any(|id| id == source))
+    });
+}
+
 /// Older hosts can materialize a pending reference into a native copy. Its
 /// physical native history takes precedence over optional view-only metadata.
 pub(super) fn project_native_metadata(metadata: &mut SessionMetadata) {
@@ -1136,6 +1151,46 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn retrying_the_same_external_continuation_reuses_its_native_branch() {
+        let (_temp, workspace, root, persistence) = fixture();
+        let entry = create_source(&root, &workspace).await;
+        let document = document(candidate("codex", "source-1", &workspace.root_path));
+        publish(&root, &workspace, &entry, document).await;
+        let id = &entry.metadata.session_id;
+        let snapshot = snapshot(&root, id, false).await.unwrap().unwrap();
+        let turn_id = snapshot.turns.last().unwrap().turn_id.clone();
+        let request = SessionBranchRequest {
+            source_session_id: id.clone(),
+            source_turn_id: turn_id.clone(),
+            boundary: SessionBranchBoundary::ThroughTurn,
+        };
+        let branch = |submission_id: &'static str| {
+            let request = &request;
+            let persistence = &persistence;
+            let workspace_path = &workspace.root_path;
+            async move {
+                let source = persistence
+                    .external_history_branch_source(
+                        workspace_path,
+                        &request.source_session_id,
+                        Some(&request.source_turn_id),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                persistence
+                    .branch_external_continuation(workspace_path, request, source, submission_id)
+                    .await
+                    .unwrap()
+                    .session_id
+            }
+        };
+        let (first, retry) = tokio::join!(branch("same-submit"), branch("same-submit"));
+        assert_eq!(first, retry);
+        assert_ne!(first, branch("different-submit").await);
     }
 
     #[tokio::test]

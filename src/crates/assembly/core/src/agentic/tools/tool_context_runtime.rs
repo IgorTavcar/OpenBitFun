@@ -28,7 +28,7 @@ use crate::agentic::workspace::WorkspaceServices;
 use crate::agentic::WorkspaceBinding;
 use crate::infrastructure::get_path_manager_arc;
 #[cfg(feature = "git")]
-use crate::service::git::{GitDiffParams, GitService};
+use crate::service::git::{GitDiffParams, GitError, GitService};
 use crate::service::remote_ssh::workspace_state::remote_workspace_runtime_root;
 use crate::service::{get_workspace_runtime_service_arc, WorkspaceRuntimeContext};
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
@@ -40,7 +40,8 @@ use openbitfun_agent_runtime::checkpoint::{
     build_light_checkpoint as build_runtime_light_checkpoint, LightCheckpointWorkspaceFacts,
 };
 use openbitfun_agent_runtime::permission::{
-    AUTO_APPROVE_ASK_CONTEXT_KEY, PERMISSION_MODE_CONTEXT_KEY,
+    AUTO_APPROVE_ASK_CONTEXT_KEY, PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY,
+    PERMISSION_MODE_CONTEXT_KEY,
 };
 use openbitfun_agent_runtime::remote_file_delivery::{
     TOOL_CONTEXT_PEER_DEVICE_CONTROL_KEY, TOOL_CONTEXT_REMOTE_FILE_DELIVERY_KEY,
@@ -68,6 +69,36 @@ use tool_runtime::context::{
     build_tool_runtime_custom_data, delegation_policy_from_custom_data, project_tool_context_facts,
     PrimaryModelFacts, ToolRuntimeContextFactsInput, ToolRuntimeCustomDataInput,
 };
+
+/// Normalize a turn- or tool-carried permission approval strategy override into
+/// its canonical context value, rejecting empty or unrecognized values.
+pub(crate) fn normalize_permission_approval_strategy(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "interactive" => Some("interactive"),
+        "immediate_allow" => Some("immediate_allow"),
+        "model" => Some("model"),
+        _ => None,
+    }
+}
+
+pub(crate) fn set_tool_presentation_context(
+    vars: &mut HashMap<String, String>,
+    mode: openbitfun_core_types::ToolPresentationMode,
+) {
+    if mode.is_ptc() {
+        vars.insert(
+            PTC_TOOL_PRESENTATION_CONTEXT_KEY.into(),
+            openbitfun_agent_tools::PTC_TOOL_PRESENTATION_MODE.into(),
+        );
+        vars.insert(
+            PTC_LANGUAGE_CONTEXT_KEY.into(),
+            mode.language().as_str().into(),
+        );
+    } else {
+        vars.remove(PTC_TOOL_PRESENTATION_CONTEXT_KEY);
+        vars.remove(PTC_LANGUAGE_CONTEXT_KEY);
+    }
+}
 
 /// Core-owned tool use context.
 #[derive(Debug, Clone)]
@@ -223,6 +254,15 @@ impl ToolUseContext {
         workspace_services: Option<WorkspaceServices>,
         remote_exec_port: Option<Arc<dyn RemoteExecPort>>,
     ) -> Self {
+        Self::for_direct_execution(workspace, workspace_services, None, remote_exec_port)
+    }
+
+    pub fn for_direct_execution(
+        workspace: Option<WorkspaceBinding>,
+        workspace_services: Option<WorkspaceServices>,
+        terminal_port: Option<Arc<dyn TerminalPort>>,
+        remote_exec_port: Option<Arc<dyn RemoteExecPort>>,
+    ) -> Self {
         Self {
             tool_call_id: None,
             agent_type: None,
@@ -239,7 +279,7 @@ impl ToolUseContext {
                 workspace_services,
                 None,
                 None,
-                None,
+                terminal_port,
                 remote_exec_port,
             ),
         }
@@ -287,18 +327,40 @@ pub(crate) async fn call_tool_with_runtime_hooks<T: Tool + ?Sized>(
     call_with_tool_runtime_hooks(tool.name(), input, context, tool.call_impl(input, context)).await
 }
 
+pub(crate) const TURN_USER_REQUEST: &str = "__openbitfun_skill_user_request";
+
 pub(crate) fn build_tool_use_context_for_task(
     task: &ToolTask,
     computer_use_host: Option<ComputerUseHostRef>,
     cancellation_token: CancellationToken,
 ) -> ToolUseContext {
-    build_tool_use_context_for_execution_context(
+    let mut context = build_tool_use_context_for_execution_context(
         &task.context,
         Some(task.tool_call.tool_id.clone()),
         computer_use_host,
         cancellation_token,
         task.round_injection_preemption_token.clone(),
-    )
+    );
+    if task.options.native_call.is_some()
+        && task.context.subagent_parent_info.is_none()
+        && matches!(task.effective_tool_name(), "AgentSpawn" | "AgentFork")
+    {
+        context.custom_data.insert(
+            openbitfun_runtime_ports::NATIVE_TOOL_RECOVERY_KEY.into(),
+            Value::Bool(true),
+        );
+    }
+    if matches!(
+        task.invocation.effective_tool_name.as_str(),
+        "Skill" | "Write" | "Edit"
+    ) {
+        if let Some(request) = &task.options.current_user_message {
+            context
+                .custom_data
+                .insert(TURN_USER_REQUEST.into(), Value::String(request.clone()));
+        }
+    }
+    context
 }
 
 pub(crate) fn build_tool_use_context_for_execution_context(
@@ -397,8 +459,27 @@ fn core_tool_runtime_handles(
     handles
 }
 
+pub(crate) async fn deferred_tool_loading_enabled() -> bool {
+    match crate::service::config::get_global_config_service().await {
+        Ok(service) => service
+            .get_config::<bool>(Some("ai.enable_deferred_tool_loading"))
+            .await
+            .unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
 fn build_tool_context_custom_data(context: &ToolExecutionContext) -> HashMap<String, Value> {
     let mut extension_custom_data = HashMap::new();
+    if let Some(enabled) = context.context_vars.get("enable_deferred_tool_loading") {
+        extension_custom_data.insert(
+            "enable_deferred_tool_loading".into(),
+            Value::String(enabled.clone()),
+        );
+    }
+    if let Some(board) = context.context_vars.get("whiteboardContext") {
+        extension_custom_data.insert("whiteboardContext".into(), Value::String(board.clone()));
+    }
     // Blocking interactions retain their exact Runtime owner so a Surface
     // re-attaching after an event gap can reconstruct the request in the
     // correct model round.
@@ -453,6 +534,19 @@ fn build_tool_context_custom_data(context: &ToolExecutionContext) -> HashMap<Str
             Value::String(mode.as_str().to_string()),
         );
     }
+    // Preserve an invocation-scoped approval strategy override (e.g.
+    // `immediate_allow` from `exec --auto`) so delegated subagents inherit the
+    // same ask-handling strategy instead of falling back to model approval.
+    if let Some(strategy) = context
+        .context_vars
+        .get(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY)
+        .and_then(|value| normalize_permission_approval_strategy(value))
+    {
+        extension_custom_data.insert(
+            PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+            Value::String(strategy.to_string()),
+        );
+    }
     if let Some(mode) = context.context_vars.get(PTC_TOOL_PRESENTATION_CONTEXT_KEY) {
         extension_custom_data.insert(
             PTC_TOOL_PRESENTATION_CONTEXT_KEY.to_string(),
@@ -466,6 +560,7 @@ fn build_tool_context_custom_data(context: &ToolExecutionContext) -> HashMap<Str
         );
     }
     for key in [
+        openbitfun_agent_runtime::permission::PERMISSION_REPLIES_AVAILABLE_CONTEXT_KEY,
         USER_INPUT_AVAILABLE_CONTEXT_KEY,
         AUTO_APPROVE_ASK_CONTEXT_KEY,
         TOOL_CONTEXT_PEER_DEVICE_CONTROL_KEY,
@@ -566,20 +661,28 @@ impl ToolUseContext {
         };
 
         #[cfg(feature = "git")]
-        let git_status = GitService::get_status(workspace_root)
-            .await
-            .map(|status| GitStatusCheckpointFacts {
+        let (git_status, diff_hash) = {
+            let status = GitService::get_workspace_status(workspace_root).await;
+            let diff_hash = match status {
+                Err(GitError::RepositoryNotFound(_)) => None,
+                _ => Self::checkpoint_diff_hash(workspace_root, &touched_files).await,
+            };
+            let facts = status.map(|status| GitStatusCheckpointFacts {
                 current_branch: status.current_branch,
                 staged_count: status.staged.len(),
                 unstaged_count: status.unstaged.len(),
                 untracked_count: status.untracked.len(),
-            })
-            .map_err(|error| error.to_string());
+            });
+            (facts.map_err(|error| error.to_string()), diff_hash)
+        };
         #[cfg(not(feature = "git"))]
-        let git_status = Err("Git capability is not compiled into this runtime".to_string());
-        let diff_hash = self
-            .checkpoint_diff_hash(workspace_root, &touched_files)
-            .await;
+        let (git_status, diff_hash) = {
+            let _ = workspace_root;
+            (
+                Err("Git capability is not compiled into this runtime".to_string()),
+                None,
+            )
+        };
         build_runtime_light_checkpoint(
             touched_files,
             LightCheckpointWorkspaceFacts::LocalWorkspace {
@@ -590,53 +693,44 @@ impl ToolUseContext {
         .into()
     }
 
+    #[cfg(feature = "git")]
     async fn checkpoint_diff_hash(
-        &self,
         workspace_root: &Path,
         touched_files: &[String],
     ) -> Option<String> {
-        #[cfg(not(feature = "git"))]
-        {
-            let _ = (workspace_root, touched_files);
+        let files = touched_files
+            .iter()
+            .filter_map(|file| git_relative_path(workspace_root, file))
+            .collect::<Vec<_>>();
+
+        if files.is_empty() {
             return None;
         }
 
-        #[cfg(feature = "git")]
-        {
-            let files = touched_files
-                .iter()
-                .filter_map(|file| git_relative_path(workspace_root, file))
-                .collect::<Vec<_>>();
-
-            if files.is_empty() {
-                return None;
-            }
-
-            let mut diff = String::new();
-            for staged in [false, true] {
-                let params = GitDiffParams {
-                    files: Some(files.clone()),
-                    staged: Some(staged),
-                    ..Default::default()
-                };
-                match GitService::get_diff(workspace_root, &params).await {
-                    Ok(part) => diff.push_str(&part),
-                    Err(error) => {
-                        warn!(
-                            "Failed to collect checkpoint diff hash: staged={}, error={}",
-                            staged, error
-                        );
-                        return None;
-                    }
+        let mut diff = String::new();
+        for staged in [false, true] {
+            let params = GitDiffParams {
+                files: Some(files.clone()),
+                staged: Some(staged),
+                ..Default::default()
+            };
+            match GitService::get_diff(workspace_root, &params).await {
+                Ok(part) => diff.push_str(&part),
+                Err(error) => {
+                    warn!(
+                        "Failed to collect checkpoint diff hash: staged={}, error={}",
+                        staged, error
+                    );
+                    return None;
                 }
             }
-
-            if diff.is_empty() {
-                return None;
-            }
-
-            Some(hex::encode(Sha256::digest(diff.as_bytes())))
         }
+
+        if diff.is_empty() {
+            return None;
+        }
+
+        Some(hex::encode(Sha256::digest(diff.as_bytes())))
     }
 
     pub fn enforce_tool_runtime_restrictions(&self, tool_name: &str) -> OpenBitFunResult<()> {
@@ -696,35 +790,16 @@ impl ToolUseContext {
     /// Resolve a user or model-supplied path for file/shell tools. Uses POSIX semantics when the
     /// workspace is remote SSH so Windows-hosted clients still resolve `/home/...` correctly.
     pub fn resolve_workspace_tool_path(&self, path: &str) -> OpenBitFunResult<String> {
-        let workspace_root_owned = self
-            .workspace
-            .as_ref()
-            .map(|w| w.root_path_string())
-            .ok_or_else(|| {
-                OpenBitFunError::tool(format!(
-                    "A workspace path is required to resolve tool path: {}",
-                    path
-                ))
-            })?;
-        let resolved_path = crate::agentic::tools::workspace_paths::resolve_workspace_tool_path(
+        let workspace_root_owned = self.workspace.as_ref().map(|w| w.root_path_string());
+        // Both local and remote SSH sessions may address any host path the user can access
+        // (ExecCommand already has the same reach). User consent for external directories is
+        // handled by `file_permissions`, and optional `path_policy` roots still apply via
+        // `enforce_path_operation`.
+        crate::agentic::tools::workspace_paths::resolve_workspace_tool_path(
             path,
-            Some(workspace_root_owned.as_str()),
+            workspace_root_owned.as_deref(),
             self.is_remote(),
-        )?;
-
-        // Remote SSH workspaces stay contained to the opened project tree. Local desktop
-        // sessions may use any host path the OS user can access (ExecCommand already has the
-        // same reach); optional `path_policy` roots still apply via `enforce_path_operation`.
-        if self.is_remote()
-            && !is_remote_posix_path_within_root(&resolved_path, &workspace_root_owned)
-        {
-            return Err(OpenBitFunError::tool(format!(
-                "Path '{}' resolves outside current workspace '{}': {}",
-                path, workspace_root_owned, resolved_path
-            )));
-        }
-
-        Ok(resolved_path)
+        )
     }
 
     pub fn current_workspace_runtime_root(&self) -> OpenBitFunResult<PathBuf> {
@@ -874,20 +949,11 @@ impl ToolUseContext {
             .map_err(|error| OpenBitFunError::tool(error.to_string()));
         }
 
-        let workspace_root_owned = self
-            .workspace
-            .as_ref()
-            .map(|w| w.root_path_string())
-            .ok_or_else(|| {
-                OpenBitFunError::tool(format!(
-                    "A workspace path is required to resolve tool path: {}",
-                    path
-                ))
-            })?;
+        let workspace_root_owned = self.workspace.as_ref().map(|w| w.root_path_string());
 
         resolve_tool_path_with_context(
             path,
-            Some(workspace_root_owned.as_str()),
+            workspace_root_owned.as_deref(),
             self.is_remote(),
             self.current_workspace_scope().as_deref(),
             None,
@@ -934,6 +1000,7 @@ mod context_facts_tests {
         LoadedDeferredToolSpec {
             tool_name: tool_name.to_string(),
             catalog_generation: 0,
+            spec_fingerprint: None,
         }
     }
 
@@ -1166,6 +1233,52 @@ mod path_resolution_tests {
         }
     }
 
+    #[cfg(feature = "git")]
+    #[tokio::test]
+    async fn light_checkpoint_in_plain_directory_preserves_touched_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = local_context(dir.path().to_str().unwrap());
+        let files = vec!["notes.txt".to_string()];
+        let checkpoint = context.build_light_checkpoint(files.clone()).await;
+
+        assert_eq!(checkpoint.touched_files, files);
+        assert!(checkpoint.current_branch.is_none());
+        assert!(checkpoint
+            .dirty_state_summary
+            .contains("Repository not found"));
+        assert!(checkpoint.diff_hash.is_none());
+    }
+
+    #[cfg(feature = "git")]
+    #[tokio::test]
+    async fn light_checkpoint_in_nested_workspace_hashes_staged_and_unstaged_changes() {
+        use crate::service::git::execute_git_command;
+
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().to_str().unwrap();
+        execute_git_command(root, &["init"]).await.unwrap();
+        let nested = repo.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let file = nested.join("notes.txt");
+        std::fs::write(&file, "staged\n").unwrap();
+        execute_git_command(root, &["add", "--", "nested/notes.txt"])
+            .await
+            .unwrap();
+
+        let context = local_context(nested.to_str().unwrap());
+        let files = vec![file.to_str().unwrap().to_string()];
+        let staged = context.build_light_checkpoint(files.clone()).await;
+        assert!(staged.current_branch.is_some());
+        let staged_hash = staged.diff_hash.expect("staged change has a hash");
+
+        std::fs::write(file, "unstaged\n").unwrap();
+        let changed = context.build_light_checkpoint(files).await;
+        assert_ne!(
+            changed.diff_hash.expect("combined changes have a hash"),
+            staged_hash
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn file_system_selection_never_reads_local_files_for_unavailable_remote_workspace() {
@@ -1263,24 +1376,31 @@ mod path_resolution_tests {
     }
 
     #[test]
-    fn workspace_path_resolution_rejects_absolute_paths_outside_remote_workspace() {
+    fn workspace_path_resolution_allows_absolute_paths_outside_remote_workspace() {
         let context = remote_context("/home/wsp/projects/test", None);
 
-        let err = context
+        let resolved = context
             .resolve_workspace_tool_path("/tmp/pr_body.md")
-            .expect_err("remote sessions must stay within the workspace root");
+            .expect("remote sessions may resolve paths outside the workspace root");
 
-        assert!(err.to_string().contains("outside current workspace"));
+        assert_eq!(resolved, "/tmp/pr_body.md");
     }
 
     #[test]
-    fn workspace_path_resolution_rejects_root_without_workspace() {
+    fn workspace_path_resolution_allows_absolute_and_rejects_relative_without_workspace() {
         let context = context_without_workspace();
+        // Use a host-native absolute path: `/tmp/...` is not absolute on Windows.
+        let outside = std::env::temp_dir().join("pr_body.md");
+        let outside_str = outside.to_str().expect("utf-8 temp path");
+
+        let resolved = context
+            .resolve_workspace_tool_path(outside_str)
+            .expect("explicit absolute paths resolve even without a workspace");
+        assert_eq!(PathBuf::from(resolved), outside);
 
         let err = context
-            .resolve_workspace_tool_path("/")
-            .expect_err("workspace tools must not scan the host root without a workspace");
-
+            .resolve_workspace_tool_path("relative/file.md")
+            .expect_err("relative paths still require a workspace");
         assert!(err.to_string().contains("workspace path is required"));
     }
 
@@ -1729,6 +1849,7 @@ mod task_context_tests {
     };
     use crate::agentic::tools::ToolRuntimeRestrictions;
     use openbitfun_agent_runtime::permission::AUTO_APPROVE_ASK_CONTEXT_KEY;
+    use openbitfun_agent_runtime::permission::PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY;
     use openbitfun_agent_runtime::permission::PERMISSION_MODE_CONTEXT_KEY;
     use openbitfun_agent_runtime::user_questions::{
         USER_INPUT_AVAILABLE_CONTEXT_KEY, USER_INPUT_MODEL_ROUND_CONTEXT_KEY,
@@ -1776,11 +1897,13 @@ mod task_context_tests {
         LoadedDeferredToolSpec {
             tool_name: tool_name.to_string(),
             catalog_generation: 0,
+            spec_fingerprint: None,
         }
     }
 
     fn task_with_context_vars() -> ToolTask {
         let mut context_vars = HashMap::new();
+        context_vars.insert("enable_deferred_tool_loading".into(), "false".into());
         context_vars.insert("turn_index".to_string(), "7".to_string());
         context_vars.insert("acp_transport".to_string(), "true".to_string());
         context_vars.insert(
@@ -1794,6 +1917,10 @@ mod task_context_tests {
         context_vars.insert(
             PERMISSION_MODE_CONTEXT_KEY.to_string(),
             "auto_approve".to_string(),
+        );
+        context_vars.insert(
+            PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+            "immediate_allow".to_string(),
         );
         context_vars.insert(
             PTC_TOOL_PRESENTATION_CONTEXT_KEY.to_string(),
@@ -1962,6 +2089,10 @@ mod task_context_tests {
             .contains_key("primary_model_supports_image_understanding"));
         assert_eq!(context.custom_data["acp_transport"], json!(true));
         assert_eq!(
+            context.custom_data["enable_deferred_tool_loading"],
+            json!("false")
+        );
+        assert_eq!(
             context.custom_data[USER_INPUT_MODEL_ROUND_CONTEXT_KEY],
             json!("round_1")
         );
@@ -1976,6 +2107,10 @@ mod task_context_tests {
         assert_eq!(
             context.custom_data[PERMISSION_MODE_CONTEXT_KEY],
             json!("auto_approve")
+        );
+        assert_eq!(
+            context.custom_data[PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY],
+            json!("immediate_allow")
         );
         assert_eq!(
             context.custom_data[PTC_TOOL_PRESENTATION_CONTEXT_KEY],
@@ -2013,5 +2148,42 @@ mod task_context_tests {
         assert!(value.get("customData").is_none());
         assert!(value.get("cancellationToken").is_none());
         assert!(value.get("modelClient").is_none());
+    }
+
+    #[test]
+    fn tool_context_projects_only_valid_permission_approval_strategies() {
+        for (raw, expected) in [
+            ("immediate_allow", Some("immediate_allow")),
+            (" IMMEDIATE_ALLOW ", Some("immediate_allow")),
+            ("model", Some("model")),
+            ("Model", Some("model")),
+            ("interactive", Some("interactive")),
+            ("", None),
+            ("   ", None),
+            ("bypass", None),
+        ] {
+            let mut task = task_with_context_vars();
+            task.context.context_vars.insert(
+                PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY.to_string(),
+                raw.to_string(),
+            );
+            let context = build_tool_use_context_for_task(&task, None, CancellationToken::new());
+            assert_eq!(
+                context
+                    .custom_data
+                    .get(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY),
+                expected.map(|value| json!(value)).as_ref(),
+                "raw={raw:?}"
+            );
+        }
+
+        let mut task = task_with_context_vars();
+        task.context
+            .context_vars
+            .remove(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY);
+        let context = build_tool_use_context_for_task(&task, None, CancellationToken::new());
+        assert!(!context
+            .custom_data
+            .contains_key(PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY));
     }
 }

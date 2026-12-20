@@ -18,14 +18,15 @@ pub use command_router::{
     HandleResult,
 };
 pub use openbitfun_services_integrations::remote_connect::bot::{
-    auto_push_failed_message, auto_push_intro, auto_push_skip_too_large_message,
+    auto_push_failed_message, auto_push_intro, auto_push_skip_too_large_message, bot_fleet_port,
     collect_auto_push_files, detect_mime_type, extract_computer_file_paths,
     extract_downloadable_file_paths, extract_output_file_references, format_file_size,
-    get_file_metadata, load_bot_persistence, read_bot_credentials_file, read_workspace_file,
-    resolve_workspace_path, save_bot_persistence, try_load_bot_persistence,
-    try_update_bot_persistence, update_bot_persistence, AutoPushFile, BotConfig, BotLanguage,
-    BotListenerLease, BotPairingInfo, BotPersistenceData, MenuItem, MenuItemStyle, MenuView,
-    RemoteConnectFormState, RemoteDeviceTarget, SavedBotConnection, WorkspaceFileContent,
+    get_file_metadata, install_bot_fleet_port, load_bot_persistence, read_bot_credentials_file,
+    read_workspace_file, resolve_workspace_path, save_bot_persistence, try_load_bot_persistence,
+    try_update_bot_persistence, update_bot_persistence, AutoPushFile, BotConfig, BotFleetPort,
+    BotHandoffBundle, BotLanguage, BotListenerLease, BotPairingInfo, BotPersistenceData, MenuItem,
+    MenuItemStyle, MenuView, RemoteConnectFormState, RemoteDeviceTarget, SavedBotConnection,
+    WorkspaceFileContent,
 };
 
 use std::borrow::Borrow;
@@ -383,12 +384,13 @@ pub(crate) async fn read_output_file(
         }
         return target.read_file(reference, max_bytes, is_current).await;
     }
+    let scope = openbitfun_services_integrations::remote_connect::file_projection::controller_file_read_scope(reference)?;
     let content = crate::service_agent_runtime::CoreServiceAgentRuntime::remote_file_target(
         reference,
         Some(session_id),
     )
     .await?
-    .read(max_bytes)
+    .read_with_scope(max_bytes, scope)
     .await?;
     Ok(WorkspaceFileContent {
         name: content.name,
@@ -422,6 +424,183 @@ pub(crate) async fn retire_remote_interactions<K: Eq + Hash>(
 }
 
 pub(crate) use openbitfun_services_integrations::remote_connect::bot::delivery::HeldReplies;
+
+const MAX_BOT_OWNED_TURNS: usize = 512;
+
+fn bot_owned_turns() -> &'static StdMutex<std::collections::VecDeque<String>> {
+    static TURNS: std::sync::OnceLock<StdMutex<std::collections::VecDeque<String>>> =
+        std::sync::OnceLock::new();
+    TURNS.get_or_init(|| StdMutex::new(std::collections::VecDeque::new()))
+}
+
+/// Record a turn ID initiated by a bot (local or pushed via `bot_channel_run_turn`)
+/// so the proactive settled-turn subscriber never delivers the same answer twice.
+pub(crate) fn mark_bot_owned_turn(turn_id: &str) {
+    if turn_id.trim().is_empty() {
+        return;
+    }
+    let mut turns = bot_owned_turns()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if turns.iter().any(|existing| existing == turn_id) {
+        return;
+    }
+    while turns.len() >= MAX_BOT_OWNED_TURNS {
+        turns.pop_front();
+    }
+    turns.push_back(turn_id.to_string());
+}
+
+pub(crate) fn is_bot_owned_turn(turn_id: &str) -> bool {
+    bot_owned_turns()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|existing| existing == turn_id)
+}
+
+/// Extract deliverable plain text for a durably settled turn on this host,
+/// honoring `BackgroundDelivery::Quiet`.
+pub(crate) async fn read_settled_local_turn_text(
+    session_id: &str,
+    turn_id: &str,
+) -> Option<String> {
+    use openbitfun_services_integrations::remote_connect::{
+        handle_remote_poll_command, RemoteCommand,
+    };
+    let dispatcher = super::remote_server::get_or_init_global_dispatcher();
+    let poll_host =
+        crate::service_agent_runtime::CoreServiceAgentRuntime::remote_poll_host(&dispatcher);
+    let response = handle_remote_poll_command(
+        &poll_host,
+        &RemoteCommand::PollSession {
+            session_id: session_id.to_string(),
+            since_version: 0,
+            known_msg_count: 0,
+            known_model_catalog_version: None,
+        },
+    )
+    .await;
+    let mut poll = serde_json::to_value(response).ok()?;
+    if let Some(map) = poll.as_object_mut() {
+        map.remove("active_turn");
+    }
+    let turn = openbitfun_services_integrations::remote_connect::bot::remote_turn::observe_turn(
+        &poll, turn_id,
+    )?;
+    if matches!(turn.status.as_str(), "failed" | "error") {
+        let error = turn.error.as_deref().unwrap_or_default().trim();
+        return (!error.is_empty()).then(|| error.to_string());
+    }
+    if !matches!(turn.status.as_str(), "done" | "completed") {
+        return None;
+    }
+    if turn
+        .background_delivery
+        .as_ref()
+        .is_some_and(|delivery| delivery.suppresses_report())
+    {
+        return None;
+    }
+    let trimmed = turn.text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+struct FleetBotProactivePushSubscriber;
+
+#[async_trait::async_trait]
+impl crate::agentic::events::EventSubscriber for FleetBotProactivePushSubscriber {
+    async fn on_event(
+        &self,
+        event: &crate::agentic::events::AgenticEvent,
+    ) -> openbitfun_agent_runtime::event_bus::EventSubscriberResult {
+        let crate::agentic::events::AgenticEvent::SessionHistoryChanged {
+            session_id,
+            settled_turn_id: Some(turn_id),
+        } = event
+        else {
+            return Ok(());
+        };
+        if is_bot_owned_turn(turn_id) {
+            return Ok(());
+        }
+        let session_id = session_id.clone();
+        let turn_id = turn_id.clone();
+        tokio::spawn(async move {
+            push_settled_turn_to_remote_bot_channels(session_id, turn_id).await;
+        });
+        Ok(())
+    }
+}
+
+async fn push_settled_turn_to_remote_bot_channels(session_id: String, turn_id: String) {
+    use openbitfun_product_domains::fleet::{
+        BotChannelDeliverRequest, BotChannelDeliveryPayload, FleetBotState,
+    };
+    let Some(port) = bot_fleet_port() else {
+        return;
+    };
+    let Some(local_device_id) = port.local_device_id().await else {
+        return;
+    };
+    let Some(fleet_bots) = port.bots().await else {
+        return;
+    };
+    let targets: Vec<String> = fleet_bots
+        .channels
+        .into_iter()
+        .filter(|ch| {
+            let handled_by_local_weixin = ch.bot_type == "weixin"
+                && ch.owner_device_id.as_deref() == Some(local_device_id.as_str());
+            ch.state == FleetBotState::Listening
+                && ch.owner_online
+                && ch.bound_device_id.as_deref() == Some(local_device_id.as_str())
+                && ch.bound_session_id.as_deref() == Some(session_id.as_str())
+                && !handled_by_local_weixin
+        })
+        .map(|ch| ch.bot_type)
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let Some(text) = read_settled_local_turn_text(&session_id, &turn_id).await else {
+        return;
+    };
+    for bot_type in targets {
+        let req = BotChannelDeliverRequest {
+            bot_type: bot_type.clone(),
+            chat_id: None,
+            payload: BotChannelDeliveryPayload::ProactiveResult {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                source_device_id: local_device_id.clone(),
+                text: text.clone(),
+            },
+        };
+        if let Err(err) = port.deliver_to_channel(req).await {
+            log::warn!(
+                "Failed to push settled turn to account IM channel: bot_type={bot_type}, session_id={session_id}, error={err}"
+            );
+        }
+    }
+}
+
+/// Installs the process-wide subscriber that pushes locally settled turns
+/// (e.g. scheduled jobs or desktop chats) directly to any account-level IM
+/// channel bound to `(this_device, session_id)`, regardless of which device
+/// hosts the channel listener.
+pub fn ensure_fleet_proactive_push_subscriber() {
+    static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let Some(coordinator) = crate::agentic::coordination::get_global_coordinator() else {
+        return;
+    };
+    INSTALLED.get_or_init(|| {
+        coordinator.subscribe_internal(
+            "fleet_bot_proactive_push".to_string(),
+            FleetBotProactivePushSubscriber,
+        );
+    });
+}
 
 /// Deliver a turn's final reply. The provider client already retried each
 /// part; whatever is still undelivered and may succeed later is held for the

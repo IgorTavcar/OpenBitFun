@@ -86,7 +86,7 @@ fn render_launch_agent(executable: &Path) -> String {
 }
 
 fn run_command(program: &str, args: &[&str]) -> Result<std::process::Output> {
-    std::process::Command::new(program)
+    openbitfun_services_core::process_manager::create_command(program)
         .args(args)
         .output()
         .with_context(|| format!("run `{program} {}`", args.join(" ")))
@@ -100,7 +100,7 @@ fn run_systemctl_user(args: &[&str]) -> Result<std::process::Output> {
     // any account secret in the environment.
     // SAFETY: getuid has no preconditions and does not dereference pointers.
     let uid = unsafe { libc::getuid() };
-    let mut command = std::process::Command::new("systemctl");
+    let mut command = openbitfun_services_core::process_manager::create_command("systemctl");
     command.arg("--user").args(args);
     if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
         command.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
@@ -108,6 +108,101 @@ fn run_systemctl_user(args: &[&str]) -> Result<std::process::Output> {
     command
         .output()
         .with_context(|| format!("run `systemctl --user {}`", args.join(" ")))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ServiceRestartOutcome {
+    NotInstalled,
+    Restarted {
+        service: String,
+    },
+    Failed {
+        service: String,
+        command: String,
+        error: String,
+    },
+}
+
+/// Restart an installed auto-start daemon service (systemd user unit on Linux,
+/// LaunchAgent on macOS) so a freshly installed binary takes effect.
+pub(crate) fn restart_installed_service() -> ServiceRestartOutcome {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Check both XDG_CONFIG_HOME (via systemd_unit_path) and ~/.config so
+        // an older install written before XDG_CONFIG_HOME changed is still found.
+        let installed = systemd_unit_path().is_ok_and(|path| path.is_file())
+            || dirs::home_dir().is_some_and(|home| {
+                home.join(".config/systemd/user")
+                    .join(SYSTEMD_UNIT_NAME)
+                    .is_file()
+            });
+        if !installed {
+            return ServiceRestartOutcome::NotInstalled;
+        }
+        let recovery = format!("systemctl --user restart {SYSTEMD_UNIT_NAME}");
+        match run_systemctl_user(&["try-restart", SYSTEMD_UNIT_NAME]) {
+            Ok(output) if output.status.success() => ServiceRestartOutcome::Restarted {
+                service: SYSTEMD_UNIT_NAME.to_string(),
+            },
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("exit status {}", output.status)
+                } else {
+                    stderr
+                };
+                ServiceRestartOutcome::Failed {
+                    service: SYSTEMD_UNIT_NAME.to_string(),
+                    command: recovery,
+                    error: detail,
+                }
+            }
+            Err(error) => ServiceRestartOutcome::Failed {
+                service: SYSTEMD_UNIT_NAME.to_string(),
+                command: recovery,
+                error: error.to_string(),
+            },
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if !launch_agent_path().is_ok_and(|path| path.is_file()) {
+            return ServiceRestartOutcome::NotInstalled;
+        }
+        // SAFETY: getuid has no preconditions and does not dereference pointers.
+        let uid = unsafe { libc::getuid() };
+        let target = format!("gui/{uid}/{LAUNCH_AGENT_LABEL}");
+        let recovery = format!("launchctl kickstart -k {target}");
+        match run_command("launchctl", &["kickstart", "-k", &target]) {
+            Ok(output) if output.status.success() => ServiceRestartOutcome::Restarted {
+                service: LAUNCH_AGENT_LABEL.to_string(),
+            },
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("exit status {}", output.status)
+                } else {
+                    stderr
+                };
+                ServiceRestartOutcome::Failed {
+                    service: LAUNCH_AGENT_LABEL.to_string(),
+                    command: recovery,
+                    error: detail,
+                }
+            }
+            Err(error) => ServiceRestartOutcome::Failed {
+                service: LAUNCH_AGENT_LABEL.to_string(),
+                command: recovery,
+                error: error.to_string(),
+            },
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        ServiceRestartOutcome::NotInstalled
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -124,8 +219,24 @@ fn ensure_success(program: &str, args: &[&str]) -> Result<()> {
     ))
 }
 
+/// Queue a restart from inside the service rather than waiting for it to stop
+/// the process that requested the restart.
+pub(super) fn queue_peer_update_restart() -> Result<()> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return ensure_systemctl_user_success(&["--no-block", "try-restart", SYSTEMD_UNIT_NAME]);
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let target = format!("gui/{uid}/{LAUNCH_AGENT_LABEL}");
+        return ensure_success("launchctl", &["kickstart", "-k", &target]);
+    }
+    #[cfg(not(unix))]
+    Err(anyhow!("No installed CLI daemon service on this platform"))
+}
+
 /// Whether the auto-start service unit file exists.
-fn service_unit_installed() -> bool {
+pub(super) fn service_unit_installed() -> bool {
     #[cfg(target_os = "macos")]
     {
         launch_agent_path().is_ok_and(|path| path.exists())
@@ -353,43 +464,6 @@ fn ensure_persisted_account_session() -> Result<()> {
         }
         Err(error) => Err(anyhow!("read account session: {error}")),
     }
-}
-
-/// Install without printing human-oriented output. The provisioning command
-/// needs stdout to remain a single JSON document for the SSH controller.
-pub(super) fn install_service_for_provisioning() -> Result<String> {
-    let executable = current_exe_path()?;
-    let message = install_platform_service(&executable)?;
-    if let Err(error) = ensure_platform_service_persistent() {
-        if let Err(recovery) = uninstall_platform_service() {
-            return Err(error.context(format!("Daemon provisioning rollback failed; service registration was retained: {recovery:#}")));
-        }
-        return Err(error);
-    }
-    Ok(message)
-}
-
-/// Best-effort rollback companion for account provisioning.
-pub(super) fn uninstall_service_for_provisioning() -> Result<String> {
-    uninstall_platform_service()
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn ensure_platform_service_persistent() -> Result<()> {
-    // SAFETY: getuid has no preconditions and does not dereference pointers.
-    let uid = unsafe { libc::getuid() }.to_string();
-    let output = run_command("loginctl", &["show-user", &uid, "-p", "Linger", "--value"])?;
-    if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "yes" {
-        return Ok(());
-    }
-    Err(anyhow!(
-        "the daemon started, but login linger could not be enabled; refusing to claim reboot persistence"
-    ))
-}
-
-#[cfg(any(target_os = "macos", not(unix)))]
-fn ensure_platform_service_persistent() -> Result<()> {
-    Ok(())
 }
 
 /// Stop and remove the auto-start service.

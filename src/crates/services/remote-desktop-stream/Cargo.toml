@@ -1,0 +1,35 @@
+[package]
+name = "openbitfun-rd-stream"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+description = "Local IPC types and the session-scoped Glass desktop media process"
+
+[features]
+default = []
+# Never link platform capture libraries into a host, controller, or headless CLI.
+media = [
+    "dep:anyhow", "dep:axum", "dep:flate2", "dep:futures-util", "dep:glass-media", "dep:image",
+    "dep:serde_json", "dep:subtle", "dep:tokio",
+]
+
+[dependencies]
+serde = { workspace = true }
+anyhow = { workspace = true, optional = true }
+axum = { workspace = true, optional = true, features = ["ws"] }
+flate2 = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true, features = ["sink"] }
+glass-media = { workspace = true, optional = true }
+image = { workspace = true, optional = true, features = ["jpeg", "png"] }
+serde_json = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[[bin]]
+name = "openbitfun-rd-stream"
+path = "src/main.rs"
+required-features = ["media"]
+
+[lints]
+workspace = true

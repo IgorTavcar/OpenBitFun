@@ -9,33 +9,34 @@ use crate::api::path_target::{
     DesktopPathTarget,
 };
 use crate::api::search_api::{
-    build_content_search_request, group_search_results, prepare_content_search_runner,
+    build_content_search_request, prepare_content_search_runner,
     remote_content_search_refusal_message, remote_content_search_target,
     search_file_contents_via_workspace_search, search_metadata_from_content_result,
     search_remote_contents, should_use_workspace_search, RemoteContentSearchQuery,
     SearchMetadataResponse,
 };
 use crate::api::workspace_activation::spawn_workspace_background_warmup;
+use crate::host::HostHandle;
+use crate::host::State;
 use crate::startup_trace::DesktopStartupTrace;
 use log::{debug, error, info, warn};
 use openbitfun_core::infrastructure::{
-    BatchedFileSearchProgressSink, FileSearchResult, FileSearchResultGroup, FileTreeNode,
-    SearchMatchType,
+    BatchedFileSearchProgressSink, FileSearchResultGroup, FileTreeNode,
 };
 use openbitfun_core::service::file_watch;
 use openbitfun_core::service::remote_ssh::get_remote_workspace_manager;
-use openbitfun_core::service::remote_ssh::{
-    search_remote_file_names, shell_quote_posix, RemoteFileNameSearch,
+use openbitfun_core::service::remote_ssh::{search_remote_file_names, RemoteFileNameSearch};
+use openbitfun_core::service::search::progress::{
+    count_search_result_groups, group_search_results, serialize_search_result_groups,
+    serialize_search_results,
 };
 use openbitfun_core::service::workspace::{ScanOptions, WorkspaceInfo, WorkspaceKind};
-use openbitfun_core_types::product_identity::hidden_data_directory;
+use openbitfun_services_integrations::remote_ssh::archives;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, State};
 
 struct WorkspaceStateSnapshot {
     current_workspace: Option<WorkspaceInfoDto>,
@@ -43,7 +44,6 @@ struct WorkspaceStateSnapshot {
     opened_workspaces: Vec<WorkspaceInfoDto>,
     assistant_workspaces: Vec<WorkspaceInfoDto>,
     primary_assistant_workspace_id: Option<String>,
-    legacy_remote_workspace: Option<crate::api::RemoteWorkspace>,
 }
 
 #[derive(Debug, Serialize)]
@@ -55,7 +55,6 @@ pub struct WorkspaceStartupStateSnapshotDto {
     pub opened_workspaces: Vec<WorkspaceInfoDto>,
     pub assistant_workspaces: Vec<WorkspaceInfoDto>,
     pub primary_assistant_workspace_id: Option<String>,
-    pub legacy_remote_workspace: Option<crate::api::RemoteWorkspace>,
 }
 
 fn remote_workspace_from_info(info: &WorkspaceInfo) -> Option<crate::api::RemoteWorkspace> {
@@ -141,55 +140,6 @@ fn unregister_search_registry(
     }
 }
 
-fn serialize_search_result(result: &FileSearchResult) -> serde_json::Value {
-    serde_json::json!({
-        "path": result.path,
-        "name": result.name,
-        "isDirectory": result.is_directory,
-        "matchType": match result.match_type {
-            SearchMatchType::FileName => "fileName",
-            SearchMatchType::Content => "content",
-        },
-        "lineNumber": result.line_number,
-        "matchedContent": result.matched_content,
-        "previewBefore": result.preview_before,
-        "previewInside": result.preview_inside,
-        "previewAfter": result.preview_after,
-    })
-}
-
-fn serialize_search_results(results: Vec<FileSearchResult>) -> Vec<serde_json::Value> {
-    results
-        .into_iter()
-        .map(|result| serialize_search_result(&result))
-        .collect::<Vec<_>>()
-}
-
-fn serialize_search_result_group(result: &FileSearchResultGroup) -> serde_json::Value {
-    serde_json::json!({
-        "path": result.path,
-        "name": result.name,
-        "isDirectory": result.is_directory,
-        "fileNameMatch": result.file_name_match.as_ref().map(serialize_search_result),
-        "contentMatches": result.content_matches.iter().map(serialize_search_result).collect::<Vec<_>>(),
-    })
-}
-
-fn serialize_search_result_groups(results: Vec<FileSearchResultGroup>) -> Vec<serde_json::Value> {
-    results
-        .iter()
-        .map(serialize_search_result_group)
-        .collect::<Vec<_>>()
-}
-
-fn count_search_result_groups(results: &[FileSearchResult]) -> usize {
-    let mut paths = std::collections::HashSet::new();
-    for result in results {
-        paths.insert(result.path.as_str());
-    }
-    paths.len()
-}
-
 const FILE_SEARCH_PROGRESS_EVENT: &str = "file-search://progress";
 const FILE_SEARCH_COMPLETE_EVENT: &str = "file-search://complete";
 const FILE_SEARCH_ERROR_EVENT: &str = "file-search://error";
@@ -261,7 +211,7 @@ fn ensure_search_id(search_id: Option<String>, prefix: &str) -> String {
 }
 
 fn emit_search_progress(
-    app_handle: &AppHandle,
+    app_handle: &HostHandle,
     search_id: &str,
     search_kind: SearchStreamKind,
     results: Vec<FileSearchResultGroup>,
@@ -288,7 +238,7 @@ fn emit_search_progress(
 }
 
 fn emit_search_complete(
-    app_handle: &AppHandle,
+    app_handle: &HostHandle,
     search_id: &str,
     search_kind: SearchStreamKind,
     limit: usize,
@@ -317,7 +267,7 @@ fn emit_search_complete(
 }
 
 fn emit_search_error(
-    app_handle: &AppHandle,
+    app_handle: &HostHandle,
     search_id: &str,
     search_kind: SearchStreamKind,
     error_message: &str,
@@ -406,7 +356,54 @@ pub struct OpenRemoteWorkspaceRequest {
 }
 
 #[derive(Debug, Deserialize, Default)]
-pub struct CreateAssistantWorkspaceRequest {}
+#[serde(rename_all = "camelCase")]
+pub struct CreateAssistantWorkspaceRequest {
+    /// The new assistant's name, written into its `IDENTITY.md` by the backend.
+    /// Omitted (older clients), the seeded default name stays.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetAssistantIdentityRequest {
+    pub workspace_id: String,
+    #[serde(flatten)]
+    pub patch: openbitfun_core::service::workspace::identity_document::IdentityFieldPatch,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetAssistantIdentityResponse {
+    pub workspace: WorkspaceInfoDto,
+    /// `IDENTITY.md` as written, so an open persona editor stays in step.
+    pub content: String,
+}
+
+/// Writes identity fields and publishes `workspace-identity-changed` itself, so
+/// every client hears about the edit even though the file watcher's own refresh
+/// now finds nothing new.
+async fn write_assistant_identity(
+    state: &AppState,
+    app: &HostHandle,
+    workspace_id: &str,
+    patch: &openbitfun_core::service::workspace::identity_document::IdentityFieldPatch,
+) -> Result<String, String> {
+    let (content, changed) = state
+        .workspace_service
+        .set_assistant_identity(workspace_id, patch)
+        .await
+        .map_err(|error| format!("Failed to set assistant identity: {}", error))?;
+    if let Some(event) = changed {
+        if let Err(error) = app.emit("workspace-identity-changed", &event) {
+            warn!(
+                "Failed to emit workspace identity update: workspace_id={} error={}",
+                workspace_id, error
+            );
+        }
+    }
+    Ok(content)
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -485,12 +482,7 @@ pub struct ListAIModelsByConfigRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct TestImageGenerationServiceRequest {
-    /// Draft service, not necessarily saved yet.
-    pub service: openbitfun_core::service::config::types::ImageServiceConfig,
-    /// Optional subject override for the check prompt.
-    pub prompt: Option<String>,
-}
+pub struct ImageGenerationProvidersRequest {}
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateAppStatusRequest {
@@ -505,18 +497,44 @@ pub struct ReadFileContentRequest {
     #[serde(rename = "filePath")]
     pub file_path: String,
     pub encoding: Option<String>,
+    /// Opts into a decoded snapshot with the original bytes' identity.
+    #[serde(default, rename = "textEncoding")]
+    pub text_encoding: Option<openbitfun_services_core::file_text_encoding::TextFileEncoding>,
     #[serde(default, rename = "remoteConnectionId")]
+    pub remote_connection_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReadFileChunkRequest {
+    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
+    pub workspace_id: Option<String>,
+    #[serde(rename = "filePath", alias = "path")]
+    pub file_path: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default, rename = "expectedRevision", alias = "expected_revision")]
+    pub expected_revision: Option<String>,
+    #[serde(default, rename = "remoteConnectionId", alias = "remote_connection_id")]
     pub remote_connection_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportAgentCompanionPetPackageRequest {
+    #[serde(default)]
     pub path: String,
     #[serde(default)]
     pub expected_fingerprint: Option<String>,
     #[serde(default)]
     pub builtin_id: Option<String>,
+    /// A `.zip` pack the client read itself (a picker gives bytes, not a
+    /// path), base64. Additive: older clients send `path`.
+    #[serde(default)]
+    pub archive_base64: Option<String>,
+    #[serde(default)]
+    pub archive_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -534,12 +552,6 @@ pub struct ListAgentCompanionPetsRequest {
     pub include_external: bool,
     #[serde(default)]
     pub builtin_import_version: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoadAgentCompanionPetSpritesheetRequest {
-    pub spritesheet_path: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -771,16 +783,7 @@ pub struct RenameFileRequest {
     pub remote_connection_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExportLocalFileRequest {
-    #[serde(default)]
-    pub controller_local: bool,
-    #[serde(default)]
-    pub workspace_id: Option<String>,
-    pub source_path: String,
-    pub destination_path: String,
-}
+use openbitfun_core::service::filesystem::local_copy::ExportLocalFileRequest;
 
 #[derive(Debug, Deserialize)]
 pub struct DeleteFileRequest {
@@ -828,17 +831,16 @@ pub struct RevealInExplorerRequest {
 
 async fn clear_active_workspace_context(
     state: &State<'_, AppState>,
-    app: &AppHandle,
+    app: &HostHandle,
     startup_trace: Option<&DesktopStartupTrace>,
 ) {
-    #[cfg(not(target_os = "macos"))]
     let _ = app;
 
     let step_started = Instant::now();
     let previous_workspace_id = state.workspace_id.write().await.take();
     if let Some(trace) = startup_trace {
         trace.record_elapsed_step(
-            "tauri_command",
+            "backend_command",
             "initialize_global_state.clear_active_workspace_path",
             step_started,
         );
@@ -859,7 +861,7 @@ async fn clear_active_workspace_context(
         }
         if let Some(trace) = startup_trace {
             trace.record_elapsed_step(
-                "tauri_command",
+                "backend_command",
                 "initialize_global_state.release_previous_workspace_search",
                 step_started,
             );
@@ -871,7 +873,7 @@ async fn clear_active_workspace_context(
         pool.stop_all().await;
         if let Some(trace) = startup_trace {
             trace.record_elapsed_step(
-                "tauri_command",
+                "backend_command",
                 "initialize_global_state.stop_js_worker_pool",
                 step_started,
             );
@@ -882,51 +884,26 @@ async fn clear_active_workspace_context(
     state.agent_registry.clear_custom_subagents();
     if let Some(trace) = startup_trace {
         trace.record_elapsed_step(
-            "tauri_command",
+            "backend_command",
             "initialize_global_state.clear_custom_subagents",
             step_started,
         );
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let step_started = Instant::now();
-        let language = state
-            .config_service
-            .get_config::<String>(Some("app.language"))
-            .await
-            .unwrap_or_else(|_| "zh-CN".to_string());
-        let edit_mode = *state.macos_edit_menu_mode.read().await;
-        let _ = crate::macos_menubar::set_macos_menubar_with_mode(
-            app,
-            &language,
-            crate::macos_menubar::MenubarMode::Startup,
-            edit_mode,
-        );
-        if let Some(trace) = startup_trace {
-            trace.record_elapsed_step(
-                "tauri_command",
-                "initialize_global_state.set_macos_startup_menubar",
-                step_started,
-            );
-        }
     }
 }
 
 async fn apply_active_workspace_context(
     state: &State<'_, AppState>,
-    app: &AppHandle,
+    app: &HostHandle,
     workspace_info: &openbitfun_core::service::workspace::manager::WorkspaceInfo,
     startup_trace: Option<&DesktopStartupTrace>,
 ) {
-    #[cfg(not(target_os = "macos"))]
     let _ = app;
 
     let step_started = Instant::now();
     clear_active_workspace_context(state, app, startup_trace).await;
     if let Some(trace) = startup_trace {
         trace.record_elapsed_step(
-            "tauri_command",
+            "backend_command",
             "initialize_global_state.clear_active_workspace_context",
             step_started,
         );
@@ -936,7 +913,7 @@ async fn apply_active_workspace_context(
     *state.workspace_id.write().await = Some(workspace_info.id.clone());
     if let Some(trace) = startup_trace {
         trace.record_elapsed_step(
-            "tauri_command",
+            "backend_command",
             "initialize_global_state.set_active_workspace_path",
             step_started,
         );
@@ -946,34 +923,10 @@ async fn apply_active_workspace_context(
     spawn_workspace_background_warmup(state, workspace_info.clone());
     if let Some(trace) = startup_trace {
         trace.record_elapsed_step(
-            "tauri_command",
+            "backend_command",
             "initialize_global_state.spawn_workspace_background_warmup",
             step_started,
         );
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let step_started = Instant::now();
-        let language = state
-            .config_service
-            .get_config::<String>(Some("app.language"))
-            .await
-            .unwrap_or_else(|_| "zh-CN".to_string());
-        let edit_mode = *state.macos_edit_menu_mode.read().await;
-        let _ = crate::macos_menubar::set_macos_menubar_with_mode(
-            app,
-            &language,
-            crate::macos_menubar::MenubarMode::Workspace,
-            edit_mode,
-        );
-        if let Some(trace) = startup_trace {
-            trace.record_elapsed_step(
-                "tauri_command",
-                "initialize_global_state.set_macos_workspace_menubar",
-                step_started,
-            );
-        }
     }
 
     // Keep global SSH registry + active connection hint aligned with the **foreground** workspace
@@ -996,7 +949,7 @@ async fn apply_active_workspace_context(
     }
     if let Some(trace) = startup_trace {
         trace.record_elapsed_step(
-            "tauri_command",
+            "backend_command",
             "initialize_global_state.sync_remote_workspace_context",
             step_started,
         );
@@ -1005,14 +958,14 @@ async fn apply_active_workspace_context(
 
 async fn initialize_global_state_impl(
     state: &State<'_, AppState>,
-    app: &tauri::AppHandle,
+    app: &HostHandle,
     trace: &DesktopStartupTrace,
 ) {
     let total_started = Instant::now();
     let step_started = Instant::now();
     let current_workspace = state.workspace_service.get_current_workspace().await;
     trace.record_elapsed_step(
-        "tauri_command",
+        "backend_command",
         "initialize_global_state.get_current_workspace",
         step_started,
     );
@@ -1021,7 +974,7 @@ async fn initialize_global_state_impl(
         let step_started = Instant::now();
         apply_active_workspace_context(state, app, &workspace_info, Some(trace)).await;
         trace.record_elapsed_step(
-            "tauri_command",
+            "backend_command",
             "initialize_global_state.apply_active_workspace_context",
             step_started,
         );
@@ -1035,7 +988,7 @@ async fn initialize_global_state_impl(
         let step_started = Instant::now();
         clear_active_workspace_context(state, app, Some(trace)).await;
         trace.record_elapsed_step(
-            "tauri_command",
+            "backend_command",
             "initialize_global_state.clear_active_workspace_context",
             step_started,
         );
@@ -1043,38 +996,38 @@ async fn initialize_global_state_impl(
     }
 
     trace.record_elapsed_step(
-        "tauri_command",
+        "backend_command",
         "initialize_global_state.total",
         total_started,
     );
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_available_tools(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     Ok(state.get_tool_names())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_health_status(
     state: State<'_, AppState>,
 ) -> Result<crate::api::HealthStatus, String> {
     Ok(state.get_health_status().await)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_statistics(
     state: State<'_, AppState>,
 ) -> Result<crate::api::AppStatistics, String> {
     Ok(state.get_statistics().await)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn test_ai_connection(state: State<'_, AppState>) -> Result<bool, String> {
     let ai_client = state.ai_client.read().await;
     Ok(ai_client.is_some())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn initialize_ai(state: State<'_, AppState>) -> Result<String, String> {
     let config_service = &state.config_service;
     let global_config: openbitfun_core::service::config::GlobalConfig = config_service
@@ -1113,8 +1066,6 @@ async fn create_transient_ai_client_for_config(
     state: &State<'_, AppState>,
     model_config: openbitfun_core::service::config::types::AIModelConfig,
 ) -> Result<openbitfun_core::infrastructure::ai::AIClient, String> {
-    let auth = model_config.auth.clone();
-
     let global_config: openbitfun_core::service::config::GlobalConfig = state
         .config_service
         .get_config(None)
@@ -1125,135 +1076,74 @@ async fn create_transient_ai_client_for_config(
         Some(&model_config),
     );
 
-    let mut ai_config: openbitfun_core::util::types::AIConfig = model_config
+    let ai_config: openbitfun_core::util::types::AIConfig = model_config
         .clone()
         .try_into()
         .map_err(|e| format!("Failed to convert configuration: {}", e))?;
-    let skip_ssl_verify = ai_config.skip_ssl_verify;
 
     let proxy_config = if global_config.ai.proxy.enabled {
         Some(global_config.ai.proxy.clone())
     } else {
         None
     };
-    let subscription_options =
-        openbitfun_core::infrastructure::subscription_auth::SubscriptionHttpOptions::new(
-            proxy_config.clone(),
-            skip_ssl_verify,
-        );
-
-    openbitfun_core::infrastructure::ai::client_factory::apply_subscription_auth_with_options(
-        &auth,
-        &mut ai_config,
-        &subscription_options,
-    )
-    .await
-    .map_err(|e| format!("Failed to resolve subscription auth: {}", e))?;
-
-    let client =
-        openbitfun_core::infrastructure::ai::client_factory::apply_subscription_request_profile(
-            &auth,
-            openbitfun_core::infrastructure::ai::AIClient::new_with_runtime_options(
-                ai_config,
-                proxy_config,
-                stream_options,
-            ),
-        );
+    let client = openbitfun_core::infrastructure::ai::AIClient::new_with_runtime_options(
+        ai_config,
+        proxy_config,
+        stream_options,
+    );
     Ok(
         openbitfun_core::infrastructure::ai::client_factory::apply_model_default_reasoning(
             client,
             &model_config,
+            &global_config.ai.proxy,
         )
         .await,
     )
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn test_ai_config_connection(
     state: State<'_, AppState>,
     request: TestAIConfigConnectionRequest,
 ) -> Result<openbitfun_core::util::types::ConnectionTestResult, String> {
-    let model_name = request.config.name.clone();
-    if let Some(result) = openbitfun_core::agentic::execution::round_model_routing::configuration::test_configured_router_connection(&request.config)
+    let model_id = request.config.id.clone();
+    state
+        .config_service
+        .run_model_connection_test(&model_id, probe_model_connection(&state, request.config))
+        .await
+}
+
+async fn probe_model_connection(
+    state: &State<'_, AppState>,
+    config: openbitfun_core::service::config::types::AIModelConfig,
+) -> Result<openbitfun_core::util::types::ConnectionTestResult, String> {
+    let model_name = config.model_name.clone();
+    if let Some(result) = openbitfun_core::agentic::execution::round_model_routing::configuration::test_configured_router_connection(&config)
         .await.map_err(|error| error.to_string())?
     {
         info!("Router model connection test completed: model={}, success={}, response_time={}ms",
             model_name, result.success, result.response_time_ms);
         return Ok(result);
     }
-    let supports_image_input = request.config.capabilities.iter().any(|cap| {
+    let supports_image_input = config.capabilities.iter().any(|cap| {
         matches!(
             cap,
             openbitfun_core::service::config::types::ModelCapability::ImageUnderstanding
         )
     }) || matches!(
-        request.config.category,
+        config.category,
         openbitfun_core::service::config::types::ModelCategory::Multimodal
     );
 
-    let ai_client = create_transient_ai_client_for_config(&state, request.config)
+    let ai_client = create_transient_ai_client_for_config(state, config)
         .await
         .map_err(|e| {
             error!("Failed to create AI client during test: {}", e);
             e
         })?;
 
-    match ai_client.test_connection().await {
+    match ai_client.test_model_connection(supports_image_input).await {
         Ok(result) => {
-            if !result.success {
-                info!(
-                    "AI config connection test completed: model={}, success={}, response_time={}ms",
-                    model_name, result.success, result.response_time_ms
-                );
-                return Ok(result);
-            }
-
-            if supports_image_input {
-                match ai_client.test_image_input_connection().await {
-                    Ok(image_result) => {
-                        let response_time_ms =
-                            result.response_time_ms + image_result.response_time_ms;
-
-                        if !image_result.success {
-                            let merged = openbitfun_core::util::types::ConnectionTestResult {
-                                success: false,
-                                response_time_ms,
-                                model_response: image_result
-                                    .model_response
-                                    .or(result.model_response),
-                                message_code: image_result.message_code,
-                                error_details: image_result.error_details,
-                            };
-                            info!(
-                                "AI config connection test completed: model={}, success={}, response_time={}ms",
-                                model_name, merged.success, merged.response_time_ms
-                            );
-                            return Ok(merged);
-                        }
-
-                        let merged = openbitfun_core::util::types::ConnectionTestResult {
-                            success: true,
-                            response_time_ms,
-                            model_response: image_result.model_response.or(result.model_response),
-                            message_code: result.message_code,
-                            error_details: result.error_details,
-                        };
-                        info!(
-                            "AI config connection test completed: model={}, success={}, response_time={}ms",
-                            model_name, merged.success, merged.response_time_ms
-                        );
-                        return Ok(merged);
-                    }
-                    Err(e) => {
-                        error!(
-                            "AI config multimodal image input test failed unexpectedly: model={}, error={}",
-                            model_name, e
-                        );
-                        return Err(format!("Connection test failed: {}", e));
-                    }
-                }
-            }
-
             info!(
                 "AI config connection test completed: model={}, success={}, response_time={}ms",
                 model_name, result.success, result.response_time_ms
@@ -1270,36 +1160,23 @@ pub async fn test_ai_config_connection(
     }
 }
 
-/// Runs one real generation against an image service draft so the settings page
-/// can confirm the dialect, credentials and endpoint actually work together.
-#[tauri::command]
-pub async fn test_image_generation_service(
-    request: TestImageGenerationServiceRequest,
-) -> Result<openbitfun_core::agentic::image_generation::ImageServiceTestOutcome, String> {
-    const DEFAULT_PROMPT: &str =
-        "A cute minimalist mascot icon with a rounded-rectangle body, two small friendly oval eyes, and a short top antenna ending in a round joystick knob. Use a playful, harmonious color palette selected randomly for each generation, with no fixed colors. Centered composition, clean uncluttered background, polished product illustration.";
-
-    let prompt = request
-        .prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|prompt| !prompt.is_empty())
-        .unwrap_or(DEFAULT_PROMPT);
-    let dialect = request.service.dialect;
-    let service_id = request.service.id.clone();
-
-    let outcome =
-        openbitfun_core::agentic::image_generation::test_service(&request.service, prompt).await;
-
-    info!(
-        "Image generation service test completed: service={}, dialect={:?}, success={}, elapsed={}ms",
-        service_id, dialect, outcome.success, outcome.elapsed_ms
-    );
-
-    Ok(outcome)
+// @backend-command
+pub async fn get_image_generation_providers(
+    request: ImageGenerationProvidersRequest,
+) -> Result<Vec<&'static openbitfun_core::agentic::image_generation::ImageProviderPreset>, String> {
+    let ImageGenerationProvidersRequest {} = request;
+    Ok(openbitfun_core::agentic::image_generation::image_provider_presets())
 }
 
-#[tauri::command]
+/// Runs one real generation against an unsaved or saved service draft.
+// @backend-command
+pub async fn test_image_generation_service(
+    request: openbitfun_core::agentic::image_generation::TestImageGenerationServiceRequest,
+) -> Result<openbitfun_core::agentic::image_generation::ImageServiceTestOutcome, String> {
+    Ok(openbitfun_core::agentic::image_generation::test_service_request(request).await)
+}
+
+// @backend-command
 pub async fn list_ai_models_by_config(
     state: State<'_, AppState>,
     request: ListAIModelsByConfigRequest,
@@ -1316,7 +1193,7 @@ pub async fn list_ai_models_by_config(
     })
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn refresh_model_client(
     state: State<'_, AppState>,
     model_id: String,
@@ -1326,7 +1203,7 @@ pub async fn refresh_model_client(
     Ok(format!("Model '{}' has been refreshed", model_id))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_app_state(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let health = state.get_health_status().await;
     let stats = state.get_statistics().await;
@@ -1345,7 +1222,7 @@ pub async fn get_app_state(state: State<'_, AppState>) -> Result<serde_json::Val
     Ok(app_state)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn update_app_status(
     _state: State<'_, AppState>,
     _request: UpdateAppStatusRequest,
@@ -1353,10 +1230,10 @@ pub async fn update_app_status(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn open_workspace(
     state: State<'_, AppState>,
-    app: tauri::AppHandle,
+    app: HostHandle,
     request: OpenWorkspaceRequest,
 ) -> Result<WorkspaceInfoDto, String> {
     let result = if let Some(id) = request.workspace_id.as_deref() {
@@ -1392,6 +1269,8 @@ pub async fn open_workspace(
                 );
             }
 
+            crate::fleet::refresh_local_now().await;
+
             info!(
                 "Workspace opened: name={}, path={}",
                 workspace_info.name,
@@ -1406,10 +1285,10 @@ pub async fn open_workspace(
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn open_remote_workspace(
     state: State<'_, AppState>,
-    app: tauri::AppHandle,
+    app: HostHandle,
     request: OpenRemoteWorkspaceRequest,
 ) -> Result<WorkspaceInfoDto, String> {
     use openbitfun_core::service::remote_ssh::normalize_remote_workspace_path;
@@ -1523,13 +1402,20 @@ pub async fn open_remote_workspace(
         .await
     {
         Ok(mut workspace_info) => {
+            let connection_name = if !saved.name.trim().is_empty() {
+                saved.name.trim().to_string()
+            } else if !request.connection_name.trim().is_empty() {
+                request.connection_name.trim().to_string()
+            } else {
+                ssh_host.clone()
+            };
             workspace_info.metadata.insert(
                 "connectionId".to_string(),
                 serde_json::Value::String(request.connection_id.clone()),
             );
             workspace_info.metadata.insert(
                 "connectionName".to_string(),
-                serde_json::Value::String(request.connection_name.clone()),
+                serde_json::Value::String(connection_name.clone()),
             );
             workspace_info.metadata.insert(
                 "sshHost".to_string(),
@@ -1554,7 +1440,7 @@ pub async fn open_remote_workspace(
             // resolution (`get_effective_session_path`) and related setup see this connection.
             let remote_workspace = crate::api::RemoteWorkspace {
                 connection_id: request.connection_id.clone(),
-                connection_name: request.connection_name.clone(),
+                connection_name,
                 remote_path: remote_path.clone(),
                 ssh_host: ssh_host.clone(),
             };
@@ -1563,6 +1449,7 @@ pub async fn open_remote_workspace(
             }
 
             apply_active_workspace_context(&state, &app, &workspace_info, None).await;
+            crate::fleet::refresh_local_now().await;
 
             info!(
                 "Remote workspace opened: name={}, remote_path={}, connection_id={}",
@@ -1584,18 +1471,38 @@ pub async fn open_remote_workspace(
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn create_assistant_workspace(
     state: State<'_, AppState>,
-    app: tauri::AppHandle,
-    _request: CreateAssistantWorkspaceRequest,
+    app: HostHandle,
+    request: CreateAssistantWorkspaceRequest,
 ) -> Result<WorkspaceInfoDto, String> {
     match state
         .workspace_service
         .create_assistant_workspace(None)
         .await
     {
-        Ok(workspace_info) => {
+        Ok(mut workspace_info) => {
+            let name = request
+                .name
+                .as_deref()
+                .map(|name| name.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|name| !name.is_empty());
+            if let Some(name) = name {
+                let patch =
+                    openbitfun_core::service::workspace::identity_document::IdentityFieldPatch {
+                        name: Some(name),
+                        ..Default::default()
+                    };
+                write_assistant_identity(&state, &app, &workspace_info.id, &patch).await?;
+                if let Some(updated) = state
+                    .workspace_service
+                    .get_workspace(&workspace_info.id)
+                    .await
+                {
+                    workspace_info = updated;
+                }
+            }
             apply_active_workspace_context(&state, &app, &workspace_info, None).await;
 
             if let Err(e) = state
@@ -1608,6 +1515,8 @@ pub async fn create_assistant_workspace(
                     e
                 );
             }
+
+            crate::fleet::refresh_local_now().await;
 
             info!(
                 "Assistant workspace created: workspace_id={}, path={}",
@@ -1623,7 +1532,32 @@ pub async fn create_assistant_workspace(
     }
 }
 
-#[tauri::command]
+/// Sets an assistant's identity fields (name, creature, vibe, avatar, emoji)
+/// in its `IDENTITY.md`; only the given fields change.
+// @backend-command
+pub async fn set_assistant_identity(
+    state: State<'_, AppState>,
+    app: HostHandle,
+    request: SetAssistantIdentityRequest,
+) -> Result<SetAssistantIdentityResponse, String> {
+    let workspace_id = request.workspace_id.trim();
+    if workspace_id.is_empty() {
+        return Err("workspace_id is required".to_string());
+    }
+    let content = write_assistant_identity(&state, &app, workspace_id, &request.patch).await?;
+    crate::fleet::refresh_local_now().await;
+    let workspace = state
+        .workspace_service
+        .get_workspace(workspace_id)
+        .await
+        .ok_or_else(|| format!("Workspace not found: {}", workspace_id))?;
+    Ok(SetAssistantIdentityResponse {
+        workspace: WorkspaceInfoDto::from_workspace_info(&workspace),
+        content,
+    })
+}
+
+// @backend-command
 pub async fn get_primary_assistant_workspace(
     state: State<'_, AppState>,
     _request: GetPrimaryAssistantWorkspaceRequest,
@@ -1635,7 +1569,7 @@ pub async fn get_primary_assistant_workspace(
         .map(|workspace| WorkspaceInfoDto::from_workspace_info(&workspace)))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn set_primary_assistant_workspace(
     state: State<'_, AppState>,
     request: SetPrimaryAssistantWorkspaceRequest,
@@ -1650,6 +1584,7 @@ pub async fn set_primary_assistant_workspace(
         "Primary assistant workspace changed: workspace_id={}, assistant_id={:?}",
         workspace.id, workspace.assistant_id
     );
+    crate::fleet::refresh_local_now().await;
 
     Ok(WorkspaceInfoDto::from_workspace_info(&workspace))
 }
@@ -1686,10 +1621,10 @@ fn assistant_workspace_directory_plan(
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn delete_assistant_workspace(
     state: State<'_, AppState>,
-    app: tauri::AppHandle,
+    app: HostHandle,
     request: DeleteAssistantWorkspaceRequest,
 ) -> Result<(), String> {
     let workspace_info = state
@@ -1779,6 +1714,8 @@ pub async fn delete_assistant_workspace(
             e
         );
     }
+
+    crate::fleet::refresh_local_now().await;
 
     info!(
         "Assistant workspace deleted: workspace_id={}, assistant_id={:?}, path={}",
@@ -1908,10 +1845,10 @@ mod assistant_workspace_delete_tests {
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn reset_assistant_workspace(
     state: State<'_, AppState>,
-    app: tauri::AppHandle,
+    app: HostHandle,
     request: ResetAssistantWorkspaceRequest,
 ) -> Result<WorkspaceInfoDto, String> {
     let workspace_info = state
@@ -1966,13 +1903,14 @@ pub async fn reset_assistant_workspace(
         workspace_info.root_path.display()
     );
 
+    crate::fleet::refresh_local_now().await;
     Ok(WorkspaceInfoDto::from_workspace_info(&updated_workspace))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn close_workspace(
     state: State<'_, AppState>,
-    app: tauri::AppHandle,
+    app: HostHandle,
     request: CloseWorkspaceRequest,
 ) -> Result<(), String> {
     let closing = state
@@ -2002,6 +1940,8 @@ pub async fn close_workspace(
                 clear_active_workspace_context(&state, &app, None).await;
             }
 
+            crate::fleet::refresh_local_now().await;
+
             info!("Workspace closed: workspace_id={}", request.workspace_id);
             Ok(())
         }
@@ -2012,10 +1952,10 @@ pub async fn close_workspace(
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn set_active_workspace(
     state: State<'_, AppState>,
-    app: tauri::AppHandle,
+    app: HostHandle,
     request: SetActiveWorkspaceRequest,
 ) -> Result<WorkspaceInfoDto, String> {
     match state
@@ -2031,6 +1971,7 @@ pub async fn set_active_workspace(
                 .ok_or_else(|| "Active workspace not found after switching".to_string())?;
 
             apply_active_workspace_context(&state, &app, &workspace_info, None).await;
+            crate::fleet::refresh_local_now().await;
 
             info!(
                 "Active workspace changed: workspace_id={}, path={}",
@@ -2047,7 +1988,7 @@ pub async fn set_active_workspace(
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn reorder_opened_workspaces(
     state: State<'_, AppState>,
     request: ReorderOpenedWorkspacesRequest,
@@ -2058,6 +1999,7 @@ pub async fn reorder_opened_workspaces(
         .await
     {
         Ok(_) => {
+            crate::fleet::refresh_local_now().await;
             info!(
                 "Opened workspaces reordered: count={}",
                 request.workspace_ids.len()
@@ -2071,10 +2013,10 @@ pub async fn reorder_opened_workspaces(
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn update_workspace_info(
     state: State<'_, AppState>,
-    app: tauri::AppHandle,
+    app: HostHandle,
     request: UpdateWorkspaceInfoRequest,
 ) -> Result<WorkspaceInfoDto, String> {
     let updates = openbitfun_core::service::workspace::WorkspaceInfoUpdates {
@@ -2101,6 +2043,8 @@ pub async fn update_workspace_info(
                 apply_active_workspace_context(&state, &app, &workspace_info, None).await;
             }
 
+            crate::fleet::refresh_local_now().await;
+
             info!(
                 "Workspace info updated: workspace_id={}, path={}",
                 workspace_info.id,
@@ -2116,7 +2060,7 @@ pub async fn update_workspace_info(
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_current_workspace(
     state: State<'_, AppState>,
     startup_trace: State<'_, DesktopStartupTrace>,
@@ -2127,11 +2071,11 @@ pub async fn get_current_workspace(
         .get_current_workspace()
         .await
         .map(|info| WorkspaceInfoDto::from_workspace_info(&info)));
-    startup_trace.record_tauri_command_elapsed("get_current_workspace", None, trace_started);
+    startup_trace.record_command_elapsed("get_current_workspace", None, trace_started);
     result
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_recent_workspaces(
     state: State<'_, AppState>,
     startup_trace: State<'_, DesktopStartupTrace>,
@@ -2144,7 +2088,7 @@ pub async fn get_recent_workspaces(
         .into_iter()
         .map(|info| WorkspaceInfoDto::from_workspace_info(&info))
         .collect());
-    startup_trace.record_tauri_command_elapsed("get_recent_workspaces", None, trace_started);
+    startup_trace.record_command_elapsed("get_recent_workspaces", None, trace_started);
     result
 }
 
@@ -2170,7 +2114,6 @@ async fn collect_workspace_state_snapshot(state: &State<'_, AppState>) -> Worksp
         .get_primary_assistant_workspace()
         .await
         .map(|workspace| workspace.id);
-    let legacy_remote_workspace = state.get_remote_workspace_async().await;
 
     WorkspaceStateSnapshot {
         current_workspace,
@@ -2183,11 +2126,10 @@ async fn collect_workspace_state_snapshot(state: &State<'_, AppState>) -> Worksp
             .map(WorkspaceInfoDto::from_workspace_info)
             .collect(),
         primary_assistant_workspace_id,
-        legacy_remote_workspace,
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn remove_recent_workspace(
     state: State<'_, AppState>,
     request: RemoveRecentWorkspaceRequest,
@@ -2196,13 +2138,15 @@ pub async fn remove_recent_workspace(
         .workspace_service
         .remove_workspace_from_recent(&request.workspace_id)
         .await
-        .map_err(|e| format!("Failed to remove workspace from recent: {}", e))
+        .map_err(|e| format!("Failed to remove workspace from recent: {}", e))?;
+    crate::fleet::refresh_local_now().await;
+    Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn cleanup_invalid_workspaces(
     state: State<'_, AppState>,
-    app: tauri::AppHandle,
+    app: HostHandle,
     startup_trace: State<'_, DesktopStartupTrace>,
 ) -> Result<usize, String> {
     let trace_started = Instant::now();
@@ -2217,17 +2161,17 @@ pub async fn cleanup_invalid_workspaces(
     .await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn initialize_workspace_startup_state(
     state: State<'_, AppState>,
-    app: tauri::AppHandle,
+    app: HostHandle,
     startup_trace: State<'_, DesktopStartupTrace>,
 ) -> Result<WorkspaceStartupStateSnapshotDto, String> {
     let command_started = Instant::now();
     let result =
         initialize_workspace_startup_state_impl(&state, &app, &startup_trace, command_started)
             .await;
-    startup_trace.record_tauri_command_elapsed(
+    startup_trace.record_command_elapsed(
         "initialize_workspace_startup_state",
         None,
         command_started,
@@ -2237,7 +2181,7 @@ pub async fn initialize_workspace_startup_state(
 
 pub async fn prepare_workspace_startup_bootstrap_snapshot(
     state: &State<'_, AppState>,
-    app: &tauri::AppHandle,
+    app: &HostHandle,
     startup_trace: &State<'_, DesktopStartupTrace>,
 ) -> Option<WorkspaceStartupStateSnapshotDto> {
     let started = Instant::now();
@@ -2262,7 +2206,7 @@ pub async fn prepare_workspace_startup_bootstrap_snapshot(
 
 async fn initialize_workspace_startup_state_impl(
     state: &State<'_, AppState>,
-    app: &tauri::AppHandle,
+    app: &HostHandle,
     startup_trace: &State<'_, DesktopStartupTrace>,
     command_started: Instant,
 ) -> Result<WorkspaceStartupStateSnapshotDto, String> {
@@ -2289,7 +2233,7 @@ async fn initialize_workspace_startup_state_impl(
     let snapshot_started = Instant::now();
     let snapshot = collect_workspace_state_snapshot(state).await;
     startup_trace.record_elapsed_step(
-        "tauri_command",
+        "backend_command",
         "initialize_workspace_startup_state.collect_workspace_state_snapshot",
         snapshot_started,
     );
@@ -2301,13 +2245,12 @@ async fn initialize_workspace_startup_state_impl(
         opened_workspaces: snapshot.opened_workspaces,
         assistant_workspaces: snapshot.assistant_workspaces,
         primary_assistant_workspace_id: snapshot.primary_assistant_workspace_id,
-        legacy_remote_workspace: snapshot.legacy_remote_workspace,
     })
 }
 
 async fn cleanup_invalid_workspaces_impl(
     state: &State<'_, AppState>,
-    app: &tauri::AppHandle,
+    app: &HostHandle,
     startup_trace: &State<'_, DesktopStartupTrace>,
     trace_step_prefix: &str,
     command_name: Option<&str>,
@@ -2317,7 +2260,7 @@ async fn cleanup_invalid_workspaces_impl(
     match state.workspace_service.cleanup_invalid_workspaces().await {
         Ok(local_removed_count) => {
             startup_trace.record_elapsed_step(
-                "tauri_command",
+                "backend_command",
                 format!("{trace_step_prefix}.local_workspace_cleanup"),
                 cleanup_started,
             );
@@ -2332,7 +2275,7 @@ async fn cleanup_invalid_workspaces_impl(
                 clear_active_workspace_context(state, app, None).await;
             }
             startup_trace.record_elapsed_step(
-                "tauri_command",
+                "backend_command",
                 format!("{trace_step_prefix}.apply_active_workspace_context"),
                 apply_context_started,
             );
@@ -2349,7 +2292,7 @@ async fn cleanup_invalid_workspaces_impl(
                 );
             }
             startup_trace.record_elapsed_step(
-                "tauri_command",
+                "backend_command",
                 format!("{trace_step_prefix}.sync_identity_watchers"),
                 sync_watchers_started,
             );
@@ -2358,22 +2301,25 @@ async fn cleanup_invalid_workspaces_impl(
                 "Invalid workspaces cleaned up: removed_count={}",
                 removed_count
             );
+            if removed_count > 0 {
+                crate::fleet::refresh_local_now().await;
+            }
             if let Some(command_name) = command_name {
-                startup_trace.record_tauri_command_elapsed(command_name, None, command_started);
+                startup_trace.record_command_elapsed(command_name, None, command_started);
             }
             Ok(removed_count)
         }
         Err(e) => {
             error!("Failed to cleanup invalid workspaces: {}", e);
             if let Some(command_name) = command_name {
-                startup_trace.record_tauri_command_elapsed(command_name, None, command_started);
+                startup_trace.record_command_elapsed(command_name, None, command_started);
             }
             Err(format!("Failed to cleanup invalid workspaces: {}", e))
         }
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_assistant_workspaces(
     state: State<'_, AppState>,
 ) -> Result<Vec<WorkspaceInfoDto>, String> {
@@ -2386,7 +2332,7 @@ pub async fn get_assistant_workspaces(
         .collect())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_opened_workspaces(
     state: State<'_, AppState>,
     startup_trace: State<'_, DesktopStartupTrace>,
@@ -2399,11 +2345,11 @@ pub async fn get_opened_workspaces(
         .into_iter()
         .map(|info| WorkspaceInfoDto::from_workspace_info(&info))
         .collect());
-    startup_trace.record_tauri_command_elapsed("get_opened_workspaces", None, trace_started);
+    startup_trace.record_command_elapsed("get_opened_workspaces", None, trace_started);
     result
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn scan_workspace_info(
     state: State<'_, AppState>,
     request: ScanWorkspaceInfoRequest,
@@ -2530,8 +2476,15 @@ async fn get_file_tree_response(
     let preferred = connection.as_deref();
     ensure_directory_request_path(&request.path, preferred).await?;
     let filesystem_service = &state.filesystem_service;
+    let max_depth = Some(request.max_depth.unwrap_or(3).min(12) as u32);
+    const DEFAULT_FILE_TREE_MAX_NODES: usize = 10_000;
     match filesystem_service
-        .build_file_tree_on_connection(&request.path, preferred)
+        .build_file_tree_with_limits_on_connection(
+            &request.path,
+            preferred,
+            max_depth,
+            Some(DEFAULT_FILE_TREE_MAX_NODES),
+        )
         .await
     {
         Ok(nodes) => {
@@ -2639,7 +2592,7 @@ async fn get_directory_children_paginated_response(
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_file_tree(
     state: State<'_, AppState>,
     request: GetFileTreeRequest,
@@ -2647,7 +2600,7 @@ pub async fn get_file_tree(
     get_file_tree_response(&state, &request).await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn explorer_get_file_tree(
     state: State<'_, AppState>,
     request: ExplorerGetFileTreeRequest,
@@ -2655,7 +2608,7 @@ pub async fn explorer_get_file_tree(
     get_file_tree_response(&state, &request).await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_directory_children(
     state: State<'_, AppState>,
     request: GetDirectoryChildrenRequest,
@@ -2663,7 +2616,7 @@ pub async fn get_directory_children(
     get_directory_children_response(&state, &request).await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn explorer_get_children(
     state: State<'_, AppState>,
     request: ExplorerGetChildrenRequest,
@@ -2671,7 +2624,7 @@ pub async fn explorer_get_children(
     get_directory_children_response(&state, &request).await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_directory_children_paginated(
     state: State<'_, AppState>,
     request: GetDirectoryChildrenPaginatedRequest,
@@ -2679,7 +2632,7 @@ pub async fn get_directory_children_paginated(
     get_directory_children_paginated_response(&state, &request).await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn explorer_get_children_paginated(
     state: State<'_, AppState>,
     request: ExplorerGetChildrenPaginatedRequest,
@@ -2687,15 +2640,36 @@ pub async fn explorer_get_children_paginated(
     get_directory_children_paginated_response(&state, &request).await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn read_file_content(
     state: State<'_, AppState>,
     request: ReadFileContentRequest,
-) -> Result<String, String> {
+) -> Result<super::path_target::ReadFileContent, String> {
     read_text_file(
         &state,
         &request.file_path,
         request.encoding.as_deref(),
+        request.text_encoding,
+        request.remote_connection_id.as_deref(),
+        request.workspace_id.as_deref(),
+    )
+    .await
+}
+
+// @backend-command
+pub async fn read_file_chunk(
+    state: State<'_, AppState>,
+    request: ReadFileChunkRequest,
+) -> Result<openbitfun_core::service::filesystem::path_operations::ReadFileChunkResult, String> {
+    let limit = request.limit.unwrap_or(
+        openbitfun_core::service::filesystem::path_operations::MAX_READ_FILE_CHUNK_BYTES,
+    );
+    super::path_target::read_file_chunk_target(
+        &state,
+        &request.file_path,
+        request.offset,
+        limit,
+        request.expected_revision.as_deref(),
         request.remote_connection_id.as_deref(),
         request.workspace_id.as_deref(),
     )
@@ -2788,48 +2762,6 @@ mod pet_package_tests {
     }
 
     #[test]
-    fn pet_spritesheet_read_is_confined_to_the_companion_directory() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("agent-companions");
-        let pet_dir = root.join("pet-abc");
-        std::fs::create_dir_all(&pet_dir).unwrap();
-        let spritesheet = pet_dir.join("spritesheet.webp");
-        std::fs::write(&spritesheet, [1u8, 2, 3]).unwrap();
-
-        assert_eq!(
-            read_agent_companion_pet_spritesheet(&root, &spritesheet).unwrap(),
-            vec![1, 2, 3]
-        );
-
-        let outside = temp.path().join("credentials.txt");
-        std::fs::write(&outside, b"secret").unwrap();
-        let error = read_agent_companion_pet_spritesheet(&root, &outside).unwrap_err();
-        assert!(
-            error.contains("outside the companion pet directory"),
-            "{error}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn pet_spritesheet_read_rejects_a_symlinked_escape() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("agent-companions");
-        let pet_dir = root.join("pet-abc");
-        std::fs::create_dir_all(&pet_dir).unwrap();
-        let outside = temp.path().join("credentials.txt");
-        std::fs::write(&outside, b"secret").unwrap();
-        let link = pet_dir.join("spritesheet.webp");
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
-
-        let error = read_agent_companion_pet_spritesheet(&root, &link).unwrap_err();
-        assert!(
-            error.contains("outside the companion pet directory"),
-            "{error}"
-        );
-    }
-
-    #[test]
     #[ignore = "Imports installed Codex pets into an isolated temporary directory"]
     fn installed_builtin_pets_can_be_previewed_and_imported() {
         let temp = tempfile::tempdir().unwrap();
@@ -2897,7 +2829,7 @@ mod pet_package_tests {
     }
 }
 
-fn companion_user_packages_dir(state: &AppState) -> PathBuf {
+pub(crate) fn companion_user_packages_dir(state: &AppState) -> PathBuf {
     state
         .workspace_service
         .path_manager()
@@ -2905,7 +2837,7 @@ fn companion_user_packages_dir(state: &AppState) -> PathBuf {
         .join("agent-companions")
 }
 
-fn pet_package_dto_from_dir(
+pub(crate) fn pet_package_dto_from_dir(
     dir: &Path,
     source: &str,
 ) -> Result<AgentCompanionPetPackageDto, String> {
@@ -2983,7 +2915,7 @@ fn scan_pet_package_dirs(root: &Path, source: &str) -> Vec<AgentCompanionPetPack
     pets
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn list_agent_companion_pets(
     state: State<'_, AppState>,
     request: Option<ListAgentCompanionPetsRequest>,
@@ -2992,6 +2924,8 @@ pub async fn list_agent_companion_pets(
         .as_ref()
         .is_some_and(|r| r.builtin_import_version == Some(1));
     let mut response = list_agent_companion_pets_impl(&state).await?;
+    // Built-in sprite sets first (wave 22, P3): they ship with the backend.
+    response.pets = crate::api::companion_pet_api::with_builtin_pets(&state, response.pets);
     if request.is_some_and(|r| r.include_external) {
         let source_root = openbitfun_core::external_sources::external_pet_source_root("codex")
             .ok_or("Pet source is unavailable")?;
@@ -3045,78 +2979,7 @@ pub(crate) async fn list_agent_companion_pets_impl(
     })
 }
 
-/// Upper bound for a single pet spritesheet. A spritesheet is a small sprite
-/// atlas, so a larger file is not a pet package asset and must not be buffered
-/// through the IPC channel.
-const MAX_AGENT_COMPANION_SPRITESHEET_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Reads a user pet spritesheet through the host.
-///
-/// The webview used to read this file with the filesystem plugin, whose scope
-/// requires a literal leading dot on unix. Every XDG directory starts with a
-/// dot, so a Linux install could never resolve a spritesheet that lives under
-/// the app data directory; the read always failed with `forbidden path`
-/// (#3370). The host performs the read instead and keeps it confined to the
-/// managed companion directory, which is the only place a user pet package can
-/// be imported to.
-#[tauri::command]
-pub async fn load_agent_companion_pet_spritesheet(
-    state: State<'_, AppState>,
-    request: LoadAgentCompanionPetSpritesheetRequest,
-) -> Result<tauri::ipc::Response, String> {
-    let packages_root = companion_user_packages_dir(&state);
-    let spritesheet_path = request.spritesheet_path;
-    let bytes = tokio::task::spawn_blocking(move || {
-        read_agent_companion_pet_spritesheet(&packages_root, Path::new(&spritesheet_path))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    Ok(tauri::ipc::Response::new(bytes))
-}
-
-fn read_agent_companion_pet_spritesheet(
-    packages_root: &Path,
-    spritesheet_path: &Path,
-) -> Result<Vec<u8>, String> {
-    let root = packages_root.canonicalize().map_err(|error| {
-        format!(
-            "Companion pet directory is unavailable ({}): {}",
-            packages_root.display(),
-            error
-        )
-    })?;
-    let requested = spritesheet_path.canonicalize().map_err(|error| {
-        format!(
-            "Failed to resolve {}: {}",
-            spritesheet_path.display(),
-            error
-        )
-    })?;
-    if !requested.starts_with(&root) {
-        return Err(format!(
-            "Refused to read {} outside the companion pet directory",
-            spritesheet_path.display()
-        ));
-    }
-    let metadata = std::fs::metadata(&requested)
-        .map_err(|error| format!("Failed to read {}: {}", requested.display(), error))?;
-    if !metadata.is_file() {
-        return Err(format!(
-            "Not a companion pet spritesheet file: {}",
-            requested.display()
-        ));
-    }
-    if metadata.len() > MAX_AGENT_COMPANION_SPRITESHEET_BYTES {
-        return Err(format!(
-            "Companion pet spritesheet is too large: {} bytes",
-            metadata.len()
-        ));
-    }
-    std::fs::read(&requested)
-        .map_err(|error| format!("Failed to read {}: {}", requested.display(), error))
-}
-
-#[tauri::command]
+// @backend-command
 pub async fn import_agent_companion_pet_package(
     state: State<'_, AppState>,
     request: ImportAgentCompanionPetPackageRequest,
@@ -3153,11 +3016,51 @@ fn import_pet_request(
             expected,
         );
     }
+    if let Some(archive) = request.archive_base64.as_deref() {
+        let staged = stage_pet_archive(archive, request.archive_name.as_deref())?;
+        let imported = openbitfun_services_core::pet_packages::import(
+            &root,
+            &staged,
+            request.expected_fingerprint.as_deref(),
+        );
+        if let Some(dir) = staged.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        return imported;
+    }
     openbitfun_services_core::pet_packages::import(
         &root,
         Path::new(&request.path),
         request.expected_fingerprint.as_deref(),
     )
+}
+
+/// Writes a picked `.zip` pack to a private staging folder named by its
+/// content, so importing the same pack twice reads as the same source.
+fn stage_pet_archive(archive_base64: &str, name: Option<&str>) -> Result<PathBuf, String> {
+    use base64::Engine as _;
+    use std::hash::{Hash, Hasher};
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(archive_base64.trim())
+        .map_err(|e| format!("Pet archive is not valid base64: {}", e))?;
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err("Pet archive is larger than 64 MiB".to_string());
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let file_name = name
+        .and_then(|name| Path::new(name).file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| name.to_ascii_lowercase().ends_with(".zip"))
+        .unwrap_or("pet.zip")
+        .to_string();
+    let dir = std::env::temp_dir()
+        .join("openbitfun-pet-import")
+        .join(format!("{:016x}", hasher.finish()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to stage pet archive: {}", e))?;
+    let path = dir.join(file_name);
+    std::fs::write(&path, bytes).map_err(|e| format!("Failed to stage pet archive: {}", e))?;
+    Ok(path)
 }
 
 pub(crate) async fn import_agent_companion_pet_package_impl(
@@ -3173,7 +3076,7 @@ pub(crate) async fn import_agent_companion_pet_package_impl(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn delete_agent_companion_pet_package(
     state: State<'_, AppState>,
     request: DeleteAgentCompanionPetPackageRequest,
@@ -3217,7 +3120,7 @@ pub(crate) async fn delete_agent_companion_pet_package_impl(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn write_file_content(
     state: State<'_, AppState>,
     request: WriteFileContentRequest,
@@ -3258,7 +3161,7 @@ pub async fn write_file_content(
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn reset_workspace_persona_files(
     state: State<'_, AppState>,
     request: ResetWorkspacePersonaFilesRequest,
@@ -3321,7 +3224,7 @@ pub async fn reset_workspace_persona_files(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn check_path_exists(
     state: State<'_, AppState>,
     request: CheckPathExistsRequest,
@@ -3335,7 +3238,7 @@ pub async fn check_path_exists(
     .await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_file_metadata(
     state: State<'_, AppState>,
     request: GetFileMetadataRequest,
@@ -3351,7 +3254,7 @@ pub async fn get_file_metadata(
 
 /// Returns SHA-256 hex (lowercase) of file bytes after the same normalization as the web editor
 /// external-sync check, so the UI can compare with a local hash without transferring file contents.
-#[tauri::command]
+// @backend-command
 pub async fn get_file_editor_sync_hash(
     state: State<'_, AppState>,
     request: GetFileMetadataRequest,
@@ -3400,7 +3303,7 @@ pub async fn get_file_editor_sync_hash(
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn rename_file(
     state: State<'_, AppState>,
     request: RenameFileRequest,
@@ -3419,91 +3322,12 @@ pub async fn rename_file(
 ///
 /// Both endpoints are controller-side: there is no remote copy primitive behind this command, so a
 /// remote workspace path is refused rather than served from a same-looking controller path.
-#[tauri::command]
+// @backend-command
 pub async fn export_local_file_to_path(request: ExportLocalFileRequest) -> Result<(), String> {
-    for (role, path) in [
-        ("source", request.source_path.as_str()),
-        ("destination", request.destination_path.as_str()),
-    ] {
-        if openbitfun_core::service::workspace::remote_io_for_legacy_or_id(
-            request.workspace_id.as_deref(),
-            request.controller_local,
-            path.trim(),
-        )
-        .await
-        .map_err(|e| e.to_string())?
-        {
-            return Err(format!(
-                "export_local_file_to_path cannot use remote workspace path '{}' as {}: this command only copies between controller-local paths; local filesystem fallback was not attempted",
-                path, role
-            ));
-        }
-    }
-
-    let src = request.source_path;
-    let dst = request.destination_path;
-    tokio::task::spawn_blocking(move || {
-        let dst_path = Path::new(&dst);
-        if let Some(parent) = dst_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-        }
-        let src_path = Path::new(&src);
-        let src_metadata = std::fs::metadata(src_path).map_err(|e| {
-            format!(
-                "Failed to inspect export source '{}': {e}",
-                src_path.display()
-            )
-        })?;
-        if src_metadata.is_dir() {
-            let canonical_source = std::fs::canonicalize(src_path).map_err(|e| {
-                format!(
-                    "Failed to resolve export source '{}': {e}",
-                    src_path.display()
-                )
-            })?;
-            let destination_parent = dst_path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let canonical_parent = std::fs::canonicalize(destination_parent).map_err(|e| {
-                format!(
-                    "Failed to resolve export destination '{}': {e}",
-                    destination_parent.display()
-                )
-            })?;
-            let resolved_destination = if dst_path.exists() {
-                std::fs::canonicalize(dst_path).map_err(|e| {
-                    format!(
-                        "Failed to resolve existing export destination '{}': {e}",
-                        dst_path.display()
-                    )
-                })?
-            } else {
-                canonical_parent.join(
-                    dst_path
-                        .file_name()
-                        .ok_or_else(|| "Export destination has no directory name".to_string())?,
-                )
-            };
-            if resolved_destination == canonical_source
-                || resolved_destination.starts_with(&canonical_source)
-            {
-                return Err("Cannot export a directory into itself".to_string());
-            }
-            super::clipboard_file_api::copy_directory_recursive(src_path, dst_path)?;
-        } else {
-            std::fs::copy(src_path, dst_path)
-                .map_err(|e| format!("Failed to copy export file: {e}"))?;
-        }
-        Ok::<(), String>(())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    openbitfun_core::service::filesystem::local_copy::export_local_file_to_path(request).await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn delete_file(
     state: State<'_, AppState>,
     request: DeleteFileRequest,
@@ -3517,7 +3341,7 @@ pub async fn delete_file(
     .await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn delete_directory(
     state: State<'_, AppState>,
     request: DeleteDirectoryRequest,
@@ -3533,7 +3357,7 @@ pub async fn delete_directory(
     .await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn create_file(
     state: State<'_, AppState>,
     request: CreateFileRequest,
@@ -3547,7 +3371,7 @@ pub async fn create_file(
     .await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn create_directory(
     state: State<'_, AppState>,
     request: CreateDirectoryRequest,
@@ -3569,6 +3393,8 @@ pub struct CompressPathRequest {
     pub path: String,
     #[serde(default)]
     pub remote_connection_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3577,1188 +3403,67 @@ pub struct DecompressPathRequest {
     pub path: String,
     #[serde(default)]
     pub remote_connection_id: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
 }
 
-/// Compress a local file or directory into a `.zip` archive placed in the same
-/// parent directory. For remote workspaces, delegates to SSH command execution
-/// (tries `zip`, falls back to `tar`).
-#[tauri::command]
+async fn archive_source(
+    state: &AppState,
+    path: &str,
+    connection: Option<&str>,
+    workspace: Option<&str>,
+) -> Result<
+    (
+        String,
+        Option<(
+            openbitfun_core::service::remote_ssh::SSHConnectionManager,
+            String,
+        )>,
+    ),
+    String,
+> {
+    match resolve_desktop_path_target(state, path, connection, workspace).await? {
+        DesktopPathTarget::Remote {
+            requested_path,
+            entry,
+        } => Ok((
+            requested_path,
+            Some((state.get_ssh_manager_async().await?, entry.connection_id)),
+        )),
+        DesktopPathTarget::Local { resolved_path, .. } => {
+            Ok((resolved_path.to_string_lossy().into_owned(), None))
+        }
+    }
+}
+
+// @backend-command
 pub async fn compress_path(
     state: State<'_, AppState>,
     request: CompressPathRequest,
 ) -> Result<String, String> {
-    let src = request.path;
-    let remote_cid = request.remote_connection_id;
-
-    // Remote: execute compress command via SSH.
-    if let Some(cid) = &remote_cid {
-        let manager = state.get_ssh_manager_async().await?;
-        let (parent, base_name) = split_remote_archive_path(&src)?;
-
-        // Run from the source's parent directory so an absolute remote path is
-        // never serialized as archive member directories. Directory archives
-        // contain the selected directory's contents at their root; extraction
-        // therefore does not create `<name>/<name>/...`.
-        let zip_out = join_remote_path(&parent, &format!("{}.zip", base_name));
-        let zip_cmd = build_remote_compress_command(
-            &parent,
-            &base_name,
-            &format!("{}.zip", base_name),
-            RemoteArchiveFormat::Zip,
-        );
-
-        let (stdout, stderr, code) = manager
-            .execute_command(cid, &zip_cmd)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        if code == 0 {
-            return Ok(zip_out);
-        }
-
-        // zip not available or failed — try tar.
-        let tar_out = join_remote_path(&parent, &format!("{}.tar.gz", base_name));
-        let tar_cmd = build_remote_compress_command(
-            &parent,
-            &base_name,
-            &format!("{}.tar.gz", base_name),
-            RemoteArchiveFormat::TarGz,
-        );
-
-        let (stdout2, stderr2, code2) = manager
-            .execute_command(cid, &tar_cmd)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        if code2 == 0 {
-            return Ok(tar_out);
-        }
-
-        let zip_err = if stderr.is_empty() { stdout } else { stderr };
-        let tar_err = if stderr2.is_empty() { stdout2 } else { stderr2 };
-        let zip_not_found = remote_tool_missing(&zip_err, "zip");
-        let tar_not_found = remote_tool_missing(&tar_err, "tar");
-        if zip_not_found && tar_not_found {
-            return Err("Remote server has neither 'zip' nor 'tar' installed. \
-                 Please install at least one of them."
-                .to_string());
-        }
-        return Err(format!(
-            "Compression failed on the remote server.\nzip: {}\ntar: {}",
-            zip_err.trim(),
-            tar_err.trim()
-        ));
-    }
-
-    // Local: use the `zip` crate to create a .zip archive.
-    let src_path = PathBuf::from(&src);
-    let parent = src_path
-        .parent()
-        .ok_or_else(|| format!("Cannot determine parent directory of '{}'", src))?;
-    let parent = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    let file_name = src_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("Cannot determine file name of '{}'", src))?
-        .to_string();
-    let zip_path = parent.join(format!("{}.zip", file_name));
-
-    let zip_path_clone = zip_path.clone();
-    let src_path_clone = src_path.clone();
-    let file_name_clone = file_name.clone();
-    tokio::task::spawn_blocking(move || {
-        create_local_zip_archive(&src_path_clone, &zip_path_clone, &file_name_clone)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    Ok(zip_path.to_string_lossy().to_string())
-}
-
-#[derive(Clone, Copy)]
-enum RemoteArchiveFormat {
-    Zip,
-    TarGz,
-}
-
-fn split_remote_archive_path(path: &str) -> Result<(String, String), String> {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err(format!("Cannot determine file name of '{}'", path));
-    }
-
-    let (parent, base_name) = match trimmed.rsplit_once('/') {
-        Some(("", name)) => ("/".to_string(), name.to_string()),
-        Some((parent, name)) => (parent.to_string(), name.to_string()),
-        None => (".".to_string(), trimmed.to_string()),
-    };
-
-    if base_name.is_empty() || matches!(base_name.as_str(), "." | "..") {
-        return Err(format!("Cannot determine file name of '{}'", path));
-    }
-
-    // The parent is `cd`-ed into before the archive command runs, so traversal
-    // has to be rejected here too, not only in the file name.
-    //
-    // Only `..`. A `.` component is not traversal and `./name` has always been
-    // accepted — the resolved parent for a bare `name` is literally "." — so
-    // rejecting it would break paths that work today for no security gain.
-    //
-    // Checked against the input rather than the resolved parent, which is
-    // synthesized for relative paths.
-    if trimmed
-        .split('/')
-        .rev()
-        .skip(1)
-        .any(|component| component == "..")
-    {
-        return Err(format!(
-            "Remote path '{}' must not contain '..' components",
-            path
-        ));
-    }
-
-    Ok((parent, base_name))
-}
-
-fn join_remote_path(parent: &str, name: &str) -> String {
-    match parent {
-        "/" => format!("/{}", name),
-        "." => name.to_string(),
-        _ => format!("{}/{}", parent.trim_end_matches('/'), name),
-    }
-}
-
-/// Whether a remote command failed because the tool itself is absent.
-///
-/// Only shell-level phrasing counts. A tool that ran and then complained is not
-/// a missing tool: `tar: link: Not found in archive` mentions both "tar" and
-/// "not found", and treating that as absence tells the user to install
-/// something they already have while hiding the real cause — a corrupt archive.
-fn remote_tool_missing(message: &str, tool: &str) -> bool {
-    let lower = message.to_lowercase();
-    let tool = tool.to_lowercase();
-    // POSIX shells: `sh: 1: tar: not found`, `bash: tar: command not found`,
-    // `zsh: command not found: tar`, busybox `tar: applet not found`.
-    lower.contains("command not found")
-        || lower.contains("not installed")
-        || lower.contains("applet not found")
-        || lower.contains(&format!("{tool}: not found"))
-        || lower.contains(&format!("{tool}: no such file or directory"))
-}
-
-fn build_remote_compress_command(
-    parent: &str,
-    base_name: &str,
-    archive_name: &str,
-    format: RemoteArchiveFormat,
-) -> String {
-    let parent = shell_quote_posix(parent);
-    let source = shell_quote_posix(&format!("./{}", base_name));
-    let archive = shell_quote_posix(&format!("./{}", archive_name));
-    let archive_from_source = shell_quote_posix(&format!("../{}", archive_name));
-
-    let compress = match format {
-        RemoteArchiveFormat::Zip => format!(
-            "if [ -d {source} ]; then \
-                 (cd -- {source} && zip -r -q {archive_from_source} .); \
-             else \
-                 zip -q {archive} {source}; \
-             fi"
-        ),
-        RemoteArchiveFormat::TarGz => format!(
-            "if [ -d {source} ]; then \
-                 (cd -- {source} && tar -czf {archive_from_source} .); \
-             else \
-                 tar -czf {archive} {source}; \
-             fi"
-        ),
-    };
-
-    format!(
-        "cd -- {parent} || exit 1; \
-         rm -f {archive}; \
-         {compress}; \
-         status=$?; \
-         if [ \"$status\" -ne 0 ]; then rm -f {archive}; fi; \
-         exit \"$status\""
+    let (src, remote) = archive_source(
+        &state,
+        &request.path,
+        request.remote_connection_id.as_deref(),
+        request.workspace_id.as_deref(),
     )
+    .await?;
+    archives::compress_path(src, remote).await
 }
 
-fn create_local_zip_archive(
-    source_path: &Path,
-    zip_path: &Path,
-    source_name: &str,
-) -> Result<(), String> {
-    let result = (|| {
-        let file = std::fs::File::create(zip_path)
-            .map_err(|e| format!("Failed to create '{}': {}", zip_path.display(), e))?;
-        let mut zip_writer = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-
-        if source_path.is_dir() {
-            // The destination folder created by extraction already carries the
-            // archive stem, so archive only the directory's children.
-            add_dir_contents_to_zip(&mut zip_writer, source_path, "", options)?;
-        } else {
-            add_file_to_zip(&mut zip_writer, source_path, source_name, options)?;
-        }
-
-        zip_writer
-            .finish()
-            .map_err(|e| format!("Failed to finalize zip archive: {}", e))?;
-        Ok(())
-    })();
-
-    if result.is_err() {
-        let _ = std::fs::remove_file(zip_path);
-    }
-    result
-}
-
-/// Recursively add a directory's children to a zip archive.
-fn add_dir_contents_to_zip(
-    zip: &mut zip::ZipWriter<std::fs::File>,
-    dir: &Path,
-    archive_prefix: &str,
-    options: zip::write::SimpleFileOptions,
-) -> Result<(), String> {
-    for entry in std::fs::read_dir(dir)
-        .map_err(|e| format!("Failed to read directory '{}': {}", dir.display(), e))?
-    {
-        let entry = entry.map_err(|e| format!("Failed to read directory entry: {}", e))?;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        let archive_path = if archive_prefix.is_empty() {
-            name
-        } else {
-            format!("{}/{}", archive_prefix, name)
-        };
-
-        if path.is_dir() {
-            zip.add_directory(format!("{}/", archive_path.replace('\\', "/")), options)
-                .map_err(|e| format!("Failed to add directory '{}' to zip: {}", archive_path, e))?;
-            add_dir_contents_to_zip(zip, &path, &archive_path, options)?;
-        } else if path.is_file() {
-            add_file_to_zip(zip, &path, &archive_path, options)?;
-        }
-    }
-    Ok(())
-}
-
-/// Add a single file to a zip archive.
-fn add_file_to_zip(
-    zip: &mut zip::ZipWriter<std::fs::File>,
-    source_path: &Path,
-    archive_path: &str,
-    options: zip::write::SimpleFileOptions,
-) -> Result<(), String> {
-    let mut file = std::fs::File::open(source_path)
-        .map_err(|e| format!("Failed to open '{}': {}", source_path.display(), e))?;
-    zip.start_file(archive_path.replace('\\', "/"), options)
-        .map_err(|e| format!("Failed to add '{}' to zip: {}", archive_path, e))?;
-    let mut buffer = [0u8; 16 * 1024];
-    loop {
-        let n = file
-            .read(&mut buffer)
-            .map_err(|e| format!("Failed to read '{}': {}", source_path.display(), e))?;
-        if n == 0 {
-            break;
-        }
-        zip.write_all(&buffer[..n])
-            .map_err(|e| format!("Failed to write to zip: {}", e))?;
-    }
-    Ok(())
-}
-
-/// Decompress an archive into a new folder named after the archive (without
-/// extension) in the same parent directory.
-///
-/// Supported formats: `.zip`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`,
-/// `.tar.xz`/`.txz`, `.tar.zst`/`.tzst`, `.tar`.
-/// For remote workspaces, delegates to SSH.
-#[tauri::command]
+// @backend-command
 pub async fn decompress_path(
     state: State<'_, AppState>,
     request: DecompressPathRequest,
 ) -> Result<String, String> {
-    let src = request.path;
-    let remote_cid = request.remote_connection_id;
-
-    // Remote: execute decompress command via SSH.
-    if let Some(cid) = &remote_cid {
-        let manager = state.get_ssh_manager_async().await?;
-        let (remote_parent, remote_file_name) = split_remote_archive_path(&src)?;
-        let remote_dest_dir_name = archive_destination_name(&remote_file_name)?;
-
-        let lower = remote_file_name.to_lowercase();
-        let (extract_command, required_tool, label, legacy_wrapper_relative) =
-            if lower.ends_with(".zip") {
-                (
-                    format!(
-                        "unzip -o -q {} -d \"$stage\"",
-                        shell_quote_posix(&format!("./{}", remote_file_name))
-                    ),
-                    "unzip",
-                    "zip",
-                    legacy_remote_zip_wrapper_path(&remote_parent, &remote_dest_dir_name),
-                )
-            } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-                (
-                    format!(
-                        "tar -xzf {} -C \"$stage\"",
-                        shell_quote_posix(&format!("./{}", remote_file_name))
-                    ),
-                    "tar",
-                    "tar.gz",
-                    None,
-                )
-            } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
-                (
-                    format!(
-                        "tar -xjf {} -C \"$stage\"",
-                        shell_quote_posix(&format!("./{}", remote_file_name))
-                    ),
-                    "tar",
-                    "tar.bz2",
-                    None,
-                )
-            } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
-                (
-                    format!(
-                        "tar -xJf {} -C \"$stage\"",
-                        shell_quote_posix(&format!("./{}", remote_file_name))
-                    ),
-                    "tar",
-                    "tar.xz",
-                    None,
-                )
-            } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
-                (
-                    format!(
-                        "tar --zstd -xf {} -C \"$stage\"",
-                        shell_quote_posix(&format!("./{}", remote_file_name))
-                    ),
-                    "tar",
-                    "tar.zst",
-                    None,
-                )
-            } else if lower.ends_with(".tar") {
-                (
-                    format!(
-                        "tar -xf {} -C \"$stage\"",
-                        shell_quote_posix(&format!("./{}", remote_file_name))
-                    ),
-                    "tar",
-                    "tar",
-                    None,
-                )
-            } else {
-                return Err(format!(
-                    "Unsupported archive format: '{}'",
-                    remote_file_name
-                ));
-            };
-
-        let cmd = build_remote_extract_command(
-            &remote_parent,
-            &remote_dest_dir_name,
-            &extract_command,
-            legacy_wrapper_relative.as_deref(),
-        );
-        let (stdout, stderr, code) = manager
-            .execute_command(cid, &cmd)
-            .await
-            .map_err(|e| e.to_string())?;
-        if code != 0 {
-            let err = if stderr.is_empty() { stdout } else { stderr };
-            let trimmed = err.trim();
-            if remote_tool_missing(trimmed, required_tool) {
-                return Err(format!(
-                    "Remote server does not have '{}' installed, which is required for {} files.",
-                    required_tool, label
-                ));
-            }
-            return Err(format!("Extraction failed: {}", trimmed));
-        }
-
-        return Ok(join_remote_path(&remote_parent, &remote_dest_dir_name));
-    }
-
-    // Local decompression.
-    let src_path = PathBuf::from(&src);
-    let parent = src_path
-        .parent()
-        .ok_or_else(|| format!("Cannot determine parent directory of '{}'", src))?;
-    let parent = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    let file_name = src_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("Cannot determine file name of '{}'", src))?
-        .to_string();
-    let dest_dir = parent.join(archive_destination_name(&file_name)?);
-
-    let dest_dir_clone = dest_dir.clone();
-    let src_clone = src_path;
-    let file_name_clone = file_name.clone();
-    tokio::task::spawn_blocking(move || {
-        extract_local_archive(&src_clone, &dest_dir_clone, &file_name_clone)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    Ok(dest_dir.to_string_lossy().to_string())
-}
-
-fn build_remote_extract_command(
-    parent: &str,
-    dest_dir_name: &str,
-    extract_command: &str,
-    legacy_wrapper_relative: Option<&str>,
-) -> String {
-    let parent = shell_quote_posix(parent);
-    let dest_path = shell_quote_posix(&format!("./{}", dest_dir_name));
-    let legacy_wrapper_relative = shell_quote_posix(legacy_wrapper_relative.unwrap_or(""));
-    let staging_template =
-        shell_quote_posix(&format!("./{}-extract.XXXXXXXX", hidden_data_directory()));
-
-    format!(
-        r#"cd -- {parent} || exit 1
-dest_path={dest_path}
-legacy_wrapper_rel={legacy_wrapper_relative}
-if [ -L "$dest_path" ] || {{ [ -e "$dest_path" ] && [ ! -d "$dest_path" ]; }}; then
-    echo "Extraction destination is not a directory: $dest_path" >&2
-    exit 1
-fi
-stage=$(mktemp -d {staging_template}) || exit 1
-{extract_command}
-status=$?
-if [ "$status" -ne 0 ]; then
-    rm -rf "$stage"
-    exit "$status"
-fi
-source_root=$stage
-if [ -n "$legacy_wrapper_rel" ]; then
-    cursor=$stage
-    relative_chain=
-    while :; do
-        count=0
-        only=
-        for child in "$cursor"/.[!.]* "$cursor"/..?* "$cursor"/*; do
-            if [ -e "$child" ] || [ -L "$child" ]; then
-                count=$((count + 1))
-                only=$child
-                if [ "$count" -gt 1 ]; then
-                    break
-                fi
-            fi
-        done
-        if [ "$count" -ne 1 ] || [ ! -d "$only" ] || [ -L "$only" ]; then
-            break
-        fi
-        cursor=$only
-        component=${{only##*/}}
-        if [ -n "$relative_chain" ]; then
-            relative_chain="$relative_chain/$component"
-        else
-            relative_chain=$component
-        fi
-        if [ "$relative_chain" = "$legacy_wrapper_rel" ]; then
-            source_root=$cursor
-            break
-        fi
-        case "$legacy_wrapper_rel/" in
-            "$relative_chain/"*) ;;
-            *)
-                break
-                ;;
-        esac
-    done
-fi
-if [ ! -e "$dest_path" ]; then
-    mv "$source_root" "$dest_path"
-    status=$?
-else
-    mkdir -p "$dest_path"
-    status=$?
-    if [ "$status" -eq 0 ]; then
-        cp -a "$source_root"/. "$dest_path"/
-        status=$?
-    fi
-fi
-rm -rf "$stage"
-exit "$status""#
+    let (src, remote) = archive_source(
+        &state,
+        &request.path,
+        request.remote_connection_id.as_deref(),
+        request.workspace_id.as_deref(),
     )
-}
-
-fn legacy_remote_zip_wrapper_path(parent: &str, dest_dir_name: &str) -> Option<String> {
-    let relative_parent = parent.strip_prefix('/')?.trim_matches('/');
-    if relative_parent.is_empty() {
-        return None;
-    }
-
-    let components = relative_parent
-        .split('/')
-        .filter(|component| !component.is_empty())
-        .collect::<Vec<_>>();
-    if components
-        .iter()
-        .any(|component| matches!(*component, "." | ".."))
-    {
-        return None;
-    }
-
-    Some(format!("{}/{}", components.join("/"), dest_dir_name))
-}
-
-struct ExtractionStagingDirectory {
-    path: PathBuf,
-}
-
-impl ExtractionStagingDirectory {
-    fn create(parent: &Path) -> Result<Self, String> {
-        let path = parent.join(format!(
-            "{}-extract-{}",
-            hidden_data_directory(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir(&path)
-            .map_err(|e| format!("Failed to create extraction staging directory: {}", e))?;
-        Ok(Self { path })
-    }
-}
-
-impl Drop for ExtractionStagingDirectory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn extract_local_archive(
-    source_path: &Path,
-    dest_dir: &Path,
-    file_name: &str,
-) -> Result<(), String> {
-    let parent = dest_dir
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let staging = ExtractionStagingDirectory::create(parent)?;
-    let lower = file_name.to_lowercase();
-
-    if lower.ends_with(".zip") {
-        extract_zip_to_staging(source_path, &staging.path)?;
-    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let file = std::fs::File::open(source_path)
-            .map_err(|e| format!("Failed to open '{}': {}", source_path.display(), e))?;
-        unpack_tar_to_staging(
-            flate2::read::GzDecoder::new(file),
-            &staging.path,
-            source_path,
-            "tar.gz",
-        )?;
-    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
-        let file = std::fs::File::open(source_path)
-            .map_err(|e| format!("Failed to open '{}': {}", source_path.display(), e))?;
-        unpack_tar_to_staging(
-            bzip2::read::BzDecoder::new(file),
-            &staging.path,
-            source_path,
-            "tar.bz2",
-        )?;
-    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
-        let file = std::fs::File::open(source_path)
-            .map_err(|e| format!("Failed to open '{}': {}", source_path.display(), e))?;
-        unpack_tar_to_staging(
-            xz2::read::XzDecoder::new(file),
-            &staging.path,
-            source_path,
-            "tar.xz",
-        )?;
-    } else if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
-        let file = std::fs::File::open(source_path)
-            .map_err(|e| format!("Failed to open '{}': {}", source_path.display(), e))?;
-        let zst = zstd::Decoder::new(file).map_err(|e| {
-            format!(
-                "Failed to init zstd decoder for '{}': {}",
-                source_path.display(),
-                e
-            )
-        })?;
-        unpack_tar_to_staging(zst, &staging.path, source_path, "tar.zst")?;
-    } else if lower.ends_with(".tar") {
-        let file = std::fs::File::open(source_path)
-            .map_err(|e| format!("Failed to open '{}': {}", source_path.display(), e))?;
-        unpack_tar_to_staging(file, &staging.path, source_path, "tar")?;
-    } else {
-        return Err(format!("Unsupported archive format: '{}'", file_name));
-    }
-
-    archive_destination_name(file_name)?;
-    merge_extracted_directory(&staging.path, dest_dir)
-}
-
-fn extract_zip_to_staging(source_path: &Path, staging_path: &Path) -> Result<(), String> {
-    let file = std::fs::File::open(source_path)
-        .map_err(|e| format!("Failed to open '{}': {}", source_path.display(), e))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| format!("Failed to read zip '{}': {}", source_path.display(), e))?;
-
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| format!("Failed to read zip entry {}: {}", i, e))?;
-        let entry_name = entry.name().to_string();
-        let Some(enclosed_name) = entry.enclosed_name() else {
-            warn!("Skipping unsafe zip entry path: {}", entry_name);
-            continue;
-        };
-        let out_path = staging_path.join(enclosed_name);
-
-        if entry.is_dir() {
-            std::fs::create_dir_all(&out_path)
-                .map_err(|e| format!("Failed to create dir '{}': {}", out_path.display(), e))?;
-        } else {
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create parent dir: {}", e))?;
-            }
-            let mut out_file = std::fs::File::create(&out_path)
-                .map_err(|e| format!("Failed to create '{}': {}", out_path.display(), e))?;
-            std::io::copy(&mut entry, &mut out_file)
-                .map_err(|e| format!("Failed to extract '{}': {}", entry_name, e))?;
-        }
-    }
-
-    Ok(())
-}
-
-fn unpack_tar_to_staging<R: Read>(
-    reader: R,
-    staging_path: &Path,
-    source_path: &Path,
-    format_label: &str,
-) -> Result<(), String> {
-    let mut archive = tar::Archive::new(reader);
-    archive.set_overwrite(true);
-    archive.unpack(staging_path).map_err(|e| {
-        format!(
-            "Failed to extract {} '{}': {}",
-            format_label,
-            source_path.display(),
-            e
-        )
-    })
-}
-
-fn merge_extracted_directory(source_dir: &Path, dest_dir: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(dest_dir) {
-        Ok(metadata) => {
-            if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
-                return Err(format!(
-                    "Extraction destination is not a directory: '{}'",
-                    dest_dir.display()
-                ));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return std::fs::rename(source_dir, dest_dir).map_err(|e| {
-                format!(
-                    "Failed to move extracted content to '{}': {}",
-                    dest_dir.display(),
-                    e
-                )
-            });
-        }
-        Err(error) => {
-            return Err(format!(
-                "Failed to inspect extraction destination '{}': {}",
-                dest_dir.display(),
-                error
-            ));
-        }
-    }
-
-    for entry in std::fs::read_dir(source_dir)
-        .map_err(|e| format!("Failed to read extracted content: {}", e))?
-    {
-        let entry = entry.map_err(|e| format!("Failed to read extracted entry: {}", e))?;
-        let source_path = entry.path();
-        let target_path = dest_dir.join(entry.file_name());
-        let source_type = entry
-            .file_type()
-            .map_err(|e| format!("Failed to inspect extracted entry: {}", e))?;
-
-        if source_type.is_dir() && !source_type.is_symlink() {
-            match std::fs::symlink_metadata(&target_path) {
-                Ok(target_metadata)
-                    if target_metadata.file_type().is_dir()
-                        && !target_metadata.file_type().is_symlink() =>
-                {
-                    merge_extracted_directory(&source_path, &target_path)?;
-                    std::fs::remove_dir(&source_path).map_err(|e| {
-                        format!(
-                            "Failed to remove extraction staging directory '{}': {}",
-                            source_path.display(),
-                            e
-                        )
-                    })?;
-                }
-                Ok(_) => {
-                    remove_existing_extraction_target(&target_path)?;
-                    std::fs::rename(&source_path, &target_path).map_err(|e| {
-                        format!(
-                            "Failed to move extracted directory to '{}': {}",
-                            target_path.display(),
-                            e
-                        )
-                    })?;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::rename(&source_path, &target_path).map_err(|e| {
-                        format!(
-                            "Failed to move extracted directory to '{}': {}",
-                            target_path.display(),
-                            e
-                        )
-                    })?;
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "Failed to inspect extraction target '{}': {}",
-                        target_path.display(),
-                        error
-                    ));
-                }
-            }
-        } else {
-            if std::fs::symlink_metadata(&target_path).is_ok() {
-                remove_existing_extraction_target(&target_path)?;
-            }
-            std::fs::rename(&source_path, &target_path).map_err(|e| {
-                format!(
-                    "Failed to move extracted file to '{}': {}",
-                    target_path.display(),
-                    e
-                )
-            })?;
-        }
-    }
-
-    Ok(())
-}
-
-fn remove_existing_extraction_target(path: &Path) -> Result<(), String> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| {
-        format!(
-            "Failed to inspect existing path '{}': {}",
-            path.display(),
-            e
-        )
-    })?;
-    if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
-        std::fs::remove_dir_all(path)
-            .map_err(|e| format!("Failed to replace directory '{}': {}", path.display(), e))
-    } else {
-        std::fs::remove_file(path)
-            .map_err(|e| format!("Failed to replace file '{}': {}", path.display(), e))
-    }
-}
-
-/// Determine the stem of an archive file name by stripping known extensions.
-fn archive_stem(file_name: &str) -> String {
-    let lower = file_name.to_lowercase();
-    // Double extensions (7 chars for .tar.gz / .tar.xz / etc., 6 for .tar.zst).
-    if lower.ends_with(".tar.gz") || lower.ends_with(".tar.xz") {
-        file_name[..file_name.len() - 7].to_string()
-    } else if lower.ends_with(".tar.bz2") || lower.ends_with(".tar.zst") {
-        file_name[..file_name.len() - 8].to_string()
-    // Short aliases (5 chars for .tbz2 / .txz, 5 for .tzst).
-    } else if lower.ends_with(".tgz") || lower.ends_with(".txz") {
-        file_name[..file_name.len() - 4].to_string()
-    } else if lower.ends_with(".tbz2") || lower.ends_with(".tzst") {
-        file_name[..file_name.len() - 5].to_string()
-    // Single extensions (4 chars).
-    } else if lower.ends_with(".tar") || lower.ends_with(".zip") {
-        file_name[..file_name.len() - 4].to_string()
-    } else {
-        // Unknown extension — strip the last extension if present.
-        match file_name.rfind('.') {
-            Some(pos) if pos > 0 => file_name[..pos].to_string(),
-            _ => file_name.to_string(),
-        }
-    }
-}
-
-fn archive_destination_name(file_name: &str) -> Result<String, String> {
-    let stem = archive_stem(file_name);
-    if stem.is_empty() || matches!(stem.as_str(), "." | "..") {
-        Err(format!(
-            "Cannot determine extraction folder name from '{}'",
-            file_name
-        ))
-    } else {
-        Ok(stem)
-    }
-}
-
-#[cfg(test)]
-mod archive_tests {
-    use super::*;
-
-    fn write_test_zip(path: &Path, entries: &[(&str, &str)]) {
-        let file = std::fs::File::create(path).expect("create test zip");
-        let mut writer = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        for (name, content) in entries {
-            writer.start_file(*name, options).expect("start zip entry");
-            writer
-                .write_all(content.as_bytes())
-                .expect("write zip entry");
-        }
-        writer.finish().expect("finish test zip");
-    }
-
-    #[test]
-    fn directory_zip_stores_children_at_archive_root() {
-        let temp = tempfile::tempdir().expect("create temp dir");
-        let source = temp.path().join("project");
-        std::fs::create_dir_all(source.join("src/empty")).expect("create source directories");
-        std::fs::write(source.join("README.md"), "readme").expect("write README");
-        std::fs::write(source.join("src/main.rs"), "fn main() {}").expect("write source file");
-        let archive_path = temp.path().join("project.zip");
-
-        create_local_zip_archive(&source, &archive_path, "project").expect("create local archive");
-
-        let file = std::fs::File::open(&archive_path).expect("open archive");
-        let mut archive = zip::ZipArchive::new(file).expect("read archive");
-        let mut names = (0..archive.len())
-            .map(|index| {
-                archive
-                    .by_index(index)
-                    .expect("read archive entry")
-                    .name()
-                    .to_string()
-            })
-            .collect::<Vec<_>>();
-        names.sort();
-
-        assert!(names.contains(&"README.md".to_string()));
-        assert!(names.contains(&"src/main.rs".to_string()));
-        assert!(names.contains(&"src/empty/".to_string()));
-        assert!(
-            names.iter().all(|name| !name.starts_with("project/")),
-            "archive unexpectedly contains a duplicate root: {names:?}"
-        );
-    }
-
-    #[test]
-    fn local_zip_round_trip_does_not_create_duplicate_root() {
-        let temp = tempfile::tempdir().expect("create temp dir");
-        let source = temp.path().join("project");
-        std::fs::create_dir_all(source.join("src")).expect("create source directories");
-        std::fs::write(source.join("src/main.rs"), "fn main() {}").expect("write source file");
-        let archive_path = temp.path().join("project.zip");
-
-        create_local_zip_archive(&source, &archive_path, "project").expect("create local archive");
-        std::fs::remove_dir_all(&source).expect("remove source before extraction");
-        extract_local_archive(&archive_path, &source, "project.zip")
-            .expect("extract local archive");
-
-        assert_eq!(
-            std::fs::read_to_string(source.join("src/main.rs")).expect("read extracted file"),
-            "fn main() {}"
-        );
-        assert!(!source.join("project").exists());
-    }
-
-    #[test]
-    fn local_zip_round_trip_preserves_a_real_same_name_child_directory() {
-        let temp = tempfile::tempdir().expect("create temp dir");
-        let source = temp.path().join("project");
-        std::fs::create_dir_all(source.join("project/src"))
-            .expect("create same-name child directory");
-        std::fs::write(source.join("project/src/main.rs"), "nested")
-            .expect("write nested source file");
-        let archive_path = temp.path().join("project.zip");
-
-        create_local_zip_archive(&source, &archive_path, "project").expect("create local archive");
-        std::fs::remove_dir_all(&source).expect("remove source before extraction");
-        extract_local_archive(&archive_path, &source, "project.zip")
-            .expect("extract local archive");
-
-        assert_eq!(
-            std::fs::read_to_string(source.join("project/src/main.rs"))
-                .expect("read nested source file"),
-            "nested"
-        );
-        assert!(!source.join("src/main.rs").exists());
-    }
-
-    #[test]
-    fn local_extraction_preserves_unproven_absolute_style_paths() {
-        let temp = tempfile::tempdir().expect("create temp dir");
-        let archive_path = temp.path().join("project.zip");
-        write_test_zip(
-            &archive_path,
-            &[("home/developer/work/project/src/main.rs", "legacy")],
-        );
-        let destination = temp.path().join("project");
-
-        extract_local_archive(&archive_path, &destination, "project.zip")
-            .expect("extract legacy archive");
-
-        assert_eq!(
-            std::fs::read_to_string(destination.join("home/developer/work/project/src/main.rs"))
-                .expect("read preserved file"),
-            "legacy"
-        );
-        assert!(!destination.join("src/main.rs").exists());
-    }
-
-    #[test]
-    fn zip_extraction_skips_parent_traversal_entries() {
-        let temp = tempfile::tempdir().expect("create temp dir");
-        let archive_path = temp.path().join("safe.zip");
-        write_test_zip(
-            &archive_path,
-            &[("../escaped.txt", "unsafe"), ("inside.txt", "safe")],
-        );
-        let destination = temp.path().join("safe");
-
-        extract_local_archive(&archive_path, &destination, "safe.zip")
-            .expect("extract safe entries");
-
-        assert!(!temp.path().join("escaped.txt").exists());
-        assert_eq!(
-            std::fs::read_to_string(destination.join("inside.txt")).expect("read safe entry"),
-            "safe"
-        );
-    }
-
-    #[test]
-    fn remote_paths_are_split_with_posix_semantics() {
-        assert_eq!(
-            split_remote_archive_path("/home/developer/project/").expect("split absolute path"),
-            ("/home/developer".to_string(), "project".to_string())
-        );
-        assert_eq!(
-            split_remote_archive_path("project.zip").expect("split relative path"),
-            (".".to_string(), "project.zip".to_string())
-        );
-        assert_eq!(
-            join_remote_path("/home/developer", "project.zip"),
-            "/home/developer/project.zip"
-        );
-        assert!(
-            split_remote_archive_path("/home/../etc/project.zip").is_err(),
-            "traversal in a parent component must be rejected, not just in the file name"
-        );
-        // `.` is not traversal, and these forms worked before the guard existed.
-        assert_eq!(
-            split_remote_archive_path("./project.zip").expect("dot-relative path"),
-            (".".to_string(), "project.zip".to_string())
-        );
-        assert_eq!(
-            split_remote_archive_path("/home/./project.zip").expect("dot component"),
-            ("/home/.".to_string(), "project.zip".to_string())
-        );
-    }
-
-    #[test]
-    fn tool_output_mentioning_not_found_is_not_a_missing_tool() {
-        assert!(remote_tool_missing("sh: 1: tar: not found", "tar"));
-        assert!(remote_tool_missing("bash: tar: command not found", "tar"));
-        assert!(remote_tool_missing("tar: applet not found", "tar"));
-        assert!(remote_tool_missing("zsh: command not found: zip", "zip"));
-        // tar ran fine; the archive is what is broken.
-        assert!(!remote_tool_missing(
-            "tar: link: Not found in archive",
-            "tar"
-        ));
-        assert!(!remote_tool_missing(
-            "unzip: cannot find zipfile directory in one of project.zip, not found",
-            "zip"
-        ));
-    }
-
-    #[test]
-    fn remote_compression_runs_inside_the_selected_directory() {
-        let command = build_remote_compress_command(
-            "/home/developer/work tree",
-            "project",
-            "project.zip",
-            RemoteArchiveFormat::Zip,
-        );
-
-        assert!(command.contains("cd -- '/home/developer/work tree'"));
-        assert!(command.contains("cd -- ./project"));
-        assert!(command.contains("zip -r -q ../project.zip ."));
-        assert!(
-            !command.contains("/home/developer/work tree/project"),
-            "absolute source path must not become an archive member path"
-        );
-    }
-
-    #[test]
-    fn remote_extraction_uses_staging_and_normalizes_legacy_wrappers() {
-        let legacy_wrapper =
-            legacy_remote_zip_wrapper_path("/home/developer", "project").expect("legacy wrapper");
-        let command = build_remote_extract_command(
-            "/home/developer",
-            "project",
-            "unzip -o -q ./project.zip -d \"$stage\"",
-            Some(&legacy_wrapper),
-        );
-
-        let staging_template =
-            shell_quote_posix(&format!("./{}-extract.XXXXXXXX", hidden_data_directory()));
-        assert!(command.contains(&format!("mktemp -d {}", staging_template)));
-        assert!(command.contains("legacy_wrapper_rel=home/developer/project"));
-        assert!(command.contains(r#"if [ "$relative_chain" = "$legacy_wrapper_rel" ]"#));
-        assert!(command.contains(r#"cp -a "$source_root"/. "$dest_path"/"#));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn generated_remote_shell_commands_have_valid_syntax() {
-        let commands = [
-            build_remote_compress_command(
-                "/home/developer/work tree",
-                "project",
-                "project.zip",
-                RemoteArchiveFormat::Zip,
-            ),
-            build_remote_compress_command(
-                "/home/developer/work tree",
-                "project",
-                "project.tar.gz",
-                RemoteArchiveFormat::TarGz,
-            ),
-            build_remote_extract_command(
-                "/home/developer/work tree",
-                "project",
-                "unzip -o -q ./project.zip -d \"$stage\"",
-                Some("home/developer/work tree/project"),
-            ),
-        ];
-
-        for command in commands {
-            let status = std::process::Command::new("sh")
-                .args(["-n", "-c", &command])
-                .status()
-                .expect("validate shell syntax");
-            assert!(status.success(), "invalid shell command: {command}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn remote_tar_shell_round_trip_preserves_flat_root_contents() {
-        let temp = tempfile::tempdir().expect("create temp dir");
-        let parent = temp.path().join("remote work tree");
-        let source = parent.join("project");
-        std::fs::create_dir_all(source.join("src")).expect("create remote-style source");
-        std::fs::write(source.join("src/main.rs"), "round-trip")
-            .expect("write remote-style source");
-        let parent_text = parent.to_string_lossy();
-
-        let compress = build_remote_compress_command(
-            &parent_text,
-            "project",
-            "project.tar.gz",
-            RemoteArchiveFormat::TarGz,
-        );
-        let status = std::process::Command::new("sh")
-            .args(["-c", &compress])
-            .status()
-            .expect("run remote-style tar compression");
-        assert!(status.success(), "remote-style compression failed");
-
-        std::fs::remove_dir_all(&source).expect("remove source before extraction");
-        let extract = build_remote_extract_command(
-            &parent_text,
-            "project",
-            "tar -xzf ./project.tar.gz -C \"$stage\"",
-            None,
-        );
-        let status = std::process::Command::new("sh")
-            .args(["-c", &extract])
-            .status()
-            .expect("run remote-style tar extraction");
-        assert!(status.success(), "remote-style extraction failed");
-        assert_eq!(
-            std::fs::read_to_string(source.join("src/main.rs")).expect("read round-trip file"),
-            "round-trip"
-        );
-        assert!(!source.join("project").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn remote_shell_only_flattens_the_exact_legacy_absolute_zip_wrapper() {
-        let temp = tempfile::tempdir().expect("create temp dir");
-        let parent = temp.path().join("remote work tree");
-        std::fs::create_dir_all(&parent).expect("create remote-style parent");
-        let parent_text = parent.to_string_lossy();
-        let legacy_wrapper =
-            legacy_remote_zip_wrapper_path(&parent_text, "project").expect("derive legacy wrapper");
-        let legacy_extract = build_remote_extract_command(
-            &parent_text,
-            "project",
-            "mkdir -p \"$stage/$legacy_wrapper_rel/src\" && \
-             printf legacy > \"$stage/$legacy_wrapper_rel/src/legacy.rs\"",
-            Some(&legacy_wrapper),
-        );
-        let status = std::process::Command::new("sh")
-            .args(["-c", &legacy_extract])
-            .status()
-            .expect("simulate legacy remote zip extraction");
-        assert!(status.success(), "legacy remote extraction failed");
-        assert_eq!(
-            std::fs::read_to_string(parent.join("project/src/legacy.rs"))
-                .expect("read legacy file"),
-            "legacy"
-        );
-
-        std::fs::remove_dir_all(parent.join("project")).expect("remove legacy destination");
-        let unproven_extract = build_remote_extract_command(
-            &parent_text,
-            "project",
-            "mkdir -p \"$stage/project/src\" && \
-             printf nested > \"$stage/project/src/nested.rs\"",
-            None,
-        );
-        let status = std::process::Command::new("sh")
-            .args(["-c", &unproven_extract])
-            .status()
-            .expect("extract unproven same-name directory");
-        assert!(status.success(), "unproven extraction failed");
-        assert_eq!(
-            std::fs::read_to_string(parent.join("project/project/src/nested.rs"))
-                .expect("read preserved same-name directory"),
-            "nested"
-        );
-    }
-
-    #[test]
-    fn extraction_rejects_archive_names_without_a_folder_stem() {
-        assert!(archive_destination_name(".zip").is_err());
-        assert_eq!(
-            archive_destination_name("project.tar.gz").expect("archive destination"),
-            "project"
-        );
-    }
+    .await?;
+    archives::decompress_path(src, remote).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -4769,7 +3474,7 @@ pub struct ListDirectoryFilesRequest {
     pub extensions: Option<Vec<String>>,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn list_directory_files(
     state: State<'_, AppState>,
     request: ListDirectoryFilesRequest,
@@ -4811,45 +3516,50 @@ pub async fn list_directory_files(
             Ok(files)
         }
         DesktopPathTarget::Local { resolved_path, .. } => {
-            let dir_path = resolved_path.as_path();
-            if !dir_path.exists() {
-                return Ok(Vec::new());
-            }
+            let extensions = request.extensions;
+            tokio::task::spawn_blocking(move || {
+                let dir_path = resolved_path.as_path();
+                if !dir_path.exists() {
+                    return Ok(Vec::new());
+                }
 
-            if !dir_path.is_dir() {
-                return Err("Path is not a directory".to_string());
-            }
+                if !dir_path.is_dir() {
+                    return Err("Path is not a directory".to_string());
+                }
 
-            let mut files = Vec::new();
-            let entries = std::fs::read_dir(dir_path)
-                .map_err(|e| format!("Failed to read directory: {}", e))?;
+                let mut files = Vec::new();
+                let entries = std::fs::read_dir(dir_path)
+                    .map_err(|e| format!("Failed to read directory: {}", e))?;
 
-            for entry in entries {
-                let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-                let path = entry.path();
+                for entry in entries {
+                    let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
+                    let path = entry.path();
 
-                if path.is_file() {
-                    if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-                        if let Some(ref extensions) = request.extensions {
-                            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                                if extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
-                                    files.push(file_name.to_string());
+                    if path.is_file() {
+                        if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+                            if let Some(ref extensions) = extensions {
+                                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                                    if extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+                                        files.push(file_name.to_string());
+                                    }
                                 }
+                            } else {
+                                files.push(file_name.to_string());
                             }
-                        } else {
-                            files.push(file_name.to_string());
                         }
                     }
                 }
-            }
 
-            files.sort();
-            Ok(files)
+                files.sort();
+                Ok(files)
+            })
+            .await
+            .map_err(|e| format!("Failed to list directory: {}", e))?
         }
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn reveal_in_explorer(
     state: State<'_, AppState>,
     request: RevealInExplorerRequest,
@@ -4858,7 +3568,7 @@ pub async fn reveal_in_explorer(
         resolve_desktop_path_target(&state, &request.path, None, request.workspace_id.as_deref())
             .await?;
     let path = match target.as_local_path() {
-        Some(path) => path,
+        Some(path) => path.to_path_buf(),
         None => {
             return Err(format!(
                 "Cannot reveal remote path in local file explorer: {}",
@@ -4866,7 +3576,10 @@ pub async fn reveal_in_explorer(
             ))
         }
     };
-    reveal_local_path_in_explorer(path, &request.path)
+    let display_path = request.path;
+    tokio::task::spawn_blocking(move || reveal_local_path_in_explorer(&path, &display_path))
+        .await
+        .map_err(|e| format!("Failed to reveal in explorer: {}", e))?
 }
 
 pub(crate) fn reveal_local_path_in_explorer(
@@ -4889,9 +3602,13 @@ pub(crate) fn reveal_local_path_in_explorer(
                 .map_err(|e| format!("Failed to open explorer: {}", e))?;
         } else {
             // Explorer does not use standard argv quoting for /select: Command
-            // quotes the entire switch + path when a filename contains spaces.
-            // Use Shell item IDs instead so the path is never a command line.
-            tauri_plugin_opener::reveal_item_in_dir(path)
+            // would quote the entire switch + path when a filename contains
+            // spaces. Pass the switch raw with only the path quoted (Windows
+            // paths cannot contain `"`).
+            use std::os::windows::process::CommandExt as _;
+            openbitfun_core::util::process_manager::create_command("explorer")
+                .raw_arg(format!("/select,\"{}\"", path_str.replace('/', "\\")))
+                .spawn()
                 .map_err(|e| format!("Failed to reveal file in explorer: {}", e))?;
         }
     }
@@ -4964,7 +3681,7 @@ pub(crate) fn reveal_local_path_in_explorer(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn search_files(
     state: State<'_, AppState>,
     mut request: SearchFilesRequest,
@@ -4985,8 +3702,22 @@ pub async fn search_files(
             .to_owned(),
     );
 
+    struct ActiveSearchGuard<'a> {
+        state: &'a State<'a, AppState>,
+        search_id: Option<String>,
+    }
+    impl Drop for ActiveSearchGuard<'_> {
+        fn drop(&mut self) {
+            unregister_search(self.state, self.search_id.as_deref());
+        }
+    }
+
     let search_id = request.search_id.clone();
     let cancel_flag = register_search(&state, search_id.as_deref());
+    let _search_guard = ActiveSearchGuard {
+        state: &state,
+        search_id: search_id.clone(),
+    };
     let max_results = resolve_search_limit(
         request.max_results,
         if request.search_content {
@@ -5127,7 +3858,7 @@ pub async fn search_files(
             Err(error) => Err(error),
         }
     };
-    unregister_search(&state, search_id.as_deref());
+    drop(_search_guard);
 
     match result {
         Ok(results) => {
@@ -5150,7 +3881,7 @@ pub async fn search_files(
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn search_filenames(
     state: State<'_, AppState>,
     mut request: SearchFilenamesRequest,
@@ -5171,8 +3902,22 @@ pub async fn search_filenames(
             .to_owned(),
     );
 
+    struct ActiveSearchGuard<'a> {
+        state: &'a State<'a, AppState>,
+        search_id: Option<String>,
+    }
+    impl Drop for ActiveSearchGuard<'_> {
+        fn drop(&mut self) {
+            unregister_search(self.state, self.search_id.as_deref());
+        }
+    }
+
     let search_id = request.search_id.clone();
     let cancel_flag = register_search(&state, search_id.as_deref());
+    let _search_guard = ActiveSearchGuard {
+        state: &state,
+        search_id: search_id.clone(),
+    };
     let limit = resolve_search_limit(request.max_results, DEFAULT_FILENAME_SEARCH_RESULTS);
     let options = FileSearchOptions {
         include_content: false,
@@ -5223,7 +3968,7 @@ pub async fn search_filenames(
             error,
         )),
     };
-    unregister_search(&state, search_id.as_deref());
+    drop(_search_guard);
 
     match result {
         Ok(outcome) => {
@@ -5247,7 +3992,7 @@ pub async fn search_filenames(
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn search_file_contents(
     state: State<'_, AppState>,
     mut request: SearchFileContentsRequest,
@@ -5278,8 +4023,22 @@ pub async fn search_file_contents(
         None
     };
 
+    struct ActiveSearchGuard<'a> {
+        state: &'a State<'a, AppState>,
+        search_id: Option<String>,
+    }
+    impl Drop for ActiveSearchGuard<'_> {
+        fn drop(&mut self) {
+            unregister_search(self.state, self.search_id.as_deref());
+        }
+    }
+
     let search_id = request.search_id.clone();
     let cancel_flag = register_search(&state, search_id.as_deref());
+    let _search_guard = ActiveSearchGuard {
+        state: &state,
+        search_id: search_id.clone(),
+    };
     let limit = resolve_search_limit(request.max_results, DEFAULT_CONTENT_SEARCH_RESULTS);
     let options = FileSearchOptions {
         include_content: true,
@@ -5335,7 +4094,7 @@ pub async fn search_file_contents(
             .map(|outcome| (outcome, None))
             .map_err(|error| format!("Failed to search file contents: {}", error))
     };
-    unregister_search(&state, search_id.as_deref());
+    drop(_search_guard);
 
     match result {
         Ok((outcome, search_metadata)) => {
@@ -5359,9 +4118,9 @@ pub async fn search_file_contents(
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn start_search_filenames_stream(
-    app_handle: AppHandle,
+    app_handle: HostHandle,
     state: State<'_, AppState>,
     mut request: SearchFilenamesRequest,
 ) -> Result<serde_json::Value, String> {
@@ -5518,9 +4277,9 @@ pub async fn start_search_filenames_stream(
     .unwrap_or_else(|_| serde_json::json!({ "searchId": "", "limit": limit })))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn start_search_file_contents_stream(
-    app_handle: AppHandle,
+    app_handle: HostHandle,
     state: State<'_, AppState>,
     mut request: SearchFileContentsRequest,
 ) -> Result<serde_json::Value, String> {
@@ -5735,7 +4494,7 @@ pub async fn start_search_file_contents_stream(
     .unwrap_or_else(|_| serde_json::json!({ "searchId": "", "limit": limit })))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn cancel_search(
     state: State<'_, AppState>,
     request: CancelSearchRequest,
@@ -5748,12 +4507,12 @@ pub async fn cancel_search(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_global_config_status() -> Result<bool, String> {
     Ok(openbitfun_core::service::config::GlobalConfigManager::is_initialized())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_model_configs(
     state: State<'_, AppState>,
 ) -> Result<Vec<serde_json::Value>, String> {
@@ -5780,7 +4539,7 @@ pub async fn get_model_configs(
 /// The models.dev bodies never travel: they describe the public models.dev
 /// catalog, which every host refreshes for itself, and only Model Settings reads
 /// them — through `get_local_models_dev_catalogs`, which stays on this machine.
-#[tauri::command]
+// @backend-command
 pub async fn get_ai_model_catalog() -> Result<openbitfun_core::AIModelCatalog, String> {
     openbitfun_core::get_remote_model_catalog().await
 }
@@ -5788,31 +4547,31 @@ pub async fn get_ai_model_catalog() -> Result<openbitfun_core::AIModelCatalog, S
 /// This machine's own models.dev projections, for a controller rendering the
 /// Model Settings surface while a peer is selected. Declared controller-local in
 /// the Product Operation Registry, so it never reaches a peer host.
-#[tauri::command]
+// @backend-command
 pub async fn get_local_models_dev_catalogs(
 ) -> Result<openbitfun_core::LocalModelsDevCatalogs, String> {
     openbitfun_core::get_local_models_dev_catalogs().await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn project_ai_model_reasoning_catalog(
     request: openbitfun_core_types::ReasoningCatalogProjectionRequest,
 ) -> openbitfun_core_types::ReasoningCatalogProjection {
     openbitfun_core::project_ai_model_reasoning_catalog(request).await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_models_dev_catalog_status() -> openbitfun_core_types::ModelsDevCatalogStatus {
     openbitfun_core::get_models_dev_catalog_status().await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn refresh_models_dev_catalog_now(
 ) -> Result<openbitfun_core_types::ModelsDevRefreshResult, String> {
     openbitfun_core::refresh_models_dev_catalog_now().await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn reveal_models_dev_cache_directory() -> Result<(), String> {
     let status = openbitfun_core::get_models_dev_catalog_status().await;
     let cache_path = std::path::PathBuf::from(&status.cache_path);
@@ -5833,7 +4592,7 @@ pub struct IdeControlResultRequest {
     pub timestamp: i64,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn report_ide_control_result(request: IdeControlResultRequest) -> Result<(), String> {
     if !request.success {
         if let Some(error) = &request.error {
@@ -5890,7 +4649,7 @@ async fn file_watch_target(
     Ok((path, None))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn start_file_watch(
     state: State<'_, AppState>,
     request: Option<WorkspaceFileWatchRequest>,
@@ -5901,7 +4660,7 @@ pub async fn start_file_watch(
     file_watch::start_file_watch(path, scoped_recursive.or(recursive)).await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn stop_file_watch(
     state: State<'_, AppState>,
     request: Option<WorkspaceFileWatchRequest>,
@@ -5911,7 +4670,7 @@ pub async fn stop_file_watch(
     file_watch::stop_file_watch(path).await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_watched_paths() -> Result<Vec<String>, String> {
     file_watch::get_watched_paths().await
 }
@@ -5919,313 +4678,16 @@ pub async fn get_watched_paths() -> Result<Vec<String>, String> {
 /// Whether filesystem changes still reach product surfaces, and why not.
 /// `LocalOnly`: the watcher is a host-side resource and is not used for remote
 /// workspaces, which do their own remote IO.
-#[tauri::command]
+// @backend-command
 pub async fn get_file_watch_status() -> Result<file_watch::FileWatchStatus, String> {
     Ok(file_watch::get_file_watch_status())
 }
 
 /// Re-registers every watched root on a fresh native watcher so a surface can
 /// recover from a backend failure after the user fixes its cause.
-#[tauri::command]
+// @backend-command
 pub async fn retry_file_watch() -> Result<(), String> {
     file_watch::retry_file_watch().await
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubscriptionProviderRequest {
-    pub provider: openbitfun_core::infrastructure::subscription_auth::SubscriptionProvider,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubscriptionLoginRequest {
-    pub provider: openbitfun_core::infrastructure::subscription_auth::SubscriptionProvider,
-    pub session_id: String,
-    #[serde(default)]
-    pub method: Option<openbitfun_core::infrastructure::subscription_auth::SubscriptionLoginMethod>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubscriptionAccountInstanceRequest {
-    pub provider: openbitfun_core::infrastructure::subscription_auth::SubscriptionProvider,
-    pub account_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubscriptionAccountEnabledRequest {
-    pub provider: openbitfun_core::infrastructure::subscription_auth::SubscriptionProvider,
-    pub account_id: String,
-    pub enabled: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubscriptionAccountLoginRequest {
-    pub provider: openbitfun_core::infrastructure::subscription_auth::SubscriptionProvider,
-    pub account_id: String,
-    pub session_id: String,
-    #[serde(default)]
-    pub method: Option<openbitfun_core::infrastructure::subscription_auth::SubscriptionLoginMethod>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubscriptionAccountQuotaRequest {
-    pub provider: openbitfun_core::infrastructure::subscription_auth::SubscriptionProvider,
-    pub account_id: String,
-    /// Saved API-key configuration on this host; absent retains account-slot lookup.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
-    #[serde(default)]
-    pub force_refresh: bool,
-}
-
-async fn configured_ai_proxy(
-    state: &State<'_, AppState>,
-) -> Result<Option<openbitfun_core::service::config::types::ProxyConfig>, String> {
-    let global_config: openbitfun_core::service::config::GlobalConfig = state
-        .config_service
-        .get_config(None)
-        .await
-        .map_err(|e| format!("Failed to get configuration: {}", e))?;
-
-    Ok(global_config
-        .ai
-        .proxy
-        .enabled
-        .then_some(global_config.ai.proxy))
-}
-
-#[tauri::command]
-pub async fn list_subscription_accounts(
-) -> Result<Vec<openbitfun_core::infrastructure::subscription_auth::SubscriptionAccount>, String> {
-    Ok(openbitfun_core::infrastructure::subscription_auth::list_accounts().await)
-}
-
-#[tauri::command]
-pub async fn list_subscription_account_instances() -> Result<
-    Vec<openbitfun_core::infrastructure::subscription_auth::SubscriptionAccountInstance>,
-    String,
-> {
-    openbitfun_core::infrastructure::subscription_auth::list_account_instances()
-        .await
-        .map_err(|error| format!("Failed to list subscription account instances: {error:#}"))
-}
-
-#[tauri::command]
-pub async fn start_subscription_account_login(
-    state: State<'_, AppState>,
-    request: SubscriptionAccountLoginRequest,
-) -> Result<openbitfun_core::infrastructure::subscription_auth::LoginStartResult, String> {
-    let options = openbitfun_core::infrastructure::subscription_auth::SubscriptionHttpOptions::new(
-        configured_ai_proxy(&state).await?,
-        false,
-    );
-    openbitfun_core::infrastructure::subscription_auth::start_account_login_with_options(
-        request.provider,
-        request.account_id,
-        request.session_id,
-        request.method,
-        options,
-    )
-    .await
-    .map_err(|error| format!("Failed to start subscription account login: {error:#}"))
-}
-
-#[tauri::command]
-pub async fn get_subscription_account_quota(
-    state: State<'_, AppState>,
-    request: SubscriptionAccountQuotaRequest,
-) -> Result<openbitfun_core_types::subscription::SubscriptionQuotaSnapshot, String> {
-    let options = openbitfun_core::infrastructure::subscription_auth::SubscriptionHttpOptions::new(
-        configured_ai_proxy(&state).await?,
-        false,
-    );
-    if let Some(model_id) = request.model_id.as_ref() {
-        use openbitfun_core::infrastructure::subscription_auth::{
-            opencode_quota, SubscriptionProvider,
-        };
-        use openbitfun_core::service::config::types::AuthConfig;
-        if request.provider != SubscriptionProvider::Opencode
-            || request.account_id != format!("model:{model_id}")
-        {
-            return Err("Invalid model quota binding".into());
-        }
-        let model = state
-            .config_service
-            .get_ai_models()
-            .await
-            .map_err(|_| "Could not read model configuration")?
-            .into_iter()
-            .find(|model| model.id == *model_id)
-            .ok_or("Model configuration is unavailable")?;
-        if !matches!(model.auth, AuthConfig::ApiKey) {
-            return Err("OpenCode Go allowance requires API-key authentication".into());
-        }
-        if model.custom_headers.as_ref().is_some_and(|headers| {
-            (!headers.is_empty() && model.custom_headers_mode.as_deref() == Some("replace"))
-                || headers.keys().any(|name| {
-                    name.eq_ignore_ascii_case("authorization")
-                        || name.eq_ignore_ascii_case("x-api-key")
-                })
-        }) {
-            return Ok(opencode_quota::unavailable(
-                &request.account_id,
-                "opencode_custom_auth",
-            ));
-        }
-        let observation = opencode_quota::read_api_key_quota(
-            &model.base_url,
-            &model.api_key,
-            &request.account_id,
-            &options,
-        )
-        .await
-        .map_err(|_| "Could not read OpenCode allowance")?;
-        let current = state
-            .config_service
-            .get_ai_models()
-            .await
-            .map_err(|_| "Could not revalidate model configuration")?;
-        if !current.iter().any(|entry| {
-            entry.id == model.id
-                && entry.api_key == model.api_key
-                && entry.base_url == model.base_url
-                && entry.auth == model.auth
-                && entry.custom_headers == model.custom_headers
-                && entry.custom_headers_mode == model.custom_headers_mode
-        }) {
-            return Err(
-                "Model authorization changed while querying allowance; refresh again".into(),
-            );
-        }
-        return Ok(observation);
-    }
-    openbitfun_core::infrastructure::subscription_auth::read_account_quota_with_options(
-        request.provider,
-        &request.account_id,
-        request.force_refresh,
-        &options,
-    )
-    .await
-    .map_err(|error| format!("Failed to read subscription account quota: {error:#}"))
-}
-
-#[tauri::command]
-pub async fn logout_subscription_account_instance(
-    request: SubscriptionAccountInstanceRequest,
-) -> Result<openbitfun_core::infrastructure::subscription_auth::SubscriptionLogoutResult, String> {
-    openbitfun_core::infrastructure::subscription_auth::logout_account(
-        request.provider,
-        &request.account_id,
-    )
-    .await
-    .map_err(|error| format!("Failed to logout subscription account instance: {error:#}"))
-}
-
-#[tauri::command]
-pub async fn set_subscription_account_enabled(
-    request: SubscriptionAccountEnabledRequest,
-) -> Result<openbitfun_core::infrastructure::subscription_auth::SubscriptionAccountInstance, String>
-{
-    openbitfun_core::infrastructure::subscription_auth::set_account_instance_enabled(
-        request.provider,
-        &request.account_id,
-        request.enabled,
-    )
-    .await
-    .map_err(|error| format!("Failed to set subscription account eligibility: {error:#}"))
-}
-
-#[tauri::command]
-pub async fn refresh_subscription_account_instance(
-    state: State<'_, AppState>,
-    request: SubscriptionAccountInstanceRequest,
-) -> Result<openbitfun_core::infrastructure::subscription_auth::SubscriptionAccountInstance, String>
-{
-    let options = openbitfun_core::infrastructure::subscription_auth::SubscriptionHttpOptions::new(
-        configured_ai_proxy(&state).await?,
-        false,
-    );
-    openbitfun_core::infrastructure::subscription_auth::refresh_account_instance_with_options(
-        request.provider,
-        &request.account_id,
-        &options,
-    )
-    .await
-    .map_err(|error| format!("Failed to refresh subscription account instance: {error:#}"))
-}
-
-#[tauri::command]
-pub async fn start_subscription_login(
-    state: State<'_, AppState>,
-    request: SubscriptionLoginRequest,
-) -> Result<openbitfun_core::infrastructure::subscription_auth::LoginStartResult, String> {
-    let proxy_config = configured_ai_proxy(&state).await?;
-    let options = openbitfun_core::infrastructure::subscription_auth::SubscriptionHttpOptions::new(
-        proxy_config,
-        false,
-    );
-    openbitfun_core::infrastructure::subscription_auth::start_login_with_method_and_options(
-        request.provider,
-        request.session_id,
-        request.method,
-        options,
-    )
-    .await
-    .map_err(|e| format!("Failed to start subscription login: {e:#}"))
-}
-
-#[tauri::command]
-pub async fn get_subscription_login_status(
-    request: SubscriptionLoginRequest,
-) -> Result<openbitfun_core::infrastructure::subscription_auth::LoginSessionSnapshot, String> {
-    openbitfun_core::infrastructure::subscription_auth::login_status(
-        request.provider,
-        &request.session_id,
-    )
-    .await
-    .map_err(|e| format!("Failed to get subscription login status: {e:#}"))
-}
-
-#[tauri::command]
-pub async fn cancel_subscription_login(request: SubscriptionLoginRequest) -> Result<(), String> {
-    openbitfun_core::infrastructure::subscription_auth::cancel_login(
-        request.provider,
-        &request.session_id,
-    )
-    .await
-    .map_err(|e| format!("Failed to cancel subscription login: {e:#}"))
-}
-
-#[tauri::command]
-pub async fn logout_subscription_account(
-    request: SubscriptionProviderRequest,
-) -> Result<openbitfun_core::infrastructure::subscription_auth::SubscriptionLogoutResult, String> {
-    openbitfun_core::infrastructure::subscription_auth::logout(request.provider)
-        .await
-        .map_err(|e| format!("Failed to logout subscription account: {e:#}"))
-}
-
-#[tauri::command]
-pub async fn refresh_subscription_account(
-    state: State<'_, AppState>,
-    request: SubscriptionProviderRequest,
-) -> Result<openbitfun_core::infrastructure::subscription_auth::SubscriptionAccount, String> {
-    let proxy_config = configured_ai_proxy(&state).await?;
-    let options = openbitfun_core::infrastructure::subscription_auth::SubscriptionHttpOptions::new(
-        proxy_config,
-        false,
-    );
-    openbitfun_core::infrastructure::subscription_auth::refresh_account_with_options(
-        request.provider,
-        &options,
-    )
-    .await
-    .map_err(|e| format!("Failed to refresh subscription account: {e:#}"))
 }
 
 #[cfg(test)]
@@ -6394,7 +4856,7 @@ mod remote_guard_tests {
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn workspace_file_upload(
     request: openbitfun_core::service::filesystem::upload::WorkspaceUploadRequest,
 ) -> Result<serde_json::Value, String> {
@@ -6432,34 +4894,7 @@ mod file_workspace_id_contract_tests {
     }
 }
 
-#[cfg(test)]
-mod quota_request_compatibility_tests {
-    use super::SubscriptionAccountQuotaRequest;
-    #[test]
-    fn legacy_account_request_round_trips_without_a_model_binding() {
-        let old = serde_json::json!({"provider":"codex","accountId":"codex","forceRefresh":false});
-        let request: SubscriptionAccountQuotaRequest = serde_json::from_value(old.clone()).unwrap();
-        assert!(request.model_id.is_none());
-        assert_eq!(serde_json::to_value(request).unwrap(), old);
-        let minimal: SubscriptionAccountQuotaRequest = serde_json::from_value(
-            serde_json::json!({"provider":"opencode","accountId":"opencode"}),
-        )
-        .unwrap();
-        assert!(!minimal.force_refresh);
-        assert!(minimal.model_id.is_none());
-    }
-    #[test]
-    fn model_binding_is_explicit_and_does_not_repurpose_the_legacy_account_id() {
-        let request: SubscriptionAccountQuotaRequest = serde_json::from_value(serde_json::json!({
-            "provider":"opencode","accountId":"model:fixture","modelId":"fixture"
-        }))
-        .unwrap();
-        assert_eq!(request.model_id.as_deref(), Some("fixture"));
-        assert_eq!(request.account_id, "model:fixture");
-    }
-}
-
-#[tauri::command]
+// @backend-command
 pub async fn get_workspace_icon(
     state: State<'_, AppState>,
     request: openbitfun_core::service::workspace::WorkspaceIconRequest,
@@ -6470,16 +4905,18 @@ pub async fn get_workspace_icon(
         .await
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn set_workspace_icon(
     state: State<'_, AppState>,
     request: openbitfun_core::service::workspace::SetWorkspaceIconRequest,
 ) -> Result<openbitfun_core::service::workspace::WorkspaceIconSnapshot, String> {
-    state.workspace_service.set_workspace_icon(request).await
+    let snapshot = state.workspace_service.set_workspace_icon(request).await?;
+    crate::fleet::refresh_local_now().await;
+    Ok(snapshot)
 }
 
 /// Detect Magpie on the selected inference host without running inference.
-#[tauri::command]
+// @backend-command
 pub async fn probe_magpie_gateway(
     state: State<'_, AppState>,
     request: openbitfun_core_types::magpie::MagpieProbeRequest,

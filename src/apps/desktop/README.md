@@ -5,22 +5,51 @@ For development commands, see [AGENTS.md](AGENTS.md) and the repository
 
 ## Window resizing
 
-The main window keeps its content visible while resizing or maximizing. Continuous
-resizing briefly batches expensive transcript and terminal measurements, with
-regular updates during the drag. Single adjustments use normal live layout;
-macOS releases the batch as soon as the native drag ends. Conversations, draft
-text and editor views remain mounted, with no resize cover, logo or reveal animation.
-On macOS the main WebView follows its native container immediately, including
-when embedded browsers are open. Browser children retain their own bounds.
-The opaque scene background is also painted underneath the WebView by AppKit,
-so newly exposed edges retain the page color while WebKit catches up. The sidebar
-keeps its native material. Theme changes and sidebar geometry update this paint;
-translucent or image-backed scene surfaces retain their original composition.
+The desktop app is a native NSH app: the window, menus, tray and resizing belong
+to the native shell (AppKit on macOS, Win32 on Windows, GTK on Linux) and the UI
+is laid out natively, with no WebView to resize. The backend runs in the same
+process and is reached through the `openbitfun/native` module.
 
-To compare WebView rendering cost without the native sidebar material on macOS
-and Windows, start the app with `OPENBITFUN_NATIVE_WINDOW_MATERIAL=0`. The main
-window then uses the opaque fallback that Windows builds before 22H2 already use;
-the default is unchanged.
+## Workspace file previews
+
+Open a video or audio file in Files to play up to 32 MiB using the viewing device’s codecs. Local and remote workspaces use the same player. On Windows it uses WebView2. Windows N editions may also need the [Media Feature Pack](https://support.microsoft.com/en-us/windows/experience/platform-variants/media-feature-pack-list-for-windows-n-editions).
+
+On Linux, playback uses WebKitGTK and GStreamer. If an H.264 MP4 fails to play on Ubuntu 24.04, install the demuxer, parser and decoder plugins on the machine running the desktop UI, then restart the app.
+
+```sh
+sudo apt install gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
+```
+
+If WebKit exits with `bwrap: setting up uid map: Permission denied` on Ubuntu 24.04, AppArmor is blocking its sandbox from starting. The Linux tarball includes an application profile for this case. For a root-owned installation under `/opt/openbitfun`, load the profile and restart OpenBitFun. It applies to this executable path and lets WebKit keep its sandbox enabled. [Ubuntu user namespace restrictions](https://documentation.ubuntu.com/release-notes/24.04/)
+
+```sh
+sudo install -m 0644 /opt/openbitfun/openbitfun-nsh.apparmor /etc/apparmor.d/openbitfun-nsh
+sudo apparmor_parser -r /etc/apparmor.d/openbitfun-nsh
+```
+
+CSV and TSV open in the source editor. Choose **Preview** to read the saved UTF-8 file as a table. ZIP, TAR and TAR.GZ archives open as read-only lists of entry names.
+
+## Hand a conversation to another external agent
+
+Start a workspace chat with **External agents → Claude Code**. When its answer
+finishes, click **Claude Code** beside the input and choose **Antigravity CLI**
+to review the design. Then choose **Codex** to implement the plan. Each answer
+shows who wrote it. The last agent stays selected for follow-ups.
+
+The strip above the input shows the next recipient. Click the turn count to
+review the exact text, uncheck individual exchanges, or clear **Select all**.
+**Undo switch** keeps your draft. The recipient changes when the host accepts
+your message. Each agent keeps its own session and model settings.
+
+By default, the recipient gets up to six recent completed exchanges since it
+last answered, limited to 16,000 characters in total. Prior attachments, tool
+output and private reasoning are excluded. Slash commands carry no extra
+history. Clearing the selection leaves the recipient's own history intact.
+
+The executing host must support handoffs. Wait for running and queued messages
+to finish before switching. The same controls work in either split pane.
+Native chats, read-only imported history, IM bots and detached jobs do not
+offer this switch.
 
 ## Model selection and smart routing
 
@@ -115,25 +144,122 @@ completion quality, total latency, model/cache usage and auxiliary request cost.
 ## Remote Connect
 
 Sign in with the same OpenBitFun account on each device, using the same GitHub
-or email-code login method. The official Relay needs no user deployment. The
-official Relay and **Same network** (the embedded LAN Relay) can run at the same
-time. Each tab shows its own connection and connected browsers; **Disconnect** affects that tab only.
-Closing a connection code keeps an established connection running.
+or email-code login method. Official 2.0 services (`https://super.openbitfun.com`)
+need no user deployment. While signed in with remote control enabled, Desktop
+automatically joins the account's **OpenBitFun Link** device network so other
+account devices, the phone app, and browsers signed in at
+`https://super.openbitfun.com/` can operate it over OBP.
 
-**My devices**, Peer Device Mode, account synchronization and account-device detached dispatch
-use the official Relay. Starting or stopping the LAN Relay does not switch their
-account or endpoint. LAN invitations advertise the selected network interface;
-select it again and create a new invitation after changing networks.
+The 1.x **Same network** mode (the embedded LAN Relay), the standalone OBP LAN
+listener, LAN pairing QR codes, and 1.x Relay pairing invitations were retired
+in OpenBitFun 2.0. Devices on the same network automatically use a direct LAN
+P2P route over OpenBitFun Link without switching modes or starting a local
+Relay server; otherwise Link uses hole punching or peer/server relay fallback.
+Desktop still keeps a loopback-only OBP listener on `127.0.0.1` for browsers on
+the same computer.
 
-The official device session is restored on restart. The embedded LAN connection
-is temporary and starts when requested. Builds that previously saved a temporary
-LAN session in the account slot attempt to restore the official Relay from the
-shared identity; failed sign-in leaves the previous credential on disk. Signing
-out closes both connections.
+Desktop restores the account directory session on restart and uses the shared
+[device credential renewal schedule](../cli/README.md#always-on-account-device-host).
+Signing out leaves OpenBitFun Link and clears the local device session.
 
-Both modes require the online identity service for sign-in. Same-network mode
-does not provide offline login. See the [Relay FAQ](../relay-server/FAQ.md) for
-privacy, service availability, and private-deployment requirements.
+Account sign-in requires the online identity service (`auth.openbitfun.com`);
+there is no offline login flow. See the [Relay & connection FAQ](../relay-server/FAQ.md)
+for privacy, service availability, and self-hosting requirements.
+
+## Remote desktop
+
+On the computer you want to reach, sign in and turn on **Allow other devices
+to control this device** in **Devices**. In OpenBitFun Desktop or the
+[phone app](../mobile-nsh/README.md), sign in to the same account, select
+that computer and choose **Remote desktop**. The host needs an active
+graphical user session. Selecting an SSH workspace does not select a screen.
+The browser client cannot open the native Link tunnel.
+
+When both devices support it, the host starts an isolated Glass media
+process for this session over OpenBitFun Link. No second login or pairing
+code is needed. An interactive connection to an older 2.0 build may still
+need the Sunshine and Moonlight-Web components. Keep older configuration
+files in place. **View only** and the explicit transfer controls need the
+new path. View-only sessions cannot send input, unlock or access data.
+On a desktop host the session indicator shows who is connected and which
+sessions are view only. End the specific session you want to disconnect.
+
+If macOS or iOS asks for local network access, allow it to reach nearby
+devices directly. You can review this choice in **Privacy & Security →
+Local Network**. A blocked LAN path may require a relay.
+
+- Use **Quality & display** to select a monitor and set limits. Resolution,
+  frame rate and bitrate adjust as the window and network change. The host
+  monitor keeps its original mode. HEVC requires compatible hardware and
+  playback support. AVC and a JPEG compatibility mode are also available.
+  The viewer waits for a correctly sized picture before enabling control.
+  Windows can reserve three- and four-finger touch for system gestures.
+  Switch to mouse mode if the target app does not receive your touches.
+- Use the viewer shortcut menu for key combinations reserved by the local
+  system. A lost connection releases held keys and mouse buttons. The viewer
+  can adapt letter shortcuts to a different host keyboard layout. Support
+  depends on the desktop sharing its layout. If a shortcut is unavailable,
+  use **Send shortcut**. For regular typing, choose the input method on the
+  remote computer or use clipboard paste.
+- With **Sync clipboard** enabled, copy after connecting. The new session
+  does not automatically share existing clipboard contents. Desktop clients
+  support text, images and files. On a phone you can explicitly send the
+  current item with **Send and paste phone clipboard**. Changing focus
+  while waiting for confirmation cancels the keystroke. Wait for large
+  copies to finish before retrying a paste.
+- Under **Transfer files**, choose **Send files** or **Send folder**.
+  To bring files back, copy them on the remote desktop, then choose
+  **Receive copied files**. Explicit transfers save in Downloads, preserve
+  existing names by choosing a new name and package directories as ZIPs.
+  Keep the session open until the transfer is confirmed. During a brief
+  network outage the viewer retries the current transfer from its last
+  acknowledged position. **Cancel** stops the transfer. Closing the session
+  ends it, so reconnecting in a new session requires selecting the files again.
+
+### Host permissions and unlock
+
+On the host, open **Devices → Remote desktop access** after enabling remote
+control. Choose **Check again** to check screen capture and input permissions.
+On macOS, **Request recording** and **Request input** each request one
+permission. If macOS has already asked, open **System Settings → Privacy &
+Security** and check **Screen & System Audio Recording** and **Accessibility**
+for the app or helper named by macOS. Then choose **Check again**. Screen
+recording alone lets you use **View desktop only**.
+
+Linux needs `libpipewire-0.3.so.0` even on X11 (Ubuntu 24.04
+package `libpipewire-0.3-0t64`). Wayland also needs a screen-sharing
+portal and a supported input provider. A local permission dialog may
+require someone at the host.
+
+For Linux source builds, install `pkg-config`, `libpipewire-0.3-dev`,
+`libclang-dev`, `nasm`, `libgstreamer1.0-dev` and
+`libgstreamer-plugins-base1.0-dev`. On Ubuntu 22.04 run
+`bash scripts/ci/prepare-remote-desktop-linux.sh` from the repository root.
+Apply the printed `export PKG_CONFIG_PATH=…` in the build shell to use the
+compatible SPA headers without replacing system libraries.
+
+Automatic unlock is off by default. Enable **Allow unlocking this device**
+locally on the host with the current OS account. The encrypted credential
+stays there. Turning off unlock removes that credential. If prompted,
+update the unlock service on the host and confirm the system authorization.
+An incompatible service will not receive a credential.
+
+- Windows unlock is limited to a signed-in local console session. Windows
+  validates the password or PIN at unlock time.
+- macOS also requires Accessibility permission for `openbitfun-rd-service`.
+- Linux requires PAM, systemd-logind and a lock screen that supports
+  system unlock for the active local graphical session.
+
+Locking again, switching users or revoking control ends the session and its
+clipboard and file access. Reconnect after restoring access. An ordinary
+network interruption can reconnect within the same session.
+
+When a Windows or Linux host offers **Lock and disconnect**, finish any
+transfers, select the command in the viewer and confirm the computer name.
+Only an active control session can request the lock. Close other remote
+desktop sessions first. If the host cannot confirm the lock, check its
+screen before leaving it unattended. Closing a window or losing the network
+does not request a lock. This action is unavailable on macOS hosts.
 
 ## Writing a LaTeX paper
 
@@ -215,6 +341,43 @@ Path-scoped rules load only after a matching file is read, and only when the
 Claude family is selected. Use `/reload instructions` after changing the files
 to rebuild startup context on the next message.
 
+## Conversation whiteboard
+
+In a workspace conversation, open the tools pane from the header and select
+**Whiteboard**, or choose **Whiteboard** from the composer's **+** menu. Draw, type or connect shapes while the conversation stays open.
+Choose **Sticky note** (or press **N** in the canvas), then double-click it to write.
+**Attach selection** and **Attach board** capture a snapshot for the next message.
+The main Agent uses the local Excalidraw+ tool conventions. Use
+`search_scene_content` to find labels and connectors, `edit_scene_content`
+to change them, and `create_mermaid_diagram` or `create_diagram` to draw.
+It can also create sticky notes, tables, charts and slide frames, transform
+elements, check layout and take PNG screenshots. Tool calls in one turn share
+a draft. Choose **Apply to whiteboard** to apply the draft in one undo step.
+Desktop renders drafts and screenshots in its built-in WebView, even with the
+whiteboard sidebar closed. A standalone headless Agent uses Chromium, Chrome or
+Edge on its own host. The attached board stays in the workspace.
+
+| Personal whiteboard action | Agent tools |
+| --- | --- |
+| Inspect the attached scene or selection | `list_scenes`, `get_scene`, `get_scene_content`, `search_scene_content` |
+| Change shapes, labels, connections and stacking order | `edit_scene_content`, `transform_elements` |
+| Draw or revise a diagram from stored source | `create_mermaid_diagram`, `create_diagram`, `get_diagram` |
+| Add notes, data or an embedded image | `create_sticky_notes`, `create_chart`, `create_table`, `add_image` |
+| Inspect placement and render a PNG | `check_scene_layout`, `take_screenshot` |
+| Build and maintain slide frames | `create_slide`, `compose_slide`, `compose_slides`, `list_slides`, `update_slide`, `duplicate_slide`, `delete_slide`, `set_slide_animations` |
+| Look up drawing conventions | `read_freeform_format`, `read_diagram_format`, `read_presentation_format` |
+
+The local tools follow the [public Excalidraw+ conventions](https://plus.excalidraw.com/docs/mcp/tools).
+The scene ID is scoped to the attached conversation. Image imports accept
+embedded data URLs. Slide notes and reveal steps are saved as frame metadata.
+The layout checker reports text overlaps and text or elements outside their
+containers and frames. Tool schemas describe the options available locally.
+
+If a captured object changed, attach a fresh snapshot and ask for a new proposal.
+The working scene and its review files live in the workspace under
+`.openbitfun/whiteboards/`. Each conversation has its own canvas.
+Use **Add to whiteboard** on a Mermaid reply to continue editing its diagram.
+
 ## Independent MiniApps
 
 MiniApps use a customizable titlebar in independent windows, with native macOS
@@ -266,28 +429,25 @@ the document and retains saved data; save unsaved page state before confirming.
 The source closes only after the destination is ready. One installed app is bound
 to one workspace per host until its instance is stopped.
 
-Each native window uses a separately built **MiniApp Shell**, which contains only
-the window, local system adapters and private IPC. Agent execution, storage,
-tasks and instance management stay in the shared OpenBitFun host. macOS exports
-copy this small executable plus the icon and app identity; Windows/Linux entries
-point to the installed shell. The full Desktop program is never copied into an
-export. Updating an older system app upgrades its executable while retaining
-its launch identity and saved data.
+Each standalone MiniApp window is opened directly by the native NSH desktop
+shell (`src/nsh-ui/src/miniAppWindows.tsx`) over the host shell channel, sharing
+the OpenBitFun host's instance registry, storage, worker runtime, and native OS
+dialogs without a separate sidecar binary. macOS exports write a lightweight
+shell launcher script plus the MiniApp ICNS icon and app identity; Windows and
+Linux entries invoke the installed OpenBitFun executable with
+`--miniapp-launch <manifest>`. The full Desktop binary is never copied into an
+export. Updating an older system app upgrades its launcher and icon while
+retaining its launch identity and saved data.
 
-On macOS, Dock icons come from each MiniApp bundle's own ICNS. Independent
-windows and system installations use the same catalog glyph and fixed brand
-watermark, with a rounded body and transparent canvas inset. The shell always
-uses bundled resources, including beside a development host, so Tauri cannot
-replace the Dock icon with the OpenBitFun development icon. After upgrading an
-older exported app, choose **Update system app**, then quit and reopen that
-MiniApp to load the new executable and icon.
+On macOS, Dock icons for exported MiniApp bundles come from each bundle's own
+ICNS, using the catalog glyph and fixed brand watermark with a rounded body and
+transparent canvas inset. After upgrading an older exported app, choose
+**Update system app**, then quit and reopen that MiniApp to load the updated
+launcher and icon.
 
-The normal development and packaging commands prepare the optimized shell
-automatically. After changing shell Rust/HTML during an existing development
-session, run `pnpm run prepare:miniapp-shell` before reopening the MiniApp.
-Direct Cargo Desktop builds need the same preparation once. Packaging uses
-Tauri's `externalBin` for platform placement and signing; raw builds require the
-adjacent `openbitfun-miniapp-shell` executable (`.exe` on Windows).
+Standalone MiniApp windows are built as part of the standard NSH desktop bundle
+(`pnpm run desktop:dev` / `pnpm run desktop:build`) with no separate sidecar
+build step.
 
 An independent window displays its own Agent permission requests through the
 shared runtime mailbox. Legacy MiniApps that call `agent.cancelStaleRuns` on every
@@ -329,101 +489,7 @@ Free-model requests include OpenCode gateway headers and map the session's Bash
 and Read tools to the gateway's lowercase names. If the model requests a tool
 that the session does not provide, the request ends with an explicit error.
 The public free-model route uses matching session headers and excludes the old
-request header. This compatibility applies to the public Zen API-key connection;
-it does not reroute Console OAuth credentials. To use a free model on this path,
-choose OpenCode Zen with API-key authentication and leave the key empty (or use
-the literal `public`).
-Console OAuth remains a separate Zen authentication option; existing account
-credentials and saved model configurations are retained.
-
-## ZCode subscriptions
-
-In **Settings → Models → Subscription accounts**, sign in to **ZCode**. ZCode
-asks you to choose **Z.ai** or **BigModel** when you start sign-in. Connected
-regional accounts stay visible separately under ZCode so each can be imported or
-signed out. Finish sign-in in the browser, return to OpenBitFun, choose **Use as
-model**, then select models from the live catalog. Authorization runs on the model
-host; the verification page can be opened on another device. Credentials are kept
-in OpenBitFun's vault.
-
-ZCode browser sign-in reuses or creates the selected project's `zcode-api-key`
-(a team's `zcode-team-api-key`) and uses the Coding Plan Messages endpoint.
-Personal subscriptions and assigned team seats are supported. ZCode Start/gift
-plans are separate routes and are not imported by this channel. A missing plan
-or unavailable catalog returns an error instead of selecting another plan.
-
-The real authorization-init endpoints were exercised on 2026-10-19. Completing
-sign-in and model inference require the user's account; initialization alone
-does not verify subscription eligibility or model availability.
-
-WorkBuddy (China) and WorkBuddy AI (international) subscriptions were removed
-after the vendor stopped supporting subscription access through OpenBitFun.
-Existing model configurations and vault credentials are preserved: a model still
-pointing at either product shows a removed-provider notice instead of a sign-in
-or import action, and the account stays listed only while this host holds its
-state so it can still be signed out and cleaned up. Recreate those models as an
-API-key provider to keep using them, and do not reintroduce the retired
-request/authorization protocol.
-
-## Subscription allowance
-
-Subscription accounts are grouped by service. Each account has its own identity,
-status, allowance and actions; identical email addresses retain distinct account
-markers. **Add account** starts a new slot on hosts that advertise support.
-Refreshing, importing and signing out target that exact slot; sign-out confirmation
-lists only models and pools which reference it. ZCode keeps one service heading
-with Z.ai/BigModel labels on its account rows.
-
-Connected accounts show allowance in **Settings → Models → Subscription accounts**
-and beside selected accounts in the model editor. Codex shows its reported rate
-windows and additional model limits. ZCode (Z.ai and BigModel) shows its reported
-Coding Plan windows, with MCP calls shown separately. Totals, reset times and plan
-expiry appear only when the provider reports them. Other channels explicitly show
-that allowance lookup is unsupported.
-
-OpenBitFun reads allowance from the account's host, supports manual refresh, and
-refreshes visible active panels once per minute. A failed refresh retains the last
-observation with a stale indicator. Unknown amounts stay unknown; zero and
-unlimited are distinct. These ZCode observations are informational and do not
-change model routing. Older peers without the quota capability show an
-unsupported-host state.
-
-Grok OAuth accounts show the reported billing period and optional on-demand
-usage in the existing subscription account panel. Reads use the selected account,
-including its CLI headers. Peers require `grok_quota_v1`; older account-quota
-support does not imply Grok billing support. These observations are display-only.
-
-OpenCode Go API-key models show 5-hour, weekly and monthly usage in their connection
-editor after the connection is saved. Keys stay on the configuration's host, and
-older peers require the separate `subscription_model_quota_v1` capability before
-receiving model-scoped requests. Invalid keys and keys without Go entitlement show
-distinct messages. Idle windows do not show placeholder reset dates. This endpoint
-does not report monetary balances. Zen/Console balance lookup is unavailable while
-[the upstream balance API request](https://github.com/anomalyco/opencode/issues/10448)
-remains open; use **Open console**. Public free-model access explicitly states that
-remaining free usage and reset times are not exposed. Console OAuth is never sent
-to Go's API-key billing endpoint. Local HTTP/DOM fixtures cover these paths; live account
-billing and physical remote hosts have not been verified.
-
-## Subscription routing status
-
-The Models settings frontend was restored to upstream/main on 2026-10-16.
-That rollback withdrew the earlier account cards, quota panels, account/channel
-editors, enhanced usage displays, chat diagnostics and account-aware frontend
-API/Peer wiring. The current subscription sign-in and allowance panels are
-described above.
-Existing account credentials and configurations are retained; this UI rollback
-does not enable, disable or clear account pools.
-
-The native backend still supports provider-scoped account slots, credential
-isolation and explicit account/channel failover. See the
-[architecture and current limitations](../../../docs/architecture/subscription-account-routing-design.md).
-Earlier full Desktop mock results refer to the withdrawn UI version and do not
-prove integration of these controls in the current Models page. Real providers
-and physical remote hosts remain unverified.
-
-The backend retains account/channel usage attribution; the frontend has its
-original statistics display.
+request header. For a free model, choose OpenCode Zen and leave the key empty or use the literal `public`.
 
 ## Session storage directories
 
@@ -464,7 +530,7 @@ and the human cursor were untouched. The measured 466 ms includes observation,
 not model reasoning. This proves the tested controls, not universal support for
 every application.
 
-Claw, Cowork, Standard and Creative agents can use ComputerUse directly; the
+Claw, Standard, Ultimate and Creative agents can use ComputerUse directly; the
 ComputerUse subagent is optional. Known input sequences can use `app_batch` with
 one final observation. Every step is checked before the first input, including
 image identities, coordinate ranges and grid indices. A partial failure retains completed input receipts so
@@ -548,8 +614,9 @@ to belong to an AT-SPI application selected by PID. A running session cannot
 silently rebind its stream within the same generation.
 Applications must expose accessibility information for semantic control.
 
-The `.deb` package declares GStreamer and portal runtime dependencies. For an
-AppImage or a directly launched development binary on Ubuntu, install:
+The native Linux package is a tarball (`OpenBitFun-Desktop-<version>-linux-<arch>.tar.gz`)
+that declares no system dependencies. For it, or a directly launched development
+binary on Ubuntu, install:
 
 ```bash
 sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-plugins-good xdg-desktop-portal xdg-desktop-portal-gnome
@@ -575,6 +642,33 @@ For a headless fixture run, use
 real desktop and asks you to select its dedicated fixture window in the system
 picker. These fixtures require Node.js 22/24, Rust, `python3-gi` and GTK 3; the
 portal fixture also needs the runtime packages listed above.
+
+## Desktop packages
+
+`pnpm run desktop:build` writes the package for the current operating system to
+`target/desktop-nsh/`. Local and GitHub downloads use the same names.
+
+| System | Package |
+| --- | --- |
+| Windows | `OpenBitFun-Desktop-<version>-windows-x64.exe` |
+| macOS | `OpenBitFun-Desktop-<version>-macos-<arch>.dmg` |
+| Linux | `OpenBitFun-Desktop-<version>-linux-<arch>.tar.gz` |
+
+Use `arm64` for Apple silicon and ARM64 Linux, or `x64` for Intel Macs and
+x86-64 Linux. To repackage existing release binaries, run
+`pnpm run desktop:build -- --skip-build`. After a successful build, the
+packager moves files with the old names for the same product, version and
+target into a `previous-packages-<id>/` subdirectory, including old Windows
+desktop ZIPs. Windows builds require Inno Setup 6 to create the installer.
+
+### macOS packaging
+
+Open the DMG and drag `OpenBitFun.app` onto Applications to install.
+Pass `--updater-archive` to also create
+`OpenBitFun-Desktop-<version>-macos-<arch>.app.tar.gz` for the updater.
+DMG creation needs Python 3.11 or newer with pip. Packaging searches `python3`,
+versioned interpreters, Homebrew, python.org, pyenv, and uv; set
+`OPENBITFUN_DMG_PYTHON` only to force a specific executable.
 
 ## macOS application icon builds
 
@@ -662,15 +756,15 @@ gently flowing wave along the rising surface.
 Hover for the percentage, or select it to reopen the progress card.
 Hover subtly enlarges and brightens the circle itself, and pressing gently
 compresses it. The surrounding hit area stays transparent, while keyboard focus
-retains the design-system focus ring. Reduced motion keeps this feedback stationary.
+retains the design-system focus ring.
 The progress card retains the version and introduction, with only a progress
 bar along the bottom and no status sentence or percentage text.
 Until the total size is known, a shallow wave flows continuously along the bottom
 of the same circle, with a steady fill level and a tooltip showing the downloading
 status. As soon as the total arrives, the same wave continues flowing while its
 level follows real byte progress. No dot-grid spinner or fabricated percentage
-is shown; reduced motion disables the wave animation and fill transitions.
-Keyboard activation and reduced motion use an immediate handoff; hidden
+is shown.
+Keyboard activation uses an immediate handoff; hidden
 navigation keeps progress in the card.
 
 When the download finishes, the navigation circle changes to a solid success
@@ -683,11 +777,25 @@ Installation restarts OpenBitFun on this device and interrupts its active sessio
 Choosing **Later**, or closing the confirmation, keeps the downloaded update.
 The checkmark remains available whenever you are ready.
 
-Downloaded updates remain available after closing and reopening OpenBitFun.
-After reopening, the current updater requires access to the update server to
-restore installer metadata, but does not download the package again. If this
-step or installation fails, the pending update remains available to retry.
-Use **Download again** in the error dialog if the cached package is damaged.
+Downloaded updates remain available after closing and reopening OpenBitFun; the
+signed package is verified again before installation and is not downloaded again.
+If installation fails, the pending update remains available to retry. Use
+**Download again** in the error dialog if the cached package is damaged.
+
+On macOS the update replaces the application bundle in place (asking for an
+administrator password when the bundle's folder is not writable) and restarts.
+On Windows, install the EXE once to switch from an older portable ZIP to the
+installer update path. On Linux, download the tarball and extract the full
+package into a user-writable directory.
+
+Installed builds of the earlier Tauri-based desktop update into the native app on
+macOS through their usual update flow: the release lists the native package under
+the key those builds read, the bundle keeps their executable name as a link to the
+native runner, and settings, workspaces, sessions and accounts are read from the
+same data directories. On Windows and Linux those builds report that no update
+package exists for their platform; install the native package manually. Window
+size and position, UI-only preferences kept in the old WebView storage, the
+desktop pet window and desktop cards do not carry over.
 
 Application updates always belong to the local desktop, including while viewing
 a peer device or a remote workspace. They do not install software on the peer or
@@ -736,20 +844,19 @@ can be distinguished from a client lifecycle problem.
 
 ## Development startup
 
-Run `pnpm run desktop:dev` from the repository root. The launcher prepares
-Flashgrep and the locked Sherpa speech libraries before compiling Desktop.
-Sherpa libraries or archives are reused from the current target cache or the
-main Git checkout's target cache. If absent, curl downloads the version-specific
-archive, supporting HTTP and SOCKS proxies; Cargo handles extraction and linking.
-Explicit `SHERPA_ONNX_LIB_DIR` and `SHERPA_ONNX_ARCHIVE_DIR` overrides are preserved.
+Run `pnpm run desktop:dev` from the repository root. It builds the UI bundle
+(`nsh build src/apps/desktop-nsh`), the backend library
+(`cargo build -p openbitfun-desktop --lib --profile desktop-dev`) and the runner
+(`src/apps/desktop-nsh/native`, `--features runner`), then starts
+`target/desktop-dev/openbitfun-nsh` with `NSH_APP_DIR=target/desktop-nsh/nsh`. The NSH
+crates require Rust 1.97 or newer.
 
 Development shares the installed app's existing settings, workspaces and sessions
-by default. Both launchers keep a separate development host channel and retain
-the existing session writer and scheduler leases:
+by default:
 
 ```sh
 pnpm run desktop:dev
-pnpm run desktop:preview:debug
+pnpm run desktop:preview:debug   # run the last build without rebuilding
 ```
 
 Use `--isolated-data` for separate development data under the current checkout's
@@ -757,19 +864,6 @@ Use `--isolated-data` for separate development data under the current checkout's
 place and remains accessible with this flag; switching modes does not move or
 delete sessions. Explicit storage environment overrides remain authoritative,
 and `--shared-data` is still accepted as an explicit alias for the default.
-
-To run an independent instance in another worktree, isolate its data and choose
-different ports. Changing ports alone does not separate the development host
-that owns the shared product data:
-
-```sh
-OPENBITFUN_DEV_PORT=1432 pnpm run desktop:dev -- --isolated-data
-```
-
-HMR uses port 1431 in this example; `OPENBITFUN_DEV_HMR_PORT` can override it.
-The launcher supplies the same HTTP URL to Tauri that Vite listens on, and both
-the main window and companion window read that configured URL.
-
 
 ## Windows release signing (maintainers)
 
@@ -792,20 +886,16 @@ Certum/the reseller about regaining access; do not assume the Desktop login can
 export it. Replacing the provisioning seed also requires updating the CI secret
 and potentially reactivating the mobile app.
 
-The workflow compiles with `--no-bundle`, then opens the SimplySign session.
-`--bundle-only` in the Desktop build wrapper runs `tauri bundle` using the same
-product and updater configuration, without recompiling. Tauri signs the NSIS
-payload and installer before generating updater `.sig` files. Since Tauri
-restores the unsigned raw Desktop EXE after bundling, the workflow separately
-signs that EXE before the custom installer hashes and embeds it. Finally, it
-signs the custom installer. Subsequent release staging copies/renames those
-bytes and generates the existing updater/manual-download signatures.
+The workflow packages the native app, opens the SimplySign session and signs
+the runner executable and backend DLL. Inno Setup builds the EXE from these
+files. The workflow signs and tests the installer and adds its detached
+signature for publication.
 
 Verification requires Windows Authenticode trust, the configured signer and a
 timestamp. Any failure blocks artifact upload. A publication run requires all
 three secrets; an artifact-only run with none configured explicitly builds
 unsigned packages. Partial configuration always fails. No PFX/private-key export
-is required, and the existing Tauri updater key remains unchanged.
+is required, and the existing updater signing key remains unchanged.
 
 Login uses a pinned community action, not an official Certum CI API. Its GUI
 login compatibility and any additional certificate PIN prompt must be validated
@@ -818,7 +908,7 @@ Focused checks:
 
 ```sh
 pnpm run check:github-config
-node --test scripts/desktop-tauri-build.test.mjs OpenBitFun-Installer/scripts/build-installer.test.cjs
+node --test scripts/ci/native-release-tooling.test.mjs
 pwsh -NoProfile -File scripts/ci/sign-windows.test.ps1
 ```
 
@@ -918,6 +1008,14 @@ scheduled-job and desktop-result notifications are unavailable there. Ordinary
 WeChat-initiated requests keep their existing cross-device reply path. This feature
 does not add cross-host Peer Device or Detached Dispatch result delivery.
 
+## Pruning session context
+
+In the session composer, `/prune` can recover a long conversation even when its
+model cannot summarize it. It keeps the latest three dialog turns, replaces
+images with text, and keeps earlier user prompts within the compaction budget.
+Use `/prune N` to choose the number of recent turns, or `/prune 0` to keep
+only budgeted user prompts. The original transcript and attachments remain available.
+
 ## Image input limits
 
 For a vision model that accepts only a limited number of images, set **Images
@@ -932,7 +1030,10 @@ their enabled vision models when admitting new attachments, so fallback models
 can accept the same batch. Each model request keeps the newest image-bearing
 messages within that limit and includes an omission notice for pixels left out. The Agent can
 read omitted files again in smaller batches; the original conversation is retained.
-Plain text continuation also applies the limit, including to old tool-image history.
+After the model answers, later requests keep the tool results and available
+image paths so the Agent can reopen a screenshot when needed. Earlier user
+uploads can also become references when the context fills up, even with
+automatic compression off. These changes leave saved attachments intact.
 Each selected model or fallback channel uses its own limit at the executing host;
 older hosts must be upgraded to enforce this optional setting.
 
@@ -1004,8 +1105,9 @@ after repairing configuration. Disabled, deleted and incompatible members are
 skipped. Health is shared when multiple pools refer to the same model configuration.
 
 Image requests are checked before submission and again when selecting a member.
-A text-only member remains eligible when it can call `analyze_image`, the Agent
-allows that tool, and a separate enabled image understanding model is configured.
+A text-only member remains eligible when it can call `view_image`, the Agent
+allows that tool, and a separate enabled image-capable model is available (either
+the image-understanding slot or a multimodal primary/fast default).
 Otherwise the pool skips it and selects a compatible multimodal member. Images
 in inherited context and later user steering follow the same rule; tool-result
 pixels require native image support. Request incompatibility does not mark a
@@ -1080,6 +1182,21 @@ before the first selected-text question. Peer hosts must advertise
 `btw_model_pool_selection_v1` for these typed initial choices; older hosts retain
 the inherited path without silently replacing a pool with its current member.
 
+Settings → AI → Session & Memory → Side questions controls the default for new `/btw`
+sessions (`ai.btw.model_selection`). The default is `{ "kind": "inherit" }`, which
+retains the parent's model, reasoning and pool binding. A fixed model uses
+`{ "kind": "model", "model_ref": "<configured model id>" }`; a pool uses
+`{ "kind": "pool", "pool_id": "<pool id>" }`. An explicit choice inside a side
+question takes precedence and affects only that conversation. Changing the global
+BTW default does not change existing conversations. A different model starts with
+its own default reasoning, while inherited sessions retain the parent's reasoning.
+Unavailable saved choices remain stored and block new side questions until an
+explicit choice repairs or overrides them. Peers expose this setting only when the
+execution host advertises `btw_model_defaults_v1`; settings and model IDs belong to
+that host. SSH/Docker workspace side questions keep their parent's execution root.
+The host returns the committed model target with admission so the selector shows
+the actual choice without depending on a second request.
+
 Peer Device Mode routes pool operations to capable Desktop/CLI hosts. Standalone
 browser clients, detached dispatch, and ACP/external-agent model selection
 do not expose pool selection in this version. Mobile/IM clients can continue a
@@ -1134,3 +1251,30 @@ directory together with `workspace_data.json` in a full backup. A workspace meta
 export does not embed image bytes; missing assets display the default icon with a load warning
 and preserve the saved reference. Unreferenced assets are retained; resetting an icon does
 not delete another record's shared image. Unknown icon versions remain intact.
+
+## Control Desktop from a local application
+
+In **Settings → Device → Browser and desktop control → Local HTTP task control**, enable local HTTP access. Choose a listening port (default 38371), name the integration, select its local project workspaces and create a token. Copy the token while it is displayed. Enter a browser origin only for a web page connecting directly. For a task board with its own backend, keep the token in that backend. Each integration can access only the sessions it creates. Revoke its token in the same settings section.
+
+Send requests to the API address shown in Settings with an `Authorization: Bearer <token>` header. The listener binds to IPv4 loopback. The workspace ID comes from the catalog on this desktop. The following example uses a token supplied through the environment.
+
+```sh
+base=http://127.0.0.1:38371/v1
+curl -sS -H "Authorization: Bearer $OBF_TOKEN" "$base/workspaces"
+
+curl -sS -H "Authorization: Bearer $OBF_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"workspaceId":"WORKSPACE_ID","title":"Review issue 17","prompt":"Summarize the affected code","idempotencyKey":"issue-17-attempt-1"}' \
+  "$base/turns"
+```
+
+| Request | Behavior |
+| --- | --- |
+| `GET /v1/capabilities` | Read the API version, execution host and supported operations. |
+| `GET /v1/workspaces` | List eligible local projects granted to this token. |
+| `POST /v1/turns` | Create a regular desktop session and start its first turn. Returns HTTP 202 with `sessionId`, `turnId`, `workspaceId` and admission state. To continue a session, send its `sessionId` and a fresh idempotency key, omitting the title. |
+| `GET /v1/turns/{turnId}` | Read current status, waiting reason through `awaiting_approval` or `awaiting_input`, and the terminal reply or error when available. |
+| `GET /v1/turns/{turnId}/events` | Subscribe to SSE `snapshot` events with the same bearer header. Use streaming fetch in a browser. Reconnect to receive the current snapshot. |
+| `POST /v1/turns/{turnId}/cancel` | Request cancellation of this turn. Read status to observe settlement. |
+| `POST /v1/turns/{turnId}/open` | Bring the desktop window forward and request navigation to the owning session. |
+
+Repeat a submission with the same key and payload after a lost response. Reusing the key for different content returns HTTP 409. A busy session also returns 409. A browser disconnect leaves an accepted turn running in Desktop. If Desktop exits during handoff, `outcome_unknown` preserves the original IDs for inspection. Desktop does not replay the prompt automatically. Busy work retains Desktop's normal tool and question handling. Remote workspaces, peer hosts and detached workers are outside this listener's execution scope.

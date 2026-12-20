@@ -141,6 +141,8 @@ const requiredSemanticTokens = [
   "color.control.switch.track",
   "color.control.switch.trackChecked",
   "color.control.switch.thumb",
+  "color.control.segmented.track",
+  "color.control.segmented.thumb",
   "color.focus.ring",
   "color.identity.globalSearch.newSession",
   "color.identity.globalSearch.openBrowser",

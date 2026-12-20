@@ -21,10 +21,4 @@
     pointer-events: none;
     user-select: none;
   }
-
-  @media (prefers-reduced-motion: reduce) {
-    .outgoing {
-      display: none;
-    }
-  }
 }

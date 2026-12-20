@@ -57,6 +57,12 @@ impl MCPServerStartFailure {
             "forbidden",
             "authentication",
             "oauth",
+            "invalid request",
+            "invalid_request",
+            "invalid token",
+            "invalid_token",
+            "insufficient scope",
+            "insufficient_scope",
             "status 401",
             "status 403",
             "http 401",
@@ -458,6 +464,16 @@ mod tests {
         );
         assert_eq!(
             MCPServerStartFailure::classify("401 Unauthorized: token=secret"),
+            MCPServerStartFailure::Authentication,
+        );
+        assert_eq!(
+            MCPServerStartFailure::classify(
+                "HTTP 400: bad request: invalid_token from WWW-Authenticate"
+            ),
+            MCPServerStartFailure::Authentication,
+        );
+        assert_eq!(
+            MCPServerStartFailure::classify("HTTP 403: insufficient_scope"),
             MCPServerStartFailure::Authentication,
         );
         assert_eq!(

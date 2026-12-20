@@ -5,21 +5,27 @@
 
 pub mod account;
 pub mod agent_catalog;
+pub mod context_prune;
 pub mod detached_dispatch_control;
-pub mod generative_ui;
-pub mod generative_ui_protocol;
+pub mod file_open_policy;
+pub mod fleet;
+pub mod fleet_control;
 pub mod html_preview;
 pub mod mcp;
 pub mod native_hooks;
+pub mod product_capability_ops;
 pub mod product_control;
 pub mod product_control_owner_registry;
 pub mod product_release;
-pub mod product_search;
+pub use openbitfun_core_types::product_search;
 pub mod remote_control;
+pub mod remote_desktop;
 pub mod remote_surface;
+pub mod research_display;
 #[cfg(feature = "external-sources")]
 pub mod session_import;
-pub mod tool_permissions;
+pub mod superagent;
+pub use openbitfun_permission_contracts as tool_permissions;
 
 #[cfg(feature = "external-sources")]
 pub mod external_integration_policy;

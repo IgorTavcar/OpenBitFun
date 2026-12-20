@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_
 pub(super) struct WindowCapture {
     pub frame_info: openbitfun_agent_tools::computer_use_host::CaptureFrameInfo,
     pub rgba: Vec<u8>,
+    pub preview: Option<super::control_session::WindowJpeg>,
     pub origin_x: i32,
     pub origin_y: i32,
     pub width: u32,
@@ -44,6 +45,29 @@ pub(super) fn window_bounds(hwnd: HWND) -> OpenBitFunResult<[f64; 4]> {
     ])
 }
 
+/// Visibility and capture restrictions can change while a stream is open.
+/// Check the native owner and surface before reading cached pixels and
+/// again before publishing them.
+pub(super) fn validate_bound_window(hwnd: HWND) -> OpenBitFunResult<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    let target = super::windows_window_target::inspect_window(hwnd);
+    if target.pid == 0 || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err(OpenBitFunError::tool(format!(
+            "[TARGET_WINDOW_UNAVAILABLE] Window {} was closed. No other window or desktop pixels were captured.",
+            target.handle
+        )));
+    }
+    super::control_session::target_allowed(&format!(
+        "pid:{}/window:{}",
+        target.pid, hwnd.0 as isize
+    ))
+    .map_err(OpenBitFunError::service)?;
+    if let Some(error) = target.bound_surface_error() {
+        return Err(OpenBitFunError::tool(error));
+    }
+    Ok(target.pid)
+}
+
 pub(super) fn screenshot_window_capture(hwnd: HWND) -> OpenBitFunResult<WindowCapture> {
     let scope = super::control_session::observation_scope().map_err(OpenBitFunError::service)?;
     let (mut rgba, width, height, frame_info) =
@@ -64,10 +88,17 @@ pub(super) fn screenshot_window_capture(hwnd: HWND) -> OpenBitFunResult<WindowCa
     }
     let auxiliary = composite_popups(hwnd, &mut rgba, (width, height), bounds);
     super::control_session::validate_observation_scope(&scope).map_err(OpenBitFunError::service)?;
-    super::control_session::publish_rgba(&scope, &rgba, width, height, bounds);
+    validate_bound_window(hwnd)?;
+    if window_bounds(hwnd)? != bounds {
+        return Err(OpenBitFunError::service(
+            "[CAPTURE_GEOMETRY_CHANGED] The bound window moved or resized during capture",
+        ));
+    }
+    let preview = super::control_session::publish_rgba(&scope, &rgba, width, height, bounds);
     Ok(WindowCapture {
         frame_info,
         rgba,
+        preview,
         origin_x: bounds[0] as i32,
         origin_y: bounds[1] as i32,
         width,
@@ -87,10 +118,10 @@ fn composite_popups(
 ) -> Vec<super::overlay_windows::CapturedOverlay> {
     let overlays = super::windows_overlay::popups_above(hwnd, bounds);
     let mut captured = Vec::with_capacity(overlays.len());
-    for overlay in overlays.into_iter().rev() {
+    for mut overlay in overlays.into_iter().rev() {
         let popup = HWND(overlay.window_id as usize as *mut _);
         let (composited, unavailable_reason) =
-            match super::windows_wgc_capture::snapshot_popup(hwnd, popup) {
+            match super::windows_wgc_capture::snapshot_popup(hwnd, bounds, popup, overlay.bounds) {
                 Ok((mut pixels, width, height)) => {
                     for pixel in pixels.chunks_exact_mut(4) {
                         pixel.swap(0, 2);
@@ -106,6 +137,9 @@ fn composite_popups(
                     (true, None)
                 }
                 Err(error) => {
+                    // The handle may have been recycled between enumeration
+                    // and the title read. Do not publish an unverified title.
+                    overlay.title = None;
                     log::debug!(
                         "Computer use popup capture unavailable: window={}, reason={error}",
                         overlay.window_id

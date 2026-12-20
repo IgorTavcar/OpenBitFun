@@ -83,23 +83,10 @@ export function nextEasedScrollTopPx(currentPx: number, targetPx: number): TailE
   return { offsetPx: currentPx + distancePx * TAIL_EASE_ALPHA, outcome: 'eased' };
 }
 
-/**
- * Whether this follow should ease at all.
- *
- * Two conditions, and both are about cost rather than taste. A box that is not
- * yet overflowing has no scroll offset to ease — it is still growing, and
- * moving *that* smoothly would mean animating a height, which every frame
- * charges to the virtualizer. And a reader who asked for less motion is asking
- * about exactly this.
- */
+/** Only an overflowing viewport has a scroll offset to ease. */
 export function shouldEaseTailFollow(options: {
   scrollHeightPx: number;
   clientHeightPx: number;
 }): boolean {
-  if (options.scrollHeightPx <= options.clientHeightPx) return false;
-  return !prefersReducedMotion();
-}
-
-function prefersReducedMotion(): boolean {
-  return globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+  return options.scrollHeightPx > options.clientHeightPx;
 }

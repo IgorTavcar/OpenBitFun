@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$BinDir = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'OpenBitFun\bin'),
-    [switch]$SkipPathUpdate
+    [switch]$SkipPathUpdate,
+    [switch]$SkipBuild
 )
 
 $ErrorActionPreference = 'Stop'
@@ -95,7 +96,8 @@ function Assert-PluginHostResources([string]$Directory) {
 function Install-OpenBitFunCli(
     [string]$PrimarySource,
     [string]$PluginHostSource,
-    [string]$Destination
+    [string]$Destination,
+    [string]$MediaStager
 ) {
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
     $installLock = [IO.File]::Open((Join-Path $Destination '.openbitfun-cli-install.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
@@ -111,14 +113,28 @@ function Install-OpenBitFunCli(
     $pluginHostBackedUp = $false
     $primaryCommitted = $false
     $pluginHostCommitted = $false
+    $mediaTarget = Join-Path $Destination 'resources\openbitfun-rd-stream'
+    $mediaStaged = Join-Path $stageDir 'stream'
+    $mediaBackup = Join-Path $stageDir 'previous-stream'
+    $mediaBackedUp = $false
+    $mediaCommitted = $false
 
     try {
+        $resources = Join-Path $Destination 'resources'
+        if ($MediaStager -and (Test-Path -LiteralPath $resources) -and
+            ([IO.File]::GetAttributes($resources) -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Resources is a link. Install the complete CLI in a directory with local resources.'
+        }
         New-Item -ItemType Directory -Path $stageDir | Out-Null
         Copy-Item -LiteralPath $PrimarySource -Destination $stagedPrimary
         New-Item -ItemType Directory -Path $stagedPluginHost | Out-Null
         Copy-Item -LiteralPath (Join-Path $PluginHostSource 'extension-host.js') -Destination $stagedPluginHost
         Assert-Entrypoint $stagedPrimary
         Assert-PluginHostResources $stagedPluginHost
+        if ($MediaStager) {
+            & node $MediaStager (Split-Path -Parent $PrimarySource) $mediaStaged
+            Assert-CommandSucceeded 'Stage remote desktop host'
+        }
 
         if (Test-Path -LiteralPath $primaryTarget -PathType Leaf) {
             Move-Item -LiteralPath $primaryTarget -Destination $primaryBackup
@@ -136,22 +152,41 @@ function Install-OpenBitFunCli(
         $pluginHostCommitted = $true
         Assert-Entrypoint $primaryTarget
         Assert-PluginHostResources $pluginHostTarget
+        if ($MediaStager) {
+            if (Test-Path -LiteralPath $mediaTarget) {
+                Move-Item -LiteralPath $mediaTarget -Destination $mediaBackup
+                $mediaBackedUp = $true
+            }
+            Move-Item -LiteralPath $mediaStaged -Destination $mediaTarget
+            $mediaCommitted = $true
+            & node $MediaStager --verify $mediaTarget --source (Split-Path -Parent $PrimarySource)
+            Assert-CommandSucceeded 'Verify installed remote desktop host'
+        }
         $completed = $true
     }
     catch {
         $installError = $_
-        if ($pluginHostCommitted) {
-            Remove-Item -LiteralPath $pluginHostTarget -Recurse -Force -ErrorAction SilentlyContinue
+        # A locked media directory must not prevent recovery of the CLI or plugin host.
+        $failures = @()
+        foreach ($unit in @(
+            @{ Target = $mediaTarget; Backup = $mediaBackup; Saved = $mediaBackedUp; Published = $mediaCommitted }
+            @{ Target = $pluginHostTarget; Backup = $pluginHostBackup; Saved = $pluginHostBackedUp; Published = $pluginHostCommitted }
+            @{ Target = $primaryTarget; Backup = $primaryBackup; Saved = $primaryBackedUp; Published = $primaryCommitted }
+        )) {
+            try {
+                if ($unit.Published) {
+                    Remove-Item -LiteralPath $unit.Target -Recurse -Force -ErrorAction Stop
+                }
+                if ($unit.Saved) {
+                    Move-Item -LiteralPath $unit.Backup -Destination $unit.Target -Force
+                }
+            }
+            catch {
+                $failures += "$($unit.Target) ($_)"
+            }
         }
-        if ($primaryCommitted) {
-            Remove-Item -LiteralPath $primaryTarget -Force -ErrorAction SilentlyContinue
-        }
-        if ($primaryBackedUp) {
-            Move-Item -LiteralPath $primaryBackup -Destination $primaryTarget -Force
-        }
-        if ($pluginHostBackedUp) {
-            New-Item -ItemType Directory -Path (Split-Path -Parent $pluginHostTarget) -Force | Out-Null
-            Move-Item -LiteralPath $pluginHostBackup -Destination $pluginHostTarget -Force
+        if ($failures.Count) {
+            throw "Installation failed ($installError). Recovery copies retained at $stageDir for $($failures -join ', ')"
         }
         $completed = $true
         throw "CLI installation failed; the previous OpenBitFun CLI was restored. $installError"
@@ -159,7 +194,8 @@ function Install-OpenBitFunCli(
     finally {
         try {
             $resolvedStage = [IO.Path]::GetFullPath($stageDir)
-            $resolvedRoot = [IO.Path]::GetFullPath($Destination).TrimEnd('\') + '\'
+            $separator = [IO.Path]::DirectorySeparatorChar
+            $resolvedRoot = [IO.Path]::GetFullPath($Destination).TrimEnd($separator) + $separator
             if (-not $resolvedStage.StartsWith($resolvedRoot, [StringComparison]::OrdinalIgnoreCase)) {
                 throw 'Invalid CLI staging path'
             }
@@ -178,25 +214,58 @@ $primarySource = Join-Path $releaseDir 'openbitfun.exe'
 $pluginHostSource = Join-Path $repoRoot 'src\apps\extension-host\dist'
 $primaryInstalled = Join-Path $BinDir 'openbitfun.exe'
 
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    throw 'cargo was not found. Install Rust from https://rustup.rs and re-run.'
-}
-if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
-    throw 'rustc was not found. Install Rust from https://rustup.rs and re-run.'
+$skipBuildEffective = $SkipBuild.IsPresent -or ($env:OPENBITFUN_CLI_SKIP_BUILD -eq '1')
+if (-not $skipBuildEffective) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw 'cargo was not found. Install Rust from https://rustup.rs and re-run.'
+    }
+    if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
+        throw 'rustc was not found. Install Rust from https://rustup.rs and re-run.'
+    }
 }
 
 Write-Host '=== OpenBitFun CLI Install ==='
 Write-Host "Repo: $repoRoot"
 Write-Host "Install dir: $BinDir"
 
-Push-Location $repoRoot
-try {
-    Write-Host '[1/3] Building openbitfun...'
-    & cargo build -p openbitfun-cli --release --bin openbitfun
-    Assert-CommandSucceeded 'cargo build'
+if ($skipBuildEffective) {
+    Write-Host '[1/3] Using prebuilt openbitfun executable (OPENBITFUN_CLI_SKIP_BUILD)...'
 }
-finally {
-    Pop-Location
+else {
+    Push-Location $repoRoot
+    try {
+        # The web UI browsers load from this CLI (src\apps\cli\src\ui_bundle.rs),
+        # built from this tree and embedded by build.rs. Without nsh the CLI is
+        # built without it and browsers get an explicit "update" state.
+        if (-not $env:OPENBITFUN_CLI_WEB_UI_DIR -and $env:OPENBITFUN_CLI_WEB_UI -ne 'off') {
+            if ((Get-Command nsh -ErrorAction SilentlyContinue) -and (Get-Command node -ErrorAction SilentlyContinue)) {
+                $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot 'target' }
+                $webUiOut = Join-Path $targetRoot 'cli-web-ui'
+                if (Test-Path -LiteralPath $webUiOut) { Remove-Item -LiteralPath $webUiOut -Recurse -Force }
+                & node scripts/nsh-motion-runtime.mjs package src/nsh-ui/WebApp.tsx --target web -o $webUiOut
+                Assert-CommandSucceeded 'nsh package'
+                & node scripts/write-ui-bundle-manifest.mjs $webUiOut
+                Assert-CommandSucceeded 'write-ui-bundle-manifest'
+                $bundle = Get-ChildItem -LiteralPath $webUiOut -Directory |
+                    Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'ui-bundle.json') } |
+                    Select-Object -First 1
+                if ($bundle) { $env:OPENBITFUN_CLI_WEB_UI_DIR = $bundle.FullName }
+            }
+            else {
+                Write-Host 'Note: nsh or node not found; this CLI is built without the web UI, so browsers cannot open it.'
+            }
+        }
+        Write-Host '[1/3] Building openbitfun...'
+        & cargo build -p openbitfun-cli --release --bin openbitfun
+        Assert-CommandSucceeded 'cargo build'
+        if ($env:OPENBITFUN_CLI_REMOTE_DESKTOP -eq '1') {
+            & cargo build -p openbitfun-rd-stream --features media --release
+            Assert-CommandSucceeded 'Build remote desktop host'
+        }
+    }
+    finally {
+        Pop-Location
+    }
 }
 
 if (-not (Test-Path -LiteralPath $primarySource -PathType Leaf)) {
@@ -205,7 +274,8 @@ if (-not (Test-Path -LiteralPath $primarySource -PathType Leaf)) {
 Assert-PluginHostResources $pluginHostSource
 
 Write-Host '[2/3] Installing executable...'
-Install-OpenBitFunCli $primarySource $pluginHostSource $BinDir
+$mediaStager = if ($env:OPENBITFUN_CLI_REMOTE_DESKTOP -eq '1') { Join-Path $repoRoot 'scripts\cli\stage-remote-desktop.mjs' }
+Install-OpenBitFunCli $primarySource $pluginHostSource $BinDir $mediaStager
 Write-Host "Installed: $primaryInstalled"
 Write-Host "Installed plugin Host resources: $(Join-Path $BinDir 'resources\ext-host')"
 

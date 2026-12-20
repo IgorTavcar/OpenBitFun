@@ -148,12 +148,6 @@
     gap: var(--openbitfun-control-action-card-actions-gap);
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .root {
-      transition: none;
-    }
-  }
-
   @media (forced-colors: active) {
     .root {
       outline-color: ButtonText;

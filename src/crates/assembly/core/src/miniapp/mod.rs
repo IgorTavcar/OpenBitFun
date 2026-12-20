@@ -14,6 +14,8 @@ pub mod js_worker_pool;
 pub mod manager;
 pub mod runtime_detect;
 pub mod storage;
+#[cfg(feature = "agent-runtime")]
+pub mod whiteboard;
 pub use openbitfun_product_domains::miniapp::customization::{
     MiniAppAvailableBuiltinUpdate, MiniAppCustomizationMetadata, MiniAppCustomizationOrigin,
     MiniAppCustomizationOriginKind, MiniAppDeclinedBuiltinUpdate, MiniAppPermissionDiff,

@@ -12,8 +12,8 @@ Retro Pop。以复古色调、粗体排版和海报级冲击力为底盘，可�
 ## 视觉系统
 - 背景使用复古色调（#fef3c7 奶油黄为主）；章节页/封面可用高饱和纯色（如 #06b6d4 青色）制造波普反差页。
 - 粗体排版和大字号是视觉主体；文字可倾斜、错位或重叠。
-- 可用 CSS 绘制放射线、星星、圆点、半调网点等复古印刷图案。
-- 雕塑方言：白色圆形/椭圆 CSS 形状模拟古典雕塑轮廓，叠加现代物件符号（🕶 🎧 📱），颜色与背景形成强对比；不重复用同一形状作所有页面主角。
+- 可用纯色 `div` 射线块、星形/菱形对称几何与离散圆点表达复古印刷感（禁止 CSS gradient、`background-image` 与 emoji 装饰）。
+- 雕塑方言：白色圆形/椭圆纯色 `div` 模拟古典雕塑轮廓，搭配纯色几何符号与背景形成强对比；不重复用同一形状作所有页面主角。
 
 ## 配色（CSS 可用）
 - 背景：#fef3c7（奶油黄）；反差页 #06b6d4（青色）
@@ -27,17 +27,16 @@ Retro Pop。以复古色调、粗体排版和海报级冲击力为底盘，可�
 - 正文用粗体无衬线（font-weight: 700; font-size: 14-16px），短句化。
 - 标题可与主体局部重叠，制造杂志封面冲击力。
 
-## 推荐版式（960×540pt）
-- 海报封面：超大标题 + 放射线背景 + 底部信息条。
+## 推荐版式（1280×720px）
+- 海报封面：超大标题 + 纯色放射色块 + 底部信息条。
 - 对比页：左右分栏，不同复古色块表达 Old/New 或 A/B。
 - 数据页：巨大数字 + 复古色条。
-- 信息页：主体形状 + 旁边气泡（不对称 border-radius）标注要点。
+- 信息页：主体形状 + 旁边纯色气泡框标注要点。
 
 ## CSS 实现要点
-- 放射线：`background: repeating-conic-gradient(#f59e0b 0deg 10deg, transparent 10deg 20deg);`
-- 圆点：`background-image: radial-gradient(#dc2626 2px, transparent 2px); background-size: 16px 16px;`
-- 复古边框：`border: 4px solid #451a03;`；倾斜文字：`transform: skewX(-5deg);`
-- 雕塑质感：`border-radius: 50%` + `box-shadow: inset -10px -10px 20px rgba(0,0,0,0.1)`。
+- 放射/圆点装饰：使用少量离散纯色 `div` 或对称三角形表达（不使用 `repeating-conic-gradient`/`radial-gradient`）。
+- 复古边框：`border: 4px solid #451a03;`；粗体反差色块。
+- 雕塑质感：`border-radius: 50%` + 纯色分层叠加或单层 outer `box-shadow: 6px 6px 0 rgba(0,0,0,0.15)`（不使用 `inset` shadow）。
 
 ## 避免
 - 不使用现代极简风格或低对比配色。

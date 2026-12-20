@@ -325,12 +325,4 @@
     }
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .root > .expandedCard,
-    .root .copyAction,
-    .outputActions {
-      transition: none;
-    }
-  }
-
 }

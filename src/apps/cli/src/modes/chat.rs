@@ -496,12 +496,13 @@ const LINEAGE_SETTLEMENT_RETRY_MAX: Duration = Duration::from_secs(1);
 pub(crate) struct ChatMode {
     config: CliConfig,
     keymap: ResolvedKeymap,
-    /// Current agent type (e.g. "Standard", "Cowork", "DeepResearch")
+    /// Current agent type (e.g. "Standard", "Ultimate", "DeepResearch")
     agent_type: String,
     workspace: Option<String>,
     local_cwd: std::path::PathBuf,
     agent: Arc<CliAgentRuntimeClient>,
     account_runtime: Option<Arc<AccountRuntime>>,
+    github_poller: Option<crate::ui::github_login::GitHubAutoPoller>,
     /// User-level default resolved from shared config for this TUI run.
     auto_approve_ask_default: bool,
     /// Temporary override for the current session only.
@@ -599,6 +600,7 @@ impl ChatMode {
             local_cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             agent,
             account_runtime,
+            github_poller: None,
             auto_approve_ask_default: false,
             auto_approve_ask_override: None,
             restore_session_id: None,

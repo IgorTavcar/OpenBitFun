@@ -815,7 +815,3 @@ html, body {
 
 @keyframes cs-spin { to { transform: rotate(360deg); } }
 .cs-spin { animation: cs-spin 900ms linear infinite; }
-
-@media (prefers-reduced-motion: reduce) {
-  .cs-tile, .cs-spin { animation: none !important; transition: none !important; }
-}

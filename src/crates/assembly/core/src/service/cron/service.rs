@@ -5,8 +5,9 @@ use super::schedule::{
 };
 use super::store::CronJobStore;
 use super::types::{
-    CreateCronJobRequest, CronJob, CronJobPayload, CronJobTarget, CronJobTargetKind, CronJobsFile,
-    CronLaunchSpec, CronSchedule, CronWorkspaceRef, UpdateCronJobRequest, DEFAULT_RETRY_DELAY_MS,
+    CreateCronJobRequest, CronJob, CronJobPayload, CronJobRunStatus, CronJobTarget,
+    CronJobTargetKind, CronJobsFile, CronLaunchSpec, CronSchedule, CronWorkspaceRef,
+    UpdateCronJobRequest,
 };
 use super::{CronJobsChangedEvent, CronJobsChangedReason, CRON_JOBS_CHANGED_EVENT};
 use crate::agentic::coordination::scheduler::DIALOG_TURN_ID_ALREADY_SETTLED_MESSAGE;
@@ -217,6 +218,93 @@ impl CronService {
         self.refresh_from_store_when_standby().await;
         let jobs = self.jobs.read().await;
         jobs.values().cloned().collect::<Vec<_>>()
+    }
+
+    /// Re-runs the one-time legacy workspace-ID upgrade for loaded jobs whose
+    /// target still lacks a `workspace_id` (for example if `CronService` was
+    /// initialized before `WorkspaceService` was registered).
+    pub async fn upgrade_legacy_workspace_targets(&self) -> OpenBitFunResult<usize> {
+        let Some(workspace_service) = crate::service::workspace::get_global_workspace_service()
+        else {
+            return Ok(0);
+        };
+        self.upgrade_legacy_workspace_targets_with_service(&workspace_service)
+            .await
+    }
+
+    pub(crate) async fn upgrade_legacy_workspace_targets_with_service(
+        &self,
+        workspace_service: &crate::service::workspace::WorkspaceService,
+    ) -> OpenBitFunResult<usize> {
+        let _guard = self.mutation_lock.lock().await;
+        let candidates: Vec<(String, CronJobTarget)> = {
+            let jobs = self.jobs.read().await;
+            jobs.iter()
+                .filter(|(_, job)| job.workspace().workspace_id.is_none())
+                .map(|(id, job)| (id.clone(), job.target.clone()))
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let mut upgraded_targets = Vec::new();
+        for (job_id, target) in candidates {
+            match crate::service::workspace::legacy_compat::upgrade_legacy_cron_target_with_service(
+                workspace_service,
+                target.clone(),
+            )
+            .await
+            {
+                Ok(upgraded) if upgraded != target => {
+                    upgraded_targets.push((job_id, upgraded));
+                }
+                Ok(_) => {}
+                Err(error) => warn!(
+                    "Unable to upgrade scheduled job workspace: job_id={}, error={}",
+                    job_id, error
+                ),
+            }
+        }
+
+        if upgraded_targets.is_empty() {
+            return Ok(0);
+        }
+
+        let upgraded_count = {
+            let mut jobs = self.jobs.write().await;
+            let mut count = 0;
+            for (job_id, upgraded) in upgraded_targets {
+                if let Some(job) = jobs.get_mut(&job_id) {
+                    if job.workspace().workspace_id.is_none() {
+                        job.target = upgraded;
+                        count += 1;
+                    }
+                }
+            }
+            if count > 0 {
+                if self.is_scheduling_owner() {
+                    self.persist_jobs_locked(&jobs).await?;
+                } else {
+                    warn!(
+                        "Deferring scheduled job store upgrade to the owning instance: lease={}",
+                        self.scheduling_lease.path().display()
+                    );
+                }
+            }
+            count
+        };
+
+        if upgraded_count > 0 {
+            info!(
+                "Upgraded legacy scheduled job workspace targets: count={}",
+                upgraded_count
+            );
+            self.notify_jobs_changed(CronJobsChangedReason::Updated, None)
+                .await;
+        }
+
+        Ok(upgraded_count)
     }
 
     /// Broadcast a job-set change hint to product surfaces.
@@ -702,19 +790,21 @@ impl CronService {
             Err(error) => {
                 let missing_session = matches!(job.target_kind(), CronJobTargetKind::Session)
                     && cron_enqueue_error_is_missing_session(&error);
-                let failure_action = job.state.mark_enqueue_failed(
-                    now_after_submit,
-                    error.clone(),
-                    DEFAULT_RETRY_DELAY_MS,
-                    missing_session,
-                );
+                let failure_action =
+                    job.state
+                        .mark_enqueue_failed(now_after_submit, error.clone(), missing_session);
                 job.updated_at_ms = now_after_submit;
 
-                if matches!(
+                let disable_missing_session = matches!(
                     failure_action,
                     ScheduledJobEnqueueFailureAction::DisableMissingSession
-                ) {
+                );
+                if disable_missing_session || job.is_one_shot() {
                     job.enabled = false;
+                    job.state.mark_disabled();
+                }
+
+                if disable_missing_session {
                     info!(
                         "Scheduled job auto-disabled (session no longer exists): job_id={}, session_id={}",
                         job.id,
@@ -865,11 +955,13 @@ impl CronService {
             // The only path reader is the temporary persisted/wire upgrade adapter.
             target = crate::service::workspace::legacy_compat::upgrade_legacy_cron_target(target)
                 .await?;
-            if let CronJobTarget::Workspace { workspace, .. } = &mut target {
+            if let CronJobTarget::Workspace { workspace, launch } = &mut target {
                 let id = workspace.workspace_id.as_deref().ok_or_else(|| {
                     OpenBitFunError::validation("Scheduled job workspace ID is required")
                 })?;
-                *workspace = workspace_ref_from_binding(&WorkspaceBinding::resolve(id).await?);
+                let binding = WorkspaceBinding::resolve(id).await?;
+                *workspace = workspace_ref_from_binding(&binding);
+                canonicalize_launch_for_binding(launch, &binding);
             }
         }
 
@@ -1050,11 +1142,29 @@ fn reconcile_loaded_job(job: &mut CronJob, now_ms: i64) -> OpenBitFunResult<bool
         job.updated_at_ms = now_ms;
     }
 
+    // Older versions kept failed submissions pending and retried every five
+    // seconds, creating another workspace session on each attempt. A pending
+    // trigger without a retry deadline may still be unattempted: the failure
+    // can belong to an earlier turn that finished after this trigger was queued.
+    if job.state.last_run_status == Some(CronJobRunStatus::Error)
+        && job.state.retry_at_ms.is_some()
+        && matches!(
+            (job.state.pending_trigger_at_ms, job.state.last_run_finished_at_ms),
+            (Some(pending_at), Some(finished_at)) if pending_at <= finished_at
+        )
+    {
+        job.state.clear_pending_trigger();
+        if job.is_one_shot() {
+            job.enabled = false;
+        }
+        job.updated_at_ms = now_ms;
+    }
+
+    // Pending triggers already wake at their trigger time. Do not synthesize a
+    // retry deadline, which would misclassify them as failed retries on restart.
     if !job.enabled {
         job.state.mark_disabled();
-    } else if job.state.pending_trigger_at_ms.is_some() {
-        job.state.ensure_pending_retry_at(now_ms);
-    } else if job.state.next_run_at_ms.is_none() {
+    } else if job.state.pending_trigger_at_ms.is_none() && job.state.next_run_at_ms.is_none() {
         job.state.next_run_at_ms = compute_initial_next_run_at_ms(job, now_ms)?;
     }
 
@@ -1180,6 +1290,15 @@ fn materialize_launch_spec(launch: CronLaunchSpec) -> CronLaunchSpec {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty()),
     }
+}
+
+fn canonicalize_launch_for_binding(launch: &mut CronLaunchSpec, binding: &WorkspaceBinding) {
+    let is_assistant =
+        binding.session_identity.workspace_kind == openbitfun_core_types::WorkspaceKind::Assistant;
+    launch.agent_type = crate::agentic::session_policy::resolve_session_agent_type_for_workspace(
+        &launch.agent_type,
+        is_assistant,
+    );
 }
 
 fn normalize_agent_type(agent_type: &str) -> String {
@@ -1401,6 +1520,177 @@ mod tests {
         assert!(!cron_enqueue_error_is_turn_already_settled(
             "Session metadata not found"
         ));
+    }
+
+    #[test]
+    fn restart_discards_legacy_failed_retry_and_keeps_the_next_daily_run() {
+        let scheduled_at_ms = Utc
+            .with_ymd_and_hms(2026, 11, 15, 22, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let next_run_at_ms = scheduled_at_ms + 86_400_000;
+        let mut job = sample_job(CronSchedule::Cron {
+            expr: "0 6 * * *".to_string(),
+            tz: Some("Asia/Shanghai".to_string()),
+        });
+        job.target = CronJobTarget::Workspace {
+            workspace: job.workspace().clone(),
+            launch: CronLaunchSpec::default(),
+        };
+        let mut legacy = serde_json::to_value(&job).unwrap();
+        legacy["state"] = serde_json::json!({
+            "nextRunAtMs": next_run_at_ms,
+            "pendingTriggerAtMs": scheduled_at_ms,
+            "retryAtMs": scheduled_at_ms + 5_000,
+            "lastRunStatus": "error",
+            "lastError": "Model API unavailable",
+            "lastRunFinishedAtMs": scheduled_at_ms + 1,
+            "consecutiveFailures": 400
+        });
+        job = serde_json::from_value(legacy).unwrap();
+
+        assert!(reconcile_loaded_job(&mut job, scheduled_at_ms + 60_000).unwrap());
+        assert!(job.enabled);
+        assert_eq!(job.state.pending_trigger_at_ms, None);
+        assert_eq!(job.state.retry_at_ms, None);
+        assert_eq!(next_wakeup_for_job(&job), Some(next_run_at_ms));
+        assert_eq!(
+            job.state.last_error.as_deref(),
+            Some("Model API unavailable")
+        );
+        assert_eq!(job.state.last_run_finished_at_ms, Some(scheduled_at_ms + 1));
+        assert_eq!(job.state.consecutive_failures, 400);
+        assert_eq!(
+            compute_next_run_after_ms(&job.schedule, job.created_at_ms, scheduled_at_ms).unwrap(),
+            Some(next_run_at_ms)
+        );
+
+        let mut restored = serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+        assert!(!reconcile_loaded_job(&mut restored, scheduled_at_ms + 120_000).unwrap());
+        assert_eq!(restored, job);
+    }
+
+    #[test]
+    fn restart_disables_legacy_failed_one_shot_without_rescheduling_it() {
+        let mut job = sample_job(CronSchedule::At {
+            at: "2026-11-16T06:00:00+08:00".to_string(),
+        });
+        job.state = CronJobState {
+            pending_trigger_at_ms: Some(100),
+            retry_at_ms: Some(5_100),
+            last_run_status: Some(CronJobRunStatus::Error),
+            last_error: Some("Model API unavailable".to_string()),
+            last_run_finished_at_ms: Some(200),
+            consecutive_failures: 2,
+            ..Default::default()
+        };
+
+        assert!(reconcile_loaded_job(&mut job, 10_000).unwrap());
+        assert!(!job.enabled);
+        assert_eq!(next_wakeup_for_job(&job), None);
+        assert_eq!(job.state.pending_trigger_at_ms, None);
+        assert_eq!(job.state.retry_at_ms, None);
+        assert_eq!(job.state.consecutive_failures, 2);
+        assert!(!reconcile_loaded_job(&mut job, 20_000).unwrap());
+    }
+
+    #[test]
+    fn restart_preserves_a_trigger_that_has_not_been_attempted() {
+        let mut job = sample_job(CronSchedule::Every {
+            every_ms: 60_000,
+            anchor_ms: Some(0),
+        });
+        job.state.next_run_at_ms = Some(60_000);
+        job.state.pending_trigger_at_ms = Some(100);
+
+        reconcile_loaded_job(&mut job, 1_000).unwrap();
+
+        assert!(job.enabled);
+        assert_eq!(job.state.pending_trigger_at_ms, Some(100));
+        assert_eq!(job.state.retry_at_ms, None);
+        assert_eq!(next_wakeup_for_job(&job), Some(100));
+    }
+
+    #[test]
+    fn restart_preserves_a_new_manual_trigger_after_an_earlier_failure() {
+        let mut job = sample_job(CronSchedule::Every {
+            every_ms: 60_000,
+            anchor_ms: Some(0),
+        });
+        job.state.next_run_at_ms = Some(60_000);
+        job.state
+            .mark_enqueue_failed(100, "Model API unavailable".to_string(), false);
+        job.state.mark_manual_trigger(200);
+
+        reconcile_loaded_job(&mut job, 1_000).unwrap();
+
+        assert!(job.enabled);
+        assert_eq!(job.state.pending_trigger_at_ms, Some(200));
+        assert_eq!(job.state.retry_at_ms, None);
+        assert_eq!(next_wakeup_for_job(&job), Some(200));
+    }
+
+    #[test]
+    fn restart_preserves_unattempted_manual_trigger_after_active_turn_failure() {
+        let mut job = sample_job(CronSchedule::Every {
+            every_ms: 60_000,
+            anchor_ms: Some(0),
+        });
+        job.state.next_run_at_ms = Some(60_000);
+        job.state
+            .mark_enqueued("previous-turn".to_string(), 100, false);
+        job.state.mark_turn_started(150);
+        job.state.mark_manual_trigger(200);
+        job.state
+            .mark_turn_failed(300, "Previous turn failed".to_string());
+
+        // Both the first restore and another restart before submission must
+        // preserve the manual trigger, which has never been attempted.
+        for restart_at_ms in [400, 500] {
+            let saved = serde_json::to_string(&job).unwrap();
+            let mut restored: CronJob = serde_json::from_str(&saved).unwrap();
+            assert!(!reconcile_loaded_job(&mut restored, restart_at_ms).unwrap());
+            assert_eq!(restored, job);
+            assert!(restored.enabled);
+            assert_eq!(restored.state.pending_trigger_at_ms, Some(200));
+            assert_eq!(restored.state.retry_at_ms, None);
+            assert_eq!(restored.state.next_run_at_ms, Some(60_000));
+            assert_eq!(next_wakeup_for_job(&restored), Some(200));
+            assert!(restored.state.pending_is_due(restart_at_ms));
+            assert_eq!(
+                restored.state.last_error.as_deref(),
+                Some("Previous turn failed")
+            );
+            assert_eq!(restored.state.last_run_finished_at_ms, Some(300));
+            assert_eq!(restored.state.consecutive_failures, 1);
+            job = restored;
+        }
+    }
+
+    #[test]
+    fn restart_preserves_unattempted_overdue_trigger_after_enqueue_failure() {
+        let mut job = sample_job(CronSchedule::Every {
+            every_ms: 100,
+            anchor_ms: Some(0),
+        });
+        job.state.apply_due_scheduled_trigger(100, Some(200));
+        job.state
+            .mark_enqueue_failed(250, "Submission failed".to_string(), false);
+        // Submission took longer than the interval. The next occurrence is
+        // persisted before submission, with the previous failure still present.
+        job.state.apply_due_scheduled_trigger(200, Some(300));
+
+        for restart_at_ms in [260, 270] {
+            let saved = serde_json::to_string(&job).unwrap();
+            let mut restored: CronJob = serde_json::from_str(&saved).unwrap();
+            assert!(!reconcile_loaded_job(&mut restored, restart_at_ms).unwrap());
+            assert_eq!(restored, job);
+            assert_eq!(restored.state.pending_trigger_at_ms, Some(200));
+            assert_eq!(restored.state.retry_at_ms, None);
+            assert!(restored.state.pending_is_due(restart_at_ms));
+            job = restored;
+        }
     }
 
     #[tokio::test]
@@ -1638,5 +1928,272 @@ mod tests {
         let next =
             compute_next_run_after_update(&job, 2_000, false, false).expect("completed next run");
         assert_eq!(next, None);
+    }
+
+    #[test]
+    fn canonicalize_launch_enforces_claw_for_assistant_workspace_only() {
+        let mut assistant_binding = WorkspaceBinding::new(
+            Some("asst-1".to_string()),
+            PathBuf::from("/assistants/default"),
+        );
+        assistant_binding.session_identity.workspace_kind =
+            openbitfun_core_types::WorkspaceKind::Assistant;
+
+        let mut assistant_launch = CronLaunchSpec {
+            agent_type: "Standard".to_string(),
+            model_id: None,
+        };
+        canonicalize_launch_for_binding(&mut assistant_launch, &assistant_binding);
+        assert_eq!(assistant_launch.agent_type, "Claw");
+
+        let normal_binding =
+            WorkspaceBinding::new(Some("ws-1".to_string()), PathBuf::from("/projects/app"));
+        let mut normal_launch = CronLaunchSpec {
+            agent_type: "Creative".to_string(),
+            model_id: None,
+        };
+        canonicalize_launch_for_binding(&mut normal_launch, &normal_binding);
+        assert_eq!(normal_launch.agent_type, "Creative");
+    }
+
+    fn test_cron_dependencies(
+        path_manager: Arc<PathManager>,
+        root: &Path,
+    ) -> (Arc<ConversationCoordinator>, Arc<DialogScheduler>) {
+        use crate::agentic::events::{EventQueue, EventQueueConfig, EventRouter};
+        use crate::agentic::execution::{
+            ExecutionEngine, ExecutionEngineConfig, RoundExecutor, StreamProcessor,
+        };
+        use crate::agentic::persistence::PersistenceManager;
+        use crate::agentic::session::{
+            compression::ContextCompressor, PromptCachePolicy, SessionContextStore, SessionManager,
+            SessionManagerConfig,
+        };
+        use crate::agentic::tools::registry::ToolRegistry;
+        use crate::agentic::tools::{ToolPipeline, ToolStateManager};
+        use crate::runtime_ownership::CoreRuntimeOwnership;
+
+        let event_queue = Arc::new(EventQueue::new(EventQueueConfig::default()));
+        let session_manager = Arc::new(SessionManager::new(
+            Arc::new(SessionContextStore::new()),
+            Arc::new(PersistenceManager::new(path_manager).expect("persistence manager")),
+            SessionManagerConfig {
+                max_active_sessions: 4,
+                session_idle_timeout: Duration::from_secs(3600),
+                auto_save_interval: Duration::from_secs(300),
+                enable_persistence: false,
+                prompt_cache_policy: PromptCachePolicy::default(),
+            },
+        ));
+        let tool_pipeline = Arc::new(ToolPipeline::new(
+            Arc::new(RwLock::new(ToolRegistry::new())),
+            Arc::new(ToolStateManager::new(event_queue.clone())),
+            None,
+        ));
+        let execution_engine = Arc::new(ExecutionEngine::new(
+            Arc::new(RoundExecutor::new(
+                Arc::new(StreamProcessor::new(event_queue.clone())),
+                event_queue.clone(),
+                tool_pipeline.clone(),
+            )),
+            event_queue.clone(),
+            session_manager.clone(),
+            Arc::new(ContextCompressor::new()),
+            ExecutionEngineConfig::default(),
+        ));
+        let coordinator = Arc::new(ConversationCoordinator::new(
+            session_manager.clone(),
+            execution_engine,
+            tool_pipeline,
+            event_queue,
+            Arc::new(EventRouter::new()),
+            Arc::new(CoreRuntimeOwnership::embedded_with_facts(
+                root.join("ownership"),
+                "openbitfun".to_string(),
+                "test",
+            )),
+        ));
+        let scheduler = DialogScheduler::new(coordinator.clone(), session_manager);
+        (coordinator, scheduler)
+    }
+
+    #[tokio::test]
+    async fn legacy_workspace_targets_upgrade_after_workspace_service_becomes_available() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path_manager = Arc::new(PathManager::with_user_root_for_tests(
+            root.path().join("user-root"),
+        ));
+        let workspace_dir = root.path().join("project-alpha");
+        std::fs::create_dir_all(&workspace_dir).expect("workspace dir");
+
+        let legacy_path = workspace_dir.to_string_lossy().to_string();
+        let store = CronJobStore::new(path_manager.clone())
+            .await
+            .expect("cron store");
+        let mut legacy_job = sample_job(CronSchedule::Every {
+            every_ms: 60_000,
+            anchor_ms: Some(1_000),
+        });
+        legacy_job.id = "cron_legacy_1".to_string();
+        legacy_job.target = CronJobTarget::Workspace {
+            workspace: CronWorkspaceRef {
+                workspace_id: None,
+                workspace_path: legacy_path.clone(),
+                project_workspace_path: None,
+                execution_target: None,
+                remote_connection_id: None,
+                remote_ssh_host: None,
+            },
+            launch: CronLaunchSpec::default(),
+        };
+
+        let mut unknown_job = sample_job(CronSchedule::Every {
+            every_ms: 60_000,
+            anchor_ms: Some(1_000),
+        });
+        unknown_job.id = "cron_unknown_1".to_string();
+        unknown_job.target = CronJobTarget::Workspace {
+            workspace: CronWorkspaceRef {
+                workspace_id: None,
+                workspace_path: root
+                    .path()
+                    .join("missing-project")
+                    .to_string_lossy()
+                    .to_string(),
+                project_workspace_path: None,
+                execution_target: None,
+                remote_connection_id: None,
+                remote_ssh_host: None,
+            },
+            launch: CronLaunchSpec::default(),
+        };
+        store
+            .save_jobs(vec![legacy_job, unknown_job])
+            .await
+            .expect("seed legacy jobs");
+
+        let (coordinator, scheduler) = test_cron_dependencies(path_manager.clone(), root.path());
+        let cron_service = CronService::new(path_manager.clone(), coordinator, scheduler)
+            .await
+            .expect("cron service");
+
+        // Before workspace service is available, jobs are preserved with workspace_id=None.
+        assert_eq!(cron_service.list_jobs().await.len(), 2);
+
+        let workspace_service =
+            crate::service::workspace::WorkspaceService::new_for_test_path_manager(
+                path_manager.clone(),
+            )
+            .await;
+        let workspace = workspace_service
+            .open_workspace(workspace_dir)
+            .await
+            .expect("register workspace");
+
+        // Before the post-registration upgrade, workspace-scoped filter does not match.
+        assert!(cron_service
+            .list_jobs_filtered(Some(&workspace.id), None, None)
+            .await
+            .is_empty());
+
+        let upgraded = cron_service
+            .upgrade_legacy_workspace_targets_with_service(&workspace_service)
+            .await
+            .expect("upgrade legacy workspace targets");
+        assert_eq!(upgraded, 1);
+
+        // Filtered query now finds the upgraded job, and the unknown job is still preserved.
+        let matched = cron_service
+            .list_jobs_filtered(Some(&workspace.id), None, None)
+            .await;
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, "cron_legacy_1");
+        assert_eq!(
+            matched[0].workspace().workspace_id.as_deref(),
+            Some(workspace.id.as_str())
+        );
+        assert_eq!(cron_service.list_jobs().await.len(), 2);
+
+        // Persisted jobs.json now stores the upgraded workspaceId, and a second run is a no-op.
+        let reloaded = store.load().await.expect("reload jobs.json");
+        let saved_legacy = reloaded
+            .jobs
+            .iter()
+            .find(|job| job.id == "cron_legacy_1")
+            .expect("saved legacy job");
+        assert_eq!(
+            saved_legacy.workspace().workspace_id.as_deref(),
+            Some(workspace.id.as_str())
+        );
+        assert!(reloaded.jobs.iter().any(|job| job.id == "cron_unknown_1"));
+
+        let second_pass = cron_service
+            .upgrade_legacy_workspace_targets_with_service(&workspace_service)
+            .await
+            .expect("idempotent second pass");
+        assert_eq!(second_pass, 0);
+    }
+
+    #[tokio::test]
+    async fn standby_legacy_upgrade_does_not_overwrite_owner_store() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path_manager = Arc::new(PathManager::with_user_root_for_tests(
+            root.path().join("user-root"),
+        ));
+        let workspace_dir = root.path().join("project-beta");
+        std::fs::create_dir_all(&workspace_dir).expect("workspace dir");
+
+        let store = CronJobStore::new(path_manager.clone())
+            .await
+            .expect("cron store");
+        let mut legacy_job = sample_job(CronSchedule::Every {
+            every_ms: 60_000,
+            anchor_ms: Some(1_000),
+        });
+        legacy_job.id = "cron_standby_1".to_string();
+        legacy_job.target = CronJobTarget::Workspace {
+            workspace: CronWorkspaceRef {
+                workspace_id: None,
+                workspace_path: workspace_dir.to_string_lossy().to_string(),
+                project_workspace_path: None,
+                execution_target: None,
+                remote_connection_id: None,
+                remote_ssh_host: None,
+            },
+            launch: CronLaunchSpec::default(),
+        };
+        store.save_jobs(vec![legacy_job]).await.expect("seed job");
+
+        // Hold the scheduler lease so the constructed CronService runs in standby mode.
+        let owner_lease = SchedulingLease::new(path_manager.cron_scheduler_lease_file());
+        assert!(owner_lease.claim());
+        owner_lease.publish_ownership();
+
+        let (coordinator, scheduler) = test_cron_dependencies(path_manager.clone(), root.path());
+        let standby = CronService::new(path_manager.clone(), coordinator, scheduler)
+            .await
+            .expect("standby cron service");
+        assert!(!standby.is_scheduling_owner());
+
+        let workspace_service =
+            crate::service::workspace::WorkspaceService::new_for_test_path_manager(
+                path_manager.clone(),
+            )
+            .await;
+        let _workspace = workspace_service
+            .open_workspace(workspace_dir)
+            .await
+            .expect("register workspace");
+
+        let upgraded = standby
+            .upgrade_legacy_workspace_targets_with_service(&workspace_service)
+            .await
+            .expect("standby upgrade succeeds without writing");
+        assert_eq!(upgraded, 1);
+
+        // Disk file remains untouched by the standby instance.
+        let persisted = store.load().await.expect("load jobs.json");
+        assert_eq!(persisted.jobs.len(), 1);
+        assert_eq!(persisted.jobs[0].workspace().workspace_id, None);
     }
 }

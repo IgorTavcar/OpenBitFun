@@ -222,12 +222,6 @@
     color: var(--openbitfun-color-code-change-removed);
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .root[data-appearance="surface"] {
-      transition: none;
-    }
-  }
-
   @media (forced-colors: active) {
     .root[data-appearance="surface"] {
       outline-color: ButtonText;

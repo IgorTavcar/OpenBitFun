@@ -1,5 +1,6 @@
-use crate::service::bootstrap::ensure_workspace_gitignore_ignores_openbitfun;
+use crate::service::bootstrap::ensure_project_gitignore;
 use crate::service::config::{get_global_config_service, types::WorkspaceConfig};
+use crate::service::workspace::{WorkspaceKind, WorkspaceService};
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use async_trait::async_trait;
 use openbitfun_services_integrations::workspace_search as owner;
@@ -104,16 +105,36 @@ impl WorkspaceSearchService {
             .await;
     }
 
-    pub async fn remove_workspace_index(&self, repo_root: impl AsRef<Path>) {
-        self.inner.remove_workspace_index(repo_root).await;
+    pub async fn local_index_status(
+        &self,
+        root: &Path,
+        workspaces: &WorkspaceService,
+        include_storage: bool,
+    ) -> Result<owner::WorkspaceIndexStatus, String> {
+        let mut status = self.inner.get_index_status(root).await?;
+        if include_storage {
+            let roots = workspaces
+                .list_workspace_infos()
+                .await
+                .into_iter()
+                .filter(|workspace| workspace.workspace_kind != WorkspaceKind::Remote)
+                .map(|workspace| workspace.root_path)
+                .collect();
+            status.storage = Some(self.inner.index_usage(root, roots).await?);
+        }
+        Ok(status)
     }
 
-    pub async fn shutdown_all_daemons(&self) {
-        self.inner.shutdown_all_daemons().await;
+    pub async fn remove_workspace_index(&self, repo_root: impl AsRef<Path>) -> Result<(), String> {
+        self.inner.remove_workspace_index(repo_root).await
     }
 
-    pub async fn stop_all_daemons(&self) {
-        self.inner.stop_all_daemons().await;
+    pub async fn shutdown(&self) {
+        self.inner.shutdown().await;
+    }
+
+    pub async fn stop(&self) {
+        self.inner.stop().await;
     }
 
     pub fn shutdown_blocking(self: &Arc<Self>) {
@@ -158,8 +179,24 @@ impl owner::WorkspaceSearchRuntimeHooks for CoreWorkspaceSearchRuntimeHooks {
         owner::WorkspaceSearchRepoConfig { max_file_size }
     }
 
+    async fn index_budget_bytes(&self) -> u64 {
+        let gib = match get_global_config_service().await {
+            Ok(config) => config
+                .get_config::<u32>(Some("app.ai_experience.workspace_search_budget_gib"))
+                .await
+                .ok()
+                .filter(|value| *value > 0),
+            Err(_) => None,
+        };
+        u64::from(gib.unwrap_or_else(|| {
+            crate::service::config::types::AIExperienceConfig::default()
+                .workspace_search_budget_gib
+                .get()
+        })) << 30
+    }
+
     async fn ensure_workspace_ready(&self, repo_root: &Path) -> owner::WorkspaceSearchResult<()> {
-        ensure_workspace_gitignore_ignores_openbitfun(repo_root)
+        ensure_project_gitignore(repo_root)
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -182,22 +219,6 @@ pub fn get_global_workspace_search_service() -> Option<Arc<WorkspaceSearchServic
     global.upgrade()
 }
 
-pub fn workspace_search_daemon_binary_names() -> &'static [&'static str] {
-    owner::workspace_search_daemon_binary_names()
-}
-
-pub fn workspace_search_daemon_binary_name() -> &'static str {
-    owner::workspace_search_daemon_binary_name()
-}
-
-pub fn workspace_search_daemon_missing_hint() -> String {
-    owner::workspace_search_daemon_missing_hint()
-}
-
-pub fn workspace_search_daemon_available() -> bool {
-    owner::workspace_search_daemon_available()
-}
-
 pub async fn workspace_search_feature_enabled() -> bool {
     match get_global_config_service().await {
         Ok(config_service) => config_service
@@ -209,11 +230,7 @@ pub async fn workspace_search_feature_enabled() -> bool {
 }
 
 pub async fn workspace_search_runtime_available() -> bool {
-    workspace_search_feature_enabled().await && workspace_search_daemon_available()
-}
-
-pub fn resolve_workspace_search_daemon_program_path() -> Option<PathBuf> {
-    owner::resolve_workspace_search_daemon_program_path()
+    workspace_search_feature_enabled().await
 }
 
 fn map_workspace_search_error(error: String) -> OpenBitFunError {

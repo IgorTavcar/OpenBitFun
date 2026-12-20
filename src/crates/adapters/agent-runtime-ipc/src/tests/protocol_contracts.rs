@@ -19,8 +19,8 @@ use openbitfun_runtime_ports::{
 use serde_json::{json, Map};
 
 #[test]
-fn shared_runtime_protocol_supports_workspace_ids_at_version_19() {
-    assert_eq!(PROTOCOL_VERSION, 19);
+fn shared_runtime_protocol_supports_workspace_ids_and_context_pruning() {
+    assert_eq!(PROTOCOL_VERSION, 20);
 }
 
 #[test]
@@ -80,7 +80,7 @@ fn protocol_round_trips_reviewed_permission_and_user_input_operations() {
 
 #[test]
 fn protocol_round_trips_read_only_main_agent_catalog() {
-    assert_eq!(PROTOCOL_VERSION, 19);
+    assert_eq!(PROTOCOL_VERSION, 20);
     let operation = RuntimeIpcOperation::ListAgentModes {
         session_id: Some("session-1".to_string()),
     };
@@ -136,7 +136,7 @@ fn protocol_round_trips_read_only_main_agent_catalog() {
 
 #[test]
 fn protocol_round_trips_exact_turn_steering_without_replacing_turn_admission() {
-    assert_eq!(PROTOCOL_VERSION, 19);
+    assert_eq!(PROTOCOL_VERSION, 20);
     let operation = RuntimeIpcOperation::SteerTurn {
         request: AgentDialogSteerRequest {
             session_id: "session-1".to_string(),
@@ -257,7 +257,7 @@ fn protocol_round_trips_root_scoped_lineage_operations() {
 
 #[test]
 fn protocol_round_trips_workspace_diff_as_a_read_only_workspace_operation() {
-    assert_eq!(PROTOCOL_VERSION, 19);
+    assert_eq!(PROTOCOL_VERSION, 20);
 
     let operation = RuntimeIpcOperation::WorkspaceDiff;
     let encoded = serde_json::to_value(&operation).expect("serialize workspace diff operation");
@@ -379,7 +379,7 @@ fn protocol_round_trips_the_reviewed_session_model_operation() {
 
 #[test]
 fn protocol_round_trips_the_current_session_rename_operation() {
-    assert_eq!(PROTOCOL_VERSION, 19);
+    assert_eq!(PROTOCOL_VERSION, 20);
 
     let operation = RuntimeIpcOperation::RenameSession {
         request: RuntimeSessionRenameRequest {
@@ -639,6 +639,7 @@ fn workspace_identity_capability_and_legacy_serializer_are_explicit() {
     }))
     .unwrap();
     assert!(!legacy.workspace_id_references);
+    assert!(!legacy.context_prune);
     let current = RuntimeIpcOperation::RestoreSession {
         request: crate::RuntimeSessionRestoreRequest {
             workspace_id: Some("workspace-1".into()),

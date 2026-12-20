@@ -19,23 +19,33 @@ There are three roles:
   worktree, submits a job, and observes it by cursor.
 - The **target host** owns the job, worker process, local session, workspace
   lease, event log, permission mailbox, and terminal state.
-- A **transport adapter** moves the same narrow JSON protocol over SSH or an
-  end-to-end encrypted account-device RPC.
+- A **transport adapter** moves the same narrow JSON protocol over SSH or over
+  OBP on OpenBitFun Link (the `dispatch_target_*` verbs, `dispatch_target_v1`).
 
 Desktop (`dispatch_*` commands) and the CLI (`openbitfun dispatch outbound`) are
-both controllers over the same Core controller. The account-device `host_invoke`
-envelope is shared through `AccountRuntimeDeviceDispatchRpc` and its
-encode/decode helpers, so the two hosts cannot drift.
+both controllers over the same Core controller. The account-device call and its
+agent-identity translation are shared through `invoke_device_dispatch` /
+`AccountRuntimeDeviceDispatchRpc`, so the two hosts cannot drift. OpenBitFun 2.0
+has no relay transport: a device target that is not on Link (offline, or an
+OpenBitFun 1.x device) answers `device_not_on_link: …`; the 1.x `host_invoke`
+envelope over the relay RPC was removed.
 
 The Agent reaches the same controller through the `detached-dispatch`
 product-control provider on `feature.detached-dispatch` (`list-targets`,
-`submit`, `status`, `list-jobs`, `cancel`). Both hosts bind it to Core's
-`execute_dispatch_control`, which `dispatch outbound` also uses; hosts supply
-only their account session and SSH manager. `list-targets` returns every
-same-account device with `isCurrentDevice` and the saved SSH targets, so the
-Agent never infers the device count from Remote Connect status. `submit` is
-refused inside a detached dispatch worker, so a job cannot fan out further
-dispatches.
+`probe`, `submit`, `status`, `wait`, `result-summary`, `continue`, `append`,
+`answer`, `sync-result`, `fetch-file`, `publish-branch`, `list-jobs`,
+`cancel`). Both hosts bind it to Core's `execute_dispatch_control`, which
+`openbitfun dispatch outbound` also uses; hosts supply only their account
+session and SSH manager. `list-targets` returns every same-account device with
+`isCurrentDevice` and the saved SSH targets, so the Agent never infers the
+device count from Remote Connect status. `submit` accepts either a local Git
+`workspacePath` or a target-resolved `source` (`workspace`, `remote`, or `job`
+peer import on targets advertising `workspace_target_source_v1` /
+`workspace_peer_import_v1`), and is refused inside a detached dispatch worker
+so a job cannot fan out further dispatches. `fetch-file` streams remote job
+files (including compiled binaries) chunk-by-chunk over `readFileChunk`
+(`query_file_chunks_v1`) directly to a controller-local path with revision and
+SHA-256 verification.
 
 The controller is never a runtime or filesystem proxy for a non-local job. It
 stores only an outbound observer record under
@@ -90,13 +100,6 @@ acknowledged. The controller keeps an owner-only crash journal at
 the target's validated submit acknowledgement. Preparation, retry, and recovery
 for the same job are serialized by one per-job run lock, so an expired-entry
 recovery cannot race a live attempt.
-
-For automatic SSH CLI setup, audit progress is a fallible durable write rather
-than an in-memory callback. The `cli-install-started` transition is persisted
-before the first remote installer mutation, subsequent success or failure is
-persisted before setup returns, and any audit write failure stops submission.
-Keeping the journal until acknowledgement lets a retry recover setup actions
-that completed remotely even if the controller exited before submit finished.
 
 Before creating the baseline claim, preparation records the stable project
 workspace path that owns the worktree registry rather than relying on a linked
@@ -193,9 +196,7 @@ durable store; `DISPATCH_PROTOCOL_VERSION` in
 source, and the Web UI pins its copy against that file. Version 4 introduced
 Git worktree delivery and is intentionally incompatible with targets that do
 not implement it; version 5 adds the target-owned reasoning catalog and
-per-turn preset selection (`reasoning_presets`). SSH submission can repair that mismatch
-through signed release installation; an account device must be upgraded as a
-OpenBitFun device.
+per-turn preset selection (`reasoning_presets`). Each target must have a compatible runner before accepting a job.
 
 Public job verbs are:
 
@@ -240,73 +241,11 @@ version equality is not evidence of this behavior. Version 6 adds the immutable
 product identity is rejected before workspace preparation; protocol equality
 cannot make two product data spaces compatible.
 
-SSH model-directory sync uses the existing protected configuration export for
-explicit subscription accounts. Before writing a directory that contains an
-explicit account binding, the controller requires the optional target capability
-`subscription_account_bindings_v1`; an account pool also requires
-`subscription_account_failover_v1`. The CLI dispatch probe advertises its native
-runtime support separately from account-management handlers. These capabilities
-are not new requirements for ordinary API-key or legacy-default-account jobs,
-and do not change protocol version 6. Submit-time repair reuses its existing
-probe; explicit sync probes only when these account semantics need negotiation.
-Unsupported capability or unknown account-guard versions fail before target
-configuration writes and remain explicit preflight errors, with the existing
-model-sync audit retaining the cause. Account-bearing sync also validates the
-existing product identity, data namespace and protocol contract; capability
-flags alone cannot authorize a write into another product's data space. OAuth
-credentials are not copied: account slots must be authorized on the executing
-host. Protected records retain their
-original binding and policy revision for a capable target to restore, while an
-older reader cannot turn the new account fields into its default OAuth login.
+SSH model sync sends the controller's provider API models and their routing settings.
+The controller checks explicit model channels against the target's
+`model_channel_routing_v1` capability before writing the target configuration.
 
-
-`probe` is read-only and never installs software. Immediately before SSH
-provisioning, submission probes again and automatically installs or upgrades a
-compatible latest prebuilt `openbitfun` release when needed. Release resolution
-stays bound to the expected OS and architecture. GitHub is the default byte
-source; when its measured transfer rate is below 512 KiB/s, OpenBitFun is tried
-first and GitHub remains the fallback. The same policy applies whether the SSH
-target downloads directly or the controller has to push the archive. The
-controller verifies the
-checksum sidecar, its publisher signature when present, and the mandatory
-archive signature, pins the SHA-256 passed to the installer, waits with a
-bounded deadline, and probes the installed binary again before continuing.
-
-The signed prebuilt release is the only install path. The controller never
-compiles OpenBitFun on a target, and exposes no command to do so: when no published
-binary can run there — an unsupported platform, a libc floor, a missing `tar`,
-an unreachable release, or a release that predates a required capability — the
-probe reports why and the target cannot be selected.
-
-### One-click SSH target bootstrap
-
-The Desktop readiness dialog may run the same signed installer before submit.
-After the post-install protocol probe succeeds, it optionally turns the SSH
-host into an account device:
-
-1. The target CLI returns its stable, non-secret machine identity through a
-   hidden capability-gated daemon command.
-2. If the controller has a finalized account login, its full device token calls
-   the Relay's authenticated device-provisioning endpoint. The Relay creates a
-   distinct target device and a full device token; a delegated control token
-   cannot call this endpoint. If the controller is signed out, this entire
-   account/daemon phase is skipped.
-3. The controller stages the target token, account master key, relay URL, and
-   target device id in a fresh owner-only file over SFTP. Secrets never enter a
-   shell argument or the renderer. The target verifies file ownership/mode and
-   its device id, consumes the file, and encrypts the session with its own
-   machine-bound key.
-4. The target installs and starts the existing CLI daemon through its user
-   service manager (systemd user service with linger on Linux, LaunchAgent on
-   macOS). The controller does not report success until the new device is
-   visible online through the Relay.
-
-Any failure after credential issuance removes the target service/session and
-deletes the Relay device best-effort. Stale rollback commands are bound to the
-expected user and device id, so they cannot log out a session that appeared on
-the target later. A signed-out controller installs only the CLI: detached SSH
-job workers already persist independently and an idle account daemon would
-provide no routing capability.
+The manual target picker lists local execution and saved SSH hosts. Both the picker and submission probe the existing CLI. Install or upgrade the CLI on the target before dispatching. Agent tools can also submit to a same-account device.
 
 Account-device transport wraps target verbs in names reserved for detached
 dispatch, such as `dispatch_target_submit`. They are handled before the
@@ -321,6 +260,129 @@ installed `openbitfun` binary (including a package-manager symlink); if none is
 available, probe reports the missing runner and submission remains disabled
 rather than falling back to local execution. Device dispatch never performs
 SSH-style installation through the Relay.
+
+## Cloud controller and superagent target capabilities
+
+The account's cloud superagent (`openbitfun-superagent`, see
+[unified-client-architecture.md](unified-client-architecture.md#the-cloud-superagent-node))
+is a controller with no checkout and no local session store. It reaches targets
+over the account's Link network with the `cloud-agent` OBP scope and speaks the
+same target verbs, built from the shared wire DTOs
+(`services-core::dispatch_contract::wire`, feature `dispatch-wire`). It keeps a
+write-ahead ledger: a job id (deterministic per turn, tool call and target) is
+recorded before the submit leaves, so a crash reconciles through `status` /
+`list` instead of a second submit. Jobs for an offline device wait in that
+ledger (the relay never queues) and are submitted once, with the same id, when
+the device returns.
+
+Because it has no baseline to push, the target resolves the source. Four
+optional capabilities serve this; protocol version 6 is unchanged, none is
+required of a target by an ordinary controller, and the cloud controller sends a
+new field only after the target advertised it (target requests reject unknown
+fields). The CLI dispatch probe advertises them (`DISPATCH_SUPERAGENT_TARGET_CAPABILITIES`),
+`workspace_target_source_v1` only while the registry has the verb's row; a
+desktop target delegates to its installed CLI.
+
+| Capability | Adds |
+| --- | --- |
+| `workspace_target_source_v1` | Verb `dispatch_target_workspace_provision_source {protocolVersion, jobId, source, branch}` (registry row `HostControlPlane`, CLI handled). `source` is `{kind: "workspace", workspaceId, ref?}` (one of the target's own workspaces by fleet workspace id, looked up in its own catalog, never a path from the wire; `ref` defaults to `HEAD`, uncommitted changes excluded) or `{kind: "remote", remoteUrl, ref}` (fetched with the target's own credentials; credentials in the URL are stripped). The source is pinned to one commit and recorded per job, so every poll and retry provisions the same baseline; the existing worktree provisioning does the rest. `probe` also accepts `workspaceId` |
+| `query_result_summary_v1` | `query` kind `resultSummary`: state, branch, base and head commits, commit count, uncommitted changes, `git diff --numstat` of the job worktree (50 files listed, the rest counted), timing, last error, and the job's last reply bounded to 16 KiB. Never file contents or event payloads |
+| `status_summary_only_v1` | `status {summaryOnly: true}`: state and pending prompt summaries without the event log |
+| `job_submitter_v1` | `submit {submitter}` (1-32 bytes of `[a-z0-9_-]`; the cloud controller sends `cloud`), and `list {submitter}` filters by it |
+| `workspace_peer_import_v1` | Provision-source `source {kind: "job", jobId, sourceDeviceId, head?, branch?, baseCommit?}`: the job starts from another account device's job result (see "Peer branch import"). Advertised by the target's *host*, not by the runner |
+| `workspace_publish_v1` | Verb `dispatch_target_workspace_publish {protocolVersion, jobId, remote?}` (registry row `HostControlPlane`, CLI handled; advertised only while the registry has the row): push a finished job's branch (see "Publish") |
+| `user_question_mailbox_v1` | `submit {userQuestions: true}` opts a job into the question mailbox; `status` and `status {summaryOnly}` carry `pendingQuestions`, and `answer {jobId, requestId, answers}` answers one (see "Approval and supervision") |
+
+The cloud controller submits with `approvalPolicy: auto` by default (full
+access); the target refuses it with `superagent_auto_approval_refused` when its
+user turned `superagent.allowAutoApproval` off, and refuses all new work with
+`superagent_dispatch_disabled` when `superagent.acceptDispatch` is off. With
+`remote`, prompts wait in the target's mailbox: the fleet digest carries them
+(`answerRoute: "dispatch"`, the job id), the Inbox answers them on the owner with
+`dispatch_target_answer`, and the agent may answer them itself
+(`answeredBy: superagent`). The job appears in the target's fleet partition like
+any session. Linux, macOS and Windows targets advertise `detached_worker`; a
+target on any other OS omits it, and the cloud controller reports
+`detached_worker_unsupported`.
+
+### Detached runner per platform
+
+Every hidden action (the turn worker and the workspace provision, bundle-commit
+and sync actions) uses the same job directory, state files, leases and PID
+marker on every platform. Only process containment differs:
+
+- **Linux and macOS**: the spawner starts the action with `setsid`, so the
+  identity-verified leader PID (its command line names `dispatch <action> --job
+  <id>`) is also the process group that `cancel` signals with TERM, then KILL.
+- **Windows**: the spawner starts the action hidden (`CREATE_NO_WINDOW`), in a
+  new process group, and out of its own Job (`CREATE_BREAKAWAY_FROM_JOB`). When
+  the host Job forbids breakaway, the action stays in it only if that Job does
+  not terminate its members on close; otherwise the spawn fails loudly, because
+  the worker could not outlive its host. Before publishing a PID, the action
+  enrolls itself in a named Job Object derived from the data namespace, action
+  and job id (`Global\`, falling back to `Local\`). A PID authenticates only
+  while that live process is a member of the job's Job Object, so a recycled PID
+  never matches. `cancel` verifies membership and calls `TerminateJobObject`,
+  which stops the worker and every descendant that did not explicitly break
+  away. The name disappears with the worker's handle, so a stale marker never
+  authenticates leftover processes. A worker that cannot enroll settles its job
+  as Failed instead of running unverifiable.
+
+### Peer branch import
+
+A `job` source names a job on another device of the account. The runner owns
+the job store but holds no Link connection, so the target's host (desktop or
+CLI) does the transfer, and only a host advertises the capability: it adds
+`workspace_peer_import_v1` to its probe when its runner reports
+`workspace_peer_bundle_v1`, and an older host passes that runner fact through
+unchanged (a controller then never sends it a `job` source).
+
+1. The host asks its runner to provision. Until the result was imported the
+   runner answers `peerImport {sourceDeviceId, sourceJobId}` instead of a
+   worktree; the host answers its caller `pending` and starts the transfer in
+   the background (one per job; a failure is answered once, the next poll
+   retries).
+2. The host probes the source device (it must report
+   `workspace_peer_bundle_v1`) and calls its `workspace-sync` with
+   `fullHistory: true`: the source checkpoints the job worktree as a normal
+   sync does and bundles the whole branch into a separate `export.bundle`, so
+   an export and a controller's incremental result never replace each other
+   (an export takes no `knownHead`). `workspace-sync-chunk {fullHistory}`
+   reads it.
+3. The host streams the bytes into its own runner through the existing
+   `workspace-bundle-begin/chunk` (bound to the new job, size and SHA-256),
+   hashing them on the way, then calls the runner-internal
+   `peer-import-commit`. The runner verifies size, digest and `git bundle
+   verify`, fetches the source branch into a clone of its own (one per source
+   job, ref `refs/openbitfun/imports/<jobId>`), checks the reported head, and
+   records the import (`peer-import.json`).
+4. The next poll resolves the source from that record: the imported head is
+   the pinned base, the job gets its own branch and worktree, and a given
+   `head` must be contained in the import. The import is per job and
+   immutable, like every other source.
+
+The bundle is bounded (1 GiB) and stays inside the managed dispatch
+directories on both devices; nothing touches either user's checkout.
+
+### Publish
+
+`dispatch_target_workspace_publish` pushes a job branch to the job
+workspace's remote: for a job from one of the target's workspaces, that
+checkout's remote (`origin` unless `remote` names another); for a job from a
+remote URL or a controller's baseline, the URL it was provisioned from (only
+`origin`); a peer-imported job has no remote on that device and is refused
+with `no_publish_remote`. Publish only runs for a finished job, only for a
+`<prefix>/dispatch/<id>` branch, and never forces: Git-visible changes are
+committed first (as a sync does), the remote branch is read with `ls-remote`,
+and a remote head that is not in the job's history fails with
+`branch_diverged`. The push uses the device's own credentials and
+non-interactive Git (`GIT_TERMINAL_PROMPT=0`), with a 45-second bound. The
+answer reports what was pushed (`remote`, credential-free `remoteUrl`,
+`branch`, `headCommit`, `commitCount`, `created`, `upToDate`,
+`previousHead`, `committedChanges`), and the job log records a
+`branchPublished` audit event. The superagent's `fleet_publish_branch` calls
+it; under the default full access it runs without a confirmation card and
+posts the result as a visible card.
 
 ## Conversation model
 
@@ -406,7 +468,8 @@ claim before normal worktree retention can consider that worktree.
 
 Every submit requires an explicit policy:
 
-- `auto` uses the shared Runtime auto-approval metadata.
+- `auto` uses the shared Runtime auto-approval metadata. It is the cloud
+  superagent's default (see above).
 - `reject-and-report` fails closed when confirmation is required.
 - `remote` disables inherited auto-approval and supports remote permission
   decisions. The worker persists the safe presentation DTO, status exposes it,
@@ -416,22 +479,35 @@ Permission responses and appended messages are target-owned mailboxes. They are
 idempotent across controller retries and do not depend on the controller that
 originally submitted the job.
 
-The current dispatch protocol has no user-question mailbox or answer operation.
-All three policies therefore declare interactive user input unavailable through
-the shared Runtime context. `AskUserQuestion` must fail explicitly instead of
-waiting for an answer that no controller can deliver. Enabling it requires a
-negotiated capability and durable question/reply support on both sides; permission
-supervision alone is not evidence of that capability.
+User questions have their own mailbox (`user_question_mailbox_v1`). A
+controller opts a job in with `submit {userQuestions: true}`, only after the
+target advertised the capability; the cloud controller always does. For such
+a job the worker declares interactive input available, so `AskUserQuestion`
+waits instead of failing: the worker mirrors the Runtime's waiting questions
+(the job session and its subagents) into `questions/pending/` with a
+`questionPending` event, `status` and summary-only status carry
+`pendingQuestions {requestId, sessionId, title, questions, registeredAtMs}`,
+and `answer {jobId, requestId, answers}` (the Runtime's own answer shape:
+question index to a label or a list of labels; `answers` replaces `reply`)
+persists an idempotent answer that the worker hands to the Runtime, which
+resumes the turn (`questionResolved`, outcome `answered`). A question the
+Runtime stopped waiting on (its `user_question_timeout_secs` passed, or the
+turn ended) settles as `expired` and refuses a late answer. Questions are
+answered under any approval policy; they are not permissions. The fleet
+digest carries them as `question` prompts with `answerRoute: "dispatch"`, so
+the Inbox answers them on the owner with `dispatch_target_answer {answers}`,
+and the superagent answers them with `fleet_job_answer {answers}`
+(`answeredBy: superagent`). A job without the opt-in (every job of an older
+controller) keeps the previous contract: interactive input is unavailable and
+`AskUserQuestion` fails explicitly instead of waiting for an answer nobody can
+deliver.
 
 ## Failure rules
 
 - A missing or offline target fails submit; the Relay does not queue jobs.
 - A target missing a required behavioral capability fails preflight before a
   durable job is created, even when its CLI package version matches.
-- A signed prebuilt SSH release may be installed automatically. Missing
-  platform support, failed signature or digest verification, installer timeout,
-  or an incompatible post-install probe fails closed before workspace
-  provisioning.
+- A missing or incompatible target CLI fails the probe before workspace provisioning.
 - A lost submit response leaves `submission_unknown`; status or an idempotent
   retry reconciles the target's durable truth.
 - A live PID that no longer matches the exact worker command is never signaled
@@ -446,6 +522,17 @@ supervision alone is not evidence of that capability.
   directories or silently run against an unrelated target directory.
 - A missing baseline worktree or rejected fast-forward leaves both Git histories
   intact and returns a visible synchronization error.
+
+### Verifying an interrupted worker on Unix
+
+Run `python3 src/apps/cli/tests/dispatch_worker_crash.py /path/to/openbitfun`
+on the target. The fixture uses a temporary workspace and configuration, a
+loopback model, and a separate CLI process for each controller operation.
+It kills the identified worker while a read awaits approval and after a command
+has written a ticket and returned its tool result. A fresh status request must
+report the original job as failed and clear its pending approvals. Submitting
+the same intent again must preserve the session and turn IDs and the ticket
+count. Reconcile external effects before starting more work in that session.
 
 ### Target-owned file previews
 

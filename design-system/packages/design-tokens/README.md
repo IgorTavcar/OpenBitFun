@@ -21,7 +21,7 @@ Only semantic and system token names are public API. Density modes reuse the sam
 `motion.duration.contentSwap` (320ms) gives `RollingText` one cadence for vertical
 line travel and intrinsic-width changes. It has its own token so tuning content
 replacement does not change the existing hover-feedback and larger-view
-transition durations. It is zeroed in the reduced-motion projection.
+transition durations.
 
 ## Overlay layers
 

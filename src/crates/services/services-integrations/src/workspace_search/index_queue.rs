@@ -81,6 +81,11 @@ impl AutoIndexQueue {
         self.state.lock().await.in_flight.remove(repo_root)
     }
 
+    pub(crate) async fn contains(&self, root: &std::path::Path) -> bool {
+        let state = self.state.lock().await;
+        state.queued.contains_key(root) || state.in_flight.contains_key(root)
+    }
+
     pub(crate) async fn protected_roots(&self) -> Vec<PathBuf> {
         let state = self.state.lock().await;
         state

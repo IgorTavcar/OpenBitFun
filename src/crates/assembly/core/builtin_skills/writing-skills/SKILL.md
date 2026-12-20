@@ -9,7 +9,7 @@ description: Use when creating new skills, editing existing skills, or verifying
 
 **Writing skills IS Test-Driven Development applied to process documentation.**
 
-**Personal skills live in `%APPDATA%/OpenBitFun/skills` on Windows, `~/Library/Application Support/OpenBitFun/skills` on macOS, and `~/.local/share/OpenBitFun/skills` on Linux.**
+**Personal user skills live in `%APPDATA%/openbitfun/skills` on Windows, `~/Library/Application Support/openbitfun/skills` on macOS, and `~/.local/share/openbitfun/skills` on Linux (project-scoped skills live in `<workspace>/.openbitfun/skills`).**
 
 You write test cases (pressure scenarios with subagents), watch them fail (baseline behavior), write the skill (documentation), watch tests pass (agents comply), and refactor (close loopholes).
 
@@ -99,8 +99,8 @@ skills/
 - `description`: Third-person, describes ONLY when to use (NOT what it does)
   - Start with "Use when..." to focus on triggering conditions
   - Include specific symptoms, situations, and contexts
-  - **NEVER summarize the skill's process or workflow** (see CSO section for why)
-  - Keep under 500 characters if possible
+  - **NEVER summarize the skill's process or workflow** (see Skill Search Optimization (Discovery) below)
+  - Keep under 340 characters if possible (so `FindSkill` displays the full description without truncation)
 
 ```markdown
 ---
@@ -137,7 +137,7 @@ Concrete results
 ```
 
 
-## OpenBitFun Search Optimization (CSO)
+## Skill Search Optimization (Discovery)
 
 **Critical for discovery:** Future OpenBitFun needs to FIND your skill
 
@@ -176,7 +176,7 @@ description: Use when implementing any feature or bugfix, before writing impleme
 - Describe the *problem* (race conditions, inconsistent behavior) not *language-specific symptoms* (setTimeout, sleep)
 - Keep triggers technology-agnostic unless the skill itself is technology-specific
 - If skill is technology-specific, make that explicit in the trigger
-- Write in third person (injected into system prompt)
+- Write in third person (indexed and returned by `FindSkill`)
 - **NEVER summarize the skill's process or workflow**
 
 ```yaml
@@ -212,11 +212,10 @@ Use words OpenBitFun would search for:
 
 ### 4. Token Efficiency (Critical)
 
-**Problem:** getting-started and frequently-referenced skills load into EVERY conversation. Every token counts.
+**Problem:** Frequently-loaded skills consume context budget whenever invoked. Every token counts.
 
 **Target word counts:**
-- getting-started workflows: <150 words each
-- Frequently-loaded skills: <200 words total
+- Core/frequently-loaded skills: <200 words total
 - Other skills: <500 words (still be concise)
 
 **Techniques:**
@@ -275,7 +274,7 @@ wc -w skills/path/SKILL.md
 - `creating-skills`, `testing-skills`, `debugging-with-logs`
 - Active, describes the action you're taking
 
-### 4. Cross-Referencing Other Skills
+### 5. Cross-Referencing Other Skills
 
 **When writing documentation that references other skills:**
 
@@ -313,7 +312,7 @@ digraph when_flowchart {
 - Linear instructions → Numbered lists
 - Labels without semantic meaning (step1, helper2)
 
-See @graphviz-conventions.dot for graphviz style rules.
+See `graphviz-conventions.dot` in this skill directory for graphviz style rules.
 
 **Visualizing for your human partner:** Use `render-graphs.js` in this directory to render a skill's flowcharts to SVG:
 ```bash
@@ -522,7 +521,7 @@ Make it easy for agents to self-check when rationalizing:
 **All of these mean: Delete code. Start over with TDD.**
 ```
 
-### Update CSO for Violation Symptoms
+### Update Discovery Description for Violation Symptoms
 
 Add to description: symptoms of when you're ABOUT to violate the rule:
 
@@ -553,7 +552,7 @@ Run same scenarios WITH skill. Agent should now comply.
 
 Agent found new rationalization? Add explicit counter. Re-test until bulletproof.
 
-**Testing methodology:** See @testing-skills-with-subagents.md for the complete testing methodology:
+**Testing methodology:** See `testing-skills-with-subagents.md` in this skill directory for the complete testing methodology:
 - How to write pressure scenarios
 - Pressure types (time, sunk cost, authority, exhaustion)
 - Plugging holes systematically
@@ -595,7 +594,7 @@ Deploying untested skills = deploying untested code. It's a violation of quality
 
 ## Skill Creation Checklist (TDD Adapted)
 
-**IMPORTANT: Use TodoWrite to create todos for EACH checklist item below.**
+**IMPORTANT: Track every checklist item below systematically before finishing.**
 
 **RED Phase - Write Failing Test:**
 - [ ] Create pressure scenarios (3+ combined pressures for discipline skills)
@@ -637,10 +636,10 @@ Deploying untested skills = deploying untested code. It's a violation of quality
 How future OpenBitFun finds your skill:
 
 1. **Encounters problem** ("tests are flaky")
-3. **Finds SKILL** (description matches)
-4. **Scans overview** (is this relevant?)
-5. **Reads patterns** (quick reference table)
-6. **Loads example** (only when implementing)
+2. **Searches & finds SKILL** (`FindSkill` matches description)
+3. **Scans overview** (is this relevant?)
+4. **Reads patterns** (quick reference table)
+5. **Loads example** (only when implementing)
 
 **Optimize for this flow** - put searchable terms early and often.
 

@@ -139,15 +139,6 @@
     padding-block: var(--openbitfun-layout-disclosure-content-padding-block);
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .header,
-    .indicator,
-    .content,
-    .contentInner {
-      transition: none;
-    }
-  }
-
   @media (forced-colors: active) {
     .header:has(.trigger:focus-visible) {
       box-shadow: 0 0 0 var(--openbitfun-focus-width) Highlight;

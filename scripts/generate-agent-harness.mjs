@@ -102,7 +102,7 @@ pub fn deserialize_optional_agent_id<'de, D: serde::Deserializer<'de>>(
 `;
 for (const [relative, content] of [
   ['src/shared/agent-harness/contract.generated.ts', ts],
-  ['src/crates/contracts/core-types/src/agent_identity.rs', rs],
+  ['third_party/agent-sdk/src/crates/core/src/types/agent_identity.rs', rs],
 ]) {
   const output = path.join(root, relative);
   if (process.argv.includes('--check')) {

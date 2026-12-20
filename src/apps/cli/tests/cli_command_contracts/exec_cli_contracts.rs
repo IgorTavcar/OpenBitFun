@@ -110,7 +110,7 @@ fn cli_agent_controls_its_own_isolated_config_through_openbitfun_control() {
     let mut command = environment.std_command();
     command.args([
         "exec",
-        "用 OpenBitFunControl 搜索工具调用超时，读取、配置为 74，再回读",
+        "用 OpenBitFunControl 将工具调用超时设为 74，主力模型改为 glm-5.4，分别回读",
         "--auto",
         "--no-verify-final-changes",
         "--output-format",
@@ -121,7 +121,7 @@ fn cli_agent_controls_its_own_isolated_config_through_openbitfun_control() {
     let stdout = stdout(&output);
     assert!(output.status.success(), "{}\n{stdout}", stderr(&output));
     assert!(stdout.contains("PRODUCT_CONTROL_SELF_TEST_OK"), "{stdout}");
-    server.assert_chat_completion_requests(5);
+    server.assert_chat_completion_requests(8);
 
     let requests = server.chat_completion_request_bodies();
     let openbitfun_control = requests[0]["tools"]
@@ -138,6 +138,20 @@ fn cli_agent_controls_its_own_isolated_config_through_openbitfun_control() {
 
     let config = environment.app_config();
     assert_eq!(config["ai"]["tool_execution_timeout_secs"], 74);
+    assert_eq!(config["ai"]["default_models"]["primary"], "device-glm");
+    assert_eq!(config["ai"]["default_models"]["fast"], "cli-e2e-model");
+    for (round, call_id) in [(6, "call_set_primary"), (7, "call_read_catalog")] {
+        let reply = requests[round]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)
+            .expect("agent received the structured tool result");
+        assert!(
+            reply["content"].to_string().contains("device-glm"),
+            "{reply}"
+        );
+    }
 }
 
 #[test]
@@ -491,13 +505,21 @@ fn stream_json_malformed_sse_retries_then_completes() {
 
 #[test]
 fn stream_json_context_overflow_compresses_before_reissuing_the_model_request() {
+    use std::io::{Seek, Write};
+
     let server = MockOpenAiServer::context_overflow_then_immediate();
     let environment = CliTestEnvironment::new();
     environment.configure_mock_model(server.base_url());
+    // This log exceeds the verbatim user-message retention budget, but fits
+    // the model's input budget so only the provider's 400 triggers recovery.
+    const LOG_LINE: &str = "Recovery fixture: processed one queue entry.\n";
+    let mut log = tempfile::tempfile().expect("create input log");
+    log.write_all(LOG_LINE.repeat(1_600).as_bytes()).unwrap();
+    log.rewind().unwrap();
     let mut command = environment.std_command();
-    command.args([
+    command.stdin(log).args([
         "exec",
-        "Remember this request and continue after context recovery",
+        "Summarize the following queue log",
         "--output-format",
         "stream-json",
     ]);
@@ -511,10 +533,12 @@ fn stream_json_context_overflow_compresses_before_reissuing_the_model_request() 
         requests[0]["messages"], requests[1]["messages"],
         "overflow must enter compression instead of replaying the original request"
     );
-    assert_ne!(
-        requests[0]["messages"], requests[2]["messages"],
-        "recovery must send the compressed context"
-    );
+    let log_marker = LOG_LINE.trim_end();
+    assert!(requests[0]["messages"].to_string().contains(log_marker));
+    assert!(requests[1]["messages"].to_string().contains(log_marker));
+    let recovered = requests[2]["messages"].to_string();
+    assert!(recovered.contains(STREAM_COMPLETED_MARKER));
+    assert!(!recovered.contains(log_marker));
     let events = jsonl_events(&stdout);
     let compression_started = events
         .iter()
@@ -528,6 +552,11 @@ fn stream_json_context_overflow_compresses_before_reissuing_the_model_request() 
         .position(|value| value["event"]["type"] == "ContextCompressionCompleted")
         .expect("recovery compression should complete");
     assert!(compression_started < compression_completed);
+    let completed = &events[compression_completed]["event"];
+    assert_eq!(completed["applied"], true);
+    assert!(
+        completed["tokens_after"].as_u64().unwrap() < completed["tokens_before"].as_u64().unwrap()
+    );
     assert_eq!(
         events
             .iter()
@@ -538,6 +567,47 @@ fn stream_json_context_overflow_compresses_before_reissuing_the_model_request() 
     assert_eq!(
         events.last().unwrap()["event"]["type"],
         "DialogTurnCompleted"
+    );
+}
+
+#[test]
+fn stream_json_context_overflow_preserves_provider_error_when_compression_cannot_help() {
+    let server = MockOpenAiServer::context_overflow_then_immediate();
+    let environment = CliTestEnvironment::new();
+    environment.configure_mock_model(server.base_url());
+    let mut command = environment.std_command();
+    command.args([
+        "exec",
+        "Remember this request",
+        "--output-format",
+        "stream-json",
+    ]);
+    let output = command_output_with_timeout(&mut command, std::time::Duration::from_secs(30));
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    server.assert_chat_completion_requests(1);
+
+    let events = jsonl_events(&stdout(&output));
+    let completed = events
+        .iter()
+        .map(|value| &value["event"])
+        .find(|event| event["type"] == "ContextCompressionCompleted")
+        .expect("recovery should report that compression was skipped");
+    assert_eq!(completed["applied"], false);
+    assert_eq!(completed["compression_count"], 0);
+    assert_eq!(completed["tokens_after"], completed["tokens_before"]);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|value| is_terminal_event(value))
+            .count(),
+        1
+    );
+    let terminal = &events.last().unwrap()["event"];
+    assert_eq!(terminal["type"], "DialogTurnFailed");
+    assert_eq!(terminal["error_category"], "context_overflow");
+    assert_eq!(
+        terminal["error_detail"]["providerCode"],
+        "context_length_exceeded"
     );
 }
 

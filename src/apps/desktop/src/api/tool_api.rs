@@ -1,11 +1,7 @@
 //! Tool API
 
+use crate::host::State;
 use log::error;
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use tauri::State;
-
 use openbitfun_agent_runtime::sdk::AgentUserAnswersRequest;
 use openbitfun_core::agentic::tools::product_runtime::{build_tool_info, ToolInfoDto};
 use openbitfun_core::agentic::{
@@ -17,6 +13,9 @@ use openbitfun_core::agentic::{
 use openbitfun_core::product_runtime::CoreRuntimeServicesProvider;
 use openbitfun_core::service::remote_ssh::workspace_state::get_remote_workspace_manager;
 use openbitfun_core::util::elapsed_ms_u64;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 use crate::runtime::DesktopRuntimeContext;
 
@@ -26,7 +25,7 @@ use crate::runtime::DesktopRuntimeContext;
 /// controller cannot tell "unsupported" from "empty".
 pub type ToolInfo = ToolInfoDto;
 
-#[tauri::command]
+// @backend-command
 pub async fn get_chat_mcp_catalog(
     request: openbitfun_core::agentic::tools::product_runtime::ChatMcpCatalogRequest,
 ) -> Result<openbitfun_core::agentic::tools::product_runtime::ChatMcpCatalog, String> {
@@ -158,9 +157,10 @@ async fn build_tool_context(
         .is_some_and(WorkspaceBinding::is_remote)
         .then(CoreRuntimeServicesProvider::remote_exec_port);
 
-    Ok(ToolUseContext::for_tool_listing_with_remote_exec_port(
+    Ok(ToolUseContext::for_direct_execution(
         workspace,
         workspace_services,
+        Some(CoreRuntimeServicesProvider::terminal_port()),
         remote_exec_port,
     ))
 }
@@ -187,7 +187,14 @@ fn write_file_path(input: &serde_json::Value) -> Option<&str> {
 
 fn tool_requires_workspace_path(tool_name: &str, input: &serde_json::Value) -> bool {
     match tool_name {
-        "ExecCommand" => true,
+        "ExecCommand" => {
+            let has_abs_workdir = input
+                .get("workdir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .is_some_and(|path| !path.is_empty() && PathBuf::from(path).is_absolute());
+            !has_abs_workdir
+        }
         "Glob" | "Grep" => input.get("path").is_none() || is_relative_path(input.get("path")),
         "Write" => write_file_path(input).map_or_else(
             || input.get("payload").is_some(),
@@ -215,7 +222,7 @@ fn ensure_workspace_requirement(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_all_tools_info() -> Result<Vec<ToolInfo>, String> {
     let tools = get_all_tools().await;
 
@@ -228,7 +235,7 @@ pub async fn get_all_tools_info() -> Result<Vec<ToolInfo>, String> {
     Ok(tool_infos)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_readonly_tools_info() -> Result<Vec<ToolInfo>, String> {
     let tools = get_readonly_tools()
         .await
@@ -243,7 +250,7 @@ pub async fn get_readonly_tools_info() -> Result<Vec<ToolInfo>, String> {
     Ok(tool_infos)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_tool_info(request: GetToolInfoRequest) -> Result<Option<ToolInfo>, String> {
     let tools = get_all_tools().await;
 
@@ -256,7 +263,7 @@ pub async fn get_tool_info(request: GetToolInfoRequest) -> Result<Option<ToolInf
     Ok(None)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn validate_tool_input(
     request: ToolValidationRequest,
 ) -> Result<ToolValidationResponse, String> {
@@ -294,7 +301,7 @@ pub async fn validate_tool_input(
     Err(format!("Tool '{}' not found", request.tool_name))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn execute_tool(request: ToolExecutionRequest) -> Result<ToolExecutionResponse, String> {
     let start_time = std::time::Instant::now();
 
@@ -391,7 +398,7 @@ pub struct StartUserQuestionInteractionRequest {
     pub tool_id: String,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn start_user_question_interaction(
     runtime: State<'_, DesktopRuntimeContext>,
     request: StartUserQuestionInteractionRequest,
@@ -402,7 +409,7 @@ pub async fn start_user_question_interaction(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn submit_user_answers(
     runtime: State<'_, DesktopRuntimeContext>,
     tool_id: String,
@@ -422,7 +429,9 @@ pub async fn submit_user_answers(
                 tool_id, error
             );
             error
-        })
+        })?;
+    crate::fleet::refresh_local_now().await;
+    Ok(())
 }
 
 fn desktop_user_answers_error_message(message: String) -> String {
@@ -434,7 +443,11 @@ fn desktop_user_answers_error_message(message: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::desktop_user_answers_error_message;
+    use super::{
+        desktop_user_answers_error_message, execute_tool, tool_requires_workspace_path,
+        ToolExecutionRequest,
+    };
+    use serde_json::json;
 
     #[test]
     fn user_answers_errors_keep_the_existing_desktop_text() {
@@ -447,6 +460,58 @@ mod tests {
         assert_eq!(
             desktop_user_answers_error_message("Runtime unavailable".to_string()),
             "Runtime unavailable"
+        );
+    }
+
+    #[test]
+    fn exec_command_allows_explicit_absolute_workdir_without_workspace() {
+        let abs = std::env::temp_dir().to_string_lossy().into_owned();
+        assert!(tool_requires_workspace_path(
+            "ExecCommand",
+            &json!({"cmd": "echo hi"})
+        ));
+        assert!(tool_requires_workspace_path(
+            "ExecCommand",
+            &json!({"cmd": "echo hi", "workdir": "relative/dir"})
+        ));
+        assert!(!tool_requires_workspace_path(
+            "ExecCommand",
+            &json!({"cmd": "echo hi", "workdir": abs})
+        ));
+    }
+
+    #[tokio::test]
+    async fn execute_tool_runs_exec_command_with_terminal_port() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path().to_string_lossy().into_owned();
+        let response = execute_tool(ToolExecutionRequest {
+            tool_name: "ExecCommand".to_string(),
+            input: json!({
+                "cmd": "echo fleet_exec_ok",
+                "workdir": workdir,
+                "tty": false,
+                "yield_time_ms": 15_000,
+            }),
+            workspace_id: None,
+            workspace_path: None,
+            context: None,
+            safe_mode: None,
+        })
+        .await
+        .expect("execute_tool should return Ok response");
+        assert!(
+            response.success,
+            "ExecCommand failed: error={:?}, validation={:?}",
+            response.error, response.validation_error
+        );
+        let result = response.result.expect("ExecCommand result payload");
+        assert_eq!(result["exit_code"].as_i64(), Some(0));
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("fleet_exec_ok"),
+            "unexpected ExecCommand output: {result}"
         );
     }
 }

@@ -13,9 +13,11 @@ Be respectful, kind, and constructive. We welcome contributors of all background
 ### Prerequisites
 
 - Node.js 22.12+ (LTS recommended)
-- pnpm 10.15.0 via Corepack
-- Rust toolchain (install via [rustup](https://rustup.rs/))
-- [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for desktop development
+- pnpm 12.26.0 (install with `npm install -g pnpm@12.26.0`)
+- Rust toolchain (install via [rustup](https://rustup.rs/)). The native desktop app requires Rust 1.97 or newer.
+- Linux desktop builds also require GTK4, libadwaita, and WebKitGTK 6.0 development packages
+- macOS DMG packaging requires Python 3.11 or newer with pip. The packager searches `python3`, versioned interpreters, Homebrew, python.org, pyenv, and uv; set `OPENBITFUN_DMG_PYTHON` only to force a specific executable.
+- The pinned [NSH CLI](docs/architecture/nsh-frontend.md) (`v0.10.1`) is installed automatically during `pnpm install` into `~/.nsh/bin` and linked into `node_modules/.bin/nsh` (run `pnpm run nsh:install` manually if needed, or set `OPENBITFUN_SKIP_NSH_INSTALL=1` to opt out)
 
 OpenBitFun standardizes local JavaScript builds and CI on Node.js 22.12+. The GitHub
 Actions upgrades in this repository use Node.js 24-compatible action runtimes,
@@ -26,9 +28,8 @@ says otherwise. After switching from an older Node.js version, rerun
 #### Build Prerequisites Check
 
 When `cargo check --workspace`, `cargo check -p openbitfun-desktop`, or pnpm build
-commands fail with confusing errors (e.g., "resource path doesn't exist" or
-sherpa-onnx download failures), run the preflight check to identify missing
-prerequisites and get actionable fix commands:
+commands fail with confusing resource errors, run the preflight check to identify
+missing prerequisites and get actionable fix commands:
 
 ```bash
 pnpm run check:build-prereqs           # check only
@@ -37,15 +38,9 @@ pnpm run check:build-prereqs -- --fix  # attempt to fix missing prerequisites
 
 The check detects:
 
-- Missing `node_modules` (fix: `pnpm install`)
-- Missing `src/mobile-web/dist` (fix: `pnpm run prepare:mobile-web` — the
-  openbitfun-desktop Tauri build script references this directory as a resource,
-  so `cargo check -p openbitfun-desktop` and `cargo check --workspace` fail
-  without it)
-- Missing sherpa-onnx prebuilt libs (the sherpa-onnx-sys build script
-  downloads from GitHub at build time; if the download fails on poor
-  connectivity, set `SHERPA_ONNX_LIB_DIR` to the prebuilt lib directory
-  under `target/sherpa-onnx-prebuilt/` to use the local copy)
+- Missing `node_modules` or broken pnpm virtual store entries (fix: `pnpm install`)
+- Missing `src/apps/extension-host/dist` Bun Host entry (fix: `pnpm run plugin-host:prepare`)
+- Missing or mismatched pinned NSH CLI (`v0.10.1`, fix: `pnpm run nsh:install`)
 
 ### Install dependencies
 
@@ -53,31 +48,43 @@ The check detects:
 pnpm install
 ```
 
+`pnpm install` also verifies/installs the pinned NSH CLI (`v0.10.1`, SHA-256 verified) into `~/.nsh/bin` and links it into `node_modules/.bin/nsh` so all `pnpm run ...` scripts and `pnpm exec nsh ...` work without modifying `PATH` (set `OPENBITFUN_SKIP_NSH_INSTALL=1` to skip). To invoke bare `nsh` directly in your shell, add `~/.nsh/bin` to `PATH`.
+
 The pnpm workspace uses the root `pnpm-lock.yaml` as its dependency lockfile;
 do not commit `package-lock.json` files for workspace packages. The standalone
 `packages/dsh-acp` npm package and `src/apps/extension-host` Bun host retain their
-own lockfiles and preparation commands. Keep generated Tauri `gen/` directories
+own lockfiles and preparation commands. Keep generated `gen/` directories (Data Tools, installer, MiniApp shell)
 and local implementation-process notes out of Git.
+
+#### Desktop downloads behind a proxy
+
+At the repository root, `pnpm dev` runs `desktop:dev` and `pnpm build` runs `desktop:build`.
+On the first Web build, both commands reuse the installed
+NSH Web runtime or cache the verified archive under `target/nsh-runtime/<version>/`.
+Run `pnpm run desktop-nsh:web` to check this step without compiling Rust.
+
+- The NSH installer, Web runtime and remote desktop downloads use system curl first. Set `HTTPS_PROXY` if needed. If the proxy signs HTTPS traffic with a private CA, trust that CA in the OS or point `CURL_CA_BUNDLE` at its PEM bundle.
+- If GitHub is blocked, copy the original archive named in the error (for example, `nsh-web.tar.gz`) to a directory, set `OPENBITFUN_DOWNLOAD_DIR` to that directory and rerun the command. Local files must match the pinned SHA-256. Missing files are fetched normally.
+- For native-only work, use `pnpm run desktop:dev --no-web` or `pnpm run desktop:build --no-web`. The latter omits browser access even when an older Web bundle is cached.
 
 ### Common commands
 
 ```bash
-# Desktop (recommended for daily development)
-pnpm run desktop:dev                # full hot-reload: Vite HMR + Rust auto-rebuild & restart
+# Desktop: the native NSH app (src/apps/desktop-nsh + src/nsh-ui + the backend library)
+pnpm run desktop:dev                # build the UI bundle, backend and runner (cargo profile `desktop-dev`), then run it
 pnpm run desktop:dev -- --isolated-data # opt into checkout-local test data
+pnpm run desktop:preview:debug      # run the last development build without rebuilding
 pnpm run prepare:dsh-profile        # optional: compile the DeepSeek Harness bridge for local sessions
 
-# Desktop (lightweight preview, no Rust auto-rebuild)
-pnpm run desktop:preview:debug      # reuse pre-built binary + Vite HMR; Rust changes require manual restart
+# Desktop (packaged app for this OS: target/desktop-nsh/)
+pnpm run desktop:build              # release profile; desktop:build:release-fast for a faster local package
 
-# Desktop (production build)
-pnpm run desktop:build
-
-# E2E
-pnpm run e2e:test
+# UI suite and native smoke test
+pnpm run e2e:ui                     # headless NSH UI suites (cd src/nsh-ui && nsh test .)
+pnpm run e2e:smoke                  # launches the built app on a scratch profile and drives it over OBP
 ```
 
-> **`desktop:dev` vs `desktop:preview:debug`**: `desktop:dev` runs `tauri dev`, which provides **full hot-reload** — frontend changes apply instantly via Vite HMR, and Rust/backend changes trigger an incremental rebuild followed by an automatic app restart. This is the recommended workflow for active development. `desktop:preview:debug` launches a pre-built debug binary alongside a Vite dev server; frontend edits still get HMR, but **Rust-side changes are not auto-rebuilt** — you must stop and re-run the command (or use `--force-rebuild`). Use `desktop:preview:debug` when you only need to iterate on frontend code or want a faster cold-start without waiting for `tauri dev` initialization.
+> `pnpm install` provisions the pinned NSH CLI (`v0.10.1`) for local builds. `desktop:dev` rebuilds before every launch. For UI-only hot reload, use `pnpm run nsh-ui:dev`. See [`docs/architecture/nsh-frontend.md`](docs/architecture/nsh-frontend.md).
 
 Both launchers use the installed app's data by default, including existing model
 settings, workspaces, and sessions. Use `--isolated-data` for persistent test data
@@ -89,10 +96,10 @@ compatible way to request the default mode.
 
 ### Desktop debugging tools
 
-Desktop dev builds enable the `devtools` Cargo feature. Use `F12` for native
-webview DevTools. `Cmd/Ctrl + Shift + I` toggles the OpenBitFun element inspector,
-and `Cmd/Ctrl + Shift + J` also opens native DevTools. These tools are disabled
-in end-user `release` builds.
+The desktop app is a native NSH app with no WebView DevTools. Debug the UI with
+`pnpm run nsh-ui:dev` (browser devtools on the web target) and the
+headless suites (`cd src/nsh-ui && nsh test .`); backend logs are in the session
+log directory (Settings → Logs).
 
 ## Code Standards and Architecture Constraints
 
@@ -100,13 +107,13 @@ Use [`AGENTS.md`](AGENTS.md) as the canonical source for repository-wide rules,
 layer boundaries, and how to choose verification. In contributor-facing terms:
 
 - Logs are English-only and should stay useful, not noisy.
-- User-visible copy should use the project i18n flow; do not share Web UI
-  locale catalogs with smaller surfaces.
-- Shared core must stay platform-agnostic. Desktop/Tauri details belong in app
+- User-visible copy should use the project i18n flow; do not share the desktop
+  UI locale catalogs with smaller surfaces.
+- Shared core must stay platform-agnostic. Desktop host details belong in app
   adapters and flow through typed capability interfaces; use the production
   transport adapter when event delivery is needed.
-- Tauri commands use `snake_case` command names and structured `request`
-  payloads.
+- Backend commands use `snake_case` command names and structured `request`
+  payloads (`// @backend-command` handlers registered in `backend_commands!`).
 - Product architecture, feature-boundary, dependency-boundary, and build-speed
   work must follow `docs/architecture/product-architecture.md` and
   `docs/architecture/rust-build-dependency-boundaries.md`.
@@ -131,7 +138,7 @@ We welcome contributions beyond standard feature or bug-fix PRs. Examples includ
 | Prompts | `src/crates/assembly/agent-content/prompts/agents/` | Add or refine built-in prompts; keep selection and runtime policy in their existing owners |
 | Tools | `src/crates/assembly/core/src/agentic/tools/implementations/`, `src/crates/assembly/core/src/agentic/tools/registry.rs` | Add tool implementations and register them in the tool registry |
 | Subagents | `src/crates/assembly/core/src/agentic/agents/definitions/`, `src/crates/assembly/core/src/agentic/agents/registry/` | Add subagent definitions and register them with the owning registry |
-| Mode contributions | `src/crates/assembly/core/src/agentic/agents/definitions/`, `src/crates/assembly/agent-content/prompts/agents/`, `src/web-ui/src/locales/` | Keep mode policy, built-in prompts, and owning UI copy in sync |
+| Mode contributions | `src/crates/assembly/core/src/agentic/agents/definitions/`, `src/crates/assembly/agent-content/prompts/agents/`, `src/nsh-ui/src/locales/` | Keep mode policy, built-in prompts, and owning UI copy in sync |
 | Playbook and scenario guides | `src/shared/interactive-capabilities/catalog.json`, owning app README | Maintain the source catalog and run `pnpm run capabilities:generate`; `website/` consumes the generated catalog |
 
 ### Before you start
@@ -186,10 +193,9 @@ Common local checks:
 | Change type | Typical verification |
 | --- | --- |
 | Repository metadata or GitHub config | `pnpm run check:repo-hygiene && pnpm run check:github-config && git diff --check` |
-| Frontend runtime or UI | `pnpm run check:web`, plus the nearest focused test when behavior changed |
-| Mobile web | `pnpm --dir src/mobile-web run type-check` |
+| Frontend runtime or UI | `pnpm exec nsh check src/nsh-ui`, plus the nearest focused `nsh test` suite when behavior changed |
 | Rust shared runtime or services | Follow the nearest module `AGENTS.md`: one package/test target and the minimum required features |
-| Desktop/Tauri integration | `cargo check -p openbitfun-desktop` |
+| Desktop backend / native host integration | `cargo check -p openbitfun-desktop` |
 | i18n resources | `pnpm run i18n:audit` |
 | i18n contract or shared terms | `pnpm run i18n:generate && pnpm run i18n:contract:test && pnpm run i18n:audit` |
 
@@ -197,9 +203,8 @@ For UI changes, include screenshots or a short recording when helpful. If you
 cannot run a relevant check, explain why in the PR and provide a lower-risk
 manual verification path.
 
-`pnpm run check:web` combines the Web UI type-check with the Appearance
-contract, theme color, and theme visual governance gates that CI applies to
-frontend changes.
+For desktop UI changes run `cd src/nsh-ui && nsh check && nsh test .`
+(`pnpm run e2e:ui`), plus `pnpm run theme:color-audit:all` for theme or color changes.
 
 ## Security and Compliance
 

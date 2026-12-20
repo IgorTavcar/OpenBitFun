@@ -1,5 +1,4 @@
 import { useLayoutEffect, useMemo, useRef } from "react";
-import { useReducedMotion } from "../../internal/useReducedMotion";
 import styles from "./ToolCardRollingNumber.module.css";
 
 /** Higher wheels move only during the last unit before their carry. */
@@ -16,7 +15,6 @@ export function ToolCardRollingNumber({ value }: { value: number | string }) {
   const target = /^\d+(?:[,\u00a0\u202f ]\d{3})*$/.test(text)
     ? Number(text.replace(/[,\u00a0\u202f ]/g, "")) : NaN;
   const supported = Number.isSafeInteger(target) && target >= 0;
-  const reducedMotion = useReducedMotion();
   const rootRef = useRef<HTMLSpanElement>(null);
   const wheels = useRef(new Map<number, HTMLSpanElement>());
   const current = useRef(target);
@@ -39,7 +37,7 @@ export function ToolCardRollingNumber({ value }: { value: number | string }) {
         wheel.style.visibility = place > 0 && value < 10 ** place - 1 ? "hidden" : "visible";
       }
     };
-    if (!supported || reducedMotion || !root || !view
+    if (!supported || !root || !view
       || !view.requestAnimationFrame || !Number.isFinite(current.current) || target <= current.current) {
       paint(target);
       return;
@@ -64,9 +62,9 @@ export function ToolCardRollingNumber({ value }: { value: number | string }) {
     };
     frame = view.requestAnimationFrame(tick);
     return () => view.cancelAnimationFrame(frame);
-  }, [reducedMotion, supported, target]);
+  }, [supported, target]);
 
-  if (!supported || reducedMotion) return <>{text}</>;
+  if (!supported) return <>{text}</>;
 
   return (
     <span ref={rootRef} className={styles.root} data-rolling-number={text}>

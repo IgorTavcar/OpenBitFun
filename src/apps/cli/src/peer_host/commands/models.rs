@@ -30,50 +30,31 @@ async fn build_transient_client(
     model_config: openbitfun_core::service::config::types::AIModelConfig,
     global_config: &openbitfun_core::service::config::GlobalConfig,
 ) -> Result<openbitfun_core::infrastructure::ai::AIClient, String> {
-    let auth = model_config.auth.clone();
     let stream_options = openbitfun_core::infrastructure::ai::build_stream_options_for_model(
         &global_config.ai,
         Some(&model_config),
     );
 
-    let mut ai_config: openbitfun_core::util::types::AIConfig = model_config
+    let ai_config: openbitfun_core::util::types::AIConfig = model_config
         .clone()
         .try_into()
         .map_err(|e| format!("Failed to convert configuration: {}", e))?;
-    let skip_ssl_verify = ai_config.skip_ssl_verify;
 
     let proxy_config = if global_config.ai.proxy.enabled {
         Some(global_config.ai.proxy.clone())
     } else {
         None
     };
-    let subscription_options =
-        openbitfun_core::infrastructure::subscription_auth::SubscriptionHttpOptions::new(
-            proxy_config.clone(),
-            skip_ssl_verify,
-        );
-
-    openbitfun_core::infrastructure::ai::client_factory::apply_subscription_auth_with_options(
-        &auth,
-        &mut ai_config,
-        &subscription_options,
-    )
-    .await
-    .map_err(|e| format!("Failed to resolve subscription auth: {}", e))?;
-
-    let client =
-        openbitfun_core::infrastructure::ai::client_factory::apply_subscription_request_profile(
-            &auth,
-            openbitfun_core::infrastructure::ai::AIClient::new_with_runtime_options(
-                ai_config,
-                proxy_config,
-                stream_options,
-            ),
-        );
+    let client = openbitfun_core::infrastructure::ai::AIClient::new_with_runtime_options(
+        ai_config,
+        proxy_config,
+        stream_options,
+    );
     Ok(
         openbitfun_core::infrastructure::ai::client_factory::apply_model_default_reasoning(
             client,
             &model_config,
+            &global_config.ai.proxy,
         )
         .await,
     )
@@ -115,11 +96,23 @@ pub(crate) async fn refresh_models_dev_catalog_now() -> Result<Value, String> {
 }
 
 pub(crate) async fn test_ai_config_connection(args: &Value) -> Result<Value, String> {
-    use openbitfun_core::service::config::types::{AIModelConfig, ModelCapability, ModelCategory};
+    use openbitfun_core::service::config::{get_global_config_service, types::AIModelConfig};
     let request = crate::peer_host::args::request_value(args);
     let config: AIModelConfig =
         serde_json::from_value(request.get("config").cloned().ok_or("Missing config")?)
             .map_err(|error| format!("Invalid model configuration: {error}"))?;
+    let model_id = config.id.clone();
+    get_global_config_service()
+        .await
+        .map_err(|error| error.to_string())?
+        .run_model_connection_test(&model_id, probe_model_connection(config))
+        .await
+}
+
+async fn probe_model_connection(
+    config: openbitfun_core::service::config::types::AIModelConfig,
+) -> Result<Value, String> {
+    use openbitfun_core::service::config::types::{ModelCapability, ModelCategory};
     if let Some(result) = openbitfun_core::agentic::execution::round_model_routing::configuration::test_configured_router_connection(&config)
         .await.map_err(|error| error.to_string())?
     {
@@ -131,23 +124,10 @@ pub(crate) async fn test_ai_config_connection(args: &Value) -> Result<Value, Str
         .any(|cap| matches!(cap, ModelCapability::ImageUnderstanding))
         || matches!(config.category, ModelCategory::Multimodal);
     let client = create_transient_ai_client_for_config(config).await?;
-    let mut result = client
-        .test_connection()
+    let result = client
+        .test_model_connection(image_input)
         .await
         .map_err(|error| error.to_string())?;
-    if result.success && image_input {
-        let image = client
-            .test_image_input_connection()
-            .await
-            .map_err(|error| error.to_string())?;
-        result.response_time_ms += image.response_time_ms;
-        result.model_response = image.model_response.or(result.model_response);
-        if !image.success {
-            result.success = false;
-            result.message_code = image.message_code;
-            result.error_details = image.error_details;
-        }
-    }
     serde_json::to_value(result).map_err(|error| error.to_string())
 }
 
@@ -243,4 +223,46 @@ pub(crate) async fn probe_magpie_gateway(args: &Value) -> Result<Value, String> 
         openbitfun_core::infrastructure::ai::magpie::probe(request, Some(config.ai.proxy)).await,
     )
     .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn refresh_model_client(args: &Value) -> Result<Value, String> {
+    let model_id = args
+        .get("modelId")
+        .or_else(|| args.get("model_id"))
+        .or_else(|| {
+            crate::peer_host::args::request_value(args)
+                .get("modelId")
+                .or_else(|| crate::peer_host::args::request_value(args).get("model_id"))
+        })
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Missing 'modelId' field".to_string())?;
+    if let Ok(factory) = openbitfun_core::infrastructure::ai::AIClientFactory::get_global().await {
+        factory.invalidate_model(model_id);
+    }
+    Ok(Value::String(format!(
+        "Model '{model_id}' has been refreshed"
+    )))
+}
+
+pub(crate) async fn test_ai_connection() -> Result<Value, String> {
+    let config: openbitfun_core::service::config::GlobalConfig =
+        openbitfun_core::service::config::get_global_config_service()
+            .await
+            .map_err(|e| e.to_string())?
+            .get_config(None)
+            .await
+            .map_err(|e| format!("Failed to get configuration: {e}"))?;
+    let ready = config
+        .ai
+        .default_models
+        .primary
+        .as_deref()
+        .is_some_and(|primary_id| {
+            config
+                .ai
+                .models
+                .iter()
+                .any(|m| m.id == primary_id && m.enabled)
+        });
+    Ok(serde_json::json!(ready))
 }

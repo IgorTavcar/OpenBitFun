@@ -40,17 +40,24 @@ impl RuntimeOwnershipKey {
             }
         })?;
 
+        Ok(Self::from_canonical_workspace(
+            &canonical_workspace,
+            product_identity,
+        ))
+    }
+
+    fn from_canonical_workspace(canonical_workspace: &Path, product_identity: &str) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(b"openbitfun-runtime-ownership-v2\0");
         hasher.update(product_identity.as_bytes());
         hasher.update(b"\0");
-        hash_canonical_path(&mut hasher, &canonical_workspace);
+        hash_canonical_path(&mut hasher, canonical_workspace);
         let digest = hasher.finalize();
         let mut encoded = String::with_capacity(digest.len() * 2);
         for byte in digest {
             write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
         }
-        Ok(Self(encoded))
+        Self(encoded)
     }
 
     pub fn as_str(&self) -> &str {
@@ -182,5 +189,23 @@ fn hash_canonical_path(hasher: &mut Sha256, path: &Path) {
         for unit in path.as_os_str().encode_wide() {
             hasher.update(unit.to_le_bytes());
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn ownership_key_preserves_non_utf8_workspace_bytes() {
+        let first = Path::new(OsStr::from_bytes(b"/workspace/w\x80"));
+        let second = Path::new(OsStr::from_bytes(b"/workspace/w\x81"));
+        assert_eq!(first.to_string_lossy(), second.to_string_lossy());
+        assert_ne!(
+            RuntimeOwnershipKey::from_canonical_workspace(first, "openbitfun"),
+            RuntimeOwnershipKey::from_canonical_workspace(second, "openbitfun")
+        );
     }
 }

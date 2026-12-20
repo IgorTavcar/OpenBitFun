@@ -547,7 +547,7 @@ fn miniapp_csp_content_preserves_net_allow_contract() {
 
     assert_eq!(
         csp,
-        "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https:; style-src 'self' 'unsafe-inline' https:; connect-src 'self' 'self' https://esm.sh api.example.com; img-src 'self' data: https:; font-src 'self' https:; object-src 'none'; base-uri 'self';"
+        "default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https:; style-src 'self' 'unsafe-inline' https:; connect-src 'self' 'self' https://esm.sh api.example.com; img-src 'self' data: blob: https:; font-src 'self' data: https:; object-src 'none'; base-uri 'self';"
     );
 }
 
@@ -574,6 +574,7 @@ fn miniapp_bridge_exposes_host_notification_namespace() {
     assert!(bridge.contains("notifications.system"));
     assert!(bridge.contains("system:"));
     assert!(bridge.contains("system.openExternal"));
+    assert!(bridge.contains("system.saveFile"));
 }
 
 #[test]
@@ -592,6 +593,12 @@ fn miniapp_bridge_exposes_topic_session_lifecycle() {
     assert!(bridge.contains("createSession:"));
     assert!(bridge.contains("chat.focusSession"));
     assert!(bridge.contains("chat.clearSession"));
+    assert!(bridge.contains("chat.open"));
+    assert!(bridge.contains("chat.toggle"));
+    assert!(bridge.contains("chat.close"));
+    assert!(bridge.contains("chat.sendMessage"));
+    assert!(bridge.contains("getHostMode:"));
+    assert!(bridge.contains("onHostModeChange:"));
     assert!(bridge.contains("_chatUserMessagePending"));
     assert!(bridge.contains("chat.completeUserMessage"));
 }

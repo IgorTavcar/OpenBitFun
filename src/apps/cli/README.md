@@ -17,7 +17,21 @@ platform. The default install directory is `~/.local/bin` on macOS/Linux and
 `%LOCALAPPDATA%\OpenBitFun\bin` on Windows. Open a new terminal after installation
 so the updated `PATH` is visible.
 
-Official release archives contain the same `openbitfun` executable.
+Extract an official archive as a whole. Keep its `resources` directory next to
+`openbitfun` or `openbitfun.exe`. It contains the plugin host and the Remote
+Desktop helper, viewer and third-party notices.
+
+The executable carries the web UI that browsers load when they control this
+CLI as a device (`https://super.openbitfun.com/`). The installer and
+`pnpm run cli:build` build it from the same tree using the product’s patched NSH web runtime.
+They embed the result through
+`OPENBITFUN_CLI_WEB_UI_DIR`. It is embedded rather than installed next to the
+binary so it can never drift from the binary through self-update, `cargo
+install` or a copied executable. A build without it (a plain `cargo build`,
+`OPENBITFUN_CLI_WEB_UI=off`, or an installer run without `nsh`) still works
+from the terminal, desktops and phones; a browser gets an explicit "update
+OpenBitFun on this device" state (`ui_bundle_unavailable`) instead of a UI
+from another build.
 
 Installation and self-update share an OS-backed lock. On macOS/Linux without
 the `flock` command, the installer uses available Perl, Python, or the packaged
@@ -33,6 +47,7 @@ setup and build commands.
 
 ```bash
 openbitfun                                  # interactive TUI
+openbitfun web                              # print the daemon's Web UI URL (or serve in foreground without TUI)
 openbitfun exec "summarize this project"   # one non-interactive Agent run
 openbitfun exec "run tests" --auto         # approve interactive tool asks for this run
 openbitfun sessions list
@@ -87,9 +102,38 @@ commands from starting. Source builds additionally need `pkg-config`,
 SSH/headless sessions and remote workspaces do not fall back to the controller's
 desktop. Detached jobs, ACP and the stdio server do not acquire an implicit GUI
 provider. Peer/mobile control can use the executing CLI host's Agent only when
-that host has a graphical provider and local OS consent; Desktop sharing/preview
-commands are not added to CLI peer capabilities. Shared TUI uses the Shared
-Runtime host's provider, never the controller process's desktop.
+that host has a graphical provider and local OS consent. Shared TUI uses the
+Shared Runtime host's provider.
+
+## Remote Desktop
+
+A signed-in CLI peer can share its own graphical session with another device on
+the same account. Check the host's setting with `openbitfun daemon remote-control`,
+grant the OS permissions for screen capture and input, then select the host in
+the controller's device list. A headless server has no screen to share.
+
+To allow automatic unlock, enable it locally in OpenBitFun Desktop on the host,
+using the same OS account and OpenBitFun profile as the CLI. The CLI does not
+accept a device password or install a privileged service. If an older helper
+needs an upgrade, enable the option again in Desktop and approve the local
+system prompt. View-only connections cannot unlock the host. Locking the screen
+again ends the session.
+
+The Linux media helper needs `libpipewire-0.3.so.0` even on X11. Ubuntu 24.04
+provides this library in `libpipewire-0.3-0t64`. A Wayland session also needs a
+desktop portal that supports screen sharing. Linux archives include a
+`libglass_gst.so` bridge that tries the system's GStreamer NVENC and VA-API H.264
+encoders. When the bridge, runtime, plugin or GPU is unavailable, OpenH264
+handles encoding in software.
+
+For a source installation, set `OPENBITFUN_CLI_REMOTE_DESKTOP=1` before running
+`pnpm run cli:install`. This builds the media helper and stages its matching
+viewer and notices. Node.js and the platform's native media build dependencies
+are required. For Linux builds, follow the [media dependencies and Ubuntu
+22.04 header setup](../desktop/README.md#host-permissions-and-unlock).
+Repeat this option on source upgrades to refresh the media files. When
+installing from a release archive, extract the full archive so the executable
+can find its matching viewer and media files under `resources`.
 
 ## Interactive TUI
 
@@ -104,6 +148,7 @@ equivalent exists:
 | `/timeline` | Navigate persisted user messages without changing the session. |
 | `/fork` | Fork the full session or fork immediately before a selected prompt. |
 | `/goal <objective>` | Start a persistent goal through the shared runtime; while working, steer the active turn toward it. |
+| `/prune [N]` | Free context without a model call. Keep the latest N dialog turns (default 3), replace images with text, and retain older user prompts within the compaction budget. Use `/prune 0` for user prompts only. The saved transcript stays available. |
 | `/compact` or `/summarize` | Compact model context without deleting the saved transcript. |
 | `/undo` / `/redo` | Move the persisted session timeline backward or forward. |
 | `/diff` | Review staged, unstaged, and untracked workspace changes. |
@@ -234,8 +279,9 @@ or WebP path. Quoted paths, `file://` URLs, and POSIX shell-escaped paths are
 accepted. A message may contain up to five images, each no larger than 20 MiB.
 
 A primary model with image input support receives the image pixels directly.
-With a text-only primary model, configure an enabled image-understanding model
-and keep the `analyze_image` tool enabled for the agent. The host saves uploaded
+With a text-only primary model, configure an enabled image-capable model
+(dedicated image-understanding slot, or a multimodal primary/fast default)
+and keep the `view_image` tool enabled for the agent. The host saves uploaded
 images as durable runtime attachments so analysis and restored turns can read
 them; image handling also applies when this CLI hosts mobile or peer sessions.
 
@@ -380,26 +426,60 @@ CLI does not add a Pages management screen or Peer HostInvoke page commands.
 
 ### Always-on account device host
 
-After signing in with `/login`, a server can keep its account device route
-online without an interactive TUI:
+After signing in with `/login`, a server can stay reachable by the account's
+other devices without an interactive TUI. The daemon joins OpenBitFun Link as
+this device and serves it like a desktop host (Peer Device Mode, the phone app,
+the browser controller, the fleet and Detached Dispatch); a desktop app on the
+same machine serves the device instead while it runs:
 
 ```bash
 openbitfun daemon install
 openbitfun daemon status
 ```
 
+Run `openbitfun daemon remote-control` to show this device’s setting (default
+`on`). Use `openbitfun daemon remote-control off` to appear offline and stop
+accepting remote control, or `openbitfun daemon remote-control on` to allow it
+again. The setting is shared with Desktop and persists across restarts. An
+offline device can still control online devices on the same account.
+
+From a controller, select this device before creating an SSH connection.
+The daemon tests and saves the profile, reads the private key and opens the
+workspace on this device. For example, `~/.ssh/id_ed25519` refers to the
+daemon user's home. Forwarded ports listen on the daemon host. If a running
+host reports that `ssh_connect` is unsupported, upgrade and restart the CLI
+on that host, then reconnect the controller.
+
 Linux uses a systemd user service and macOS uses a LaunchAgent. Windows does not
 currently install an auto-start service; use `openbitfun daemon run` under a
 supervisor instead. Run `openbitfun daemon --help` for lifecycle commands and
 platform diagnostics.
 
-### Bots and Mobile Web from Claw
+The CLI and Desktop check the 30-day account device credential on startup and
+then every seven days. When fewer than 15 days remain, the host uses its
+signed-in OpenBitFun account to request a fresh credential. It retries a
+failed check after an hour. If the account service rejects the device
+credential or the host has lost its account login, sign in on that host again
+(`/login` in the CLI).
+
+Bot chats share their 24-hour delegation with their running remote turns and
+renew it on use after 12 hours. A device-list request rejected with HTTP 401
+gets one retry with a fresh delegation.
+
+### Bots from Claw
 
 In Claw chat, ask to start a WeChat, Telegram, or Feishu bot, inspect Remote
-Connect, stop a channel, or enable Mobile Web. Claw uses `OpenBitFunControl`
+Connect, or stop a channel. Claw uses `OpenBitFunControl`
 (`feature.remote-connect`) on the executing host. Starting a channel launches
 the local CLI daemon when needed; closing the chat leaves listeners running.
 Use `daemon install` if they should also return after a machine reboot.
+
+When a signed archive update is available, a desktop or web client signed in to
+the same account can update an online CLI daemon from the download button next
+to its name in the workspaces sidebar. The daemon verifies the archive and
+restarts through its installed service or OpenBitFun's background launcher. A
+foreground daemon under an external supervisor and a Homebrew installation use
+their regular update procedures.
 
 For WeChat, the TUI displays a full black-on-white QR in the tool card, including
 when tool details are collapsed. Widen the terminal if the card asks for more
@@ -419,14 +499,13 @@ product home; stop it in Desktop before starting it in the daemon, or vice
 versa. A listener reported as running may still be retrying its provider;
 check a real inbound message and reply to verify connectivity.
 
-Mobile Web uses the configured account Relay and returns a device URL. Sign in
-with the same OpenBitFun account on the phone. Stopping Mobile Web also stops
-Peer Device routing on this daemon until an explicit start or daemon restart;
-bot channels remain active. CLI does not host an embedded LAN Relay. All
-management targets the executing host, including Peer and detached jobs. Direct
-Peer RPC supports bot management; use a Claw conversation for Relay start/stop so
-the mutation does not hold the connection it replaces.
-remote workspace paths cannot be used as local credential-file paths. An older
+A bot reaches this account's other devices only over OpenBitFun Link, through
+the host that runs it; a device that is not on Link (offline, or an OpenBitFun
+version older than 2.0) answers `device_not_on_link`. There is no Mobile Web or
+LAN relay to start: phones and browsers control this host over Link while
+remote control is on (`openbitfun remote-control on|off`). All management
+targets the executing host, including Peer and detached jobs; remote workspace
+paths cannot be used as local credential-file paths. An older
 daemon must be upgraded and restarted before it supports these controls.
 
 ## Updates and troubleshooting
@@ -438,11 +517,20 @@ openbitfun doctor
 openbitfun health
 ```
 
-Official Linux archive installations perform a small, rate-limited update check
-before interactive startup. Set `behavior.auto_update = false` in CLI config or
-`OPENBITFUN_CLI_DISABLE_AUTO_UPDATE=1` to disable it. Stable updates verify the
-published checksum and, in official builds, the compiled release signing key
-before replacing either entrypoint.
+Official Linux, macOS and Windows archive installations perform a rate-limited
+update check before interactive startup. Set `behavior.auto_update = false` in
+CLI config or `OPENBITFUN_CLI_DISABLE_AUTO_UPDATE=1` to disable it. Updates
+verify the published checksum and archive signature before replacing files.
+
+If Remote Desktop is unavailable after upgrading from an older CLI, run
+`openbitfun update --check` followed by `openbitfun update` on the host. When
+the installed executable matches the current signed release, the updater can
+restore missing or mismatched media files without replacing the executable or
+restarting the daemon. If the release has no media manifest, extract the full
+matching archive again. A `current` link can select an entire installed version.
+Keep `resources`, the media helper and its viewer files inside that installation.
+If they are links or junctions, reinstall the full archive in a fresh directory.
+For a Homebrew installation, use Homebrew to reinstall.
 
 Use `doctor` for product/runtime assembly diagnostics and `health` for required
 capability registration. They do not claim that external Network, Git, or MCP

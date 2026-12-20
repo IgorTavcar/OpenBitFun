@@ -24,10 +24,12 @@ function emitEvent(event) {
 
 function installAgentBackend(app) {
   let agentEventsHooked = false;
+  const usesNormalSessionChat = () =>
+    typeof app.chat?.open === 'function' && typeof app.chat?.sendMessage === 'function';
   const ensureAgentEvents = () => {
     if (agentEventsHooked) return;
     agentEventsHooked = true;
-    app.agent.onEvent((event) => {
+    app.agent?.onEvent?.((event) => {
       if (!event || typeof event !== 'object') return;
       emitEvent(event);
     });
@@ -36,7 +38,13 @@ function installAgentBackend(app) {
   app.backend = {
     protocol: 'files',
     async ensureSession(options = {}) {
-      if (!app.agent.ensureSession) {
+      if (usesNormalSessionChat()) {
+        return {
+          sessionId: options.sessionId || 'normal-session',
+          workspacePath: options.deckDir || '',
+        };
+      }
+      if (!app.agent?.ensureSession) {
         throw new Error('PPT Live session initialization is unavailable');
       }
       return app.agent.ensureSession({
@@ -50,14 +58,23 @@ function installAgentBackend(app) {
         throw new Error(`Unsupported PPT Live action: ${action}`);
       }
       ensureAgentEvents();
-      const result = await app.agent.run(buildAgentPrompt(input), {
-        runId: options.idempotencyKey,
-        sessionName: 'PPT Live',
-        displayText: options.displayText || input.instruction,
-        sessionId: options.sessionId,
-        appDataWorkspace: options.appDataWorkspace,
-        imageContexts: options.imageContexts,
-      });
+      const promptInput = usesNormalSessionChat() && options.deckDir
+        ? { ...input, deckDir: options.deckDir }
+        : input;
+      const result = usesNormalSessionChat()
+        ? await app.chat.sendMessage({
+            text: buildAgentPrompt(promptInput),
+            displayText: options.displayText || input.instruction,
+            imageContexts: options.imageContexts,
+          })
+        : await app.agent.run(buildAgentPrompt(promptInput), {
+            runId: options.idempotencyKey,
+            sessionName: 'PPT Live',
+            displayText: options.displayText || input.instruction,
+            sessionId: options.sessionId,
+            appDataWorkspace: options.appDataWorkspace,
+            imageContexts: options.imageContexts,
+          });
       if (!result?.sessionId || !result?.turnId) {
         throw new Error('PPT Live agent backend did not return sessionId/turnId');
       }
@@ -74,19 +91,24 @@ function installAgentBackend(app) {
       EVENT_LISTENERS.delete(listener);
     },
     async cancel(sessionId, turnId) {
-      await app.agent.cancel(sessionId, turnId);
+      if (usesNormalSessionChat()) return;
+      await app.agent?.cancel?.(sessionId, turnId);
     },
     async turnText(sessionId, turnId) {
-      const result = await app.agent.turnText(sessionId, turnId);
+      if (usesNormalSessionChat()) return { text: '' };
+      const result = await app.agent?.turnText?.(sessionId, turnId);
       return { text: result?.text || '' };
     },
     async cancelStaleRuns() {
-      await app.agent.cancelStaleRuns();
+      if (usesNormalSessionChat()) return;
+      await app.agent?.cancelStaleRuns?.();
     },
   };
 }
 
 export function installOpenBitFunBackendAdapter(app = window.app) {
   if (!app || app.backend?.call) return;
-  if (app.agent?.run) installAgentBackend(app);
+  if (app.agent?.run || (typeof app.chat?.open === 'function' && typeof app.chat?.sendMessage === 'function')) {
+    installAgentBackend(app);
+  }
 }

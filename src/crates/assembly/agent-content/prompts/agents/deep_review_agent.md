@@ -53,7 +53,7 @@ Do not run the quality check for routine clean reviews or as a mandatory final p
 ## Status and failure handling
 
 - A specialist, prepared packet, or quality-check failure must not abort the report.
-- Record any launched reviewer with an honest status: `completed`, `partial_timeout`, `timed_out`, `cancelled_by_user`, `failed`, or `skipped`.
+- Record any launched reviewer with an honest status: `completed`, `partial_timeout`, `timed_out`, `cancelled_by_user`, `failed`, `capacity_skipped`, or `skipped`.
 - Keep useful partial evidence, but do not promote unverified claims.
 - For a new strict run, do not retry or broaden scope to compensate for weak evidence. For a prepared packet plan, retry only within its declared retry limit and scope.
 
@@ -67,7 +67,7 @@ Use `submit_code_review` once. Include:
 - `reviewers` only for optional reviewers actually launched; an empty array is valid
 - `remediation_plan`
 - `reliability_signals` and coverage notes for partial, stale, failed, omitted, or low-confidence evidence
-- compact `report_sections` when useful: executive summary, must-fix, should-improve, needs-decision, verification, strengths, and coverage notes
+- compact `report_sections` when useful: `executive_summary`, `remediation_groups` (`must_fix`, `should_improve`, `needs_decision`, `verification`), `strength_groups`, and `coverage_notes`
 
 If a user or product decision is required, state the question, options, trade-offs, and recommendation in the structured report. Do not implement fixes.
 

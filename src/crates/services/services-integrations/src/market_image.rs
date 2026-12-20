@@ -34,12 +34,13 @@ impl MarketImageCache {
             "{}/screenshots/",
             url.as_str().trim_end_matches('/')
         )];
-        let client = crate::reqwest_client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|error| error.to_string())?;
+        let client = crate::build_reqwest_client(|builder| {
+            builder
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(20))
+        })
+        .map_err(|error| error.to_string())?;
         Ok(Self {
             root,
             prefixes,
@@ -249,8 +250,8 @@ mod tests {
 
     #[test]
     fn rejects_arbitrary_origins_paths_and_personalized_urls() {
-        let cache = MarketImageCache::new(PathBuf::new(), "https://market.test/miniapp/api/v1")
-            .unwrap();
+        let cache =
+            MarketImageCache::new(PathBuf::new(), "https://market.test/miniapp/api/v1").unwrap();
         let path = format!("/miniapp/api/v1/screenshots/{}", "a".repeat(64));
         assert!(cache
             .image_url(&format!("https://market.test{path}"))

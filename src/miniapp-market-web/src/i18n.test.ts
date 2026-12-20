@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
-import { initialLocale, resolveMarketLocale } from './i18n';
+import { initialLocale } from './browserPreferences';
+import { resolveMarketLocale } from './i18n';
 afterEach(() => { vi.unstubAllGlobals(); window.history.replaceState(null, '', '/'); });
 it('uses the caller language ahead of a previously saved auth preference', () => {
   vi.stubGlobal('localStorage', { getItem: () => 'zh-CN' });

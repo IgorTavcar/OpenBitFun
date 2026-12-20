@@ -1,16 +1,16 @@
-pub mod agentic;
+pub use obf_agent_core::events::agentic;
 /// Events Layer
 ///
 /// Independent event definition layer, providing:
 /// - EventEmitter trait (event sending interface)
 /// - Various event type definitions
 /// - Event abstraction independent of platforms
-pub mod backend;
+pub use obf_agent_core::events::backend;
 pub mod catalog;
-pub mod emitter;
+pub use obf_agent_core::events::emitter;
 pub mod frontend_projection;
 pub mod speech;
-pub mod types;
+pub use obf_agent_core::events::types;
 
 pub use agentic::{
     AgenticEvent, AgenticEventEnvelope, AgenticEventPriority, DeepReviewQueueReason,

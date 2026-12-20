@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 use openbitfun_agent_runtime::sdk::{PermissionGrantKey, PermissionReply};
 use openbitfun_core::agentic::workspace::WorkspaceBinding;
+use openbitfun_core::service::config::project_rules;
 use openbitfun_core::service::workspace::WorkspaceKind;
 
 use crate::peer_host::args::{get_string, request_value};
@@ -368,4 +369,148 @@ pub(crate) fn get_session_interaction_mailbox(
             .session_interaction_snapshot(&session_id),
     )
     .map_err(|error| error.to_string())
+}
+
+fn project_permission_rules_revision(content: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    match content {
+        Some(content) => {
+            hasher.update(b"present\0");
+            hasher.update(content.as_bytes());
+        }
+        None => hasher.update(b"missing\0"),
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+async fn get_project_permission_rules_in(
+    workspace_service: &openbitfun_core::service::workspace::WorkspaceService,
+    args: &Value,
+) -> Result<Value, String> {
+    let id = get_string(request_value(args), "workspaceId")?;
+    let response = project_rules::get_project_permission_rules(
+        workspace_service,
+        project_permission_rules_revision,
+        &id,
+    )
+    .await?;
+    serde_json::to_value(response).map_err(|e| e.to_string())
+}
+
+pub(crate) async fn get_project_permission_rules(
+    state: &PeerHostState,
+    args: &Value,
+) -> Result<Value, String> {
+    get_project_permission_rules_in(&state.workspace_service, args).await
+}
+
+async fn save_project_permission_rules_in(
+    workspace_service: &openbitfun_core::service::workspace::WorkspaceService,
+    args: &Value,
+) -> Result<Value, String> {
+    let request = serde_json::from_value(request_value(args).clone())
+        .map_err(|e| format!("Invalid project permission rules: {e}"))?;
+    let response = project_rules::save_project_permission_rules(
+        workspace_service,
+        project_permission_rules_revision,
+        request,
+    )
+    .await?;
+    serde_json::to_value(response).map_err(|e| e.to_string())
+}
+
+pub(crate) async fn save_project_permission_rules(
+    state: &PeerHostState,
+    args: &Value,
+) -> Result<Value, String> {
+    save_project_permission_rules_in(&state.workspace_service, args).await
+}
+
+#[cfg(test)]
+mod project_permission_tests {
+    use super::*;
+    use openbitfun_core::service::workspace::{WorkspaceInfoRuntimeExt, WorkspaceService};
+
+    #[tokio::test]
+    async fn project_permission_rules_round_trip_and_reject_stale_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let workspaces = WorkspaceService::new_isolated_for_tests(temp.path().join("user")).await;
+        let ws = workspaces
+            .register_local_workspace_record(root)
+            .await
+            .unwrap();
+
+        let initial = get_project_permission_rules_in(
+            &workspaces,
+            &json!({ "request": { "workspaceId": ws.id } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(initial["rules"], json!([]));
+        let rev0 = initial["revision"].as_str().unwrap().to_string();
+
+        let saved = save_project_permission_rules_in(
+            &workspaces,
+            &json!({
+                "request": {
+                    "workspaceId": ws.id,
+                    "revision": rev0,
+                    "rules": [{
+                        "action": "shell_execute",
+                        "resource": "cargo test*",
+                        "effect": "allow"
+                    }]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let rev1 = saved["revision"].as_str().unwrap().to_string();
+        assert_ne!(rev0, rev1);
+        assert_eq!(saved["rules"].as_array().unwrap().len(), 1);
+
+        let stale_err = save_project_permission_rules_in(
+            &workspaces,
+            &json!({
+                "request": {
+                    "workspaceId": ws.id,
+                    "revision": rev0,
+                    "rules": []
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(stale_err.contains("Reload before saving"));
+
+        let reloaded = get_project_permission_rules_in(
+            &workspaces,
+            &json!({ "request": { "workspaceId": ws.id } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reloaded["revision"], json!(rev1));
+        assert_eq!(reloaded["rules"][0]["resource"], json!("cargo test*"));
+    }
+
+    #[tokio::test]
+    async fn project_permission_rules_require_a_remote_connection() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut workspace =
+            openbitfun_core::service::workspace::WorkspaceInfo::new_without_worktree(
+                temp.path().to_path_buf(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        workspace.workspace_kind = WorkspaceKind::Remote;
+        assert!(project_rules::ProjectPermissionConfigTarget::resolve(&workspace).is_err());
+        workspace
+            .metadata
+            .insert("connectionId".to_string(), json!("ssh-a"));
+        assert!(project_rules::ProjectPermissionConfigTarget::resolve(&workspace).is_ok());
+    }
 }

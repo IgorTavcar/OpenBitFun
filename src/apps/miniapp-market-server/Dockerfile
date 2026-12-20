@@ -1,15 +1,18 @@
 # syntax=docker/dockerfile:1.7
 
-FROM node:22-bookworm-slim AS web-builder
+ARG RUST_IMAGE=rust:bookworm
+
+FROM node:22-trixie-slim AS web-builder
 
 WORKDIR /build
-RUN corepack enable && corepack prepare pnpm@10.15.0 --activate
+COPY package.json ./
+RUN npm install --global "$(node -p "require('./package.json').packageManager.split('+')[0]")"
 
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY patches/ patches/
 COPY design-system/LICENSE design-system/LICENSE
 COPY design-system/tsconfig.base.json design-system/tsconfig.base.json
-COPY design-system/packages/ui/package.json design-system/packages/ui/package.json
+COPY design-system/packages/nsh-ui/package.json design-system/packages/nsh-ui/package.json
 COPY design-system/tooling/token-engine/package.json design-system/tooling/token-engine/package.json
 COPY design-system/packages/design-tokens/package.json design-system/packages/design-tokens/package.json
 COPY design-system/packages/theme-openbitfun/package.json design-system/packages/theme-openbitfun/package.json
@@ -17,18 +20,21 @@ COPY src/miniapp-market-web/package.json src/miniapp-market-web/package.json
 RUN --mount=type=cache,id=openbitfun-market-pnpm,target=/root/.local/share/pnpm/store,sharing=locked \
     pnpm install --frozen-lockfile --ignore-scripts --filter openbitfun-miniapp-market-web...
 
-COPY design-system/packages/ui/ design-system/packages/ui/
+COPY design-system/packages/nsh-ui/ design-system/packages/nsh-ui/
 COPY design-system/tooling/token-engine/ design-system/tooling/token-engine/
 COPY design-system/packages/design-tokens/ design-system/packages/design-tokens/
 COPY design-system/packages/theme-openbitfun/ design-system/packages/theme-openbitfun/
 COPY src/miniapp-market-web/ src/miniapp-market-web/
 COPY src/shared/i18n/contract/locales.json src/shared/i18n/contract/locales.json
-RUN pnpm --dir design-system/packages/design-tokens build \
+COPY src/shared/i18n/formatDate.ts src/shared/i18n/formatNumber.ts src/shared/i18n/
+COPY scripts/ci/install-nsh.mjs scripts/ci/install-nsh.mjs
+COPY scripts/package-nsh-web-surface.mjs scripts/package-nsh-web-surface.mjs
+RUN --mount=type=cache,id=openbitfun-market-nsh,target=/root/.nsh,sharing=locked \
+    pnpm --dir design-system/packages/design-tokens build \
     && pnpm --dir design-system/packages/theme-openbitfun build \
-    && pnpm --dir design-system/packages/ui build \
     && pnpm --dir src/miniapp-market-web build
 
-FROM rust:1.96-bookworm AS rust-builder
+FROM ${RUST_IMAGE} AS rust-builder
 
 WORKDIR /build
 ARG CARGO_BUILD_JOBS=
@@ -45,12 +51,12 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY Cargo.toml Cargo.lock ./
-COPY third_party/eioc/ third_party/eioc/
-# Cargo resolves `[patch.crates-io]` path entries from the root manifest even for
-# a service-only build, so the vendored engine patches must be present.
+# Cargo resolves workspace members and `[patch.crates-io]` path entries from the
+# root manifest even for a service-only build.
+COPY third_party/agent-sdk/ third_party/agent-sdk/
+COPY third_party/easytier/ third_party/easytier/
+COPY third_party/glass/ third_party/glass/
 COPY third_party/screenshots/ third_party/screenshots/
-COPY third_party/tao/ third_party/tao/
-COPY third_party/wry/ third_party/wry/
 COPY src/ src/
 
 RUN --mount=type=cache,id=openbitfun-market-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \

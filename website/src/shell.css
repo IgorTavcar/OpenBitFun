@@ -1,0 +1,13 @@
+html, body {
+  background: var(--openbitfun-color-surface-canvas);
+  color: var(--openbitfun-color-content-primary);
+}
+
+body {
+  background-image: radial-gradient(
+    ellipse 85% 420px at 50% -90px,
+    var(--openbitfun-color-accent-surface),
+    transparent 72%
+  );
+  background-repeat: no-repeat;
+}

@@ -143,6 +143,15 @@ impl PersistenceManager {
         }
     }
 
+    pub(crate) async fn refresh_external_history_view(
+        &self,
+        workspace: &Path,
+        id: &str,
+    ) -> OpenBitFunResult<()> {
+        self.external_history_snapshot(workspace, id, true).await?;
+        Ok(())
+    }
+
     pub(super) async fn load_external_history_view(
         &self,
         workspace: &Path,

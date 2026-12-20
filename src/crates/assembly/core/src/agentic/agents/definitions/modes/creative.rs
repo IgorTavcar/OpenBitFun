@@ -21,10 +21,12 @@ impl Default for CreativeHarness {
 impl CreativeHarness {
     pub fn new() -> Self {
         let mut default_tools = standard_harness_tools();
-        default_tools.push("ComputerUse".to_string());
         default_tools.extend(
             [
+                "generate_image",
+                "ComputerUse",
                 "DesktopCard",
+                "MiniAppBrowser",
                 "InitMiniApp",
                 "FinalizeMiniApp",
                 "PublishMiniApp",

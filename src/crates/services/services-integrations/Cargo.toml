@@ -11,6 +11,8 @@ name = "openbitfun_services_integrations"
 crate-type = ["rlib"]
 
 [dependencies]
+flate2 = { workspace = true, optional = true }
+xz2 = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 pulldown-cmark = { workspace = true, optional = true }
 tokio = { workspace = true }
@@ -35,6 +37,7 @@ openbitfun-services-core = { path = "../services-core", optional = true }
 bzip2 = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 dunce = { workspace = true, optional = true }
+flashgrep = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 glob = { workspace = true, optional = true }
@@ -43,7 +46,6 @@ git2 = { workspace = true, optional = true }
 hostname = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
-minisign-verify = { version = "0.2", optional = true }
 libc = { workspace = true, optional = true }
 local-ip-address = { workspace = true, optional = true }
 mac_address = { workspace = true, optional = true }
@@ -59,13 +61,11 @@ rustls = { workspace = true, optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 sha2 = { workspace = true, optional = true }
 hkdf = { workspace = true, optional = true }
-sherpa-onnx = { workspace = true, optional = true }
 sse-stream = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, default-features = true, optional = true }
-sioc = { workspace = true, optional = true }
 urlencoding = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
@@ -92,6 +92,10 @@ windows = { workspace = true, optional = true, features = [
 keyring-core = { workspace = true, optional = true }
 zbus-secret-service-keyring-store = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Keep host packages independent of the build distribution's bzip2 SONAME.
+bzip2 = { workspace = true, optional = true, features = ["static"] }
+
 [features]
 default = []
 # Derive `ts_rs::TS` on wire types (git/* today). Types that live behind a
@@ -100,6 +104,7 @@ default = []
 ts = ["dep:ts-rs"]
 models-dev = [
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "reqwest",
     "reqwest/rustls-no-provider",
     "reqwest/system-proxy",
@@ -110,7 +115,7 @@ models-dev = [
     "tokio/time",
     "windows",
 ]
-browser-control = ["anyhow", "openbitfun-services-core/process-runtime", "openbitfun-services-core/tls-provider", "dirs", "reqwest", "reqwest/json", "reqwest/rustls-no-provider", "thiserror", "tokio/rt", "tokio/time"]
+browser-control = ["anyhow", "openbitfun-services-core/process-runtime", "openbitfun-services-core/tls-provider", "openbitfun-services-core/tls-webpki-roots", "dirs", "reqwest", "reqwest/json", "reqwest/rustls-no-provider", "thiserror", "tokio/rt", "tokio/time"]
 deep-research = [
     "anyhow",
     "async-trait",
@@ -145,6 +150,7 @@ mcp = [
     "openbitfun-agent-tools/mcp-bridge",
     "openbitfun-services-core/process-runtime",
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "futures",
     "hex",
     "rand",
@@ -180,6 +186,7 @@ miniapp-runtime = [
     "openbitfun-product-domains/miniapp",
     "openbitfun-services-core/process-runtime",
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "dep:openbitfun-product-domains",
     "dirs",
     "reqwest",
@@ -198,6 +205,7 @@ miniapp-runtime = [
 account-identity = [
     "dep:openbitfun-product-domains",
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "openbitfun-services-core/credential-vault",
     "openbitfun-services-core/product-identity",
     "chrono", "dirs", "thiserror",
@@ -209,6 +217,7 @@ miniapp-market = [
     "account-identity",
     "dep:openbitfun-product-domains",
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "openbitfun-services-core/credential-vault",
     "openbitfun-services-core/product-identity",
     "chrono",
@@ -264,7 +273,6 @@ hook-import = [
 ]
 remote-connect = [
     "dep:zstd",
-    "dep:sioc",
     "dep:pulldown-cmark",
     "fs2",
     "dep:openbitfun-product-domains",
@@ -282,6 +290,7 @@ remote-connect = [
     "openbitfun-services-core/local-storage",
     "openbitfun-services-core/process-runtime",
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "openbitfun-runtime-ports/agent-api",
     "openbitfun-runtime-ports/remote-workspace-ports",
     "openbitfun-runtime-ports/workspace-ports",
@@ -335,7 +344,6 @@ remote-ssh = [
     "openbitfun-runtime-ports/remote-workspace-ports",
     "openbitfun-runtime-ports/workspace-ports",
     "regex",
-    "sha2",
     "terminal-core",
     "thiserror",
     "tokio/fs",
@@ -348,7 +356,9 @@ remote-ssh = [
     "tokio/time",
     "tokio-util",
 ]
+workspace-archives = ["bzip2", "dep:flate2", "tar", "dep:xz2", "zip", "dep:zstd"]
 remote-ssh-concrete = [
+    "tempfile",
     "remote-ssh",
     "remote-persistence",
     "aes-gcm",
@@ -356,19 +366,15 @@ remote-ssh-concrete = [
     "async-trait",
     "base64",
     "dep:openbitfun-core-types",
-    "openbitfun-services-core/tls-provider",
     "dep:openbitfun-runtime-ports",
+    "dep:openbitfun-services-core",
     "chrono",
     "dirs",
-    "minisign-verify",
     "rand",
-    "reqwest",
-    "reqwest/rustls-no-provider",
-    "reqwest/stream",
     "russh",
     "russh-sftp",
     "russh-keys",
-    "semver",
+    "sha2",
     "shellexpand",
     "ssh_config",
     "terminal-core",
@@ -391,6 +397,7 @@ review-platform = [
     "async-trait",
     "openbitfun-services-core/process-runtime",
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "chrono",
     "futures",
     "reqwest",
@@ -407,19 +414,10 @@ review-platform = [
     "windows",
 ]
 speech = [
-    "async-trait",
     "base64",
-    "openbitfun-services-core/tls-provider",
-    "bzip2",
-    "chrono",
     "dep:openbitfun-core-types",
     "futures-util",
-    "reqwest",
-    "reqwest/rustls-no-provider",
-    "reqwest/stream",
-    "sha2",
-    "sherpa-onnx",
-    "tar",
+    "openbitfun-services-core/tls-provider",
     "thiserror",
     "tokio/fs",
     "tokio/io-util",
@@ -441,12 +439,10 @@ workspace-search = [
     "openbitfun-services-core/filesystem",
     "openbitfun-services-core/process-runtime",
     "dunce",
-    "thiserror",
-    "tokio/io-util",
+    "dep:flashgrep",
     "tokio/rt",
     "tokio/sync",
     "tokio/time",
-    "which",
 ]
 process-tree = ["openbitfun-services-core/process-runtime"]
 script-tool-runtime = [
@@ -476,6 +472,7 @@ web-tools = [
     "async-trait",
     "openbitfun-runtime-ports/web-search-port",
     "openbitfun-services-core/tls-provider",
+    "openbitfun-services-core/tls-webpki-roots",
     "chrono",
     "futures-util",
     "reqwest",
@@ -502,7 +499,7 @@ product-full = [
     "web-tools",
     "workspace-search",
 ]
-skillhub = ["openbitfun-services-core/tls-provider", "reqwest", "reqwest/json", "reqwest/query", "reqwest/rustls-no-provider", "reqwest/stream", "zip", "tempfile", "tokio/fs", "tokio/io-util"]
+skillhub = ["openbitfun-services-core/tls-provider", "openbitfun-services-core/tls-webpki-roots", "reqwest", "reqwest/json", "reqwest/query", "reqwest/rustls-no-provider", "reqwest/stream", "zip", "tempfile", "tokio/fs", "tokio/io-util"]
 ssh_config = ["dep:glob"]
 
 [dev-dependencies]
@@ -565,7 +562,3 @@ required-features = ["workspace-search"]
 
 [lints]
 workspace = true
-
-[[example]]
-name = "relay_realtime_probe"
-required-features = ["remote-connect"]

@@ -5,7 +5,7 @@ use crate::{RuntimeIpcOperation, RuntimeIpcOperationResult};
 use openbitfun_events::AgenticEventEnvelope;
 use openbitfun_product_domains::tool_permissions::PermissionRequestEvent;
 
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 /// Upgrade-only predecessor accepted by current clients.
 pub(crate) const LEGACY_WORKSPACE_PATH_PROTOCOL_VERSION: u32 = 18;
 
@@ -117,6 +117,8 @@ pub struct RuntimeIpcCapabilities {
     pub health: bool,
     #[serde(default)]
     pub interactive_tui: bool,
+    #[serde(default)]
+    pub context_prune: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

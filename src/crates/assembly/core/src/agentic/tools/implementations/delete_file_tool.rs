@@ -36,54 +36,10 @@ impl Tool for DeleteFileTool {
     }
 
     async fn description(&self) -> OpenBitFunResult<String> {
-        Ok(r#"Deletes a file or directory from the filesystem. This operation records a lightweight checkpoint before deletion, but rollback is not automatic.
-
-Usage guidelines:
-1. **File Deletion**:
-   - Provide the path to the file you want to delete (relative or absolute)
-   - The file must exist and be accessible
-   - Example: Delete a single file like `old_file.txt` or `/path/to/file.txt`
-
-2. **Directory Deletion**:
-   - For empty directories, just provide the path
-   - For non-empty directories, you MUST set `recursive: true`
-   - Be careful with recursive deletion as it will remove all contents
-
-3. **Path Requirements**:
-   - You can use either relative paths (e.g., "temp/data.txt"), absolute paths inside the current workspace, or exact `openbitfun://...` URIs returned by another tool
-   - Relative paths will be automatically resolved relative to the workspace directory
-   - The path must exist in the filesystem
-
-4. **Safety Features**:
-    - Deletions record a lightweight checkpoint when session context is available
-    - The checkpoint captures Git branch/dirty-state metadata when cheap
-    - The tool requires user confirmation for execution
-
-5. **Best Practices**:
-   - Before deleting, consider using the Read or LS tools to verify the target
-   - For directories, use LS to check contents before recursive deletion
-   - Prefer this tool over bash `rm` commands for better tracking and safety
-
-Example usage:
-```json
-{
-  "path": "old_file.txt"
-}
-```
-
-Example for directory:
-```json
-{
-  "path": "temp_folder",
-  "recursive": true
-}
-```
-
-Important notes:
- - NEVER use bash `rm` commands when this tool is available
- - This tool provides better safety through checkpoint metadata
- - Rollback is not automatic; use the recorded checkpoint metadata to guide recovery
- - The tool will fail gracefully if permissions are insufficient"#.to_string())
+        Ok(r#"Delete a file or directory (prefer over shell `rm`). Records a lightweight checkpoint when session context is available (rollback is not automatic).
+- `path`: workspace-relative path, absolute path on the workspace host, or exact `openbitfun://...` URI.
+- Set `recursive: true` to delete non-empty directories. Verify contents with `Read`/`Glob` before deleting."#
+            .to_string())
     }
 
     fn short_description(&self) -> String {
@@ -93,17 +49,19 @@ Important notes:
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": ["path", "recursive"],
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "The file or directory to delete. Use a workspace-relative path, an absolute path inside the current workspace, or an exact openbitfun:// URI returned by another tool."
+                    "description": "File or directory path (workspace-relative, absolute on the workspace host, or exact openbitfun:// URI)."
                 },
                 "recursive": {
                     "type": "boolean",
-                    "description": "If true, recursively delete directories and their contents. Required when deleting non-empty directories. Default: false"
+                    "description": "Recursively delete non-empty directories (default false)."
                 }
             },
-            "required": ["path"]
+            "required": ["path"],
+            "additionalProperties": false
         })
     }
 
@@ -113,7 +71,8 @@ Important notes:
             "properties": {
                 "success": {"type": "boolean"},
                 "path": {"type": "string"},
-                "is_directory": {"type": "boolean"}
+                "is_directory": {"type": "boolean"},
+                "recursive": {"type": "boolean"}
             },
             "required": ["success", "path", "is_directory"],
             "additionalProperties": false
@@ -137,7 +96,14 @@ Important notes:
             .get("path")
             .and_then(Value::as_str)
             .ok_or_else(|| OpenBitFunError::validation("path parameter is required".to_string()))?;
-        file_permission_intents("edit", [path], context)
+        let mut intents = file_permission_intents("edit", [path], context)?;
+        let resources = intents
+            .iter()
+            .find(|intent| intent.action == "edit")
+            .map(|intent| intent.resources.clone())
+            .unwrap_or_default();
+        intents.push(PermissionIntent::new("delete", resources));
+        Ok(intents)
     }
 
     async fn validate_input(

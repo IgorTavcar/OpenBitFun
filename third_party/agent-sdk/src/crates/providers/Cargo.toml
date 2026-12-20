@@ -1,0 +1,48 @@
+[package]
+name = "obf-agent-providers"
+description = "Built-in model transports for OpenBitFun agents"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository = "https://github.com/OpenBitFun-AI/OpenBitFun-SDK"
+
+[features]
+local-tokenizer = ["dep:tokenizers"]
+
+vision-input = ["dep:base64", "dep:image", "image/bmp", "image/gif", "image/jpeg", "image/png", "image/webp"]
+image-generation = ["dep:base64", "reqwest/form", "reqwest/multipart"]
+
+[dependencies]
+obf-agent-core = { version = "0.1.0", path = "../core", features = ["stream-assembly"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+webpki-roots = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true, optional = true }
+chrono = { workspace = true }
+eventsource-stream = { workspace = true }
+futures = { workspace = true }
+log = { workspace = true }
+reqwest = { workspace = true, features = ["http2", "json", "rustls-no-provider", "socks", "stream"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+image = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-stream = { workspace = true }
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
+tokio-util = { workspace = true }
+tokenizers = { workspace = true, optional = true, features = ["fancy-regex"] }
+urlencoding = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Registry"] }
+
+[dev-dependencies]
+axum.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "process"] }
+
+[lints]
+workspace = true

@@ -7,6 +7,11 @@ Analyze this OpenBitFun usage data and suggest improvements.
    - Good for: repetitive workflows - commit messages, code reviews, testing, deployment, or complex multi-step workflows
    - Example SKILL.md content:
      ```markdown
+     ---
+     name: commit
+     description: Use when the user asks to review staged changes and create a conventional Git commit.
+     ---
+
      # Commit Skill
      Review all staged changes with `git diff --cached`.
      Write a conventional commit message following the project's style.
@@ -15,17 +20,22 @@ Analyze this OpenBitFun usage data and suggest improvements.
    - Advanced: Skills can reference other files, include conditional logic, and chain multiple steps.
    - Authoring new skills: Invoke the built-in `writing-skills` skill for guidance on creating well-structured skill files.
 
-2. **SubAgents (Task Agents)**: Custom agents you define for specific domains or tasks. SubAgents run in parallel and return results to the parent agent.
-   - How to use: Create agents in `.openbitfun/agents/` with custom prompts and tool configurations.
+2. **SubAgents**: Custom agents you define for specific domains or tasks. SubAgents run in parallel via `AgentSpawn` and return results to the parent agent.
+   - How to use: Create Markdown agent definitions in `.openbitfun/agents/` with YAML frontmatter and a prompt body.
    - Good for: domain-specific tasks, parallel exploration, focused code review
-   - Example agent config (`.openbitfun/agents/security-reviewer/agent.json`):
-     ```json
-     {
-       "name": "Security Reviewer",
-       "description": "Reviews code for security vulnerabilities",
-       "prompt_file": "prompt.md",
-       "tools": ["Read", "Grep", "Glob"]
-     }
+   - Example agent file (`.openbitfun/agents/security-reviewer.md`):
+     ```markdown
+     ---
+     name: Security Reviewer
+     description: Reviews code for security vulnerabilities
+     tools:
+       - Read
+       - Grep
+       - Glob
+     readonly: true
+     ---
+
+     Audit changed files for authentication, injection, and authorization flaws.
      ```
    - Parallel exploration: Launch multiple SubAgents to investigate different parts of the codebase simultaneously, then synthesize their findings.
 
@@ -49,36 +59,37 @@ Analyze this OpenBitFun usage data and suggest improvements.
      }
      ```
 
-4. **Agents and Skills**: Switch between Standard and Cowork for different tasks, and use skills such as Plan for task-specific workflows.
+4. **Agents and Skills**: Switch between Standard, Ultimate, and Claw for different tasks, and use skills such as Plan for task-specific workflows.
    - How to use: Select the appropriate mode from the mode switcher based on your task.
    - Mode comparison:
      | Mode | Best for | AI behavior |
      |------|----------|-------------|
-     | **Standard** | Autonomous implementation | AI plans and executes independently |
-     | **Cowork** | Collaborative editing | AI suggests, you approve each change |
-     | **Plan** | Architecture & design | AI creates detailed plans before coding |
+     | **Standard** | Daily coding & project work | AI plans and executes independently |
+     | **Ultimate** | Complex multi-file architecture & Swarm tasks | Root planner coordinates parallel Workers and Reviewers |
+     | **Claw** | Personal assistant & daily office/automation work | Persistent assistant workspace with scheduling, docs, and multi-device control |
+     | **Plan** (Skill) | Architecture & design | AI creates detailed plans before coding |
    - For work with independent branches, enable or invoke the built-in `multitask` skill so the Agent can coordinate parallel subagents without changing the session's main Agent.
    - Tip: Use the Plan skill for complex tasks, then ask Standard to implement the resulting plan.
 
 5. **CLI Exec (Headless)**: Run OpenBitFun non-interactively from scripts and CI/CD pipelines.
-   - How to use: `openbitfun exec "fix lint errors" --tools "Edit,Read,ExecCommand"`
+   - How to use: `openbitfun exec --agent Standard --auto "fix lint errors"`
    - Good for: CI/CD integration, batch code fixes, automated reviews
    - CI/CD examples:
      ```bash
      # Pre-commit hook: auto-fix lint errors
-     openbitfun exec "fix all lint errors in staged files" --tools "Edit,Read,ExecCommand"
+     openbitfun exec --agent Standard --auto "fix all lint errors in staged files"
 
-     # PR review bot
-     openbitfun exec "review changes in this PR for security issues" --tools "Read,Grep,Glob"
+     # PR review bot (structured JSON output)
+     openbitfun exec --agent Standard --output-format json "review changes in this PR for security issues"
 
      # Automated documentation
-     openbitfun exec "update API docs for all changed endpoints" --tools "Read,Edit,Glob"
+     openbitfun exec --agent Standard --auto "update API docs for all changed endpoints"
      ```
 
 RESPOND WITH ONLY A VALID JSON OBJECT:
 {
   "openbitfun_md_additions": [
-    {"section": "Section name in OPENBITFUN.md", "content": "A specific line or block to add based on workflow patterns", "rationale": "1 sentence explaining why this would help based on actual sessions"}
+    {"section": "Section name in AGENTS.md", "content": "A specific line or block to add based on workflow patterns", "rationale": "1 sentence explaining why this would help based on actual sessions"}
   ],
   "features_to_try": [
     {"feature": "Feature name from OPENBITFUN FEATURES REFERENCE above", "description": "What it does", "example_usage": "Actual command or config to copy", "benefit": "Why this would help YOU based on your sessions"}

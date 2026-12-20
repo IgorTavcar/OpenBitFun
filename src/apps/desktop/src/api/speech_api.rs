@@ -1,151 +1,21 @@
-//! Desktop adapter for local speech input.
+//! Desktop adapter for realtime speech calls.
 
 use crate::api::AppState;
+use crate::host::HostHandle;
+use crate::host::State;
 use openbitfun_core_types::speech::{
-    SpeechAppendAudioChunkRequest, SpeechAppendAudioChunkResponse,
-    SpeechAppendRealtimeAudioRequest, SpeechCancelInputSessionRequest,
-    SpeechCancelModelDownloadRequest, SpeechDeleteModelRequest, SpeechDownloadModelRequest,
-    SpeechFinishInputSessionRequest, SpeechGetRealtimeConfigRequest, SpeechInputSession,
-    SpeechListModelsResponse, SpeechModelProgressEvent, SpeechModelStatus, SpeechRealtimeConfig,
+    SpeechAppendRealtimeAudioRequest, SpeechGetRealtimeConfigRequest, SpeechRealtimeConfig,
     SpeechRealtimeEvent, SpeechRealtimeSession, SpeechRealtimeSessionRequest,
     SpeechRealtimeSpeakRequest, SpeechRealtimeToolResultRequest, SpeechSaveRealtimeConfigRequest,
-    SpeechStartInputSessionRequest, SpeechStartRealtimeSessionRequest, SpeechTranscriptionResult,
-    SpeechVerifyModelRequest,
+    SpeechStartRealtimeSessionRequest,
 };
-use openbitfun_events::{
-    SPEECH_MODEL_PROGRESS_EVENT, SPEECH_MODEL_STATUS_CHANGED_EVENT, SPEECH_REALTIME_EVENT,
-};
+use openbitfun_events::SPEECH_REALTIME_EVENT;
 use openbitfun_services_integrations::speech::VolcengineRealtimeSpeechConfig;
-use tauri::{AppHandle, Emitter, State};
 
-#[tauri::command]
-pub async fn speech_list_models(
-    state: State<'_, AppState>,
-) -> Result<SpeechListModelsResponse, String> {
-    state
-        .speech_service
-        .list_models()
-        .await
-        .map_err(|error| format!("Failed to list speech models: {error}"))
-}
-
-#[tauri::command]
-pub async fn speech_download_model(
-    state: State<'_, AppState>,
-    app: AppHandle,
-    request: SpeechDownloadModelRequest,
-) -> Result<SpeechModelStatus, String> {
-    let progress_app = app.clone();
-    let status = state
-        .speech_service
-        .download_model(request, move |event: SpeechModelProgressEvent| {
-            if let Err(error) = progress_app.emit(SPEECH_MODEL_PROGRESS_EVENT, &event) {
-                log::warn!("Failed to emit speech model progress event: {error}");
-            }
-        })
-        .await
-        .map_err(|error| format!("Failed to download speech model: {error}"))?;
-    emit_status(&app, &status);
-    Ok(status)
-}
-
-#[tauri::command]
-pub async fn speech_cancel_model_download(
-    state: State<'_, AppState>,
-    app: AppHandle,
-    request: SpeechCancelModelDownloadRequest,
-) -> Result<SpeechModelStatus, String> {
-    let status = state
-        .speech_service
-        .cancel_model_download(request)
-        .await
-        .map_err(|error| format!("Failed to cancel speech model download: {error}"))?;
-    emit_status(&app, &status);
-    Ok(status)
-}
-
-#[tauri::command]
-pub async fn speech_delete_model(
-    state: State<'_, AppState>,
-    app: AppHandle,
-    request: SpeechDeleteModelRequest,
-) -> Result<SpeechModelStatus, String> {
-    let status = state
-        .speech_service
-        .delete_model(request)
-        .await
-        .map_err(|error| format!("Failed to delete speech model: {error}"))?;
-    emit_status(&app, &status);
-    Ok(status)
-}
-
-#[tauri::command]
-pub async fn speech_verify_model(
-    state: State<'_, AppState>,
-    app: AppHandle,
-    request: SpeechVerifyModelRequest,
-) -> Result<SpeechModelStatus, String> {
-    let status = state
-        .speech_service
-        .verify_model(request)
-        .await
-        .map_err(|error| format!("Failed to verify speech model: {error}"))?;
-    emit_status(&app, &status);
-    Ok(status)
-}
-
-#[tauri::command]
-pub async fn speech_start_input_session(
-    state: State<'_, AppState>,
-    request: SpeechStartInputSessionRequest,
-) -> Result<SpeechInputSession, String> {
-    state
-        .speech_service
-        .start_input_session(request)
-        .await
-        .map_err(|error| format!("Failed to start speech input session: {error}"))
-}
-
-#[tauri::command]
-pub async fn speech_append_audio_chunk(
-    state: State<'_, AppState>,
-    request: SpeechAppendAudioChunkRequest,
-) -> Result<SpeechAppendAudioChunkResponse, String> {
-    state
-        .speech_service
-        .append_audio_chunk(request)
-        .await
-        .map_err(|error| format!("Failed to append speech audio chunk: {error}"))
-}
-
-#[tauri::command]
-pub async fn speech_finish_input_session(
-    state: State<'_, AppState>,
-    request: SpeechFinishInputSessionRequest,
-) -> Result<SpeechTranscriptionResult, String> {
-    state
-        .speech_service
-        .finish_input_session(request)
-        .await
-        .map_err(|error| format!("Failed to transcribe speech input: {error}"))
-}
-
-#[tauri::command]
-pub async fn speech_cancel_input_session(
-    state: State<'_, AppState>,
-    request: SpeechCancelInputSessionRequest,
-) -> Result<(), String> {
-    state
-        .speech_service
-        .cancel_input_session(request)
-        .await
-        .map_err(|error| format!("Failed to cancel speech input session: {error}"))
-}
-
-#[tauri::command]
+// @backend-command
 pub async fn speech_start_realtime_session(
     state: State<'_, AppState>,
-    app: AppHandle,
+    app: HostHandle,
     request: SpeechStartRealtimeSessionRequest,
 ) -> Result<SpeechRealtimeSession, String> {
     let global_config: openbitfun_core::service::config::GlobalConfig = state
@@ -185,7 +55,7 @@ pub async fn speech_start_realtime_session(
         .map_err(|error| format!("Failed to start realtime speech session: {error}"))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn speech_append_realtime_audio(
     state: State<'_, AppState>,
     request: SpeechAppendRealtimeAudioRequest,
@@ -197,7 +67,7 @@ pub async fn speech_append_realtime_audio(
         .map_err(|error| format!("Failed to append realtime speech audio: {error}"))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn speech_commit_realtime_audio(
     state: State<'_, AppState>,
     request: SpeechRealtimeSessionRequest,
@@ -209,7 +79,7 @@ pub async fn speech_commit_realtime_audio(
         .map_err(|error| format!("Failed to commit realtime speech audio: {error}"))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn speech_send_realtime_tool_result(
     state: State<'_, AppState>,
     request: SpeechRealtimeToolResultRequest,
@@ -221,7 +91,7 @@ pub async fn speech_send_realtime_tool_result(
         .map_err(|error| format!("Failed to send realtime speech tool result: {error}"))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn speech_speak_realtime_text(
     state: State<'_, AppState>,
     request: SpeechRealtimeSpeakRequest,
@@ -233,7 +103,7 @@ pub async fn speech_speak_realtime_text(
         .map_err(|error| format!("Failed to speak realtime progress: {error}"))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn speech_cancel_realtime_response(
     state: State<'_, AppState>,
     request: SpeechRealtimeSessionRequest,
@@ -245,7 +115,7 @@ pub async fn speech_cancel_realtime_response(
         .map_err(|error| format!("Failed to cancel realtime speech response: {error}"))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn speech_close_realtime_session(
     state: State<'_, AppState>,
     request: SpeechRealtimeSessionRequest,
@@ -257,7 +127,7 @@ pub async fn speech_close_realtime_session(
         .map_err(|error| format!("Failed to close realtime speech session: {error}"))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn speech_get_realtime_config(
     state: State<'_, AppState>,
     request: SpeechGetRealtimeConfigRequest,
@@ -280,7 +150,7 @@ pub async fn speech_get_realtime_config(
     })
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn speech_save_realtime_config(
     state: State<'_, AppState>,
     request: SpeechSaveRealtimeConfigRequest,
@@ -323,10 +193,4 @@ pub async fn speech_save_realtime_config(
         loudness: config.loudness,
         microphone_device_id: config.microphone_device_id,
     })
-}
-
-fn emit_status(app: &AppHandle, status: &SpeechModelStatus) {
-    if let Err(error) = app.emit(SPEECH_MODEL_STATUS_CHANGED_EVENT, status) {
-        log::warn!("Failed to emit speech model status event: {error}");
-    }
 }

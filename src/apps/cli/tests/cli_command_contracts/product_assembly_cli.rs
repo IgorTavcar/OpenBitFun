@@ -289,7 +289,7 @@ fn peer_session_control_and_usage_persistence_use_runtime_sdk() {
 fn local_workspace_snapshot_port_does_not_expand_the_agent_runtime_sdk() {
     const RUNTIME_SDK: &str = include_str!("../../../../crates/execution/agent-runtime/src/sdk.rs");
     const LOCAL_SNAPSHOT_PORT: &str =
-        include_str!("../../../../crates/contracts/runtime-ports/src/local_workspace_snapshot.rs");
+        include_str!("../../../../../third_party/agent-sdk/src/crates/core/src/ports/local_workspace_snapshot.rs");
 
     assert!(!RUNTIME_SDK.contains("LocalWorkspaceSnapshot"));
     assert!(!LOCAL_SNAPSHOT_PORT.contains("remote_connection_id"));
@@ -601,7 +601,7 @@ fn runtime_ownership_policy_is_assembled_once_in_core() {
     assert!(
         CLI_MAIN.contains("CoreRuntimeOwnership")
             && assembly_call.contains(
-                "init_agentic_system_with_computer_use_host(profile,runtime_ownership,computer_use_host,)"
+                "init_agentic_system_with_workspaces(profile,runtime_ownership,computer_use_host,WorkspaceServiceSource::Registered,)"
             ),
         "CLI must select a deployment and inject the single Core owner"
     );

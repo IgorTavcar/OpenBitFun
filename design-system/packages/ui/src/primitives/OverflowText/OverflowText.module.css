@@ -120,56 +120,6 @@
     }
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .root:not([data-overflow-style="ellipsis"])[data-overflow-behavior="marquee"][data-overflow="true"] {
-      -webkit-mask-image: linear-gradient(
-        to right,
-        currentColor 0,
-        currentColor calc(100% - min(var(--openbitfun-layout-overflow-text-fade-extent), 25%)),
-        transparent 100%
-      );
-      mask-image: linear-gradient(
-        to right,
-        currentColor 0,
-        currentColor calc(100% - min(var(--openbitfun-layout-overflow-text-fade-extent), 25%)),
-        transparent 100%
-      );
-      -webkit-mask-repeat: no-repeat;
-      mask-repeat: no-repeat;
-    }
-
-    .root:not([data-overflow-style="ellipsis"]):dir(rtl)[data-overflow-behavior="marquee"][data-overflow="true"] {
-      -webkit-mask-image: linear-gradient(
-        to left,
-        currentColor 0,
-        currentColor calc(100% - min(var(--openbitfun-layout-overflow-text-fade-extent), 25%)),
-        transparent 100%
-      );
-      mask-image: linear-gradient(
-        to left,
-        currentColor 0,
-        currentColor calc(100% - min(var(--openbitfun-layout-overflow-text-fade-extent), 25%)),
-        transparent 100%
-      );
-    }
-
-    :where([data-overflow-trigger][data-overflow-active="true"]) .root:where(:not([data-marquee-trigger="interaction"]))[data-overflow-behavior="marquee"][data-overflow="true"] .content,
-    :where([data-overflow-trigger]:is(:hover, :focus-within)) .root[data-overflow-behavior="marquee"][data-overflow="true"] .content,
-    .root[data-overflow-behavior="marquee"][data-overflow="true"]:hover .content,
-    .root[data-overflow-behavior="marquee"][data-overflow="true"]:focus-visible .content,
-    .root[data-overflow-behavior="marquee"][data-overflow="true"][data-marquee-active="true"] .content {
-      animation: none;
-      transform: none;
-      will-change: auto;
-    }
-
-    .root[data-overflow-style="ellipsis"][data-overflow-behavior="marquee"][data-overflow="true"] > .content {
-      min-inline-size: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-  }
-
   @media (forced-colors: active) {
     .root:not([data-overflow-style="ellipsis"]):dir(rtl)[data-overflow-behavior][data-overflow="true"],
     .root:not([data-overflow-style="ellipsis"])[data-overflow-behavior][data-overflow="true"],

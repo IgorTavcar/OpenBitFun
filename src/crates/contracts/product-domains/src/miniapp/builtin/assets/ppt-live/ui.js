@@ -45,7 +45,12 @@ import {
   exportPdfFromBase64Pages,
   exportPngZipFromPages,
 } from './src/export-deck-host.js';
-import { downloadBase64File, downloadHtmlDeck, fileSafe } from './src/export-html.js';
+import {
+  buildHtmlDeck,
+  fileSafe,
+  saveExportBase64File,
+  saveExportTextFile,
+} from './src/export-html.js';
 import { exportFormatIcon, exportFormatTone } from './src/export-format-icons.js';
 import {
   installOpenBitFunBackendAdapter,
@@ -1179,6 +1184,7 @@ async function executeBackendTurn(requestInput, hooks = {}, options = {}) {
       idempotencyKey: `ppt-live-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       sessionId: options.sessionId || undefined,
       appDataWorkspace: options.appDataWorkspace || undefined,
+      deckDir: options.deckDir || undefined,
       displayText: options.displayText || requestInput.instruction,
       imageContexts: options.imageContexts,
     });
@@ -1746,6 +1752,7 @@ async function runCoworkDeckGeneration(operation, instruction, options = {}) {
         }, {
           sessionId: retrySession?.id || undefined,
           appDataWorkspace: retrySession?.project?.workspaceSubdir,
+          deckDir: retrySession?.project?.dir || project?.dir || undefined,
           resultKind: project ? 'text' : undefined,
           // Keep the same references during recovery; the Runtime persists
           // them by content so a retry cannot lose or duplicate stored files.
@@ -2820,16 +2827,27 @@ function movePresent(delta) {
   renderPresent();
 }
 
-function exportHtml() {
+async function exportHtml() {
   if (!(state.slides || []).length) {
     setExportStatus(t('exportDeckEmpty'));
     return null;
   }
   updateBriefFromInputs({ includeTopic: !hasUsableDeckForRevision() });
-  const filename = downloadHtmlDeck(state);
-  setExportStatus(t('exportSavedTo', { path: filename }));
-  revealDownloadFolder();
-  return filename;
+  const filename = `${fileSafe(state.title || 'ppt-live')}.html`;
+  const saved = await saveExportTextFile(
+    buildHtmlDeck(state),
+    filename,
+    'text/html;charset=utf-8',
+    state.title || 'PPT Live',
+  );
+  if (saved.outcome === 'cancelled') {
+    setExportStatus(t('exportCancelled'));
+    return null;
+  }
+  setExportStatus(saved.outcome === 'started'
+    ? t('exportSavedTo', { path: saved.filename })
+    : t('exportSaved', { path: saved.filename }));
+  return saved.filename;
 }
 
 function ensureExportableDeck() {
@@ -2958,9 +2976,16 @@ function revealDownloadFolder() {
 async function executeExport(format) {
   if (format === 'html') {
     updateBriefFromInputs({ includeTopic: !hasUsableDeckForRevision() });
-    const filename = downloadHtmlDeck(state);
-    if (!filename) throw new Error(t('exportDeckEmpty'));
-    return { filename };
+    const html = buildHtmlDeck(state);
+    if (!html) throw new Error(t('exportDeckEmpty'));
+    const filename = `${fileSafe(state.title || 'ppt-live')}.html`;
+    const saved = await saveExportTextFile(
+      html,
+      filename,
+      'text/html;charset=utf-8',
+      state.title || 'PPT Live',
+    );
+    return { filename: saved.filename, outcome: saved.outcome };
   }
   const slides = state.slides || [];
   if (!slides.length) throw new Error(t('exportDeckEmpty'));
@@ -2973,15 +2998,21 @@ async function executeExport(format) {
       onSlideProgress: (pageNumber) => setExportRenderProgress(pageNumber - 1, slides.length, 'pptx'),
       onDegrade: (record) => exportDegradations.push(record),
     });
+    setExportModalFeedback('loading', t('exportPptxPackaging'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     result = await exportEditablePptx(deckPayload, scenes, {
       onDegrade: (record) => exportDegradations.push(record),
     });
     result.exportSummary = summarizePptxExportDiagnostics(scenes, exportDegradations);
   } else if (format === 'pdf') {
     const pages = await renderSlidesInHostWebView(slides, 'pdf');
+    setExportModalFeedback('loading', t('exportPdfMerging'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     result = await exportPdfFromBase64Pages(deckPayload, pages.map((page) => page.base64));
   } else if (format === 'png') {
     const pages = await renderSlidesInHostWebView(slides, 'png');
+    setExportModalFeedback('loading', t('exportPngPackaging'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     result = await exportPngZipFromPages(deckPayload, pages);
   } else {
     throw new Error(t('exportFormatUnavailable'));
@@ -2992,30 +3023,28 @@ async function executeExport(format) {
     : '';
   if (!base64) throw new Error(`export${format} returned no data`);
   const filename = result.filename || `${fileSafe(state.title || 'ppt-live')}`;
-  downloadBase64File(
+  const saved = await saveExportBase64File(
     base64,
     filename,
     result.mimeType || 'application/octet-stream',
+    state.title || 'PPT Live',
   );
-  return { filename, exportSummary: result?.exportSummary || null };
+  return {
+    filename: saved.filename,
+    outcome: saved.outcome,
+    exportSummary: result?.exportSummary || null,
+  };
 }
 
 let exportInFlight = false;
 
 const handlers = {
-  // Welcome-screen example: hand it to the bubble composer for the user to
+  // Welcome-screen example: hand it to the host composer for the user to
   // edit and send. PPT Live never submits on their behalf here.
   useWelcomePrompt(text) {
     const prompt = String(text || '').trim();
     if (!prompt) return;
-    const setDraft = runtime().chat?.setComposerDraft;
-    if (!setDraft) {
-      setStatus(t('bubbleUnavailable'));
-      return;
-    }
-    void setDraft(prompt)?.catch?.((error) => {
-      runtime().log?.warn?.('PPT Live could not prefill the bubble composer', { error: String(error) });
-    });
+    openChatSurface(prompt);
   },
   updateOutline(index, value) {
     state.outline[index] = value;
@@ -3248,6 +3277,7 @@ function bindEvents() {
     if (drawer) drawer.hidden = true;
   });
   $('newDeck')?.addEventListener('click', () => void newDeck());
+  $('openChatBubbleBtn')?.addEventListener('click', () => openChatSurface());
   $('cancelGeneration')?.addEventListener('click', () => void stopBackendRun(false));
   $('addOutlineItem')?.addEventListener('click', () => {
     state.outline.push(t('newSlideTitle'));
@@ -3260,7 +3290,7 @@ function bindEvents() {
   $('closePreview')?.addEventListener('click', () => $('previewDialog')?.close());
   $('prevPresent')?.addEventListener('click', () => movePresent(-1));
   $('nextPresent')?.addEventListener('click', () => movePresent(1));
-  $('exportHtml')?.addEventListener('click', exportHtml);
+  $('exportHtml')?.addEventListener('click', () => { void exportHtml(); });
   $('restyleDeck')?.addEventListener('click', restyleDeck);
   document.querySelectorAll('[data-add-element]').forEach((button) => {
     button.addEventListener('click', () => addElement(button.dataset.addElement));
@@ -3638,11 +3668,17 @@ async function confirmExportFromModal() {
   $('exportOverlay')?.classList.add('is-exporting');
   setExportModalBusy(true);
   setExportModalFeedback('loading', labels.working);
-  const previewFrame = $('exportPreviewFrame');
-  const previewSnapshot = previewFrame?.innerHTML || '';
   try {
-    const { filename, exportSummary } = await executeExport(format);
-    const savedMessage = t('exportSavedTo', { path: filename });
+    const { filename, outcome, exportSummary } = await executeExport(format);
+    if (outcome === 'cancelled') {
+      $('exportOverlay')?.classList.remove('is-exporting');
+      resetExportModalFeedback();
+      setExportStatus(t('exportCancelled'));
+      return;
+    }
+    const savedMessage = outcome === 'started'
+      ? t('exportSavedTo', { path: filename })
+      : t('exportSaved', { path: filename });
     const diagnosticMessage = formatExportDiagnostics(exportSummary);
     if (diagnosticMessage) {
       runtime().log?.info?.(`PPT Live ${format} export completed with visual adjustments`, {
@@ -3654,7 +3690,6 @@ async function confirmExportFromModal() {
     $('exportOverlay')?.classList.remove('is-exporting');
     setExportModalFeedback('success', savedMessage);
     setExportStatus(savedMessage);
-    revealDownloadFolder();
     await new Promise((resolve) => setTimeout(resolve, 1600));
     closeExportModal();
   } catch (error) {
@@ -3672,7 +3707,6 @@ async function confirmExportFromModal() {
     setExportModalFeedback('error', `${labels.failed} ${message}`);
     setExportStatus(`${labels.failed} ${message}`);
   } finally {
-    if (previewFrame && previewSnapshot) previewFrame.innerHTML = previewSnapshot;
     setExportModalBusy(false);
     exportInFlight = false;
   }
@@ -3776,9 +3810,58 @@ function renderStylePresetOptions() {
   refreshFlatSelect(stylePresetSelect);
 }
 
+function isNormalSessionChatHost() {
+  const chat = runtime().chat;
+  return typeof chat?.open === 'function' && typeof chat?.sendMessage === 'function';
+}
+
+let chatHostMode = 'standalone';
+
+function syncChatHostModeUi(nextMode) {
+  if (nextMode === 'standalone' || nextMode === 'sidebar') {
+    chatHostMode = nextMode;
+  }
+  const isV2 = isNormalSessionChatHost();
+  const root = document.querySelector('.ppt-live');
+  if (root) {
+    root.dataset.chatV2 = isV2 ? 'true' : 'false';
+    root.dataset.chatHostMode = chatHostMode;
+  }
+  const bodyEl = $('bubbleHintBody');
+  const labelEl = $('openChatBubbleLabel');
+  if (isV2) {
+    const isSidebar = chatHostMode === 'sidebar';
+    if (bodyEl) bodyEl.textContent = t(isSidebar ? 'bubbleHintBodySidebar' : 'bubbleHintBodyV2');
+    if (labelEl) labelEl.textContent = t(isSidebar ? 'bubbleHintPointerSidebar' : 'bubbleHintPointerV2');
+  } else {
+    if (bodyEl) bodyEl.textContent = t('bubbleHintBody');
+    if (labelEl) labelEl.textContent = t('bubbleHintPointer');
+  }
+}
+
+function openChatSurface(draft) {
+  const chat = runtime().chat;
+  const text = typeof draft === 'string' ? draft.trim() : '';
+  if (typeof chat?.open === 'function') {
+    void chat.open(text ? { draft: text } : {})?.catch?.((error) => {
+      runtime().log?.warn?.('PPT Live could not open host chat', { error: String(error) });
+      setStatus(t('bubbleUnavailable'));
+    });
+    return;
+  }
+  if (typeof chat?.setComposerDraft === 'function') {
+    void chat.setComposerDraft(text)?.catch?.((error) => {
+      runtime().log?.warn?.('PPT Live could not prefill the bubble composer', { error: String(error) });
+    });
+    return;
+  }
+  setStatus(t('bubbleUnavailable'));
+}
+
 function syncLocale() {
   state.generation = normalizeGeneration(state.generation);
   applyI18n();
+  syncChatHostModeUi(runtime().chat?.getHostMode?.());
   renderStylePresetOptions();
   syncComposerClaim();
   rerender();
@@ -3831,13 +3914,15 @@ async function init() {
 bindEvents();
 observeThumbPreviews();
 runtime().onLocaleChange?.(() => syncLocale());
-// Requests arrive from the floating session bubble: the host routes composer
-// input here while PPT Live's claim is active (see syncComposerClaim).
+runtime().chat?.onHostModeChange?.((mode) => syncChatHostModeUi(mode));
+// Requests arrive from the host session surface (2.0 normal session or 1.0 floating bubble):
+// the host routes composer input here while PPT Live's claim is active (see syncComposerClaim).
 runtime().chat?.onUserMessage?.((payload) => {
   const text = String(payload?.text || '').trim();
   if (!text) return;
   const displayText = String(payload?.displayText || '').trim() || text;
-  if (topicChangeInFlight || (payload?.sessionId && payload.sessionId !== state.agentSession?.id)) {
+  const isV2Chat = typeof runtime().chat?.open === 'function' && typeof runtime().chat?.sendMessage === 'function';
+  if (topicChangeInFlight || (!isV2Chat && payload?.sessionId && payload.sessionId !== state.agentSession?.id)) {
     throw new Error(t('topicSessionChanged'));
   }
   // The returned Promise is part of the host completion contract used by

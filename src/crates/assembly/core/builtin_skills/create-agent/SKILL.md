@@ -50,7 +50,9 @@ If `OPENBITFUN_USER_ROOT` is configured, use its `agents/` subdirectory for user
 | `description` | A short explanation of when to use this role. |
 | `tools` | A YAML list of exact names from [the tool catalog](references/tool-catalog.md). |
 | `readonly` | `true` for inspection-only work; `false` when the role needs to make changes. Modes default to `false`, subagents to `true`. |
-| `model` | Set only for a subagent when the user requests it. Use `primary`/`fast` for the configured primary/fast model, or `inherit` to use the parent session's model. For a specific model, call `ListModels` and use the returned `model_id`, not `model_name`. Omit for modes. |
+| `model` | Set only for a subagent when the user requests it. Use `primary`/`fast` for the configured primary/fast model, or `inherit` to use the parent session's model. For a specific model, call `ListModels` when available and use the returned `model_id` (not `model_name`). Omit for modes. |
+| `review` | Optional review-team metadata (e.g. for custom DeepReview roles). |
+| `user_context_policy` | Optional policy controlling which user/workspace context blocks are injected. |
 
 Write the role prompt in the Markdown body, not in a YAML `prompt` field. Use individual tool names rather than tool-group labels. Skill selections and other application settings are not fields in this file.
 
@@ -58,7 +60,7 @@ Write the role prompt in the Markdown body, not in a YAML `prompt` field. Use in
 
 Prefer an explicit tool list tailored to the role. If `tools` is omitted, these defaults apply:
 
-- Mode: `Read`, `Glob`, `Grep`, `Write`, `Edit`, `Delete`, `ExecCommand`, `WriteStdin`, `ExecControl`, `AgentSpawn`, `AgentSendInput`, `AgentControl`, `ListModels`, `AgentWait`, `Skill`, `WebSearch`, `WebFetch`, `get_goal`, `create_goal`, `update_goal`.
+- Mode: `Read`, `Glob`, `Grep`, `Write`, `Edit`, `Delete`, `ExecCommand`, `WriteStdin`, `ExecControl`, `AgentSpawn`, `AgentSendInput`, `AgentControl`, `AgentList`, `ListModels`, `AgentWait`, `FindSkill`, `Skill`, `WebSearch`, `WebFetch`, `get_goal`, `create_goal`, `update_goal`.
 - Subagent: `LS`, `Read`, `Glob`, `Grep`.
 
 An explicit `tools: []` gives the role no tools. Setting `readonly: false` alone does not add write tools.
@@ -75,6 +77,6 @@ Validate the saved file using the bundled script (paths below are relative to th
 python scripts/validate_agent.py /path/to/agent.md --scope user
 ```
 
-Use `--scope project` for project subagents. The script requires PyYAML; if missing, install it with `python -m pip install PyYAML` in the Python environment used for validation. Fix reported errors and rerun until validation passes.
+Use `--scope project` for project subagents. The script requires PyYAML; if missing, run it in a virtual environment with PyYAML or ask before installing globally (`python -m pip install PyYAML`), or validate manually against the table above. Fix reported errors and rerun until validation passes.
 
 Check consistency with the requested role. Tell the user what changed, the affected file path, and the resulting capabilities. Mode additions, edits, and removals are reflected when reopening the mode picker; subagent changes are reflected on the next conversation turn. Report only activation or invocation checks actually performed.

@@ -4,22 +4,22 @@ use chrono::Local;
 use openbitfun_core::infrastructure::get_path_manager_arc;
 use serde::Serialize;
 use serde_json::Value;
+use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU8, Ordering},
     Mutex, OnceLock, RwLock,
 };
 use std::thread;
-use tauri::{plugin::TauriPlugin, Runtime};
-use tauri_plugin_log::{fern, RotationStrategy, Target, TargetKind, TimezoneStrategy};
 
 const SESSION_DIR_PATTERN: &str = r"^\d{8}T\d{6}$";
 const MAX_LOG_SESSIONS: usize = 10;
 const FLASHGREP_LOG_TARGET_PREFIX: &str = "flashgrep";
 const FLOW_CHAT_LOG_FILE_NAME: &str = "flowchat.log";
-const FLOW_CHAT_LOG_MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
+const LOG_MAX_FILE_SIZE: u64 = 10 * 1024 * 1024;
+const MAX_RECORD_BYTES: usize = 32 * 1024;
 const FLOW_CHAT_LOG_MAX_BATCH_ENTRIES: usize = 256;
 const FLOW_CHAT_LOG_MAX_BATCH_BYTES: usize = 1024 * 1024;
 const FLOW_CHAT_LOG_MAX_ENTRY_BYTES: usize = 32 * 1024;
@@ -91,7 +91,7 @@ impl EarlyFileLogger {
             return;
         };
         let line = format!(
-            "[{}][tid:{}][INFO][openbitfun_desktop::logging] Early startup logging handoff completed: runtime_backend=tauri_plugin_log\n",
+            "[{}][tid:{}][INFO][openbitfun_desktop::logging] Early startup logging handoff completed: runtime_backend=fern\n",
             Local::now().format("%Y-%m-%dT%H:%M:%S%.3f"),
             get_thread_id()
         );
@@ -207,11 +207,6 @@ pub struct LogConfig {
     pub session_log_dir: PathBuf,
 }
 
-pub(crate) fn is_embedded_webdriver_mode() -> bool {
-    (cfg!(debug_assertions) || cfg!(feature = "devtools"))
-        && std::env::var_os("OPENBITFUN_WEBDRIVER_PORT").is_some()
-}
-
 fn resolve_logs_root() -> PathBuf {
     if let Some(path) = std::env::var_os("OPENBITFUN_LOG_DIR").map(PathBuf::from) {
         return path;
@@ -219,13 +214,6 @@ fn resolve_logs_root() -> PathBuf {
 
     if let Some(path) = std::env::var_os("OPENBITFUN_E2E_LOG_DIR").map(PathBuf::from) {
         return path;
-    }
-
-    if is_embedded_webdriver_mode() {
-        return std::env::temp_dir().join(format!(
-            "{}-e2e-logs",
-            openbitfun_core_types::product_identity::data_namespace()
-        ));
     }
 
     get_path_manager_arc().logs_dir()
@@ -403,37 +391,110 @@ pub fn get_runtime_logging_info() -> RuntimeLoggingInfo {
     }
 }
 
-fn rotated_flow_chat_log_path(path: &std::path::Path, index: usize) -> PathBuf {
-    PathBuf::from(format!("{}.{}", path.to_string_lossy(), index))
+fn rotated_log_path(path: &Path, index: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{index}"));
+    PathBuf::from(name)
+}
+
+fn rotate_log(path: &Path) -> io::Result<()> {
+    let first = rotated_log_path(path, 1);
+    match fs::rename(&first, rotated_log_path(path, 2)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::rename(path, first)
+}
+
+// fern serializes access and flushes after each formatted record. Keep the
+// record together across its write() calls, even when a formatter emits
+// multiple lines. The cap also protects against oversized third-party logs.
+struct RuntimeLogWriter {
+    path: PathBuf,
+    file: Option<File>,
+    size: u64,
+    limit: u64,
+    record: Vec<u8>,
+    truncated: bool,
+}
+
+impl RuntimeLogWriter {
+    fn open(path: PathBuf, limit: u64) -> io::Result<Self> {
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let size = file.metadata()?.len();
+        Ok(Self {
+            path,
+            file: Some(file),
+            size,
+            limit,
+            record: Vec::new(),
+            truncated: false,
+        })
+    }
+
+    fn flush_record(&mut self) -> io::Result<()> {
+        if self.size > 0 && self.size.saturating_add(self.record.len() as u64) > self.limit {
+            // Close the active handle before renaming it on Windows.
+            self.file.take();
+            rotate_log(&self.path)?;
+            self.size = 0;
+        }
+        if self.file.is_none() {
+            self.file = Some(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?,
+            );
+        }
+        let file = self.file.as_mut().expect("opened log file");
+        file.write_all(&self.record)?;
+        self.size += self.record.len() as u64;
+        file.flush()
+    }
+}
+
+impl Write for RuntimeLogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let keep = buf.len().min(MAX_RECORD_BYTES - self.record.len());
+        self.record.extend_from_slice(&buf[..keep]);
+        self.truncated |= keep < buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.record.is_empty() {
+            return Ok(());
+        }
+        if self.truncated {
+            const MARKER: &[u8] = b" [truncated]\n";
+            self.record.truncate(MAX_RECORD_BYTES - MARKER.len());
+            if let Err(error) = std::str::from_utf8(&self.record) {
+                self.record.truncate(error.valid_up_to());
+            }
+            self.record.extend_from_slice(MARKER);
+        }
+        let result = self.flush_record();
+        self.record.clear();
+        self.truncated = false;
+        result
+    }
 }
 
 fn rotate_flow_chat_log_if_needed(
-    path: &std::path::Path,
+    path: &Path,
     incoming_bytes: usize,
     max_file_size: u64,
 ) -> Result<(), String> {
-    let current_size = fs::metadata(path)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
-    if current_size + incoming_bytes as u64 <= max_file_size {
-        return Ok(());
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.len().saturating_add(incoming_bytes as u64) > max_file_size => {
+            rotate_log(path).map_err(|error| format!("Failed to rotate Flow Chat log: {error}"))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Failed to inspect Flow Chat log: {error}")),
     }
-
-    let first_backup = rotated_flow_chat_log_path(path, 1);
-    let second_backup = rotated_flow_chat_log_path(path, 2);
-    if second_backup.exists() {
-        fs::remove_file(&second_backup)
-            .map_err(|error| format!("Failed to remove old Flow Chat log backup: {}", error))?;
-    }
-    if first_backup.exists() {
-        fs::rename(&first_backup, &second_backup)
-            .map_err(|error| format!("Failed to rotate Flow Chat log backup: {}", error))?;
-    }
-    if path.exists() {
-        fs::rename(path, &first_backup)
-            .map_err(|error| format!("Failed to rotate Flow Chat log: {}", error))?;
-    }
-    Ok(())
 }
 
 fn serialize_flow_chat_diagnostics(entries: &[Value]) -> Result<Vec<u8>, String> {
@@ -486,7 +547,7 @@ pub fn append_flow_chat_diagnostics(entries: &[Value]) -> Result<usize, String> 
         fs::create_dir_all(parent)
             .map_err(|error| format!("Failed to create Flow Chat log directory: {}", error))?;
     }
-    rotate_flow_chat_log_if_needed(&path, output.len(), FLOW_CHAT_LOG_MAX_FILE_SIZE)?;
+    rotate_flow_chat_log_if_needed(&path, output.len(), LOG_MAX_FILE_SIZE)?;
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -522,170 +583,144 @@ pub fn create_session_log_dir() -> PathBuf {
     session_dir
 }
 
-pub fn build_log_targets(config: &LogConfig) -> Vec<Target> {
-    let mut targets = Vec::new();
-    let session_dir = config.session_log_dir.clone();
-    let use_stdout_only = is_embedded_webdriver_mode();
+/// Per-target levels of the runtime logger. Targets that emit hot-path trace diagnostics during event routing
+/// keep debug diagnostics, warnings and errors without drowning app traces.
+const TARGET_LEVELS: &[(&str, log::LevelFilter)] = &[
+    ("ignore", log::LevelFilter::Off),
+    ("ignore::walk", log::LevelFilter::Off),
+    ("globset", log::LevelFilter::Off),
+    ("tracing", log::LevelFilter::Off),
+    ("opentelemetry_sdk", log::LevelFilter::Off),
+    ("opentelemetry-otlp", log::LevelFilter::Off),
+    ("notify", log::LevelFilter::Warn),
+    ("html5ever", log::LevelFilter::Warn),
+    ("selectors", log::LevelFilter::Warn),
+    (
+        "openbitfun_core::agentic::events::queue",
+        log::LevelFilter::Debug,
+    ),
+    (
+        "openbitfun_core::agentic::events::router",
+        log::LevelFilter::Debug,
+    ),
+    (
+        "openbitfun_agent_runtime::event_queue",
+        log::LevelFilter::Debug,
+    ),
+    (
+        "openbitfun_agent_runtime::event_router",
+        log::LevelFilter::Debug,
+    ),
+    ("hyper_util", log::LevelFilter::Info),
+    ("h2", log::LevelFilter::Info),
+    ("portable_pty", log::LevelFilter::Info),
+    ("russh", log::LevelFilter::Info),
+    ("grep_searcher", log::LevelFilter::Warn),
+    // OpenBitFun Link (the EasyTier fork): its debug level dumps whole route
+    // tables and sessions several times a second; keep info and up, and the
+    // route sync at warn (same policy as the phone's logger).
+    ("easytier_core", log::LevelFilter::Info),
+    (
+        "easytier_core::connectivity::stun::client",
+        log::LevelFilter::Warn,
+    ),
+    ("easytier_core::peers::route", log::LevelFilter::Warn),
+    ("easytier_core::peers::peer_center", log::LevelFilter::Warn),
+    (
+        "easytier_core::peers::foreign_network",
+        log::LevelFilter::Warn,
+    ),
+    (
+        "easytier_core::peers::relay_peer_map",
+        log::LevelFilter::Warn,
+    ),
+    ("easytier", log::LevelFilter::Info),
+];
 
-    if config.is_debug || use_stdout_only {
-        targets.push(
-            Target::new(TargetKind::Stdout)
-                .filter(|metadata| {
-                    let target = metadata.target();
-                    !target.starts_with("ai")
-                        && !target.starts_with("webview")
-                        && !is_flashgrep_target(target)
-                })
-                .format(|out, message, record| {
-                    let target = record.target();
-                    let simplified_target = if target.starts_with("webview:") {
-                        "webview"
-                    } else {
-                        target
-                    };
+fn is_app_log_target(target: &str) -> bool {
+    !target.starts_with("ai") && !target.starts_with("webview") && !is_flashgrep_target(target)
+}
 
-                    let (level_color, reset) = match record.level() {
-                        log::Level::Error => ("\x1b[31m", "\x1b[0m"), // Red
-                        log::Level::Warn => ("\x1b[33m", "\x1b[0m"),  // Yellow
-                        log::Level::Info => ("\x1b[32m", "\x1b[0m"),  // Green
-                        log::Level::Debug => ("\x1b[36m", "\x1b[0m"), // Cyan
-                        log::Level::Trace => ("\x1b[90m", "\x1b[0m"), // Gray
-                    };
-
-                    out.finish(format_args!(
-                        "[{}][tid:{}][{}{}{}][{}] {}",
-                        chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f"),
-                        get_thread_id(),
-                        level_color,
-                        record.level(),
-                        reset,
-                        simplified_target,
-                        message
-                    ))
-                }),
+/// The runtime logger: per-target levels and the session files `app.log`,
+/// `ai.log`, `flashgrep.log` and `webview.log` (UI logs), plus stdout in
+/// debug builds.
+/// Each file keeps two rotated backups in the same session directory.
+pub fn install_native_runtime_logging(config: &LogConfig) -> Result<(), String> {
+    let session_dir = &config.session_log_dir;
+    let file = |name: &str| -> Result<Box<dyn Write + Send>, String> {
+        let writer =
+            RuntimeLogWriter::open(session_dir.join(format!("{name}.log")), LOG_MAX_FILE_SIZE)
+                .map_err(|error| format!("Failed to open {name}.log: {error}"))?;
+        Ok(Box::new(writer))
+    };
+    let mut dispatch = fern::Dispatch::new().level(log::LevelFilter::Trace);
+    for (target, level) in TARGET_LEVELS {
+        dispatch = dispatch.level_for(*target, *level);
+    }
+    let plain = |out: fern::FormatCallback, message: &std::fmt::Arguments, record: &log::Record| {
+        format_log_plain(out, message, record)
+    };
+    if config.is_debug {
+        dispatch = dispatch.chain(
+            fern::Dispatch::new()
+                .filter(|metadata| is_app_log_target(metadata.target()))
+                .format(plain)
+                .chain(std::io::stdout()),
         );
     }
-
-    if !use_stdout_only {
-        let app_log_dir = session_dir.clone();
-        targets.push(
-            Target::new(TargetKind::Folder {
-                path: app_log_dir,
-                file_name: Some("app".into()),
-            })
-            .filter(|metadata| {
-                let target = metadata.target();
-                !target.starts_with("ai")
-                    && !target.starts_with("webview")
-                    && !is_flashgrep_target(target)
-            })
-            .format(format_log_plain),
+    dispatch = dispatch
+        .chain(
+            fern::Dispatch::new()
+                .filter(|metadata| is_app_log_target(metadata.target()))
+                .format(plain)
+                .chain(file("app")?),
+        )
+        .chain(
+            fern::Dispatch::new()
+                .filter(|metadata| metadata.target().starts_with("ai"))
+                .format(plain)
+                .chain(file("ai")?),
+        )
+        .chain(
+            fern::Dispatch::new()
+                .filter(|metadata| is_flashgrep_target(metadata.target()))
+                .format(plain)
+                .chain(file("flashgrep")?),
+        )
+        .chain(
+            fern::Dispatch::new()
+                .filter(|metadata| metadata.target().starts_with("webview"))
+                .format(plain)
+                .chain(file("webview")?),
         );
+    let (_max_level, runtime_logger) = dispatch.into_log();
+    let router = GLOBAL_LOG_ROUTER
+        .get()
+        .copied()
+        .ok_or_else(|| "Global early startup logger is not installed".to_string())?;
+    let early_log_path = router.install_runtime_backend(runtime_logger)?;
+    log::info!(
+        "Runtime logging backend ready: early_startup_log_path={}",
+        early_log_path.display()
+    );
+    Ok(())
+}
 
-        let ai_log_dir = session_dir.clone();
-        targets.push(
-            Target::new(TargetKind::Folder {
-                path: ai_log_dir,
-                file_name: Some("ai".into()),
-            })
-            .filter(|metadata| metadata.target().starts_with("ai"))
-            .format(format_log_plain),
-        );
+// fern appends its newline after the formatter returns.
+struct BoundedLogLine(String);
 
-        let flashgrep_log_dir = session_dir.clone();
-        targets.push(
-            Target::new(TargetKind::Folder {
-                path: flashgrep_log_dir,
-                file_name: Some("flashgrep".into()),
-            })
-            .filter(|metadata| is_flashgrep_target(metadata.target()))
-            .format(format_log_plain),
-        );
+impl fmt::Write for BoundedLogLine {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        let remaining = MAX_RECORD_BYTES - 1 - self.0.len();
+        if value.len() <= remaining {
+            self.0.push_str(value);
+            return Ok(());
+        }
 
-        let webview_log_dir = session_dir;
-        targets.push(
-            Target::new(TargetKind::Folder {
-                path: webview_log_dir,
-                file_name: Some("webview".into()),
-            })
-            .filter(|metadata| metadata.target().starts_with("webview"))
-            .format(format_log_plain),
-        );
+        self.0
+            .push_str(&value[..value.floor_char_boundary(remaining)]);
+        Err(fmt::Error)
     }
-
-    targets
-}
-
-fn configured_log_builder(log_targets: Vec<Target>) -> tauri_plugin_log::Builder {
-    tauri_plugin_log::Builder::new()
-        .level(log::LevelFilter::Trace)
-        .level_for("ignore", log::LevelFilter::Off)
-        .level_for("ignore::walk", log::LevelFilter::Off)
-        .level_for("globset", log::LevelFilter::Off)
-        .level_for("tracing", log::LevelFilter::Off)
-        .level_for("opentelemetry_sdk", log::LevelFilter::Off)
-        .level_for("opentelemetry-otlp", log::LevelFilter::Off)
-        .level_for("notify", log::LevelFilter::Warn)
-        .level_for("html5ever", log::LevelFilter::Warn)
-        .level_for("selectors", log::LevelFilter::Warn)
-        // These targets can emit hot-path trace diagnostics during event
-        // routing. Keep debug diagnostics, warnings, and errors, but avoid
-        // drowning useful app traces in mechanical noise.
-        .level_for(
-            "openbitfun_core::agentic::events::queue",
-            log::LevelFilter::Debug,
-        )
-        .level_for(
-            "openbitfun_core::agentic::events::router",
-            log::LevelFilter::Debug,
-        )
-        .level_for(
-            "openbitfun_agent_runtime::event_queue",
-            log::LevelFilter::Debug,
-        )
-        .level_for(
-            "openbitfun_agent_runtime::event_router",
-            log::LevelFilter::Debug,
-        )
-        .level_for("hyper_util", log::LevelFilter::Info)
-        .level_for("h2", log::LevelFilter::Info)
-        .level_for("portable_pty", log::LevelFilter::Info)
-        .level_for("russh", log::LevelFilter::Info)
-        .level_for("grep_searcher", log::LevelFilter::Warn)
-        .targets(log_targets)
-        .rotation_strategy(RotationStrategy::KeepSome(2)) // 1 active + 2 backups
-        .max_file_size(10 * 1024 * 1024)
-        .timezone_strategy(TimezoneStrategy::UseLocal)
-        .clear_format()
-}
-
-pub fn build_log_command_plugin<R: Runtime>() -> TauriPlugin<R> {
-    tauri_plugin_log::Builder::new().skip_logger().build()
-}
-
-pub fn build_log_plugin<R: Runtime>(log_targets: Vec<Target>) -> TauriPlugin<R> {
-    configured_log_builder(log_targets).build()
-}
-
-pub fn build_log_handoff_plugin<R: Runtime>(log_targets: Vec<Target>) -> TauriPlugin<R> {
-    tauri::plugin::Builder::new("logging-handoff")
-        .setup(move |app_handle, _api| {
-            let (_unused_plugin, max_level, runtime_logger) =
-                configured_log_builder(log_targets).split(app_handle)?;
-            let router = GLOBAL_LOG_ROUTER.get().copied().ok_or_else(|| {
-                std::io::Error::other("Global early startup logger is not installed")
-            })?;
-            let early_log_path = router
-                .install_runtime_backend(runtime_logger)
-                .map_err(std::io::Error::other)?;
-            log::set_max_level(max_level);
-            log::info!(
-                "Runtime logging backend ready: early_startup_log_path={}",
-                early_log_path.display()
-            );
-            Ok(())
-        })
-        .build()
 }
 
 fn format_log_plain(
@@ -700,14 +735,27 @@ fn format_log_plain(
         target
     };
 
-    out.finish(format_args!(
+    // Evaluate user Display/Debug implementations before fern takes any output lock.
+    let mut line = BoundedLogLine(String::new());
+    if write!(
+        line,
         "[{}][tid:{}][{}][{}] {}",
         chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f"),
         get_thread_id(),
         record.level(),
         simplified_target,
         message
-    ))
+    )
+    .is_err()
+    {
+        const MARKER: &str = " [truncated]";
+        let end = line
+            .0
+            .floor_char_boundary(MAX_RECORD_BYTES - 1 - MARKER.len());
+        line.0.truncate(end);
+        line.0.push_str(MARKER);
+    }
+    out.finish(format_args!("{}", line.0));
 }
 
 pub async fn cleanup_old_log_sessions() {
@@ -786,13 +834,13 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let path = temp_dir.path().join(EARLY_STARTUP_LOG_FILE_NAME);
         let logger = EarlyFileLogger::new(path.clone());
-        let record = log::Record::builder()
-            .level(log::Level::Error)
-            .target("openbitfun_desktop::startup")
-            .args(format_args!("Startup failed: code={}", 7))
-            .build();
-
-        logger.write_record(&record);
+        logger.write_record(
+            &log::Record::builder()
+                .level(log::Level::Error)
+                .target("openbitfun_desktop::startup")
+                .args(format_args!("Startup failed: code={}", 7))
+                .build(),
+        );
 
         let content = fs::read_to_string(path).expect("read early log");
         assert!(content.contains("[ERROR][openbitfun_desktop::startup]"));
@@ -817,16 +865,140 @@ mod tests {
 
     #[test]
     fn rotates_flow_chat_log_before_the_next_batch_exceeds_the_limit() {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let path = temp_dir.path().join(FLOW_CHAT_LOG_FILE_NAME);
-        fs::write(&path, b"12345678").expect("write active log");
-
-        rotate_flow_chat_log_if_needed(&path, 4, 10).expect("rotate log");
-
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FLOW_CHAT_LOG_FILE_NAME);
+        fs::write(&path, b"12345678").unwrap();
+        rotate_flow_chat_log_if_needed(&path, 4, 10).unwrap();
         assert!(!path.exists());
+        assert_eq!(fs::read(rotated_log_path(&path, 1)).unwrap(), b"12345678");
+    }
+
+    #[test]
+    fn runtime_log_rotates_complete_records_and_keeps_two_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let mut writer = RuntimeLogWriter::open(path.clone(), 8).unwrap();
+        for record in ["one", "two", "three", "four", "five"] {
+            writer.write_all(record.as_bytes()).unwrap();
+            writer.write_all(b"\n").unwrap();
+            writer.flush().unwrap();
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "five\n");
         assert_eq!(
-            fs::read(rotated_flow_chat_log_path(&path, 1)).expect("read backup"),
-            b"12345678"
+            fs::read_to_string(rotated_log_path(&path, 1)).unwrap(),
+            "four\n"
         );
+        assert_eq!(
+            fs::read_to_string(rotated_log_path(&path, 2)).unwrap(),
+            "three\n"
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn runtime_log_bounds_oversized_multibyte_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ai.log");
+        let writer = RuntimeLogWriter::open(path.clone(), LOG_MAX_FILE_SIZE).unwrap();
+        let (_, logger) = fern::Dispatch::new()
+            .chain(Box::new(writer) as Box<dyn Write + Send>)
+            .into_log();
+        logger.log(
+            &log::Record::builder()
+                .args(format_args!("{}", "测".repeat(100_000)))
+                .build(),
+        );
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.len() <= MAX_RECORD_BYTES);
+        assert!(text.ends_with(" [truncated]\n"));
+    }
+
+    #[test]
+    fn runtime_log_stops_formatting_oversized_records() {
+        use std::cell::Cell;
+
+        struct ChunkedMessage(Cell<usize>);
+
+        impl fmt::Display for ChunkedMessage {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                for _ in 0..100_000 {
+                    self.0.set(self.0.get() + 1);
+                    f.write_str("測")?;
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let writer = RuntimeLogWriter::open(path.clone(), LOG_MAX_FILE_SIZE).unwrap();
+        let (_, logger) = fern::Dispatch::new()
+            .format(format_log_plain)
+            .chain(Box::new(writer) as Box<dyn Write + Send>)
+            .into_log();
+        let message = ChunkedMessage(Cell::new(0));
+        logger.log(
+            &log::Record::builder()
+                .args(format_args!("{message}"))
+                .build(),
+        );
+
+        assert!(message.0.get() <= MAX_RECORD_BYTES / "測".len() + 1);
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains("測"));
+        assert!(text.len() <= MAX_RECORD_BYTES);
+        assert!(text.ends_with(" [truncated]\n"));
+    }
+
+    #[test]
+    fn runtime_log_formats_records_before_locking_writer() {
+        use std::fmt;
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        struct ReentrantDisplay(Arc<Box<dyn log::Log>>);
+
+        impl fmt::Display for ReentrantDisplay {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.log(
+                    &log::Record::builder()
+                        .level(log::Level::Info)
+                        .target("openbitfun_desktop::logging_test")
+                        .args(format_args!("inner reentrant record"))
+                        .build(),
+                );
+                f.write_str("outer formatted record")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        let writer = RuntimeLogWriter::open(path.clone(), LOG_MAX_FILE_SIZE).unwrap();
+        let (_, logger) = fern::Dispatch::new()
+            .format(format_log_plain)
+            .chain(Box::new(writer) as Box<dyn Write + Send>)
+            .into_log();
+        let logger = Arc::new(logger);
+
+        let (tx, rx) = mpsc::channel();
+        let worker_logger = logger.clone();
+        thread::spawn(move || {
+            let value = ReentrantDisplay(worker_logger.clone());
+            worker_logger.log(
+                &log::Record::builder()
+                    .level(log::Level::Info)
+                    .target("openbitfun_desktop::logging_test")
+                    .args(format_args!("{value}"))
+                    .build(),
+            );
+            let _ = tx.send(());
+        });
+
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("formatting a record must not hold the fern writer lock");
+
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains("inner reentrant record"));
+        assert!(text.contains("outer formatted record"));
     }
 }

@@ -57,8 +57,7 @@ import { Spinner } from "@openbitfun/ui";
 
 The host supplies localized accessible text. Omit `aria-label` when adjacent
 copy already describes the activity. `active={false}` shows a still mark.
-Playback pauses offscreen or when the document is hidden and respects reduced
-motion. `LoadingState` composes the same indicator with optional support copy.
+Playback pauses offscreen or when the document is hidden. `LoadingState` composes the same indicator with optional support copy.
 `FlowChatRuntimeStatus` keeps its fixed slot mounted when hidden, but stops its
 indicator after the content's actual exit transitions finish or are cancelled.
 A reversed exit keeps the existing playback; a fully hidden slot owns no loop.
@@ -80,7 +79,7 @@ entry point; `defaultOpen` is available for inline authoring.
 The palette stays in normal document flow. Its petals are keyboard buttons; the
 lightness slider supports pointer capture, touch, arrow keys, Page Up/Down and
 Home/End. Escape first leaves text editing, then collapses the palette. Pass
-localized `labels` from the owning surface. Bloom motion respects reduced motion.
+localized `labels` from the owning surface.
 
 `components/ColorPicker/color.ts` owns sRGB/HSL conversion and the sampled flower
 gamut. Palette colors, the current-color ring and the lightness ramp represent
@@ -184,8 +183,7 @@ The supplied Voice-Particles-Demo contour, sampling, force coefficients,
 envelopes, density and brightness profiles are preserved in a fixed simulation
 space; resizing changes only its projection. The host supplies real capture and
 playback, and keeps permission, network, transcription and audio cleanup outside
-the component. The canvas pauses offscreen, when inactive or hidden, and renders
-a still logo for reduced motion. Both components are registered in Design Lab;
+the component. The canvas pauses when offscreen, inactive or hidden. Both components are registered in Design Lab;
 its presentation specimens do not capture or simulate speech.
 
 The panel uses the semantic on-light/on-dark endpoints: 80% dark background,
@@ -347,7 +345,7 @@ fade and marquee labels; multiline clamps and rich composition retain their layo
 Let text slots size naturally in the block direction instead of forcing a text-height
 box or adding outer pixel padding to compensate for clipped glyphs.
 Overflowing labels also open a wrapping, selectable tooltip on hover or keyboard
-focus, including when motion is reduced. The tooltip uses the owning
+focus. The tooltip uses the owning
 `data-overflow-trigger` control and groups its clipped text slots into one popup.
 Standard button, menu, navigation, card, selection, and disclosure text slots
 already use this primitive; consumers should not wrap those slots a second time.
@@ -372,13 +370,12 @@ already own the hover/focus trigger. Put
 selection may use `marqueeActive` on the label or `data-overflow-active="true"`
 on its owning trigger, without adding another tab stop. `ListboxOption` forwards
 its virtual active state through this contract. Selected
-tabs do not animate automatically. Motion respects `prefers-reduced-motion`;
-reduced-motion users keep the static fade. Text and movement follow RTL direction.
+tabs do not animate automatically. Text and movement follow RTL direction.
 
 Use `overflowStyle="ellipsis"` when a single-line slot requires a visible ellipsis
 instead of a resting fade. It works with static `behavior="fade"` labels and with
 `behavior="marquee"`, which reveals the full text on interaction and returns to
-the ellipsis afterward. Reduced motion keeps the ellipsis. Multiline clamps retain
+the ellipsis afterward. Multiline clamps retain
 their existing behavior. Set `marqueeTrigger="interaction"` to ignore virtual
 active state on both the label and its owner; the default
 `"interaction-or-active"` preserves existing listbox behavior. This also prevents
@@ -457,8 +454,7 @@ instead of moving on two axes at once.
 A running transition retains one outgoing snapshot and adopts the latest
 incoming value, retargeting from the actual displayed positions and width.
 There is no animation queue. Returning to the outgoing value reverses the roll.
-`prefers-reduced-motion` disables replacement and cancels an in-flight roll when
-the preference changes. Native animation completion owns cleanup, including
+Native animation completion owns cleanup, including
 interruption and unmount; there is no timer duplicating the token duration.
 Hosts without Web Animations render the current text immediately.
 
@@ -489,8 +485,7 @@ symmetrical padding around its centered content. Hover grows the capsule at its
 inline end, then fades in the action after expansion finishes. The icon, label
 slot, and non-interactive suffix retain their positions and widths; following
 tabs make room for the growing capsule. Keyboard focus expands and reveals the
-action immediately; touch keeps it visible. Reduced motion makes both steps
-immediate. Constrain the item's content width rather than a product wrapper's
+action immediately; touch keeps it visible. Constrain the item's content width rather than a product wrapper's
 outer width so the action can grow beyond a capped label. Tabs without an end
 action keep their ordinary centered layout. Label overflow and rolling-text
 replacement remain inside the label slot, independent of action visibility.
@@ -555,7 +550,7 @@ except for error tone. Use `showIcon={false}` for text-only notices.
 
 `Disclosure` is the shared expandable-content primitive. It owns controlled or
 uncontrolled open state, trigger/region accessibility wiring, focus exclusion
-while collapsed, reduced-motion behavior, and independent header actions.
+while collapsed, and independent header actions.
 Product copy and the revealed content remain consumer-owned.
 Use `headerClassName` to style the default header surface while retaining its
 trigger, actions, and focus behavior. `triggerClassName` and `contentInnerClassName`
@@ -621,7 +616,7 @@ shifts toward the leading edge as the icon fades in on pointer hover. Only the
 content transform and icon opacity change: hovering a row-end capsule cannot
 change its width or trigger wrapping. Keyboard focus reveals the action and moves
 the content immediately; touch keeps the actions visible.
-Reduced motion disables both transitions. Capsules without an action do not
+Capsules without an action do not
 reserve empty space.
 Normal constrained-width `OverflowText` behavior remains available.
 `TabGroupItem.endAction` uses a reserved slot as described above; removable
@@ -826,7 +821,7 @@ corridor behavior.
 Custom composed menus reuse `useDismissibleLayer` and the public `usePresence`
 hook. Keep the positioned/measured layer separate from its animated surface,
 retain geometry until presence unmounts it, and make exiting content inert.
-Presence cancels a pending exit when reopened and honors reduced motion.
+Presence cancels a pending exit when reopened.
 The host should opt a presence-owned surface out of its fallback animations;
 outside-pointer dismissal leaves the clicked control's focus alone, while
 Escape and menu actions restore the trigger before handing off to another UI.

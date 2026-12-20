@@ -1,6 +1,7 @@
 //! Crash diagnostics and local support bundle export.
 
 use chrono::{Local, Utc};
+use openbitfun_services_core::exclusive_file_lease::{ExclusiveFileLease, ExclusiveFileLeaseError};
 use serde::{Deserialize, Serialize};
 use std::backtrace::Backtrace;
 use std::fs::{self, File};
@@ -17,8 +18,9 @@ const MAX_BUNDLED_LOG_SESSIONS: usize = 5;
 static CURRENT_RUN_CONTEXT: OnceLock<RunContext> = OnceLock::new();
 static PREVIOUS_UNEXPECTED_EXIT: OnceLock<Option<UnexpectedExitInfo>> = OnceLock::new();
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct RunContext {
+    _lease: Option<ExclusiveFileLease>,
     logs_root: PathBuf,
     session_log_dir: PathBuf,
     run_state_path: PathBuf,
@@ -94,16 +96,40 @@ struct DiagnosticMetadata {
     platform_crash_report_hints: Vec<String>,
 }
 
+fn claim_run_state(root: &Path) -> Result<(PathBuf, ExclusiveFileLease), ExclusiveFileLeaseError> {
+    let mut path = root.join(RUN_STATE_FILE);
+    let mut slot = 1;
+    loop {
+        match ExclusiveFileLease::try_acquire(&path.with_extension("lock")) {
+            Ok(lease) => return Ok((path, lease)),
+            Err(ExclusiveFileLeaseError::InUse) => {
+                slot += 1;
+                path = root.join(format!("run-state-{slot}.json"));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub fn initialize_run_state(session_log_dir: PathBuf, startup_trace_id: &str) {
     let logs_root = session_log_dir
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| session_log_dir.clone());
-    let run_state_path = logs_root.join(RUN_STATE_FILE);
+    // A development host can share the installed app's log root. Only
+    // inspect or mark a run after claiming its slot for this process.
+    let (run_state_path, lease) = match claim_run_state(&logs_root) {
+        Ok((path, lease)) => (path, Some(lease)),
+        Err(error) => {
+            log::warn!("Cannot claim desktop run state: {error}");
+            (session_log_dir.join(RUN_STATE_FILE), None)
+        }
+    };
     let previous = detect_previous_unexpected_exit(&run_state_path);
     let _ = PREVIOUS_UNEXPECTED_EXIT.set(previous);
 
     let context = RunContext {
+        _lease: lease,
         logs_root,
         session_log_dir: session_log_dir.clone(),
         run_state_path,
@@ -213,7 +239,6 @@ pub fn write_panic_report(
 pub fn export_diagnostics_bundle() -> Result<DiagnosticsBundleInfo, String> {
     let context = CURRENT_RUN_CONTEXT
         .get()
-        .cloned()
         .ok_or_else(|| "Crash diagnostics are not initialized".to_string())?;
 
     let diagnostics_dir = context.logs_root.join("diagnostics");
@@ -489,8 +514,15 @@ mod tests {
         let run_state_path = temp_dir.join(RUN_STATE_FILE);
         write_json_file(&run_state_path, &run_state).expect("test run state should be written");
 
-        let info = detect_previous_unexpected_exit(&run_state_path)
+        let (primary, lease) = claim_run_state(&temp_dir).unwrap();
+        let (other, other_lease) = claim_run_state(&temp_dir).unwrap();
+        assert_eq!(primary, run_state_path);
+        assert!(detect_previous_unexpected_exit(&other).is_none());
+        drop(lease);
+        let (restarted, next_lease) = claim_run_state(&temp_dir).unwrap();
+        let info = detect_previous_unexpected_exit(&restarted)
             .expect("unclean run state should be detected");
+        drop((other_lease, next_lease));
         assert!(info.detected);
         assert_eq!(
             info.session_log_dir.as_deref(),

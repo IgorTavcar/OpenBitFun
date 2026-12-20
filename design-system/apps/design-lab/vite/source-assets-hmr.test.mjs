@@ -84,5 +84,6 @@ test("Design Lab registers shared UI source watching only for development", asyn
   assert.equal(watcher.apply, "serve");
   const watched = [];
   watcher.configureServer({ watcher: { add: directory => watched.push(directory) } });
-  assert.deepEqual(watched.map(directory => path.resolve(directory)), [path.resolve(uiSourceDirectory)]);
+  const nativeSource = fileURLToPath(new URL("../../../packages/nsh-ui/src", import.meta.url));
+  assert.deepEqual(watched.map(directory => path.resolve(directory)), [path.resolve(nativeSource)]);
 });

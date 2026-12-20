@@ -77,10 +77,29 @@ impl MiniAppManager {
         appearance_mode: &str,
         workspace_root: Option<&Path>,
     ) -> OpenBitFunResult<String> {
-        let app_data_dir = self.path_manager.miniapp_dir(app_id);
-        let request = MiniAppCompileRequest::from_paths(
+        let app_data_dir = self.path_manager.miniapp_data_dir(app_id);
+        self.compile_source_for_app_data_dir(
             app_id,
             &app_data_dir,
+            source,
+            permissions,
+            appearance_mode,
+            workspace_root,
+        )
+    }
+
+    pub fn compile_source_for_app_data_dir(
+        &self,
+        app_id: &str,
+        app_data_dir: &Path,
+        source: &MiniAppSource,
+        permissions: &MiniAppPermissions,
+        appearance_mode: &str,
+        workspace_root: Option<&Path>,
+    ) -> OpenBitFunResult<String> {
+        let request = MiniAppCompileRequest::from_paths(
+            app_id,
+            app_data_dir,
             workspace_root,
             appearance_mode,
         );
@@ -95,9 +114,28 @@ impl MiniAppManager {
         theme: &str,
         workspace_root: Option<&Path>,
     ) -> OpenBitFunResult<String> {
-        let app_data_dir = self.path_manager.miniapp_dir(app_id);
+        let app_data_dir = self.path_manager.miniapp_data_dir(app_id);
+        self.compile_market_source_for_app_data_dir(
+            app_id,
+            &app_data_dir,
+            source,
+            permissions,
+            theme,
+            workspace_root,
+        )
+    }
+
+    pub fn compile_market_source_for_app_data_dir(
+        &self,
+        app_id: &str,
+        app_data_dir: &Path,
+        source: &MiniAppSource,
+        permissions: &MiniAppPermissions,
+        theme: &str,
+        workspace_root: Option<&Path>,
+    ) -> OpenBitFunResult<String> {
         let request =
-            MiniAppCompileRequest::from_paths(app_id, &app_data_dir, workspace_root, theme);
+            MiniAppCompileRequest::from_paths(app_id, app_data_dir, workspace_root, theme);
         compile_market_with_request(source, permissions, &request)
     }
 
@@ -295,12 +333,28 @@ impl MiniAppManager {
         permissions: &MiniAppPermissions,
         workspace_root: Option<&Path>,
     ) -> serde_json::Value {
-        let app_data_dir = self.path_manager.miniapp_dir(app_id);
+        let app_data_dir = self.path_manager.miniapp_data_dir(app_id);
+        self.resolve_policy_for_app_with_data_dir(
+            app_id,
+            &app_data_dir,
+            permissions,
+            workspace_root,
+        )
+        .await
+    }
+
+    pub async fn resolve_policy_for_app_with_data_dir(
+        &self,
+        app_id: &str,
+        app_data_dir: &Path,
+        permissions: &MiniAppPermissions,
+        workspace_root: Option<&Path>,
+    ) -> serde_json::Value {
         let gp = self.granted_paths.read().await;
         let granted = gp.get(app_id).map(Vec::as_slice).unwrap_or(&[]);
         let request = MiniAppPermissionPolicyRequest::from_paths(
             app_id,
-            &app_data_dir,
+            app_data_dir,
             workspace_root,
             granted,
         );

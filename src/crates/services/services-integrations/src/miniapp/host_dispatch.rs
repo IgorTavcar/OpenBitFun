@@ -547,13 +547,12 @@ async fn dispatch_net(
             .host_str()
             .ok_or_else(|| MiniAppHostDispatchError::parse("URL has no host"))?;
         let pinned_address = resolve_public_address(&current_url).await?;
-        let client = crate::reqwest_client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .resolve(host, pinned_address)
-            .build()
-            .map_err(|error| {
-                MiniAppHostDispatchError::service(format!("net.fetch client: {error}"))
-            })?;
+        let client = crate::build_reqwest_client(|builder| {
+            builder
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve(host, pinned_address)
+        })
+        .map_err(|error| MiniAppHostDispatchError::service(format!("net.fetch client: {error}")))?;
         let mut request = client.request(method.clone(), current_url.clone());
         let crossed_origin = host != original_host;
         for (name, value) in &request_headers {

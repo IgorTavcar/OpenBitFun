@@ -21,10 +21,11 @@ use base64::Engine;
 use chrono::Utc;
 use openbitfun_product_domains::miniapp::market::{
     compute_review_bundle_hash, validate_market_category, validate_market_slug, CursorPage,
-    MarketLicense, MarketListingDetail, MarketListingSummary, MarketRelease, MarketSort,
-    MarketSubmission, MarketSubmissionDraftRequest, MarketSubmissionStatus, MarketUserSummary,
-    ReviewDecision, ReviewDecisionRequest, MARKET_CATEGORIES, MARKET_DEFAULT_PAGE_SIZE,
-    MARKET_MAX_PAGE_SIZE, MARKET_MAX_SCREENSHOTS, MARKET_PACKAGE_CONTENT_TYPE,
+    MarketLicense, MarketListingDetail, MarketListingLookupRequest, MarketListingSummary,
+    MarketRelease, MarketSort, MarketSubmission, MarketSubmissionDraftRequest,
+    MarketSubmissionStatus, MarketUserSummary, ReviewDecision, ReviewDecisionRequest,
+    MARKET_CATEGORIES, MARKET_DEFAULT_PAGE_SIZE, MARKET_MAX_PAGE_SIZE, MARKET_MAX_SCREENSHOTS,
+    MARKET_PACKAGE_CONTENT_TYPE,
 };
 use openbitfun_product_domains::miniapp::types::{
     MiniAppI18n, MiniAppPermissions, NodePermissions,
@@ -37,12 +38,70 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
+const MAX_JSON_BODY: usize = 256 * 1024;
+const MAX_UPLOAD_BODY: usize = 21 * 1024 * 1024;
+pub(crate) const DEFAULT_VALIDATION_CONCURRENCY: usize = 4;
+
 #[derive(Clone)]
 pub(crate) struct MarketState {
     pub config: MarketConfig,
     pub db: Database,
-    pub artifacts: ArtifactStore,
+    pub artifacts: Option<ArtifactStore>,
     pub auth: AuthService,
+    pub validation_slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl MarketState {
+    fn artifacts(&self) -> MarketResult<&ArtifactStore> {
+        self.artifacts.as_ref().ok_or_else(|| {
+            MarketError::service_unavailable(
+                "artifacts_unavailable",
+                "Artifact storage is disabled for this service profile.",
+            )
+        })
+    }
+}
+
+async fn validate_market_package_offloaded(
+    state: &MarketState,
+    bytes: Bytes,
+) -> MarketResult<crate::package::ValidatedMarketPackage> {
+    let _permit = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Arc::clone(&state.validation_slots).acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        MarketError::service_unavailable(
+            "validation_busy",
+            "Package validation is busy. Please try again shortly.",
+        )
+    })?
+    .map_err(MarketError::internal)?;
+    tokio::task::spawn_blocking(move || validate_market_package(&bytes))
+        .await
+        .map_err(MarketError::internal)?
+}
+
+async fn validate_screenshot_offloaded(
+    state: &MarketState,
+    bytes: Bytes,
+) -> MarketResult<crate::package::ValidatedScreenshot> {
+    let _permit = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Arc::clone(&state.validation_slots).acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        MarketError::service_unavailable(
+            "validation_busy",
+            "Image validation is busy. Please try again shortly.",
+        )
+    })?
+    .map_err(MarketError::internal)?;
+    tokio::task::spawn_blocking(move || validate_screenshot(&bytes))
+        .await
+        .map_err(MarketError::internal)?
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,14 +224,43 @@ struct AdminSubmissionDetail {
     screenshot_hashes: Vec<String>,
 }
 
-pub(crate) fn api_router(state: Arc<MarketState>) -> Router {
-    let submission_policy_state = state.clone();
+fn auth_issuance_routes() -> Router<Arc<MarketState>> {
+    Router::new()
+        .route("/auth/github/start", get(start_github_oauth))
+        .route("/auth/github/callback", get(github_oauth_callback))
+        .route("/auth/desktop/start", post(start_desktop_auth))
+        .route("/auth/login/start", post(start_web_login))
+        .route("/auth/login/github", post(login_github))
+        .route("/auth/email/send", post(send_email_code))
+        .route("/auth/email/verify", post(verify_email_code))
+        .route("/auth/email/complete", get(complete_email_browser))
+        .route("/auth/desktop/poll", post(poll_desktop_auth))
+        .route("/auth/refresh", post(refresh_tokens))
+        .layer(DefaultBodyLimit::max(crate::auth_admission::MAX_AUTH_BODY))
+}
+
+fn market_upload_routes() -> Router<Arc<MarketState>> {
+    Router::new()
+        .route(
+            "/submissions/{submission_id}/package",
+            put(upload_submission_package),
+        )
+        .route(
+            "/submissions/{submission_id}/screenshots/{position}",
+            put(upload_submission_screenshot).delete(delete_submission_screenshot),
+        )
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY))
+}
+
+fn market_core_routes() -> Router<Arc<MarketState>> {
     Router::new()
         .route("/health", get(health))
         .route("/config", get(config))
         .route("/categories", get(categories))
         .route("/listings", get(list_listings))
+        .route("/listings/lookup/summaries", post(lookup_listing_summaries))
         .route("/listings/{slug}", get(get_listing))
+        .route("/listings/by-id/{listing_id}", get(get_listing_by_id))
         .route(
             "/listings/{slug}/releases/{release_number}/download",
             get(download_release),
@@ -186,16 +274,6 @@ pub(crate) fn api_router(state: Arc<MarketState>) -> Router {
             put(put_favorite).delete(delete_favorite),
         )
         .route("/screenshots/{sha256}", get(get_screenshot))
-        .route("/auth/github/start", get(start_github_oauth))
-        .route("/auth/github/callback", get(github_oauth_callback))
-        .route("/auth/desktop/start", post(start_desktop_auth))
-        .route("/auth/login/start", post(start_web_login))
-        .route("/auth/login/github", post(login_github))
-        .route("/auth/email/send", post(send_email_code))
-        .route("/auth/email/verify", post(verify_email_code))
-        .route("/auth/email/complete", get(complete_email_browser))
-        .route("/auth/desktop/poll", post(poll_desktop_auth))
-        .route("/auth/refresh", post(refresh_tokens))
         .route("/auth/logout", post(logout))
         .route("/me", get(me).post(verify_write_identity))
         .route(
@@ -205,14 +283,6 @@ pub(crate) fn api_router(state: Arc<MarketState>) -> Router {
         .route(
             "/submissions/{submission_id}",
             get(get_my_submission).delete(withdraw_submission),
-        )
-        .route(
-            "/submissions/{submission_id}/package",
-            put(upload_submission_package),
-        )
-        .route(
-            "/submissions/{submission_id}/screenshots/{position}",
-            put(upload_submission_screenshot).delete(delete_submission_screenshot),
         )
         .route(
             "/submissions/{submission_id}/submit",
@@ -232,16 +302,71 @@ pub(crate) fn api_router(state: Arc<MarketState>) -> Router {
             "/admin/listings/{listing_id}/unpublish",
             post(unpublish_listing),
         )
+        .layer(DefaultBodyLimit::max(MAX_JSON_BODY))
+}
+
+pub(crate) fn auth_api_router(
+    state: Arc<MarketState>,
+    limiter: Arc<crate::auth_admission::AuthorizationLimiter>,
+) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/config", get(config))
+        .route("/auth/logout", post(logout))
+        .route("/me", get(me).post(verify_write_identity))
+        .merge(auth_issuance_routes())
+        // Unmatched API paths must return the versioned JSON error envelope.
+        .route("/{*rest}", any(api_not_found))
+        .layer(DefaultBodyLimit::max(crate::auth_admission::MAX_AUTH_BODY))
+        .layer(axum::middleware::from_fn_with_state(
+            limiter,
+            crate::auth_admission::admit_with_limiter,
+        ))
+        .with_state(state)
+}
+
+pub(crate) fn market_api_router(
+    state: Arc<MarketState>,
+    limiter: Arc<crate::auth_admission::AuthorizationLimiter>,
+) -> Router {
+    let submission_policy_state = state.clone();
+    Router::new()
+        .merge(market_core_routes())
+        .merge(market_upload_routes())
         // Unmatched API paths must return the versioned JSON error envelope.
         // A nested fallback would lose to the outer SPA catch-all, so this has
         // to be an explicit wildcard route that outranks `/miniapp/{*rest}`.
         .route("/{*rest}", any(api_not_found))
-        .layer(DefaultBodyLimit::max(21 * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(
             submission_policy_state,
             enforce_submission_write_policy,
         ))
-        .layer(axum::middleware::from_fn(crate::auth_admission::admit))
+        .layer(axum::middleware::from_fn_with_state(
+            limiter,
+            crate::auth_admission::admit_with_limiter,
+        ))
+        .with_state(state)
+}
+
+pub(crate) fn api_router(state: Arc<MarketState>) -> Router {
+    let submission_policy_state = state.clone();
+    let limiter = crate::auth_admission::AuthorizationLimiter::new();
+    Router::new()
+        .merge(market_core_routes())
+        .merge(market_upload_routes())
+        .merge(auth_issuance_routes())
+        // Unmatched API paths must return the versioned JSON error envelope.
+        // A nested fallback would lose to the outer SPA catch-all, so this has
+        // to be an explicit wildcard route that outranks `/miniapp/{*rest}`.
+        .route("/{*rest}", any(api_not_found))
+        .layer(axum::middleware::from_fn_with_state(
+            submission_policy_state,
+            enforce_submission_write_policy,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            limiter,
+            crate::auth_admission::admit_with_limiter,
+        ))
         .with_state(state)
 }
 
@@ -291,6 +416,7 @@ async fn health(State(state): State<Arc<MarketState>>) -> impl IntoResponse {
         },
         Json(serde_json::json!({
             "status": if database_ready { "ok" } else { "degraded" },
+            "profile": state.config.profile.as_str(),
             "database": database_ready,
             "githubAuthConfigured": state.config.github_configured(),
             "emailAuthConfigured": state.auth.mailer.is_some(),
@@ -317,8 +443,44 @@ async fn list_listings(
     headers: HeaderMap,
     Query(query): Query<ListingQuery>,
 ) -> MarketResult<Json<CursorPage<MarketListingSummary>>> {
-    let auth = state.auth.optional_auth(&headers).await?;
-    ensure_public_browse(&state, auth.as_ref())?;
+    Ok(Json(list_listing_page(&state, &headers, query, &[]).await?))
+}
+
+async fn lookup_listing_summaries(
+    State(state): State<Arc<MarketState>>,
+    headers: HeaderMap,
+    Json(request): Json<MarketListingLookupRequest>,
+) -> MarketResult<Json<CursorPage<MarketListingSummary>>> {
+    let ids = request.listing_ids;
+    if ids.is_empty()
+        || ids.len() > MARKET_MAX_PAGE_SIZE as usize
+        || ids.iter().any(|id| id.trim().is_empty() || id.len() > 128)
+    {
+        return Err(MarketError::bad_request(
+            "invalid_listing_ids",
+            "Provide up to 50 non-empty marketplace listing IDs.",
+        ));
+    }
+    let query = ListingQuery {
+        q: None,
+        category: None,
+        sort: None,
+        cursor: None,
+        limit: Some(ids.len() as u32),
+    };
+    Ok(Json(
+        list_listing_page(&state, &headers, query, &ids).await?,
+    ))
+}
+
+async fn list_listing_page(
+    state: &MarketState,
+    headers: &HeaderMap,
+    query: ListingQuery,
+    listing_ids: &[String],
+) -> MarketResult<CursorPage<MarketListingSummary>> {
+    let auth = state.auth.optional_auth(headers).await?;
+    ensure_public_browse(state, auth.as_ref())?;
     let user_id = auth
         .as_ref()
         .map(|auth| auth.user.internal_id)
@@ -354,6 +516,14 @@ async fn list_listings(
          JOIN users u ON u.id = l.owner_user_id
          WHERE l.is_published = 1 AND r.yanked_at IS NULL",
     );
+    if !listing_ids.is_empty() {
+        builder.push(" AND l.id IN (");
+        let mut ids = builder.separated(", ");
+        for id in listing_ids {
+            ids.push_bind(id);
+        }
+        ids.push_unseparated(")");
+    }
     if let Some(category) = query.category.filter(|value| !value.is_empty()) {
         if !validate_market_category(&category) {
             return Err(MarketError::bad_request(
@@ -393,12 +563,12 @@ async fn list_listings(
     let has_more = rows.len() > limit as usize;
     let mut items = Vec::with_capacity(rows.len().min(limit as usize));
     for row in rows.into_iter().take(limit as usize) {
-        items.push(summary_from_row(&state, row).await?);
+        items.push(summary_from_row(state, row).await?);
     }
-    Ok(Json(CursorPage {
+    Ok(CursorPage {
         items,
         next_cursor: has_more.then(|| encode_cursor(offset + limit as u64)),
-    }))
+    })
 }
 
 async fn get_listing(
@@ -406,13 +576,34 @@ async fn get_listing(
     headers: HeaderMap,
     Path(slug): Path<String>,
 ) -> MarketResult<Json<MarketListingDetail>> {
-    let auth = state.auth.optional_auth(&headers).await?;
-    ensure_public_browse(&state, auth.as_ref())?;
+    get_public_listing(&state, &headers, ListingKey::Slug(&slug)).await
+}
+
+async fn get_listing_by_id(
+    State(state): State<Arc<MarketState>>,
+    headers: HeaderMap,
+    Path(listing_id): Path<String>,
+) -> MarketResult<Json<MarketListingDetail>> {
+    get_public_listing(&state, &headers, ListingKey::Id(&listing_id)).await
+}
+
+enum ListingKey<'a> {
+    Slug(&'a str),
+    Id(&'a str),
+}
+
+async fn get_public_listing(
+    state: &MarketState,
+    headers: &HeaderMap,
+    key: ListingKey<'_>,
+) -> MarketResult<Json<MarketListingDetail>> {
+    let auth = state.auth.optional_auth(headers).await?;
+    ensure_public_browse(state, auth.as_ref())?;
     let user_id = auth
         .as_ref()
         .map(|auth| auth.user.internal_id)
         .unwrap_or(-1);
-    Ok(Json(listing_detail_by_slug(&state, &slug, user_id).await?))
+    Ok(Json(listing_detail(state, key, user_id).await?))
 }
 
 async fn download_release(
@@ -437,7 +628,7 @@ async fn download_release(
     .ok_or_else(|| MarketError::not_found("The requested MiniApp release is unavailable."))?;
     let listing_id: String = row.get("listing_id");
     let package_sha256: String = row.get("package_sha256");
-    let bytes = state.artifacts.read_package(&package_sha256).await?;
+    let bytes = state.artifacts()?.read_package(&package_sha256).await?;
     record_download(&state, &headers, &listing_id).await?;
 
     let mut response = Response::new(Body::from(bytes));
@@ -493,11 +684,11 @@ async fn get_screenshot(
     let bytes = match variant {
         Some(variant) => {
             state
-                .artifacts
+                .artifacts()?
                 .read_screenshot_variant(&sha256, variant)
                 .await?
         }
-        None => state.artifacts.read_screenshot(&sha256).await?,
+        None => state.artifacts()?.read_screenshot(&sha256).await?,
     };
     let content_length = bytes.len();
     let etag = match variant {
@@ -674,7 +865,7 @@ async fn logout(
 ) -> MarketResult<Response> {
     let auth = state.auth.require_auth(&headers).await?;
     state.auth.require_csrf(&headers, &auth)?;
-    state.auth.logout(&auth).await?;
+    state.auth.logout(&auth, &headers).await?;
     let mut response = StatusCode::NO_CONTENT.into_response();
     state.auth.append_clear_cookies(response.headers_mut())?;
     Ok(response)
@@ -753,8 +944,11 @@ async fn upload_submission_package(
             "Only draft submissions may be edited.",
         ));
     }
-    let package = validate_market_package(&body)?;
-    state.artifacts.put_package(&package.sha256, &body).await?;
+    let package = validate_market_package_offloaded(&state, body.clone()).await?;
+    state
+        .artifacts()?
+        .put_package(&package.sha256, &body)
+        .await?;
     let row = sqlx::query("SELECT metadata_json FROM submissions WHERE id = ?")
         .bind(&submission_id)
         .fetch_one(state.db.pool())
@@ -802,9 +996,9 @@ async fn upload_submission_screenshot(
             "Only draft submissions may be edited.",
         ));
     }
-    let screenshot = validate_screenshot(&body)?;
+    let screenshot = validate_screenshot_offloaded(&state, body).await?;
     state
-        .artifacts
+        .artifacts()?
         .put_screenshot(&screenshot.sha256, &screenshot.bytes)
         .await?;
     sqlx::query(
@@ -987,8 +1181,10 @@ async fn get_admin_submission(
         submitted_at,
     } = admin_submission_by_id(&state, &submission_id).await?;
     let source_files = if let Some(hash) = submission.package_sha256.as_deref() {
-        let package = state.artifacts.read_package(hash).await?;
-        validate_market_package(&package)?.source_files
+        let package = state.artifacts()?.read_package(hash).await?;
+        validate_market_package_offloaded(&state, Bytes::from(package))
+            .await?
+            .source_files
     } else {
         BTreeMap::new()
     };
@@ -1003,8 +1199,10 @@ async fn get_admin_submission(
         .await
         .map_err(MarketError::internal)?;
         if let Some(hash) = previous_hash {
-            let package = state.artifacts.read_package(&hash).await?;
-            validate_market_package(&package)?.source_files
+            let package = state.artifacts()?.read_package(&hash).await?;
+            validate_market_package_offloaded(&state, Bytes::from(package))
+                .await?
+                .source_files
         } else {
             BTreeMap::new()
         }
@@ -1354,11 +1552,15 @@ async fn summary_from_row(
     })
 }
 
-async fn listing_detail_by_slug(
+async fn listing_detail(
     state: &MarketState,
-    slug: &str,
+    key: ListingKey<'_>,
     user_id: i64,
 ) -> MarketResult<MarketListingDetail> {
+    let (slug, listing_id) = match key {
+        ListingKey::Slug(slug) => (Some(slug), None),
+        ListingKey::Id(listing_id) => (None, Some(listing_id)),
+    };
     let row = sqlx::query(
         "SELECT l.id AS listing_id, l.slug, r.id AS release_id, r.release_number,
                 r.metadata_json, r.package_sha256, r.package_size,
@@ -1373,11 +1575,12 @@ async fn listing_detail_by_slug(
          FROM listings l
          JOIN releases r ON r.id = l.latest_release_id
          JOIN users u ON u.id = l.owner_user_id
-         WHERE l.slug = ? AND l.is_published = 1 AND r.yanked_at IS NULL",
+         WHERE (l.slug = ? OR l.id = ?) AND l.is_published = 1 AND r.yanked_at IS NULL",
     )
     .bind(user_id)
     .bind(user_id)
     .bind(slug)
+    .bind(listing_id)
     .fetch_optional(state.db.pool())
     .await
     .map_err(MarketError::internal)?
@@ -2346,8 +2549,10 @@ mod tests {
     async fn approval_browse_search_and_yank_form_one_atomic_market_flow() {
         let temporary = tempfile::tempdir().unwrap();
         let config = MarketConfig {
+            profile: crate::config::ServiceProfile::All,
             bind: "127.0.0.1:0".parse().unwrap(),
             public_base_url: "https://market.openbitfun.com/miniapp".to_string(),
+            auth_api_url: None,
             database_path: temporary.path().join("market.sqlite"),
             artifact_dir: temporary.path().join("artifacts"),
             web_dir: temporary.path().join("web"),
@@ -2368,8 +2573,9 @@ mod tests {
         let state = Arc::new(MarketState {
             config,
             db: db.clone(),
-            artifacts,
+            artifacts: Some(artifacts),
             auth,
+            validation_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_VALIDATION_CONCURRENCY)),
         });
         let owner = db
             .upsert_github_user(
@@ -2488,9 +2694,57 @@ mod tests {
         assert_eq!(page.items[0].latest_release, 1);
         assert_eq!(page.items[0].screenshot_urls.len(), 1);
 
-        let detail = listing_detail_by_slug(state.as_ref(), "regex-workshop", -1)
+        let detail = listing_detail(state.as_ref(), ListingKey::Slug("regex-workshop"), -1)
             .await
             .unwrap();
+        use tower::ServiceExt;
+        let listing_response = || async {
+            api_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/listings/by-id/{}", detail.summary.listing_id))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        };
+        let response = listing_response().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let by_id: MarketListingDetail = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(by_id, detail);
+        let summaries = || async {
+            let response = api_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/listings/lookup/summaries")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&MarketListingLookupRequest {
+                                listing_ids: vec![
+                                    detail.summary.listing_id.clone(),
+                                    "missing-listing".to_owned(),
+                                ],
+                            })
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<CursorPage<MarketListingSummary>>(&bytes).unwrap()
+        };
+        let selected = summaries().await;
+        assert_eq!(selected.items, vec![detail.summary.clone()]);
+        assert_eq!(selected.next_cursor, None);
         assert_eq!(detail.releases.len(), 1);
         assert_eq!(
             detail.releases[0].review_bundle_hash,
@@ -2519,13 +2773,8 @@ mod tests {
             .unwrap(),
             StatusCode::NO_CONTENT
         );
-        assert_eq!(
-            listing_detail_by_slug(state.as_ref(), "regex-workshop", -1)
-                .await
-                .unwrap_err()
-                .status,
-            StatusCode::NOT_FOUND
-        );
+        assert_eq!(listing_response().await.status(), StatusCode::NOT_FOUND);
+        assert!(summaries().await.items.is_empty());
         let audit_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM audit_log WHERE target_kind IN ('submission', 'release')",
         )
@@ -2539,8 +2788,10 @@ mod tests {
     async fn administrator_can_publish_update_without_reassigning_listing_owner() {
         let temporary = tempfile::tempdir().unwrap();
         let config = MarketConfig {
+            profile: crate::config::ServiceProfile::All,
             bind: "127.0.0.1:0".parse().unwrap(),
             public_base_url: "https://market.openbitfun.com/miniapp".to_string(),
+            auth_api_url: None,
             database_path: temporary.path().join("market.sqlite"),
             artifact_dir: temporary.path().join("artifacts"),
             web_dir: temporary.path().join("web"),
@@ -2561,8 +2812,9 @@ mod tests {
         let state = Arc::new(MarketState {
             config,
             db: db.clone(),
-            artifacts,
+            artifacts: Some(artifacts),
             auth,
+            validation_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_VALIDATION_CONCURRENCY)),
         });
         let original_owner = db
             .upsert_github_user(1001, "original-owner", "https://example.com/owner.png")
@@ -2628,9 +2880,10 @@ mod tests {
             .await
             .unwrap();
 
-        let initial_detail = listing_detail_by_slug(state.as_ref(), "owner-preserving-app", -1)
-            .await
-            .unwrap();
+        let initial_detail =
+            listing_detail(state.as_ref(), ListingKey::Slug("owner-preserving-app"), -1)
+                .await
+                .unwrap();
         let listing_id = initial_detail.summary.listing_id.clone();
         assert_eq!(initial_detail.summary.owner.login, "original-owner");
         assert_eq!(
@@ -2697,9 +2950,10 @@ mod tests {
             .await
             .unwrap();
 
-        let updated_detail = listing_detail_by_slug(state.as_ref(), "owner-preserving-app", -1)
-            .await
-            .unwrap();
+        let updated_detail =
+            listing_detail(state.as_ref(), ListingKey::Slug("owner-preserving-app"), -1)
+                .await
+                .unwrap();
         assert_eq!(updated_detail.summary.latest_release, 2);
         assert_eq!(updated_detail.summary.owner.login, "original-owner");
         assert_eq!(
@@ -2717,8 +2971,10 @@ mod tests {
         use std::io::{Cursor, Write};
         let temporary = tempfile::tempdir().unwrap();
         let config = MarketConfig {
+            profile: crate::config::ServiceProfile::All,
             bind: "127.0.0.1:0".parse().unwrap(),
             public_base_url: "https://market.openbitfun.com/miniapp".to_string(),
+            auth_api_url: None,
             database_path: temporary.path().join("market.sqlite"),
             artifact_dir: temporary.path().join("artifacts"),
             web_dir: temporary.path().join("web"),
@@ -2739,8 +2995,9 @@ mod tests {
         let state = Arc::new(MarketState {
             config,
             db: db.clone(),
-            artifacts,
+            artifacts: Some(artifacts),
             auth,
+            validation_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_VALIDATION_CONCURRENCY)),
         });
 
         let owner_id = sqlx::query("INSERT INTO users(github_id, login, avatar_url, created_at, updated_at) VALUES(NULL, 'user-legacy', '', 0, 0)")
@@ -2823,9 +3080,13 @@ mod tests {
         approve_submission(state.as_ref(), &admin, &id)
             .await
             .unwrap();
-        let detail = listing_detail_by_slug(state.as_ref(), "email-owner-app", owner_id)
-            .await
-            .unwrap();
+        let detail = listing_detail(
+            state.as_ref(),
+            ListingKey::Slug("email-owner-app"),
+            owner_id,
+        )
+        .await
+        .unwrap();
         assert_eq!(detail.summary.owner.login, "author@example.com");
         assert_eq!(detail.summary.owner.github_id, 0);
         use tower::ServiceExt;
@@ -2883,8 +3144,10 @@ mod tests {
 
         let temporary = tempfile::tempdir().unwrap();
         let config = MarketConfig {
+            profile: crate::config::ServiceProfile::All,
             bind: "127.0.0.1:0".parse().unwrap(),
             public_base_url: "https://market.openbitfun.com/miniapp".to_string(),
+            auth_api_url: None,
             database_path: temporary.path().join("market.sqlite"),
             artifact_dir: temporary.path().join("artifacts"),
             web_dir: temporary.path().join("web"),
@@ -2930,8 +3193,9 @@ mod tests {
         let state = Arc::new(MarketState {
             config,
             db,
-            artifacts,
+            artifacts: Some(artifacts),
             auth,
+            validation_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_VALIDATION_CONCURRENCY)),
         });
         let app = api_router(state.clone());
         let cookie =

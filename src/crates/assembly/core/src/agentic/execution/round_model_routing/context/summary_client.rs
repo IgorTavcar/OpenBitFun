@@ -43,7 +43,8 @@ pub(super) async fn configured_client(
             )
         })?;
     let catalog = load_models_dev_reasoning_catalog_without_refresh().await;
-    let projection = project_model_reasoning_catalog(model, catalog.catalog.as_deref());
+    let projection =
+        project_model_reasoning_catalog(model, catalog.catalog.as_deref(), &config.proxy).await;
     let shared = get_global_ai_client_factory()
         .await?
         .get_client_resolved(&model_id)

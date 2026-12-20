@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "model-catalog")]
 use log::debug;
 use openbitfun_ai_adapters::models_dev::{
-    project_reasoning_catalog_with_limit_and_auto_binding, ModelsDevCatalog,
+    can_discover_gateway_reasoning, project_reasoning_catalog_with_gateway, ModelsDevCatalog,
 };
+use openbitfun_core_types::ai::ProxyConfig;
 #[cfg(feature = "model-catalog")]
 use openbitfun_core_types::ReasoningCatalogProjectionRequest;
 #[cfg(feature = "model-catalog")]
@@ -360,14 +361,64 @@ pub(crate) async fn load_models_dev_reasoning_catalog_without_refresh(
     ModelsDevReasoningCatalogSnapshot { catalog: None }
 }
 
-pub(crate) fn project_model_reasoning_catalog(
+pub(crate) fn project_model_reasoning_catalog_without_gateway(
     model: &AIModelConfig,
     models_dev: Option<&ModelsDevCatalog>,
 ) -> ReasoningCatalogProjection {
     let trusted_binding = models_dev.and_then(|catalog| {
         trusted_models_dev_binding(&model.provider, &model.base_url, &model.model_name, catalog)
     });
-    project_reasoning_catalog_with_limit_and_auto_binding(
+    project_model_reasoning(model, models_dev, trusted_binding, None)
+}
+
+pub(crate) async fn project_model_reasoning_catalog(
+    model: &AIModelConfig,
+    models_dev: Option<&ModelsDevCatalog>,
+    proxy: &ProxyConfig,
+) -> ReasoningCatalogProjection {
+    let trusted_binding = models_dev.and_then(|catalog| {
+        trusted_models_dev_binding(&model.provider, &model.base_url, &model.model_name, catalog)
+    });
+    let gateway = if model.enabled
+        && model.validate_api_auth().is_ok()
+        && can_discover_gateway_reasoning(
+            &model.provider,
+            &model.base_url,
+            model.reasoning.as_ref(),
+            trusted_binding.is_some(),
+        ) {
+        let derived_url = openbitfun_config_contracts::conversion::resolve_request_url(
+            &model.base_url,
+            &model.provider,
+            &model.model_name,
+        );
+        let override_url = model
+            .request_url
+            .as_deref()
+            .filter(|url| !url.is_empty() && *url != derived_url);
+        openbitfun_ai_adapters::magpie::reasoning_catalog(
+            &model.base_url,
+            override_url,
+            &model.api_key,
+            proxy,
+        )
+        .await
+    } else {
+        None
+    };
+    let gateway_model = gateway
+        .as_deref()
+        .and_then(|models| models.iter().find(|entry| entry.id == model.model_name));
+    project_model_reasoning(model, models_dev, trusted_binding, gateway_model)
+}
+
+fn project_model_reasoning(
+    model: &AIModelConfig,
+    models_dev: Option<&ModelsDevCatalog>,
+    trusted_binding: Option<(String, String)>,
+    gateway_model: Option<&openbitfun_ai_adapters::types::magpie::MagpieModel>,
+) -> ReasoningCatalogProjection {
+    project_reasoning_catalog_with_gateway(
         &model.provider,
         &model.model_name,
         &model.base_url,
@@ -383,6 +434,7 @@ pub(crate) fn project_model_reasoning_catalog(
         trusted_binding
             .as_ref()
             .map(|(provider, model)| (provider.as_str(), model.as_str())),
+        gateway_model,
     )
 }
 
@@ -391,18 +443,38 @@ pub(crate) async fn project_reasoning_catalog_request(
     request: ReasoningCatalogProjectionRequest,
 ) -> ReasoningCatalogProjection {
     let models_dev = load_models_dev_reasoning_catalog().await;
-    project_model_reasoning_catalog(
-        &AIModelConfig {
-            provider: request.provider,
-            model_name: request.model_name,
-            base_url: request.base_url,
-            context_window: request.context_window,
-            max_tokens: request.max_tokens,
-            reasoning: Some(request.reasoning),
-            ..Default::default()
-        },
-        models_dev.catalog.as_deref(),
-    )
+    let mut model = AIModelConfig {
+        provider: request.provider,
+        model_name: request.model_name,
+        base_url: request.base_url,
+        context_window: request.context_window,
+        max_tokens: request.max_tokens,
+        reasoning: Some(request.reasoning),
+        ..Default::default()
+    };
+    if let Some(id) = request.model_id {
+        if let Ok(config) = crate::service::config::get_global_config_service().await {
+            if let Ok(ai) = config.get_effective_ai_config().await {
+                if let Some(saved) = ai.models.into_iter().find(|saved| {
+                    saved.id == id
+                        && saved.provider == model.provider
+                        && saved.base_url == model.base_url
+                        && saved.model_name == model.model_name
+                }) {
+                    model.api_key = saved.api_key;
+                    model.request_url = saved.request_url;
+                    model.enabled = saved.enabled;
+                    return project_model_reasoning_catalog(
+                        &model,
+                        models_dev.catalog.as_deref(),
+                        &ai.proxy,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+    project_model_reasoning_catalog_without_gateway(&model, models_dev.catalog.as_deref())
 }
 
 pub(crate) fn resolve_reasoning_preset<'a>(
@@ -473,10 +545,25 @@ pub(crate) fn normalize_reasoning_preset_for_model(
     }
 
     resolve_reasoning_preset(
-        &project_model_reasoning_catalog(model, models_dev),
+        &project_model_reasoning_catalog_without_gateway(model, models_dev),
         preset_id,
     )
     .map(|preset| preset.id.clone())
+    .or_else(|| {
+        // Session hydration has no live gateway declaration. Keep the saved
+        // selection so the inference host can validate it before use.
+        let has_trusted_binding = models_dev.is_some_and(|catalog| {
+            trusted_models_dev_binding(&model.provider, &model.base_url, &model.model_name, catalog)
+                .is_some()
+        });
+        can_discover_gateway_reasoning(
+            &model.provider,
+            &model.base_url,
+            configured,
+            has_trusted_binding,
+        )
+        .then(|| preset_id.to_owned())
+    })
 }
 
 pub(crate) fn resolve_default_reasoning_preset(
@@ -516,7 +603,7 @@ mod tests {
 
     use super::{
         apply_default_reasoning_preset, apply_selected_reasoning_preset,
-        normalize_reasoning_preset_for_model, project_model_reasoning_catalog,
+        normalize_reasoning_preset_for_model, project_model_reasoning_catalog_without_gateway,
         reasoning_preset_runtime_fingerprint, resolve_default_reasoning_preset,
         resolve_reasoning_preset, ModelsDevCatalog,
     };
@@ -610,7 +697,7 @@ mod tests {
 
     #[test]
     fn generated_preset_and_default_resolve_to_actions() {
-        let projection = project_model_reasoning_catalog(
+        let projection = project_model_reasoning_catalog_without_gateway(
             &model(Some(ReasoningConfig {
                 catalog: ReasoningCatalogBinding::Auto,
                 default_preset: Some("high".to_string()),
@@ -631,6 +718,7 @@ mod tests {
     #[test]
     fn projection_request_shape_projects_explicit_models_dev_presets() {
         let request = ReasoningCatalogProjectionRequest {
+            model_id: None,
             provider: "responses".to_string(),
             model_name: "gateway-alias".to_string(),
             base_url: "https://gateway.example.com/v1/responses".to_string(),
@@ -644,7 +732,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let projection = project_model_reasoning_catalog(
+        let projection = project_model_reasoning_catalog_without_gateway(
             &AIModelConfig {
                 provider: request.provider,
                 model_name: request.model_name,
@@ -686,7 +774,7 @@ mod tests {
                     vec!["off", "on", "high", "max"],
                 ),
             ] {
-                let projection = project_model_reasoning_catalog(
+                let projection = project_model_reasoning_catalog_without_gateway(
                     &AIModelConfig {
                         id: format!("openbitfun-{provider}-{model_name}"),
                         name: model_name.to_string(),
@@ -726,7 +814,7 @@ mod tests {
             ("openai", "https://open.bigmodel.cn/api/paas/v4"),
             ("anthropic", "https://open.bigmodel.cn/api/anthropic"),
         ] {
-            let projection = project_model_reasoning_catalog(
+            let projection = project_model_reasoning_catalog_without_gateway(
                 &AIModelConfig {
                     id: format!("zhipu-{provider}-glm-5.2"),
                     name: "GLM-5.2".to_string(),
@@ -763,7 +851,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let projection = project_model_reasoning_catalog(&fallback_model, None);
+        let projection = project_model_reasoning_catalog_without_gateway(&fallback_model, None);
         let high = resolve_reasoning_preset(&projection, "high").expect("fallback high");
 
         assert_eq!(high.source, ReasoningPresetSource::AdapterFallback);
@@ -775,7 +863,7 @@ mod tests {
 
     #[test]
     fn configured_override_and_disable_rules_match_the_projected_catalog() {
-        let overridden = project_model_reasoning_catalog(
+        let overridden = project_model_reasoning_catalog_without_gateway(
             &model(Some(ReasoningConfig {
                 catalog: ReasoningCatalogBinding::Auto,
                 default_preset: Some("high".to_string()),
@@ -794,7 +882,7 @@ mod tests {
             vec![ReasoningPresetAction::Toggle { enabled: false }]
         );
 
-        let disabled = project_model_reasoning_catalog(
+        let disabled = project_model_reasoning_catalog_without_gateway(
             &model(Some(ReasoningConfig {
                 catalog: ReasoningCatalogBinding::Auto,
                 default_preset: Some("high".to_string()),
@@ -812,7 +900,7 @@ mod tests {
 
     #[test]
     fn generated_default_and_session_presets_are_applied_to_runtime_clients() {
-        let projection = project_model_reasoning_catalog(
+        let projection = project_model_reasoning_catalog_without_gateway(
             &model(Some(ReasoningConfig {
                 catalog: ReasoningCatalogBinding::Auto,
                 default_preset: Some("high".to_string()),

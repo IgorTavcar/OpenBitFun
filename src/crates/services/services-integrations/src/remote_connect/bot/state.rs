@@ -189,7 +189,7 @@ pub struct BotChatState {
     /// A chat's in-memory controller identity. Clones for submitted turns
     /// share its connection and per-peer encoding offers.
     #[serde(skip)]
-    pub delegated_account: Option<AccountSession>,
+    pub delegated_account: Option<super::delegation::Delegation>,
     /// When Some, the bot operates on a remote device via HTTP RPC instead
     /// of the local desktop. Set by `/devices` → pick a device.
     /// Cleared by `/devices` → pick "local" or selecting an offline device.
@@ -220,7 +220,7 @@ pub struct RemoteBotTarget {
     pub device_id: String,
     pub device_name: String,
     pub session_id: String,
-    pub account: crate::remote_connect::account::AccountSession,
+    pub account: super::delegation::Delegation,
 }
 
 impl BotChatState {
@@ -305,7 +305,7 @@ impl BotChatState {
     /// The master key is kept in memory only; callers must never persist it.
     pub fn set_delegated_identity(&mut self, token: String, master_key: Vec<u8>) {
         self.delegated_account = match <[u8; MASTER_KEY_LEN]>::try_from(master_key) {
-            Ok(key) => Some(AccountSession::new(token, String::new(), key)),
+            Ok(key) => Some(AccountSession::new(token, String::new(), key).into()),
             Err(key) => {
                 log::warn!("Invalid delegated device key length: {}", key.len());
                 None
@@ -519,6 +519,25 @@ pub type BotInteractionHandler =
 
 pub type BotMessageSender =
     Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Mid-turn message emitted while an agent turn is still running.
+///
+/// Adapters treat completed plain-text segments differently from transient
+/// runtime notices (for example, WeChat caps live plain-text delivery at 8
+/// messages per user reply window and buffers subsequent segments until the
+/// user replies `0`/`1` or the turn completes, whereas transient notices are
+/// never buffered for end-of-turn replay).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotTurnMessage {
+    /// One complete plain-text paragraph/segment emitted before tools or the
+    /// next model round.
+    TextSegment(String),
+    /// Transient runtime status notice (still running, host offline/recovered).
+    SystemNotice(String),
+}
+
+pub type BotTurnMessageSender =
+    Arc<dyn Fn(BotTurnMessage) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 #[cfg(test)]
 mod tests {

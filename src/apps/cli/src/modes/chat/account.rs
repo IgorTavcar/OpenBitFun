@@ -47,18 +47,121 @@ impl ChatMode {
             chat_view.show_login_form();
             return;
         };
-        chat_view.show_account_panel(info, snapshot.devices);
+        chat_view.show_account_panel(info, snapshot.identity, snapshot.devices);
+    }
+
+    fn cancel_github_poller(
+        &mut self,
+        transaction_id: Option<String>,
+        rt_handle: &tokio::runtime::Handle,
+    ) {
+        let tx = transaction_id.or_else(|| {
+            self.github_poller
+                .as_ref()
+                .map(|poller| poller.transaction_id().to_string())
+        });
+        self.github_poller = None;
+        if let (Some(account), Some(tx_id)) = (self.account_runtime.as_ref(), tx) {
+            let account = Arc::clone(account);
+            rt_handle.spawn(async move {
+                account.cancel_github_auth(Some(tx_id)).await;
+            });
+        }
+    }
+
+    fn poll_github_login_events(
+        &mut self,
+        chat_view: &mut ChatView,
+        chat_state: &mut ChatState,
+        rt_handle: &tokio::runtime::Handle,
+    ) -> bool {
+        use crate::ui::github_login::GitHubPollEvent;
+        if !chat_view.login_form_visible() {
+            if self.github_poller.is_some() {
+                self.cancel_github_poller(None, rt_handle);
+            }
+            return false;
+        }
+        let Some(event) = self.github_poller.as_mut().and_then(|p| p.try_recv()) else {
+            return false;
+        };
+        match event {
+            GitHubPollEvent::Complete(login) => {
+                self.github_poller = None;
+                chat_state.add_system_message(crate::account::account_login_status_message(&login));
+                self.open_login_or_account_panel(chat_view, chat_state, rt_handle);
+            }
+            GitHubPollEvent::Expired(message) => {
+                self.github_poller = None;
+                chat_view.login_form_set_error(message);
+            }
+            GitHubPollEvent::TransientError(error) => {
+                tracing::debug!(
+                    "Background GitHub sign-in poll hit a transient error: {}",
+                    crate::account::bounded_account_error(&error)
+                );
+                return false;
+            }
+        }
+        true
     }
 
     fn handle_login_form_action(
-        &self,
+        &mut self,
         action: LoginFormAction,
         chat_view: &mut ChatView,
         chat_state: &mut ChatState,
         rt_handle: &tokio::runtime::Handle,
     ) -> Result<Option<ChatExitReason>> {
         match action {
-            LoginFormAction::Submit(transaction_id) => {
+            LoginFormAction::SendCode(email) => {
+                self.cancel_github_poller(None, rt_handle);
+                let result = tokio::task::block_in_place(|| {
+                    rt_handle.block_on(async {
+                        let account = self.account_runtime.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("Account management is unavailable for this TUI Host")
+                        })?;
+                        account.start_email_sign_in(email, None).await
+                    })
+                });
+                match result {
+                    Ok(challenge) => chat_view.login_form_set_challenge(challenge),
+                    Err(error) => chat_view.login_form_set_error(
+                        crate::account::email_sign_in_failure(&error.to_string()),
+                    ),
+                }
+            }
+            LoginFormAction::VerifyCode { challenge_id, code } => {
+                let result = tokio::task::block_in_place(|| {
+                    rt_handle.block_on(async {
+                        let account = self.account_runtime.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("Account management is unavailable for this TUI Host")
+                        })?;
+                        account.verify_email_sign_in(challenge_id, code).await
+                    })
+                });
+                match result {
+                    Ok(login) => {
+                        chat_state.add_system_message(
+                            crate::account::account_login_status_message(&login),
+                        );
+                        self.open_login_or_account_panel(chat_view, chat_state, rt_handle);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "Email sign-in failed: {}",
+                            crate::account::bounded_account_error(&error.to_string())
+                        );
+                        chat_view.login_form_set_error(crate::account::email_sign_in_failure(
+                            &error.to_string(),
+                        ));
+                    }
+                }
+            }
+            LoginFormAction::GitHub(transaction_id) => {
+                if transaction_id.is_none() {
+                    self.cancel_github_poller(None, rt_handle);
+                }
                 let result = tokio::task::block_in_place(|| {
                     rt_handle.block_on(async {
                         let account = self.account_runtime.as_ref().ok_or_else(|| {
@@ -70,18 +173,31 @@ impl ChatMode {
                 use openbitfun_core::service::remote_connect::account_runtime::AccountLoginProgress;
                 match result {
                     Ok(AccountLoginProgress::Authorization(authorization)) => {
-                        chat_view.login_form_set_authorization(authorization)
+                        let status = crate::ui::github_login::deliver_github_authorization_link(
+                            &authorization.authorization_url,
+                        );
+                        if let Some(account) = self.account_runtime.as_ref() {
+                            self.github_poller =
+                                Some(crate::ui::github_login::GitHubAutoPoller::start(
+                                    rt_handle,
+                                    Arc::clone(account),
+                                    &authorization,
+                                ));
+                        }
+                        chat_view.login_form_set_authorization_with_status(authorization, status);
                     }
                     Ok(AccountLoginProgress::Waiting) => chat_view.login_form_set_status(
-                        "Waiting for sign-in. Complete it in your browser, then press Enter.",
+                        "Still waiting for browser authorization… (O Open again, C Copy link)",
                     ),
                     Ok(AccountLoginProgress::Complete(login)) => {
+                        self.github_poller = None;
                         chat_state.add_system_message(
                             crate::account::account_login_status_message(&login),
                         );
                         self.open_login_or_account_panel(chat_view, chat_state, rt_handle);
                     }
                     Err(error) => {
+                        self.github_poller = None;
                         tracing::warn!(
                             "Login failed: {}",
                             crate::account::bounded_account_error(&error.to_string())
@@ -93,7 +209,30 @@ impl ChatMode {
                     }
                 }
             }
+            LoginFormAction::OpenBrowser(url) => {
+                match crate::ui::github_login::open_github_url_in_browser(&url) {
+                    Ok(()) => chat_view.login_form_set_status(
+                        "Opened GitHub sign-in in your browser. Waiting for authorization…",
+                    ),
+                    Err(error) => {
+                        let copied = crate::ui::github_login::copy_url_to_clipboard(&url);
+                        chat_view.login_form_set_error(format!(
+                            "{error}. {}",
+                            crate::ui::github_login::format_copy_status(copied)
+                        ));
+                    }
+                }
+            }
+            LoginFormAction::CopyLink(url) => {
+                let outcome = crate::ui::github_login::copy_url_to_clipboard(&url);
+                chat_view
+                    .login_form_set_status(&crate::ui::github_login::format_copy_status(outcome));
+            }
+            LoginFormAction::CancelGitHub(tx) => {
+                self.cancel_github_poller(tx, rt_handle);
+            }
             LoginFormAction::Logout => {
+                self.cancel_github_poller(None, rt_handle);
                 match tokio::task::block_in_place(|| {
                     rt_handle.block_on(async {
                         let account = self.account_runtime.as_ref().ok_or_else(|| {
@@ -122,6 +261,7 @@ impl ChatMode {
                 }
             }
             LoginFormAction::Cancel => {
+                self.cancel_github_poller(None, rt_handle);
                 chat_view.set_status(Some("Account panel closed".to_string()));
             }
             LoginFormAction::None => {}
@@ -177,6 +317,7 @@ impl ChatMode {
         chat_view.hide_provider_selector();
         chat_view.hide_model_config_form();
         chat_view.hide_login_form();
+        self.github_poller = None;
         chat_view.hide_theme_selector();
         chat_view.dismiss_info_popup();
         chat_view.hide_prompt_command_shell_review();

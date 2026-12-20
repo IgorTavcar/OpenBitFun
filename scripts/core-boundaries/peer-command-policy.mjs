@@ -4,8 +4,8 @@ import { join } from 'path';
 /**
  * Peer Device Mode controller/peer command ownership boundary.
  *
- * The three peer surfaces (Web UI transport adapter, Desktop peer host, CLI
- * peer host) used to carry their own hand-written `LOCAL_ONLY_COMMANDS`
+ * The three peer surfaces (NSH UI peer routing, Desktop peer host, CLI peer
+ * host) used to carry their own hand-written `LOCAL_ONLY_COMMANDS`
  * tables, and nothing but review kept them in agreement. They now derive
  * from one Product Operation Registry
  * (`src/crates/contracts/product-domains/src/remote_surface/`), whose
@@ -17,13 +17,16 @@ import { join } from 'path';
  *    `LOCAL_ONLY_COMMANDS = ...[` declaration in any of these files is a fork
  *    of the registry and fails the check.
  * 2. The committed registry export still says what the surfaces rely on: the
- *    control plane, the dispatch outbound verbs, and every account command
- *    stay controller-owned; `git_trust_repository` stays operator-only.
+ *    dispatch outbound verbs and every live account command stay
+ *    controller-owned, the retired relay control plane stays retired, and
+ *    `git_trust_repository` stays operator-only.
  */
 
-const FE_ADAPTER = 'src/web-ui/src/infrastructure/api/adapters/peer-device-adapter.ts';
-const FE_GENERATED = 'src/web-ui/src/infrastructure/api/generated/remoteSurface.ts';
-const DESKTOP_HOST = 'src/apps/desktop/src/api/peer_host_invoke.rs';
+const FE_ADAPTER = 'src/nsh-ui/src/peerRouting.ts';
+const FE_GENERATED = 'src/nsh-ui/src/generated/peerSurface.ts';
+// The desktop serves account-device peers over OBP; the scope check derives its
+// verdicts from the registry (the relay HostInvoke host was removed in 2.0).
+const DESKTOP_HOST = 'src/crates/adapters/obp/src/server/scope.rs';
 const CLI_HOST = 'src/apps/cli/src/peer_host/deny.rs';
 const REGISTRY_EXPORT =
   'src/crates/contracts/product-domains/src/generated/remote-surface-registry.json';
@@ -132,9 +135,6 @@ export function checkPeerCommandPolicySync(root) {
     }
   };
 
-  for (const command of ['peer_control_attach', 'peer_control_detach', 'peer_mode_ping']) {
-    expectStance(command, ['host_control_plane'], 'the peer control plane is answered before dispatch');
-  }
   for (const operation of registry.operations ?? []) {
     if (operation.id.startsWith('dispatch_target_')) {
       expectStance(operation.id, ['host_control_plane'], 'dispatch target verbs route to the durable CLI runner before the peer bridge');

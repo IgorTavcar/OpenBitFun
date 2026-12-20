@@ -1,10 +1,13 @@
 //! Bootstrap WorkspaceService / FileSystemService / DialogScheduler for Peer Host.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use openbitfun_agent_runtime::sdk::SessionEventJournal;
 use openbitfun_core::service::filesystem::FileSystemServiceFactory;
+use openbitfun_core::service::search::{self, WorkspaceSearchService};
 use openbitfun_core::service::session_projection_store::{
     runtime_event_log_dir, FileSessionProjectionStore,
 };
@@ -34,6 +37,18 @@ pub(crate) async fn ensure_peer_host_ready(runtime: &CliRuntimeContext) -> Resul
     };
 
     let filesystem_service = Arc::new(FileSystemServiceFactory::create_default());
+    let workspace_search_service =
+        if let Some(existing) = search::get_global_workspace_search_service() {
+            existing
+        } else {
+            let service = Arc::new(WorkspaceSearchService::new());
+            search::set_global_workspace_search_service(service.clone());
+            service
+        };
+    if let Ok(config_service) = openbitfun_core::service::config::get_global_config_service().await
+    {
+        crate::ensure_cli_acp_service(config_service);
+    }
     // Same log the Desktop Host uses: either can own this Session at different
     // times, and a Turn left running by one must be replayable by the other.
     let session_event_journal = Arc::new(
@@ -64,11 +79,14 @@ pub(crate) async fn ensure_peer_host_ready(runtime: &CliRuntimeContext) -> Resul
         local_workspace_snapshot: runtime.local_workspace_snapshot().clone(),
         compatibility: runtime.compatibility().clone(),
         account_runtime: runtime.account_runtime().clone(),
-        account_routing: runtime.account_routing().clone(),
         turns: PeerTurnTracker::new(),
         workspace_service,
         filesystem_service,
+        workspace_search_service,
+        active_searches: Arc::new(Mutex::new(HashMap::new())),
         token_usage_service: runtime.token_usage_service().clone(),
+        start_time: Instant::now(),
+        statistics: Default::default(),
     };
 
     if set_peer_host_state(state.clone()).is_err() {
@@ -76,14 +94,19 @@ pub(crate) async fn ensure_peer_host_ready(runtime: &CliRuntimeContext) -> Resul
         return Ok(());
     }
 
+    // A controller or IM bot that opens a workspace on this host changes the
+    // catalog other controllers render; publish the hint.
+    workspace::start_workspace_catalog_publication(
+        state.workspace_service.clone(),
+        Arc::new(PeerControllerEventEmitter),
+    );
     start_peer_event_fanout(state, agent_events);
-    // A mobile controller or IM bot that opens a workspace on this host changes
-    // the catalog an attached Desktop controller renders; mirror the hint.
-    workspace::start_workspace_catalog_publication(Arc::new(PeerControllerEventEmitter));
-    // The file explorer on an attached controller refreshes from
+    // The file explorer on a controller refreshes from
     // `file-system-changed`, so this host must publish its own watch events
     // instead of leaving the tree stale after the first read.
     openbitfun_core::service::initialize_file_watch_service(Arc::new(PeerControllerEventEmitter));
+    openbitfun_core::service::git::status_watch::get_global_git_status_monitor()
+        .set_emitter(Arc::new(PeerControllerEventEmitter));
     tracing::info!("CLI peer host services ready");
     Ok(())
 }

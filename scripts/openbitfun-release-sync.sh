@@ -12,8 +12,9 @@
 # Desktop / CLI auto-update reads latest-v1.json and linux-binaries-v1.json.
 # Those files always name the current version, so the updater never needs a
 # retained older directory. downloads.json is website-only and substitutes
-# each manual_installers entry (Windows installer, macOS .dmg) for the
-# corresponding updater package.
+# each manual_installers entry (macOS .dmg, Windows Installer and Linux
+# tarball) for the corresponding updater package, and describes each download
+# (`fileName`, `format`, `kind`, and for archives the `entry` to start).
 #
 # Cron (every 10 minutes). Run the in-repo script from the OpenBitFun checkout so a
 # new host only needs this repository, not a detached AutoUpdate copy:
@@ -61,6 +62,7 @@ case "$RELEASE_CHANNEL" in
 esac
 GITHUB_LATEST_JSON_URL="${GITHUB_RELEASE_ROOT}/latest-v1.json"
 GITHUB_LINUX_BINARIES_URL="${GITHUB_RELEASE_ROOT}/linux-binaries-v1.json"
+GITHUB_CLI_BINARIES_URL="${GITHUB_RELEASE_ROOT}/cli-binaries-v1.json"
 OPENBITFUN_BASE_URL="https://openbitfun.com/release${CHANNEL_PATH}"
 # The mirror deliberately lives outside the website checkout. It used to be
 # OpenBitFun-Website/dist/release, but `npm run build` empties dist/, so every
@@ -128,24 +130,29 @@ publish_file_atomically() {
   mv "$tmp" "$dest"
 }
 
-# Mirror the custom Windows installer used for interactive website installs.
+# Mirror the Windows website download: Inno Setup, or the custom Tauri
+# installer for an older release.
 # RELEASE_ASSET_BASE_URL is derived from latest-v1.json rather than from
 # /releases/latest/download so the installer and setup package cannot come from
 # different releases while GitHub is advancing the latest-release pointer.
+windows_installer_metadata() {
+  printf '%s' "$1" | "$PYTHON" -c "
+import json, sys
+data = json.load(sys.stdin)
+entry = data.get('platforms', {}).get('windows-x86_64-nsh', {}).get('setup') or data.get('manual_installers', {}).get('windows-x86_64')
+if entry:
+    print(entry['url'])
+    print(entry.get('signature_url', entry['url'] + '.sig'))
+"
+}
+
 mirror_windows_installer() {
   local installer_url signature_url metadata
   installer_url="${WINDOWS_INSTALLER_URL:-${RELEASE_ASSET_BASE_URL}/${WINDOWS_INSTALLER_FILENAME}}"
   signature_url="${WINDOWS_INSTALLER_SIGNATURE_URL:-${installer_url}.sig}"
 
   if [ -n "${LATEST_JSON:-}" ]; then
-    metadata=$(printf '%s' "$LATEST_JSON" | "$PYTHON" -c "
-import json, sys
-data = json.load(sys.stdin)
-entry = data.get('manual_installers', {}).get('windows-x86_64')
-if entry:
-    print(entry['url'])
-    print(entry.get('signature_url', entry['url'] + '.sig'))
-")
+    metadata=$(windows_installer_metadata "$LATEST_JSON")
     if [ -n "$metadata" ]; then
       installer_url=$(printf '%s\n' "$metadata" | sed -n '1p')
       signature_url=$(printf '%s\n' "$metadata" | sed -n '2p')
@@ -171,8 +178,9 @@ if entry:
 }
 
 # Build a website-only manifest from the already rewritten updater manifest.
-# Every declared manual_installers entry replaces that platform's updater
-# package; the rest keep the updater URL. The updater manifest is untouched.
+# Every declared manual_installers entry replaces (or, for Windows and Linux
+# native packages without an updater entry, adds) that platform's download;
+# the rest keep the updater URL. The updater manifest is untouched.
 write_website_download_manifest() {
   local output="${VERSION_DIR}/${WEBSITE_DOWNLOADS_MANIFEST}"
   local output_tmp="${output}.part"
@@ -193,22 +201,60 @@ version_base = f"{base}/{version}"
 platforms = {}
 for target, entry in updater.get("platforms", {}).items():
     url = entry.get("url")
-    if url:
+    # `<os>-<arch>-nsh` keys are the native in-app update packages, already
+    # offered through their `<os>-<arch>` twin; they are not website downloads.
+    if url and not target.endswith("-nsh"):
         platforms[target] = {"url": url}
 
-windows = platforms.get("windows-x86_64")
-if windows is None:
-    raise SystemExit("latest-v1.json is missing windows-x86_64")
-
+# Native desktop releases declare every website download, including Windows
+# and Linux packages that have no updater entry, as a manual installer.
 for target, manual in updater.get("manual_installers", {}).items():
-    if target not in platforms:
-        continue
-    platforms[target]["url"] = manual["url"]
-    platforms[target]["signatureUrl"] = manual.get("signature_url", manual["url"] + ".sig")
+    platforms[target] = {
+        "url": manual["url"],
+        "signatureUrl": manual.get("signature_url", manual["url"] + ".sig"),
+    }
 
-if "signatureUrl" not in windows:
+# Releases that carried both Windows packages exposed the ZIP as the manual
+# download. Prefer their signed Installer as well when rebuilding downloads.json.
+setup = updater.get("platforms", {}).get("windows-x86_64-nsh", {}).get("setup")
+if setup:
+    platforms["windows-x86_64"] = {"url": setup["url"], "signatureUrl": setup["url"] + ".sig"}
+
+# Older Tauri manifests listed the Windows updater package without a declared
+# manual installer; the website then offers the mirrored custom installer.
+windows = platforms.get("windows-x86_64")
+if windows is not None and "signatureUrl" not in windows:
     windows["url"] = f"{version_base}/{windows_installer}"
     windows["signatureUrl"] = f"{version_base}/{windows_installer}.sig"
+if "windows-x86_64" not in platforms:
+    raise SystemExit("latest-v1.json declares no Windows download")
+
+# What the website tells the person downloading (additive fields of schema 1):
+# `format` and `kind` ("installer" runs a setup; "archive" is extracted and its
+# `entry` started in place: Linux tarballs and older Windows ZIPs;
+# "update-package" is an in-app update archive).
+def describe(url):
+    name = url.rsplit("/", 1)[-1]
+    lower = name.lower()
+    if lower.endswith(".dmg"):
+        return {"fileName": name, "format": "dmg", "kind": "installer"}
+    if lower.endswith(".exe"):
+        return {"fileName": name, "format": "exe", "kind": "installer"}
+    if lower.endswith("-windows.zip"):
+        root = name.split("-nsh_", 1)[0]
+        return {"fileName": name, "format": "zip", "kind": "archive", "entry": f"{root}/openbitfun-desktop.exe"}
+    if lower.endswith(("-linux.tar.gz", "-linux-x64.tar.gz", "-linux-arm64.tar.gz")):
+        root = name.split("-nsh_", 1)[0].split("-Desktop-", 1)[0]
+        return {"fileName": name, "format": "tar.gz", "kind": "archive", "entry": f"{root}/openbitfun-nsh"}
+    if lower.endswith(".app.tar.gz"):
+        return {"fileName": name, "format": "app.tar.gz", "kind": "update-package"}
+    for suffix in (".appimage", ".deb", ".rpm", ".zip", ".tar.gz"):
+        if lower.endswith(suffix):
+            return {"fileName": name, "format": suffix[1:], "kind": "installer" if suffix in (".appimage", ".deb", ".rpm") else "archive"}
+    return {"fileName": name}
+
+for entry in platforms.values():
+    entry.update(describe(entry["url"]))
 
 website = {
     "schemaVersion": 1,
@@ -387,12 +433,105 @@ PY
   fi
 }
 
-# macOS SSH Dispatch uses the standalone CLI archives published by the CLI
-# workflow after the Desktop release exists. They are not represented by
-# linux-binaries-v1.json, so mirror the deterministic names separately. Missing
-# files are normal while that second workflow is still publishing; a later cron
-# run completes the set atomically enough for clients (every install verifies
-# the signed checksum before using an archive).
+# Mirror the standalone macOS and Windows CLI manifest (`cli-binaries-v1.json`)
+# and every archive/checksum/signature it references.
+#
+# Older releases published these files asynchronously. Retry a missing
+# manifest on the next cron run, including when the desktop version is unchanged.
+fetch_cli_manifest() {
+  local attempt status
+  CLI_MANIFEST_STATE="unhealthy"
+  for attempt in $(seq 1 "$MAX_RETRIES"); do
+    status="$(curl -sSL \
+      --connect-timeout "$CONNECT_TIMEOUT" \
+      --max-time "$MAX_TIME" \
+      -o "$CLI_MANIFEST_TMP" \
+      -w '%{http_code}' \
+      "$GITHUB_CLI_BINARIES_URL" || echo "000")"
+    if [ "$status" = "200" ]; then
+      CLI_MANIFEST_STATE="ok"
+      return 0
+    fi
+    rm -f "$CLI_MANIFEST_TMP"
+    if [ "$status" = "404" ]; then
+      CLI_MANIFEST_STATE="missing"
+      return 0
+    fi
+    log "  Retry $attempt/$MAX_RETRIES for cli-binaries-v1.json (HTTP $status)"
+    sleep "$RETRY_DELAY"
+  done
+  return 0
+}
+
+mirror_cli_binaries() {
+  CLI_MANIFEST_TMP="${VERSION_DIR}/cli-binaries.github.json.part"
+  CLI_MANIFEST_STATE="missing"
+  fetch_cli_manifest
+  if [ "$CLI_MANIFEST_STATE" = "ok" ]; then
+    CLI_VERSION=$("$PYTHON" -c \
+      "import json,sys;print(json.load(open(sys.argv[1], encoding='utf-8'))['version'])" \
+      "$CLI_MANIFEST_TMP")
+    if [ "$CLI_VERSION" != "$VERSION" ]; then
+      log "ERROR: CLI manifest version $CLI_VERSION does not match Desktop version $VERSION"
+      rm -f "$CLI_MANIFEST_TMP"
+      exit 1
+    fi
+
+    CLI_ASSET_LIST=$("$PYTHON" - "$CLI_MANIFEST_TMP" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = json.load(f)
+seen = set()
+for platform in data.get("platforms", {}).values():
+    entry = platform.get("cli", {})
+    for key in ("url", "sha256Url", "sha256SigUrl", "sigUrl"):
+        url = entry.get(key)
+        if not url:
+            continue
+        filename = url.rsplit("/", 1)[-1]
+        if filename not in seen:
+            seen.add(filename)
+            print(f"{url}\t{filename}")
+PY
+)
+    while IFS=$'\t' read -r url filename; do
+      [ -z "$url" ] && continue
+      log "  Mirroring CLI binary asset: $filename"
+      download_asset "$url" "${VERSION_DIR}/${filename}" || exit 1
+    done <<< "$CLI_ASSET_LIST"
+
+    cut -f2 <<< "$CLI_ASSET_LIST" | verify_mirrored_checksums || exit 1
+
+    "$PYTHON" - "$CLI_MANIFEST_TMP" "${VERSION_DIR}/cli-binaries-v1.json" \
+      "$OPENBITFUN_BASE_URL" <<'PY'
+import json, sys
+source, dest, base = sys.argv[1:]
+with open(source, encoding="utf-8") as f:
+    data = json.load(f)
+version_base = f"{base}/{data['version']}"
+for platform in data.get("platforms", {}).values():
+    entry = platform.get("cli", {})
+    for key in ("url", "sha256Url", "sha256SigUrl", "sigUrl"):
+        if entry.get(key):
+            entry[key] = f"{version_base}/{entry[key].rsplit('/', 1)[-1]}"
+with open(dest, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+    rm -f "$CLI_MANIFEST_TMP"
+    publish_file_atomically \
+      "${VERSION_DIR}/cli-binaries-v1.json" \
+      "${WEBSITE_RELEASE_DIR}/cli-binaries-v1.json"
+    log "Updated ${WEBSITE_RELEASE_DIR}/cli-binaries-v1.json"
+  elif [ "$CLI_MANIFEST_STATE" = "missing" ]; then
+    log "CLI binaries manifest is not present in the latest release yet; keeping existing mirror."
+  else
+    log "WARN: CLI binaries manifest unreachable this run; keeping the published mirror."
+  fi
+}
+
+# Older releases without cli-binaries-v1.json used Rust target triples for
+# macOS SSH Dispatch. Current releases list these files in their CLI manifest.
 mirror_dispatch_macos_cli_archives() {
   local target filename base_url suffix ready failed checksum_list
   checksum_list=""
@@ -479,6 +618,22 @@ main() {
       "${WEBSITE_RELEASE_DIR}/latest-v1.json") || PUBLISHED_VERSION=""
   fi
   if [ -n "$PUBLISHED_VERSION" ] && [ "$PUBLISHED_VERSION" = "$VERSION" ]; then
+    # Retry any missing CLI manifest even when Desktop is already mirrored.
+    if [ "$RELEASE_CHANNEL" = "stable" ] && [ ! -f "${WEBSITE_RELEASE_DIR}/${VERSION}/cli-binaries-v1.json" ]; then
+      RELEASE_ASSET_BASE_URL=$(printf '%s' "$LATEST_JSON" | "$PYTHON" -c "
+import json, sys
+data = json.load(sys.stdin)
+bases = {entry['url'].rsplit('/', 1)[0] for entry in data.get('platforms', {}).values() if entry.get('url')}
+if len(bases) == 1:
+    print(bases.pop())
+" 2>/dev/null || true)
+      if [ -n "${RELEASE_ASSET_BASE_URL:-}" ]; then
+        VERSION_DIR="${WEBSITE_RELEASE_DIR}/${VERSION}"
+        mkdir -p "$VERSION_DIR"
+        GITHUB_CLI_BINARIES_URL="${RELEASE_ASSET_BASE_URL}/cli-binaries-v1.json"
+        mirror_cli_binaries
+      fi
+    fi
     log "Already mirroring $VERSION; nothing to fetch"
     prune_old_versions
     log "=== ${RELEASE_CHANNEL} sync complete: version $VERSION (unchanged) ==="
@@ -500,15 +655,9 @@ print(bases.pop())
   }
 
   GITHUB_LINUX_BINARIES_URL="${RELEASE_ASSET_BASE_URL}/linux-binaries-v1.json"
+  GITHUB_CLI_BINARIES_URL="${RELEASE_ASSET_BASE_URL}/cli-binaries-v1.json"
 
-  INSTALLER_METADATA=$(printf '%s' "$LATEST_JSON" | "$PYTHON" -c "
-import json, sys
-data = json.load(sys.stdin)
-entry = data.get('manual_installers', {}).get('windows-x86_64')
-if entry:
-    print(entry['url'])
-    print(entry.get('signature_url', entry['url'] + '.sig'))
-") || {
+  INSTALLER_METADATA=$(windows_installer_metadata "$LATEST_JSON") || {
     log "ERROR: Failed to resolve the manual Windows installer from latest-v1.json"
     exit 1
   }
@@ -537,9 +686,13 @@ if entry:
   # mirrors Desktop updater and installer assets under /release/beta.
   if [ "$RELEASE_CHANNEL" = "stable" ]; then
     mirror_linux_binaries
-    mirror_dispatch_macos_cli_archives
+    mirror_cli_binaries
+    # Pre-manifest releases used target triples in the download URL.
+    if [ ! -f "${VERSION_DIR}/cli-binaries-v1.json" ]; then
+      mirror_dispatch_macos_cli_archives
+    fi
   else
-    log "Skipping stable-only CLI and Relay metadata for the beta channel"
+    log "Skipping stable-only CLI metadata for the beta channel"
   fi
 
   # 5. Download all platform installer packages
@@ -591,6 +744,9 @@ base = '${OPENBITFUN_BASE_URL}/' + version
 for p, info in data.get('platforms', {}).items():
     fname = info['url'].split('/')[-1]
     info['url'] = base + '/' + fname
+    if info.get('setup'):
+        setup = info['setup']
+        setup['url'] = base + '/' + setup['url'].split('/')[-1]
 for p, info in data.get('manual_installers', {}).items():
     for key in ('url', 'signature_url'):
         if info.get(key):

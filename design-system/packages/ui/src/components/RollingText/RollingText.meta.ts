@@ -2,7 +2,7 @@ import type { ComponentMeta } from "../../registry.types";
 
 export const rollingTextMeta = {
   category: "primitive",
-  description: "A single-line vertical text replacement with explicit identity, interruption handling, accessible text, and reduced-motion support.",
+  description: "A single-line vertical text replacement with explicit identity, interruption handling, and accessible text.",
   maturity: "stable",
   name: "RollingText",
   props: [

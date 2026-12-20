@@ -1,6 +1,7 @@
 //! Session persistence API
 
 use crate::api::app_state::AppState;
+use crate::host::State;
 use crate::runtime::{
     DesktopRuntimeContext, DesktopSessionApplicationError, DesktopSessionScopeRequest,
     UiSessionMetadataField,
@@ -21,8 +22,6 @@ use openbitfun_product_domains::product_search::{
 };
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
-use tauri::State;
-
 fn desktop_session_scope(
     workspace_id: Option<String>,
     workspace_path: String,
@@ -262,6 +261,14 @@ pub struct ForkSessionRequest {
     pub remote_connection_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_ssh_host: Option<String>,
+    /// Optional target runtime mode when continuing an imported external
+    /// session directly via ACP (e.g. `"acp:codex"`).
+    #[serde(
+        default,
+        alias = "targetAgentType",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_agent_type: Option<String>,
 }
 
 pub type ForkSessionResponse = SessionBranchResult;
@@ -324,7 +331,7 @@ pub struct DeleteAllArchivedSessionsRequest {
     pub remote_ssh_host: Option<String>,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn list_persisted_sessions(
     request: ListPersistedSessionsRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -346,7 +353,7 @@ pub async fn list_persisted_sessions(
         })
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn search_session_content(
     request: SessionContentSearchRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -377,7 +384,7 @@ pub async fn search_session_content(
 /// Browse or search lightweight persisted metadata across open local and SSH
 /// workspaces. This deliberately never loads dialog turns or generates a
 /// transcript; that work happens only when the selected message is dispatched.
-#[tauri::command]
+// @backend-command
 pub async fn search_referenceable_sessions(
     request: SearchReferenceableSessionsRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -454,7 +461,7 @@ pub async fn search_referenceable_sessions(
     Ok(candidates)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn list_persisted_sessions_page(
     request: ListPersistedSessionsPageRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -483,11 +490,17 @@ pub async fn list_persisted_sessions_page(
                 desktop_session_error(error)
             )
         });
-    startup_trace.record_tauri_command_elapsed("list_persisted_sessions_page", None, trace_started);
+    if result
+        .as_ref()
+        .is_ok_and(|page| page.discovery_refreshed && page.discovery_sources.is_some())
+    {
+        crate::fleet::refresh_local_now().await;
+    }
+    startup_trace.record_command_elapsed("list_persisted_sessions_page", None, trace_started);
     result
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_session_lineage(
     request: GetSessionLineageRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -512,7 +525,7 @@ pub async fn get_session_lineage(
         })
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn load_session_turns(
     request: LoadSessionTurnsRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -543,15 +556,11 @@ pub async fn load_session_turns(
                 desktop_session_error(error)
             )
         });
-    startup_trace.record_tauri_command_elapsed(
-        "load_session_turns",
-        Some(trace_target),
-        trace_started,
-    );
+    startup_trace.record_command_elapsed("load_session_turns", Some(trace_target), trace_started);
     result
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_session_usage_report(
     request: GetSessionUsageReportRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -580,7 +589,7 @@ pub async fn get_session_usage_report(
         })
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn save_session_turn(
     request: SaveSessionTurnRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -604,7 +613,7 @@ pub async fn save_session_turn(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn save_session_metadata(
     request: SaveSessionMetadataRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -628,10 +637,12 @@ pub async fn save_session_metadata(
                 "Failed to save session metadata: {}",
                 desktop_session_error(error)
             ),
-        })
+        })?;
+    crate::fleet::refresh_local_now().await;
+    Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn export_session_transcript(
     request: ExportSessionTranscriptRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -662,7 +673,32 @@ pub async fn export_session_transcript(
         })
 }
 
-#[tauri::command]
+// @backend-command
+pub async fn render_session_markdown(
+    request: LoadPersistedSessionMetadataRequest,
+    runtime: State<'_, DesktopRuntimeContext>,
+) -> Result<String, String> {
+    runtime
+        .session_application()
+        .render_session_markdown(
+            desktop_session_scope(
+                request.workspace_id,
+                request.workspace_path,
+                request.remote_connection_id,
+                request.remote_ssh_host,
+            ),
+            &request.session_id,
+        )
+        .await
+        .map_err(|error| {
+            format!(
+                "Failed to render session Markdown: {}",
+                desktop_session_error(error)
+            )
+        })
+}
+
+// @backend-command
 pub async fn delete_persisted_session(
     request: DeletePersistedSessionRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -684,10 +720,12 @@ pub async fn delete_persisted_session(
                 "Failed to delete persisted session: {}",
                 desktop_session_error(error)
             )
-        })
+        })?;
+    crate::fleet::refresh_local_now().await;
+    Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn touch_session_activity(
     request: TouchSessionActivityRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -712,11 +750,11 @@ pub async fn touch_session_activity(
                 desktop_session_error(error)
             )
         });
-    startup_trace.record_tauri_command_elapsed("touch_session_activity", None, trace_started);
+    startup_trace.record_command_elapsed("touch_session_activity", None, trace_started);
     result
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn load_persisted_session_metadata(
     request: LoadPersistedSessionMetadataRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -743,53 +781,83 @@ pub async fn load_persisted_session_metadata(
                 desktop_session_error(error)
             )
         });
-    startup_trace.record_tauri_command_elapsed(
-        "load_persisted_session_metadata",
-        None,
-        trace_started,
-    );
+    startup_trace.record_command_elapsed("load_persisted_session_metadata", None, trace_started);
     result
 }
 
 /// Forks a session through the caller's selected persisted turn.
-#[tauri::command]
+// @backend-command
 pub async fn fork_session(
     request: ForkSessionRequest,
+    app_state: State<'_, AppState>,
     runtime: State<'_, DesktopRuntimeContext>,
 ) -> Result<ForkSessionResponse, String> {
-    runtime
+    let scope_request = desktop_session_scope(
+        request.workspace_id.clone(),
+        request.workspace_path.clone(),
+        request.remote_connection_id.clone(),
+        request.remote_ssh_host.clone(),
+    );
+    let mut response = runtime
         .session_application()
         .fork_session(
-            desktop_session_scope(
-                request.workspace_id,
-                request.workspace_path,
-                request.remote_connection_id,
-                request.remote_ssh_host,
-            ),
+            scope_request.clone(),
             request.source_session_id,
             request.source_turn_id,
         )
         .await
-        .map_err(|error| format!("Failed to fork session: {}", desktop_session_error(error)))
+        .map_err(|error| format!("Failed to fork session: {}", desktop_session_error(error)))?;
+    if let Some(client_id) = request
+        .target_agent_type
+        .as_deref()
+        .and_then(openbitfun_core::agentic::session_policy::acp_client_id_from_mode_id)
+    {
+        match crate::api::acp_client_api::attach_external_branch_to_acp(
+            app_state.inner(),
+            &response.session_id,
+            client_id,
+            request.workspace_id.as_deref(),
+            (!request.workspace_path.trim().is_empty()).then_some(request.workspace_path.as_str()),
+            request.remote_connection_id.as_deref(),
+            request.remote_ssh_host.as_deref(),
+        )
+        .await
+        {
+            Ok(agent_type) => {
+                response.agent_type = agent_type;
+            }
+            Err(error) => {
+                let _ = runtime
+                    .session_application()
+                    .delete_session(scope_request, response.session_id.clone())
+                    .await;
+                return Err(format!("Failed to attach ACP continuation: {error}"));
+            }
+        }
+    }
+    crate::fleet::refresh_local_now().await;
+    Ok(response)
 }
 
 /// Copies the whole session through its latest persisted turn.
-#[tauri::command]
+// @backend-command
 pub async fn copy_session(
     request: CopySessionRequest,
     runtime: State<'_, DesktopRuntimeContext>,
 ) -> Result<CopySessionResponse, String> {
-    runtime
+    let response = runtime
         .session_application()
         .copy_session(
             desktop_session_scope(Some(request.workspace_id), String::new(), None, None),
             request.source_session_id,
         )
         .await
-        .map_err(|error| format!("Failed to copy session: {}", desktop_session_error(error)))
+        .map_err(|error| format!("Failed to copy session: {}", desktop_session_error(error)))?;
+    crate::fleet::refresh_local_now().await;
+    Ok(response)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn archive_session(
     request: ArchiveSessionRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -812,10 +880,12 @@ pub async fn archive_session(
                 "Failed to save session metadata: {}",
                 desktop_session_error(error)
             )
-        })
+        })?;
+    crate::fleet::refresh_local_now().await;
+    Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn unarchive_session(
     request: UnarchiveSessionRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -838,10 +908,12 @@ pub async fn unarchive_session(
                 "Failed to save session metadata: {}",
                 desktop_session_error(error)
             )
-        })
+        })?;
+    crate::fleet::refresh_local_now().await;
+    Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn archive_all_sessions(
     request: ArchiveAllSessionsRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -878,10 +950,14 @@ pub async fn archive_all_sessions(
         }
     }
 
+    if archived_count > 0 {
+        crate::fleet::refresh_local_now().await;
+    }
+
     Ok(archived_count)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn list_archived_sessions(
     request: ListPersistedSessionsRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -898,7 +974,7 @@ pub async fn list_archived_sessions(
         .map_err(|error| format!("Failed to list sessions: {}", desktop_session_error(error)))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn delete_all_archived_sessions(
     request: DeleteAllArchivedSessionsRequest,
     runtime: State<'_, DesktopRuntimeContext>,
@@ -926,6 +1002,10 @@ pub async fn delete_all_archived_sessions(
                 format!("Failed to delete session: {}", desktop_session_error(error))
             })?;
         deleted_count += 1;
+    }
+
+    if deleted_count > 0 {
+        crate::fleet::refresh_local_now().await;
     }
 
     Ok(deleted_count)

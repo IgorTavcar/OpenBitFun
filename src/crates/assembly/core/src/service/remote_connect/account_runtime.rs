@@ -13,7 +13,10 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use tokio::sync::{Mutex, MutexGuard, RwLock};
 
-use openbitfun_services_integrations::remote_connect::account::{AccountClient, AccountSession};
+use openbitfun_services_integrations::remote_connect::account::{
+    error_indicates_expired_token, AccountClient, AccountSession, RoutingIntent,
+};
+use openbitfun_services_integrations::remote_connect::directory_session::DirectorySessions;
 use openbitfun_services_integrations::remote_connect::{session_store, DeviceIdentity};
 
 use super::validate_relay_base_url;
@@ -61,6 +64,10 @@ pub trait AccountRuntimeHost: Send + Sync {
 
     async fn stop_device_routing(&self);
 
+    async fn device_routing_is_active(&self) -> bool {
+        false
+    }
+
     /// Whether started routing is standing by because another host on this
     /// machine serves the shared device on the Relay.
     async fn device_routing_is_standby(&self) -> bool {
@@ -83,6 +90,9 @@ pub struct AccountLoginResult {
     /// Routing started but waits for another local host to release the device.
     pub routing_standby: bool,
     pub routing_error: Option<String>,
+    /// The signed-in account's name as every surface shows it (the email or
+    /// the GitHub login), when the identity service reported it.
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +131,8 @@ pub struct AccountSnapshot {
     pub logged_in: bool,
     pub info: Option<AccountInfo>,
     pub devices: Vec<AccountDevice>,
+    /// Who is signed in, as every surface shows it.
+    pub identity: Option<openbitfun_product_domains::account::AccountIdentityView>,
 }
 
 pub struct AccountRuntime {
@@ -130,19 +142,38 @@ pub struct AccountRuntime {
     account_context_transitions: AtomicUsize,
     account_login_lock: Mutex<()>,
     account_context_transition_lock: Mutex<()>,
+    routing_intent: RoutingIntent,
+    renewal_started: AtomicBool,
+    renewal_wake: Arc<tokio::sync::Notify>,
     routing_recovery_generation: AtomicU64,
     token_expired: AtomicBool,
+    /// The new-version account directory session (device network, fleet,
+    /// cloud node). Independent of the legacy relay context above.
+    directory: Arc<DirectorySessions>,
 }
 
 impl AccountRuntime {
     pub fn new(host: Arc<dyn AccountRuntimeHost>) -> Arc<Self> {
+        let directory = Arc::new(DirectorySessions::from_environment(host.is_cli_host()));
+        Self::new_with_directory(host, directory)
+    }
+
+    /// [`Self::new`] with an explicit directory (tests drive a local one).
+    pub fn new_with_directory(
+        host: Arc<dyn AccountRuntimeHost>,
+        directory: Arc<DirectorySessions>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            directory,
             host,
             account_context: RwLock::new(None),
             account_context_generation: AtomicU64::new(1),
             account_context_transitions: AtomicUsize::new(0),
             account_login_lock: Mutex::new(()),
             account_context_transition_lock: Mutex::new(()),
+            routing_intent: RoutingIntent::new(),
+            renewal_started: AtomicBool::new(false),
+            renewal_wake: Arc::new(tokio::sync::Notify::new()),
             routing_recovery_generation: AtomicU64::new(0),
             token_expired: AtomicBool::new(false),
         })
@@ -225,11 +256,131 @@ impl AccountRuntime {
         Ok(context)
     }
 
+    /// The new-version account directory sessions (account settings sync
+    /// reads the settings document through them).
+    pub fn directory_sessions(&self) -> Arc<DirectorySessions> {
+        Arc::clone(&self.directory)
+    }
+
+    /// The new-version account directory base URL.
+    pub fn directory_url(&self) -> &str {
+        self.directory.url()
+    }
+
+    // The routing lease and the Link identity must describe the same directory.
+    // A self-hosted or isolated profile must never register at a second origin.
+    fn registration_url(&self) -> Result<String> {
+        normalize_relay_url(self.directory_url())
+    }
+
+    /// The new-version account directory session and URL, signed in from the
+    /// account identity alone (the legacy relay context is not needed).
+    pub async fn read_directory_context(&self) -> Result<(AccountSession, String)> {
+        if let Some(context) = self.directory.cached().await {
+            return Ok(context);
+        }
+        let device = current_device_identity()?;
+        self.directory
+            .context(&device)
+            .await
+            .map_err(|error| anyhow!("account directory unavailable: {error}"))
+    }
+
+    /// Drops the directory session holding `token` after the directory
+    /// answered 401; the next read signs in again.
+    pub async fn invalidate_directory_session(&self, token: &str) {
+        self.directory.invalidate(token).await;
+    }
+
+    /// This device in the new-version account directory (the device network's
+    /// identity): `relay_url` is the directory URL.
+    pub async fn directory_account_info(&self) -> Result<AccountInfo> {
+        let (session, directory_url) = self.read_directory_context().await?;
+        let device = current_device_identity()?;
+        Ok(AccountInfo {
+            user_id: session.user_id,
+            relay_url: directory_url,
+            device_id: device.device_id,
+            device_name: device.device_name,
+        })
+    }
+
     pub async fn is_logged_in(&self) -> bool {
         self.read_account_context().await.is_ok()
     }
 
+    pub fn record_authenticated_device(&self, token: &str, device_id: &str) -> Result<()> {
+        if session_store::record_authenticated_device(token, device_id)? {
+            self.renewal_wake.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn maintain_device_session(&self) -> Result<()> {
+        let generation = self.account_context_generation();
+        let Ok((old, relay_url)) = self.read_account_context_for_generation(generation).await
+        else {
+            return Ok(());
+        };
+        let Some(saved) = session_store::renew_session_if_due(self.host.is_cli_host()).await?
+        else {
+            return Ok(());
+        };
+        let (session, generation) = if saved.replaces(&old, &relay_url) {
+            let Some(transition) = self.begin_account_transition_if_current(generation).await
+            else {
+                return Ok(());
+            };
+            let session = AccountSession::new(saved.token, saved.user_id, saved.master_key);
+            *self.account_context.write().await = Some(AccountContextState {
+                session: session.clone(),
+                relay_url: relay_url.clone(),
+            });
+            let next = transition.finish();
+            self.routing_intent.rotated(generation, next);
+            (session, next)
+        } else if saved.token == old.token && !self.host.device_routing_is_active().await {
+            (old, generation)
+        } else {
+            return Ok(());
+        };
+        if self.device_routing_requested(generation) {
+            self.host
+                .start_device_routing(AccountRoutingStartRequest {
+                    session,
+                    relay_url,
+                    device_name: current_device_identity()?.device_name,
+                    account_generation: generation,
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn try_restore_session(self: &Arc<Self>) -> Option<String> {
+        if !self.renewal_started.swap(true, Ordering::AcqRel) {
+            let error = session_store::renew_session_if_due(self.host.is_cli_host())
+                .await
+                .err();
+            if let Some(error) = &error {
+                log::warn!("Startup device credential maintenance failed: {error}");
+            }
+            let weak = Arc::downgrade(self);
+            session_store::schedule_renewal_checks(
+                self.renewal_wake.clone(),
+                error.is_some(),
+                move || {
+                    let runtime = weak.upgrade();
+                    async move {
+                        let Some(runtime) = runtime else {
+                            return Ok(false);
+                        };
+                        runtime.maintain_device_session().await?;
+                        Ok(true)
+                    }
+                },
+            );
+        }
         if let Ok(Some(loaded)) = session_store::load_session_detailed() {
             if openbitfun_services_integrations::remote_connect::account::persisted_relay_requires_migration(
                 &loaded.relay_url,
@@ -254,6 +405,7 @@ impl AccountRuntime {
         let transition = self.begin_account_transition().await;
         self.host.stop_device_routing().await;
         let mut metadata_device_id = None;
+        let mut had_persisted_session = true;
         let restored = match session_store::load_session_detailed() {
             Ok(Some(loaded)) => {
                 let relay_url = match normalize_relay_url(&loaded.relay_url) {
@@ -279,13 +431,30 @@ impl AccountRuntime {
                 log::info!("Restored account session for user {user_id}");
                 Some(user_id)
             }
-            Ok(None) => None,
+            Ok(None) => {
+                had_persisted_session = false;
+                None
+            }
             Err(error) => {
                 log::warn!("Failed to load persisted session: {error}");
                 None
             }
         };
         let generation = transition.finish();
+        if restored.is_none() && !had_persisted_session {
+            // OpenBitFun 2.0 signs in with the account identity alone: a
+            // host whose identity is signed in (another surface of this
+            // profile, or a sign-in before the directory session existed)
+            // registers with the account directory instead of reporting
+            // "not logged in". Without identity tokens this fails quietly.
+            return match self.restore_from_identity().await {
+                Ok(user_id) => Some(user_id),
+                Err(error) => {
+                    log::debug!("No account session to restore: {error}");
+                    None
+                }
+            };
+        }
         // Headless exec/Shared/dispatch hosts may never start routing. Report
         // their own persisted account identity here, not a controller's SSH
         // provisioning target. Legacy sessions without an id wait for AuthOk.
@@ -298,6 +467,43 @@ impl AccountRuntime {
             }
         }
         restored
+    }
+
+    /// Restores a host whose account identity is signed in but that has no
+    /// persisted directory credential: registers this device with the
+    /// account directory and installs the session exactly as a restore
+    /// would. Unlike [`Self::login_with_identity`] it neither retires a
+    /// background routing owner (the caller may be that owner, the daemon)
+    /// nor starts routing; the caller restores routing as after any restore.
+    async fn restore_from_identity(self: &Arc<Self>) -> Result<String> {
+        let _login_guard = self.account_login_lock.lock().await;
+        let relay_url = self.registration_url()?;
+        let device = current_device_identity()?;
+        let client = AccountClient::new();
+        let device_kind = client
+            .reported_device_kind(&relay_url, self.host.is_cli_host())
+            .await;
+        let (session, profile) = client
+            .login_with_identity(&relay_url, &device, device_kind)
+            .await
+            .map_err(|error| anyhow!("login failed: {error}"))?;
+        let transition = self.begin_account_transition().await;
+        let user_id = session.user_id.clone();
+        *self.account_context.write().await = Some(AccountContextState {
+            session: session.clone(),
+            relay_url: relay_url.clone(),
+        });
+        session_store::save_credential_hint(&profile.login, &relay_url);
+        self.token_expired.store(false, Ordering::Relaxed);
+        if let Err(error) =
+            session_store::save_issued_session(&session, &relay_url, Some(&device.device_id), None)
+                .await
+        {
+            log::warn!("Failed to persist session: {error}");
+        }
+        transition.finish();
+        log::info!("Account session restored from the signed-in identity for user {user_id}");
+        Ok(user_id)
     }
 
     /// Called on the account-owning host, using its restored or authenticated id.
@@ -317,14 +523,24 @@ impl AccountRuntime {
         transaction_id: Option<String>,
     ) -> Result<AccountLoginProgress> {
         if let Some(transaction_id) = transaction_id {
-            let response = self.poll_github_auth(transaction_id).await?;
-            match response.status.as_str() {
-                "pending" => return Ok(AccountLoginProgress::Waiting),
-                "authorized" => {}
-                _ => {
-                    return Err(anyhow!(
-                        "GitHub authorization expired or was not completed; restart sign-in"
-                    ))
+            match self.poll_github_auth(transaction_id).await {
+                Ok(response) => match response.status.as_str() {
+                    "pending" => return Ok(AccountLoginProgress::Waiting),
+                    "authorized" => {}
+                    _ => {
+                        return Err(anyhow!(
+                            "GitHub authorization expired or was not completed; restart sign-in"
+                        ))
+                    }
+                },
+                Err(error) => {
+                    // If a prior poll already persisted the identity token pair
+                    // and only directory registration failed transiently, allow
+                    // retrying completion without forcing a brand-new OAuth flow.
+                    let mut identity = openbitfun_services_integrations::account_identity::AccountIdentityClient::from_environment().await?;
+                    if identity.me().await?.is_none() {
+                        return Err(error);
+                    }
                 }
             }
         } else {
@@ -338,6 +554,54 @@ impl AccountRuntime {
         Ok(AccountLoginProgress::Complete(
             self.login_with_identity().await?,
         ))
+    }
+
+    pub async fn cancel_github_auth(&self, transaction_id: Option<String>) {
+        openbitfun_services_integrations::account_identity::cancel_auth_flow(
+            transaction_id.as_deref(),
+        )
+        .await;
+    }
+
+    /// Sends an email sign-in code (the in-app sign-in; no browser).
+    pub async fn start_email_sign_in(
+        &self,
+        email: String,
+        locale: Option<String>,
+    ) -> Result<openbitfun_product_domains::account::AccountEmailChallenge> {
+        openbitfun_services_integrations::account_identity::start_email_sign_in(
+            openbitfun_product_domains::account::AccountEmailStartRequest { email, locale },
+        )
+        .await
+        .map_err(|error| anyhow!(error.coded_message()))
+    }
+
+    /// Checks the email code, then completes the account session as every
+    /// sign-in does.
+    pub async fn verify_email_sign_in(
+        self: &Arc<Self>,
+        challenge_id: String,
+        code: String,
+    ) -> Result<AccountLoginResult> {
+        openbitfun_services_integrations::account_identity::verify_email_sign_in(
+            openbitfun_product_domains::account::AccountEmailVerifyRequest { challenge_id, code },
+        )
+        .await
+        .map_err(|error| anyhow!(error.coded_message()))?;
+        self.login_with_identity().await
+    }
+
+    /// The signed-in account as surfaces show it (`None` when signed out).
+    pub async fn identity(
+        &self,
+    ) -> Option<openbitfun_product_domains::account::AccountIdentityView> {
+        match openbitfun_services_integrations::account_identity::current_identity().await {
+            Ok(identity) => identity,
+            Err(error) => {
+                log::warn!("Account identity unavailable: {}", error.code);
+                None
+            }
+        }
     }
 
     pub async fn start_github_auth(
@@ -360,7 +624,7 @@ impl AccountRuntime {
 
     pub async fn login_with_identity(self: &Arc<Self>) -> Result<AccountLoginResult> {
         let _login_guard = self.account_login_lock.lock().await;
-        let relay_url = openbitfun_product_domains::account::DEFAULT_RELAY_URL.to_string();
+        let relay_url = self.registration_url()?;
         let expected_generation = self.account_context_generation();
         if !self.account_context_is_current(expected_generation) {
             return Err(anyhow!("account context changed"));
@@ -397,6 +661,8 @@ impl AccountRuntime {
             return Err(anyhow!("account context changed"));
         };
         self.host.stop_device_routing().await;
+        // A directory session of another account is retired with it.
+        self.directory.retire_other_account(&session.user_id).await;
         if let Some(previous) = previous_account_context.as_ref() {
             if let Err(error) = crate::service::filesystem::upload::retire_account_uploads(
                 &previous.session.user_id,
@@ -410,7 +676,6 @@ impl AccountRuntime {
 
         let user_id = session.user_id.clone();
         let token = session.token.clone();
-        let master_key = session.master_key;
         *self.account_context.write().await = Some(AccountContextState {
             session: session.clone(),
             relay_url: relay_url.clone(),
@@ -418,16 +683,20 @@ impl AccountRuntime {
         session_store::save_credential_hint(&profile.login, &relay_url);
         self.token_expired.store(false, Ordering::Relaxed);
 
-        if let Err(error) = session_store::save_session_with_device(
-            &token,
-            &user_id,
-            &master_key,
+        if let Err(error) = session_store::save_issued_session(
+            &session,
             &relay_url,
-            Some(device.device_id.as_str()),
-        ) {
+            Some(&device.device_id),
+            previous_account_context
+                .as_ref()
+                .map(|context| context.session.token.as_str()),
+        )
+        .await
+        {
             log::warn!("Failed to persist session: {error}");
         }
         let generation = transition.finish();
+        self.routing_intent.request(generation);
         let routing = self
             .host
             .start_device_routing(AccountRoutingStartRequest {
@@ -440,20 +709,33 @@ impl AccountRuntime {
         revoke_replaced_account_context(&client, previous_account_context, &relay_url, &token)
             .await;
         let routing_standby = routing.is_ok() && self.host.device_routing_is_standby().await;
+        let display_name = self.identity().await.map(|identity| identity.display_name);
 
         Ok(AccountLoginResult {
             user_id,
             relay_url,
             routing_owner_replaced: retired_background_owner,
-            routing_connected: routing.is_ok() && !routing_standby,
+            routing_connected: routing.is_ok()
+                && !routing_standby
+                && self.host.device_routing_is_active().await,
             routing_standby,
             routing_error: routing.err().map(|error| error.to_string()),
+            display_name,
         })
+    }
+
+    pub fn cancel_device_routing(&self) {
+        self.routing_intent.cancel();
+    }
+
+    pub fn device_routing_requested(&self, generation: u64) -> bool {
+        self.account_context_is_current(generation) && self.routing_intent.requested(generation)
     }
 
     pub async fn restore_device_routing(self: &Arc<Self>, device_name: &str) -> Result<()> {
         let generation = self.account_context_generation();
         let (session, relay_url) = self.read_account_context_for_generation(generation).await?;
+        self.routing_intent.request(generation);
         self.host
             .start_device_routing(AccountRoutingStartRequest {
                 session,
@@ -467,23 +749,23 @@ impl AccountRuntime {
     pub async fn logout(&self) -> Result<()> {
         let mut identity = openbitfun_services_integrations::account_identity::AccountIdentityClient::from_environment().await?;
         identity.logout().await?;
+        // The new-version directory session goes with the identity.
+        self.directory.sign_out().await;
         let transition = self.begin_account_transition().await;
         self.host.stop_device_routing().await;
         if self.host.request_background_routing_owner_shutdown() {
             log::info!("Signalled the background account routing owner to shut down");
         }
-        if let Ok((session, relay_url)) = self.read_account_context_raw().await {
+        let active = self.read_account_context_raw().await.ok();
+        if let Some((session, _)) = &active {
             if let Err(error) =
                 crate::service::filesystem::upload::retire_account_uploads(&session.user_id).await
             {
                 log::warn!("Failed to clean up retired account uploads: {error}");
             }
-            let _ = AccountClient::new()
-                .revoke_token(&relay_url, &session)
-                .await;
         }
         *self.account_context.write().await = None;
-        session_store::clear_session();
+        session_store::logout_session(active, true).await;
         session_store::clear_credential_hint();
         self.token_expired.store(false, Ordering::Relaxed);
         transition.finish();
@@ -495,6 +777,18 @@ impl AccountRuntime {
         account_generation: u64,
         expected_token: &str,
     ) -> bool {
+        if let Ok((session, relay)) = self
+            .read_account_context_for_generation(account_generation)
+            .await
+        {
+            if session.token != expected_token {
+                return false;
+            }
+            if session_store::has_saved_replacement(&session, &relay) {
+                self.renewal_wake.notify_one();
+                return false;
+            }
+        }
         let Some(transition) = self
             .begin_account_transition_if_current(account_generation)
             .await
@@ -523,7 +817,9 @@ impl AccountRuntime {
             }
         }
         self.token_expired.store(true, Ordering::Relaxed);
-        session_store::clear_session();
+        if let Err(error) = session_store::clear_rejected_session(expected_token) {
+            log::warn!("Failed to clear rejected session: {error}");
+        }
         transition.finish();
         true
     }
@@ -539,30 +835,26 @@ impl AccountRuntime {
         })
     }
 
-    pub async fn relay_capabilities(&self) -> Result<Vec<String>> {
-        let generation = self.account_context_generation();
-        let (_, relay_url) = self.read_account_context_for_generation(generation).await?;
-        let capabilities = AccountClient::new().relay_capabilities(&relay_url).await?;
-        if !self.account_context_is_current(generation) {
-            return Err(anyhow!("account context changed"));
-        }
-        Ok(capabilities)
-    }
-
     pub async fn update_device_alias(
         &self,
         device_id: &str,
         device_alias: Option<&str>,
     ) -> Result<()> {
-        let generation = self.account_context_generation();
-        let (session, relay_url) = self.read_account_context_for_generation(generation).await?;
-        AccountClient::new()
-            .update_device_alias(&relay_url, &session, device_id, device_alias)
-            .await?;
-        if !self.account_context_is_current(generation) {
-            return Err(anyhow!("account context changed"));
+        let (session, directory_url) = self.read_directory_context().await?;
+        let token = session.token.clone();
+        match AccountClient::new()
+            .update_device_alias(&directory_url, &session, device_id, device_alias)
+            .await
+        {
+            Err(error) if error_indicates_expired_token(&format!("{error:#}")) => {
+                self.invalidate_directory_session(&token).await;
+                let (session, directory_url) = self.read_directory_context().await?;
+                AccountClient::new()
+                    .update_device_alias(&directory_url, &session, device_id, device_alias)
+                    .await
+            }
+            other => other,
         }
-        Ok(())
     }
 
     pub async fn list_devices(&self) -> Result<Vec<AccountDevice>> {
@@ -600,10 +892,16 @@ impl AccountRuntime {
         } else {
             Vec::new()
         };
+        let identity = if logged_in {
+            self.identity().await
+        } else {
+            None
+        };
         AccountSnapshot {
             logged_in,
             info,
             devices,
+            identity,
         }
     }
 
@@ -760,6 +1058,48 @@ mod tests {
 
     pub(super) fn test_runtime() -> Arc<AccountRuntime> {
         AccountRuntime::new(Arc::new(TestAccountRuntimeHost))
+    }
+
+    /// The new-version directory session stands on its own: it is served
+    /// while the legacy relay context is signed out, and a 401 drops it.
+    #[tokio::test]
+    async fn directory_context_does_not_need_the_legacy_relay_context() {
+        use openbitfun_services_integrations::remote_connect::directory_session::DirectoryLogin;
+        struct Issued;
+        #[async_trait]
+        impl DirectoryLogin for Issued {
+            async fn login(&self, _url: &str, device: &DeviceIdentity) -> Result<AccountSession> {
+                Ok(AccountSession::new(
+                    format!("directory-{}", device.device_id),
+                    "42".into(),
+                    [9; 32],
+                ))
+            }
+            async fn revoke(&self, _url: &str, _session: &AccountSession) {}
+            async fn ensure(&self, _url: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+        let directory = Arc::new(DirectorySessions::new(
+            "http://127.0.0.1:9/directory",
+            Arc::new(Issued),
+        ));
+        let device = DeviceIdentity {
+            device_id: "d".repeat(32),
+            device_name: "Test".into(),
+            mac_address: "00:00:00:00:00:02".into(),
+        };
+        directory.context(&device).await.unwrap();
+        let runtime =
+            AccountRuntime::new_with_directory(Arc::new(TestAccountRuntimeHost), directory);
+        assert!(runtime.read_account_context().await.is_err());
+        let (session, url) = runtime.read_directory_context().await.unwrap();
+        assert_eq!(url, "http://127.0.0.1:9/directory");
+        assert_eq!(runtime.directory_url(), url);
+        assert_eq!(runtime.registration_url().unwrap(), url);
+        assert_eq!(session.user_id, "42");
+        runtime.invalidate_directory_session(&session.token).await;
+        assert!(runtime.directory.cached().await.is_none());
     }
 
     #[tokio::test]

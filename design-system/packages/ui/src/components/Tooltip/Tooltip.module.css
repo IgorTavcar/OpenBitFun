@@ -137,19 +137,4 @@
       box-shadow: none;
     }
   }
-
-  @media (prefers-reduced-motion: reduce) {
-    .root {
-      transition: opacity 80ms ease;
-      transform: none;
-    }
-
-    .root[data-openbitfun-state="visible"] {
-      transform: none;
-    }
-
-    .root[data-instant="true"] {
-      transition-duration: 0ms;
-    }
-  }
 }

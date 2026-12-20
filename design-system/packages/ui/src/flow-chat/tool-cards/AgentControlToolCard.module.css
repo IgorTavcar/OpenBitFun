@@ -186,10 +186,6 @@
     border-block-start: var(--openbitfun-border-width-default) solid var(--openbitfun-color-border-subtle);
   }
   .previewDescription { margin: 0; white-space: pre-wrap; }
-
-  @media (prefers-reduced-motion: reduce) {
-    .root, .surface { transition: none; }
-  }
   @media (forced-colors: active) {
     .root { border-color: ButtonText; }
   }

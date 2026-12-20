@@ -11,6 +11,8 @@ import {
 } from './rules/feature-rules.mjs';
 
 const SKIPPED_DIRECTORIES = new Set([
+  // NSH's generated build workspaces (gitignored tool output, like `target`).
+  '.nsh',
   '.openbitfun',
   '.claude',
   '.cursor',
@@ -50,15 +52,33 @@ function repositoryPath(root, path) {
 
 // Reviewed crates.io copies remain external dependencies, not product owners.
 // Resolved feature checks still include them and their full dependency closure.
+const EMBEDDED_SDK_PACKAGES = new Map([
+  ['third_party/agent-sdk/src/crates/core/Cargo.toml', { name: 'obf-agent-core', version: '0.1.0' }],
+  ['third_party/agent-sdk/src/crates/providers/Cargo.toml', { name: 'obf-agent-providers', version: '0.1.0' }],
+  ['third_party/agent-sdk/src/crates/runtime/Cargo.toml', { name: 'obf-agent-runtime', version: '0.1.1' }],
+]);
+const EMBEDDED_SDK_NAMES = new Set(Array.from(EMBEDDED_SDK_PACKAGES.values(), (pkg) => pkg.name));
+
 const VENDORED_EXTERNAL_PACKAGES = new Map([
-  ['third_party/eioc/Cargo.toml', { name: 'eioc', version: '0.5.0' }],
+  ['third_party/glass/Cargo.toml', { name: 'glass-media', version: '0.24.1' }],
+  ['third_party/glass/gst/Cargo.toml', { name: 'glass-gst', version: '0.24.1' }],
+  ...EMBEDDED_SDK_PACKAGES,
   ['third_party/screenshots/Cargo.toml', { name: 'screenshots', version: '0.8.10' }],
-  ['third_party/tao/Cargo.toml', { name: 'tao', version: '0.36.0' }],
-  ['third_party/wry/Cargo.toml', { name: 'wry', version: '0.56.0' }],
+  // OpenBitFun Link: the modified EasyTier v2.7.1 library crates (LGPL-3.0;
+  // see third_party/easytier/OPENBITFUN-PATCH.md) and their protobuf codegen tool.
+  ['third_party/easytier/easytier/Cargo.toml', { name: 'easytier', version: '2.7.1' }],
+  ['third_party/easytier/easytier-core/Cargo.toml', { name: 'easytier-core', version: '2.7.1' }],
+  ['third_party/easytier/easytier-proto/Cargo.toml', { name: 'easytier-proto', version: '2.7.1' }],
+  ['third_party/easytier/easytier-proto/codegen/Cargo.toml', { name: 'easytier-proto-codegen', version: '0.0.0' }],
 ]);
 
+// Vendored workspaces whose own root manifest has no package (the EasyTier
+// fork keeps upstream's workspace so its members inherit their versions).
+const VENDORED_EXTERNAL_WORKSPACES = new Set(['third_party/easytier/Cargo.toml', 'third_party/agent-sdk/Cargo.toml']);
+
 function isVendoredExternalManifest(root, manifestPath) {
-  return VENDORED_EXTERNAL_PACKAGES.has(repositoryPath(root, manifestPath));
+  const repoPath = repositoryPath(root, manifestPath);
+  return VENDORED_EXTERNAL_PACKAGES.has(repoPath) || VENDORED_EXTERNAL_WORKSPACES.has(repoPath);
 }
 
 function layerForManifest(manifestPath, { root, crateLayoutRules }) {
@@ -68,7 +88,7 @@ function layerForManifest(manifestPath, { root, crateLayoutRules }) {
   }
   const cratePath = repoManifestPath.replace(/\/Cargo\.toml$/, '');
 
-  if (cratePath.startsWith('src/apps/') || cratePath === 'OpenBitFun-Installer/src-tauri') {
+  if (cratePath.startsWith('src/apps/')) {
     return 'apps';
   }
 
@@ -167,7 +187,7 @@ const SERVICES_INTEGRATIONS_TOKIO_FEATURES = new Map([
   ['review-platform', ['fs', 'io-util', 'sync']],
   ['speech', ['fs', 'io-util', 'macros', 'rt', 'sync']],
   ['speech-realtime', ['fs', 'io-util', 'macros', 'net', 'rt', 'sync', 'time']],
-  ['workspace-search', ['io-util', 'rt', 'sync', 'time']],
+  ['workspace-search', ['rt', 'sync', 'time']],
   ['script-tool-runtime', ['io-util', 'process', 'rt', 'sync', 'time']],
   ['ptc-runtime', ['io-util', 'process', 'rt', 'sync', 'time']],
 ]);
@@ -184,8 +204,10 @@ const SERVICES_CORE_TOKIO_FEATURES = new Map([
   ['session-recovery', ['fs', 'rt', 'sync', 'time']],
   ['permission', ['rt']],
   ['process-runtime', ['io-util', 'process', 'rt', 'time']],
+  ['offline-renderer', ['io-util', 'process', 'rt', 'time']],
   ['session-search', ['rt']],
   ['workspace-instructions', ['fs', 'io-util', 'rt']],
+  ['workspace-reader', ['fs', 'rt']],
   ['workspace-text-runtime', ['rt']],
   ['workspace-runtime', ['fs', 'io-util', 'process', 'rt', 'sync', 'time']],
   ['workspace-transfer', ['fs', 'io-util', 'rt', 'sync']],
@@ -330,13 +352,19 @@ const REQWEST_PACKAGE_PROFILES = new Map([
     servicesOwners: true,
   }],
   ['openbitfun-ai-adapters', {
+    dependencyFeatures: ['rustls-no-provider'],
+    kind: 'dev',
+    optional: false,
+    tlsProviderDependency: 'openbitfun-services-core',
+  }],
+  ['obf-agent-providers', {
     dependencyFeatures: ['http2', 'json', 'rustls-no-provider', 'socks', 'stream'],
     optional: false,
-    allowedPackageFeatureRefs: new Set(['reqwest/form']),
     requiredPackageFeatureRefs: new Map([
-      ['subscription-auth', new Set(['reqwest/form'])],
+
+      // Firefly exchanges OAuth credentials as a form. Stable Image requires multipart form data.
+      ['image-generation', new Set(['reqwest/form', 'reqwest/multipart'])],
     ]),
-    tlsProviderDependency: 'openbitfun-services-core',
   }],
   ['openbitfun-cli', {
     dependencyFeatures: ['http2', 'rustls-no-provider', 'stream'],
@@ -357,6 +385,40 @@ const REQWEST_PACKAGE_PROFILES = new Map([
     dependencyFeatures: ['json', 'rustls-no-provider'],
     optional: false,
   }],
+  // Link fetches the account's network credentials and join token from the
+  // issuer: one bounded JSON POST over HTTPS.
+  ['openbitfun-link', {
+    dependencyFeatures: ['json', 'rustls-no-provider'],
+    optional: false,
+    tlsProviderDependency: 'openbitfun-services-core',
+  }],
+  // Remote Desktop drives local Sunshine & Moonlight-Web loopback JSON APIs.
+  ['openbitfun-remote-desktop', {
+    dependencyFeatures: ['json', 'rustls-no-provider'],
+    optional: false,
+    tlsProviderDependency: 'openbitfun-services-core',
+  }],
+  // The browser gateway signs browsers in through the identity authority and
+  // reads the account device directory: bounded JSON requests over HTTPS.
+  ['openbitfun-link-gateway', {
+    dependencyFeatures: ['json', 'rustls-no-provider'],
+    optional: false,
+    tlsProviderDependency: 'openbitfun-services-core',
+  }],
+  // The cloud agent verifies identity tokens and reads the account device
+  // directory: bounded JSON requests over HTTPS.
+  ['openbitfun-superagent', {
+    dependencyFeatures: ['json', 'rustls-no-provider'],
+    optional: false,
+    tlsProviderDependency: 'openbitfun-services-core',
+  }],
+  // The phone app's native module signs in (identity service) and reads the
+  // account device directory: bounded JSON requests over HTTPS.
+  ['openbitfun-mobile-native', {
+    dependencyFeatures: ['json', 'rustls-no-provider'],
+    optional: false,
+    tlsProviderDependency: 'openbitfun-services-core',
+  }],
 ]);
 
 function findReqwestPackageProfileViolations(pkg, profile) {
@@ -368,14 +430,14 @@ function findReqwestPackageProfileViolations(pkg, profile) {
     violations.push({
       path: pkg.manifest_path,
       line: 1,
-      message: `${pkg.name} must declare exactly one normal Reqwest dependency`,
+      message: `${pkg.name} must declare exactly one ${profile.kind ?? 'normal'} Reqwest dependency`,
     });
     return violations;
   }
 
   const dependency = dependencies[0];
   if (
-    (dependency.kind ?? null) !== null
+    (dependency.kind ?? null) !== (profile.kind ?? null)
     || (dependency.rename ?? null) !== null
     || (dependency.target ?? null) !== null
   ) {
@@ -383,7 +445,7 @@ function findReqwestPackageProfileViolations(pkg, profile) {
       path: pkg.manifest_path,
       line: 1,
       message:
-        `${pkg.name} Reqwest dependency must be an unrenamed, non-target-specific normal dependency`,
+        `${pkg.name} Reqwest dependency must be an unrenamed, non-target-specific ${profile.kind ?? 'normal'} dependency`,
     });
   }
   if (dependency.uses_default_features !== false) {
@@ -426,10 +488,11 @@ function findReqwestPackageProfileViolations(pkg, profile) {
     violations.push(...findServicesIntegrationsReqwestFeatureViolations(pkg));
   } else {
     for (const [featureName, references] of Object.entries(pkg.features ?? {})) {
+      const reviewedReferences = profile.requiredPackageFeatureRefs?.get(featureName);
       for (const reference of reqwestDependencyFeatureReferences(references)) {
         if (
           (reference.startsWith('reqwest/') || reference.startsWith('reqwest?/'))
-          && !profile.allowedPackageFeatureRefs?.has(reference)
+          && !reviewedReferences?.has(reference)
         ) {
           violations.push({
             path: pkg.manifest_path,
@@ -457,7 +520,7 @@ function findReqwestPackageProfileViolations(pkg, profile) {
   if (profile.tlsProviderDependency) {
     const providerDependencies = (pkg.dependencies ?? []).filter(
       (candidate) => candidate.name === profile.tlsProviderDependency
-        && (candidate.kind ?? null) === null
+        && (candidate.kind ?? null) === (profile.kind ?? null)
         && (candidate.target ?? null) === null,
     );
     if (
@@ -519,9 +582,21 @@ const THIRD_PARTY_CAPABILITY_PROFILES = new Map([
   ['axum', {
     label: 'Axum',
     packages: new Map([
+      ['openbitfun-acp', dependencyProfile(['json'], { optional: true })],
       ['openbitfun-ai-adapters', dependencyProfile(['json'], { kind: 'dev' })],
+      ['obf-agent-providers', dependencyProfile(['json'], { kind: 'dev' })],
       ['openbitfun-core', dependencyProfile(['json'], { optional: true })],
-      ['openbitfun-desktop', dependencyProfile(['json'])],
+      // Desktop's backend-protocol listener (OBP over WebSocket, loopback and LAN).
+      ['openbitfun-desktop', dependencyProfile(['json', 'ws'])],
+      // Ephemeral viewer socket, loopback only, built exclusively with the media helper.
+      ['openbitfun-rd-stream', dependencyProfile(['json', 'ws'], { optional: true })],
+      // Browser gateway: sign-in JSON API and the WebSocket byte pipe.
+      ['openbitfun-link-gateway', dependencyProfile(['json', 'ws'])],
+      // Cloud agent: health and first-use JSON routes, the entries' WebSocket.
+      ['openbitfun-superagent', dependencyProfile(['json', 'ws'])],
+      // The shared OBP crate's listeners (feature `server`): JSON routes and
+      // the WebSocket upgrade, for the desktop backend and the CLI host.
+      ['openbitfun-obp', dependencyProfile(['json', 'ws'], { optional: true })],
       ['openbitfun-miniapp-market-server', dependencyProfile(['json'])],
       ['openbitfun-miniapp-market-service', dependencyProfile(['json'])],
       ['openbitfun-relay-server', dependencyProfile([])],
@@ -546,6 +621,13 @@ const THIRD_PARTY_CAPABILITY_PROFILES = new Map([
   ['image', {
     label: 'Image',
     packages: new Map([
+      ['obf-agent-providers', dependencyProfile([], {
+        optional: true,
+        useDefaultFeatures: false,
+        ownerFeatureCapabilities: new Map([
+          ['vision-input', ['bmp', 'gif', 'jpeg', 'png', 'webp']],
+        ]),
+      })],
       ['openbitfun-computer-use', dependencyProfile(['jpeg', 'png'], { useDefaultFeatures: false })],
       ['openbitfun-services-core', dependencyProfile([], {
         optional: true,
@@ -564,12 +646,19 @@ const THIRD_PARTY_CAPABILITY_PROFILES = new Map([
       })],
       // Desktop owns bounded controller-local drag thumbnail decoding.
       // Keep only its raster input formats and PNG/JPEG output codecs.
-      // Independent MiniApp windows decode only their host-generated PNG icon.
-      ['openbitfun-miniapp-shell', dependencyProfile(['png'], { useDefaultFeatures: false })],
       ['openbitfun-desktop', dependencyProfile(['bmp', 'gif', 'jpeg', 'png', 'webp'], {
         useDefaultFeatures: false,
       })],
       ['openbitfun-miniapp-market-service', dependencyProfile(['jpeg', 'png', 'webp'], {
+        useDefaultFeatures: false,
+      })],
+      // Remote Desktop clipboard channel encodes/decodes lossless PNG screenshots only.
+      ['openbitfun-rd-stream', dependencyProfile(['jpeg', 'png'], {
+        optional: true,
+        useDefaultFeatures: false,
+      })],
+      ['openbitfun-remote-desktop', dependencyProfile(['png'], {
+        optional: true,
         useDefaultFeatures: false,
       })],
       ['openbitfun-services-integrations', dependencyProfile([], {
@@ -595,10 +684,39 @@ const THIRD_PARTY_CAPABILITY_PROFILES = new Map([
     packages: new Map([
       // Responses upgrades use the existing Reqwest proxy/TLS policy. This owner
       // needs WebSocket framing/handshake, not a second TCP/TLS connector.
-      ['openbitfun-ai-adapters', dependencyProfile(['handshake'], { useDefaultFeatures: false })],
+      ['obf-agent-providers', dependencyProfile(['handshake'], { useDefaultFeatures: false })],
       ['openbitfun-core', { ...dependencyProfile([], { optional: true }),
         devProfile: dependencyProfile([], { kind: 'dev' }),
       }],
+      // OBP listener integration tests drive the real server as a plain and a
+      // TLS WebSocket client; the listener itself is the Axum `ws` server. The
+      // mesh client (OBP to another account device) needs only the WebSocket
+      // handshake over its own SOCKS5 + TLS stream.
+      ['openbitfun-desktop', {
+        ...dependencyProfile(['handshake'], { useDefaultFeatures: false }),
+        devProfile: dependencyProfile(['connect', 'rustls-tls-native-roots'], {
+          kind: 'dev',
+          useDefaultFeatures: false,
+        }),
+      }],
+      // Browser gateway route tests drive the pipe as a plain WebSocket client.
+      ['openbitfun-link-gateway', dependencyProfile(['connect'], {
+        kind: 'dev',
+        useDefaultFeatures: false,
+      })],
+      // The shared OBP crate: the controller client needs only the WebSocket
+      // handshake over its own Link stream + TLS (feature `client`); its
+      // listener tests drive the server as a plain and a TLS client.
+      ['openbitfun-obp', {
+        ...dependencyProfile(['handshake'], { optional: true, useDefaultFeatures: false }),
+        devProfile: dependencyProfile(['connect', 'handshake', 'rustls-tls-native-roots'], {
+          kind: 'dev',
+          useDefaultFeatures: false,
+        }),
+      }],
+      // The phone app's OBP client: the WebSocket handshake over its own Link
+      // stream + TLS (no connector of its own).
+      ['openbitfun-mobile-native', dependencyProfile(['handshake'], { useDefaultFeatures: false })],
       // Loopback WebSocket lifecycle regressions only; the relay runtime is
       // an Axum server and does not acquire a TLS/client capability.
       ['openbitfun-relay-service', dependencyProfile(['connect', 'handshake'], {
@@ -1078,9 +1196,7 @@ export function findServicesIntegrationsReqwestFeatureViolations(pkg) {
     ['miniapp-runtime', ['reqwest/stream']],
     ['models-dev', ['reqwest/system-proxy']],
     ['remote-connect', ['reqwest/json', 'reqwest/multipart', 'reqwest/query']],
-    ['remote-ssh-concrete', ['reqwest/stream']],
     ['review-platform', ['reqwest/json', 'reqwest/query', 'reqwest/stream']],
-    ['speech', ['reqwest/stream']],
     ['web-tools', ['reqwest/json']],
   ]);
 
@@ -1370,6 +1486,11 @@ export function findCargoLayerViolations(
       if (!dependency.path || repositoryPath(root, dependency.path) === null) {
         continue;
       }
+      // Reviewed vendored copies used by path (the EasyTier fork) are
+      // external dependencies, not product layers.
+      if (isVendoredExternalManifest(root, join(dependency.path, 'Cargo.toml'))) {
+        continue;
+      }
 
       const targetManifestKey = normalizedPath(join(dependency.path, 'Cargo.toml'));
       const targetPackage = packageByManifest.get(targetManifestKey);
@@ -1445,7 +1566,7 @@ export function findProductEntrypointCoreFeatureViolations(
   const coreCompatibilityReviewedFeatures = [
     'agent-runtime',
     'document-read',
-    'subscription-auth',
+
     'external-sources',
     'tools-basic',
     'tools-git',
@@ -1471,8 +1592,12 @@ export function findProductEntrypointCoreFeatureViolations(
       // of inheriting it from `external-sources`.
       'file-watch',
       'plugin-runtime',
+      'ptc-runtime',
       'opencode-plugin-host',
       'ssh-remote',
+      // Peer commands for configured skill sources and Git message generation.
+      'skill-market',
+      'function-agents',
       // Outbound controller for `openbitfun dispatch outbound`.
       'dispatch-store',
     ]],
@@ -1508,7 +1633,7 @@ export function findProductEntrypointCoreFeatureViolations(
     'runtime-services',
     'scheduled-jobs',
     'script-tool-runtime',
-    'subscription-auth',
+
     'terminal',
     'tool-packs',
     'tools-agent-control',
@@ -1540,7 +1665,10 @@ export function findProductEntrypointCoreFeatureViolations(
       'decision-model-credentials',
       'i18n-runtime',
       'plugin-runtime',
+      'ptc-runtime',
       'product-search',
+      'function-agents',
+      'skill-market',
       'opencode-plugin-host',
       'remote-connect',
       'dispatch-store',
@@ -2661,6 +2789,7 @@ export function collectCargoMetadataGraph({
   loadMetadata = (manifestPath, options) => loadCargoMetadata(manifestPath, root, options),
 }) {
   const packagesByManifest = new Map();
+  const embeddedSdkPackages = [];
   const dependenciesByKey = new Map();
   const resolvedPackageFeaturesByKey = new Map();
   const coveredManifests = new Set();
@@ -2686,6 +2815,9 @@ export function collectCargoMetadataGraph({
     });
     const workspaceMemberIds = new Set(metadata.workspace_members ?? []);
     for (const pkg of metadata.packages ?? []) {
+      if (manifestKey === workspaceManifest && EMBEDDED_SDK_NAMES.has(pkg.name)) {
+        embeddedSdkPackages.push(pkg);
+      }
       if (repositoryPath(root, pkg.manifest_path) === null) {
         continue;
       }
@@ -2719,6 +2851,7 @@ export function collectCargoMetadataGraph({
 
   return {
     packages: [...packagesByManifest.values()],
+    embeddedSdkPackages,
     resolvedDependencies: [...dependenciesByKey.values()],
     resolvedPackageFeatures: [...resolvedPackageFeaturesByKey.values()],
   };
@@ -2749,13 +2882,34 @@ export function checkCargoDependencyLayersSafely({ root, crateLayoutRules }) {
   }
 }
 
+export function findEmbeddedSdkSourceViolations(embeddedSdkPackages, root) {
+  const sdkSourceViolations = [];
+  for (const [path, { name, version }] of EMBEDDED_SDK_PACKAGES) {
+    const matches = embeddedSdkPackages.filter((pkg) => pkg.name === name);
+    if (matches.length !== 1 || matches[0].source != null || matches[0].version !== version
+      || repositoryPath(root, matches[0].manifest_path) !== path) {
+      sdkSourceViolations.push({
+        path: 'Cargo.toml',
+        line: 1,
+        message: `Product workspace must resolve exactly one ${name} ${version} from ${path}`,
+      });
+    }
+  }
+  return sdkSourceViolations;
+}
+
 export function checkCargoDependencyBoundaries({ root, crateLayoutRules }) {
   const {
     packages,
+    embeddedSdkPackages,
     resolvedDependencies,
     resolvedPackageFeatures,
   } = collectCargoMetadataGraph({ root });
+  const provider = embeddedSdkPackages.filter((pkg) => pkg.name === 'obf-agent-providers');
   return [
+    ...findEmbeddedSdkSourceViolations(embeddedSdkPackages, root),
+    ...findReqwestDependencyFeatureViolations(provider),
+    ...findThirdPartyCapabilityFeatureViolations(provider),
     ...findCargoLayerViolations(
       packages,
       { root, crateLayoutRules },

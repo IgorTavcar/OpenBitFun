@@ -4,7 +4,8 @@
 //! keeping provider-specific product semantics inside `ReviewPlatformService`.
 
 use crate::agentic::tools::framework::{
-    Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext, ValidationResult,
+    PermissionIntent, Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext,
+    ValidationResult,
 };
 use crate::service::review_platform::{
     ReviewPlatformApprovalRequest, ReviewPlatformCreatePullRequestRequest,
@@ -269,6 +270,29 @@ When returning pull request results to the user, include the provider web URL so
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": [
+                "action",
+                "repository_path",
+                "remote_id",
+                "pull_request_id",
+                "state",
+                "section",
+                "page",
+                "per_page",
+                "ci_item_id",
+                "ci_item_name",
+                "title",
+                "source_branch",
+                "target_branch",
+                "body",
+                "draft",
+                "thread_id",
+                "event",
+                "resolved",
+                "platform",
+                "host",
+                "token"
+            ],
             "properties": {
                 "action": {
                     "type": "string",
@@ -306,10 +330,12 @@ When returning pull request results to the user, include the provider web URL so
                 },
                 "page": {
                     "type": "integer",
+                    "minimum": 1,
                     "description": "Page number for list_pull_requests, get_workspace_snapshot, or get_pull_request_detail_page."
                 },
                 "per_page": {
                     "type": "integer",
+                    "minimum": 1,
                     "description": "Page size for list_pull_requests, get_workspace_snapshot, or get_pull_request_detail_page."
                 },
                 "state": {
@@ -328,11 +354,11 @@ When returning pull request results to the user, include the provider web URL so
                 },
                 "ci_item_name": {
                     "type": "string",
-                    "description": "CI item display name for get_pull_request_ci_log; used by providers that need a job name fallback."
+                    "description": "CI item display name (required for get_pull_request_ci_log; copy from get_pull_request ci entries)."
                 },
                 "platform": {
                     "type": "string",
-                    "enum": ["github", "gitlab", "gitcode", "gitee", "unknown"],
+                    "enum": ["gitlab", "gitcode", "gitee"],
                     "description": "GitLab, GitCode, or Gitee platform kind for update_auth_token or clear_auth_token. GitHub uses local gh authentication."
                 },
                 "host": {
@@ -388,9 +414,9 @@ When returning pull request results to the user, include the provider web URL so
             "properties": {
                 "action": {"type": "string"},
                 "repositoryPath": {"type": "string"},
-                "remoteId": {"type": "string"},
+                "remoteId": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                 "status": {"type": "string"},
-                "authChallenge": {"type": "object", "additionalProperties": true},
+                "authChallenge": {"anyOf": [{"type": "object", "additionalProperties": true}, {"type": "null"}]},
                 "openPanel": {"anyOf": [{"type": "object", "additionalProperties": true}, {"type": "null"}]},
                 "snapshot": {"type": "object", "additionalProperties": true},
                 "pullRequest": {"type": "object", "additionalProperties": true},
@@ -402,13 +428,13 @@ When returning pull request results to the user, include the provider web URL so
                 "section": {"type": "string"},
                 "pagination": {"type": "object", "additionalProperties": true},
                 "items": {"type": "array", "items": {}},
-                "total": {"type": "integer"},
+                "total": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
                 "hasNext": {"type": "boolean"},
                 "pullRequestId": {"type": "string"},
                 "ciItemId": {"type": "string"},
-                "log": {"type": "string"},
+                "log": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                 "truncated": {"type": "boolean"},
-                "message": {"type": "string"},
+                "message": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                 "result": {"type": "object", "additionalProperties": true},
                 "remotes": {"type": "array", "items": {"type": "object", "additionalProperties": true}}
             },
@@ -425,6 +451,56 @@ When returning pull request results to the user, include the provider web URL so
         input
             .and_then(Self::action)
             .is_some_and(|action| !WRITE_ACTIONS.contains(&action))
+    }
+
+    fn permission_intents(
+        &self,
+        input: &Value,
+        context: &ToolUseContext,
+    ) -> OpenBitFunResult<Vec<PermissionIntent>> {
+        let readonly = matches!(
+            Self::action(input),
+            Some(
+                ACTION_WORKSPACE_SNAPSHOT
+                    | ACTION_LIST_REMOTES
+                    | ACTION_LIST
+                    | ACTION_COUNT
+                    | ACTION_GET
+                    | ACTION_GET_DETAIL_PAGE
+                    | ACTION_GET_CI_LOG
+            )
+        );
+        let repository = input
+            .get("repository_path")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                context
+                    .workspace
+                    .as_ref()
+                    .map(|workspace| workspace.root_path_string())
+            })
+            .unwrap_or_else(|| "<current-repository>".into());
+        let platform = input
+            .get("platform")
+            .and_then(Value::as_str)
+            .unwrap_or("current");
+        let pull_request = input
+            .get("pull_request_id")
+            .and_then(Value::as_str)
+            .unwrap_or("repository");
+        let mut intent = PermissionIntent::new(
+            if readonly {
+                "review.read"
+            } else {
+                "review.write"
+            },
+            vec![format!("{platform}:{repository}:{pull_request}")],
+        );
+        if input.get("pull_request_id").is_none() {
+            intent.save_resources.clear();
+        }
+        Ok(vec![intent])
     }
 
     async fn validate_input(
@@ -579,31 +655,74 @@ When returning pull request results to the user, include the provider web URL so
                 let Some(snapshot) = snapshot else {
                     return "Review platform workspace snapshot loaded.".to_string();
                 };
-                let remotes = snapshot
+                let remote_items = snapshot
                     .get("remotes")
                     .and_then(Value::as_array)
-                    .map(|items| items.len())
-                    .unwrap_or(0);
-                let prs = snapshot
+                    .map(|items| items.as_slice())
+                    .unwrap_or(&[]);
+                let pr_items = snapshot
                     .get("pullRequests")
                     .and_then(Value::as_array)
-                    .map(|items| items.len())
-                    .unwrap_or(0);
+                    .map(|items| items.as_slice())
+                    .unwrap_or(&[]);
                 let selected = snapshot
                     .get("selectedRemoteId")
                     .and_then(Value::as_str)
                     .unwrap_or("none");
                 let message = snapshot.get("message").and_then(Value::as_str);
-                match message {
+                let mut lines = vec![match message {
                     Some(message) if !message.is_empty() => format!(
                         "Loaded review platform snapshot: selected remote {}, {} remotes, {} pull requests. {}",
-                        selected, remotes, prs, message
+                        selected,
+                        remote_items.len(),
+                        pr_items.len(),
+                        message
                     ),
                     _ => format!(
                         "Loaded review platform snapshot: selected remote {}, {} remotes, {} pull requests.",
-                        selected, remotes, prs
+                        selected,
+                        remote_items.len(),
+                        pr_items.len()
                     ),
+                }];
+                if let Some(states) = snapshot
+                    .pointer("/capabilities/supportedPullRequestStates")
+                    .and_then(Value::as_array)
+                {
+                    let state_list: Vec<&str> = states.iter().filter_map(Value::as_str).collect();
+                    if !state_list.is_empty() {
+                        lines.push(format!(
+                            "Supported pull request states: {}",
+                            state_list.join(", ")
+                        ));
+                    }
                 }
+                for remote in remote_items {
+                    let id = remote.get("id").and_then(Value::as_str).unwrap_or("");
+                    let name = remote.get("name").and_then(Value::as_str).unwrap_or("");
+                    let platform = remote.get("platform").and_then(Value::as_str).unwrap_or("");
+                    let project = remote
+                        .get("projectPath")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    lines.push(format!(
+                        "- remote_id: {id} | name: {name} | platform: {platform} | project: {project}"
+                    ));
+                }
+                for pr in pr_items.iter().take(20) {
+                    let id = pr.get("id").and_then(Value::as_str).unwrap_or("");
+                    let number = pr.get("number").and_then(Value::as_i64).unwrap_or_default();
+                    let title = pr
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Untitled");
+                    let state = pr.get("state").and_then(Value::as_str).unwrap_or("unknown");
+                    let url = pr.get("webUrl").and_then(Value::as_str).unwrap_or("");
+                    lines.push(format!(
+                        "- PR #{number} (id={id}, state={state}): {title} {url}"
+                    ));
+                }
+                lines.join("\n")
             }
             ACTION_COUNT => {
                 let remote_id = output.get("remoteId").and_then(Value::as_str).unwrap_or("");
@@ -693,28 +812,136 @@ When returning pull request results to the user, include the provider web URL so
                     .get("title")
                     .and_then(Value::as_str)
                     .unwrap_or("Untitled");
+                let state = pr.get("state").and_then(Value::as_str).unwrap_or("");
                 let url = pr.get("webUrl").and_then(Value::as_str).unwrap_or("");
                 let files = output
                     .get("files")
                     .and_then(Value::as_array)
-                    .map(|items| items.len())
-                    .unwrap_or(0);
+                    .map(|items| items.as_slice())
+                    .unwrap_or(&[]);
                 let threads = output
                     .get("threads")
                     .and_then(Value::as_array)
-                    .map(|items| items.len())
-                    .unwrap_or(0);
-                if url.is_empty() {
+                    .map(|items| items.as_slice())
+                    .unwrap_or(&[]);
+                let commits = output
+                    .get("commits")
+                    .and_then(Value::as_array)
+                    .map(|items| items.as_slice())
+                    .unwrap_or(&[]);
+                let ci_items = output
+                    .get("ci")
+                    .and_then(Value::as_array)
+                    .map(|items| items.as_slice())
+                    .unwrap_or(&[]);
+                let header = if url.is_empty() {
                     format!(
-                        "Loaded PR #{} {} ({} files, {} threads)",
-                        number, title, files, threads
+                        "Loaded PR #{} {} ({} files, {} threads, {} commits, {} CI checks){}",
+                        number,
+                        title,
+                        files.len(),
+                        threads.len(),
+                        commits.len(),
+                        ci_items.len(),
+                        if state.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [state={state}]")
+                        }
                     )
                 } else {
                     format!(
-                        "Loaded [#{} {}]({}) ({} files, {} threads)",
-                        number, title, url, files, threads
+                        "Loaded [#{} {}]({}) ({} files, {} threads, {} commits, {} CI checks){}",
+                        number,
+                        title,
+                        url,
+                        files.len(),
+                        threads.len(),
+                        commits.len(),
+                        ci_items.len(),
+                        if state.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [state={state}]")
+                        }
                     )
+                };
+                let mut parts = vec![header];
+                if let Some(body) = output
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let clipped: String = body.chars().take(4000).collect();
+                    parts.push(format!("Body:\n{clipped}"));
                 }
+                if !files.is_empty() {
+                    let file_lines: Vec<String> = files
+                        .iter()
+                        .take(50)
+                        .map(|f| {
+                            let path = f
+                                .get("path")
+                                .or_else(|| f.get("newPath"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("?");
+                            let status = f.get("status").and_then(Value::as_str).unwrap_or("");
+                            let adds = f.get("additions").and_then(Value::as_u64).unwrap_or(0);
+                            let dels = f.get("deletions").and_then(Value::as_u64).unwrap_or(0);
+                            format!("- {path} ({status} +{adds}/-{dels})")
+                        })
+                        .collect();
+                    parts.push(format!("Files:\n{}", file_lines.join("\n")));
+                }
+                if !ci_items.is_empty() {
+                    let ci_lines: Vec<String> = ci_items
+                        .iter()
+                        .take(30)
+                        .map(|c| {
+                            let id = c
+                                .get("id")
+                                .or_else(|| c.get("ciItemId"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+                            let status = c
+                                .get("conclusion")
+                                .or_else(|| c.get("status"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            format!("- ci_item_id={id} | ci_item_name={name} | status={status}")
+                        })
+                        .collect();
+                    parts.push(format!("CI:\n{}", ci_lines.join("\n")));
+                }
+                if !threads.is_empty() {
+                    let thread_lines: Vec<String> = threads
+                        .iter()
+                        .take(30)
+                        .map(|t| {
+                            let id = t.get("id").and_then(Value::as_str).unwrap_or("");
+                            let path = t.get("path").and_then(Value::as_str).unwrap_or("");
+                            let resolved = t
+                                .get("resolved")
+                                .or_else(|| t.get("isResolved"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let snippet = t
+                                .get("comments")
+                                .and_then(Value::as_array)
+                                .and_then(|cs| cs.first())
+                                .and_then(|c| c.get("body"))
+                                .and_then(Value::as_str)
+                                .map(|b| b.chars().take(200).collect::<String>())
+                                .unwrap_or_default();
+                            format!(
+                                "- thread_id={id} | path={path} | resolved={resolved}: {snippet}"
+                            )
+                        })
+                        .collect();
+                    parts.push(format!("Threads:\n{}", thread_lines.join("\n")));
+                }
+                parts.join("\n\n")
             }
             ACTION_GET_DETAIL_PAGE => {
                 let section = output
@@ -724,8 +951,8 @@ When returning pull request results to the user, include the provider web URL so
                 let items = output
                     .get("items")
                     .and_then(Value::as_array)
-                    .map(|items| items.len())
-                    .unwrap_or(0);
+                    .map(|items| items.as_slice())
+                    .unwrap_or(&[]);
                 let pagination = output.get("pagination");
                 let page = pagination
                     .and_then(|value| value.get("page"))
@@ -735,17 +962,28 @@ When returning pull request results to the user, include the provider web URL so
                     .and_then(|value| value.get("hasNext"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                format!(
+                let header = format!(
                     "Loaded pull request {} page {} with {} items.{}",
                     section,
                     page,
-                    items,
+                    items.len(),
                     if has_next {
                         " More pages are available."
                     } else {
                         ""
                     }
-                )
+                );
+                let serialized = serde_json::to_string(items).unwrap_or_default();
+                let clipped = if serialized.len() > 12000 {
+                    format!(
+                        "{}...(truncated, {} bytes total)",
+                        serialized.chars().take(12000).collect::<String>(),
+                        serialized.len()
+                    )
+                } else {
+                    serialized
+                };
+                format!("{header}\n{clipped}")
             }
             ACTION_GET_CI_LOG => {
                 let ci_item_id = output.get("ciItemId").and_then(Value::as_str).unwrap_or("");
@@ -753,21 +991,37 @@ When returning pull request results to the user, include the provider web URL so
                     .get("truncated")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let log_chars = output
-                    .get("log")
-                    .and_then(Value::as_str)
-                    .map(str::len)
-                    .unwrap_or(0);
-                format!(
-                    "Loaded CI log for {} ({} characters).{}",
+                let log_text = output.get("log").and_then(Value::as_str).unwrap_or("");
+                let message = output.get("message").and_then(Value::as_str).unwrap_or("");
+                let header = format!(
+                    "Loaded CI log for {} ({} characters).{}{}",
                     ci_item_id,
-                    log_chars,
+                    log_text.len(),
                     if truncated {
                         " The log was truncated."
                     } else {
                         ""
+                    },
+                    if message.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {message}")
                     }
-                )
+                );
+                if log_text.is_empty() {
+                    header
+                } else {
+                    let clipped = if log_text.len() > 16000 {
+                        format!(
+                            "{}...(clipped for display, {} chars total)",
+                            log_text.chars().take(16000).collect::<String>(),
+                            log_text.len()
+                        )
+                    } else {
+                        log_text.to_string()
+                    };
+                    format!("{header}\n\n{clipped}")
+                }
             }
             ACTION_UPDATE_AUTH_TOKEN => "Review platform auth token updated.".to_string(),
             ACTION_CLEAR_AUTH_TOKEN => "Review platform auth token cleared.".to_string(),

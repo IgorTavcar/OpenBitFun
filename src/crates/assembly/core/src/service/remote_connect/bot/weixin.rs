@@ -22,10 +22,10 @@ use tokio::sync::{Mutex, Notify, RwLock};
 use super::command_router::{
     complete_im_bot_pairing, current_bot_language, execute_forwarded_turn_with_submission,
     handle_command, parse_command, BotChatState, BotInteractionHandler, BotInteractiveRequest,
-    BotMessageSender, HandleResult,
+    BotTurnMessage, BotTurnMessageSender, HandleResult,
 };
 use super::pairing_gate::{PairingGate, UnpairedDecision};
-use super::{load_bot_persistence, BotConfig, BotRuntimeFence, SavedBotConnection};
+use super::{BotConfig, BotRuntimeFence, SavedBotConnection};
 use crate::agentic::coordination::get_global_coordinator;
 use crate::agentic::events::{AgenticEvent, EventSubscriber};
 use crate::service::remote_connect::remote_server::ImageAttachment;
@@ -76,6 +76,9 @@ const MAX_PROACTIVE_PUSH_BYTES: usize = weixin_provider::MAX_TEXT_CHUNK;
 struct PendingOutbound {
     id: String,
     session_id: String,
+    /// `None` for output produced on this host; `Some(device_id)` for proactive
+    /// output pushed from another runtime device in the account.
+    source_device_id: Option<String>,
     text: String,
     queued_at: i64,
 }
@@ -90,10 +93,16 @@ struct PendingPeer {
 }
 
 fn pending_matches_binding(state: &BotChatState, item: &PendingOutbound) -> bool {
-    state.paired
-        && !state.account_remote_context
-        && state.active_remote_device.is_none()
-        && state.current_session_id.as_deref() == Some(item.session_id.as_str())
+    if !state.paired || state.current_session_id.as_deref() != Some(item.session_id.as_str()) {
+        return false;
+    }
+    match item.source_device_id.as_deref() {
+        None => !state.account_remote_context && state.active_remote_device.is_none(),
+        Some(device_id) => state
+            .active_remote_device
+            .as_ref()
+            .is_some_and(|dev| dev.device_id == device_id),
+    }
 }
 
 fn append_remote_push_notice(result: &mut HandleResult, language: super::BotLanguage) {
@@ -236,6 +245,144 @@ fn merge_pending(pending: &[PendingOutbound]) -> String {
     kept.join(PENDING_SEPARATOR)
 }
 
+/// Per-turn streaming gate enforcing WeChat's 8-message live window with
+/// reply-`1` continuation while serializing outbound sends in FIFO order.
+struct WeixinActiveStream {
+    turn_id: String,
+    budget: std::sync::Mutex<weixin_provider::WeixinStreamBudget>,
+    send_lock: Mutex<()>,
+}
+
+impl WeixinActiveStream {
+    fn new(turn_id: String, initial_sent: usize) -> Self {
+        Self {
+            turn_id,
+            budget: std::sync::Mutex::new(weixin_provider::WeixinStreamBudget::with_initial_sent(
+                weixin_provider::WEIXIN_LIVE_SEGMENT_MSG_LIMIT,
+                initial_sent,
+            )),
+            send_lock: Mutex::new(()),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_awaiting_continue_reply(&self) -> bool {
+        self.budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_awaiting_continue_reply()
+    }
+
+    fn on_inbound_user_message(&self) {
+        self.budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .on_inbound_user_message();
+    }
+
+    fn consume_continue_reply(&self) -> bool {
+        self.budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .consume_continue_reply()
+    }
+
+    fn clear_awaiting_continue_reply(&self) {
+        self.budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear_awaiting_continue_reply();
+    }
+
+    fn budget_for_send(
+        &self,
+        bot: &WeixinBot,
+        peer_id: &str,
+    ) -> std::sync::MutexGuard<'_, weixin_provider::WeixinStreamBudget> {
+        let mut budget = self
+            .budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        budget.observe_peer_outbound(bot.peer_outbound_count(peer_id));
+        budget
+    }
+
+    async fn emit_message(&self, bot: &WeixinBot, peer_id: &str, epoch: u64, msg: BotTurnMessage) {
+        let _guard = self.send_lock.lock().await;
+        if !bot.runtime_fence.is_lifecycle_current()
+            || bot.runtime_fence.identity_epoch() != epoch
+            || !super::chat_is_paired(&bot.chat_states, peer_id).await
+        {
+            return;
+        }
+        match msg {
+            BotTurnMessage::TextSegment(text) => {
+                let action = self.budget_for_send(bot, peer_id).on_live_segment(&text);
+                self.execute_action(bot, peer_id, epoch, action).await;
+            }
+            BotTurnMessage::SystemNotice(text) => {
+                let allowed = text.len() <= weixin_provider::MAX_TEXT_CHUNK
+                    && self
+                        .budget_for_send(bot, peer_id)
+                        .try_consume_system_notice();
+                if allowed {
+                    if let Err(err) = bot.send_text(peer_id, &text).await {
+                        warn!("weixin: send system notice to peer {peer_id} failed: {err}");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn execute_action(
+        &self,
+        bot: &WeixinBot,
+        peer_id: &str,
+        epoch: u64,
+        action: weixin_provider::WeixinStreamAction,
+    ) {
+        for (idx, chunk) in action.send_now.iter().enumerate() {
+            if !bot.runtime_fence.is_lifecycle_current()
+                || bot.runtime_fence.identity_epoch() != epoch
+                || !super::chat_is_paired(&bot.chat_states, peer_id).await
+            {
+                return;
+            }
+            if let Err(err) = bot.send_text(peer_id, chunk).await {
+                warn!("weixin: send live segment to peer {peer_id} failed: {err}");
+                self.budget
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .mark_send_failed(action.send_now[idx..].join(""));
+                return;
+            }
+        }
+        if action.send_continue_prompt
+            && bot.peer_outbound_count(peer_id) <= weixin_provider::WEIXIN_LIVE_SEGMENT_MSG_LIMIT
+        {
+            if !bot.runtime_fence.is_lifecycle_current()
+                || bot.runtime_fence.identity_epoch() != epoch
+                || !super::chat_is_paired(&bot.chat_states, peer_id).await
+            {
+                return;
+            }
+            let prompt = super::locale::strings_for(current_bot_language().await)
+                .weixin_stream_continue_prompt;
+            if let Err(err) = bot.send_text(peer_id, prompt).await {
+                warn!("weixin: send stream continuation prompt to peer {peer_id} failed: {err}");
+            }
+        }
+    }
+
+    async fn finish(&self, final_tail: &str) -> String {
+        let _guard = self.send_lock.lock().await;
+        self.budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .finish(final_tail)
+    }
+}
+
 pub struct WeixinBot {
     api: Arc<WeixinProviderClient>,
     pairing_gate: PairingGate,
@@ -259,10 +406,21 @@ pub struct WeixinBot {
     /// not used for them because it caps a backlog at one reply part and
     /// would cut the tail off a long answer.
     held_replies: super::HeldReplies<String>,
+    /// Active turn stream gates keyed by peer_id for enforcing the 8-message
+    /// WeChat live window and intercepting reply-`1` continuation acks.
+    active_stream_gates: Arc<RwLock<HashMap<String, Vec<Arc<WeixinActiveStream>>>>>,
+    /// Per-peer count of outbound WeChat messages sent since the peer's last
+    /// inbound message. Always cleared to 0 whenever WeChat receives any
+    /// inbound message from that peer.
+    peer_outbound_counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    /// Active typing indicators for pushed cross-device turns, keyed by turn_id.
+    active_typing_handles: Arc<Mutex<HashMap<String, weixin_provider::TypingHandle>>>,
+    /// Last `(bound_device_id, bound_session_id)` announced to Fleet digests.
+    last_published_binding: std::sync::Mutex<Option<(Option<String>, Option<String>)>>,
 }
 
 pub async fn weixin_qr_start(base_url_override: Option<String>) -> Result<WeixinQrStartResponse> {
-    weixin_provider::weixin_qr_start(base_url_override, None, None).await
+    weixin_qr_start_with_existing(base_url_override, None, None).await
 }
 
 pub async fn weixin_qr_start_with_existing(
@@ -270,6 +428,7 @@ pub async fn weixin_qr_start_with_existing(
     existing_ilink_token: Option<String>,
     existing_bot_account_id: Option<String>,
 ) -> Result<WeixinQrStartResponse> {
+    super::super::device::require_remote_control()?;
     weixin_provider::weixin_qr_start(
         base_url_override,
         existing_ilink_token,
@@ -283,7 +442,11 @@ pub async fn weixin_qr_poll(
     base_url_override: Option<String>,
     verify_code: Option<String>,
 ) -> Result<WeixinQrPollResponse> {
-    weixin_provider::weixin_qr_poll(session_key, base_url_override, verify_code).await
+    super::super::device::require_remote_control()?;
+    let response =
+        weixin_provider::weixin_qr_poll(session_key, base_url_override, verify_code).await?;
+    super::super::device::require_remote_control()?;
+    Ok(response)
 }
 
 impl WeixinBot {
@@ -305,6 +468,435 @@ impl WeixinBot {
             outbound_wakeup: Arc::new(Notify::new()),
             session_output_hook_id: format!("weixin_session_output_{}", uuid::Uuid::new_v4()),
             held_replies: Default::default(),
+            active_stream_gates: Arc::new(RwLock::new(HashMap::new())),
+            peer_outbound_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            active_typing_handles: Arc::new(Mutex::new(HashMap::new())),
+            last_published_binding: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn peer_outbound_count(&self, peer_id: &str) -> usize {
+        self.peer_outbound_counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(peer_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn record_peer_outbound(&self, peer_id: &str, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let mut counts = self
+            .peer_outbound_counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = counts.entry(peer_id.to_string()).or_insert(0);
+        *entry = entry.saturating_add(count);
+    }
+
+    /// Any inbound WeChat message from `peer_id` refreshes the WeChat reply
+    /// window, so always clear the per-peer outbound counter and every active
+    /// stream's window count.
+    async fn on_peer_inbound_message(&self, peer_id: &str) {
+        self.peer_outbound_counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(peer_id.to_string(), 0);
+        let gates = self.active_stream_gates.read().await;
+        if let Some(list) = gates.get(peer_id) {
+            for stream in list {
+                stream.on_inbound_user_message();
+            }
+        }
+    }
+
+    async fn register_stream_gate(&self, peer_id: &str, gate: Arc<WeixinActiveStream>) {
+        let mut gates = self.active_stream_gates.write().await;
+        let list = gates.entry(peer_id.to_string()).or_default();
+        list.retain(|entry| entry.turn_id != gate.turn_id);
+        list.push(gate);
+    }
+
+    async fn get_or_create_stream_gate(
+        &self,
+        peer_id: &str,
+        turn_id: &str,
+    ) -> Arc<WeixinActiveStream> {
+        {
+            let gates = self.active_stream_gates.read().await;
+            if let Some(existing) = gates
+                .get(peer_id)
+                .and_then(|list| list.iter().find(|entry| entry.turn_id == turn_id))
+            {
+                return existing.clone();
+            }
+        }
+        let initial_sent = self.peer_outbound_count(peer_id);
+        let gate = Arc::new(WeixinActiveStream::new(turn_id.to_string(), initial_sent));
+        let mut gates = self.active_stream_gates.write().await;
+        let list = gates.entry(peer_id.to_string()).or_default();
+        if let Some(existing) = list.iter().find(|entry| entry.turn_id == turn_id) {
+            return existing.clone();
+        }
+        list.push(gate.clone());
+        gate
+    }
+
+    async fn take_stream_gate(
+        &self,
+        peer_id: &str,
+        turn_id: &str,
+    ) -> Option<Arc<WeixinActiveStream>> {
+        let mut gates = self.active_stream_gates.write().await;
+        let mut taken = None;
+        let remove_peer = match gates.get_mut(peer_id) {
+            Some(list) => {
+                if let Some(pos) = list.iter().position(|entry| entry.turn_id == turn_id) {
+                    taken = Some(list.remove(pos));
+                }
+                list.is_empty()
+            }
+            None => false,
+        };
+        if remove_peer {
+            gates.remove(peer_id);
+        }
+        taken
+    }
+
+    async fn unregister_stream_gate(&self, peer_id: &str, turn_id: &str) {
+        let _ = self.take_stream_gate(peer_id, turn_id).await;
+    }
+
+    async fn consume_awaiting_continue_reply(&self, peer_id: &str) -> bool {
+        let gates = self.active_stream_gates.read().await;
+        let Some(list) = gates.get(peer_id) else {
+            return false;
+        };
+        let mut consumed = false;
+        for stream in list {
+            if stream.consume_continue_reply() {
+                consumed = true;
+            }
+        }
+        consumed
+    }
+
+    async fn clear_awaiting_continue_replies(&self, peer_id: &str) {
+        let gates = self.active_stream_gates.read().await;
+        if let Some(list) = gates.get(peer_id) {
+            for stream in list {
+                stream.clear_awaiting_continue_reply();
+            }
+        }
+    }
+
+    async fn stop_typing_handle(&self, turn_id: &str) {
+        let handle = self.active_typing_handles.lock().await.remove(turn_id);
+        if let Some(handle) = handle {
+            handle.stop().await;
+        }
+    }
+
+    async fn has_stream_gate(&self, peer_id: &str, turn_id: &str) -> bool {
+        let gates = self.active_stream_gates.read().await;
+        gates
+            .get(peer_id)
+            .is_some_and(|list| list.iter().any(|entry| entry.turn_id == turn_id))
+    }
+
+    async fn cleanup_active_turns(&self) {
+        self.active_stream_gates.write().await.clear();
+        let handles: Vec<weixin_provider::TypingHandle> = self
+            .active_typing_handles
+            .lock()
+            .await
+            .drain()
+            .map(|(_, handle)| handle)
+            .collect();
+        for handle in handles {
+            handle.stop().await;
+        }
+    }
+
+    /// Watches a remote pushed turn (`bot_channel_run_turn`) so a crash or
+    /// disconnect on the executing device cannot leak a WeChat typing
+    /// indicator or an orphaned stream gate forever.
+    fn spawn_remote_turn_watchdog(
+        self: &Arc<Self>,
+        peer_id: String,
+        turn_id: String,
+        target_device_id: String,
+        identity_epoch: u64,
+    ) {
+        let bot = self.clone();
+        tokio::spawn(async move {
+            const CHECK_INTERVAL: Duration = Duration::from_secs(30);
+            const OFFLINE_CHECKS_BEFORE_CLEANUP: u8 = 2;
+            let mut consecutive_offline = 0u8;
+            loop {
+                tokio::time::sleep(CHECK_INTERVAL).await;
+                if !bot.has_stream_gate(&peer_id, &turn_id).await {
+                    break;
+                }
+                if !bot.runtime_fence.is_lifecycle_current()
+                    || bot.runtime_fence.identity_epoch() != identity_epoch
+                {
+                    let _ = bot.take_stream_gate(&peer_id, &turn_id).await;
+                    bot.stop_typing_handle(&turn_id).await;
+                    break;
+                }
+                let is_online = match super::bot_fleet_port() {
+                    Some(port) => match port.navigator().await {
+                        Some(nav) => nav.devices.iter().any(|dev| {
+                            dev.device_id == target_device_id
+                                && dev.state
+                                    == openbitfun_product_domains::fleet::FleetDeviceState::Online
+                        }),
+                        None => true,
+                    },
+                    None => true,
+                };
+                if is_online {
+                    consecutive_offline = 0;
+                    continue;
+                }
+                consecutive_offline = consecutive_offline.saturating_add(1);
+                if consecutive_offline >= OFFLINE_CHECKS_BEFORE_CLEANUP {
+                    warn!(
+                        "weixin: executing device {target_device_id} went offline during pushed turn {turn_id}; stopping typing indicator and clearing stream gate"
+                    );
+                    let _ = bot.take_stream_gate(&peer_id, &turn_id).await;
+                    bot.stop_typing_handle(&turn_id).await;
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Returns `(bound_device_id, bound_session_id)` for this channel's paired
+    /// chat so Fleet digests expose which device/session this channel follows.
+    pub async fn active_bound_target(&self) -> Option<(Option<String>, Option<String>)> {
+        let states = self.chat_states.read().await;
+        states.values().find(|state| state.paired).map(|state| {
+            (
+                state
+                    .active_remote_device
+                    .as_ref()
+                    .map(|dev| dev.device_id.clone()),
+                state.current_session_id.clone(),
+            )
+        })
+    }
+
+    /// Handles a direct push from any runtime device in the account
+    /// (`fleet_bot_deliver` -> `bot_channel_deliver`).
+    pub async fn handle_channel_delivery(
+        &self,
+        chat_id_override: Option<&str>,
+        payload: openbitfun_product_domains::fleet::BotChannelDeliveryPayload,
+    ) -> std::result::Result<bool, String> {
+        use openbitfun_product_domains::fleet::BotChannelDeliveryPayload;
+
+        if !self.runtime_fence.is_lifecycle_current() {
+            return Ok(false);
+        }
+        let epoch = self.runtime_fence.identity_epoch();
+        let requested_peer = chat_id_override.map(str::trim).filter(|id| !id.is_empty());
+
+        let resolve_peer = |states: &HashMap<String, BotChatState>| -> Option<String> {
+            match requested_peer {
+                Some(peer) => states
+                    .get(peer)
+                    .filter(|state| state.paired)
+                    .map(|_| peer.to_string()),
+                None => states
+                    .iter()
+                    .find(|(_, state)| state.paired)
+                    .map(|(peer, _)| peer.clone()),
+            }
+        };
+
+        let local_device_id = match super::bot_fleet_port() {
+            Some(port) => port.local_device_id().await,
+            None => None,
+        };
+
+        match payload {
+            BotChannelDeliveryPayload::ProcessSegment { turn_id, text } => {
+                let Some(peer_id) = resolve_peer(&*self.chat_states.read().await) else {
+                    return Ok(false);
+                };
+                if text.trim().is_empty() {
+                    return Ok(false);
+                }
+                let gate = self.get_or_create_stream_gate(&peer_id, &turn_id).await;
+                gate.emit_message(self, &peer_id, epoch, BotTurnMessage::TextSegment(text))
+                    .await;
+                Ok(true)
+            }
+            BotChannelDeliveryPayload::SystemNotice { turn_id, text } => {
+                let Some(peer_id) = resolve_peer(&*self.chat_states.read().await) else {
+                    return Ok(false);
+                };
+                if text.trim().is_empty() {
+                    return Ok(false);
+                }
+                let gate = self.get_or_create_stream_gate(&peer_id, &turn_id).await;
+                gate.emit_message(self, &peer_id, epoch, BotTurnMessage::SystemNotice(text))
+                    .await;
+                Ok(true)
+            }
+            BotChannelDeliveryPayload::Interaction {
+                session_id,
+                source_device_id,
+                source_device_name,
+                tool_id,
+                tool_name,
+                status,
+                input_preview,
+                tool_input,
+                ..
+            } => {
+                let Some(peer_id) = resolve_peer(&*self.chat_states.read().await) else {
+                    return Ok(false);
+                };
+                let language = current_bot_language().await;
+                let Some(interaction) = super::command_router::build_pushed_interaction(
+                    &session_id,
+                    &source_device_id,
+                    &source_device_name,
+                    local_device_id.as_deref(),
+                    tool_id,
+                    tool_name,
+                    status,
+                    input_preview,
+                    tool_input,
+                    language,
+                ) else {
+                    return Ok(false);
+                };
+                self.deliver_interaction(peer_id, interaction, epoch).await;
+                Ok(true)
+            }
+            BotChannelDeliveryPayload::FinalResult {
+                turn_id,
+                session_id,
+                source_device_id,
+                display_text,
+                full_text,
+                completed_tool_ids,
+            } => {
+                let Some(peer_id) = resolve_peer(&*self.chat_states.read().await) else {
+                    self.stop_typing_handle(&turn_id).await;
+                    return Ok(false);
+                };
+                let gate = self.get_or_create_stream_gate(&peer_id, &turn_id).await;
+                let final_reply = gate.finish(&display_text).await;
+                if !self.runtime_fence.is_lifecycle_current()
+                    || self.runtime_fence.identity_epoch() != epoch
+                    || !super::chat_is_paired(&self.chat_states, peer_id.as_str()).await
+                {
+                    self.unregister_stream_gate(&peer_id, &turn_id).await;
+                    self.stop_typing_handle(&turn_id).await;
+                    return Ok(false);
+                }
+                let remote_target = (!source_device_id.trim().is_empty()
+                    && local_device_id.as_deref() != Some(source_device_id.as_str()))
+                .then(|| {
+                    super::command_router::remote_target_for_pushed_device(
+                        source_device_id.clone(),
+                        String::new(),
+                        session_id.clone(),
+                    )
+                });
+                if let Some(next) = super::retire_remote_interactions(
+                    &self.chat_states,
+                    &peer_id,
+                    remote_target.as_ref(),
+                    &completed_tool_ids,
+                    &self.runtime_fence,
+                    epoch,
+                )
+                .await
+                {
+                    self.deliver_interaction(peer_id.clone(), next, epoch).await;
+                }
+                if !final_reply.is_empty() {
+                    self.deliver_final_reply(&peer_id, &final_reply).await;
+                }
+                self.unregister_stream_gate(&peer_id, &turn_id).await;
+                self.notify_files_ready(
+                    &peer_id,
+                    &session_id,
+                    remote_target.as_ref(),
+                    &full_text,
+                    epoch,
+                )
+                .await;
+                self.stop_typing_handle(&turn_id).await;
+                Ok(true)
+            }
+            BotChannelDeliveryPayload::ProactiveResult {
+                session_id,
+                turn_id,
+                source_device_id,
+                text,
+            } => {
+                if text.trim().is_empty()
+                    || self.is_own_turn(&turn_id).await
+                    || super::is_bot_owned_turn(&turn_id)
+                {
+                    return Ok(false);
+                }
+                let remote_source = (!source_device_id.trim().is_empty()
+                    && local_device_id.as_deref() != Some(source_device_id.as_str()))
+                .then(|| source_device_id.clone());
+                let peers: Vec<String> = {
+                    let states = self.chat_states.read().await;
+                    states
+                        .iter()
+                        .filter(|(peer, state)| {
+                            if let Some(requested) = requested_peer {
+                                if peer.as_str() != requested {
+                                    return false;
+                                }
+                            }
+                            if !state.paired
+                                || state.current_session_id.as_deref() != Some(session_id.as_str())
+                            {
+                                return false;
+                            }
+                            match remote_source.as_deref() {
+                                None => {
+                                    !state.account_remote_context
+                                        && state.active_remote_device.is_none()
+                                }
+                                Some(device_id) => state
+                                    .active_remote_device
+                                    .as_ref()
+                                    .is_some_and(|dev| dev.device_id == device_id),
+                            }
+                        })
+                        .map(|(peer, _)| peer.clone())
+                        .collect()
+                };
+                if peers.is_empty() {
+                    return Ok(false);
+                }
+                for peer_id in peers {
+                    info!(
+                        "weixin: queueing cross-device proactive push for peer {peer_id} from device {:?} turn {turn_id}",
+                        remote_source
+                    );
+                    self.enqueue_outbound(&peer_id, &session_id, remote_source.clone(), &text)
+                        .await;
+                }
+                self.outbound_wakeup.notify_one();
+                Ok(true)
+            }
         }
     }
 
@@ -314,7 +906,10 @@ impl WeixinBot {
             if !super::chat_is_paired(&self.chat_states, peer_id).await {
                 return Ok(());
             }
-            self.send_text(peer_id, &text).await
+            let remaining = weixin_provider::WEIXIN_REPLY_WINDOW
+                .saturating_sub(self.peer_outbound_count(peer_id));
+            self.send_text_with_budget(peer_id, &text, Some(remaining))
+                .await
         })
         .await;
     }
@@ -431,9 +1026,27 @@ impl WeixinBot {
     }
 
     pub async fn send_text(&self, peer_id: &str, text: &str) -> Result<()> {
+        self.send_text_with_budget(peer_id, text, None).await
+    }
+
+    async fn send_text_with_budget(
+        &self,
+        peer_id: &str,
+        text: &str,
+        remaining_replies: Option<usize>,
+    ) -> Result<()> {
+        use openbitfun_services_integrations::remote_connect::bot::delivery::UndeliveredText;
+
         let token = self.context_token_for_peer(peer_id).await?;
-        if let Err(err) = self.api.send_text_chunks(peer_id, &token, text).await {
-            if WeixinProviderClient::is_context_token_error(&err) {
+        let outcome = self
+            .api
+            .send_text_with_budget(peer_id, &token, text, remaining_replies)
+            .await;
+        if let Err(err) = &outcome {
+            if let Some(partial) = err.downcast_ref::<UndeliveredText>() {
+                self.record_peer_outbound(peer_id, partial.delivered_chunks);
+            }
+            if WeixinProviderClient::is_context_token_error(err) {
                 let mut tokens = self.context_tokens.write().await;
                 if tokens
                     .get(peer_id)
@@ -450,8 +1063,8 @@ impl WeixinBot {
                     );
                 }
             }
-            return Err(err);
         }
+        self.record_peer_outbound(peer_id, outcome?);
         Ok(())
     }
 
@@ -565,7 +1178,7 @@ impl WeixinBot {
             return;
         }
         info!("weixin: queueing proactive push for peer {peer_id} from {source}");
-        self.enqueue_outbound(peer_id, session_id, text).await;
+        self.enqueue_outbound(peer_id, session_id, None, text).await;
         self.outbound_wakeup.notify_one();
     }
 
@@ -624,7 +1237,13 @@ impl WeixinBot {
         turns.iter().any(|tracked| tracked == turn_id)
     }
 
-    async fn enqueue_outbound(&self, peer_id: &str, session_id: &str, text: &str) {
+    async fn enqueue_outbound(
+        &self,
+        peer_id: &str,
+        session_id: &str,
+        source_device_id: Option<String>,
+        text: &str,
+    ) {
         let now = chrono::Utc::now().timestamp();
         let dropped = {
             let mut pending = self.pending_outbound.lock().await;
@@ -634,6 +1253,7 @@ impl WeixinBot {
                 PendingOutbound {
                     id: uuid::Uuid::new_v4().to_string(),
                     session_id: session_id.to_string(),
+                    source_device_id,
                     text: bounded_proactive_text(text),
                     queued_at: now,
                 },
@@ -687,6 +1307,13 @@ impl WeixinBot {
             || !self.pending_binding_is_current(peer_id, &pending).await
         {
             self.confirm_pending_sent(peer_id, &pending).await;
+            return;
+        }
+        // A scheduled push must not spend the last reply while the foreground
+        // turn is paused or uploading its answer. Leave it for the worker.
+        if self.peer_outbound_count(peer_id) >= weixin_provider::WEIXIN_LIVE_SEGMENT_MSG_LIMIT
+            && self.active_stream_gates.read().await.contains_key(peer_id)
+        {
             return;
         }
         if let Err(err) = self.send_text(peer_id, &merged).await {
@@ -943,6 +1570,31 @@ impl WeixinBot {
             connected_at: chrono::Utc::now().timestamp(),
         };
         self.runtime_fence.persist_connection(connection);
+
+        let binding = state.paired.then(|| {
+            (
+                state
+                    .active_remote_device
+                    .as_ref()
+                    .map(|dev| dev.device_id.clone()),
+                state.current_session_id.clone(),
+            )
+        });
+        let changed = {
+            let mut last = self
+                .last_published_binding
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *last != binding {
+                *last = binding;
+                true
+            } else {
+                false
+            }
+        };
+        if changed && self.runtime_fence.is_lifecycle_current() {
+            super::super::control::notify_bot_state_changed();
+        }
     }
 
     pub async fn wait_for_pairing(
@@ -1106,6 +1758,7 @@ impl WeixinBot {
                 if let Some(token) = weixin_provider::context_token(msg) {
                     self.remember_context_token(&peer, token).await;
                 }
+                self.on_peer_inbound_message(&peer).await;
                 inbound_senders.retain(|_, sender| !sender.is_closed());
                 let sender = inbound_senders
                     .entry(peer.clone())
@@ -1138,6 +1791,7 @@ impl WeixinBot {
                 buf = next_buf;
             }
         }
+        self.cleanup_active_turns().await;
         self.unsubscribe_session_output();
         info!("Weixin message loop stopped");
     }
@@ -1179,6 +1833,7 @@ impl WeixinBot {
         {
             return;
         }
+        self.on_peer_inbound_message(&peer).await;
         if !super::chat_is_paired(&self.chat_states, peer.as_str()).await {
             self.handle_pairing_message(&peer, &weixin_provider::body_from_message(&message))
                 .await;
@@ -1371,6 +2026,20 @@ impl WeixinBot {
                 return;
             }
         }
+        // When a running turn hit WeChat's 8-message limit and asked the user
+        // to reply `1` to keep receiving progress updates, swallow a bare `1`
+        // (provided no higher-priority menu/question/approval is pending).
+        // Inbound receipt already cleared the counter to 0, so subsequent
+        // progress messages naturally continue sending.
+        if !has_files
+            && state.pending_action.is_none()
+            && weixin_provider::is_weixin_continue_reply(text)
+            && self.consume_awaiting_continue_reply(&peer_id).await
+        {
+            drop(states);
+            return;
+        }
+        self.clear_awaiting_continue_replies(&peer_id).await;
         let was_remote = state.account_remote_context || state.active_remote_device.is_some();
         let command = if has_files {
             // A caption is file input, never a menu selection or approval answer.
@@ -1379,7 +2048,10 @@ impl WeixinBot {
             parse_command(text)
         };
         let mut result = handle_command(state, command, images).await;
-        if !was_remote && (state.account_remote_context || state.active_remote_device.is_some()) {
+        if !was_remote
+            && (state.account_remote_context || state.active_remote_device.is_some())
+            && super::bot_fleet_port().is_none()
+        {
             append_remote_push_notice(&mut result, language);
         }
         self.runtime_fence.reconcile_states(&mut states);
@@ -1416,19 +2088,82 @@ impl WeixinBot {
                 }
             }
         }
-        self.send_handle_result(&peer_id, &result).await;
+        let _ = self.send_handle_result(&peer_id, &result).await;
 
         if let Some(forward) = result.forward_to_session {
-            // The inbound path answers this turn itself; keep the proactive
-            // hook from delivering the same answer a second time.
+            // The inbound path answers this turn itself; keep proactive hooks
+            // from delivering the same answer a second time.
             self.mark_own_turn(&forward.turn_id).await;
+            super::mark_bot_owned_turn(&forward.turn_id);
+            let stream_gate = Arc::new(WeixinActiveStream::new(
+                forward.turn_id.clone(),
+                self.peer_outbound_count(&peer_id),
+            ));
+            self.register_stream_gate(&peer_id, stream_gate.clone())
+                .await;
+            let typing_token = self.context_tokens.read().await.get(&peer_id).cloned();
+            let typing_for_turn = self.api.start_typing(peer_id.clone(), typing_token);
+
+            // Preferred 2.0 path for remote devices: submit directly via
+            // `bot_channel_run_turn` so the executing device runs its native
+            // tracker and pushes segments, interactions, and the final result
+            // straight to this channel via `fleet_bot_deliver` (no polling).
+            let typing_for_turn = if forward.remote_target.is_some() {
+                self.active_typing_handles
+                    .lock()
+                    .await
+                    .insert(forward.turn_id.clone(), typing_for_turn);
+                match super::command_router::try_start_remote_push_turn(
+                    &forward, "weixin", &peer_id,
+                )
+                .await
+                {
+                    Some(Ok(resp)) if resp.status == "steered" => {
+                        self.unregister_stream_gate(&peer_id, &forward.turn_id)
+                            .await;
+                        self.stop_typing_handle(&forward.turn_id).await;
+                        self.try_send_text(&peer_id, strings.message_steered, "steered")
+                            .await;
+                        return;
+                    }
+                    Some(Ok(_)) => {
+                        if let Some(target) = forward.remote_target.as_ref() {
+                            self.spawn_remote_turn_watchdog(
+                                peer_id.clone(),
+                                forward.turn_id.clone(),
+                                target.device_id.clone(),
+                                command_identity_epoch,
+                            );
+                        }
+                        return;
+                    }
+                    Some(Err(err)) => {
+                        self.unregister_stream_gate(&peer_id, &forward.turn_id)
+                            .await;
+                        self.stop_typing_handle(&forward.turn_id).await;
+                        self.try_send_text(
+                            &peer_id,
+                            &format!("{}{err}", strings.send_failed_prefix),
+                            "remote-push-turn-failed",
+                        )
+                        .await;
+                        return;
+                    }
+                    None => self
+                        .active_typing_handles
+                        .lock()
+                        .await
+                        .remove(&forward.turn_id),
+                }
+            } else {
+                Some(typing_for_turn)
+            };
+
             let output_session_id = forward.session_id.clone();
             let output_remote_target = forward.remote_target.clone();
             let output_identity_epoch = command_identity_epoch;
             let bot = self.clone();
             let peer = peer_id.clone();
-            let typing_token = self.context_tokens.read().await.get(&peer_id).cloned();
-            let typing_for_turn = self.api.start_typing(peer_id.clone(), typing_token);
             let (submission_finished, admission) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
                 let interaction_bot = bot.clone();
@@ -1445,38 +2180,36 @@ impl WeixinBot {
                     });
                 let msg_bot = bot.clone();
                 let peer_m = peer.clone();
-                let sender: BotMessageSender = Arc::new(move |text: String| {
+                let msg_stream = stream_gate.clone();
+                let sender: BotTurnMessageSender = Arc::new(move |msg: BotTurnMessage| {
                     let msg_bot = msg_bot.clone();
                     let peer_s = peer_m.clone();
+                    let msg_stream = msg_stream.clone();
                     Box::pin(async move {
-                        if !msg_bot.runtime_fence.is_lifecycle_current()
-                            || msg_bot.runtime_fence.identity_epoch() != output_identity_epoch
-                            || !super::chat_is_paired(&msg_bot.chat_states, peer_s.as_str()).await
-                        {
-                            return;
-                        }
-                        if let Err(err) = msg_bot.send_text(&peer_s, &text).await {
-                            warn!(
-                                "weixin: send intermediate message to peer {peer_s} failed: {err}"
-                            );
-                        }
+                        msg_stream
+                            .emit_message(&msg_bot, &peer_s, output_identity_epoch, msg)
+                            .await;
                     })
                 });
-                let verbose_mode = load_bot_persistence().verbose_mode;
                 let turn_result = execute_forwarded_turn_with_submission(
                     forward,
                     Some(handler),
                     Some(sender),
-                    verbose_mode,
                     &bot.runtime_fence,
                     output_identity_epoch,
                     Some(submission_finished),
                 )
                 .await;
+                let remaining_reply = stream_gate.finish(&turn_result.display_text).await;
                 if !bot.runtime_fence.is_lifecycle_current()
                     || bot.runtime_fence.identity_epoch() != output_identity_epoch
                     || !super::chat_is_paired(&bot.chat_states, peer.as_str()).await
                 {
+                    bot.unregister_stream_gate(&peer, &stream_gate.turn_id)
+                        .await;
+                    if let Some(typing) = typing_for_turn {
+                        typing.stop().await;
+                    }
                     return;
                 }
                 if let Some(next) = super::retire_remote_interactions(
@@ -1492,10 +2225,11 @@ impl WeixinBot {
                     bot.deliver_interaction(peer.clone(), next, output_identity_epoch)
                         .await;
                 }
-                if !turn_result.display_text.is_empty() {
-                    bot.deliver_final_reply(&peer, &turn_result.display_text)
-                        .await;
+                if !remaining_reply.is_empty() {
+                    bot.deliver_final_reply(&peer, &remaining_reply).await;
                 }
+                bot.unregister_stream_gate(&peer, &stream_gate.turn_id)
+                    .await;
                 bot.notify_files_ready(
                     &peer,
                     &output_session_id,
@@ -1504,7 +2238,9 @@ impl WeixinBot {
                     output_identity_epoch,
                 )
                 .await;
-                typing_for_turn.stop().await;
+                if let Some(typing) = typing_for_turn {
+                    typing.stop().await;
+                }
             });
             let _ = admission.await;
         }
@@ -1640,6 +2376,7 @@ mod tests {
         PendingOutbound {
             id: uuid::Uuid::new_v4().to_string(),
             session_id: "session".to_string(),
+            source_device_id: None,
             text: text.to_string(),
             queued_at,
         }
@@ -2616,6 +3353,410 @@ mod tests {
         assert!(requests.try_recv().is_err());
         assert!(!bot.chat_states.read().await.contains_key(STRANGER));
         assert_eq!(saved_chat_id(&bot).as_deref(), Some(OWNER));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn weixin_stream_gate_enforces_8_msg_counter_with_reply_1_continue_and_inbound_reset() {
+        let (base, mut requests, server) = mock_provider(vec![]).await;
+        let bot = connected_bot(base).await;
+        let epoch = bot.runtime_fence.identity_epoch();
+        let stream = Arc::new(WeixinActiveStream::new("turn-wx-1".into(), 0));
+        bot.register_stream_gate(OWNER, stream.clone()).await;
+
+        // 1. Universal inbound counter reset mid-stream: send 5 segments, receive
+        // any user message, counter resets to 0, then 8 more segments are allowed.
+        for idx in 1..=5 {
+            stream
+                .emit_message(
+                    &bot,
+                    OWNER,
+                    epoch,
+                    BotTurnMessage::TextSegment(format!("Warmup {idx}")),
+                )
+                .await;
+        }
+        assert_eq!(replies_to(&mut requests, OWNER).len(), 5);
+        assert_eq!(bot.peer_outbound_count(OWNER), 5);
+        assert!(!stream.is_awaiting_continue_reply());
+
+        bot.on_peer_inbound_message(OWNER).await;
+        assert_eq!(bot.peer_outbound_count(OWNER), 0);
+
+        // 2. 8 live plain-text segments -> 8 text messages + 1 prompt (9 total).
+        for idx in 1..=8 {
+            stream
+                .emit_message(
+                    &bot,
+                    OWNER,
+                    epoch,
+                    BotTurnMessage::TextSegment(format!("Paragraph {idx}")),
+                )
+                .await;
+        }
+        assert!(stream.is_awaiting_continue_reply());
+        let sent_first_window = replies_to(&mut requests, OWNER);
+        assert_eq!(sent_first_window.len(), 9);
+        assert_eq!(sent_first_window[0], "Paragraph 1");
+        assert_eq!(sent_first_window[7], "Paragraph 8");
+        assert!(
+            sent_first_window[8].contains("1") && !sent_first_window[8].contains("0"),
+            "9th message should ask user to reply 1 (no 0 choice): {}",
+            sent_first_window[8]
+        );
+
+        // 3. Without a user reply, further process segments are buffered silently.
+        stream
+            .emit_message(
+                &bot,
+                OWNER,
+                epoch,
+                BotTurnMessage::TextSegment("Paused 9".into()),
+            )
+            .await;
+        stream
+            .emit_message(
+                &bot,
+                OWNER,
+                epoch,
+                BotTurnMessage::TextSegment("Paused 10".into()),
+            )
+            .await;
+        assert!(replies_to(&mut requests, OWNER).is_empty());
+
+        // 4. User replies `1`: inbound resets counter to 0, bare `1` is swallowed
+        // without forwarding to AI/menu or sending any extra message, and
+        // subsequent segments resume by flushing the paused backlog in order
+        // (up to 8 messages again).
+        bot.process_provider_message(OWNER.into(), text_message("1"), epoch)
+            .await;
+        assert!(
+            replies_to(&mut requests, OWNER).is_empty(),
+            "replying 1 must be swallowed cleanly without sending extra replies"
+        );
+        assert_eq!(bot.peer_outbound_count(OWNER), 0);
+        assert!(!stream.is_awaiting_continue_reply());
+
+        for idx in 11..=18 {
+            stream
+                .emit_message(
+                    &bot,
+                    OWNER,
+                    epoch,
+                    BotTurnMessage::TextSegment(format!("Paragraph {idx}")),
+                )
+                .await;
+        }
+        let sent_second_window = replies_to(&mut requests, OWNER);
+        assert_eq!(sent_second_window.len(), 9); // 8 segments + 1 prompt
+        assert_eq!(
+            sent_second_window[0],
+            "Paused 9\n\nPaused 10\n\nParagraph 11"
+        );
+        assert_eq!(sent_second_window[7], "Paragraph 18");
+        assert!(stream.is_awaiting_continue_reply());
+
+        // 5. Pending action has priority over stream continue ack: `1` resolves
+        // the pending picker and clears the stale continue-reply flag.
+        {
+            let mut states = bot.chat_states.write().await;
+            states.get_mut(OWNER).unwrap().set_pending(
+                super::super::command_router::PendingAction::SelectDevice {
+                    options: vec![("local".into(), "Local".into())],
+                },
+            );
+        }
+        bot.process_provider_message(OWNER.into(), text_message("1"), epoch)
+            .await;
+        assert!(bot.chat_states.read().await[OWNER].pending_action.is_none());
+        let _ = replies_to(&mut requests, OWNER);
+        assert!(!stream.is_awaiting_continue_reply());
+
+        let final_after_resume = stream.finish("Final answer").await;
+        bot.unregister_stream_gate(OWNER, "turn-wx-1").await;
+        assert_eq!(final_after_resume, "Final answer");
+
+        // 6. No reply after 8 messages -> stays quiet until finish(), then
+        // delivers all plain-text output produced since the pause together with
+        // the final text in one message.
+        bot.on_peer_inbound_message(OWNER).await;
+        let stream2 = Arc::new(WeixinActiveStream::new("turn-wx-2".into(), 0));
+        bot.register_stream_gate(OWNER, stream2.clone()).await;
+        for idx in 1..=8 {
+            stream2
+                .emit_message(
+                    &bot,
+                    OWNER,
+                    epoch,
+                    BotTurnMessage::TextSegment(format!("Round {idx}")),
+                )
+                .await;
+        }
+        assert_eq!(replies_to(&mut requests, OWNER).len(), 9);
+        for idx in 9..=11 {
+            stream2
+                .emit_message(
+                    &bot,
+                    OWNER,
+                    epoch,
+                    BotTurnMessage::TextSegment(format!("Silent {idx}")),
+                )
+                .await;
+        }
+        assert!(replies_to(&mut requests, OWNER).is_empty());
+        let final_no_reply = stream2.finish("Final result").await;
+        bot.unregister_stream_gate(OWNER, "turn-wx-2").await;
+        assert_eq!(
+            final_no_reply,
+            "Silent 9\n\nSilent 10\n\nSilent 11\n\nFinal result"
+        );
+        bot.deliver_final_reply(OWNER, &final_no_reply).await;
+        assert_eq!(
+            replies_to(&mut requests, OWNER),
+            vec!["Silent 9\n\nSilent 10\n\nSilent 11\n\nFinal result".to_string()]
+        );
+        assert!(!bot.consume_awaiting_continue_reply(OWNER).await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn channel_delivery_combines_all_post_pause_segments_into_one_final_message() {
+        use openbitfun_product_domains::fleet::BotChannelDeliveryPayload;
+
+        let (base, mut requests, server) = mock_provider(vec![]).await;
+        let bot = connected_bot(base).await;
+
+        for idx in 1..=8 {
+            assert!(bot
+                .handle_channel_delivery(
+                    Some(OWNER),
+                    BotChannelDeliveryPayload::ProcessSegment {
+                        turn_id: "push-turn-pause".into(),
+                        text: format!("Step {idx}"),
+                    },
+                )
+                .await
+                .unwrap());
+        }
+        assert_eq!(replies_to(&mut requests, OWNER).len(), 9); // 8 live + 1 continue prompt
+
+        // User does not reply; subsequent pushed segments are buffered quietly.
+        for idx in 9..=11 {
+            assert!(bot
+                .handle_channel_delivery(
+                    Some(OWNER),
+                    BotChannelDeliveryPayload::ProcessSegment {
+                        turn_id: "push-turn-pause".into(),
+                        text: format!("Step {idx}"),
+                    },
+                )
+                .await
+                .unwrap());
+        }
+        assert!(replies_to(&mut requests, OWNER).is_empty());
+
+        // FinalResult merges everything produced after the 8-message pause into one reply.
+        assert!(bot
+            .handle_channel_delivery(
+                Some(OWNER),
+                BotChannelDeliveryPayload::FinalResult {
+                    turn_id: "push-turn-pause".into(),
+                    session_id: "sess-mac".into(),
+                    source_device_id: "mac-dev".into(),
+                    display_text: "Step 12 final".into(),
+                    full_text: "Step 1\n\n...\n\nStep 12 final".into(),
+                    completed_tool_ids: vec![],
+                },
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            replies_to(&mut requests, OWNER),
+            vec!["Step 9\n\nStep 10\n\nStep 11\n\nStep 12 final".to_string()]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scheduled_push_shares_the_window_but_cannot_spend_the_last_reply() {
+        let (base, mut requests, server) = mock_provider(vec![]).await;
+        let bot = test_bot(base).await;
+        let epoch = bot.runtime_fence.identity_epoch();
+        let stream = Arc::new(WeixinActiveStream::new("foreground".into(), 0));
+        bot.register_stream_gate("peer", stream.clone()).await;
+
+        bot.notify_session_output("session", "First push").await;
+        bot.flush_pending_outbound().await;
+        for i in 1..=8 {
+            stream
+                .emit_message(
+                    &bot,
+                    "peer",
+                    epoch,
+                    BotTurnMessage::TextSegment(format!("Step {i}")),
+                )
+                .await;
+        }
+        let sent = replies_to(&mut requests, "peer");
+        assert_eq!(sent.len(), 9);
+        assert_eq!(sent[0], "First push");
+        assert_eq!(sent[7], "Step 7");
+        assert!(stream.is_awaiting_continue_reply());
+
+        bot.notify_session_output("session", "Next push").await;
+        let answer = stream.finish("All done").await;
+        bot.flush_pending_outbound().await;
+        assert!(replies_to(&mut requests, "peer").is_empty());
+        bot.deliver_final_reply("peer", &answer).await;
+        bot.unregister_stream_gate("peer", "foreground").await;
+        assert_eq!(replies_to(&mut requests, "peer"), ["Step 8\n\nAll done"]);
+
+        bot.on_peer_inbound_message("peer").await;
+        bot.flush_pending_outbound().await;
+        assert_eq!(replies_to(&mut requests, "peer"), ["Next push"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn no_continue_reply_leaves_the_last_weixin_message_for_the_answer() {
+        use openbitfun_product_domains::fleet::BotChannelDeliveryPayload;
+
+        let mut responses = vec!["{}"; 10];
+        // Any extra chunk and the subsequent undelivered notice would be refused.
+        responses.extend([r#"{"ret":-1,"errmsg":"reply quota exhausted"}"#; 2]);
+        let (base, mut requests, server) = mock_outbound(responses, None).await;
+        let bot = connected_bot(base).await;
+        let turn_id = "no-continue".to_string();
+        for idx in 1..=9 {
+            let text = if idx == 9 {
+                "进度".repeat(weixin_provider::MAX_TEXT_CHUNK / 6)
+            } else {
+                format!("Step {idx}")
+            };
+            assert!(bot
+                .handle_channel_delivery(
+                    Some(OWNER),
+                    BotChannelDeliveryPayload::ProcessSegment {
+                        turn_id: turn_id.clone(),
+                        text,
+                    }
+                )
+                .await
+                .unwrap());
+        }
+        assert_eq!(replies_to(&mut requests, OWNER).len(), 9);
+
+        let answer = "任务完成";
+        assert!(bot
+            .handle_channel_delivery(
+                Some(OWNER),
+                BotChannelDeliveryPayload::FinalResult {
+                    turn_id,
+                    session_id: "session".into(),
+                    source_device_id: "peer-device".into(),
+                    display_text: answer.into(),
+                    full_text: answer.into(),
+                    completed_tool_ids: vec![],
+                }
+            )
+            .await
+            .unwrap());
+        let replies = replies_to(&mut requests, OWNER);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0], answer);
+        assert!(bot.held_replies.is_empty(&OWNER.to_string()));
+        assert_eq!(bot.peer_outbound_count(OWNER), 10);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn channel_delivery_handles_pushed_segments_final_result_and_cross_device_proactive() {
+        use openbitfun_product_domains::fleet::BotChannelDeliveryPayload;
+
+        let (base, mut requests, server) = mock_provider(vec![]).await;
+        let bot = connected_bot(base).await;
+
+        // Bind paired chat to a remote runtime device + session.
+        {
+            let mut states = bot.chat_states.write().await;
+            let state = states.get_mut(OWNER).unwrap();
+            state.select_remote_device(super::super::RemoteDeviceTarget {
+                device_id: "mac-dev".into(),
+                device_name: "MacBookPro".into(),
+            });
+            state.current_session_id = Some("sess-mac".into());
+        }
+        assert_eq!(
+            bot.active_bound_target().await,
+            Some((Some("mac-dev".into()), Some("sess-mac".into())))
+        );
+
+        // 1. Pushed process segment + final result from MacBookPro.
+        assert!(bot
+            .handle_channel_delivery(
+                Some(OWNER),
+                BotChannelDeliveryPayload::ProcessSegment {
+                    turn_id: "push-turn-1".into(),
+                    text: "Step 1 from MacBookPro".into(),
+                },
+            )
+            .await
+            .unwrap());
+        assert!(bot
+            .handle_channel_delivery(
+                Some(OWNER),
+                BotChannelDeliveryPayload::FinalResult {
+                    turn_id: "push-turn-1".into(),
+                    session_id: "sess-mac".into(),
+                    source_device_id: "mac-dev".into(),
+                    display_text: "Final answer from MacBookPro".into(),
+                    full_text: "Step 1 from MacBookPro\n\nFinal answer from MacBookPro".into(),
+                    completed_tool_ids: vec![],
+                },
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            replies_to(&mut requests, OWNER),
+            vec![
+                "Step 1 from MacBookPro".to_string(),
+                "Final answer from MacBookPro".to_string(),
+            ]
+        );
+
+        // 2. Cross-device proactive settled turn from MacBookPro's bound session.
+        assert!(bot
+            .handle_channel_delivery(
+                None,
+                BotChannelDeliveryPayload::ProactiveResult {
+                    session_id: "sess-mac".into(),
+                    turn_id: "sched-turn-1".into(),
+                    source_device_id: "mac-dev".into(),
+                    text: "Scheduled report from MacBookPro".into(),
+                },
+            )
+            .await
+            .unwrap());
+        bot.flush_pending_outbound().await;
+        assert_eq!(
+            replies_to(&mut requests, OWNER),
+            vec!["Scheduled report from MacBookPro".to_string()]
+        );
+
+        // 3. Proactive turn from an unrelated device is ignored cleanly.
+        assert!(!bot
+            .handle_channel_delivery(
+                None,
+                BotChannelDeliveryPayload::ProactiveResult {
+                    session_id: "sess-mac".into(),
+                    turn_id: "sched-turn-2".into(),
+                    source_device_id: "other-dev".into(),
+                    text: "Should not deliver".into(),
+                },
+            )
+            .await
+            .unwrap());
+
         server.abort();
     }
 }

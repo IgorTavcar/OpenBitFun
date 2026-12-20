@@ -6,13 +6,22 @@
 
 #[cfg(all(feature = "tools-pages", feature = "remote-connect"))]
 pub mod account_pages;
+pub mod embedded;
 mod runtime_services;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+use openbitfun_agent_runtime::deep_review::{
+    remediation::{
+        PostFixReviewScope, ReviewFixItemState, ReviewFixRun, ReviewFixRunState,
+        ReviewRemediationPlan, ReviewRemediationProgress, ReviewRemediationTracking,
+        REMEDIATION_TRACKING_KEY,
+    },
+    ReviewTargetEvidence, ReviewTargetEvidenceSource, REVIEW_FIXER_AGENT_TYPE,
+};
 use openbitfun_agent_runtime::permission::PermissionRequestManager;
 use openbitfun_agent_runtime::sdk::{
     AgentEventReceiver, AgentEventSource, AgentRuntime, AgentSessionForkAtTurnRequest,
@@ -34,14 +43,15 @@ use openbitfun_product_domains::product_search::{
 #[cfg(feature = "product-search")]
 use openbitfun_runtime_ports::ProductSearchPort;
 use openbitfun_runtime_ports::{
-    AgentContextReloadPort, AgentContextReloadRequest, ClockPort, LocalWorkspaceSnapshotPort,
+    AgentContextReloadPort, AgentContextReloadRequest, LocalWorkspaceSnapshotFileDiffStats,
+    LocalWorkspaceSnapshotFileRequest, LocalWorkspaceSnapshotPort,
     LocalWorkspaceSnapshotSessionRequest, LocalWorkspaceSnapshotStats,
     LocalWorkspaceSnapshotTurnRequest, PortError, PortErrorKind, PortResult,
-    RuntimeServiceCapability, RuntimeServicePort, SessionStoragePathRequest, SessionStorePort,
-    SessionTranscriptRequest, SessionTurnWindowRequest, SessionViewRestoreTiming,
+    SessionStoragePathRequest, SessionStorePort, SessionTranscriptRequest,
+    SessionTurnWindowRequest, SessionViewRestoreTiming,
 };
 use openbitfun_runtime_services::RuntimeServices;
-use openbitfun_services_core::permission_store::ProjectPermissionSqliteStore;
+
 use openbitfun_services_core::session::{
     build_session_lineage_snapshot, normalized_session_relationship, SessionBranchBoundary,
     SessionRelationshipKind,
@@ -54,25 +64,32 @@ use crate::agentic::coordination::{
     ConversationCoordinator, DialogScheduler, SessionMaintenancePermit,
 };
 use crate::agentic::core::Session;
+use crate::agentic::deep_review::history::{
+    identify_latest_review_revisions, project_pull_request_review, project_session_review_record,
+    PullRequestReviewPage, PullRequestReviewRun, PullRequestReviewSelection, ReviewHistoryCursor,
+    SessionReviewPage, SessionReviewTarget,
+};
+use crate::agentic::deep_review::outcome::{persisted_review_target, review_report_tool};
 use crate::agentic::events::EventQueue;
 use crate::agentic::keyed_lock::KeyedAsyncLockGuard;
 use crate::agentic::persistence::session_branch::SessionBranchRequest;
-use crate::agentic::persistence::{PersistenceManager, SessionMetadataPage};
+use crate::agentic::persistence::{
+    PersistedSessionTurnPage, PersistenceManager, SessionMetadataPage,
+};
+use crate::agentic::session::compression::ContextCompressor;
 use crate::agentic::session::transcript_render::transcript_final_assistant_content;
 #[cfg(feature = "product-search")]
 use crate::agentic::session::transcript_render::{
     transcript_display_assistant_content, transcript_display_user_content,
 };
 use crate::agentic::session::{
-    CoreSessionStorePort, PromptCacheScope,
-    INTERRUPTED_TURN_MODEL_BINDING_FINGERPRINT_METADATA_KEY,
+    CoreSessionStorePort, INTERRUPTED_TURN_MODEL_BINDING_FINGERPRINT_METADATA_KEY,
     INTERRUPTED_TURN_PERMISSION_MODE_METADATA_KEY,
     INTERRUPTED_TURN_REASONING_FINGERPRINT_METADATA_KEY,
     INTERRUPTED_TURN_REASONING_PRESET_METADATA_KEY,
     INTERRUPTED_TURN_REASONING_SELECTION_METADATA_KEY,
     INTERRUPTED_TURN_RESOLVED_MODEL_ID_METADATA_KEY,
 };
-use crate::agentic::tools::implementations::skills::SkillRegistry;
 use crate::service::remote_ssh::workspace_state::{
     workspace_session_identity, WorkspaceSessionIdentity,
 };
@@ -90,6 +107,7 @@ use crate::service::snapshot::{
     open_snapshot_manager_for_view, SnapshotError, SnapshotManager,
 };
 use crate::service::token_usage::TokenUsageService;
+pub use crate::service_agent_runtime::idle_session_dialog_port;
 use crate::service_agent_runtime::CoreServiceAgentRuntime;
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 
@@ -300,38 +318,7 @@ impl CoreProductAgentEventSource {
 pub fn ensure_product_dialog_scheduler(
     agentic_system: &crate::agentic::system::AgenticSystem,
 ) -> Arc<DialogScheduler> {
-    if let Some(scheduler) = crate::agentic::coordination::get_global_scheduler() {
-        return scheduler;
-    }
-
-    let session_manager = agentic_system.coordinator.get_session_manager().clone();
-    let scheduler = DialogScheduler::new(agentic_system.coordinator.clone(), session_manager);
-    agentic_system
-        .coordinator
-        .set_scheduler_notifier(scheduler.outcome_sender());
-    agentic_system
-        .coordinator
-        .set_round_injection_source(scheduler.round_injection_monitor());
-    crate::agentic::coordination::set_global_scheduler(scheduler.clone());
-    scheduler
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct SystemPermissionClock;
-
-impl RuntimeServicePort for SystemPermissionClock {
-    fn capability(&self) -> RuntimeServiceCapability {
-        RuntimeServiceCapability::Clock
-    }
-}
-
-impl ClockPort for SystemPermissionClock {
-    fn now_unix_millis(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
-            .unwrap_or_default()
-    }
+    agentic_system.scheduler.clone()
 }
 
 static PERMISSION_REQUEST_MANAGER: OnceLock<Arc<PermissionRequestManager>> = OnceLock::new();
@@ -346,21 +333,363 @@ pub fn core_permission_request_manager() -> Result<Arc<PermissionRequestManager>
 
     let path_manager = crate::infrastructure::PathManager::new()
         .map_err(|error| format!("Failed to initialize permission path manager: {error}"))?;
-    let store = Arc::new(ProjectPermissionSqliteStore::new(
+    let manager = openbitfun_agent::permissions::request_manager(
         path_manager.user_data_dir().join("permissions"),
-    ));
-    let audit_store: Arc<dyn openbitfun_runtime_ports::PermissionAuditStorePort> = store.clone();
-    let reply_store: Arc<dyn openbitfun_runtime_ports::PermissionReplyStorePort> = store.clone();
-    let grant_store: Arc<dyn openbitfun_runtime_ports::PermissionGrantStorePort> = store;
-    let manager = Arc::new(
-        PermissionRequestManager::new(audit_store, reply_store, Arc::new(SystemPermissionClock))
-            .with_grant_store(grant_store),
     );
     let _ = PERMISSION_REQUEST_MANAGER.set(manager);
     PERMISSION_REQUEST_MANAGER
         .get()
         .cloned()
         .ok_or_else(|| "Failed to initialize shared permission request manager".to_string())
+}
+
+/// Outcome of a permission prompt bridged from an external runtime (such as an
+/// external ACP client) into the unified `PermissionRequestManager`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalPermissionDecision {
+    Once,
+    Always,
+    Reject,
+    Cancelled,
+}
+
+/// Request metadata submitted by an external agent runtime to the unified
+/// permission manager so local, mobile, browser, and Fleet surfaces can answer
+/// it over `permission://event` and `respond_permission`.
+#[derive(Debug, Clone)]
+pub struct ExternalPermissionRequest {
+    pub request_id: String,
+    pub tool_call_id: Option<String>,
+    pub project_path: Option<String>,
+    pub project_id: String,
+    pub session_id: String,
+    pub dialog_turn_id: Option<String>,
+    pub agent_id: String,
+    pub action: String,
+    pub resources: Vec<String>,
+    pub display_metadata: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Live handle for an external permission prompt registered in the shared
+/// `PermissionRequestManager`.
+pub struct ExternalPermissionRegistration {
+    manager: Arc<PermissionRequestManager>,
+    request_id: String,
+    pending: Option<openbitfun_agent_runtime::permission::PendingPermissionReceiver>,
+}
+
+impl ExternalPermissionRegistration {
+    pub async fn wait(&mut self) -> ExternalPermissionDecision {
+        let Some(pending) = self.pending.take() else {
+            return ExternalPermissionDecision::Cancelled;
+        };
+        match pending.wait().await {
+            openbitfun_agent_runtime::permission::PermissionWaitOutcome::Replied(
+                openbitfun_runtime_ports::PermissionReply::Once
+                | openbitfun_runtime_ports::PermissionReply::OnceWithInput { .. },
+            ) => ExternalPermissionDecision::Once,
+            openbitfun_agent_runtime::permission::PermissionWaitOutcome::Replied(
+                openbitfun_runtime_ports::PermissionReply::Always,
+            ) => ExternalPermissionDecision::Always,
+            openbitfun_agent_runtime::permission::PermissionWaitOutcome::Replied(
+                openbitfun_runtime_ports::PermissionReply::Reject { .. },
+            ) => ExternalPermissionDecision::Reject,
+            openbitfun_agent_runtime::permission::PermissionWaitOutcome::Cancelled { .. } => {
+                ExternalPermissionDecision::Cancelled
+            }
+        }
+    }
+
+    pub async fn cancel(&self, reason: &str) {
+        let _ = self.manager.cancel_request(&self.request_id, reason).await;
+    }
+}
+
+/// Registers an external runtime permission prompt on the shared
+/// `PermissionRequestManager`.
+pub async fn register_external_permission_request(
+    request: ExternalPermissionRequest,
+) -> Result<ExternalPermissionRegistration, String> {
+    let manager = core_permission_request_manager()?;
+    let request_id = request.request_id.clone();
+    let dialog_turn_id = request.dialog_turn_id;
+    let port_request = openbitfun_runtime_ports::PermissionRequest {
+        request_id: request_id.clone(),
+        round_id: format!("ext-perm-{request_id}"),
+        order: 0,
+        tool_call_id: request.tool_call_id,
+        project_path: request.project_path,
+        project_id: request.project_id,
+        session_id: request.session_id,
+        agent_id: request.agent_id.clone(),
+        action: request.action,
+        resources: request.resources,
+        save_resources: Vec::new(),
+        source: openbitfun_runtime_ports::PermissionRequestSource {
+            kind: openbitfun_runtime_ports::PermissionRequestSourceKind::Extension,
+            identity: request.agent_id,
+        },
+        delegation: None,
+        display_metadata: request.display_metadata,
+    };
+    let mut pending_list = match dialog_turn_id {
+        Some(turn_id) => manager
+            .register_batch_for_turn(vec![port_request], turn_id)
+            .await
+            .map_err(|error| error.to_string())?,
+        None => manager
+            .register_batch(vec![port_request])
+            .await
+            .map_err(|error| error.to_string())?,
+    };
+    let pending = pending_list
+        .pop()
+        .ok_or_else(|| "Permission manager returned no receiver".to_string())?;
+    Ok(ExternalPermissionRegistration {
+        manager,
+        request_id,
+        pending: Some(pending),
+    })
+}
+
+type ExternalSessionExecutionProbe = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+static EXTERNAL_SESSION_EXECUTION_PROBE: std::sync::RwLock<Option<ExternalSessionExecutionProbe>> =
+    std::sync::RwLock::new(None);
+
+/// Registers an observational probe for external session runtimes (such as ACP)
+/// so session activity and fleet digests project live running turns instead of
+/// reporting them as idle.
+pub fn register_external_session_execution_probe(probe: ExternalSessionExecutionProbe) {
+    *EXTERNAL_SESSION_EXECUTION_PROBE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(probe);
+}
+
+fn external_session_running_turn_id(session_id: &str) -> Option<String> {
+    let probe = EXTERNAL_SESSION_EXECUTION_PROBE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()?;
+    probe(session_id)
+}
+
+fn session_activity_summary_rank(
+    activity: &openbitfun_services_core::session::page::SessionActivitySummary,
+) -> u8 {
+    if activity.pending_approvals > 0 || activity.pending_questions > 0 {
+        2
+    } else if matches!(activity.execution.as_str(), "running" | "queued") {
+        1
+    } else {
+        0
+    }
+}
+
+fn session_page_parent_id(
+    metadata: &openbitfun_services_core::session::types::SessionMetadata,
+) -> Option<&str> {
+    metadata
+        .relationship
+        .as_ref()
+        .and_then(|relationship| relationship.parent_session_id.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            metadata
+                .custom_metadata
+                .as_ref()
+                .and_then(|custom| custom.get("parentSessionId"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+}
+
+/// Orders a first-page session catalog so active sessions (waiting on user
+/// attention, then running/queued) appear ahead of idle sessions while keeping
+/// child sessions grouped immediately after their parent and leaving
+/// `next_cursor` untouched.
+fn order_session_page_active_first(page: &mut SessionMetadataPage) {
+    if page.sessions.len() <= 1 {
+        return;
+    }
+    let Some(activities) = page.activities.as_ref() else {
+        return;
+    };
+    let rank_by_id: std::collections::HashMap<&str, u8> = activities
+        .iter()
+        .map(|activity| {
+            (
+                activity.session_id.as_str(),
+                session_activity_summary_rank(activity),
+            )
+        })
+        .collect();
+    if rank_by_id.values().all(|&rank| rank == 0) {
+        return;
+    }
+
+    let mut groups: Vec<(SessionMetadata, Vec<SessionMetadata>)> = Vec::new();
+    for metadata in std::mem::take(&mut page.sessions) {
+        let belongs_to_last = groups.last().is_some_and(|(parent, _)| {
+            session_page_parent_id(&metadata) == Some(parent.session_id.as_str())
+        });
+        if belongs_to_last {
+            groups.last_mut().expect("nonempty").1.push(metadata);
+        } else {
+            groups.push((metadata, Vec::new()));
+        }
+    }
+
+    groups.sort_by(|(a_parent, a_children), (b_parent, b_children)| {
+        let group_rank = |parent: &SessionMetadata, children: &[SessionMetadata]| {
+            let mut rank = rank_by_id
+                .get(parent.session_id.as_str())
+                .copied()
+                .unwrap_or(0);
+            for child in children {
+                rank = rank.max(
+                    rank_by_id
+                        .get(child.session_id.as_str())
+                        .copied()
+                        .unwrap_or(0),
+                );
+            }
+            rank
+        };
+        group_rank(b_parent, b_children)
+            .cmp(&group_rank(a_parent, a_children))
+            .then_with(|| b_parent.last_active_at.cmp(&a_parent.last_active_at))
+            .then_with(|| a_parent.session_id.cmp(&b_parent.session_id))
+    });
+
+    for (parent, children) in groups {
+        page.sessions.push(parent);
+        page.sessions.extend(children);
+    }
+
+    if let Some(activities) = page.activities.take() {
+        let mut by_id: std::collections::HashMap<String, _> = activities
+            .into_iter()
+            .map(|activity| (activity.session_id.clone(), activity))
+            .collect();
+        let mut ordered = Vec::with_capacity(page.sessions.len());
+        for metadata in &page.sessions {
+            if let Some(activity) = by_id.remove(&metadata.session_id) {
+                ordered.push(activity);
+            }
+        }
+        ordered.extend(by_id.into_values());
+        page.activities = Some(ordered);
+    }
+}
+
+pub type WhiteboardRuntimeProvider = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
+
+static WHITEBOARD_RUNTIME_PROVIDER: std::sync::RwLock<Option<WhiteboardRuntimeProvider>> =
+    std::sync::RwLock::new(None);
+
+/// Registers the host provider that supplies the combined offline whiteboard
+/// runtime (`mermaid.min.js` + unified `session-whiteboard.js`) from the
+/// host's single bundled `nsh-web` asset set.
+pub fn register_whiteboard_runtime_provider(provider: WhiteboardRuntimeProvider) {
+    *WHITEBOARD_RUNTIME_PROVIDER
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(provider);
+}
+
+/// Combines the shared vendor `mermaid.min.js` and unified
+/// `session-whiteboard.js` into a single script that works inside both classic
+/// `<script>` tags and `<script type="module">` (MiniApp compiled HTML).
+pub fn combine_whiteboard_runtime(mermaid_js: &str, whiteboard_js: &str) -> String {
+    let mermaid = mermaid_js.replace(
+        "globalThis.__esbuild_esm_mermaid_nm",
+        "(globalThis.__esbuild_esm_mermaid_nm||__esbuild_esm_mermaid_nm)",
+    );
+    format!("(()=>{{{mermaid}\n}})();\n{whiteboard_js}")
+}
+
+/// Resolves the combined offline whiteboard runtime script from the registered
+/// host provider (falling back to `src/nsh-ui/assets/vendor` in debug builds).
+pub fn load_whiteboard_runtime_script() -> Result<String, String> {
+    if let Some(provider) = WHITEBOARD_RUNTIME_PROVIDER
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+    {
+        return provider();
+    }
+    if cfg!(debug_assertions) {
+        let vendor = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../nsh-ui/assets/vendor");
+        let mermaid_path = vendor.join("mermaid-11.17.2/mermaid.min.js");
+        let board_path = vendor.join("session-whiteboard.js");
+        if mermaid_path.is_file() && board_path.is_file() {
+            let mermaid = std::fs::read_to_string(&mermaid_path)
+                .map_err(|e| format!("read {}: {e}", mermaid_path.display()))?;
+            let board = std::fs::read_to_string(&board_path)
+                .map_err(|e| format!("read {}: {e}", board_path.display()))?;
+            return Ok(combine_whiteboard_runtime(&mermaid, &board));
+        }
+    }
+    Err("Whiteboard runtime assets are unavailable on this host".to_string())
+}
+
+/// Lists pending permission requests for `session_id` as `(request_id, agent_id, action, resources)`.
+pub fn list_pending_external_permissions(
+    session_id: &str,
+) -> Result<Vec<(String, String, String, Vec<String>)>, String> {
+    let manager = core_permission_request_manager()?;
+    Ok(manager
+        .pending_requests()
+        .into_iter()
+        .filter(|item| item.session_id == session_id)
+        .map(|item| (item.request_id, item.agent_id, item.action, item.resources))
+        .collect())
+}
+
+/// Answers a pending permission request on the shared manager (used by tests
+/// and external runtime bridges).
+pub async fn reply_external_permission_request(
+    request_id: &str,
+    decision: ExternalPermissionDecision,
+) -> Result<(), String> {
+    let manager = core_permission_request_manager()?;
+    match decision {
+        ExternalPermissionDecision::Once => manager
+            .reply(
+                request_id,
+                openbitfun_runtime_ports::PermissionReply::Once,
+                openbitfun_runtime_ports::PermissionReplySource::User,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        ExternalPermissionDecision::Always => manager
+            .reply(
+                request_id,
+                openbitfun_runtime_ports::PermissionReply::Always,
+                openbitfun_runtime_ports::PermissionReplySource::User,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        ExternalPermissionDecision::Reject => manager
+            .reply(
+                request_id,
+                openbitfun_runtime_ports::PermissionReply::Reject { feedback: None },
+                openbitfun_runtime_ports::PermissionReplySource::User,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        ExternalPermissionDecision::Cancelled => manager
+            .cancel_request(request_id, "Cancelled")
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+    }
 }
 
 /// Serializes one compatibility mutation with Core's session lifecycle.
@@ -468,6 +797,21 @@ async fn begin_session_read(
     let guard = session_manager.acquire_session_mutation(session_id).await?;
     session_manager.validate_session_storage_path_binding(session_id, storage_path)?;
 
+    // Temporary conversations have no durable revert or recovery state. Never
+    // consult an unrelated on-disk record with the same ID for a live memory owner.
+    if let Some(session) = session_manager
+        .get_session(session_id)
+        .filter(|_| !session_manager.should_persist_session_id(session_id))
+    {
+        if let Some(expected) = expected_workspace {
+            validate_session_workspace_identity(&session, expected)?;
+        }
+        return Ok(CoreSessionReadPermit {
+            _guard: guard,
+            visible_turn_end: None,
+        });
+    }
+
     // A remote mirror's Session directory predates connection-specific snapshot
     // scopes. Check durable and loaded identity under the same lock before
     // reconciling history or exposing any operation content.
@@ -540,17 +884,18 @@ async fn load_visible_persisted_session_turns(
     visible_turn_end: Option<usize>,
     limit: Option<usize>,
 ) -> OpenBitFunResult<Vec<DialogTurnData>> {
-    let mut turns = persistence
-        .load_session_turns(storage_path, session_id)
+    let page = persistence
+        .load_session_turns_page(
+            storage_path,
+            session_id,
+            visible_turn_end,
+            None,
+            limit,
+            false,
+            false,
+        )
         .await?;
-    if let Some(end) = visible_turn_end {
-        turns.retain(|turn| turn.turn_index < end);
-    }
-    if let Some(limit) = limit {
-        let start = turns.len().saturating_sub(limit);
-        turns = turns.split_off(start);
-    }
-    Ok(turns)
+    Ok(page.turns)
 }
 
 fn runtime_lineage_snapshot(
@@ -737,6 +1082,29 @@ impl LocalWorkspaceSnapshotPort for CoreLocalWorkspaceSnapshot {
             total_files: stats.total_files,
             total_turns: stats.total_turns,
             total_changes: stats.total_changes,
+        })
+    }
+
+    async fn get_session_file_diff_stats(
+        &self,
+        request: LocalWorkspaceSnapshotFileRequest,
+    ) -> PortResult<LocalWorkspaceSnapshotFileDiffStats> {
+        validate_persisted_session_id(&request.session_id).map_err(runtime_port_error)?;
+        let manager = local_snapshot_manager_for_view(&request.workspace_id).await?;
+        let stats = manager
+            .get_session_file_diff_stats_before(
+                &request.session_id,
+                &request.file_path,
+                request.max_turn_exclusive,
+            )
+            .await
+            .map_err(snapshot_port_error)?;
+        Ok(LocalWorkspaceSnapshotFileDiffStats {
+            file_path: stats.file_path,
+            lines_added: stats.lines_added,
+            lines_removed: stats.lines_removed,
+            approximate: stats.approximate,
+            change_kind: stats.change_kind,
         })
     }
 
@@ -966,6 +1334,17 @@ pub struct CoreAgentRuntimeCompatibility {
 }
 
 impl CoreAgentRuntimeCompatibility {
+    pub fn dialog_scheduler(&self) -> &Arc<DialogScheduler> {
+        &self.scheduler
+    }
+
+    pub fn session_agent_type(&self, session_id: &str) -> Option<String> {
+        self.coordinator
+            .get_session_manager()
+            .get_session(session_id)
+            .map(|session| session.agent_type.clone())
+    }
+
     pub async fn retry_model_pool_member(&self, model_id: &str) -> OpenBitFunResult<()> {
         self.coordinator.retry_model_pool_member(model_id).await
     }
@@ -1111,32 +1490,12 @@ impl CoreAgentRuntimeCompatibility {
         let session_id = request.session_id.trim();
         validate_persisted_session_id(session_id)?;
 
-        if self
-            .coordinator
-            .get_session_manager()
-            .get_session(session_id)
-            .is_none()
-        {
-            return Err(OpenBitFunError::NotFound(format!(
-                "Session '{session_id}' is not loaded"
-            )));
-        }
-
-        if request.target.includes_skills() {
-            SkillRegistry::global().refresh().await;
-        }
-        if request.target.includes_instructions() {
-            self.coordinator
-                .get_session_manager()
-                .invalidate_prompt_cache(
-                    session_id,
-                    PromptCacheScope::UserContext,
-                    "user_requested_instruction_reload",
-                )
-                .await;
-        }
-
-        Ok(())
+        crate::agentic::coordination::reload_loaded_session_context(
+            &self.coordinator.get_session_manager(),
+            session_id,
+            request.target,
+        )
+        .await
     }
 
     pub async fn restore_session_from_storage_path(
@@ -1322,6 +1681,453 @@ impl CoreAgentRuntimeCompatibility {
         self.persistence.list_session_metadata(workspace_path).await
     }
 
+    pub async fn pull_request_review_runs(
+        &self,
+        workspace_path: &Path,
+        selection: &PullRequestReviewSelection,
+    ) -> OpenBitFunResult<Vec<PullRequestReviewRun>> {
+        let mut runs = self
+            .persistence
+            .project_indexed_session_metadata(workspace_path, |metadata| {
+                project_pull_request_review(metadata, selection, |session_id| {
+                    self.scheduler.is_session_busy_or_queued(session_id)
+                })
+            })
+            .await?;
+        identify_latest_review_revisions(&mut runs);
+        Ok(runs)
+    }
+
+    pub async fn pull_request_review_history(
+        &self,
+        workspace_path: &Path,
+        selection: &PullRequestReviewSelection,
+        before: Option<&ReviewHistoryCursor>,
+    ) -> OpenBitFunResult<PullRequestReviewPage> {
+        let runs = self
+            .pull_request_review_runs(workspace_path, selection)
+            .await?;
+        let mut page = PullRequestReviewPage::new(runs, before);
+        for run in &mut page.runs {
+            self.discard_hidden_review_outcome(workspace_path, run)
+                .await;
+        }
+        Ok(page)
+    }
+
+    pub async fn list_session_review_records(
+        &self,
+        workspace_path: &Path,
+        parent_session_id: &str,
+        before: Option<&ReviewHistoryCursor>,
+    ) -> OpenBitFunResult<SessionReviewPage> {
+        validate_persisted_session_id(parent_session_id)?;
+        let records = self
+            .persistence
+            .project_indexed_session_metadata(workspace_path, |metadata| {
+                project_session_review_record(metadata, parent_session_id, |id| {
+                    self.scheduler.is_session_busy_or_queued(id)
+                })
+            })
+            .await?;
+        let mut page = SessionReviewPage::new(records, before);
+        for record in &mut page.records {
+            self.discard_hidden_review_outcome(workspace_path, &mut record.run)
+                .await;
+        }
+        Ok(page)
+    }
+
+    pub async fn workspace_review_record_runs(
+        &self,
+        storage_path: &Path,
+        parent_session_id: &str,
+        record_id: &str,
+    ) -> OpenBitFunResult<Vec<PullRequestReviewRun>> {
+        validate_persisted_session_id(parent_session_id)?;
+        let mut runs = self
+            .persistence
+            .project_indexed_session_metadata(storage_path, |metadata| {
+                let record = project_session_review_record(metadata, parent_session_id, |id| {
+                    self.scheduler.is_session_busy_or_queued(id)
+                })?;
+                (matches!(record.target, SessionReviewTarget::Workspace)
+                    && record.run.revision.record_id == record_id)
+                    .then_some(record.run)
+            })
+            .await?;
+        identify_latest_review_revisions(&mut runs);
+        Ok(runs)
+    }
+
+    /// Resolves the exact, latest visible report under the same storage lock as the transcript.
+    pub async fn load_workspace_review_remediation(
+        &self,
+        storage_path: &Path,
+        workspace_id: &str,
+        session_id: &str,
+        report_tool_id: &str,
+    ) -> OpenBitFunResult<(ReviewRemediationPlan, ReviewTargetEvidence, SessionMetadata)> {
+        let (result, evidence, metadata) = self
+            .load_completed_review_report(
+                storage_path,
+                workspace_id,
+                session_id,
+                report_tool_id,
+                true,
+            )
+            .await?;
+        let plan =
+            ReviewRemediationPlan::from_report(&result).map_err(OpenBitFunError::Validation)?;
+        Ok((plan, evidence, metadata))
+    }
+
+    pub async fn load_review_coverage_retry(
+        &self,
+        storage_path: &Path,
+        workspace_id: &str,
+        session_id: &str,
+        report_tool_id: &str,
+    ) -> OpenBitFunResult<(
+        Vec<openbitfun_agent_runtime::deep_review::report::IncompleteReviewCheck>,
+        ReviewTargetEvidence,
+        SessionMetadata,
+    )> {
+        let (result, evidence, metadata) = self
+            .load_completed_review_report(
+                storage_path,
+                workspace_id,
+                session_id,
+                report_tool_id,
+                false,
+            )
+            .await?;
+        let result = result
+            .as_str()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or(result);
+        let checks = metadata
+            .deep_review_run_manifest
+            .as_ref()
+            .map_or_else(Vec::new, |manifest| {
+                openbitfun_agent_runtime::deep_review::report::incomplete_review_checks(
+                    &result, manifest, &evidence,
+                )
+            });
+        Ok((checks, evidence, metadata))
+    }
+
+    async fn load_completed_review_report(
+        &self,
+        storage_path: &Path,
+        workspace_id: &str,
+        session_id: &str,
+        report_tool_id: &str,
+        editable_workspace: bool,
+    ) -> OpenBitFunResult<(serde_json::Value, ReviewTargetEvidence, SessionMetadata)> {
+        let read = self
+            .begin_persisted_session_read(storage_path, session_id)
+            .await?;
+        if self.scheduler.is_session_busy_or_queued(session_id) {
+            return Err(OpenBitFunError::SessionInUse {
+                session_id: session_id.to_string(),
+            });
+        }
+        let invalid = |message: &str| OpenBitFunError::Validation(message.to_owned());
+        let metadata = self
+            .persistence
+            .load_session_metadata(storage_path, session_id)
+            .await?
+            .ok_or_else(|| invalid("The saved Review session is unavailable"))?;
+        if metadata
+            .workspace_id
+            .as_deref()
+            .is_some_and(|owner| owner != workspace_id)
+            || !metadata.relationship.as_ref().is_some_and(|relationship| {
+                matches!(
+                    relationship.kind,
+                    Some(SessionRelationshipKind::Review | SessionRelationshipKind::DeepReview)
+                ) && relationship
+                    .parent_session_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty())
+            })
+        {
+            return Err(invalid(
+                "This report does not belong to a Review in this workspace",
+            ));
+        }
+        let evidence = persisted_review_target(&metadata)
+            .ok_or_else(|| invalid("The saved Review does not contain its original target"))?;
+        if editable_workspace && evidence.source() != ReviewTargetEvidenceSource::Workspace {
+            return Err(invalid(
+                "Run a Review on the editable workspace changes before starting fixes",
+            ));
+        }
+        let turns = load_visible_persisted_session_turns(
+            self.persistence.as_ref(),
+            storage_path,
+            session_id,
+            read.visible_turn_end(),
+            Some(1),
+        )
+        .await?;
+        let turn = turns
+            .last()
+            .filter(|turn| {
+                turn.kind == openbitfun_services_core::session::DialogTurnKind::UserDialog
+                    && turn.status == TurnStatus::Completed
+            })
+            .ok_or_else(|| invalid("Complete the Review before taking action on its report"))?;
+        let result = review_report_tool(turn)
+            .filter(|tool| tool.id == report_tool_id)
+            .and_then(|tool| tool.tool_result.as_ref())
+            .filter(|result| result.success)
+            .ok_or_else(|| invalid("Open the latest saved Review report"))?;
+        Ok((result.result.clone(), evidence, metadata))
+    }
+
+    /// Projects only the selected items and the initial turn of each linked fixer.
+    pub async fn workspace_review_remediation_progress(
+        &self,
+        storage_path: &Path,
+        workspace_id: &str,
+        session_id: &str,
+        report_tool_id: &str,
+        plan: &ReviewRemediationPlan,
+        mut follow_up_scope: Option<(&str, &mut PostFixReviewScope)>,
+    ) -> OpenBitFunResult<ReviewRemediationProgress> {
+        let plan_ids: std::collections::BTreeSet<_> =
+            plan.items.iter().map(|item| item.id.as_str()).collect();
+        let mut children = self
+            .persistence
+            .project_indexed_session_metadata(storage_path, |metadata| {
+                let relationship = metadata.relationship.as_ref()?;
+                if metadata.agent_type != REVIEW_FIXER_AGENT_TYPE
+                    || metadata
+                        .workspace_id
+                        .as_deref()
+                        .is_some_and(|owner| owner != workspace_id)
+                    || relationship.kind != Some(SessionRelationshipKind::Review)
+                    || relationship.parent_session_id.as_deref() != Some(session_id)
+                    || relationship.parent_tool_call_id.as_deref() != Some(report_tool_id)
+                {
+                    return None;
+                }
+                let request_id = metadata.session_id.strip_prefix("review_fix_")?;
+                let turn_id = format!("review_fix_turn_{request_id}");
+                let tracking = match metadata
+                    .custom_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get(REMEDIATION_TRACKING_KEY))
+                {
+                    Some(value) => {
+                        let mut tracking: ReviewRemediationTracking =
+                            serde_json::from_value(value.clone()).ok()?;
+                        if tracking.report_revision != plan.report_revision
+                            || tracking.turn_id != turn_id
+                        {
+                            return None;
+                        }
+                        tracking
+                            .item_ids
+                            .retain(|id| plan_ids.contains(id.as_str()));
+                        if tracking.item_ids.is_empty() {
+                            return None;
+                        }
+                        Some(tracking)
+                    }
+                    None => {
+                        // Before per-item tracking, the immutable relationship
+                        // still bound a dedicated fixer to the original tool.
+                        let request = uuid::Uuid::parse_str(request_id).ok()?;
+                        let parent_request = relationship.parent_request_id.as_deref()?;
+                        let fingerprint =
+                            parent_request.strip_prefix(&format!("fix-{request}-"))?;
+                        if request.simple().to_string() != request_id
+                            || fingerprint.len() != 16
+                            || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        {
+                            return None;
+                        }
+                        None
+                    }
+                };
+                Some((
+                    metadata.created_at,
+                    metadata.session_id.clone(),
+                    metadata.session_name.clone(),
+                    turn_id,
+                    tracking,
+                    metadata.turn_count > 1,
+                ))
+            })
+            .await?;
+        children.sort_unstable_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
+        let mut progress = ReviewRemediationProgress::default();
+        for (_, child_id, child_name, turn_id, tracking, has_later_turns) in children {
+            let relevant = progress.latest_run.is_none()
+                || tracking.as_ref().is_some_and(|tracking| {
+                    tracking
+                        .item_ids
+                        .iter()
+                        .any(|id| !progress.items.contains_key(id))
+                });
+            if follow_up_scope.is_none()
+                && !relevant
+                && !self.scheduler.is_session_busy_or_queued(&child_id)
+            {
+                continue;
+            }
+            let read = self
+                .begin_persisted_session_read(storage_path, &child_id)
+                .await?;
+            let turn = if read.visible_turn_end() == Some(0) {
+                None
+            } else {
+                // The runtime creates a dedicated child and immediately submits
+                // this exact first turn. Later conversational turns are unrelated.
+                self.persistence
+                    .load_dialog_turn(storage_path, &child_id, 0)
+                    .await?
+                    .filter(|turn| turn.turn_id == turn_id && turn.session_id == child_id)
+            };
+            let busy = self.scheduler.is_session_busy_or_queued(&child_id);
+            let state = match turn.as_ref().map(|turn| &turn.status) {
+                Some(TurnStatus::Completed)
+                    if turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.has_final_response == Some(false)) =>
+                {
+                    ReviewFixRunState::Failed
+                }
+                Some(TurnStatus::Completed) => ReviewFixRunState::Completed,
+                Some(TurnStatus::Cancelled) => ReviewFixRunState::Cancelled,
+                Some(TurnStatus::Error) => ReviewFixRunState::Failed,
+                _ if busy => ReviewFixRunState::Running,
+                Some(TurnStatus::InProgress) => ReviewFixRunState::Interrupted,
+                None => ReviewFixRunState::StartUnconfirmed,
+            };
+            if let Some((root, scope)) = follow_up_scope.as_mut() {
+                if let Some(turn) = turn.as_ref().filter(|turn| {
+                    tracking.is_some() && !has_later_turns && turn.status != TurnStatus::InProgress
+                }) {
+                    for item in turn.model_rounds.iter().flat_map(|round| &round.tool_items) {
+                        let (name, _) = openbitfun_agent_tools::effective_tool_invocation(
+                            &item.tool_name,
+                            &item.tool_call.input,
+                        );
+                        let successful = item.tool_result.as_ref().filter(|result| result.success);
+                        scope.observe_receipt(root, name, successful.map(|result| &result.result));
+                    }
+                } else {
+                    scope.require_workspace_fallback();
+                }
+            }
+            let receipt = turn
+                .as_ref()
+                .filter(|_| tracking.is_some())
+                .and_then(|turn| {
+                    turn.model_rounds
+                        .iter()
+                        .rev()
+                        .flat_map(|round| round.tool_items.iter().rev())
+                        .filter(|item| {
+                            item.is_subagent_item != Some(true)
+                                && item.subagent_session_id.is_none()
+                                && item.parent_task_tool_id.is_none()
+                        })
+                        .find_map(|item| {
+                            let (name, _) = openbitfun_agent_tools::effective_tool_invocation(
+                                &item.tool_name,
+                                &item.tool_call.input,
+                            );
+                            let result = item.tool_result.as_ref()?;
+                            (name == "TodoWrite"
+                                && result.success
+                                && result.result["todos"].is_array())
+                            .then_some(&result.result)
+                        })
+                });
+            // A running turn can have accepted tool replies before the complete
+            // transcript is saved. The same successful TodoWrite checkpoint
+            // survives context compaction and interruption.
+            let context_receipt = if turn.is_some() && tracking.is_some() {
+                let messages = match state {
+                    ReviewFixRunState::Running => Some(
+                        self.coordinator
+                            .get_session_manager()
+                            .get_context_messages(&child_id)
+                            .await?,
+                    ),
+                    ReviewFixRunState::Interrupted => {
+                        self.persistence
+                            .load_turn_context_snapshot(storage_path, &child_id, 0)
+                            .await?
+                    }
+                    _ => None,
+                };
+                messages
+                    .as_deref()
+                    .and_then(|messages| {
+                        ContextCompressor::latest_successful_todo_snapshot_for_turn(
+                            messages, &turn_id,
+                        )
+                    })
+                    .and_then(|(_, snapshot)| serde_json::to_value(snapshot).ok())
+            } else {
+                None
+            };
+            if let Some(tracking) = tracking.as_ref() {
+                for (id, mut item_state) in
+                    tracking.item_states(context_receipt.as_ref().or(receipt))
+                {
+                    if state != ReviewFixRunState::Running
+                        && item_state == ReviewFixItemState::InProgress
+                    {
+                        item_state = ReviewFixItemState::Pending;
+                    }
+                    progress.items.entry(id).or_insert(item_state);
+                }
+            }
+            progress.running |= busy;
+            if progress.latest_run.is_none() {
+                progress.latest_run = Some(ReviewFixRun {
+                    session_id: child_id,
+                    session_name: child_name,
+                    state,
+                });
+            }
+        }
+        Ok(progress)
+    }
+
+    async fn discard_hidden_review_outcome(
+        &self,
+        workspace_path: &Path,
+        run: &mut PullRequestReviewRun,
+    ) {
+        // A staged undo hides a suffix without rewriting the stored transcript or its metadata.
+        let Some(index) = run.outcome_turn_index else {
+            return;
+        };
+        match self
+            .persistence
+            .load_session_revert_state(workspace_path, &run.session_id)
+            .await
+        {
+            Ok(Some(state)) if index >= state.boundary_turn => run.outcome = None,
+            Err(error) => {
+                log::warn!(
+                    "Could not confirm Review outcome visibility: session_id={}, error={error}",
+                    run.session_id
+                );
+                run.outcome = None;
+            }
+            _ => {}
+        }
+    }
+
     pub async fn list_persisted_sessions_page(
         &self,
         workspace_path: &Path,
@@ -1356,10 +2162,20 @@ impl CoreAgentRuntimeCompatibility {
             )
             .await
         };
+        #[cfg(feature = "external-sources")]
+        let enabled_sources = warnings.enabled_sources.as_deref();
+        #[cfg(not(feature = "external-sources"))]
+        let enabled_sources = None;
         #[allow(unused_mut)]
         let mut page = self
             .persistence
-            .list_session_metadata_page_with_query(workspace_path, cursor, limit, query)
+            .list_session_catalog_with_source_visibility(
+                workspace_path,
+                cursor,
+                limit,
+                query,
+                enabled_sources,
+            )
             .await?;
         #[cfg(feature = "external-sources")]
         {
@@ -1367,6 +2183,7 @@ impl CoreAgentRuntimeCompatibility {
             page.discovery_diagnostics.extend(warnings.diagnostics);
             page.discovery_pending = warnings.pending;
             page.discovery_refreshed = refresh_external_discovery;
+            page.discovery_sources = warnings.enabled_sources;
         }
         Ok(page)
     }
@@ -1469,6 +2286,7 @@ impl CoreAgentRuntimeCompatibility {
                     let live = matches!(manager.get_session_state(&metadata.session_id),
                         Some(SessionState::Processing { .. } | SessionState::Error { .. }))
                         || self.scheduler.is_session_busy_or_queued(&metadata.session_id)
+                        || external_session_running_turn_id(&metadata.session_id).is_some()
                         || approvals.contains_key(&metadata.session_id)
                         || questions.contains_key(&metadata.session_id);
                     if native && !live && metadata.needs_last_turn_backfill() {
@@ -1497,15 +2315,29 @@ impl CoreAgentRuntimeCompatibility {
             .filter_map(|metadata| async { metadata })
             .collect::<Vec<_>>()
             .await;
+        if session_ids.is_none() {
+            for metadata in &mut page.sessions {
+                if let Some(live) = manager.get_session(&metadata.session_id) {
+                    let live_ms = live
+                        .last_activity_at
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    metadata.last_active_at = metadata.last_active_at.max(live_ms);
+                }
+            }
+        }
         page.activities = Some(
             selected
                 .into_iter()
                 .map(|metadata| {
                     let state = manager.get_session_state(&metadata.session_id);
+                    let external_turn_id = external_session_running_turn_id(&metadata.session_id);
                     let (execution, active_turn_id) = match state {
                         Some(SessionState::Processing {
                             current_turn_id, ..
                         }) => ("running", Some(current_turn_id)),
+                        _ if external_turn_id.is_some() => ("running", external_turn_id),
                         _ if self.scheduler.queue_depth(&metadata.session_id) > 0 => {
                             ("queued", None)
                         }
@@ -1529,6 +2361,9 @@ impl CoreAgentRuntimeCompatibility {
                     };
                     let unread_turn =
                         openbitfun_services_core::session::unread_completion_target(&metadata);
+                    let (unread, failed) = crate::agentic::session_policy::session_attention(
+                        metadata.unread_completion.as_deref(),
+                    );
                     SessionActivitySummary {
                         pending_approvals: approvals
                             .get(&metadata.session_id)
@@ -1544,10 +2379,15 @@ impl CoreAgentRuntimeCompatibility {
                         last_turn: metadata.last_turn,
                         unread_completion: metadata.unread_completion,
                         unread_turn,
+                        unread: Some(unread),
+                        failed: Some(failed),
                     }
                 })
                 .collect(),
         );
+        if session_ids.is_none() && query.is_none() && cursor.is_none() {
+            order_session_page_active_first(&mut page);
+        }
         Ok(page)
     }
 
@@ -1712,6 +2552,102 @@ impl CoreAgentRuntimeCompatibility {
             .await
     }
 
+    /// Acknowledges a session's unread completion receipt on disk and clears
+    /// any recoverable in-memory `SessionState::Error` so every client (and
+    /// fleet digest) agrees the session has been read.
+    pub async fn acknowledge_session_unread(
+        &self,
+        workspace_path: &Path,
+        session_id: &str,
+        seen_through_ms: Option<u64>,
+    ) -> OpenBitFunResult<bool> {
+        validate_persisted_session_id(session_id)?;
+        let mut metadata_changed = false;
+        let mut seen_covers_latest = seen_through_ms.is_none();
+        self.persistence
+            .update_session_metadata(workspace_path, session_id, |current| {
+                metadata_changed = crate::agentic::session_policy::acknowledge_session_unread(
+                    current,
+                    seen_through_ms,
+                );
+                if let Some(seen) = seen_through_ms {
+                    let latest_ms = current
+                        .last_turn
+                        .as_ref()
+                        .and_then(|turn| turn.end_time)
+                        .or(current.last_finished_at)
+                        .unwrap_or(0);
+                    if seen >= latest_ms {
+                        seen_covers_latest = true;
+                    }
+                }
+            })
+            .await?;
+        let state_cleared = if metadata_changed || seen_covers_latest {
+            self.coordinator
+                .get_session_manager()
+                .clear_recoverable_error_state(session_id)
+        } else {
+            false
+        };
+        Ok(metadata_changed || state_cleared)
+    }
+
+    /// Resolves the persisted session storage path for `session_id` when a
+    /// caller omitted workspace scope: checks the loaded session first, then
+    /// scans the host's opened and recent workspaces.
+    pub async fn find_session_storage_path(
+        &self,
+        workspace_service: &crate::service::workspace::WorkspaceService,
+        session_id: &str,
+    ) -> OpenBitFunResult<Option<PathBuf>> {
+        use openbitfun_runtime_ports::SessionStorePort;
+        validate_persisted_session_id(session_id)?;
+        let store = crate::agentic::session::CoreSessionStorePort::default();
+        if let Some(session) = self
+            .coordinator
+            .get_session_manager()
+            .get_session(session_id)
+        {
+            if let Some(workspace_id) = session.config.workspace_id.as_deref() {
+                if let Ok(resolution) = store.resolve_workspace_storage(workspace_id).await {
+                    if self
+                        .persistence
+                        .load_session_metadata(&resolution.effective_storage_path, session_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        return Ok(Some(resolution.effective_storage_path));
+                    }
+                }
+            }
+        }
+        let mut candidates = workspace_service.get_opened_workspaces().await;
+        candidates.extend(workspace_service.get_recent_workspaces().await);
+        let mut seen = std::collections::HashSet::new();
+        for workspace in candidates {
+            if !seen.insert(workspace.id.clone()) {
+                continue;
+            }
+            let Ok(resolution) = store.resolve_workspace_storage(&workspace.id).await else {
+                continue;
+            };
+            if self
+                .persistence
+                .load_session_metadata(&resolution.effective_storage_path, session_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return Ok(Some(resolution.effective_storage_path));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn is_session_loaded_in_memory(&self, session_id: &str) -> OpenBitFunResult<bool> {
         validate_persisted_session_id(session_id)?;
         Ok(self
@@ -1838,6 +2774,30 @@ impl CoreAgentRuntimeCompatibility {
                 model_id,
                 reasoning_preset,
                 routing_mode,
+                include_internal,
+            )
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_session_model_selection_from_storage_path_with_options(
+        &self,
+        storage_path: &Path,
+        session_id: &str,
+        model_id: &str,
+        reasoning_preset: Option<&str>,
+        routing_mode: Option<&str>,
+        context_window_override: Option<Option<usize>>,
+        include_internal: bool,
+    ) -> OpenBitFunResult<Session> {
+        self.coordinator
+            .update_session_model_selection_from_storage_path_with_options(
+                storage_path,
+                session_id,
+                model_id,
+                reasoning_preset,
+                routing_mode,
+                context_window_override,
                 include_internal,
             )
             .await
@@ -2034,6 +2994,195 @@ impl CoreAgentRuntimeCompatibility {
         .await
     }
 
+    /// Refresh a followed history on explicit open. Native histories and
+    /// backward pages never perform source IO for this intent.
+    pub async fn refresh_external_session_history(
+        &self,
+        storage_path: &Path,
+        session_id: &str,
+    ) -> OpenBitFunResult<()> {
+        validate_persisted_session_id(session_id)?;
+        #[cfg(feature = "external-sources")]
+        {
+            self.coordinator
+                .get_session_manager()
+                .validate_session_storage_path_binding(session_id, storage_path)?;
+            Box::pin(
+                self.persistence
+                    .refresh_external_history_view(storage_path, session_id),
+            )
+            .await?;
+        }
+        #[cfg(not(feature = "external-sources"))]
+        let _ = storage_path;
+        Ok(())
+    }
+
+    /// The owning runtime branches from the version represented by the
+    /// viewed turn, even when the source has changed since the UI opened it.
+    async fn prepare_external_session_continuation(
+        &self,
+        workspace_id: &str,
+        source_session_id: &str,
+        source_turn_id: &str,
+        submission_id: &str,
+    ) -> Result<crate::agentic::persistence::SessionBranchResult, String> {
+        #[cfg(not(feature = "external-sources"))]
+        {
+            let _ = (
+                workspace_id,
+                source_session_id,
+                source_turn_id,
+                submission_id,
+            );
+            Err("This host does not support continuing external session history".into())
+        }
+        #[cfg(feature = "external-sources")]
+        {
+            validate_persisted_session_id(source_session_id).map_err(|error| error.to_string())?;
+            if submission_id.is_empty() || submission_id.len() > 128 || source_turn_id.is_empty() {
+                return Err(
+                    "Continuing external history requires a viewed turn and a submission ID".into(),
+                );
+            }
+            let storage =
+                CoreSessionStorePort::with_path_manager(self.persistence.path_manager().clone())
+                    .resolve_workspace_storage(workspace_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            let path = &storage.effective_storage_path;
+            self.coordinator
+                .get_session_manager()
+                .validate_session_storage_path_binding(source_session_id, path)
+                .map_err(|error| error.to_string())?;
+            let source = self
+                .persistence
+                .external_history_branch_source(path, source_session_id, Some(source_turn_id))
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "This session no longer follows an external source".to_string())?;
+            let binding = fork_workspace_binding(&source.session, workspace_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            if binding.is_remote() {
+                return Err(
+                    "Following external session history of a remote workspace is unsupported"
+                        .into(),
+                );
+            }
+            self.coordinator
+                .ensure_workspace_runtime_ownership(binding.root_path(), None, None)
+                .map_err(|error| error.to_string())?;
+            let result = self
+                .persistence
+                .branch_external_continuation(
+                    path,
+                    &SessionBranchRequest {
+                        source_session_id: source_session_id.to_owned(),
+                        source_turn_id: source_turn_id.to_owned(),
+                        boundary: SessionBranchBoundary::ThroughTurn,
+                    },
+                    source,
+                    submission_id,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            // External histories never run the source runtime and have no
+            // background subagent coordination to inherit.
+            Ok(result)
+        }
+    }
+
+    pub async fn submit_external_session_continuation(
+        &self,
+        source_turn_id: &str,
+        mut request: openbitfun_runtime_ports::AgentDialogTurnRequest,
+    ) -> Result<
+        (
+            String,
+            Result<crate::agentic::coordination::UserMessageSubmitOutcome, String>,
+        ),
+        String,
+    > {
+        let workspace_id = request
+            .workspace_id
+            .as_deref()
+            .ok_or("Continuing external history requires its owning workspace ID")?;
+        let submission_id = request
+            .turn_id
+            .as_deref()
+            .ok_or("A submission ID is required")?;
+        if request.message.trim().is_empty() && request.attachments.is_empty() {
+            return Err("A message or an attachment is required".into());
+        }
+        let branch = Box::pin(self.prepare_external_session_continuation(
+            workspace_id,
+            &request.session_id,
+            source_turn_id,
+            submission_id,
+        ))
+        .await?;
+        request.session_id = branch.session_id.clone();
+        request.agent_type = branch.agent_type;
+        // The persisted branch and its workspace ID own the turn's routing.
+        request.workspace_path = None;
+        request.remote_connection_id = None;
+        request.remote_ssh_host = None;
+        let result = self
+            .dialog_scheduler()
+            .submit_external_continuation_message(request)
+            .await
+            .map_err(|error| error.message);
+        Ok((branch.session_id, result))
+    }
+
+    pub async fn load_persisted_session_turns_page(
+        &self,
+        storage_path: &Path,
+        session_id: &str,
+        before_turn_index: Option<usize>,
+        limit: Option<usize>,
+    ) -> OpenBitFunResult<PersistedSessionTurnPage> {
+        validate_persisted_session_id(session_id)?;
+        let manager = self.coordinator.get_session_manager();
+        manager.validate_session_storage_path_binding(session_id, storage_path)?;
+        // BTW has canonical history in memory and no durable record. Read it
+        // without the writer lease: a running turn may be waiting on this reader.
+        if let Some(page) = manager.with_transient_session_turns(session_id, |turns| {
+            let mut visible = turns.iter().rev().filter(|turn| {
+                before_turn_index.is_none_or(|end| turn.turn_index < end)
+                    && turn.kind.is_transcript_visible()
+            });
+            let mut selected: Vec<_> = visible
+                .by_ref()
+                .take(limit.unwrap_or(usize::MAX))
+                .cloned()
+                .collect();
+            let has_earlier = visible.next().is_some();
+            selected.reverse();
+            PersistedSessionTurnPage {
+                turns: selected,
+                has_earlier,
+            }
+        }) {
+            return Ok(page);
+        }
+        let read = self
+            .begin_persisted_session_read(storage_path, session_id)
+            .await?;
+        self.persistence
+            .load_session_turns_page(
+                storage_path,
+                session_id,
+                read.visible_turn_end(),
+                before_turn_index,
+                limit,
+                true,
+                true,
+            )
+            .await
+    }
+
     pub async fn load_persisted_session_turns_for_mutation(
         &self,
         permit: &CoreSessionMutationPermit,
@@ -2052,6 +3201,28 @@ impl CoreAgentRuntimeCompatibility {
             limit,
         )
         .await
+    }
+
+    pub async fn render_persisted_session_markdown(
+        &self,
+        storage_path: &Path,
+        session_id: &str,
+    ) -> OpenBitFunResult<String> {
+        let metadata = self
+            .load_persisted_session_metadata(storage_path, session_id)
+            .await?
+            .ok_or_else(|| {
+                OpenBitFunError::NotFound(format!("Session metadata not found: {session_id}"))
+            })?;
+        let turns = self
+            .load_persisted_session_turns(storage_path, session_id, None)
+            .await?;
+        Ok(
+            crate::agentic::session::transcript_render::render_markdown_transcript(
+                &metadata.session_name,
+                &turns,
+            ),
+        )
     }
 
     pub async fn export_persisted_session_transcript(
@@ -2095,11 +3266,11 @@ impl CoreAgentRuntimeCompatibility {
             .is_externally_projected_session(&permit.storage_path, &permit.session_id)
             .await?
         {
-            // No Runtime history branch exists to validate against: the external
-            // agent owns the conversation and the projection is the only writer.
+            // Older observers still write checkpoints. The store protects
+            // the suffix owned by an external session runtime.
             return self
                 .persistence
-                .save_dialog_turn(&permit.storage_path, turn)
+                .save_external_view_checkpoint(&permit.storage_path, turn)
                 .await;
         }
         let session = self
@@ -4754,6 +5925,7 @@ mod tests {
                 })
                 .await
                 .expect("temporary historical forks preserve the matching context snapshot");
+            assert_eq!(old_boundary.session_name, "Temporary question (1)");
             let older_context = persistence
                 .load_turn_context_snapshot(&storage_path, &old_boundary.session_id, 0)
                 .await
@@ -4763,17 +5935,20 @@ mod tests {
             assert!(older_context.contains("Inherited parent context"));
             assert!(older_context.contains("Answer 0"));
             assert!(!older_context.contains("Compacted temporary context"));
+            let save_request = AgentSessionForkRequest {
+                workspace_id: Some(record.id.clone()),
+                workspace_path: String::new(),
+                source_session_id: temporary.session_id.clone(),
+                remote_connection_id: None,
+                remote_ssh_host: None,
+            };
             let saved = port
-                .fork_session_at_turn(AgentSessionForkAtTurnRequest {
-                    workspace_id: Some(record.id.clone()),
-                    workspace_path: String::new(),
-                    source_session_id: temporary.session_id.clone(),
-                    source_turn_id: "btw-turn-2".to_string(),
-                    remote_connection_id: None,
-                    remote_ssh_host: None,
-                })
+                .fork_session(save_request.clone())
                 .await
                 .expect("save temporary BTW through the existing fork port");
+            assert_eq!(saved.session_name, "Temporary question");
+            let duplicate = port.fork_session(save_request).await.unwrap();
+            assert_eq!(duplicate.session_name, "Temporary question (2)");
             let saved_session = persistence
                 .load_session(&storage_path, &saved.session_id)
                 .await
@@ -4823,6 +5998,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(saved_metadata.relationship, None);
+            assert_eq!(saved_metadata.session_name, saved.session_name);
             assert_eq!(
                 session_manager
                     .get_session(&temporary.session_id)
@@ -5124,6 +6300,12 @@ mod tests {
                 .phase,
             crate::agentic::session::revert::SessionRevertPhase::Staged
         );
+        let markdown = compatibility
+            .render_persisted_session_markdown(&storage_path, session_id)
+            .await
+            .expect("Markdown rendering should respect the staged undo");
+        assert!(markdown.starts_with("# Latest fork\n\n## Turn 1\n\n### User\n\nfork here"));
+        assert!(!markdown.contains("hidden by undo"));
         let visible_tail = compatibility
             .load_persisted_session_turns(&storage_path, session_id, Some(1))
             .await
@@ -5332,6 +6514,137 @@ mod tests {
                 .unwrap(),
             Some(interrupted)
         );
+    }
+
+    #[tokio::test]
+    async fn current_context_estimate_btw_inspects_live_state_without_durable_history() {
+        use crate::agentic::core::{Message, MessageSemanticKind, SessionConfig};
+        use crate::agentic::session::TEST_MODEL_RESOLUTION_AI_CONFIG;
+        use crate::service::config::types::{AIConfig, AIModelConfig};
+        use openbitfun_core_types::{UsageContextCategory, UsageContextEstimateRequest};
+
+        let workspace = TestWorkspace::new();
+        std::fs::write(workspace.path().join("AGENTS.md"), "BTW workspace rules").unwrap();
+        let persistence = Arc::new(PersistenceManager::new(workspace.path_manager()).unwrap());
+        let manager = Arc::new(SessionManager::new(
+            Arc::new(SessionContextStore::new()),
+            persistence.clone(),
+            SessionManagerConfig {
+                max_active_sessions: 100,
+                session_idle_timeout: Duration::from_secs(3600),
+                auto_save_interval: Duration::from_secs(300),
+                enable_persistence: true,
+                prompt_cache_policy: PromptCachePolicy::default(),
+            },
+        ));
+        let events = Arc::new(EventQueue::new(EventQueueConfig::default()));
+        let pipeline = Arc::new(ToolPipeline::new(
+            Arc::new(TokioRwLock::new(ToolRegistry::new())),
+            Arc::new(ToolStateManager::new(events.clone())),
+            None,
+        ));
+        let engine = Arc::new(ExecutionEngine::new(
+            Arc::new(RoundExecutor::new(
+                Arc::new(StreamProcessor::new(events.clone())),
+                events.clone(),
+                pipeline.clone(),
+            )),
+            events.clone(),
+            manager.clone(),
+            Arc::new(ContextCompressor::new()),
+            ExecutionEngineConfig::default(),
+        ));
+        let coordinator = Arc::new(ConversationCoordinator::new(
+            manager.clone(),
+            engine,
+            pipeline,
+            events,
+            Arc::new(EventRouter::new()),
+            Arc::new(
+                crate::runtime_ownership::CoreRuntimeOwnership::embedded_with_facts(
+                    workspace.path().join("ownership"),
+                    "openbitfun".into(),
+                    "test",
+                ),
+            ),
+        ));
+        let scheduler = DialogScheduler::new(coordinator.clone(), manager.clone());
+        let tokens = Arc::new(
+            TokenUsageService::new_in_base_dir(workspace.path().join("tokens"))
+                .await
+                .unwrap(),
+        );
+        let port = CoreSessionOperationsPort::new(coordinator, scheduler, tokens);
+        let config = AIConfig {
+            models: vec![AIModelConfig {
+                id: "btw-model".into(),
+                model_name: "btw-model".into(),
+                context_window: Some(256_000),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        TEST_MODEL_RESOLUTION_AI_CONFIG.scope(config, async {
+            let child = manager.create_session_with_id_and_details(
+                None, "BTW".into(), "Standard".into(), SessionConfig {
+                    workspace_path: Some(workspace.path().to_string_lossy().into_owned()),
+                    model_id: Some("btw-model".into()), ..Default::default()
+                }, Some("session-parent".into()), SessionKind::EphemeralChild,
+            ).await.unwrap();
+            let id = &child.session_id;
+            manager.replace_context_messages(id, vec![Message::user("Inherited parent context".into())]).await;
+            let storage = manager.effective_session_storage_path(id).await.unwrap();
+            let root = if persistence.is_resolved_sessions_dir(&storage) { storage.clone() }
+                else { persistence.path_manager().project_sessions_dir(&storage) };
+            let child_dir = root.join(id);
+            let request = |include_contents| AgentSessionUsageRequest {
+                session_id: id.clone(), workspace_id: child.config.workspace_id.clone(), workspace_path: None,
+                remote_connection_id: None, remote_ssh_host: None, include_system_prompt_preview: false,
+                context_preview_category: None, include_hidden_subagents: false,
+                context_estimate: Some(UsageContextEstimateRequest { include_contents, context_only: true }),
+            };
+            let before_first_turn = port.generate_session_usage(request(false)).await.unwrap();
+            assert!(before_first_turn.context_estimate.unwrap().composition.unwrap().conversation > 0);
+            assert!(!child_dir.exists(), "inspection must not persist a BTW before its first question");
+
+            let turn_id = manager.start_dialog_turn(id, "Standard".into(), "BTW question".into(),
+                Some("btw-live-turn".into()), None, Some(serde_json::json!({"kind": "btw"})),
+            ).await.unwrap();
+            let mut summary = Message::user("Compressed inherited conversation".into());
+            summary.metadata.semantic_kind = Some(MessageSemanticKind::CompressionSummary);
+            manager.replace_context_messages(id, vec![summary, Message::user("Current BTW question".into())]).await;
+            let session_before = serde_json::to_value(manager.get_session(id).unwrap()).unwrap();
+            let numeric = port.generate_session_usage(request(false)).await.unwrap().context_estimate.unwrap();
+            let preview = port.generate_session_usage(request(true)).await.unwrap().context_estimate.unwrap();
+            assert!(numeric.unavailable_reason.is_none());
+            assert_eq!(numeric.composition, preview.composition);
+            assert!(numeric.contents.is_empty());
+            let composition = numeric.composition.unwrap();
+            assert_eq!(composition.context_window, Some(256_000));
+            assert!(composition.system_prompt > 0 && composition.tool_definitions > 0);
+            assert!(composition.summarized_conversation > 0 && composition.conversation > 0);
+            assert!(preview.contents[&UsageContextCategory::Rules].contains("BTW workspace rules"));
+            assert!(!child_dir.exists(), "running BTW inspection must not create history or cache files");
+            assert_eq!(session_before, serde_json::to_value(manager.get_session(id).unwrap()).unwrap());
+
+            // An unrelated disk record must neither block a live memory query nor be repaired.
+            std::fs::create_dir_all(&child_dir).unwrap();
+            let poison = child_dir.join("session-revert.json");
+            std::fs::write(&poison, b"unrelated durable recovery data").unwrap();
+            let report = port.generate_session_usage(request(true)).await.unwrap();
+            assert!(report.context_estimate.unwrap().composition.is_some());
+            assert_eq!(std::fs::read(&poison).unwrap(), b"unrelated durable recovery data");
+            assert_eq!(std::fs::read_dir(&child_dir).unwrap().count(), 1);
+            assert!(matches!(manager.get_session(id).unwrap().state,
+                crate::agentic::core::SessionState::Processing { current_turn_id, .. } if current_turn_id == turn_id));
+
+            let other = TestWorkspace::new();
+            let other_record = crate::service::workspace::legacy_compat::register_local_fixture_blocking(other.path());
+            let mut mismatched = request(true);
+            mismatched.workspace_id = Some(other_record.id);
+            assert!(port.generate_session_usage(mismatched).await.is_err(), "memory inspection must validate storage ownership");
+        }).await;
     }
 
     #[tokio::test]
@@ -5567,5 +6880,91 @@ mod tests {
             matches!(error, OpenBitFunError::OutcomeUnknown(_)),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn order_session_page_active_first_promotes_waiting_and_running_with_children() {
+        use openbitfun_services_core::session::page::{
+            empty_session_metadata_page, SessionActivitySummary,
+        };
+        use openbitfun_services_core::session::types::{
+            SessionMetadata, SessionRelationship, SessionRelationshipKind,
+        };
+
+        let meta = |id: &str, last_active_at: u64, parent: Option<&str>| {
+            let mut m = SessionMetadata::new(
+                id.to_string(),
+                id.to_string(),
+                "Standard".to_string(),
+                "model".to_string(),
+            );
+            m.last_active_at = last_active_at;
+            if let Some(parent_id) = parent {
+                m.relationship = Some(SessionRelationship {
+                    parent_session_id: Some(parent_id.to_string()),
+                    kind: Some(SessionRelationshipKind::Btw),
+                    ..Default::default()
+                });
+            }
+            m
+        };
+        let activity = |id: &str, execution: &str, approvals: usize, questions: usize| {
+            SessionActivitySummary {
+                session_id: id.to_string(),
+                execution: execution.to_string(),
+                active_turn_id: None,
+                pending_approvals: approvals,
+                pending_questions: questions,
+                last_turn: None,
+                unread_completion: None,
+                unread_turn: None,
+                unread: Some(false),
+                failed: Some(false),
+            }
+        };
+
+        let mut page = empty_session_metadata_page();
+        page.next_cursor = Some("cursor-oldest".to_string());
+        page.sessions = vec![
+            meta("idle-newest", 900, None),
+            meta("running-old", 200, None),
+            meta("running-child", 150, Some("running-old")),
+            meta("waiting-oldest", 100, None),
+            meta("idle-older", 50, None),
+        ];
+        page.activities = Some(vec![
+            activity("idle-newest", "idle", 0, 0),
+            activity("running-old", "running", 0, 0),
+            activity("running-child", "idle", 0, 0),
+            activity("waiting-oldest", "running", 1, 0),
+            activity("idle-older", "idle", 0, 0),
+        ]);
+
+        super::order_session_page_active_first(&mut page);
+
+        let session_ids: Vec<&str> = page
+            .sessions
+            .iter()
+            .map(|item| item.session_id.as_str())
+            .collect();
+        assert_eq!(
+            session_ids,
+            [
+                "waiting-oldest",
+                "running-old",
+                "running-child",
+                "idle-newest",
+                "idle-older",
+            ]
+        );
+        let activity_ids: Vec<&str> = page
+            .activities
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|item| item.session_id.as_str())
+            .collect();
+        assert_eq!(activity_ids, session_ids);
+        assert_eq!(page.next_cursor.as_deref(), Some("cursor-oldest"));
     }
 }

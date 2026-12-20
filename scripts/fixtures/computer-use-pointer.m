@@ -80,7 +80,12 @@ int main(int argc, const char *argv[]) {
         pump(0.3);
         assert(!obfPointerPanel.visible);
         [cover orderOut:nil];
-        pump(0.3);
+        // AppKit reports the cover hidden before WindowServer finishes
+        // removing it from the on-screen list used by the visibility timer.
+        NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 1.5;
+        while (!obfPointerPanel.visible && NSProcessInfo.processInfo.systemUptime < deadline) {
+            pump(0.02);
+        }
         assert(obfPointerPanel.visible);
         // A failed retarget must not resurrect the old target's pointer.
         obf_pointer_show(UINT32_MAX, 0, 0, false);

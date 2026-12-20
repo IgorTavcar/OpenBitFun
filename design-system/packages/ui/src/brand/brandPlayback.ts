@@ -1,9 +1,7 @@
 /** Own only decorative playback; applications own the state that enables it. */
 export function startBrandPlayback(element: Element, createAnimations: () => Animation[]): () => void {
   const document = element.ownerDocument;
-  const window = document.defaultView;
-  if (!window?.matchMedia || typeof element.animate !== "function") return () => {};
-  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  if (typeof element.animate !== "function") return () => {};
   let animations: Animation[] = [];
   let visible = true;
   const disposeAnimations = () => {
@@ -17,9 +15,7 @@ export function startBrandPlayback(element: Element, createAnimations: () => Ani
   };
 
   const synchronize = () => {
-    if (reducedMotion.matches) {
-      disposeAnimations();
-    } else if (document.hidden || !visible) {
+    if (document.hidden || !visible) {
       animations.forEach(animation => animation.pause());
     } else if (animations.length === 0) {
       animations = createAnimations();
@@ -33,12 +29,10 @@ export function startBrandPlayback(element: Element, createAnimations: () => Ani
   });
   observer?.observe(element);
   synchronize();
-  reducedMotion.addEventListener("change", synchronize);
   document.addEventListener("visibilitychange", synchronize);
   return () => {
     disposeAnimations();
     observer?.disconnect();
-    reducedMotion.removeEventListener("change", synchronize);
     document.removeEventListener("visibilitychange", synchronize);
   };
 }

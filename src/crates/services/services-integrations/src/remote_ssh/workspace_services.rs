@@ -228,6 +228,13 @@ impl WorkspaceFileSystem for RemoteWorkspaceFs {
         }
     }
 
+    #[cfg(feature = "remote-ssh-concrete")]
+    async fn create_dir_new(&self, path: &str) -> anyhow::Result<()> {
+        self.file_service
+            .create_dir(&self.connection_id, path)
+            .await
+    }
+
     async fn create_dir_all(&self, path: &str) -> anyhow::Result<()> {
         self.file_service
             .create_dir_all(&self.connection_id, path)
@@ -245,6 +252,13 @@ impl WorkspaceFileSystem for RemoteWorkspaceFs {
     async fn set_modified(&self, path: &str, modified: SystemTime) -> anyhow::Result<()> {
         self.file_service
             .set_modified(&self.connection_id, path, modified)
+            .await
+    }
+
+    #[cfg(feature = "remote-ssh-concrete")]
+    async fn rename_new(&self, from: &str, to: &str) -> anyhow::Result<()> {
+        self.file_service
+            .rename_new(&self.connection_id, from, to)
             .await
     }
 
@@ -467,14 +481,8 @@ impl WorkspaceShell for RemoteWorkspaceShell {
                 stdin.write_all(&payload).await?;
                 stdin.shutdown().await?;
                 let (stdout, stderr, completion) = tokio::join!(
-                    async {
-                        let mut bytes = Vec::new();
-                        stdout.read_to_end(&mut bytes).await.map(|_| bytes)
-                    },
-                    async {
-                        let mut bytes = Vec::new();
-                        stderr.read_to_end(&mut bytes).await.map(|_| bytes)
-                    },
+                    capture_workspace_output(&mut stdout),
+                    capture_workspace_output(&mut stderr),
                     completion.wait(),
                 );
                 Ok::<_, anyhow::Error>((stdout?, stderr?, completion.exit_code))
@@ -497,8 +505,8 @@ impl WorkspaceShell for RemoteWorkspaceShell {
                 interaction.await?
             };
             Ok(WorkspaceCommandResult {
-                stdout: bounded_hook_output(result.0),
-                stderr: bounded_hook_output(result.1),
+                stdout: result.0,
+                stderr: result.1,
                 exit_code: result.2.unwrap_or(-1),
                 interrupted: false,
                 timed_out: false,
@@ -552,14 +560,20 @@ fn remote_hook_command(command: &str, environment: &BTreeMap<String, String>) ->
 }
 
 #[cfg(feature = "remote-ssh-concrete")]
-fn bounded_hook_output(bytes: Vec<u8>) -> String {
-    const MAX_CAPTURED_OUTPUT_BYTES: usize = 1024 * 1024;
-    let bytes = if bytes.len() > MAX_CAPTURED_OUTPUT_BYTES {
-        &bytes[..MAX_CAPTURED_OUTPUT_BYTES]
-    } else {
-        &bytes
-    };
-    String::from_utf8_lossy(bytes).into_owned()
+const MAX_WORKSPACE_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
+
+#[cfg(feature = "remote-ssh-concrete")]
+async fn capture_workspace_output(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+) -> std::io::Result<String> {
+    let mut bytes = Vec::new();
+    (&mut reader)
+        .take(MAX_WORKSPACE_COMMAND_OUTPUT_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    // Drain excess output so stdout and stderr stay live until the process exits.
+    tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn workspace_result_from_ssh(result: SSHCommandResult) -> WorkspaceCommandResult {

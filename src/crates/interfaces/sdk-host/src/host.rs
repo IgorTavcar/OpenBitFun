@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
+use openbitfun_agent_runtime::permission::PERMISSION_REPLIES_AVAILABLE_CONTEXT_KEY;
 use openbitfun_agent_runtime::sdk::{
     AgentDialogTurnRequest, AgentInputAttachment, AgentRuntime, AgentSessionCreateRequest,
     AgentSessionCreateResult, AgentSessionDeleteRequest, AgentSessionModelUpdateRequest,
@@ -111,6 +112,19 @@ pub enum TemporaryModelInstallError {
     Internal,
 }
 
+/// Authoritative local workspace selected by the host's workspace service.
+#[derive(Clone)]
+pub struct SdkWorkspace {
+    pub id: String,
+    pub path: String,
+}
+
+#[async_trait::async_trait]
+pub trait SdkWorkspaces: Send + Sync {
+    fn default_workspace(&self) -> &SdkWorkspace;
+    async fn workspace_for_cwd(&self, cwd: &str) -> Result<SdkWorkspace, PortError>;
+}
+
 struct ChannelHostOutput(mpsc::Sender<serde_json::Value>);
 
 #[async_trait::async_trait]
@@ -123,7 +137,7 @@ impl HostOutput for ChannelHostOutput {
 struct ConnectionInner {
     runtime: AgentRuntime,
     runtime_version: &'static str,
-    default_cwd: String,
+    workspaces: Arc<dyn SdkWorkspaces>,
     output: Arc<dyn HostOutput>,
     temporary_model_installer: Arc<dyn TemporaryModelInstaller>,
     state: Arc<Mutex<ConnectionState>>,
@@ -236,13 +250,21 @@ impl SessionLease {
     }
 }
 
+use openbitfun_agent_runtime::structured_output::OutputSchema;
+
+struct SubmittedQuery {
+    outcome: DialogSubmitOutcome,
+    output_schema: Option<OutputSchema>,
+    prior_usage: Option<TurnTokenUsage>,
+}
+
 struct QueryLease {
     query_id: String,
     session_id: String,
     turn_id: String,
     operation_id: String,
     event_budget: StdMutex<QueryEventBudget>,
-    structured_output_requested: bool,
+    output_schema: Option<OutputSchema>,
     usage: StdMutex<Option<TurnTokenUsage>>,
     terminal: AtomicBool,
     stop_forwarding: CancellationToken,
@@ -291,14 +313,14 @@ impl QueryLease {
 impl SdkHostConnection {
     pub fn new(
         runtime: AgentRuntime,
-        default_cwd: impl Into<String>,
+        workspaces: Arc<dyn SdkWorkspaces>,
         output: mpsc::Sender<serde_json::Value>,
         config: SdkHostConfig,
         temporary_model_installer: Arc<dyn TemporaryModelInstaller>,
     ) -> Self {
         Self::with_output(
             runtime,
-            default_cwd,
+            workspaces,
             Arc::new(ChannelHostOutput(output)),
             config,
             temporary_model_installer,
@@ -307,7 +329,7 @@ impl SdkHostConnection {
 
     pub fn with_output(
         runtime: AgentRuntime,
-        default_cwd: impl Into<String>,
+        workspaces: Arc<dyn SdkWorkspaces>,
         output: Arc<dyn HostOutput>,
         config: SdkHostConfig,
         temporary_model_installer: Arc<dyn TemporaryModelInstaller>,
@@ -316,7 +338,7 @@ impl SdkHostConnection {
             inner: Arc::new(ConnectionInner {
                 runtime,
                 runtime_version: env!("CARGO_PKG_VERSION"),
-                default_cwd: default_cwd.into(),
+                workspaces,
                 output,
                 temporary_model_installer,
                 state: Arc::new(Mutex::new(ConnectionState::default())),
@@ -446,7 +468,100 @@ impl SdkHostConnection {
         match request.method.as_str() {
             METHOD_SESSION_CREATE => self.handle_session_create(request).await,
             METHOD_SESSION_RESUME => self.handle_session_resume(request).await,
-            METHOD_QUERY_START => self.handle_query_start(request).await,
+            METHOD_QUERY_START => self.handle_query_start(request, None).await,
+            crate::protocol::METHOD_QUERY_RECOVER => {
+                if let Some(params) = self
+                    .parse_params::<crate::protocol::NativeRecoveryParams>(
+                        &request,
+                        ErrorStage::Query,
+                    )
+                    .await
+                {
+                    self.handle_query_start(request, Some(params)).await;
+                }
+            }
+            crate::protocol::METHOD_OUTPUT_CAPABILITIES => {
+                if self
+                    .parse_params::<crate::protocol::CapabilityQueryParams>(
+                        &request,
+                        ErrorStage::Protocol,
+                    )
+                    .await
+                    .is_some()
+                {
+                    self.send_success(
+                        request.id,
+                        crate::protocol::StructuredOutputCapabilities {
+                            schema_validation: true,
+                            output_corrections: self.inner.runtime.supports_output_corrections(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            crate::protocol::METHOD_RECOVERY_CAPABILITIES
+            | crate::protocol::METHOD_STRUCTURED_RECOVERY_CAPABILITIES
+            | crate::protocol::METHOD_EXTENDED_RECOVERY_CAPABILITIES => {
+                if self
+                    .parse_params::<crate::protocol::CapabilityQueryParams>(
+                        &request,
+                        ErrorStage::Protocol,
+                    )
+                    .await
+                    .is_some()
+                {
+                    self.send_success(
+                        request.id,
+                        crate::protocol::RecoveryCapabilities {
+                            native_tool_batch_recovery: match request.method.as_str() {
+                                crate::protocol::METHOD_STRUCTURED_RECOVERY_CAPABILITIES => {
+                                    self.inner.runtime.supports_structured_tool_recovery()
+                                }
+                                crate::protocol::METHOD_EXTENDED_RECOVERY_CAPABILITIES => {
+                                    self.inner.runtime.supports_extended_native_tool_recovery()
+                                }
+                                _ => self.inner.runtime.supports_native_tool_batch_recovery(),
+                            },
+                        },
+                    )
+                    .await;
+                }
+            }
+            crate::protocol::METHOD_TOOL_RECOVERY => {
+                if let Some(params) = self
+                    .parse_params::<crate::protocol::NativeToolStateParams>(
+                        &request,
+                        ErrorStage::Session,
+                    )
+                    .await
+                {
+                    let result = match self.ensure_session_lease(&params.session_id).await {
+                        Ok(_) => {
+                            self.inner
+                                .runtime
+                                .native_tool_recovery(
+                                    &params.session_id,
+                                    params.reconciliation.map(Into::into),
+                                )
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match result {
+                        Ok(status) => {
+                            self.send_success(
+                                request.id,
+                                status.map(crate::protocol::NativeToolRecovery::from),
+                            )
+                            .await;
+                        }
+                        Err(error) => {
+                            self.send_runtime_error(request.id, ErrorStage::Session, error)
+                                .await
+                        }
+                    }
+                }
+            }
             METHOD_QUERY_CANCEL => self.handle_query_cancel(request).await,
             METHOD_PERMISSION_RESPOND => self.handle_permission_respond(request).await,
             METHOD_SESSION_CLOSE => self.handle_session_close(request).await,
@@ -1035,26 +1150,11 @@ impl SdkHostConnection {
             .await;
             return;
         };
-        let workspace_path = params.cwd.unwrap_or_else(|| self.inner.default_cwd.clone());
-        let model_id = self.inner.state.lock().await.model_id.clone();
         let result = self
             .create_leased_session(
-                AgentSessionCreateRequest {
-                    session_name: params
-                        .session_name
-                        .unwrap_or_else(|| DEFAULT_SESSION_NAME.to_string()),
-                    agent_type: params.agent.unwrap_or_else(|| DEFAULT_AGENT.to_string()),
-                    agent_route_key: None,
-                    workspace_path: Some(workspace_path.clone()),
-                    project_workspace_path: None,
-                    execution_target: None,
-                    workspace_id: None,
-                    remote_connection_id: None,
-                    remote_ssh_host: None,
-                    model_id,
-                    metadata: serde_json::Map::new(),
-                },
-                workspace_path,
+                params.session_name,
+                params.agent,
+                params.cwd.as_deref(),
                 session_budget,
                 SessionLifetime::Durable,
             )
@@ -1105,7 +1205,6 @@ impl SdkHostConnection {
             .await;
             return;
         };
-        let workspace_path = self.inner.default_cwd.clone();
         let Some(model_id) = self.inner.state.lock().await.model_id.clone() else {
             self.send_runtime_error(
                 request.id.clone(),
@@ -1121,7 +1220,7 @@ impl SdkHostConnection {
         };
         let session_id = params.session_id;
         match self
-            .restore_leased_session(session_id.clone(), workspace_path, model_id, session_budget)
+            .restore_leased_session(session_id.clone(), model_id, session_budget)
             .await
         {
             Ok(restored) => {
@@ -1140,15 +1239,106 @@ impl SdkHostConnection {
         }
     }
 
-    async fn handle_query_start(&self, request: JsonRpcRequest) {
-        let emit_output = request.id.is_some();
-        let Some(params) = self
-            .parse_params::<QueryStartParams>(&request, ErrorStage::Query)
-            .await
-        else {
-            return;
+    async fn recover_native_query(
+        &self,
+        r: crate::protocol::NativeRecoveryParams,
+        lease: &SessionLease,
+    ) -> Result<SubmittedQuery, RuntimeError> {
+        let invalid = |msg| {
+            RuntimeError::from(openbitfun_runtime_ports::PortError::new(
+                PortErrorKind::OutcomeUnknown,
+                msg,
+            ))
         };
-        if params.prompt.trim().is_empty() && params.images.is_empty() {
+        let status = self
+            .inner
+            .runtime
+            .native_tool_recovery(&r.session_id, None)
+            .await?
+            .ok_or_else(|| invalid("No pending native tool recovery"))?;
+        if status.round.turn_id != r.turn_id
+            || status.round.round_id != r.round_id
+            || status.execution_generation != r.execution_generation
+        {
+            return Err(invalid("Stale native tool recovery identity"));
+        }
+        if !status.round.awaiting_approval.is_empty()
+            && !self.inner.state.lock().await.permission_responses
+        {
+            return Err(invalid(
+                "The restored tool call requires a controller that can answer permissions",
+            ));
+        }
+        if status.round.reconciliation_required.is_some() {
+            return Err(invalid("Native tool outcome requires reconciliation"));
+        }
+        let output_schema = status
+            .output_schema
+            .as_ref()
+            .map(OutputSchema::compile)
+            .transpose()
+            .map_err(|e| PortError::new(PortErrorKind::OutcomeUnknown, e.to_string()))?;
+        let prior_usage = status.prior_usage.map(|usage| {
+            // Saturate if a 64-bit persisted counter exceeds this host's usize.
+            let tokens = |n| usize::try_from(n).unwrap_or(usize::MAX);
+            TurnTokenUsage {
+                input_tokens: tokens(usage.input_tokens),
+                output_tokens: usage.output_tokens.map(tokens),
+                total_tokens: tokens(usage.total_tokens),
+                cached_tokens: usage.cached_tokens.map(tokens),
+            }
+        });
+        let result = self
+            .inner
+            .runtime
+            .recover_interrupted_turn(openbitfun_runtime_ports::AgentDialogTurnRecoveryRequest {
+                session_id: r.session_id,
+                turn_id: r.turn_id,
+                execution_generation: r.execution_generation,
+                workspace_id: lease.workspace_id.clone(),
+                workspace_path: Some(lease.workspace_path.clone()),
+                remote_connection_id: lease.remote_connection_id.clone(),
+                remote_ssh_host: lease.remote_ssh_host.clone(),
+            })
+            .await?;
+        Ok(SubmittedQuery {
+            outcome: DialogSubmitOutcome::Started {
+                session_id: result.session_id,
+                turn_id: result.turn_id,
+            },
+            output_schema,
+            prior_usage,
+        })
+    }
+
+    async fn handle_query_start(
+        &self,
+        request: JsonRpcRequest,
+        recovery: Option<crate::protocol::NativeRecoveryParams>,
+    ) {
+        let emit_output = request.id.is_some();
+        let params = if let Some(r) = &recovery {
+            QueryStartParams {
+                prompt: String::new(),
+                images: vec![],
+                session_id: Some(r.session_id.clone()),
+                session_name: None,
+                agent: None,
+                cwd: None,
+                model: None,
+                output_schema: None,
+                max_output_retries: None,
+            }
+        } else {
+            let Some(params) = self
+                .parse_params::<QueryStartParams>(&request, ErrorStage::Query)
+                .await
+            else {
+                return;
+            };
+            params
+        };
+        if recovery.is_none() && params.prompt.trim().is_empty() && params.images.is_empty() {
             self.send_invalid_params(
                 request.id.clone(),
                 ErrorStage::Query,
@@ -1179,6 +1369,43 @@ impl SdkHostConnection {
             .await;
             return;
         }
+        let retries = params.max_output_retries.unwrap_or_default();
+        if retries > 0 {
+            if params.output_schema.is_none() {
+                self.send_invalid_params(
+                    request.id,
+                    ErrorStage::Query,
+                    "maxOutputRetries requires outputSchema",
+                )
+                .await;
+                return;
+            }
+            if !self.inner.runtime.supports_output_corrections() {
+                self.send_error(
+                    request.id,
+                    ErrorCode::CapabilityUnavailable,
+                    ErrorStage::Query,
+                    false,
+                    None,
+                    "Runtime does not support structured output correction",
+                )
+                .await;
+                return;
+            }
+        }
+        let output_schema = match params
+            .output_schema
+            .as_ref()
+            .map(OutputSchema::compile)
+            .transpose()
+        {
+            Ok(schema) => schema,
+            Err(error) => {
+                self.send_invalid_params(request.id.clone(), ErrorStage::Query, &error.to_string())
+                    .await;
+                return;
+            }
+        };
         if params.session_id.is_some()
             && (params.session_name.is_some()
                 || params.agent.is_some()
@@ -1247,33 +1474,11 @@ impl SdkHostConnection {
                     .await;
                     return;
                 };
-                let workspace_path = params
-                    .cwd
-                    .clone()
-                    .unwrap_or_else(|| self.inner.default_cwd.clone());
-                let model_id = self.inner.state.lock().await.model_id.clone();
                 match self
                     .create_leased_session(
-                        AgentSessionCreateRequest {
-                            session_name: params
-                                .session_name
-                                .clone()
-                                .unwrap_or_else(|| DEFAULT_SESSION_NAME.to_string()),
-                            agent_type: params
-                                .agent
-                                .clone()
-                                .unwrap_or_else(|| DEFAULT_AGENT.to_string()),
-                            agent_route_key: None,
-                            workspace_path: Some(workspace_path.clone()),
-                            project_workspace_path: None,
-                            execution_target: None,
-                            workspace_id: None,
-                            remote_connection_id: None,
-                            remote_ssh_host: None,
-                            model_id,
-                            metadata: serde_json::Map::new(),
-                        },
-                        workspace_path,
+                        params.session_name.clone(),
+                        params.agent.clone(),
+                        params.cwd.as_deref(),
                         session_budget,
                         SessionLifetime::Connection,
                     )
@@ -1360,37 +1565,70 @@ impl SdkHostConnection {
             serde_json::Value::Bool(false),
         );
         submission_metadata.insert(
+            PERMISSION_REPLIES_AVAILABLE_CONTEXT_KEY.to_string(),
+            serde_json::Value::Bool(self.inner.state.lock().await.permission_responses),
+        );
+        submission_metadata.insert(
             AUTO_APPROVE_ASK_CONTEXT_KEY.to_string(),
             serde_json::Value::Bool(false),
         );
+        if retries > 0 {
+            submission_metadata.insert(
+                openbitfun_runtime_ports::OUTPUT_RETRIES_CONTEXT_KEY.into(),
+                retries.into(),
+            );
+        }
+        if params.output_schema.is_none() {
+            submission_metadata.insert(
+                openbitfun_runtime_ports::CONTINUE_PARTIAL_TEXT_KEY.into(),
+                true.into(),
+            );
+        }
+        if session_lifetime == SessionLifetime::Durable
+            && (params.output_schema.is_none()
+                || self.inner.runtime.supports_structured_tool_recovery())
+        {
+            submission_metadata.insert(
+                openbitfun_runtime_ports::NATIVE_TOOL_RECOVERY_KEY.into(),
+                true.into(),
+            );
+        }
         let attachments = params
             .images
             .iter()
             .map(|image_path| local_image_attachment(image_path, &session.workspace_path))
             .collect();
-        let submitted = match self
-            .inner
-            .runtime
-            .submit_dialog_turn(AgentDialogTurnRequest {
-                session_id: session_id.clone(),
-                message: params.prompt,
-                output_schema: params.output_schema.clone(),
-                original_message: None,
-                turn_id: None,
-                execution: Default::default(),
-                agent_type,
-                workspace_path: Some(session.workspace_path.clone()),
-                workspace_id: session.workspace_id.clone(),
-                remote_connection_id: session.remote_connection_id.clone(),
-                remote_ssh_host: session.remote_ssh_host.clone(),
-                policy: DialogSubmissionPolicy::for_source(AgentSubmissionSource::SdkHost),
-                reply_route: None,
-                prepended_reminders: Vec::new(),
-                attachments,
-                metadata: submission_metadata,
-            })
-            .await
-        {
+        let submission = if let Some(r) = recovery {
+            self.recover_native_query(r, &session).await
+        } else {
+            self.inner
+                .runtime
+                .submit_dialog_turn(AgentDialogTurnRequest {
+                    session_id: session_id.clone(),
+                    message: params.prompt,
+                    output_schema: params.output_schema.clone(),
+                    original_message: None,
+                    turn_id: None,
+                    execution: Default::default(),
+                    agent_type,
+                    workspace_path: Some(session.workspace_path.clone()),
+                    workspace_id: session.workspace_id.clone(),
+                    remote_connection_id: session.remote_connection_id.clone(),
+                    remote_ssh_host: session.remote_ssh_host.clone(),
+                    policy: DialogSubmissionPolicy::for_source(AgentSubmissionSource::SdkHost),
+                    reply_route: None,
+                    prepended_reminders: Vec::new(),
+                    attachments,
+                    metadata: submission_metadata,
+                })
+                .await
+                .map(|outcome| SubmittedQuery {
+                    outcome,
+                    output_schema,
+                    prior_usage: None,
+                })
+        };
+        let submitted = match submission {
             Ok(outcome) => outcome,
             Err(error) => {
                 self.release_query_session(&session_id).await;
@@ -1404,7 +1642,7 @@ impl SdkHostConnection {
                 return;
             }
         };
-        let (submitted_session_id, turn_id) = match submitted {
+        let (submitted_session_id, turn_id) = match submitted.outcome {
             DialogSubmitOutcome::Started {
                 session_id,
                 turn_id,
@@ -1422,8 +1660,8 @@ impl SdkHostConnection {
             turn_id: turn_id.clone(),
             operation_id: operation_id.clone(),
             event_budget: StdMutex::new(QueryEventBudget::default()),
-            structured_output_requested: params.output_schema.is_some(),
-            usage: StdMutex::new(None),
+            output_schema: submitted.output_schema,
+            usage: StdMutex::new(submitted.prior_usage),
             terminal: AtomicBool::new(false),
             stop_forwarding: CancellationToken::new(),
             emit_output,
@@ -1635,8 +1873,10 @@ impl SdkHostConnection {
                                     .lock()
                                     .expect("SDK Host Query event budget lock poisoned");
                                 let structured_attempt =
-                                    lease.structured_output_requested.then(|| {
-                                        match &envelope.event {
+                                    lease
+                                        .output_schema
+                                        .is_some()
+                                        .then(|| match &envelope.event {
                                             AgenticEvent::TextChunk {
                                                 round_id,
                                                 attempt_id,
@@ -1650,8 +1890,7 @@ impl SdkHostConnection {
                                             _ => unreachable!(
                                                 "assistant text projection requires TextChunk"
                                             ),
-                                        }
-                                    });
+                                        });
                                 !event_budget.observe(text, structured_attempt)
                             };
                             if output_exceeded {
@@ -2189,11 +2428,30 @@ impl SdkHostConnection {
 
     async fn create_leased_session(
         &self,
-        request: AgentSessionCreateRequest,
-        workspace_path: String,
+        session_name: Option<String>,
+        agent: Option<String>,
+        cwd: Option<&str>,
         session_budget: OwnedSemaphorePermit,
         lifetime: SessionLifetime,
     ) -> Result<openbitfun_agent_runtime::sdk::AgentSessionCreateResult, RuntimeError> {
+        let workspace = match cwd {
+            Some(cwd) => self.inner.workspaces.workspace_for_cwd(cwd).await?,
+            None => self.inner.workspaces.default_workspace().clone(),
+        };
+        let workspace_path = workspace.path;
+        let request = AgentSessionCreateRequest {
+            session_name: session_name.unwrap_or_else(|| DEFAULT_SESSION_NAME.to_string()),
+            agent_type: agent.unwrap_or_else(|| DEFAULT_AGENT.to_string()),
+            agent_route_key: None,
+            workspace_path: Some(workspace_path.clone()),
+            project_workspace_path: None,
+            execution_target: None,
+            workspace_id: Some(workspace.id.clone()),
+            remote_connection_id: None,
+            remote_ssh_host: None,
+            model_id: self.inner.state.lock().await.model_id.clone(),
+            metadata: serde_json::Map::new(),
+        };
         let session_id = uuid::Uuid::new_v4().to_string();
         let runtime = self.inner.runtime.clone();
         let state = self.inner.state.clone();
@@ -2210,6 +2468,7 @@ impl SdkHostConnection {
         let task_session_id = session_id.clone();
         let cleanup_workspace_path = workspace_path.clone();
         let creation = tokio::spawn(async move {
+            let request_workspace_id = request.workspace_id.clone();
             let result = match lifetime {
                 SessionLifetime::Connection => {
                     runtime
@@ -2226,8 +2485,8 @@ impl SdkHostConnection {
                 task_state.lock().await.sessions.insert(
                     created.session_id.clone(),
                     SessionLease {
-                        workspace_id: created.workspace_id.clone(),
-                        workspace_path,
+                        workspace_id: created.workspace_id.clone().or(request_workspace_id),
+                        workspace_path: created.workspace_path.clone().unwrap_or(workspace_path),
                         remote_connection_id: None,
                         remote_ssh_host: None,
                         exposed: false,
@@ -2247,7 +2506,7 @@ impl SdkHostConnection {
             .push(PendingSessionTask {
                 session_cleanup: Some(SessionCleanup {
                     session_id,
-                    workspace_id: None,
+                    workspace_id: Some(workspace.id),
                     workspace_path: cleanup_workspace_path,
                     release_kind: match lifetime {
                         SessionLifetime::Connection => SessionReleaseKind::DiscardTransient,
@@ -2269,10 +2528,12 @@ impl SdkHostConnection {
     async fn restore_leased_session(
         &self,
         session_id: String,
-        workspace_path: String,
         model_id: String,
         session_budget: OwnedSemaphorePermit,
     ) -> Result<AgentSessionCreateResult, RuntimeError> {
+        let workspace = self.inner.workspaces.default_workspace();
+        let workspace_path = workspace.path.clone();
+        let workspace_id = workspace.id.clone();
         let runtime = self.inner.runtime.clone();
         let state = self.inner.state.clone();
         let task_state = state.clone();
@@ -2299,10 +2560,11 @@ impl SdkHostConnection {
         let task_session_id = session_id.clone();
         let task_workspace_path = workspace_path.clone();
         let cleanup_workspace_path = workspace_path.clone();
+        let task_workspace_id = workspace_id.clone();
         let restoration = tokio::spawn(async move {
             let restored = runtime
                 .restore_session(AgentSessionRestoreRequest {
-                    workspace_id: None,
+                    workspace_id: Some(task_workspace_id.clone()),
                     workspace_path: task_workspace_path.clone(),
                     session_id: task_session_id.clone(),
                     include_internal: false,
@@ -2331,9 +2593,10 @@ impl SdkHostConnection {
                             restored.session.agent_type,
                         );
                         result.model_id = Some(model_id);
+                        result.workspace_id = Some(task_workspace_id.clone());
                         if let Some(binding) = binding {
                             result.workspace_path = Some(binding.workspace_path);
-                            result.workspace_id = binding.workspace_id;
+                            result.workspace_id = binding.workspace_id.or(result.workspace_id);
                             result.project_workspace_path = binding.project_workspace_path;
                             result.execution_target = binding.execution_target;
                         } else {
@@ -2345,7 +2608,7 @@ impl SdkHostConnection {
                     if prepared.is_err() {
                         let release = runtime
                             .unload_persisted_session(AgentSessionReleaseRequest {
-                                workspace_id: None,
+                                workspace_id: Some(task_workspace_id.clone()),
                                 workspace_path: task_workspace_path.clone(),
                                 session_id: task_session_id.clone(),
                                 remote_connection_id: None,
@@ -2358,7 +2621,7 @@ impl SdkHostConnection {
                                 task_session_id.clone(),
                                 SessionCleanup {
                                     session_id: task_session_id.clone(),
-                                    workspace_id: None,
+                                    workspace_id: Some(task_workspace_id.clone()),
                                     workspace_path: task_workspace_path.clone(),
                                     release_kind: SessionReleaseKind::UnloadPersisted,
                                 },
@@ -2382,7 +2645,7 @@ impl SdkHostConnection {
                     restored.session_id.clone(),
                     SessionLease {
                         workspace_id: restored.workspace_id.clone(),
-                        workspace_path,
+                        workspace_path: restored.workspace_path.clone().unwrap_or(workspace_path),
                         remote_connection_id: None,
                         remote_ssh_host: None,
                         exposed: false,
@@ -2400,7 +2663,7 @@ impl SdkHostConnection {
             .push(PendingSessionTask {
                 session_cleanup: Some(SessionCleanup {
                     session_id: session_id.clone(),
-                    workspace_id: None,
+                    workspace_id: Some(workspace_id),
                     workspace_path: cleanup_workspace_path,
                     release_kind: SessionReleaseKind::UnloadPersisted,
                 }),
@@ -2736,25 +2999,28 @@ impl SdkHostConnection {
                 "SDK Host Query output exceeded the protocol size limit",
             ));
         }
-        let structured =
-            if lease.structured_output_requested && status == QueryTerminalStatus::Completed {
-                match serde_json::from_str(&output_text) {
-                    Ok(value) => Some(value),
-                    Err(_) => {
-                        status = QueryTerminalStatus::Failed;
-                        error = Some(QueryResultError::new(
-                            ErrorCode::Internal,
-                            false,
-                            None,
-                            &lease.query_id,
-                            "Model returned invalid JSON for the requested output schema",
-                        ));
-                        None
-                    }
+        let structured = if let Some(schema) = lease
+            .output_schema
+            .as_ref()
+            .filter(|_| status == QueryTerminalStatus::Completed)
+        {
+            match schema.parse(&output_text) {
+                Ok(value) => Some(value),
+                Err(validation) => {
+                    status = QueryTerminalStatus::Failed;
+                    error = Some(QueryResultError::new(
+                        ErrorCode::Internal,
+                        false,
+                        None,
+                        &lease.query_id,
+                        validation.to_string(),
+                    ));
+                    None
                 }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
         let usage = lease
             .usage
             .lock()
@@ -3056,12 +3322,7 @@ impl SdkHostConnection {
         }
     }
 
-    async fn send_invalid_params(
-        &self,
-        id: Option<RequestId>,
-        stage: ErrorStage,
-        message: &'static str,
-    ) {
+    async fn send_invalid_params(&self, id: Option<RequestId>, stage: ErrorStage, message: &str) {
         self.send_rpc_error(
             id,
             -32602,
@@ -3354,7 +3615,7 @@ fn terminal_fact(
                 query_id,
                 error,
                 error_category.as_ref(),
-                error_detail.as_ref().and_then(|detail| detail.retryable),
+                error_detail.as_ref(),
             )),
         )),
         _ => None,
@@ -3365,8 +3626,13 @@ fn query_error_from_failure(
     correlation_id: &str,
     message: &str,
     category: Option<&ErrorCategory>,
-    explicit_retryable: Option<bool>,
+    detail: Option<&openbitfun_core_types::AiErrorDetail>,
 ) -> QueryResultError {
+    if detail.and_then(|d| d.recovery_constraint.as_deref())
+        == Some(openbitfun_core_types::errors::OUTCOME_UNKNOWN_CONSTRAINT)
+    {
+        return unknown_query_outcome(correlation_id, message);
+    }
     let (code, default_retryable, recovery) = match category {
         Some(ErrorCategory::Network | ErrorCategory::ProviderUnavailable) => (
             ErrorCode::ProviderUnavailable,
@@ -3390,11 +3656,20 @@ fn query_error_from_failure(
     };
     QueryResultError::new(
         code,
-        explicit_retryable.unwrap_or(default_retryable),
+        detail
+            .and_then(|d| d.retryable)
+            .unwrap_or(default_retryable),
         recovery,
         correlation_id,
         message,
     )
+}
+
+fn unknown_query_outcome(query_id: &str, message: impl Into<String>) -> QueryResultError {
+    let mut error =
+        QueryResultError::new(ErrorCode::ActionRequired, false, None, query_id, message);
+    error.data.outcome_certainty = OutcomeCertainty::Unknown;
+    error
 }
 
 fn query_error_from_runtime(
@@ -3402,6 +3677,9 @@ fn query_error_from_runtime(
     error: RuntimeError,
     context: &str,
 ) -> QueryResultError {
+    if matches!(&error, RuntimeError::Port(port) if port.kind == PortErrorKind::OutcomeUnknown) {
+        return unknown_query_outcome(query_id, format!("{context}: {}", error.into_message()));
+    }
     let (code, retryable, recovery) = runtime_error_facts(&error);
     QueryResultError::new(
         code,

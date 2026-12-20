@@ -76,7 +76,7 @@ test("OverflowText measures real clipping for fade and marquee treatments", asyn
   assert.match(styles, /data-overflow-behavior="marquee"/);
   assert.match(styles, /--openbitfun-layout-overflow-text-fade-extent/);
   assert.match(styles, /openbitfun-overflow-text-marquee/);
-  assert.match(styles, /prefers-reduced-motion:\s*reduce/);
+  assert.doesNotMatch(styles, /prefers-reduced-motion:\s*reduce/);
   assert.match(styles, /\.root:dir\(rtl\)/);
   assert.match(styles, /\.root\[data-overflow-style="ellipsis"\] > \.content\s*\{[^}]*text-overflow:\s*ellipsis/s);
   assert.match(styles, /data-overflow-active="true"[^\n]+:not\(\[data-marquee-trigger="interaction"\]\)/);

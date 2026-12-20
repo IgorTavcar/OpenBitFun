@@ -21,6 +21,7 @@ struct DiscoveryState {
 #[derive(Clone, Default)]
 pub struct DiscoverySnapshot {
     pub pending: bool,
+    pub enabled_sources: Option<Vec<String>>,
     pub warnings: Vec<String>,
     pub diagnostics: Vec<SessionDiscoveryDiagnostic>,
 }
@@ -67,6 +68,7 @@ pub async fn discover_workspace(workspace: &WorkspaceInfo, refresh: bool) -> Dis
             log::warn!("Failed to read external session discovery preferences: {error}");
             return DiscoverySnapshot {
                 pending: false,
+                enabled_sources: None,
                 warnings: vec!["External session discovery preferences could not be read".into()],
                 diagnostics: Vec::new(),
             };
@@ -78,6 +80,7 @@ pub async fn discover_workspace(workspace: &WorkspaceInfo, refresh: bool) -> Dis
         } else {
             DiscoverySnapshot {
                 pending: false,
+                enabled_sources: None,
                 warnings: vec![
                     "Automatic external session discovery is unavailable for SSH workspaces".into(),
                 ],
@@ -124,7 +127,10 @@ where
         state.cancelled.store(true, Ordering::Release);
         state.enabled_sources = Some(enabled);
         state.activation_revision = activation_revision;
-        state.snapshot = DiscoverySnapshot::default();
+        state.snapshot = DiscoverySnapshot {
+            enabled_sources: Some(Vec::new()),
+            ..Default::default()
+        };
         state.changed.notify_waiters();
         return state.snapshot.clone();
     }
@@ -141,6 +147,7 @@ where
     state.activation_revision = activation_revision;
     state.snapshot = DiscoverySnapshot {
         pending: true,
+        enabled_sources: state.enabled_sources.clone(),
         warnings: Vec::new(),
         diagnostics: Vec::new(),
     };
@@ -158,6 +165,7 @@ where
         if Arc::ptr_eq(&state.cancelled, &cancelled) && !cancelled.load(Ordering::Acquire) {
             state.snapshot = DiscoverySnapshot {
                 pending: false,
+                enabled_sources: state.enabled_sources.clone(),
                 warnings: result.warnings,
                 diagnostics: result.diagnostics,
             };
@@ -195,6 +203,9 @@ async fn discovery_for_storage_path(storage_path: &Path, refresh: bool) -> Disco
             discovery = wait_for_discovery(&key).await;
         }
         snapshot.pending |= discovery.pending;
+        if discovery.enabled_sources.is_some() {
+            snapshot.enabled_sources = discovery.enabled_sources;
+        }
         snapshot.warnings.extend(discovery.warnings);
         snapshot.diagnostics.extend(discovery.diagnostics);
     }

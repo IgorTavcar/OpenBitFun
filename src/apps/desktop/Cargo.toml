@@ -3,55 +3,39 @@ name = "openbitfun-desktop"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
-description = "OpenBitFun Desktop Application (Tauri)"
+description = "OpenBitFun desktop backend library (loaded in-process by the native NSH app)"
 
 [lib]
 name = "openbitfun_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
-
-[[bin]]
-name = "openbitfun-desktop"
-path = "src/main.rs"
-
-[build-dependencies]
-tauri-build = { workspace = true }
-serde_json = { workspace = true }
+# `cdylib`: the native NSH runner loads it through the C ABI in
+# `backend_protocol/ffi.rs`; `rlib`: tests and in-workspace consumers.
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 openbitfun-computer-use = { path = "../../crates/services/computer-use" }
 openbitfun-miniapp-ipc = { path = "../../crates/adapters/miniapp-ipc" }
-openbitfun-services-core = { path = "../../crates/services/services-core", features = ["pet-packages", "local-storage", "installed-apps"] }
+openbitfun-services-core = { path = "../../crates/services/services-core", features = ["file-text-encoding", "pet-packages", "local-storage", "installed-apps"] }
 # Internal crates
 openbitfun-core = { path = "../../crates/assembly/core", features = ["product-full"] }
-openbitfun-relay-service = { path = "../../crates/services/relay-service" }
+# OpenBitFun Link: the device network, in-process (EasyTier fork), its
+# status and the account-device handshake proofs.
+openbitfun-link = { path = "../../crates/services/link" }
+openbitfun-remote-desktop = { workspace = true, features = ["host", "viewer"] }
+# The backend protocol (OBP): listeners, scopes, the Link handshake and the
+# controller client, shared with the CLI host and the phone app.
+openbitfun-obp = { path = "../../crates/adapters/obp", features = ["server", "fleet"] }
 openbitfun-agent-runtime = { path = "../../crates/execution/agent-runtime", features = ["agent-runtime"] }
 openbitfun-runtime-ports = { path = "../../crates/contracts/runtime-ports", features = ["agent-api", "permission", "workspace-ports"] }
 openbitfun-product-domains = { path = "../../crates/contracts/product-domains" }
-openbitfun-services-integrations = { path = "../../crates/services/services-integrations", features = ["miniapp-market", "skillhub", "remote-ssh-concrete", "speech-realtime"] }
+openbitfun-services-integrations = { path = "../../crates/services/services-integrations", features = ["miniapp-market", "skillhub", "remote-ssh-concrete", "workspace-archives", "speech-realtime"] }
 openbitfun-core-types = { path = "../../crates/contracts/core-types" }
 openbitfun-agent-tools = { path = "../../crates/execution/tool-contracts", features = ["element-token", "computer-use-contract"] }
-openbitfun-transport = { path = "../../crates/adapters/transport", features = ["tauri-adapter"] }
+openbitfun-transport = { path = "../../crates/adapters/transport" }
 openbitfun-events = { path = "../../crates/contracts/events" }
 openbitfun-webdriver = { path = "../../crates/adapters/webdriver" }
 openbitfun-acp = { path = "../../crates/interfaces/acp", default-features = false, features = ["client"] }
 
-# Tauri
-tauri = { workspace = true, features = ["unstable", "macos-private-api", "tray-icon"] }
-tauri-plugin-opener = { workspace = true }
-tauri-plugin-dialog = { workspace = true }
-tauri-plugin-fs = { workspace = true }
-tauri-plugin-log = { workspace = true }
-tauri-plugin-autostart = { workspace = true }
-tauri-plugin-notification = { workspace = true }
-tauri-plugin-updater = { workspace = true }
-tauri-plugin-single-instance = { workspace = true }
-tauri-plugin-clipboard-manager = { workspace = true }
 keepawake = { workspace = true }
-# Keep Tauri's transitive time resolution on the known-good release.
-time = { workspace = true }
-brotli-decompressor = { workspace = true }
-alloc-no-stdlib = { workspace = true }
-alloc-stdlib = { workspace = true }
 
 # Inherited from workspace
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
@@ -61,6 +45,8 @@ anyhow = { workspace = true }
 base64 = { workspace = true }
 log = { workspace = true }
 chrono = { workspace = true }
+# Runtime logger (per-target levels, session log files).
+fern = { workspace = true }
 uuid = { workspace = true }
 regex = { workspace = true }
 dirs = { workspace = true }
@@ -74,78 +60,57 @@ semver = { workspace = true }
 zip = { workspace = true }
 tar = { workspace = true }
 flate2 = { workspace = true }
-bzip2 = { workspace = true }
-xz2 = { workspace = true }
-zstd = { workspace = true }
 thiserror = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
-axum = { workspace = true }
-tower-http = { workspace = true, features = ["fs"] }
+axum = { workspace = true, features = ["ws"] }
+rand = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
 minisign-verify = { workspace = true }
-screenshots = { workspace = true }
 # Controller-local drag thumbnails decode these formats; other files use UI icons.
 image = { workspace = true, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 resvg = { workspace = true }
 tempfile = { workspace = true }
+which = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# Remote Connect route tests run the real Relay router as a loopback fixture.
+openbitfun-relay-service = { path = "../../crates/services/relay-service" }
+# OBP over the mesh: loopback stand-ins for Link in the desktop's mesh tests.
+openbitfun-obp = { path = "../../crates/adapters/obp", features = ["server", "fleet", "test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Observe the native navigation delegate retained by the existing Tauri runtime.
-wry = { workspace = true }
-bitflags = { workspace = true }
-core-foundation = { workspace = true }
-core-graphics = { workspace = true }
-dispatch = { workspace = true }
 libc = { workspace = true }
-objc2 = { workspace = true, features = ["exception"] }
-block2 = { workspace = true }
-objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSNotification", "NSOperation", "NSString", "block2"] }
-objc2-app-kit = { workspace = true, features = ["std", "libc", "objc2-core-foundation", "NSAnimationContext", "NSBezierPath", "NSColor", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow", "NSWorkspace", "NSRunningApplication"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The `computer_use_native_roundtrip` harness opens a disposable AppKit window.
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true, features = ["std", "NSGeometry", "NSString"] }
+objc2-app-kit = { workspace = true, features = ["std", "NSApplication", "NSGraphics", "NSResponder", "NSView", "NSWindow"] }
+dispatch = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-notify-rust = { workspace = true }
-win32job = { workspace = true }
+same-file = { workspace = true }
+# MiniApp desktop shortcuts and Start menu entries (Shell links, AppUserModelID).
 windows = { workspace = true, features = [
   "Win32_Foundation",
-  "Win32_Graphics_Gdi",
-  "Win32_Security",
-  "Win32_Storage_FileSystem",
-  "Win32_System_LibraryLoader",
-  "Win32_System_SystemServices",
-  "Win32_System_Threading",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
-  "Win32_System_Ole",
   "Win32_System_Variant",
-  "Win32_UI_HiDpi",
-  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_Shell_PropertiesSystem",
-  "Win32_UI_WindowsAndMessaging",
 ] }
-windows-core = { workspace = true }
-windows-version = { workspace = true }
-webview2-com = { workspace = true }
-
-[target.'cfg(windows)'.dev-dependencies]
-# Real Shell IDataObject fixtures for native drag-image lifecycle regressions.
-windows = { workspace = true, features = ["Win32_UI_Shell_Common"] }
 
 [features]
 default = []
-# Enable webview devtools and element inspector for development builds.
-# Only active in debug builds or when explicitly requested via --features devtools.
-# Never enabled in release profile intended for end users.
-devtools = ["openbitfun-computer-use/test-support", "tauri/devtools", "openbitfun-webdriver/embedded"]
+# Debug-only helpers for release-like builds (computer-use test support).
+# Never enabled in release builds intended for end users.
+devtools = ["openbitfun-computer-use/test-support"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }
-gtk = { workspace = true }
 
 [lints]
 workspace = true

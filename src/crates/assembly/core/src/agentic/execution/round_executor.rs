@@ -3,9 +3,12 @@
 //! Executes a single model round: calls AI, processes streaming responses, executes tools
 
 use super::model_exchange_trace::prepare_model_exchange_trace;
-use super::stream_processor::{StreamProcessOptions, StreamProcessor, StreamResult};
-use super::types::{coordinator_owns_cancel_lifecycle, FinishReason, RoundContext, RoundResult};
-use crate::agentic::core::{Message, ToolCall};
+use super::model_requests::{ModelRequests, ProductModelRequests};
+use super::stream_processor::{
+    StreamProcessError, StreamProcessOptions, StreamProcessor, StreamResult,
+};
+use super::types::{coordinator_owns_cancel_lifecycle, RoundContext, RoundResult};
+use crate::agentic::core::{render_system_reminder, Message, MessageContent, ToolCall};
 use crate::agentic::events::{
     AgenticEvent, EventPriority, EventQueue, ModelRoundAttemptDiagnostic,
     ModelRoundAttemptToolDiagnostic, ToolEventData,
@@ -25,8 +28,7 @@ use crate::agentic::tools::pipeline::{
 };
 use crate::agentic::tools::tool_context_runtime;
 use crate::agentic::tools::tool_result_storage;
-use crate::agentic::MessageContent;
-use crate::infrastructure::ai::AIClient;
+use crate::infrastructure::ai::{AIClient, StreamResponse};
 use crate::service::config::project_permission_store::{
     load_project_permission_config_local, load_project_permission_config_remote,
 };
@@ -38,6 +40,13 @@ use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use crate::util::types::Message as AIMessage;
 use crate::util::types::ToolDefinition;
 use log::{debug, error, info, warn};
+mod native_tool_recovery;
+pub(crate) use native_tool_recovery::RESUMING_NATIVE_TOOL_TURN;
+pub(super) use openbitfun_agent_runtime::model_round::ModelRoundLifecycle;
+use openbitfun_agent_runtime::model_round::{
+    run_model_attempt, run_round_tools, ModelAttempt, ModelAttempts, StreamDisposition,
+    StreamObservation,
+};
 use openbitfun_agent_runtime::turn_cancellation::DialogTurnCancellationTokenStore;
 use openbitfun_agent_tools::{parse_call_deferred_tool_input, CALL_DEFERRED_TOOL_NAME};
 use openbitfun_ai_adapters::{
@@ -51,8 +60,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+struct ProcessedModelStream {
+    result: Result<StreamResult, StreamProcessError>,
+    trace_handle: Option<ModelExchangeRequestTraceHandle>,
+    send_to_stream_ms: u64,
+    request_to_stream_processing_ms: u64,
+    stream_started_at: Instant,
+}
+
 /// Round executor
 pub struct RoundExecutor {
+    pub(super) models: Arc<dyn ModelRequests>,
     stream_processor: Arc<StreamProcessor>,
     tool_pipeline: Option<Arc<ToolPipeline>>,
     event_queue: Arc<EventQueue>,
@@ -78,6 +96,17 @@ struct FailedModelAttempt<'a> {
     remaining_attempts: usize,
 }
 
+/// The transcript persists the result, but does not carry model-context
+/// metadata. Give it the same session-local source as view_image, never the
+/// bytes or a host path. Multiple crops are not a single screenshot.
+fn record_computer_use_preview(name: &str, result: &mut serde_json::Value, references: &[String]) {
+    if let ("ComputerUse", Some(fields), [reference]) = (name, result.as_object_mut(), references) {
+        if reference.starts_with("openbitfun://current-session/attachments/images/") {
+            fields.insert("source_image_reference".into(), reference.clone().into());
+        }
+    }
+}
+
 fn normalize_deferred_tool_calls_for_replay(tool_calls: &mut [ToolCall]) {
     for tool_call in tool_calls {
         if tool_call.tool_name != CALL_DEFERRED_TOOL_NAME {
@@ -96,41 +125,46 @@ fn normalize_deferred_tool_calls_for_replay(tool_calls: &mut [ToolCall]) {
     }
 }
 
-/// Mutable lifecycle shared by all provider attempts that belong to one
-/// logical model round, including attempts made after overflow recovery.
-#[derive(Debug)]
-pub(super) struct ModelRoundLifecycle {
-    round_id: String,
-    started_at: Instant,
-    started_event_emitted: bool,
-    pub(super) routing: Option<openbitfun_events::agentic::ModelRoutingDecision>,
-    attempts_started: u32,
-    pub(super) safe_to_switch_model: bool,
-    observed_effective_output: bool,
+/// Project only prior assistant tool inputs from the executing session's model
+/// context. Tool-result messages and assistant text never enter approval history.
+fn permission_tool_history(
+    messages: &[AIMessage],
+) -> Vec<openbitfun_runtime_ports::PermissionDecisionToolCall> {
+    let mut history = messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == "assistant")
+        .filter_map(|message| message.tool_calls.as_ref())
+        .flat_map(|calls| calls.iter().rev())
+        .take(openbitfun_ai_adapters::permission::MAX_PERMISSION_HISTORY_TOOL_CALLS)
+        .map(|call| {
+            let deferred = (call.name == CALL_DEFERRED_TOOL_NAME)
+                .then(|| parse_call_deferred_tool_input(&call.arguments).ok())
+                .flatten();
+            match deferred {
+                Some(call) => openbitfun_runtime_ports::PermissionDecisionToolCall {
+                    tool: call.tool_name,
+                    arguments: call.args,
+                },
+                None => openbitfun_runtime_ports::PermissionDecisionToolCall {
+                    tool: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                },
+            }
+        })
+        .collect::<Vec<_>>();
+    history.reverse();
+    history
 }
 
-impl ModelRoundLifecycle {
-    pub(super) fn new() -> Self {
-        Self {
-            round_id: uuid::Uuid::new_v4().to_string(),
-            started_at: Instant::now(),
-            started_event_emitted: false,
-            routing: None,
-            attempts_started: 0,
-            safe_to_switch_model: false,
-            observed_effective_output: false,
-        }
-    }
-
-    fn observe_output(&mut self, has_effective_output: bool) {
-        self.observed_effective_output |= has_effective_output;
-        self.safe_to_switch_model &= !self.observed_effective_output;
-    }
-
-    pub(super) fn allows_pool_failover(&self, error: &OpenBitFunError) -> bool {
+impl RoundExecutor {
+    pub(super) fn allows_pool_failover(
+        lifecycle: &ModelRoundLifecycle,
+        error: &OpenBitFunError,
+    ) -> bool {
         // Cancellation and local runtime failures also classify as Unknown.
         // Only failures from the model request may enter pool recovery.
-        self.safe_to_switch_model
+        lifecycle.can_switch_model()
             && !matches!(error, OpenBitFunError::AIProvider(error) if error.delivery_uncertain)
             && matches!(
                 error,
@@ -140,26 +174,6 @@ impl ModelRoundLifecycle {
             )
     }
 
-    fn take_started_event(&mut self) -> bool {
-        if self.started_event_emitted {
-            false
-        } else {
-            self.started_event_emitted = true;
-            true
-        }
-    }
-
-    fn begin_attempt(&mut self) -> u32 {
-        self.attempts_started = self.attempts_started.saturating_add(1);
-        self.attempts_started
-    }
-
-    pub(super) fn attempts_started(&self) -> u32 {
-        self.attempts_started
-    }
-}
-
-impl RoundExecutor {
     async fn candidate_after_failure(
         failure: FailedModelAttempt<'_>,
         authentication_recovery_attempted: &mut std::collections::HashSet<String>,
@@ -272,9 +286,50 @@ impl RoundExecutor {
     }
 
     const MAX_STREAM_ATTEMPTS: usize = openbitfun_agent_stream::retry::MAX_MODEL_ATTEMPTS;
+    const MAX_REASONING_TRUNCATION_RECOVERIES: usize = 2;
 
     fn should_retry_provider_error(category: &ErrorCategory) -> bool {
         openbitfun_agent_stream::retry::should_retry(category)
+    }
+
+    fn reasoning_token_limit_recovery_prompt(
+        recovery_attempt: usize,
+        has_tools: bool,
+        finish_reason: &str,
+    ) -> String {
+        let body = match (recovery_attempt, has_tools) {
+            (1, true) => format!(
+                "Your previous attempt exhausted the output token limit (finish_reason={finish_reason}) during internal reasoning before emitting any tool call or visible response. Stop deliberating exhaustively, keep your remaining reasoning concise, and immediately emit either one concrete tool call to advance/verify the next step or your concise direct answer."
+            ),
+            (1, false) => format!(
+                "Your previous attempt exhausted the output token limit (finish_reason={finish_reason}) during internal reasoning before emitting any visible response. Keep your reasoning brief and immediately write your direct response now."
+            ),
+            (_, true) => format!(
+                "Your previous attempts exhausted the output token limit (finish_reason={finish_reason}) during internal reasoning with no tool call or visible output. Limit your internal reasoning to a few short sentences at most and immediately emit one small, concrete tool call or a brief direct answer now."
+            ),
+            (_, false) => format!(
+                "Your previous attempts exhausted the output token limit (finish_reason={finish_reason}) during internal reasoning with no visible response. Limit your internal reasoning to a few short sentences at most and immediately write a concise direct response now."
+            ),
+        };
+        render_system_reminder(&body)
+    }
+
+    fn reasoning_truncation_exhausted_error(
+        finish_reason: &str,
+        attempts: usize,
+        pool_selected: bool,
+    ) -> OpenBitFunError {
+        let message = format!(
+            "Model exhausted its output token limit during internal reasoning (finish_reason={finish_reason}) without producing visible text or tool calls after {attempts} attempts"
+        );
+        if pool_selected {
+            OpenBitFunError::AIProvider(AiProviderError::classified(
+                message,
+                ErrorCategory::ModelError,
+            ))
+        } else {
+            OpenBitFunError::AIClient(message)
+        }
     }
 
     fn prefer_pool_alternative(
@@ -282,7 +337,7 @@ impl RoundExecutor {
         lifecycle: &ModelRoundLifecycle,
         pool_attempt: Option<&super::model_pool::PoolAttempt>,
     ) -> bool {
-        lifecycle.safe_to_switch_model
+        lifecycle.can_switch_model()
             && matches!(
                 category,
                 ErrorCategory::Network
@@ -390,11 +445,6 @@ impl RoundExecutor {
             _ = cancel.cancelled() => Err(OpenBitFunError::Cancelled("Execution cancelled".into())),
             result = source.resolve_for_request(excluded, None, cache_lineage) => match result {
                 Ok(selected) => Ok(selected),
-                Err(error) if error.downcast_ref::<crate::infrastructure::ai::client_factory::AccountPoolUnavailable>().is_some()
-                    || error.downcast_ref::<crate::infrastructure::ai::client_factory::AccountCredentialPreparationError>().is_some() => {
-                    warn!("No alternate subscription account is ready; retaining the current account's existing retry policy: {error}");
-                    Ok(None)
-                }
                 Err(error) => Err(OpenBitFunError::AIClient(error.to_string())),
             },
         }
@@ -404,13 +454,10 @@ impl RoundExecutor {
     /// drift and storage-contract errors are not availability and stay fatal.
     fn replay_producer_unavailable(error: &anyhow::Error) -> bool {
         error.downcast_ref::<crate::infrastructure::ai::channel_client_source::ChannelReplayRequirement>().is_some()
-            || error.downcast_ref::<crate::infrastructure::ai::client_factory::AccountPoolUnavailable>().is_some()
-            || error.downcast_ref::<crate::infrastructure::ai::client_factory::AccountCredentialPreparationError>().is_some()
     }
 
     fn account_resolution_error(error: anyhow::Error, replay_bound: bool) -> OpenBitFunError {
-        let unavailable = error.downcast_ref::<crate::infrastructure::ai::client_factory::AccountPoolUnavailable>().is_some()
-            || error.downcast_ref::<crate::infrastructure::ai::client_factory::AccountCredentialPreparationError>().is_some();
+        let unavailable = Self::replay_producer_unavailable(&error);
         let error = OpenBitFunError::AIClient(error.to_string());
         if replay_bound && unavailable {
             error.with_account_bound_replay()
@@ -668,13 +715,50 @@ impl RoundExecutor {
         event_queue: Arc<EventQueue>,
         tool_pipeline: Arc<ToolPipeline>,
     ) -> Self {
+        Self::with_providers(
+            stream_processor,
+            event_queue,
+            tool_pipeline,
+            Arc::new(ProductModelRequests),
+            crate::service::token_usage::get_global_token_usage_service(),
+        )
+    }
+
+    pub(crate) fn with_providers(
+        stream_processor: Arc<StreamProcessor>,
+        event_queue: Arc<EventQueue>,
+        tool_pipeline: Arc<ToolPipeline>,
+        models: Arc<dyn ModelRequests>,
+        usage_service: Option<Arc<crate::service::token_usage::TokenUsageService>>,
+    ) -> Self {
         Self {
+            models,
             stream_processor,
             tool_pipeline: Some(tool_pipeline),
             event_queue,
             cancellation_tokens: DialogTurnCancellationTokenStore::new(),
-            usage_service: crate::service::token_usage::get_global_token_usage_service(),
+            usage_service,
         }
+    }
+
+    pub(super) async fn tool_manifest(
+        &self,
+        allowed_tools: &[String],
+        overrides: &crate::agentic::agents::AgentToolPolicyOverrides,
+        context: &crate::agentic::tools::framework::ToolUseContext,
+    ) -> crate::agentic::tools::manifest_resolver::ResolvedToolManifest {
+        let registry = self
+            .tool_pipeline
+            .as_ref()
+            .map(|pipeline| pipeline.tool_registry())
+            .unwrap_or_else(crate::agentic::tools::registry::get_global_tool_registry);
+        crate::agentic::tools::product_runtime::resolved_manifest_from_registry(
+            &registry,
+            allowed_tools,
+            overrides,
+            context,
+        )
+        .await
     }
 
     pub fn computer_use_host(&self) -> Option<ComputerUseHostRef> {
@@ -704,6 +788,58 @@ impl RoundExecutor {
             None,
         )
         .await
+    }
+
+    async fn process_model_stream(
+        &self,
+        response: StreamResponse,
+        context: &RoundContext,
+        round_id: &str,
+        attempt_id: &str,
+        attempt_number: u32,
+        cancel_token: &CancellationToken,
+        idle_timeout: Option<Duration>,
+        allow_normal_tool_json_repair: bool,
+        request_started_at: Instant,
+    ) -> ProcessedModelStream {
+        let send_to_stream_ms = elapsed_ms_u64(request_started_at);
+        debug!(
+            "Starting AI stream processing: session={}, round={}, attempt={}",
+            context.session_id, round_id, attempt_number
+        );
+        let stream_started_at = Instant::now();
+        let request_to_stream_processing_ms = elapsed_ms_u64(request_started_at);
+        let result = self
+            .stream_processor
+            .process_stream_with_projection(
+                response.stream,
+                StreamProcessor::derive_watchdog_timeout(idle_timeout),
+                response.raw_sse_rx,
+                context.session_id.clone(),
+                context.dialog_turn_id.clone(),
+                round_id.to_owned(),
+                attempt_id.to_owned(),
+                attempt_number,
+                cancel_token,
+                StreamProcessOptions {
+                    recover_partial_on_cancel: context.recover_partial_on_cancel,
+                    allow_normal_tool_json_repair,
+                    suppress_cancel_lifecycle_event: coordinator_owns_cancel_lifecycle(
+                        &context.context_vars,
+                    ),
+                    suppress_failure_lifecycle_event: true,
+                    ..Default::default()
+                },
+                context.agent_type == "DeepResearch",
+            )
+            .await;
+        ProcessedModelStream {
+            result,
+            trace_handle: response.trace_handle,
+            send_to_stream_ms,
+            request_to_stream_processing_ms,
+            stream_started_at,
+        }
     }
 
     // Keep the combined model/account routing future off the caller's task
@@ -744,18 +880,18 @@ impl RoundExecutor {
         session_manager: Option<&SessionManager>,
         pool_attempt: Option<&super::model_pool::PoolAttempt>,
     ) -> OpenBitFunResult<RoundResult> {
-        lifecycle.safe_to_switch_model =
-            pool_attempt.is_some() && !lifecycle.observed_effective_output;
+        lifecycle.begin_model(pool_attempt.is_some());
         let round_started_at = lifecycle.started_at;
-        let subagent_parent_info = context.subagent_parent_info.clone();
-        let is_subagent = subagent_parent_info.is_some();
+        let is_subagent = context.subagent_parent_info.is_some();
 
         let round_id = lifecycle.round_id.clone();
 
-        // Create or reuse cancellation token
+        // Create or reuse cancellation token and bind it into the round context
+        // so downstream reconciliation and tool options observe the real turn token.
         let cancel_token = self
             .cancellation_tokens
             .get_or_insert_new(&context.dialog_turn_id);
+        context.cancellation_token = cancel_token.clone();
 
         let channels = context.channel_client_source.clone();
         let lineage = context.model_request_context.prompt_cache_route_key.clone();
@@ -882,10 +1018,7 @@ impl RoundExecutor {
             has_opaque_replay = false;
         }
         let mut replay_origin = replay_origin.ok().flatten();
-        let cache_lineage = context
-            .model_request_context
-            .prompt_cache_route_key
-            .as_deref();
+        let cache_lineage = lineage.as_deref();
         let mut excluded_accounts = Vec::new();
         let mut authentication_recovery_attempted = std::collections::HashSet::new();
         if let Some(source) = source.filter(|_| {
@@ -942,15 +1075,43 @@ impl RoundExecutor {
                 Ok(service) => service.get_config(None).await.unwrap_or_default(),
                 Err(_) => Default::default(),
             };
+        if let Some(manager) =
+            session_manager.filter(|_| context.context_vars.contains_key(RESUMING_NATIVE_TOOL_TURN))
+        {
+            if let Some(result) = self
+                .resume_native_tool_round(
+                    manager,
+                    &context,
+                    &ai_client,
+                    &ai_messages,
+                    &global_config,
+                )
+                .await?
+            {
+                return Ok(result);
+            }
+        }
         let allow_normal_tool_json_repair = global_config.ai.allow_tool_json_repair;
         // Every member retains the ordinary recovery budget. The outer pool
         // traversal owns member exclusion and never caps total requests at ten.
         let max_attempts = Self::MAX_STREAM_ATTEMPTS;
-        let mut local_attempt_index = 0usize;
         let mut retry_reason = None;
-        let (stream_result, send_to_stream_ms, stream_processing_ms, ttft_ms, final_trace_handle) = loop {
+        let mut attempts = ModelAttempts::new(max_attempts);
+        let mut reasoning_truncation_recoveries = 0usize;
+        let mut reasoning_recovery_nudge: Option<AIMessage> = None;
+        let has_tools = tool_definitions
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty());
+        let (
+            stream_result,
+            send_to_stream_ms,
+            stream_processing_ms,
+            ttft_ms,
+            final_trace_handle,
+            structured_stream_error,
+        ) = loop {
             let source = account_source.as_ref();
-            let attempt_number = lifecycle.begin_attempt();
+            let (attempt_number, local_attempt_index) = attempts.start(lifecycle);
             let attempt_id = format!("{round_id}:attempt:{attempt_number}");
             // Check cancellation before opening a model stream. This catches
             // early cancellation registered before the first round starts.
@@ -1000,11 +1161,7 @@ impl RoundExecutor {
                 }
             }
 
-            let account = selected_origin.clone().or_else(|| {
-                ai_client
-                    .subscription_provider_key()
-                    .and_then(|provider| ai_client.subscription_account_origin(provider))
-            });
+            let account = selected_origin.clone();
             let stripped = crate::infrastructure::ai::channel_client_source::ChannelClientSource::project_replay_for_target(
                 &mut ai_messages, &context.model_config_id, &ai_client, account.as_ref(),
             );
@@ -1028,9 +1185,7 @@ impl RoundExecutor {
                     attempt_id: attempt_id.clone(),
                     attempt_index: attempt_number,
                     started_at: chrono::Utc::now(),
-                    authentication: if account.is_some()
-                        || ai_client.subscription_provider_key().is_some()
-                    {
+                    authentication: if account.is_some() {
                         openbitfun_services_core::token_usage::types::UsageAuthenticationKind::Subscription
                     } else {
                         openbitfun_services_core::token_usage::types::UsageAuthenticationKind::ApiKey
@@ -1079,7 +1234,7 @@ impl RoundExecutor {
             debug!(
                 "Sending request: model={}, messages={}, tools={}, round_attempt={}, local_retry={}/{}",
                 context.effective_model_name,
-                ai_messages.len(),
+                ai_messages.len() + usize::from(reasoning_recovery_nudge.is_some()),
                 tool_definitions.as_ref().map(|t| t.len()).unwrap_or(0),
                 attempt_number,
                 local_attempt_index + 1,
@@ -1089,34 +1244,62 @@ impl RoundExecutor {
             let request_trace_config = trace_config
                 .clone()
                 .map(|config| config.with_round_attempt(attempt_id.clone(), attempt_number));
-            let send_future = ai_client.send_message_stream_once_with_request_context(
-                ai_messages.clone(),
+            let request_context = context.model_request_context.clone();
+            let mut request_messages = ai_messages.clone();
+            if let Some(nudge) = &reasoning_recovery_nudge {
+                request_messages.push(nudge.clone());
+            }
+            let send_future = self.models.send_once(
+                &ai_client,
+                request_messages,
                 tool_definitions.clone(),
-                Some(context.model_request_context.clone()),
+                request_context,
                 request_trace_config,
             );
-            let send_result = tokio::select! {
-                _ = cancel_token.cancelled() => {
+            let attempt = run_model_attempt(&cancel_token, send_future, |response| {
+                self.process_model_stream(
+                    response,
+                    &context,
+                    &round_id,
+                    &attempt_id,
+                    attempt_number,
+                    &cancel_token,
+                    ai_client.stream_idle_timeout(),
+                    allow_normal_tool_json_repair,
+                    request_started_at,
+                )
+            })
+            .await;
+            let ProcessedModelStream {
+                result: stream,
+                trace_handle,
+                send_to_stream_ms,
+                request_to_stream_processing_ms,
+                stream_started_at,
+            } = match attempt {
+                ModelAttempt::Stream(processed) => processed,
+                ModelAttempt::Cancelled => {
                     self.record_attempt_usage(&context, &usage_context, None, openbitfun_services_core::token_usage::types::ModelRequestOutcome::Cancelled, context_window, is_subagent).await;
-                    return Err(OpenBitFunError::Cancelled("Execution cancelled".to_string()));
+                    return Err(OpenBitFunError::Cancelled(
+                        "Execution cancelled".to_string(),
+                    ));
                 }
-                result = send_future => result,
-            };
-            let (stream_response, send_to_stream_ms) = match send_result {
-                Ok(response) => {
-                    let send_to_stream_ms = elapsed_ms_u64(request_started_at);
-                    debug!(
-                        "AI stream opened: session_id={}, round_id={}, round_attempt={}, local_retry={}/{}, send_to_stream_ms={}",
-                        context.session_id,
-                        round_id,
-                        attempt_number,
-                        local_attempt_index + 1,
-                        max_attempts,
-                        send_to_stream_ms
-                    );
-                    (response, send_to_stream_ms)
+                ModelAttempt::CancelledAfterOpen(response) => {
+                    // Accepted but unread requests still belong in the attempt ledger.
+                    self.record_attempt_usage(&context, &usage_context, None,
+                        openbitfun_services_core::token_usage::types::ModelRequestOutcome::Cancelled,
+                        context_window, is_subagent).await;
+                    Self::complete_model_exchange_trace(
+                        trace_config.as_ref(),
+                        response.trace_handle.as_ref(),
+                        Self::error_trace_response("cancelled", "Execution cancelled".to_string()),
+                    )
+                    .await;
+                    return Err(OpenBitFunError::Cancelled(
+                        "Execution cancelled".to_string(),
+                    ));
                 }
-                Err(e) => {
+                ModelAttempt::OpenFailed(e) => {
                     self.record_attempt_usage(
                         &context,
                         &usage_context,
@@ -1160,10 +1343,9 @@ impl RoundExecutor {
                                 &err_msg,
                                 provider_error.as_ref(),
                             ),
-                            effective_output: lifecycle.observed_effective_output,
+                            effective_output: lifecycle.observed_output(),
                             nonportable_history: has_opaque_replay && !routed,
-                            remaining_attempts: max_attempts
-                                .saturating_sub(local_attempt_index + 1),
+                            remaining_attempts: attempts.remaining(),
                         },
                         &mut authentication_recovery_attempted,
                         &mut excluded_accounts,
@@ -1201,11 +1383,11 @@ impl RoundExecutor {
                         trace_config =
                             prepare_model_exchange_trace(&context, &round_id, ai_client.as_ref())
                                 .await;
-                        local_attempt_index += 1;
+
                         retry_reason = Some(category.clone());
                         continue;
                     }
-                    if retryable && !prefer_alternative && local_attempt_index < max_attempts - 1 {
+                    if retryable && !prefer_alternative && attempts.remaining() > 0 {
                         self.record_retry_diagnostic(
                             &context,
                             &round_id,
@@ -1232,7 +1414,7 @@ impl RoundExecutor {
                             err_msg
                         );
                         Self::sleep_with_cancellation(delay_ms, &cancel_token).await?;
-                        local_attempt_index += 1;
+
                         retry_reason = Some(error.error_category());
                         continue;
                     }
@@ -1254,347 +1436,238 @@ impl RoundExecutor {
                 }
             };
 
-            // Destructure StreamResponse: get stream and raw SSE data receiver
-            let ai_stream = stream_response.stream;
-            let raw_sse_rx = stream_response.raw_sse_rx;
-            let trace_handle = stream_response.trace_handle;
-
-            // Check cancellation token before calling stream processing.
-            if cancel_token.is_cancelled() {
-                // The request was already accepted by the provider, so this
-                // attempt is as billable as one cancelled mid-send or
-                // mid-stream and must leave the same ledger evidence.
-                self.record_attempt_usage(
-                    &context,
-                    &usage_context,
-                    None,
-                    openbitfun_services_core::token_usage::types::ModelRequestOutcome::Cancelled,
-                    context_window,
-                    is_subagent,
-                )
-                .await;
-                Self::complete_model_exchange_trace(
-                    trace_config.as_ref(),
-                    trace_handle.as_ref(),
-                    Self::error_trace_response("cancelled", "Execution cancelled".to_string()),
-                )
-                .await;
-                debug!(
-                    "Cancel token detected after AI stream opened, stopping execution: session_id={}",
-                    context.session_id
-                );
-                return Err(OpenBitFunError::Cancelled(
-                    "Execution cancelled".to_string(),
-                ));
-            }
-
-            debug!(
-                "Starting AI stream processing: session={}, round={}, thread={:?}, round_attempt={}, local_retry={}/{}",
-                context.session_id,
-                round_id,
-                std::thread::current().id(),
-                attempt_number,
-                local_attempt_index + 1,
-                max_attempts
-            );
-
-            let stream_started_at = Instant::now();
-            let request_to_stream_processing_ms = elapsed_ms_u64(request_started_at);
-            match self
-                .stream_processor
-                .process_stream_with_options(
-                    ai_stream,
-                    StreamProcessor::derive_watchdog_timeout(ai_client.stream_idle_timeout()),
-                    raw_sse_rx, // Pass raw SSE data receiver (for error diagnosis)
-                    context.session_id.clone(),
-                    context.dialog_turn_id.clone(),
-                    round_id.clone(),
-                    attempt_id.clone(),
-                    attempt_number,
-                    &cancel_token,
-                    StreamProcessOptions {
-                        recover_partial_on_cancel: context.recover_partial_on_cancel,
-                        allow_normal_tool_json_repair,
-                        suppress_cancel_lifecycle_event: coordinator_owns_cancel_lifecycle(
-                            &context.context_vars,
-                        ),
-                        ..Default::default()
-                    },
-                )
-                .await
-            {
-                Ok(result) => {
+            match stream {
+                Ok(mut result) => {
                     // Stop measuring before usage persistence or other post-stream work.
                     let stream_processing_ms = elapsed_ms_u64(stream_started_at);
                     let ttft_ms = result.first_visible_output_ms.map(|first_output_ms| {
                         request_to_stream_processing_ms.saturating_add(first_output_ms)
                     });
-                    // Raw tool-argument fragments are not a usable tool call.
-                    // Preserve the output latch across all retries and recovery.
-                    lifecycle.observe_output(
-                        !result.full_text.trim().is_empty()
-                            || !result.full_thinking.is_empty()
-                            || result.reasoning_content_present
-                            || result.tool_calls.iter().any(|call| call.is_valid()),
+                    let reasoning_token_limit_truncated =
+                        result.is_reasoning_only_token_limit_truncation();
+                    let disposition = attempts.resolve_stream(
+                        lifecycle,
+                        StreamObservation {
+                            partial: result.partial_recovery_reason.as_deref(),
+                            visible_text: Self::has_user_visible_assistant_text(&result.full_text),
+                            thinking: !result.full_thinking.is_empty()
+                                || result.reasoning_content_present,
+                            effective_output: result.has_effective_output,
+                            valid_calls: result.tool_calls.iter().any(ToolCall::is_valid),
+                            invalid_calls: result.tool_calls.iter().any(|call| !call.is_valid()),
+                        },
                     );
                     usage_context.response_model = result.response_model.clone();
-                    self.record_attempt_usage(&context, &usage_context, result.usage.as_ref(), if result.partial_recovery_reason.is_some() { openbitfun_services_core::token_usage::types::ModelRequestOutcome::Failed } else { openbitfun_services_core::token_usage::types::ModelRequestOutcome::Completed }, context_window, is_subagent).await;
-                    let has_interrupted_invalid_tool_calls =
-                        Self::has_interrupted_invalid_tool_calls(&result);
-                    if let Some(partial_recovery_reason) = result.partial_recovery_reason.as_deref()
+                    self.record_attempt_usage(
+                        &context,
+                        &usage_context,
+                        result.usage.as_ref(),
+                        if result.partial_recovery_reason.is_some()
+                            || reasoning_token_limit_truncated
+                        {
+                            openbitfun_services_core::token_usage::types::ModelRequestOutcome::Failed
+                        } else {
+                            openbitfun_services_core::token_usage::types::ModelRequestOutcome::Completed
+                        },
+                        context_window,
+                        is_subagent,
+                    )
+                    .await;
+                    let structured_stream_error = if context
+                        .model_request_context
+                        .output_schema
+                        .is_none()
                     {
-                        if local_attempt_index < max_attempts - 1 {
-                            let diagnostic_category = if has_interrupted_invalid_tool_calls {
-                                "interrupted_tool_arguments"
-                            } else {
-                                "partial_stream_error"
-                            };
-                            self.record_retry_diagnostic(
-                                &context,
-                                &round_id,
-                                attempt_id.clone(),
-                                attempt_number,
-                                diagnostic_category,
-                                Some(partial_recovery_reason.to_string()),
-                                &result.tool_calls,
-                            )
-                            .await;
+                        None
+                    } else if let Some(reason) = &result.partial_recovery_reason {
+                        Some(format!("Structured output stream was incomplete: {reason}"))
+                    } else if tool_definitions.as_ref().is_none_or(Vec::is_empty)
+                        && !result.tool_calls.is_empty()
+                    {
+                        Some("Tool calls are forbidden during structured answer generation without tools".to_string())
+                    } else {
+                        None
+                    };
+                    match disposition {
+                        // Report this round's usage before failing, without replaying the model
+                        // request or dispatching even well-formed tool calls from it.
+                        _ if structured_stream_error.is_some() => {}
+                        // The model exhausted its completion token limit purely inside
+                        // reasoning. Rather than burning up to 10 identical-prompt retries,
+                        // append a concise ephemeral nudge while preserving the cached prefix.
+                        _ if reasoning_token_limit_truncated => {
+                            let finish_reason = result.finish_reason.as_deref().unwrap_or("length");
+                            let detail = format!(
+                                "Model exhausted its output token limit during internal reasoning (finish_reason={finish_reason}) without producing visible text or tool calls"
+                            );
+                            if reasoning_truncation_recoveries
+                                < Self::MAX_REASONING_TRUNCATION_RECOVERIES
+                                && attempts.remaining() > 0
+                            {
+                                reasoning_truncation_recoveries += 1;
+                                reasoning_recovery_nudge = Some(AIMessage::user(
+                                    Self::reasoning_token_limit_recovery_prompt(
+                                        reasoning_truncation_recoveries,
+                                        has_tools,
+                                        finish_reason,
+                                    ),
+                                ));
+                                self.record_retry_diagnostic(
+                                    &context,
+                                    &round_id,
+                                    attempt_id.clone(),
+                                    attempt_number,
+                                    "reasoning_token_limit_truncation",
+                                    Some(detail.clone()),
+                                    &result.tool_calls,
+                                )
+                                .await;
+                                Self::complete_model_exchange_trace(
+                                    trace_config.as_ref(),
+                                    trace_handle.as_ref(),
+                                    Self::error_trace_response_from_stream_result(
+                                        "partial", detail, &result,
+                                    ),
+                                )
+                                .await;
+                                warn!(
+                                    "Recovering from reasoning-only output token limit truncation: session_id={}, round_id={}, attempt={}, recovery={}/{}, finish_reason={}, thinking_chars={}",
+                                    context.session_id,
+                                    round_id,
+                                    attempt_number,
+                                    reasoning_truncation_recoveries,
+                                    Self::MAX_REASONING_TRUNCATION_RECOVERIES,
+                                    finish_reason,
+                                    result.full_thinking.len()
+                                );
+                                if cancel_token.is_cancelled() {
+                                    return Err(OpenBitFunError::Cancelled(
+                                        "Execution cancelled".to_string(),
+                                    ));
+                                }
+                                retry_reason = Some(ErrorCategory::ModelError);
+                                continue;
+                            }
                             Self::complete_model_exchange_trace(
                                 trace_config.as_ref(),
                                 trace_handle.as_ref(),
-                                Self::trace_response_from_stream_result("partial", &result),
+                                Self::error_trace_response_from_stream_result(
+                                    "error", detail, &result,
+                                ),
                             )
                             .await;
-                            let delay_ms = Self::retry_delay_ms_for_error(
-                                local_attempt_index,
-                                partial_recovery_reason,
-                            );
                             warn!(
-                                "Retrying stream after partial recovery error: session_id={}, round_id={}, round_attempt={}, local_retry={}/{}, delay_ms={}, effective_output={}, tool_calls={}, reason={}",
+                                "Stopping after repeated reasoning-only output token limit truncations: session_id={}, round_id={}, attempts={}, recoveries={}, finish_reason={}, thinking_chars={}",
                                 context.session_id,
                                 round_id,
-                                attempt_number,
                                 local_attempt_index + 1,
-                                max_attempts,
-                                delay_ms,
-                                result.has_effective_output,
-                                result.tool_calls.len(),
-                                partial_recovery_reason
+                                reasoning_truncation_recoveries,
+                                finish_reason,
+                                result.full_thinking.len()
                             );
-                            Self::sleep_with_cancellation(delay_ms, &cancel_token).await?;
-                            local_attempt_index += 1;
-                            continue;
+                            return Err(Self::reasoning_truncation_exhausted_error(
+                                finish_reason,
+                                local_attempt_index + 1,
+                                pool_attempt.is_some(),
+                            ));
                         }
-                    }
-
-                    if has_interrupted_invalid_tool_calls {
-                        let err_msg = result.partial_recovery_reason.clone().unwrap_or_else(|| {
-                            "Interrupted while streaming tool arguments".to_string()
-                        });
-
-                        if Self::has_user_visible_assistant_text(&result.full_text) {
-                            warn!(
-                                "Dropping invalid partial tool calls after stream retry budget was exhausted; preserving assistant text: session_id={}, round_id={}, invalid_tool_calls={}, error={}",
-                                context.session_id,
-                                round_id,
-                                result
-                                    .tool_calls
-                                    .iter()
-                                    .filter(|tool_call| !tool_call.is_valid())
-                                    .count(),
-                                err_msg
-                            );
+                        StreamDisposition::Accept => {}
+                        StreamDisposition::Retry { partial: true, .. }
+                            if result.tool_calls.is_empty()
+                                && Self::has_user_visible_assistant_text(&result.full_text)
+                                && context
+                                    .context_vars
+                                    .get(openbitfun_runtime_ports::CONTINUE_PARTIAL_TEXT_KEY)
+                                    .is_some_and(|value| value == "true") =>
+                        {
+                            // This caller exposes append-only text deltas. Commit the prefix
+                            // and let the turn driver request the continuation from history.
+                        }
+                        StreamDisposition::KeepValidCalls(reason) => {
                             self.emit_failed_partial_tool_calls(
                                 &context,
                                 &round_id,
                                 &result.tool_calls,
-                                &err_msg,
+                                reason,
                             )
                             .await;
-                            let mut recovered = result;
-                            recovered
-                                .tool_calls
-                                .retain(|tool_call| tool_call.is_valid());
-                            break (
-                                recovered,
-                                send_to_stream_ms,
-                                stream_processing_ms,
-                                ttft_ms,
-                                trace_handle,
-                            );
+                            result.tool_calls.retain(ToolCall::is_valid);
                         }
-
-                        self.emit_failed_partial_tool_calls(
-                            &context,
-                            &round_id,
-                            &result.tool_calls,
-                            &err_msg,
-                        )
-                        .await;
-                        Self::complete_model_exchange_trace(
-                            trace_config.as_ref(),
-                            trace_handle.as_ref(),
-                            Self::error_trace_response_from_stream_result(
-                                "error",
-                                err_msg.clone(),
-                                &result,
-                            ),
-                        )
-                        .await;
-                        return Err(Self::exhausted_response_error(
-                            err_msg,
-                            max_attempts,
-                            pool_attempt.is_some(),
-                        ));
-                    }
-
-                    let no_effective_output = !result.has_effective_output;
-                    let is_partial_recovery = result.partial_recovery_reason.is_some();
-
-                    if Self::is_invalid_tool_only_without_text(&result) {
-                        let err_msg = "Provider returned only invalid tool arguments".to_string();
-                        if local_attempt_index < max_attempts - 1 {
+                        StreamDisposition::Retry {
+                            category,
+                            message,
+                            partial,
+                            diagnostic_detail,
+                        } => {
                             self.record_retry_diagnostic(
                                 &context,
                                 &round_id,
                                 attempt_id.clone(),
                                 attempt_number,
-                                "invalid_tool_arguments",
-                                None,
+                                category,
+                                diagnostic_detail.then(|| message.to_owned()),
                                 &result.tool_calls,
                             )
                             .await;
+                            let trace = if partial {
+                                Self::trace_response_from_stream_result("partial", &result)
+                            } else {
+                                Self::error_trace_response_from_stream_result(
+                                    "error",
+                                    message.to_owned(),
+                                    &result,
+                                )
+                            };
                             Self::complete_model_exchange_trace(
                                 trace_config.as_ref(),
                                 trace_handle.as_ref(),
-                                Self::error_trace_response_from_stream_result(
-                                    "error",
-                                    err_msg.clone(),
-                                    &result,
-                                ),
-                            )
-                            .await;
-                            let delay_ms = Self::retry_delay_ms(local_attempt_index);
-                            warn!(
-                                "Retrying stream because provider returned only invalid tool arguments: session_id={}, round_id={}, round_attempt={}, local_retry={}/{}, delay_ms={}, tool_calls={}",
-                                context.session_id,
-                                round_id,
-                                attempt_number,
-                                local_attempt_index + 1,
-                                max_attempts,
-                                delay_ms,
-                                result.tool_calls.len()
-                            );
-                            Self::sleep_with_cancellation(delay_ms, &cancel_token).await?;
-                            local_attempt_index += 1;
-                            continue;
-                        }
-
-                        self.emit_failed_partial_tool_calls(
-                            &context,
-                            &round_id,
-                            &result.tool_calls,
-                            &err_msg,
-                        )
-                        .await;
-                        Self::complete_model_exchange_trace(
-                            trace_config.as_ref(),
-                            trace_handle.as_ref(),
-                            Self::error_trace_response_from_stream_result(
-                                "error",
-                                err_msg.clone(),
-                                &result,
-                            ),
-                        )
-                        .await;
-                        return Err(Self::exhausted_response_error(
-                            err_msg,
-                            max_attempts,
-                            pool_attempt.is_some(),
-                        ));
-                    }
-
-                    if no_effective_output {
-                        let err_msg = result
-                            .partial_recovery_reason
-                            .clone()
-                            .unwrap_or_else(|| "No effective output received".to_string());
-                        if local_attempt_index < max_attempts - 1 {
-                            self.record_retry_diagnostic(
-                                &context,
-                                &round_id,
-                                attempt_id.clone(),
-                                attempt_number,
-                                "no_effective_output",
-                                Some(err_msg.clone()),
-                                &result.tool_calls,
-                            )
-                            .await;
-                            Self::complete_model_exchange_trace(
-                                trace_config.as_ref(),
-                                trace_handle.as_ref(),
-                                Self::error_trace_response_from_stream_result(
-                                    "error",
-                                    err_msg.clone(),
-                                    &result,
-                                ),
+                                trace,
                             )
                             .await;
                             let delay_ms =
-                                Self::retry_delay_ms_for_error(local_attempt_index, &err_msg);
-                            warn!(
-                                "Retrying stream because no effective output was received: session_id={}, round_id={}, round_attempt={}, local_retry={}/{}, delay_ms={}, error={}",
-                                context.session_id,
-                                round_id,
-                                attempt_number,
-                                local_attempt_index + 1,
-                                max_attempts,
-                                delay_ms,
-                                err_msg
-                            );
+                                Self::retry_delay_ms_for_error(local_attempt_index, message);
+                            warn!("Retrying model stream: session_id={}, round_id={}, attempt={}, category={}, delay_ms={}, reason={}",
+                                context.session_id, round_id, attempt_number, category, delay_ms, message);
                             Self::sleep_with_cancellation(delay_ms, &cancel_token).await?;
-                            local_attempt_index += 1;
                             continue;
                         }
-
-                        Self::complete_model_exchange_trace(
-                            trace_config.as_ref(),
-                            trace_handle.as_ref(),
-                            Self::error_trace_response_from_stream_result(
-                                "error",
-                                err_msg.clone(),
-                                &result,
-                            ),
-                        )
-                        .await;
-                        return Err(Self::exhausted_response_error(
-                            err_msg,
-                            max_attempts,
-                            pool_attempt.is_some(),
-                        ));
+                        StreamDisposition::Fail {
+                            message,
+                            report_tool_failures,
+                        } => {
+                            if report_tool_failures {
+                                self.emit_failed_partial_tool_calls(
+                                    &context,
+                                    &round_id,
+                                    &result.tool_calls,
+                                    message,
+                                )
+                                .await;
+                            }
+                            Self::complete_model_exchange_trace(
+                                trace_config.as_ref(),
+                                trace_handle.as_ref(),
+                                Self::error_trace_response_from_stream_result(
+                                    "error",
+                                    message.to_owned(),
+                                    &result,
+                                ),
+                            )
+                            .await;
+                            return Err(Self::exhausted_response_error(
+                                message.to_owned(),
+                                max_attempts,
+                                pool_attempt.is_some(),
+                            ));
+                        }
                     }
-
-                    if is_partial_recovery {
-                        warn!(
-                            "Accepting useful partial stream output after retry budget was exhausted: session_id={}, round_id={}, round_attempt={}, local_retry={}/{}, reason={}",
-                            context.session_id,
-                            round_id,
-                            attempt_number,
-                            local_attempt_index + 1,
-                            max_attempts,
-                            result
-                                .partial_recovery_reason
-                                .as_deref()
-                                .unwrap_or("unknown")
-                        );
-                    }
-
                     break (
                         result,
                         send_to_stream_ms,
                         stream_processing_ms,
                         ttft_ms,
                         trace_handle,
+                        structured_stream_error,
                     );
                 }
                 Err(stream_err) => {
@@ -1652,10 +1725,9 @@ impl RoundExecutor {
                                 &err_msg,
                                 provider_error,
                             ),
-                            effective_output: lifecycle.observed_effective_output,
+                            effective_output: lifecycle.observed_output(),
                             nonportable_history: has_opaque_replay && !routed,
-                            remaining_attempts: max_attempts
-                                .saturating_sub(local_attempt_index + 1),
+                            remaining_attempts: attempts.remaining(),
                         },
                         &mut authentication_recovery_attempted,
                         &mut excluded_accounts,
@@ -1693,11 +1765,11 @@ impl RoundExecutor {
                         trace_config =
                             prepare_model_exchange_trace(&context, &round_id, ai_client.as_ref())
                                 .await;
-                        local_attempt_index += 1;
+
                         retry_reason = Some(stream_error_category.clone());
                         continue;
                     }
-                    if retryable && !prefer_alternative && local_attempt_index < max_attempts - 1 {
+                    if retryable && !prefer_alternative && attempts.remaining() > 0 {
                         self.record_retry_diagnostic(
                             &context,
                             &round_id,
@@ -1726,7 +1798,7 @@ impl RoundExecutor {
                             err_msg
                         );
                         Self::sleep_with_cancellation(delay_ms, &cancel_token).await?;
-                        local_attempt_index += 1;
+
                         retry_reason = Some(stream_error_category.clone());
                         continue;
                     }
@@ -1789,7 +1861,7 @@ impl RoundExecutor {
 
         // Accepted output and all following tool side effects are outside the
         // member retry/failover boundary.
-        lifecycle.safe_to_switch_model = false;
+        lifecycle.finish_model();
         if let Some(attempt) = pool_attempt {
             let binding = attempt.accept().await?;
             if let Some(manager) = session_manager {
@@ -1811,7 +1883,6 @@ impl RoundExecutor {
             }
         }
 
-        // Model returned successfully (output to AI log file)
         if let Some(ref reason) = stream_result.partial_recovery_reason {
             warn!(
                 "Stream recovered with partial output: session_id={}, round_id={}, reason={}, text_len={}, tool_calls={}",
@@ -1822,23 +1893,6 @@ impl RoundExecutor {
                 stream_result.tool_calls.len()
             );
         }
-
-        let tool_names: Vec<&str> = stream_result
-            .tool_calls
-            .iter()
-            .map(|tc| tc.tool_name.as_str())
-            .collect();
-        debug!(
-            target: "ai::model_response",
-            "Model response received: text_length={}, tool_calls={}, token_usage={:?}, send_to_stream_ms={}, stream_processing_ms={}, first_chunk_ms={:?}, first_visible_output_ms={:?}",
-            stream_result.full_text.len(),
-            if tool_names.is_empty() { "none".to_string() } else { tool_names.join(", ") },
-            stream_result.usage.as_ref().map(|u| format!("input={}, output={}, total={}", u.prompt_token_count, u.candidates_token_count, u.total_token_count)).unwrap_or_else(|| "none".to_string()),
-            send_to_stream_ms,
-            stream_processing_ms,
-            stream_result.first_chunk_ms,
-            stream_result.first_visible_output_ms
-        );
 
         // Attempts, including partial responses, have already been recorded.
         // The final response must not emit the same usage a second time.
@@ -1855,11 +1909,6 @@ impl RoundExecutor {
         }
 
         // Emit model round completed event
-        debug!(
-            "Preparing to send ModelRoundCompleted event: round={}, has_tools={}",
-            round_id,
-            !stream_result.tool_calls.is_empty()
-        );
 
         // The same facts ride on the assistant message so the durable Turn
         // round keeps them even when no client checkpointed this event.
@@ -1898,84 +1947,9 @@ impl RoundExecutor {
 
         debug!("ModelRoundCompleted event sent");
 
-        // If no tool calls, this round ends
-        if stream_result.tool_calls.is_empty() {
-            debug!("No tool calls, round completed: round={}", round_id);
-
-            // Create assistant message (includes thinking content, supports interleaved thinking mode)
-            let reasoning = if stream_result.full_thinking.is_empty() {
-                if stream_result.reasoning_content_present {
-                    Some(String::new())
-                } else {
-                    None
-                }
-            } else {
-                Some(stream_result.full_thinking.clone())
-            };
-            let parsed_memory_citation =
-                Self::parsed_memory_citation_from_stream_result(&stream_result);
-            let model_response_replay = Self::model_response_replay(
-                &stream_result,
-                selected_origin.as_ref(),
-                &context.model_config_id,
-                &ai_client.config.format,
-                ai_client.channel_replay_fingerprint(),
-            );
-            let (clean_text, _) = strip_openbitfun_memory_citations(&stream_result.full_text);
-            let mut assistant_message =
-                Message::assistant_with_reasoning(reasoning, clean_text, vec![])
-                    .with_turn_id(context.dialog_turn_id.clone())
-                    .with_round_id(round_id.clone())
-                    .with_thinking_signature(stream_result.thinking_signature.clone())
-                    .with_reasoning_content_kind(stream_result.reasoning_content_kind)
-                    .with_memory_citation(parsed_memory_citation)
-                    .with_model_response_replay(model_response_replay)
-                    .with_model_pool_replay_fingerprint(pool_attempt.map(|attempt| {
-                        attempt
-                            .reservation
-                            .binding
-                            .configuration_fingerprint
-                            .clone()
-                    }));
-            assistant_message.metadata.model_execution =
-                Some(crate::agentic::core::message::ModelExecutionMetadata {
-                    model_config_id: context.model_config_id.clone(),
-                    effective_model_name: context.effective_model_name.clone(),
-                    routing: lifecycle.routing.clone(),
-                    timing: Some(round_timing),
-                });
-
-            debug!("Returning RoundResult: has_more_rounds=false");
-            debug!(
-                "Model round timing summary: session_id={}, turn_id={}, round_id={}, tool_calls=0, send_to_stream_ms={}, stream_processing_ms={}, first_chunk_ms={:?}, first_visible_output_ms={:?}, tool_phase_ms=0, round_total_ms={}, has_more_rounds=false",
-                context.session_id,
-                context.dialog_turn_id,
-                round_id,
-                send_to_stream_ms,
-                stream_processing_ms,
-                stream_result.first_chunk_ms,
-                stream_result.first_visible_output_ms,
-                elapsed_ms_u64(round_started_at)
-            );
-
-            // Note: Do not cleanup cancellation token here, as this is only the end of a single model round
-            // Cancellation token will be cleaned up by ExecutionEngine when the entire dialog turn ends
-
-            return Ok(RoundResult {
-                assistant_message,
-                assistant_message_committed: false,
-                tool_calls: vec![],
-                tool_result_messages: vec![],
-                has_more_rounds: false,
-                finish_reason: FinishReason::Complete,
-                usage: stream_result.usage.clone(),
-                provider_metadata: stream_result.provider_metadata.clone(),
-                partial_recovery_reason: stream_result.partial_recovery_reason.clone(),
-                had_assistant_text: Self::has_user_visible_assistant_text(&stream_result.full_text),
-                had_thinking_content: !stream_result.full_thinking.is_empty(),
-            });
+        if let Some(error) = structured_stream_error {
+            return Err(OpenBitFunError::Validation(error));
         }
-
         let mut tool_calls = stream_result.tool_calls.clone();
         normalize_deferred_tool_calls_for_replay(&mut tool_calls);
 
@@ -2022,37 +1996,115 @@ impl RoundExecutor {
                 timing: Some(round_timing),
             });
 
-        // Publish the semantic assistant response before tool execution so
-        // readers can observe the active tool call while it is running. Fork
-        // snapshots normalize this intentionally incomplete exchange before
-        // sending it to a provider.
-        let assistant_message_committed = if let Some(session_manager) = session_manager {
-            session_manager
-                .add_message(&context.session_id, assistant_message.clone())
-                .await?;
-            true
-        } else {
-            false
-        };
+        let journal =
+            Self::native_round_journal(session_manager, &context, &round_id, &tool_calls).await?;
+        let tool_phase_started_at = Instant::now();
+        let phase = run_round_tools(
+            !tool_calls.is_empty(),
+            &cancel_token,
+            || OpenBitFunError::Cancelled("Execution cancelled".to_string()),
+            async {
+                if let Some(manager) = session_manager {
+                    if journal.is_some() {
+                        manager
+                            .persist_native_tool_instruction(
+                                &context.session_id,
+                                context.turn_index,
+                                assistant_message.clone(),
+                            )
+                            .await?;
+                    } else {
+                        manager
+                            .add_message(&context.session_id, assistant_message.clone())
+                            .await?;
+                    }
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            },
+            self.execute_tool_round(
+                &context,
+                &round_id,
+                lifecycle.attempts_started(),
+                &tool_calls,
+                &ai_client,
+                &ai_messages,
+                &global_config,
+                journal
+                    .clone()
+                    .map(|journal| crate::agentic::tools::pipeline::NativeToolCall {
+                        journal,
+                        require_fresh_approval: false,
+                        batch_len: tool_calls.len(),
+                    }),
+            ),
+        )
+        .await?;
+        let finish_reason = phase.finish_reason();
+        let assistant_message_committed = phase.assistant_committed;
+        let tool_result_messages = phase.messages;
+        let tool_phase_ms = elapsed_ms_u64(tool_phase_started_at);
+        let has_more_rounds = !tool_result_messages.is_empty();
 
-        // Check cancellation token before executing tools
-        if cancel_token.is_cancelled() {
-            debug!(
-                "Cancel token detected before tool execution, stopping execution: session_id={}",
-                context.session_id
-            );
-            return Err(OpenBitFunError::Cancelled(
-                "Execution cancelled".to_string(),
-            ));
-        }
+        debug!(
+            "Returning RoundResult: has_more_rounds={}, tool_result_messages={}",
+            has_more_rounds,
+            tool_result_messages.len()
+        );
+        debug!(
+            "Model round timing summary: session_id={}, turn_id={}, round_id={}, tool_calls={}, tool_results={}, send_to_stream_ms={}, stream_processing_ms={}, first_chunk_ms={:?}, first_visible_output_ms={:?}, tool_phase_ms={}, round_total_ms={}, has_more_rounds={}",
+            context.session_id,
+            context.dialog_turn_id,
+            round_id,
+            stream_result.tool_calls.len(),
+            tool_result_messages.len(),
+            send_to_stream_ms,
+            stream_processing_ms,
+            stream_result.first_chunk_ms,
+            stream_result.first_visible_output_ms,
+            tool_phase_ms,
+            elapsed_ms_u64(round_started_at),
+            has_more_rounds
+        );
 
+        // Note: Do not cleanup cancellation token here, as there may be subsequent model rounds
+        // Cancellation token will be cleaned up by ExecutionEngine when the entire dialog turn ends
+
+        Ok(RoundResult {
+            assistant_message,
+            assistant_message_committed,
+            tool_calls,
+            tool_result_messages,
+            has_more_rounds,
+            finish_reason,
+            usage: stream_result.usage.clone(),
+            provider_metadata: stream_result.provider_metadata.clone(),
+            partial_recovery_reason: stream_result.partial_recovery_reason.clone(),
+            had_assistant_text: Self::has_user_visible_assistant_text(&stream_result.full_text),
+            had_thinking_content: !stream_result.full_thinking.is_empty(),
+        })
+    }
+
+    /// Supply product tools, permissions and result storage to the portable round.
+    async fn execute_product_tools(
+        &self,
+        context: &RoundContext,
+        round_id: &str,
+        attempt_number: u32,
+        tool_calls: &[ToolCall],
+        ai_client: &Arc<AIClient>,
+        ai_messages: &[AIMessage],
+        global_config: &crate::service::config::types::GlobalConfig,
+        native_call: Option<crate::agentic::tools::pipeline::NativeToolCall>,
+    ) -> OpenBitFunResult<Vec<Message>> {
         // Execute tool calls
         debug!(
             "Preparing to execute tool calls: count={}",
             tool_calls.len()
         );
 
-        let tool_phase_started_at = Instant::now();
+        let subagent_parent_info = context.subagent_parent_info.clone();
         let mut ptc_loaded_deferred_tool_specs_by_tool_id = HashMap::new();
         let tool_results = if let Some(tool_pipeline) = &self.tool_pipeline {
             // Create tool execution context
@@ -2065,12 +2117,9 @@ impl RoundExecutor {
             let tool_context = ToolExecutionContext {
                 session_id: context.session_id.clone(),
                 dialog_turn_id: context.dialog_turn_id.clone(),
-                round_id: round_id.clone(),
-                attempt_id: Some(format!(
-                    "{round_id}:attempt:{}",
-                    lifecycle.attempts_started()
-                )),
-                attempt_index: Some(lifecycle.attempts_started()),
+                round_id: round_id.to_owned(),
+                attempt_id: Some(format!("{round_id}:attempt:{}", attempt_number)),
+                attempt_index: Some(attempt_number),
                 agent_type: context.agent_type.clone(),
                 workspace: context.workspace.clone(),
                 primary_model_facts: context.primary_model_facts.clone(),
@@ -2096,7 +2145,7 @@ impl RoundExecutor {
                 global_config.ai.subagent_batch_execution_policy,
             );
             let permission_mode =
-                Self::resolve_permission_mode(&global_config, &context.context_vars);
+                Self::resolve_permission_mode(global_config, &context.context_vars);
             let context_approval_strategy = context
                 .context_vars
                 .get(openbitfun_agent_runtime::permission::PERMISSION_APPROVAL_STRATEGY_CONTEXT_KEY)
@@ -2127,7 +2176,12 @@ impl RoundExecutor {
                 permission_approval_strategy == PermissionApprovalStrategy::ImmediateAllow;
             let permission_user_input_available = context
                 .context_vars
-                .get(openbitfun_agent_runtime::user_questions::USER_INPUT_AVAILABLE_CONTEXT_KEY)
+                .get(openbitfun_agent_runtime::permission::PERMISSION_REPLIES_AVAILABLE_CONTEXT_KEY)
+                .or_else(|| {
+                    context.context_vars.get(
+                        openbitfun_agent_runtime::user_questions::USER_INPUT_AVAILABLE_CONTEXT_KEY,
+                    )
+                })
                 .and_then(|value| value.parse::<bool>().ok())
                 .unwrap_or(true);
             debug!(
@@ -2194,6 +2248,15 @@ impl RoundExecutor {
 
             // Create tool execution options (use configured timeout values)
             let tool_options = ToolExecutionOptions {
+                native_call: native_call.clone(),
+                visible_skills: if tool_calls
+                    .iter()
+                    .any(|call| matches!(call.tool_name.as_str(), "Skill" | "RunCode"))
+                {
+                    crate::agentic::tools::implementations::skills::core_skills::VisibleSkillContents::from_messages(ai_messages)
+                } else {
+                    Default::default()
+                },
                 timeout_secs: tool_execution_timeout,
                 subagent_batch_execution_policy,
                 permission_policy,
@@ -2203,7 +2266,15 @@ impl RoundExecutor {
                 permission_approval_on_ask: global_config.tool_permissions.approval.on_ask,
                 permission_approval_on_error: global_config.tool_permissions.approval.on_error,
                 current_user_message,
+                recent_tool_calls: if permission_approval_strategy
+                    == PermissionApprovalStrategy::Model
+                {
+                    permission_tool_history(ai_messages)
+                } else {
+                    Vec::new()
+                },
                 permission_user_input_available,
+                parent_cancellation_token: Some(context.cancellation_token.clone()),
                 ..ToolExecutionOptions::default()
             };
 
@@ -2249,8 +2320,7 @@ impl RoundExecutor {
                             {
                                 Some(ai_client.clone())
                             } else {
-                                match crate::infrastructure::ai::AIClientFactory::get_global().await
-                                {
+                                match self.models.client_factory().await {
                                     Ok(factory) => {
                                         match factory
                                             .get_client_resolved(
@@ -2374,7 +2444,7 @@ impl RoundExecutor {
                 tool_pipeline.clone()
             };
             let execution_results = match execution_pipeline
-                .execute_tools(tool_calls.clone(), tool_context, tool_options)
+                .execute_tools(tool_calls.to_vec(), tool_context, tool_options)
                 .await
             {
                 Ok(results) => results,
@@ -2429,27 +2499,19 @@ impl RoundExecutor {
                     execution_result.result
                 })
                 .collect();
-            tool_result_storage::apply_round_tool_result_budget(tool_results, &storage_context)
-                .await
+            tool_result_storage::apply_round_tool_result_budget(
+                tool_results,
+                &storage_context,
+                native_call.as_ref().map_or(1, |call| call.batch_len),
+            )
+            .await
         } else {
             vec![]
         };
-        let tool_phase_ms = elapsed_ms_u64(tool_phase_started_at);
-
-        debug!(
-            "Tool execution completed, creating message: assistant_msg_len={}, tool_results={}",
-            match &assistant_message.content {
-                MessageContent::Text(t) => t.len(),
-                MessageContent::Mixed { text, .. } => text.len(),
-                _ => 0,
-            },
-            tool_results.len()
-        );
-
         // Create tool result messages (also need to set turn_id and round_id)
         let dialog_turn_id = context.dialog_turn_id.clone();
-        let round_id_clone = round_id.clone();
-        let tool_result_messages: Vec<Message> = tool_results
+        let round_id_clone = round_id.to_owned();
+        let mut tool_result_messages: Vec<Message> = tool_results
             .iter()
             .map(|result| {
                 let mut message = Message::tool_result(result.clone())
@@ -2464,49 +2526,70 @@ impl RoundExecutor {
             })
             .collect();
 
-        let has_more_rounds = !tool_result_messages.is_empty();
-
-        debug!(
-            "Returning RoundResult: has_more_rounds={}, tool_result_messages={}",
-            has_more_rounds,
-            tool_result_messages.len()
+        let mut image_context = tool_context_runtime::ToolUseContext::for_tool_listing(
+            context.workspace.clone(),
+            context.workspace_services.clone(),
         );
-        debug!(
-            "Model round timing summary: session_id={}, turn_id={}, round_id={}, tool_calls={}, tool_results={}, send_to_stream_ms={}, stream_processing_ms={}, first_chunk_ms={:?}, first_visible_output_ms={:?}, tool_phase_ms={}, round_total_ms={}, has_more_rounds={}",
-            context.session_id,
-            context.dialog_turn_id,
-            round_id,
-            stream_result.tool_calls.len(),
-            tool_result_messages.len(),
-            send_to_stream_ms,
-            stream_processing_ms,
-            stream_result.first_chunk_ms,
-            stream_result.first_visible_output_ms,
-            tool_phase_ms,
-            elapsed_ms_u64(round_started_at),
-            has_more_rounds
-        );
+        image_context.session_id = Some(context.session_id.clone());
+        for message in &mut tool_result_messages {
+            if let MessageContent::ToolResult {
+                image_attachments: Some(images),
+                tool_name,
+                effective_tool_name,
+                result_for_assistant,
+                result,
+                ..
+            } = &mut message.content
+            {
+                match crate::agentic::image_analysis::attachments::tool_image_references(
+                    images,
+                    &image_context,
+                )
+                .await
+                {
+                    Ok(references) => {
+                        record_computer_use_preview(
+                            effective_tool_name.as_deref().unwrap_or(tool_name),
+                            result,
+                            &references,
+                        );
+                        message.metadata.tool_image_references = references;
+                    }
+                    Err(error) => {
+                        warn!(
+                            "Failed to save tool image snapshots: message_id={}, error={error}",
+                            message.id
+                        );
+                        if result_for_assistant
+                            .as_deref()
+                            .is_none_or(|text| text.trim().is_empty())
+                        {
+                            *result_for_assistant = Some(result.to_string());
+                        }
+                        if let Some(text) = result_for_assistant {
+                            text.push_str("\n[The runtime could not save an image snapshot for later inspection.]");
+                        }
+                    }
+                }
+            }
+        }
 
-        // Note: Do not cleanup cancellation token here, as there may be subsequent model rounds
-        // Cancellation token will be cleaned up by ExecutionEngine when the entire dialog turn ends
-
-        Ok(RoundResult {
-            assistant_message,
-            assistant_message_committed,
-            tool_calls,
-            tool_result_messages,
-            has_more_rounds,
-            finish_reason: if has_more_rounds {
-                FinishReason::ToolCalls
-            } else {
-                FinishReason::Complete
-            },
-            usage: stream_result.usage.clone(),
-            provider_metadata: stream_result.provider_metadata.clone(),
-            partial_recovery_reason: stream_result.partial_recovery_reason.clone(),
-            had_assistant_text: Self::has_user_visible_assistant_text(&stream_result.full_text),
-            had_thinking_content: !stream_result.full_thinking.is_empty(),
-        })
+        if let Some(call) = native_call {
+            let journal = call.journal;
+            if tool_result_messages.len() != 1
+                || journal.failed()
+                || (context.cancellation_token.is_cancelled() && journal.unsettled().await)
+            {
+                return Err(OpenBitFunError::OutcomeUnknown(
+                    "Native tool result requires reconciliation".into(),
+                ));
+            }
+            journal
+                .finish(&tool_result_messages[0])
+                .await
+                .map_err(|e| OpenBitFunError::OutcomeUnknown(e.to_string()))?;
+        }
+        Ok(tool_result_messages)
     }
 
     /// Check if dialog turn is still active (used to detect cancellation)
@@ -2568,14 +2651,6 @@ impl RoundExecutor {
         is_subagent: bool,
         request: Option<&openbitfun_services_core::token_usage::types::ModelRequestUsageContext>,
     ) {
-        debug!(
-            "Updating token stats from model response: input={}, output={}, total={}, is_subagent={}",
-            usage.prompt_token_count,
-            usage.candidates_token_count,
-            usage.total_token_count,
-            is_subagent
-        );
-
         let event = AgenticEvent::TokenUsageUpdated {
             session_id: context.session_id.clone(),
             turn_id: context.dialog_turn_id.clone(),
@@ -2785,25 +2860,7 @@ impl RoundExecutor {
         }
     }
 
-    fn has_interrupted_invalid_tool_calls(result: &StreamResult) -> bool {
-        result.partial_recovery_reason.is_some()
-            && !result.tool_calls.is_empty()
-            && result
-                .tool_calls
-                .iter()
-                .any(|tool_call| !tool_call.is_valid())
-    }
-
-    fn is_invalid_tool_only_without_text(result: &StreamResult) -> bool {
-        result.partial_recovery_reason.is_none()
-            && !Self::has_user_visible_assistant_text(&result.full_text)
-            && !result.tool_calls.is_empty()
-            && result
-                .tool_calls
-                .iter()
-                .all(|tool_call| !tool_call.is_valid())
-    }
-
+    #[cfg(test)]
     fn retry_delay_ms(attempt_index: usize) -> u64 {
         Self::retry_delay_ms_for_error(attempt_index, "")
     }
@@ -2880,12 +2937,49 @@ pub(super) mod tests {
     pub(in crate::agentic::execution) fn test_round_executor() -> RoundExecutor {
         let event_queue = Arc::new(EventQueue::new(EventQueueConfig::default()));
         RoundExecutor {
+            models: Arc::new(super::ProductModelRequests),
             stream_processor: Arc::new(StreamProcessor::new(event_queue.clone())),
             tool_pipeline: None,
             event_queue,
             cancellation_tokens: DialogTurnCancellationTokenStore::new(),
             usage_service: None,
         }
+    }
+
+    #[test]
+    fn permission_history_keeps_latest_five_inputs_in_order_without_results() {
+        use crate::util::types::Message as AIMessage;
+        let calls = (0..7)
+            .map(|index| openbitfun_core_types::ToolCall {
+                id: format!("id-{index}"),
+                name: format!("tool-{index}"),
+                arguments: json!({"index":index}),
+                raw_arguments: None,
+            })
+            .collect::<Vec<_>>();
+        let mut first = AIMessage::assistant("assistant text must be excluded".into());
+        first.tool_calls = Some(calls[..4].to_vec());
+        first.reasoning_content = Some("reasoning must be excluded".into());
+        let mut second = AIMessage::assistant("".into());
+        second.tool_calls = Some(calls[4..].to_vec());
+        second.tool_calls.as_mut().unwrap()[2].name = "CallDeferredTool".into();
+        second.tool_calls.as_mut().unwrap()[2].arguments = json!({
+            "tool_name":"ActualTool", "args":{"nested":{"flag":true}}
+        });
+        let mut result = AIMessage::assistant("execution result must be excluded".into());
+        result.role = "tool".into();
+        result.tool_calls = Some(calls.clone());
+        let history = super::permission_tool_history(&[first, result, second]);
+        assert_eq!(history.len(), 5);
+        for (offset, call) in history[..4].iter().enumerate() {
+            assert_eq!(call.tool, format!("tool-{}", offset + 2));
+            assert_eq!(call.arguments, json!({"index":offset + 2}));
+        }
+        assert_eq!(history[4].tool, "ActualTool");
+        assert_eq!(history[4].arguments, json!({"nested":{"flag":true}}));
+        let encoded = serde_json::to_string(&history).unwrap();
+        assert!(!encoded.contains("must be excluded"));
+        assert!(super::permission_tool_history(&[]).is_empty());
     }
 
     #[test]
@@ -2904,7 +2998,7 @@ pub(super) mod tests {
     #[test]
     fn pool_failover_rejects_cancellation_and_local_errors_before_output() {
         let mut lifecycle = ModelRoundLifecycle::new();
-        lifecycle.safe_to_switch_model = true;
+        lifecycle.begin_model(true);
         for error in [
             OpenBitFunError::Cancelled("cancelled during retry backoff".into()),
             OpenBitFunError::service("runtime unavailable"),
@@ -2914,19 +3008,76 @@ pub(super) mod tests {
                 ErrorCategory::ContextOverflow,
             )),
         ] {
-            assert!(!lifecycle.allows_pool_failover(&error), "{error}");
+            assert!(
+                !RoundExecutor::allows_pool_failover(&lifecycle, &error),
+                "{error}"
+            );
         }
         let error = OpenBitFunError::AIProvider(AiProviderError::classified(
             "response recovery exhausted".into(),
             ErrorCategory::Unknown,
         ));
-        assert!(lifecycle.allows_pool_failover(&error));
+        assert!(RoundExecutor::allows_pool_failover(&lifecycle, &error));
         let mut uncertain =
             AiProviderError::classified("delivery unknown".into(), ErrorCategory::Network);
         uncertain.delivery_uncertain = true;
-        assert!(!lifecycle.allows_pool_failover(&OpenBitFunError::AIProvider(uncertain)));
+        assert!(!RoundExecutor::allows_pool_failover(
+            &lifecycle,
+            &OpenBitFunError::AIProvider(uncertain)
+        ));
         lifecycle.observe_output(true);
-        assert!(!lifecycle.allows_pool_failover(&error));
+        assert!(!RoundExecutor::allows_pool_failover(&lifecycle, &error));
+    }
+
+    #[test]
+    fn computer_use_preview_survives_history_without_pixels_or_host_paths() {
+        use crate::agentic::core::{Message, ToolResult};
+        let reference = format!(
+            "openbitfun://current-session/attachments/images/{}.jpg",
+            "a".repeat(64)
+        );
+        let mut result = json!({"action":"screenshot"});
+        for (name, images) in [
+            ("Other", vec![reference.clone()]),
+            ("ComputerUse", vec!["/local/private.jpg".to_owned()]),
+            ("ComputerUse", vec![reference.clone(), reference.clone()]),
+        ] {
+            super::record_computer_use_preview(name, &mut result, &images);
+            assert!(result.get("source_image_reference").is_none());
+        }
+        super::record_computer_use_preview(
+            "ComputerUse",
+            &mut result,
+            std::slice::from_ref(&reference),
+        );
+        let assistant = Message::assistant_with_tools(
+            String::new(),
+            vec![ToolCall {
+                tool_id: "shot".into(),
+                tool_name: "ComputerUse".into(),
+                arguments: json!({"action":"screenshot"}),
+                ..Default::default()
+            }],
+        );
+        let message = Message::tool_result(ToolResult {
+            tool_id: "shot".into(),
+            tool_name: "ComputerUse".into(),
+            effective_tool_name: None,
+            result,
+            result_for_assistant: Some("Observation".into()),
+            is_error: false,
+            duration_ms: None,
+            image_attachments: None,
+        });
+        let rounds = super::SessionManager::build_model_rounds_from_messages(
+            &[assistant, message],
+            "turn",
+            1,
+        );
+        let saved = rounds[0].tool_items[0].tool_result.as_ref().unwrap();
+        assert_eq!(saved.result["source_image_reference"], reference);
+        assert_eq!(saved.result_for_assistant.as_deref(), Some("Observation"));
+        assert!(saved.image_attachments.is_none());
     }
 
     #[test]
@@ -3453,11 +3604,22 @@ pub(super) mod tests {
                     image_attachments: None,
                 })
                 .into();
+            let mut followup = super::AIMessage::user("Continue from that result".into());
+            if manual {
+                let image = crate::agentic::image_analysis::attachments::test_image();
+                followup.content = Some(
+                    json!([
+                        {"type": "text", "text": "Inspect the result"},
+                        {"type": "image_url", "image_url": {"url": image.data_url.unwrap()}}
+                    ])
+                    .to_string(),
+                );
+            }
             let history = vec![
                 super::AIMessage::user("Save the file".into()),
                 previous,
                 tool,
-                super::AIMessage::user("Continue from that result".into()),
+                followup,
             ];
             let before = serde_json::to_value(&history).unwrap();
             let mut lifecycle = ModelRoundLifecycle::new();
@@ -3504,6 +3666,9 @@ pub(super) mod tests {
                 assert_eq!(primary.requests.lock().unwrap().len(), usize::from(!manual));
                 assert_eq!(backup.requests.lock().unwrap().len(), 1);
                 let body = backup.requests.lock().unwrap()[0].to_string();
+                if manual {
+                    assert!(body.contains("data:image/png;base64,"));
+                }
                 assert!(
                     body.contains("channel-fixture"),
                     "complete tool history must reach {format}: {body}"
@@ -3535,2607 +3700,6 @@ pub(super) mod tests {
                     .any(|value| value.contains("synthetic-primary-channel-key")));
             }
         }
-    }
-
-    #[cfg(feature = "subscription-auth")]
-    #[tokio::test]
-    async fn multi_channel_pool_exhausts_declared_accounts_then_independent_keys() {
-        use crate::infrastructure::ai::client_factory::{
-            AIClientFactory, SUBSCRIPTION_STORE_TEST_LOCK,
-        };
-        use crate::infrastructure::subscription_auth::{self, store, StoredCredential};
-        use crate::service::config::types::{
-            model_runtime_binding_fingerprint, AIModelConfig, AuthConfig, SubscriptionProvider,
-        };
-        use crate::service::config::{ConfigManagerSettings, ConfigService};
-        use crate::service::token_usage::{TimeRange, TokenUsageQuery, TokenUsageService};
-        use openbitfun_config_contracts::channel_routing::ModelChannelRouting;
-        use openbitfun_services_core::token_usage::types::ModelRequestOutcome;
-
-        let _guard = SUBSCRIPTION_STORE_TEST_LOCK.lock().await;
-        for stream_failure in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            subscription_auth::set_store_path_for_test(dir.path().join("subscription.json"));
-            let second_account = format!("codex-account-{}", uuid::Uuid::new_v4());
-            for (id, seat) in [("codex", "seat-one"), (second_account.as_str(), "seat-two")] {
-                store::upsert(
-                    id,
-                    StoredCredential::Oauth {
-                        access: format!("synthetic-{seat}"),
-                        refresh: "synthetic-refresh".into(),
-                        expires: chrono::Utc::now().timestamp_millis() + 3_600_000,
-                        account_id: Some(seat.into()),
-                        metadata: None,
-                    },
-                )
-                .await
-                .unwrap();
-            }
-            let quota_failure = if stream_failure {
-                (
-                    200,
-                    format!(
-                        "data: {}\n\n",
-                        json!({"type":"response.failed","response":{"id":"rejected","error":{"code":"insufficient_quota","message":"Quota exhausted"}}})
-                    ),
-                )
-            } else {
-                account_quota_error()
-            };
-            let codex = RetryTestServer::new(vec![quota_failure.clone(), quota_failure]);
-            let first_key = RetryTestServer::new(vec![account_quota_error()]);
-            let success = [
-                json!({"type":"message_start","message":{"id":"mixed-success","type":"message","role":"assistant","model":"reported-backup","usage":{"input_tokens":20,"output_tokens":0}}}),
-                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Recovered"}}),
-                json!({"type":"content_block_stop","index":0}),
-                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}),
-                json!({"type":"message_stop"}),
-            ];
-            let second_key = RetryTestServer::new(vec![(
-                200,
-                success
-                    .iter()
-                    .map(|event| {
-                        format!(
-                            "event: {}\ndata: {event}\n\n",
-                            event["type"].as_str().unwrap()
-                        )
-                    })
-                    .collect(),
-            )]);
-            let config = Arc::new(
-                ConfigService::with_settings(ConfigManagerSettings {
-                    path_manager: Some(Arc::new(
-                        crate::infrastructure::PathManager::with_user_root_for_tests(
-                            dir.path().join("host"),
-                        ),
-                    )),
-                    auto_save: true,
-                    backup_count: 0,
-                })
-                .await
-                .unwrap(),
-            );
-            let subscription = AIModelConfig {
-                id: "subscription-channel".into(),
-                name: "Subscription channel".into(),
-                provider: "responses".into(),
-                model_name: "subscription-model".into(),
-                enabled: true,
-                context_window: Some(32000),
-                auth: AuthConfig::SubscriptionPool {
-                    provider: SubscriptionProvider::Codex,
-                    accounts: vec!["codex".into(), second_account.clone()],
-                    revision: 1,
-                },
-                channel_routing: Some(ModelChannelRouting {
-                    version: 1,
-                    fallback_model_ids: vec!["key-one".into(), "key-two".into()],
-                    manual_channel: None,
-                }),
-                ..Default::default()
-            };
-            let key_model = |id: &str, server: &RetryTestServer| AIModelConfig {
-                id: id.into(),
-                name: id.into(),
-                provider: "anthropic".into(),
-                model_name: format!("{id}-model"),
-                enabled: true,
-                context_window: Some(32000),
-                base_url: server.url.clone(),
-                request_url: Some(server.url.clone()),
-                api_key: format!("synthetic-{id}"),
-                ..Default::default()
-            };
-            config
-                .set_config(
-                    "ai.models",
-                    vec![
-                        subscription,
-                        key_model("key-one", &first_key),
-                        key_model("key-two", &second_key),
-                    ],
-                )
-                .await
-                .unwrap();
-            let subscription = config
-                .get_effective_ai_config()
-                .await
-                .unwrap()
-                .models
-                .into_iter()
-                .find(|model| model.id == "subscription-channel")
-                .unwrap();
-            let factory = Arc::new(AIClientFactory::new_for_test(config));
-            for account in ["codex", second_account.as_str()] {
-                factory.set_account_test_endpoint(account, &codex.url);
-            }
-            let (prepared, channels) = factory
-                .prepare_native_routed_model_client(
-                    &subscription.id,
-                    &model_runtime_binding_fingerprint(&subscription),
-                    None,
-                    Some("mixed-lineage"),
-                    None,
-                )
-                .await
-                .unwrap();
-            let client = prepared.client.clone();
-            let ledger = Arc::new(
-                TokenUsageService::new_in_base_dir(dir.path().join("ledger"))
-                    .await
-                    .unwrap(),
-            );
-            let mut executor = test_round_executor();
-            executor.usage_service = Some(ledger.clone());
-            let mut context = test_round_context();
-            context.model_config_id = subscription.id.clone();
-            context.account_client_source = prepared.account_source.clone();
-            context.channel_client_source = channels;
-            context.prepared_model = Some(prepared);
-            context.model_request_context.prompt_cache_route_key = Some("mixed-lineage".into());
-            let previous =
-                super::AIMessage::assistant_with_tools(vec![openbitfun_core_types::ToolCall {
-                    id: "already-written".into(),
-                    name: "write_file".into(),
-                    arguments: json!({"path":"result.txt"}),
-                    raw_arguments: None,
-                }]);
-            let tool: super::AIMessage =
-                crate::agentic::core::Message::tool_result(crate::agentic::core::ToolResult {
-                    tool_id: "already-written".into(),
-                    tool_name: "write_file".into(),
-                    effective_tool_name: None,
-                    result: json!({"checksum":"mixed-saved-once"}),
-                    result_for_assistant: Some("Saved once: mixed-saved-once".into()),
-                    is_error: false,
-                    duration_ms: Some(1),
-                    image_attachments: None,
-                })
-                .into();
-            let history = vec![
-                super::AIMessage::user("Save the file".into()),
-                previous,
-                tool,
-                super::AIMessage::user("Continue".into()),
-            ];
-            let original = serde_json::to_value(&history).unwrap();
-            let result = tokio::time::timeout(
-                Duration::from_secs(12),
-                executor.execute_round(client, context, history.clone(), None, None),
-            )
-            .await
-            .expect("mixed pool should settle within one round budget")
-            .unwrap();
-            assert!(
-                matches!(result.assistant_message.content, crate::agentic::core::MessageContent::Text(ref text) | crate::agentic::core::MessageContent::Mixed { ref text, .. } if text == "Recovered")
-            );
-            assert_eq!(serde_json::to_value(&history).unwrap(), original);
-            assert_eq!(codex.requests.lock().unwrap().len(), 2);
-            assert_eq!(first_key.requests.lock().unwrap().len(), 1);
-            assert_eq!(second_key.requests.lock().unwrap().len(), 1);
-            for server in [&codex, &first_key, &second_key] {
-                for body in server.requests.lock().unwrap().iter() {
-                    assert!(
-                        body.to_string().contains("mixed-saved-once"),
-                        "complete existing tool result must survive every candidate: {body}"
-                    );
-                }
-            }
-            let headers = codex.headers.lock().unwrap();
-            for (index, seat) in ["seat-one", "seat-two"].iter().enumerate() {
-                assert_eq!(
-                    headers[index].get("authorization"),
-                    Some(&format!("Bearer synthetic-{seat}"))
-                );
-                assert_eq!(
-                    headers[index].get("chatgpt-account-id"),
-                    Some(&seat.to_string())
-                );
-            }
-            for (server, key) in [
-                (&first_key, "synthetic-key-one"),
-                (&second_key, "synthetic-key-two"),
-            ] {
-                let headers = server.headers.lock().unwrap();
-                assert_eq!(headers[0].get("x-api-key").map(String::as_str), Some(key));
-                assert!(!headers[0].contains_key("chatgpt-account-id"));
-            }
-            let mut records = ledger
-                .query_records(TokenUsageQuery {
-                    model_id: None,
-                    session_id: None,
-                    time_range: TimeRange::All,
-                    time_zone: None,
-                    limit: None,
-                    offset: None,
-                    include_subagent: true,
-                })
-                .await
-                .unwrap();
-            records.sort_by_key(|record| record.request_context().unwrap().attempt_index);
-            assert_eq!(records.len(), 4);
-            assert_eq!(
-                records[0].request_context().unwrap().channel.as_ref().unwrap().binding_fingerprint,
-                records[1].request_context().unwrap().channel.as_ref().unwrap().binding_fingerprint,
-                "Changing the account within a declared channel must not split its usage distribution"
-            );
-            for (index, record) in records.iter().enumerate() {
-                let request = record.request_context().unwrap();
-                assert_eq!(request.attempt_index as usize, index + 1);
-                assert_eq!(
-                    request.outcome,
-                    if index == 3 {
-                        ModelRequestOutcome::Completed
-                    } else {
-                        ModelRequestOutcome::Failed
-                    }
-                );
-                assert_eq!(
-                    record.model_config_id,
-                    [
-                        "subscription-channel",
-                        "subscription-channel",
-                        "key-one",
-                        "key-two"
-                    ][index]
-                );
-                assert_eq!(
-                    request.channel.as_ref().unwrap().model_config_id,
-                    record.model_config_id
-                );
-                if index < 2 {
-                    assert_eq!(
-                        request.account.as_ref().unwrap().account_id,
-                        ["codex", second_account.as_str()][index]
-                    );
-                } else {
-                    assert!(
-                        request.account.is_none(),
-                        "API keys do not acquire fictitious account identities"
-                    );
-                }
-            }
-            assert_eq!(
-                records
-                    .iter()
-                    .map(|record| u64::from(record.total_tokens))
-                    .sum::<u64>(),
-                25
-            );
-        }
-    }
-
-    /// Exercise the real factory, credentials and routing state with loopback
-    /// HTTP. Auth cases may arrange one concurrent credential replacement.
-    #[cfg(feature = "subscription-auth")]
-    #[derive(Debug)]
-    struct FactoryFixtureSource {
-        inner: Arc<dyn crate::infrastructure::ai::account_client_source::AccountClientSource>,
-        urls: HashMap<String, String>,
-        /// Simulate a concurrent refresh exactly before production recovery.
-        concurrent_refresh: Option<Arc<std::sync::atomic::AtomicUsize>>,
-    }
-
-    #[cfg(feature = "subscription-auth")]
-    impl FactoryFixtureSource {
-        fn redirect(
-            &self,
-            selected: Option<crate::infrastructure::ai::account_client_source::AccountClient>,
-        ) -> Option<crate::infrastructure::ai::account_client_source::AccountClient> {
-            selected.map(|mut selected| {
-                let url = &self.urls[&selected.origin.account_id];
-                assert!(url.starts_with("http://127.0.0.1:"));
-                let mut client = (*selected.client).clone();
-                client.config.base_url = url.clone();
-                client.config.request_url = url.clone();
-                selected.client = Arc::new(client);
-                selected
-            })
-        }
-    }
-
-    #[cfg(feature = "subscription-auth")]
-    impl crate::infrastructure::ai::account_client_source::AccountClientSource
-        for FactoryFixtureSource
-    {
-        fn take_routing_warnings(&self) -> Vec<String> {
-            self.inner.take_routing_warnings()
-        }
-        fn policy(&self) -> &openbitfun_agent_runtime::account_routing::AccountPolicy {
-            self.inner.policy()
-        }
-        fn policy_revision(&self) -> Option<u64> {
-            self.inner.policy_revision()
-        }
-        fn resolve<'a>(
-            &'a self,
-            excluded: &'a [String],
-            required: Option<&'a openbitfun_core_types::ModelAccountOrigin>,
-        ) -> crate::infrastructure::ai::account_client_source::AccountClientFuture<'a> {
-            self.resolve_for_request(excluded, required, None)
-        }
-        fn resolve_for_request<'a>(
-            &'a self,
-            excluded: &'a [String],
-            required: Option<&'a openbitfun_core_types::ModelAccountOrigin>,
-            lineage: Option<&'a str>,
-        ) -> crate::infrastructure::ai::account_client_source::AccountClientFuture<'a> {
-            Box::pin(async move {
-                self.inner
-                    .resolve_for_request(excluded, required, lineage)
-                    .await
-                    .map(|selected| self.redirect(selected))
-            })
-        }
-        fn revalidate_for_retry<'a>(
-            &'a self,
-            origin: &'a openbitfun_core_types::ModelAccountOrigin,
-        ) -> crate::infrastructure::ai::account_client_source::AccountClientFuture<'a> {
-            Box::pin(async move {
-                self.inner
-                    .revalidate_for_retry(origin)
-                    .await
-                    .map(|selected| self.redirect(selected))
-            })
-        }
-        fn recover_authentication<'a>(
-            &'a self,
-            origin: &'a openbitfun_core_types::ModelAccountOrigin,
-            rejected: &'a crate::infrastructure::ai::AIClient,
-        ) -> crate::infrastructure::ai::account_client_source::AccountClientFuture<'a> {
-            Box::pin(async move {
-                use crate::infrastructure::subscription_auth::{store, StoredCredential};
-                let calls = self.concurrent_refresh.as_ref().expect(
-                    "Auth fixtures must arrange isolated recovery before contacting a provider",
-                );
-                assert_eq!(
-                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
-                    0,
-                    "one account may recover authentication only once per round"
-                );
-                store::upsert(
-                    &origin.account_id,
-                    StoredCredential::Oauth {
-                        access: format!(
-                            "synthetic-rotated-{}",
-                            origin.upstream_account_id.as_deref().unwrap()
-                        ),
-                        refresh: "synthetic-refresh".into(),
-                        expires: chrono::Utc::now().timestamp_millis() + 3_600_000,
-                        account_id: origin.upstream_account_id.clone(),
-                        metadata: None,
-                    },
-                )
-                .await?;
-                // The real factory/adapter must reuse this same-seat token
-                // under its lease, without another OAuth network request.
-                self.inner
-                    .recover_authentication(origin, rejected)
-                    .await
-                    .map(|selected| self.redirect(selected))
-            })
-        }
-        fn completed<'a>(
-            &'a self,
-            origin: &'a openbitfun_core_types::ModelAccountOrigin,
-            revision: u64,
-            lineage: Option<&'a str>,
-        ) -> crate::infrastructure::ai::account_client_source::AccountRoutingEffect<'a> {
-            self.inner.completed(origin, revision, lineage)
-        }
-        fn failed<'a>(
-            &'a self,
-            origin: &'a openbitfun_core_types::ModelAccountOrigin,
-            revision: u64,
-            until: i64,
-        ) -> crate::infrastructure::ai::account_client_source::AccountRoutingEffect<'a> {
-            self.inner.failed(origin, revision, until)
-        }
-    }
-
-    #[cfg(feature = "subscription-auth")]
-    #[tokio::test]
-    async fn factory_backed_round_preserves_retry_budget_history_and_actual_account_ledger() {
-        use crate::infrastructure::ai::client_factory::{
-            AIClientFactory, SUBSCRIPTION_STORE_TEST_LOCK,
-        };
-        use crate::infrastructure::subscription_auth::{self, store, StoredCredential};
-        use crate::service::config::types::{
-            model_runtime_binding_fingerprint, AIModelConfig, AuthConfig, SubscriptionProvider,
-        };
-        use crate::service::config::{ConfigManagerSettings, ConfigService};
-        use crate::service::token_usage::{TimeRange, TokenUsageQuery, TokenUsageService};
-        let _guard = SUBSCRIPTION_STORE_TEST_LOCK.lock().await;
-        let response = || {
-            let events = [
-                json!({"type":"response.output_text.delta", "delta":"Continued safely"}),
-                json!({"type":"response.completed", "response":{"id":"fixture-factory", "model":"factory-served-snapshot", "output":[],
-                    "usage":{"input_tokens":20,"output_tokens":5,"total_tokens":25}}}),
-            ];
-            (
-                200,
-                events
-                    .iter()
-                    .map(|event| format!("data: {event}\n\n"))
-                    .collect::<String>(),
-            )
-        };
-        for (fixed, unavailable_backup, stream_quota, opaque, corrupt_preferences) in [
-            (true, false, false, false, false),
-            (false, false, false, false, false),
-            (false, true, false, false, false),
-            (false, false, true, false, false),
-            (false, false, false, true, false),
-            (false, false, true, true, false),
-            (false, false, false, false, true),
-        ] {
-            let retry_same = fixed || unavailable_backup;
-            let dir = tempfile::tempdir().unwrap();
-            subscription_auth::set_store_path_for_test(dir.path().join("subscription.json"));
-            let backup_id = format!("codex-account-{}", uuid::Uuid::new_v4());
-            for (id, seat) in [
-                ("codex", "primary-seat"),
-                (backup_id.as_str(), "backup-seat"),
-            ] {
-                store::upsert(
-                    id,
-                    StoredCredential::Oauth {
-                        access: format!("synthetic-{seat}"),
-                        refresh: "synthetic-refresh".into(),
-                        expires: chrono::Utc::now().timestamp_millis() + 3_600_000,
-                        account_id: Some(seat.into()),
-                        metadata: None,
-                    },
-                )
-                .await
-                .unwrap();
-            }
-            if unavailable_backup {
-                subscription_auth::set_account_instance_enabled(
-                    subscription_auth::SubscriptionProvider::Codex,
-                    &backup_id,
-                    false,
-                )
-                .await
-                .unwrap();
-            }
-            let config = Arc::new(
-                ConfigService::with_settings(ConfigManagerSettings {
-                    path_manager: Some(Arc::new(
-                        crate::infrastructure::PathManager::with_user_root_for_tests(
-                            dir.path().join("executing-host"),
-                        ),
-                    )),
-                    auto_save: true,
-                    backup_count: 0,
-                })
-                .await
-                .unwrap(),
-            );
-            let model = AIModelConfig {
-                id: "factory-round".into(),
-                name: "Factory round fixture".into(),
-                model_name: "fixture-model".into(),
-                provider: "responses".into(),
-                enabled: true,
-                base_url: "https://saved-route.invalid".into(),
-                auth: if fixed {
-                    AuthConfig::Subscription {
-                        provider: SubscriptionProvider::Codex,
-                        plan: None,
-                        account_id: Some("codex".into()),
-                    }
-                } else {
-                    AuthConfig::SubscriptionPool {
-                        provider: SubscriptionProvider::Codex,
-                        accounts: vec!["codex".into(), backup_id.clone()],
-                        revision: 1,
-                    }
-                },
-                ..Default::default()
-            };
-            config
-                .install_runtime_ai_model(model.clone())
-                .await
-                .unwrap();
-            let factory = Arc::new(AIClientFactory::new_for_test(config.clone()));
-            let fingerprint = model_runtime_binding_fingerprint(&model);
-            let (prepared, route) = factory
-                .prepare_native_model_client(
-                    &model.id,
-                    &fingerprint,
-                    None,
-                    Some("history-lineage"),
-                    None,
-                )
-                .await
-                .unwrap();
-            let primary = RetryTestServer::new(if retry_same {
-                vec![
-                    (
-                        503,
-                        json!({"error":{"message":"Temporary provider outage"}}).to_string(),
-                    ),
-                    response(),
-                ]
-            } else if stream_quota {
-                let events = [
-                    json!({"type":"response.created", "response":{"id":"failed-fixture","model":"primary-reported-snapshot"}}),
-                    json!({"type":"response.failed", "response":{"id":"failed-fixture", "model":"primary-reported-snapshot", "error":{"code":"insufficient_quota","message":"Quota exhausted"}}}),
-                ];
-                vec![(
-                    200,
-                    events
-                        .iter()
-                        .map(|event| format!("data: {event}\n\n"))
-                        .collect(),
-                )]
-            } else {
-                vec![account_quota_error()]
-            });
-            let backup = RetryTestServer::new(vec![response()]);
-            let route = route.unwrap();
-            let mut preserved_preferences = Vec::new();
-            if corrupt_preferences {
-                let selected = route
-                    .resolve_for_request(&[], None, Some("history-lineage"))
-                    .await
-                    .unwrap()
-                    .unwrap();
-                route
-                    .completed(
-                        &selected.origin,
-                        selected.credential_revision,
-                        Some("history-lineage"),
-                    )
-                    .await
-                    .unwrap();
-                route
-                    .failed(&selected.origin, selected.credential_revision, 0)
-                    .await
-                    .unwrap();
-                let routing_dir = config.user_data_dir().await.join("subscription-routing");
-                for kind in ["affinity", "cooldown"] {
-                    let mut entries = tokio::fs::read_dir(routing_dir.join(kind)).await.unwrap();
-                    let mut found = false;
-                    while let Some(entry) = entries.next_entry().await.unwrap() {
-                        if entry
-                            .path()
-                            .extension()
-                            .is_some_and(|extension| extension == "json")
-                        {
-                            let raw = b"{unreadable-preference-record".to_vec();
-                            tokio::fs::write(entry.path(), &raw).await.unwrap();
-                            preserved_preferences.push((entry.path(), raw));
-                            found = true;
-                        }
-                    }
-                    assert!(
-                        found,
-                        "the fixture must corrupt an actual routing preference record"
-                    );
-                }
-            }
-            let source = Arc::new(FactoryFixtureSource {
-                inner: route,
-                concurrent_refresh: None,
-                urls: HashMap::from([
-                    ("codex".into(), primary.url.clone()),
-                    (backup_id.clone(), backup.url.clone()),
-                ]),
-            });
-            let ledger = Arc::new(
-                TokenUsageService::new_in_base_dir(dir.path().join("ledger"))
-                    .await
-                    .unwrap(),
-            );
-            let mut executor = test_round_executor();
-            executor.usage_service = Some(ledger.clone());
-            let mut context = test_round_context();
-            context.model_config_id = model.id.clone();
-            context.effective_model_name = model.model_name.clone();
-            context.model_request_context.prompt_cache_route_key = Some("history-lineage".into());
-            context.account_client_source = Some(source.clone());
-            let mut tool = super::AIMessage::user("File saved once; checksum=fixture".into());
-            tool.role = "tool".into();
-            tool.tool_call_id = Some("completed-tool".into());
-            let mut previous =
-                super::AIMessage::assistant_with_tools(vec![openbitfun_core_types::ToolCall {
-                    id: "completed-tool".into(),
-                    name: "write_file".into(),
-                    arguments: json!({"path":"result.txt"}),
-                    raw_arguments: None,
-                }]);
-            if opaque {
-                previous.model_response_replay = Some(openbitfun_core_types::ModelResponseReplay {
-                    protocol: "openai_responses".into(),
-                    channel_origin: None,
-                    channel_fingerprint: None,
-                    account_origin: Some(openbitfun_core_types::ModelAccountOrigin {
-                        provider: "codex".into(),
-                        account_id: "codex".into(),
-                        upstream_account_id: Some("primary-seat".into()),
-                    }),
-                    items: vec![
-                        openbitfun_core_types::ModelResponseReplayItem::OpaqueReasoning {
-                            item_id: Some("historical-reasoning".into()),
-                            summary: vec![],
-                            content: None,
-                            opaque_state: "synthetic-encrypted-state".into(),
-                        },
-                        openbitfun_core_types::ModelResponseReplayItem::FunctionCall {
-                            call_id: "completed-tool".into(),
-                        },
-                    ],
-                });
-            }
-            let history = vec![
-                super::AIMessage::user("Save the file".into()),
-                previous,
-                tool,
-                super::AIMessage::assistant("Saved".into()),
-                super::AIMessage::user("Continue".into()),
-            ];
-            // Resume from persisted history, including the original opaque
-            // state and completed tool exchange, rather than rebuilding it.
-            let encoded = serde_json::to_value(&history).unwrap();
-            let history = serde_json::from_value(encoded.clone()).unwrap();
-            assert_eq!(serde_json::to_value(&history).unwrap(), encoded);
-            let result = tokio::time::timeout(
-                Duration::from_secs(15),
-                executor.execute_round(prepared, context, history, None, None),
-            )
-            .await
-            .unwrap();
-            let records = ledger
-                .query_records(TokenUsageQuery {
-                    model_id: None,
-                    session_id: None,
-                    time_range: TimeRange::All,
-                    time_zone: None,
-                    limit: None,
-                    offset: None,
-                    include_subagent: true,
-                })
-                .await
-                .unwrap();
-            if opaque {
-                // The signing account receives its own encrypted state; the
-                // pool backup receives the same visible history without it.
-                let sent = primary.requests.lock().unwrap();
-                assert_eq!(sent.len(), 1);
-                let input = sent[0]["input"].as_array().unwrap();
-                assert!(input
-                    .iter()
-                    .any(|item| item["encrypted_content"] == "synthetic-encrypted-state"));
-                let backup_sent = backup.requests.lock().unwrap();
-                assert_eq!(backup_sent.len(), 1);
-                let backup_input = backup_sent[0]["input"].as_array().unwrap();
-                assert!(!backup_input
-                    .iter()
-                    .any(|item| item.get("encrypted_content").is_some()));
-                for kind in ["function_call", "function_call_output"] {
-                    assert_eq!(
-                        backup_input
-                            .iter()
-                            .filter(|item| item["type"] == kind)
-                            .count(),
-                        1
-                    );
-                }
-            }
-            let result = result.unwrap();
-            assert!(result.had_assistant_text);
-            assert!(result.tool_result_messages.is_empty());
-            assert_eq!(records.len(), 2);
-            let completed = records.iter().find(|record| record.request_context().unwrap().outcome == openbitfun_services_core::token_usage::types::ModelRequestOutcome::Completed).unwrap();
-            assert_eq!(
-                completed
-                    .request_context()
-                    .unwrap()
-                    .response_model
-                    .as_deref(),
-                Some("factory-served-snapshot")
-            );
-            assert_eq!(
-                completed.request_context().unwrap().requested_model,
-                "fixture-model"
-            );
-            let failed = records
-                .iter()
-                .find(|record| {
-                    record.request_context().unwrap().outcome
-                        == openbitfun_services_core::token_usage::types::ModelRequestOutcome::Failed
-                })
-                .unwrap();
-            assert_eq!(
-                failed.request_context().unwrap().response_model.as_deref(),
-                stream_quota.then_some("primary-reported-snapshot")
-            );
-            if corrupt_preferences {
-                assert_eq!(
-                    failed.request_context().unwrap().routing_warnings,
-                    ["affinity_unavailable", "cooldown_unavailable"]
-                );
-                assert_eq!(
-                    completed.request_context().unwrap().routing_warnings,
-                    ["affinity_unavailable"]
-                );
-                for (path, raw) in &preserved_preferences {
-                    assert_eq!(tokio::fs::read(path).await.unwrap(), *raw);
-                }
-                let restored_ledger = TokenUsageService::new_in_base_dir(dir.path().join("ledger"))
-                    .await
-                    .unwrap();
-                let restored = restored_ledger
-                    .query_records(TokenUsageQuery {
-                        model_id: None,
-                        session_id: None,
-                        time_range: TimeRange::All,
-                        time_zone: None,
-                        limit: None,
-                        offset: None,
-                        include_subagent: true,
-                    })
-                    .await
-                    .unwrap();
-                assert_eq!(restored.len(), 2);
-                assert!(restored.iter().all(|record| !record
-                    .request_context()
-                    .unwrap()
-                    .routing_warnings
-                    .is_empty()));
-            } else {
-                assert!(records.iter().all(|record| record
-                    .request_context()
-                    .unwrap()
-                    .routing_warnings
-                    .is_empty()));
-            }
-            let actual = completed.request_context().unwrap().account.unwrap();
-            assert_eq!(
-                actual.account_id,
-                if retry_same {
-                    "codex"
-                } else {
-                    backup_id.as_str()
-                }
-            );
-            assert_eq!(completed.total_tokens, 25);
-            assert_eq!(
-                records
-                    .iter()
-                    .filter(|record| !record.usage_is_known())
-                    .count(),
-                1
-            );
-            assert_eq!(
-                records[0].request_context().unwrap().round_id,
-                records[1].request_context().unwrap().round_id
-            );
-            assert_eq!(
-                records
-                    .iter()
-                    .map(|record| record.request_context().unwrap().attempt_index)
-                    .max(),
-                Some(2)
-            );
-            let primary_sent = primary.requests.lock().unwrap();
-            let next_sent = if retry_same {
-                primary_sent[1].clone()
-            } else {
-                backup.requests.lock().unwrap()[0].clone()
-            };
-            assert_eq!(primary_sent.len(), if retry_same { 2 } else { 1 });
-            let visible = |input: &serde_json::Value| {
-                input
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|item| retry_same || item["type"] != "reasoning")
-                    .cloned()
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(
-                visible(&primary_sent[0]["input"]),
-                visible(&next_sent["input"]),
-                "the real factory retry/failover must retain completed tool history"
-            );
-            assert_eq!(
-                backup.requests.lock().unwrap().len(),
-                usize::from(!retry_same)
-            );
-            let first_headers = primary.headers.lock().unwrap();
-            assert_eq!(
-                first_headers[0]["authorization"],
-                "Bearer synthetic-primary-seat"
-            );
-            assert_eq!(first_headers[0]["chatgpt-account-id"], "primary-seat");
-            let last_headers = if retry_same {
-                first_headers[1].clone()
-            } else {
-                backup.headers.lock().unwrap()[0].clone()
-            };
-            assert_eq!(
-                last_headers["authorization"],
-                if retry_same {
-                    "Bearer synthetic-primary-seat"
-                } else {
-                    "Bearer synthetic-backup-seat"
-                }
-            );
-            assert_eq!(
-                last_headers["chatgpt-account-id"],
-                actual.upstream_account_id.as_ref().unwrap().as_str()
-            );
-            assert!(!dir.path().join("subscription.capacity").exists());
-            if !retry_same {
-                let restarted = Arc::new(AIClientFactory::new_for_test(config));
-                let (client, restored_route) = restarted
-                    .prepare_native_model_client(
-                        &model.id,
-                        &fingerprint,
-                        None,
-                        Some("history-lineage"),
-                        None,
-                    )
-                    .await
-                    .unwrap();
-                if corrupt_preferences {
-                    let origin = client.subscription_account_origin("codex").unwrap();
-                    assert_eq!(
-                        origin.account_id, "codex",
-                        "unreadable preferences must return to the declared order after restart"
-                    );
-                    assert_eq!(origin.upstream_account_id.as_deref(), Some("primary-seat"));
-                    let warnings = restored_route.unwrap().take_routing_warnings();
-                    assert!(warnings.contains(&"affinity_unavailable".into()));
-                    assert!(warnings.contains(&"cooldown_unavailable".into()));
-                } else {
-                    assert_eq!(
-                        client.subscription_account_origin(&backup_id).unwrap(),
-                        actual
-                    );
-                }
-            }
-        }
-    }
-
-    #[cfg(feature = "subscription-auth")]
-    #[tokio::test]
-    async fn factory_backed_auth_recovery_reuses_rotated_credentials_before_switching() {
-        use crate::infrastructure::ai::client_factory::{
-            AIClientFactory, SUBSCRIPTION_STORE_TEST_LOCK,
-        };
-        use crate::infrastructure::subscription_auth::{self, store, StoredCredential};
-        use crate::service::config::types::{
-            model_runtime_binding_fingerprint, AIModelConfig, AuthConfig, SubscriptionProvider,
-        };
-        use crate::service::config::{ConfigManagerSettings, ConfigService};
-        use crate::service::token_usage::{TimeRange, TokenUsageQuery, TokenUsageService};
-        use openbitfun_services_core::token_usage::types::ModelRequestOutcome;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let _guard = SUBSCRIPTION_STORE_TEST_LOCK.lock().await;
-        for (in_stream, reject_rotated, fixed, partial) in [
-            (false, false, false, false),
-            (true, false, false, false),
-            (false, true, false, false),
-            (true, true, false, false),
-            (false, true, true, false),
-            (true, false, false, true),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            subscription_auth::set_store_path_for_test(dir.path().join("subscription.json"));
-            let backup_id = format!("codex-account-{}", uuid::Uuid::new_v4());
-            for (id, seat) in [
-                ("codex", "primary-seat"),
-                (backup_id.as_str(), "backup-seat"),
-            ] {
-                store::upsert(
-                    id,
-                    StoredCredential::Oauth {
-                        access: format!("synthetic-{seat}"),
-                        refresh: "synthetic-refresh".into(),
-                        expires: chrono::Utc::now().timestamp_millis() + 3_600_000,
-                        account_id: Some(seat.into()),
-                        metadata: None,
-                    },
-                )
-                .await
-                .unwrap();
-            }
-            let config = Arc::new(
-                ConfigService::with_settings(ConfigManagerSettings {
-                    path_manager: Some(Arc::new(
-                        crate::infrastructure::PathManager::with_user_root_for_tests(
-                            dir.path().join("host"),
-                        ),
-                    )),
-                    auto_save: true,
-                    backup_count: 0,
-                })
-                .await
-                .unwrap(),
-            );
-            let model = AIModelConfig {
-                id: "auth-recovery-model".into(),
-                model_name: "fixture-model".into(),
-                provider: "responses".into(),
-                enabled: true,
-                base_url: "https://saved-route.invalid".into(),
-                auth: if fixed {
-                    AuthConfig::Subscription {
-                        provider: SubscriptionProvider::Codex,
-                        plan: None,
-                        account_id: Some("codex".into()),
-                    }
-                } else {
-                    AuthConfig::SubscriptionPool {
-                        provider: SubscriptionProvider::Codex,
-                        accounts: vec!["codex".into(), backup_id.clone()],
-                        revision: 1,
-                    }
-                },
-                ..Default::default()
-            };
-            config
-                .install_runtime_ai_model(model.clone())
-                .await
-                .unwrap();
-            let factory = Arc::new(AIClientFactory::new_for_test(config));
-            let (client, route) = factory
-                .prepare_native_model_client(
-                    &model.id,
-                    &model_runtime_binding_fingerprint(&model),
-                    None,
-                    Some("auth-lineage"),
-                    None,
-                )
-                .await
-                .unwrap();
-            let success = || {
-                (
-                    200,
-                    format!(
-                        "data: {}\n\ndata: {}\n\n",
-                        json!({"type":"response.output_text.delta","delta":"Recovered after refresh"}),
-                        json!({"type":"response.completed","response":{"id":"auth-response","model":"auth-served-snapshot","output":[],"usage":{"input_tokens":20,"output_tokens":5,"total_tokens":25}}}),
-                    ),
-                )
-            };
-            let primary = RetryTestServer::new(if partial {
-                vec![(
-                    200,
-                    format!(
-                        "data: {}\n\n{}",
-                        json!({"type":"response.output_text.delta","delta":"Partial answer"}),
-                        account_auth_error(true).1
-                    ),
-                )]
-            } else {
-                vec![
-                    account_auth_error(in_stream),
-                    if reject_rotated {
-                        account_auth_error(in_stream)
-                    } else {
-                        success()
-                    },
-                ]
-            });
-            let backup = RetryTestServer::new(vec![success()]);
-            let recoveries = Arc::new(AtomicUsize::new(0));
-            let source = Arc::new(FactoryFixtureSource {
-                inner: route.unwrap(),
-                concurrent_refresh: Some(recoveries.clone()),
-                urls: HashMap::from([
-                    ("codex".into(), primary.url.clone()),
-                    (backup_id.clone(), backup.url.clone()),
-                ]),
-            });
-            let ledger = Arc::new(
-                TokenUsageService::new_in_base_dir(dir.path().join("ledger"))
-                    .await
-                    .unwrap(),
-            );
-            let mut executor = test_round_executor();
-            executor.usage_service = Some(ledger.clone());
-            let mut context = test_round_context();
-            context.model_config_id = model.id.clone();
-            context.effective_model_name = model.model_name.clone();
-            context.model_request_context.prompt_cache_route_key = Some("auth-lineage".into());
-            context.account_client_source = Some(source);
-            let mut lifecycle = ModelRoundLifecycle::new();
-            let result = tokio::time::timeout(
-                Duration::from_secs(10),
-                executor.execute_round_with_lifecycle(
-                    client,
-                    context,
-                    vec![super::AIMessage::user(
-                        "Keep the same account when its credential recovers".into(),
-                    )],
-                    None,
-                    None,
-                    &mut lifecycle,
-                    None,
-                None, ),
-            )
-            .await
-            .unwrap_or_else(|_| panic!("Auth recovery did not settle: stream={in_stream}, reject_rotated={reject_rotated}, fixed={fixed}, partial={partial}, recoveries={}, primary_requests={}, backup_requests={}",
-                recoveries.load(Ordering::SeqCst), primary.requests.lock().unwrap().len(), backup.requests.lock().unwrap().len()));
-            let switched = reject_rotated && !fixed;
-            let completed = !partial && !(reject_rotated && fixed);
-            if partial || (reject_rotated && fixed) {
-                assert_eq!(
-                    result.unwrap_err().error_detail().category,
-                    ErrorCategory::Auth
-                );
-            } else if !partial {
-                let response: super::AIMessage = result.unwrap().assistant_message.into();
-                assert_eq!(response.content.as_deref(), Some("Recovered after refresh"));
-            }
-            assert_eq!(recoveries.load(Ordering::SeqCst), usize::from(!partial));
-            let primary_requests = primary.requests.lock().unwrap();
-            let backup_requests = backup.requests.lock().unwrap();
-            assert_eq!(primary_requests.len(), if partial { 1 } else { 2 });
-            assert_eq!(backup_requests.len(), usize::from(switched));
-            assert_eq!(
-                lifecycle.attempts_started() as usize,
-                primary_requests.len() + backup_requests.len()
-            );
-            if !partial {
-                assert_eq!(primary_requests[0]["input"], primary_requests[1]["input"]);
-                let headers = primary.headers.lock().unwrap();
-                assert_eq!(headers[0]["authorization"], "Bearer synthetic-primary-seat");
-                assert_eq!(
-                    headers[1]["authorization"],
-                    "Bearer synthetic-rotated-primary-seat"
-                );
-                assert!(headers
-                    .iter()
-                    .all(|headers| headers["chatgpt-account-id"] == "primary-seat"));
-            }
-            if switched {
-                assert_eq!(primary_requests[0]["input"], backup_requests[0]["input"]);
-                assert_eq!(
-                    backup.headers.lock().unwrap()[0]["authorization"],
-                    "Bearer synthetic-backup-seat"
-                );
-            }
-            let mut records = ledger
-                .query_records(TokenUsageQuery {
-                    model_id: None,
-                    session_id: None,
-                    time_range: TimeRange::All,
-                    time_zone: None,
-                    limit: None,
-                    offset: None,
-                    include_subagent: true,
-                })
-                .await
-                .unwrap();
-            records.sort_by_key(|record| record.request_context().unwrap().attempt_index);
-            assert_eq!(records.len(), lifecycle.attempts_started() as usize);
-            for (index, record) in records.iter().enumerate() {
-                let attempt = record.request_context().unwrap();
-                assert_eq!(attempt.round_id, lifecycle.round_id);
-                assert_eq!(attempt.attempt_index as usize, index + 1);
-                assert_eq!(
-                    attempt.retry_reason,
-                    (index > 0).then_some(ErrorCategory::Auth)
-                );
-                let backup_attempt = switched && index == 2;
-                assert_eq!(
-                    attempt.account.unwrap().account_id,
-                    if backup_attempt {
-                        backup_id.as_str()
-                    } else {
-                        "codex"
-                    }
-                );
-                let success = completed && index == records.len() - 1;
-                assert_eq!(
-                    attempt.outcome,
-                    if success {
-                        ModelRequestOutcome::Completed
-                    } else {
-                        ModelRequestOutcome::Failed
-                    }
-                );
-                assert_eq!(record.usage_is_known(), success);
-            }
-            assert_eq!(
-                records
-                    .iter()
-                    .filter(|record| record.usage_is_known())
-                    .map(|record| record.total_tokens)
-                    .sum::<u32>(),
-                if completed { 25 } else { 0 }
-            );
-        }
-    }
-
-    #[cfg(feature = "subscription-auth")]
-    #[tokio::test]
-    async fn factory_backed_state_survives_three_independent_host_processes() {
-        for opaque in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            // Use an actual provider hint so fresh processes do not race the
-            // ordinary one-second fallback cooldown near a wall-clock boundary.
-            let primary = RetryTestServer::with_retry_after(vec![account_quota_error()], 60);
-            let replies = (0..3).map(|index| {
-                let mut output = Vec::new();
-                if opaque {
-                    output.push(json!({"type":"reasoning","id":format!("reasoning-{index}"),
-                        "summary":[],"encrypted_content":format!("synthetic-state-{index}")}));
-                }
-                // Completed output must describe the complete layout, including
-                // the assistant text already delivered by the delta event.
-                output.push(json!({"type":"message","id":format!("message-{index}"),"role":"assistant",
-                    "content":[{"type":"output_text","text":"Persisted backup answer"}]}));
-                (200, format!(
-                    "data: {}\n\ndata: {}\n\n",
-                    json!({"type":"response.output_text.delta","delta":"Persisted backup answer"}),
-                    json!({"type":"response.completed","response":{"id":format!("restart-response-{index}"),"model":"restart-served-snapshot","output":output,"usage":{"input_tokens":20,"output_tokens":5,"total_tokens":25}}}),
-                ))
-            }).collect();
-            let backup = RetryTestServer::new(replies);
-            let manifest = dir.path().join("restart-fixture.json");
-            std::fs::write(
-                &manifest,
-                serde_json::to_vec(&json!({
-                    "backupId":format!("codex-account-{}", uuid::Uuid::new_v4()),
-                    "primaryUrl":primary.url,"backupUrl":backup.url,"opaque":opaque,
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-            let mut reports = Vec::new();
-            for phase in ["seed", "resume", "replay"] {
-                let mut command = openbitfun_services_core::process_manager::create_tokio_command(
-                    std::env::current_exe().unwrap(),
-                );
-                command
-                    .args([
-                        "--ignored",
-                        "--exact",
-                        "agentic::execution::round_executor::tests::factory_restart_child",
-                        "--nocapture",
-                        "--test-threads=1",
-                    ])
-                    .env("OPENBITFUN_ACCOUNT_RESTART_FIXTURE", &manifest)
-                    .env("OPENBITFUN_ACCOUNT_RESTART_PHASE", phase)
-                    .env("OPENBITFUN_E2E_STORAGE_GUARD", "1")
-                    .env("OPENBITFUN_E2E_USER_ROOT", dir.path().join("host"))
-                    .env("OPENBITFUN_E2E_HOME", dir.path().join("home"))
-                    .env_remove("OPENBITFUN_USER_ROOT")
-                    .env_remove("OPENBITFUN_HOME")
-                    .kill_on_drop(true);
-                let output = tokio::time::timeout(Duration::from_secs(20), command.output())
-                    .await
-                    .expect("restart fixture child must terminate")
-                    .unwrap();
-                assert!(
-                    output.status.success(),
-                    "{phase} child failed:\n{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                reports.push(
-                    serde_json::from_slice::<serde_json::Value>(
-                        &std::fs::read(dir.path().join(format!("report-{phase}.json"))).unwrap(),
-                    )
-                    .unwrap(),
-                );
-            }
-            let pids: std::collections::HashSet<_> = reports
-                .iter()
-                .map(|report| report["pid"].as_u64().unwrap())
-                .collect();
-            assert_eq!(
-                pids.len(),
-                3,
-                "each phase must have its own process globals and caches"
-            );
-            assert!(!pids.contains(&u64::from(std::process::id())));
-            for report in &reports[1..] {
-                assert_eq!(report["fingerprint"], reports[0]["fingerprint"]);
-                assert_eq!(
-                    report["credentialRevisions"],
-                    reports[0]["credentialRevisions"]
-                );
-            }
-            assert_eq!(reports[0]["records"], 2);
-            assert_eq!(reports[1]["records"], 4);
-            assert_eq!(reports[2]["records"], 4);
-            assert_eq!(reports[2]["knownTokens"], 75);
-            assert_eq!(reports[2]["unknownAttempts"], 1);
-            assert_eq!(reports[1]["attemptIds"], reports[2]["attemptIds"]);
-            assert_eq!(reports[0]["sessionModelId"], "restart-model");
-            assert_eq!(reports[1]["sessionModelId"], reports[0]["sessionModelId"]);
-            assert_eq!(reports[2]["sessionModelId"], reports[0]["sessionModelId"]);
-            assert_eq!(reports[1]["workspaceId"], reports[0]["workspaceId"]);
-            assert_eq!(reports[2]["workspaceId"], reports[0]["workspaceId"]);
-            let initial_ids = reports[0]["nativeMessageIds"].as_array().unwrap();
-            let resumed_ids = reports[1]["nativeMessageIds"].as_array().unwrap();
-            assert_eq!(&resumed_ids[..initial_ids.len()], initial_ids);
-            assert_eq!(
-                reports[2]["nativeMessageIds"],
-                reports[1]["nativeMessageIds"]
-            );
-            assert_eq!(reports[2]["nativeTurnIds"], reports[1]["nativeTurnIds"]);
-            let a = primary.requests.lock().unwrap();
-            let b = backup.requests.lock().unwrap();
-            assert_eq!(
-                a.len(),
-                1,
-                "A's cooldown must survive the first process exit"
-            );
-            assert_eq!(b.len(), 3);
-            assert_eq!(a[0]["input"], b[0]["input"]);
-            assert!(b[1]["input"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|item| item["role"] == "assistant"));
-            assert!(
-                b[2]["input"].as_array().unwrap().len() > b[1]["input"].as_array().unwrap().len()
-            );
-            assert_eq!(
-                b[1]["input"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|item| item["encrypted_content"] == "synthetic-state-0"),
-                opaque
-            );
-            assert_eq!(
-                b[2]["input"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|item| item["encrypted_content"] == "synthetic-state-1"),
-                opaque
-            );
-            assert!(backup
-                .headers
-                .lock()
-                .unwrap()
-                .iter()
-                .all(
-                    |headers| headers["authorization"] == "Bearer synthetic-restart-backup-seat"
-                        && headers["chatgpt-account-id"] == "restart-backup-seat"
-                ));
-        }
-    }
-
-    /// Invoked by the parent acceptance test, never by an ordinary test run.
-    #[cfg(feature = "subscription-auth")]
-    #[tokio::test]
-    #[ignore = "isolated subprocess fixture; run factory_backed_state_survives_three_independent_host_processes"]
-    async fn factory_restart_child() {
-        use crate::agentic::core::{SessionConfig, SessionState, TurnStats};
-        use crate::agentic::persistence::PersistenceManager;
-        use crate::agentic::session::{SessionContextStore, SessionManager, SessionManagerConfig};
-        use crate::agentic::tools::pipeline::{ToolPipeline, ToolStateManager};
-        use crate::agentic::tools::registry::ToolRegistry;
-        use crate::infrastructure::ai::client_factory::AIClientFactory;
-        use crate::infrastructure::subscription_auth::{self, store, StoredCredential};
-        use crate::service::config::types::{
-            model_runtime_binding_fingerprint, AIModelConfig, AuthConfig, SubscriptionProvider,
-        };
-        use crate::service::config::{ConfigManagerSettings, ConfigService};
-        use crate::service::token_usage::{TimeRange, TokenUsageQuery, TokenUsageService};
-        use openbitfun_services_core::token_usage::types::ModelRequestOutcome;
-        let manifest_path = std::path::PathBuf::from(
-            std::env::var_os("OPENBITFUN_ACCOUNT_RESTART_FIXTURE")
-                .expect("only the restart parent may invoke this fixture"),
-        );
-        let root = manifest_path.parent().unwrap();
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-        let phase = std::env::var("OPENBITFUN_ACCOUNT_RESTART_PHASE").unwrap();
-        assert!(matches!(phase.as_str(), "seed" | "resume" | "replay"));
-        let backup_id = manifest["backupId"].as_str().unwrap();
-        let opaque = manifest["opaque"].as_bool().unwrap();
-        store::set_store_path_and_file_vault_for_test(root.join("subscription.json"));
-        if phase == "seed" {
-            for (id, seat) in [
-                ("codex", "restart-primary-seat"),
-                (backup_id, "restart-backup-seat"),
-            ] {
-                store::upsert(
-                    id,
-                    StoredCredential::Oauth {
-                        access: format!("synthetic-{seat}"),
-                        refresh: "synthetic-refresh".into(),
-                        expires: chrono::Utc::now().timestamp_millis() + 3_600_000,
-                        account_id: Some(seat.into()),
-                        metadata: None,
-                    },
-                )
-                .await
-                .unwrap();
-            }
-        }
-        let accounts = subscription_auth::list_account_instances().await.unwrap();
-        for (id, seat) in [
-            ("codex", "restart-primary-seat"),
-            (backup_id, "restart-backup-seat"),
-        ] {
-            let account = accounts
-                .iter()
-                .find(|account| account.account_id == id)
-                .unwrap();
-            assert!(account.account.connected && account.enabled);
-            assert_eq!(account.upstream_account_id.as_deref(), Some(seat));
-        }
-        let revisions = [
-            subscription_auth::account_credential_revision(
-                subscription_auth::SubscriptionProvider::Codex,
-                "codex",
-            )
-            .await
-            .unwrap(),
-            subscription_auth::account_credential_revision(
-                subscription_auth::SubscriptionProvider::Codex,
-                backup_id,
-            )
-            .await
-            .unwrap(),
-        ];
-        let path_manager = Arc::new(
-            crate::infrastructure::PathManager::with_user_root_for_tests(root.join("host")),
-        );
-        let config = Arc::new(
-            ConfigService::with_settings(ConfigManagerSettings {
-                path_manager: Some(path_manager.clone()),
-                auto_save: true,
-                backup_count: 0,
-            })
-            .await
-            .unwrap(),
-        );
-        if phase == "seed" {
-            config
-                .set_config(
-                    "ai.models",
-                    vec![AIModelConfig {
-                        id: "restart-model".into(),
-                        name: "Restart mock".into(),
-                        model_name: "restart-wire-model".into(),
-                        provider: "responses".into(),
-                        enabled: true,
-                        base_url: "https://saved-route.invalid".into(),
-                        auth: AuthConfig::SubscriptionPool {
-                            provider: SubscriptionProvider::Codex,
-                            accounts: vec!["codex".into(), backup_id.into()],
-                            revision: 3,
-                        },
-                        ..Default::default()
-                    }],
-                )
-                .await
-                .unwrap();
-            config
-                .set_config("ai.default_models.primary", "restart-model")
-                .await
-                .unwrap();
-        }
-        let models: Vec<AIModelConfig> = config.get_config(Some("ai.models")).await.unwrap();
-        let model = models
-            .iter()
-            .find(|model| model.id == "restart-model")
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(&model.auth).unwrap(),
-            json!({
-                "type":"subscription_pool","provider":"codex","accounts":["codex",backup_id],"revision":3,
-            })
-        );
-        assert_eq!(
-            config
-                .get_config::<String>(Some("ai.default_models.primary"))
-                .await
-                .unwrap(),
-            model.id
-        );
-        let fingerprint = model_runtime_binding_fingerprint(model);
-        crate::service::config::initialize_global_config()
-            .await
-            .unwrap();
-        let global = crate::service::config::get_global_config_service()
-            .await
-            .unwrap();
-        assert_eq!(global.user_data_dir().await, config.user_data_dir().await);
-        let global_models: Vec<AIModelConfig> = global.get_config(Some("ai.models")).await.unwrap();
-        assert_eq!(
-            model_runtime_binding_fingerprint(
-                global_models
-                    .iter()
-                    .find(|entry| entry.id == model.id)
-                    .unwrap()
-            ),
-            fingerprint
-        );
-        let workspace = root.join("workspace");
-        std::fs::create_dir_all(&workspace).unwrap();
-        let workspace = dunce::canonicalize(workspace).unwrap();
-        let workspaces = Arc::new(
-            crate::service::workspace::WorkspaceService::new()
-                .await
-                .unwrap(),
-        );
-        crate::service::workspace::set_global_workspace_service(workspaces.clone());
-        let workspace_record = if phase == "seed" {
-            workspaces
-                .register_local_workspace_record(workspace.clone())
-                .await
-                .unwrap()
-        } else {
-            workspaces
-                .list_workspace_infos()
-                .await
-                .into_iter()
-                .find(|record| record.root_path == workspace)
-                .expect("restore the persisted workspace catalog")
-        };
-        let manager = SessionManager::new(
-            Arc::new(SessionContextStore::new()),
-            Arc::new(PersistenceManager::new(path_manager.clone()).unwrap()),
-            SessionManagerConfig {
-                enable_persistence: true,
-                ..Default::default()
-            },
-        );
-        let session = if phase == "seed" {
-            manager
-                .create_session_with_id(
-                    Some("session-1".into()),
-                    "Restart subscription session".into(),
-                    "Standard".into(),
-                    SessionConfig {
-                        tool_presentation_mode: Default::default(),
-                        workspace_path: Some(workspace.to_string_lossy().into_owned()),
-                        workspace_id: Some(workspace_record.id.clone()),
-                        model_id: Some(model.id.clone()),
-                        prompt_cache_lineage_id: Some("persisted-lineage".into()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap()
-        } else {
-            let (session, turns) = manager
-                .restore_session_with_turns(&workspace, "session-1")
-                .await
-                .unwrap();
-            assert_eq!(turns.len(), if phase == "resume" { 1 } else { 3 });
-            assert!(turns
-                .iter()
-                .all(|turn| turn.has_final_response == Some(true)));
-            session
-        };
-        assert_eq!(session.config.model_id.as_deref(), Some(model.id.as_str()));
-        assert_eq!(
-            session.config.workspace_id.as_deref(),
-            Some(workspace_record.id.as_str())
-        );
-        assert_eq!(
-            session.effective_prompt_cache_lineage_id(),
-            "persisted-lineage"
-        );
-        let restored_messages = manager
-            .get_context_messages(&session.session_id)
-            .await
-            .unwrap();
-        assert_eq!(
-            restored_messages.len(),
-            match phase.as_str() {
-                "seed" => 0,
-                "resume" => 2,
-                _ => 6,
-            }
-        );
-        let replays: Vec<_> = restored_messages
-            .iter()
-            .filter_map(|message| message.metadata.model_response_replay.as_ref())
-            .collect();
-        // Plain assistant snapshots now preserve Responses message phases too.
-        assert_eq!(replays.len(), restored_messages.len() / 2);
-        for (index, replay) in replays.into_iter().enumerate() {
-            assert_eq!(
-                replay.account_origin.as_ref().unwrap(),
-                &openbitfun_core_types::ModelAccountOrigin {
-                    provider: "codex".into(),
-                    account_id: backup_id.into(),
-                    upstream_account_id: Some("restart-backup-seat".into()),
-                }
-            );
-            assert_eq!(
-                replay.items.iter().any(|item| matches!(item,
-                openbitfun_core_types::ModelResponseReplayItem::OpaqueReasoning { opaque_state, .. }
-                    if opaque_state == &format!("synthetic-state-{index}"))),
-                opaque
-            );
-            assert!(replay.items.iter().any(|item| matches!(item,
-                openbitfun_core_types::ModelResponseReplayItem::AssistantMessage { text: Some(text), .. }
-                    if text == "Persisted backup answer")));
-        }
-        if phase != "seed" {
-            let directory = config.user_data_dir().await.join("subscription-routing");
-            let mut files = tokio::fs::read_dir(directory.join("affinity"))
-                .await
-                .unwrap();
-            let mut restored_binding = false;
-            while let Some(file) = files.next_entry().await.unwrap() {
-                if file
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "json")
-                {
-                    let value: serde_json::Value =
-                        serde_json::from_slice(&tokio::fs::read(file.path()).await.unwrap())
-                            .unwrap();
-                    restored_binding |= value["binding"]["resource_key"] == backup_id
-                        && value["binding"]["revision"] == revisions[1];
-                }
-            }
-            assert!(
-                restored_binding,
-                "a prior process must have persisted B's exact affinity"
-            );
-        }
-        let ledger = Arc::new(TokenUsageService::new(path_manager).await.unwrap());
-        crate::service::token_usage::set_global_token_usage_service(ledger.clone());
-        let query = || TokenUsageQuery {
-            model_id: None,
-            session_id: None,
-            time_range: TimeRange::All,
-            time_zone: None,
-            limit: None,
-            offset: None,
-            include_subagent: true,
-        };
-        let before = ledger.query_records(query()).await.unwrap();
-        assert_eq!(
-            before.len(),
-            match phase.as_str() {
-                "seed" => 0,
-                "resume" => 2,
-                _ => 4,
-            }
-        );
-        if phase == "replay" {
-            // A restarted event consumer delivers each persisted attempt again.
-            // Frozen attempt identity must prevent recounting across processes.
-            for record in &before {
-                ledger
-                    .record_usage(
-                        record.model_config_id.clone(),
-                        record.effective_model_name.clone(),
-                        record.session_id.clone(),
-                        record.turn_id.clone(),
-                        record.input_tokens,
-                        record.output_tokens,
-                        record
-                            .cached_tokens_available
-                            .then_some(record.cached_tokens),
-                        record.token_details.clone(),
-                        record.is_subagent,
-                    )
-                    .await
-                    .unwrap();
-            }
-        } else {
-            let factory = Arc::new(AIClientFactory::new_for_test(config.clone()));
-            let event_queue = Arc::new(EventQueue::new(EventQueueConfig::default()));
-            let pipeline = Arc::new(ToolPipeline::new(
-                Arc::new(tokio::sync::RwLock::new(ToolRegistry::new())),
-                Arc::new(ToolStateManager::new(event_queue.clone())),
-                None,
-            ));
-            // Use the production constructor and host-installed service, with
-            // no test assignment to the executor's private ledger field.
-            let executor = RoundExecutor::new(
-                Arc::new(StreamProcessor::new(event_queue.clone())),
-                event_queue,
-                pipeline,
-            );
-            let lineages = if phase == "seed" {
-                vec![session.effective_prompt_cache_lineage_id()]
-            } else {
-                vec![
-                    session.effective_prompt_cache_lineage_id(),
-                    "fresh-lineage-after-restart",
-                ]
-            };
-            for (index, lineage) in lineages.into_iter().enumerate() {
-                let (client, source) = factory
-                    .prepare_native_model_client(&model.id, &fingerprint, None, Some(lineage), None)
-                    .await
-                    .unwrap();
-                let selected = source
-                    .as_ref()
-                    .unwrap()
-                    .resolve_for_request(&[], None, Some(lineage))
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(
-                    selected.origin.account_id,
-                    if phase == "seed" { "codex" } else { backup_id }
-                );
-                let source = Arc::new(FactoryFixtureSource {
-                    inner: source.unwrap(),
-                    concurrent_refresh: None,
-                    urls: HashMap::from([
-                        (
-                            "codex".into(),
-                            manifest["primaryUrl"].as_str().unwrap().into(),
-                        ),
-                        (
-                            backup_id.into(),
-                            manifest["backupUrl"].as_str().unwrap().into(),
-                        ),
-                    ]),
-                });
-                let turn_id = manager
-                    .start_dialog_turn(
-                        &session.session_id,
-                        "Standard".into(),
-                        format!("Continue {phase}-{index}"),
-                        Some(format!("turn-{phase}-{index}")),
-                        None,
-                        None,
-                    )
-                    .await
-                    .unwrap();
-                let history = manager
-                    .get_context_messages(&session.session_id)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .map(super::AIMessage::from)
-                    .collect();
-                let mut context = test_round_context();
-                context.model_config_id = model.id.clone();
-                context.effective_model_name = model.model_name.clone();
-                context.dialog_turn_id = turn_id.clone();
-                context.turn_index = manager
-                    .get_session(&session.session_id)
-                    .unwrap()
-                    .dialog_turn_ids
-                    .len()
-                    - 1;
-                context.model_request_context.prompt_cache_route_key = Some(lineage.into());
-                context.account_client_source = Some(source);
-                let mut lifecycle = ModelRoundLifecycle::new();
-                let result = executor
-                    .execute_round_with_lifecycle(
-                        client,
-                        context,
-                        history,
-                        None,
-                        None,
-                        &mut lifecycle,
-                        Some(&manager),
-                        None,
-                    )
-                    .await
-                    .unwrap();
-                assert!(result.tool_calls.is_empty());
-                let message: super::AIMessage = result.assistant_message.clone().into();
-                assert_eq!(message.content.as_deref(), Some("Persisted backup answer"));
-                if !result.assistant_message_committed {
-                    manager
-                        .add_message(&session.session_id, result.assistant_message.clone())
-                        .await
-                        .unwrap();
-                }
-                let usage = result.usage.as_ref().unwrap();
-                manager
-                    .complete_dialog_turn(
-                        &session.session_id,
-                        &turn_id,
-                        message.content.unwrap(),
-                        &[result.assistant_message],
-                        TurnStats {
-                            total_rounds: 1,
-                            total_tools: 0,
-                            total_tokens: (usage.prompt_token_count + usage.candidates_token_count)
-                                as usize,
-                            duration_ms: 0,
-                        },
-                        Some("complete".into()),
-                        Some(true),
-                    )
-                    .await
-                    .unwrap();
-                // History completion and processing-state settlement have
-                // separate owners, just as in Scheduler's successful finish.
-                assert!(manager
-                    .update_session_state_for_turn_if_processing(
-                        &session.session_id,
-                        &turn_id,
-                        SessionState::Idle,
-                    )
-                    .await
-                    .unwrap());
-            }
-        }
-        let native_history = manager
-            .get_context_messages(&session.session_id)
-            .await
-            .unwrap();
-        assert_eq!(native_history.len(), if phase == "seed" { 2 } else { 6 });
-        let native_session = manager.get_session(&session.session_id).unwrap();
-        assert!(matches!(native_session.state, SessionState::Idle));
-        let (persisted_session, persisted_turns) = manager
-            .persistence_manager()
-            .load_session_with_turns(&workspace, &session.session_id)
-            .await
-            .unwrap();
-        assert!(matches!(persisted_session.state, SessionState::Idle));
-        assert_eq!(
-            persisted_session.config.model_id,
-            native_session.config.model_id
-        );
-        assert_eq!(
-            persisted_session.config.workspace_id,
-            native_session.config.workspace_id
-        );
-        assert_eq!(
-            persisted_session.dialog_turn_ids,
-            native_session.dialog_turn_ids
-        );
-        assert_eq!(persisted_turns.len(), if phase == "seed" { 1 } else { 3 });
-        assert!(persisted_turns
-            .iter()
-            .all(|turn| turn.has_final_response == Some(true)
-                && turn.model_rounds.len() == 1
-                && turn.model_rounds[0].text_items.len() == 1
-                && turn.model_rounds[0].text_items[0].content == "Persisted backup answer"));
-        let records = ledger.query_records(query()).await.unwrap();
-        let expected = if phase == "seed" { 2 } else { 4 };
-        assert_eq!(records.len(), expected);
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| !record.usage_is_known())
-                .count(),
-            1
-        );
-        let mut attempt_ids: Vec<_> = records
-            .iter()
-            .map(|record| record.request_context().unwrap().attempt_id)
-            .collect();
-        attempt_ids.sort();
-        assert_eq!(
-            attempt_ids
-                .iter()
-                .collect::<std::collections::HashSet<_>>()
-                .len(),
-            expected
-        );
-        for record in &records {
-            let attempt = record.request_context().unwrap();
-            let failed = attempt.outcome == ModelRequestOutcome::Failed;
-            assert_eq!(
-                attempt.account.unwrap().account_id,
-                if failed { "codex" } else { backup_id }
-            );
-            assert_eq!(record.usage_is_known(), !failed);
-            assert_eq!(attempt.requested_model, "restart-wire-model");
-            assert_eq!(attempt.policy_revision, Some(3));
-        }
-        std::fs::write(root.join(format!("report-{phase}.json")), serde_json::to_vec(&json!({
-            "pid":std::process::id(),"fingerprint":fingerprint,"credentialRevisions":revisions,
-            "nativeMessageIds":native_history.iter().map(|message| &message.id).collect::<Vec<_>>(),
-            "nativeTurnIds":native_session.dialog_turn_ids,"sessionModelId":native_session.config.model_id,
-            "workspaceId":workspace_record.id,
-            "records":records.len(),"attemptIds":attempt_ids,
-            "knownTokens":records.iter().filter(|record| record.usage_is_known()).map(|record| record.total_tokens).sum::<u32>(),
-            "unknownAttempts":records.iter().filter(|record| !record.usage_is_known()).count(),
-        })).unwrap()).unwrap();
-    }
-
-    #[cfg(feature = "subscription-auth")]
-    #[tokio::test]
-    async fn factory_backed_cancellation_releases_stream_without_cooldown_and_observes_revocation()
-    {
-        use crate::infrastructure::ai::client_factory::{
-            AIClientFactory, SUBSCRIPTION_STORE_TEST_LOCK,
-        };
-        use crate::infrastructure::subscription_auth::{self, store, StoredCredential};
-        use crate::service::config::types::{
-            model_runtime_binding_fingerprint, AIModelConfig, AuthConfig, SubscriptionProvider,
-        };
-        use crate::service::config::{ConfigManagerSettings, ConfigService};
-        use crate::service::token_usage::{TimeRange, TokenUsageQuery, TokenUsageService};
-        use openbitfun_services_core::token_usage::types::ModelRequestOutcome;
-        use std::sync::atomic::Ordering;
-
-        let _guard = SUBSCRIPTION_STORE_TEST_LOCK.lock().await;
-        for partial_output in [false, true] {
-            for logout in [false, true] {
-                let dir = tempfile::tempdir().unwrap();
-                subscription_auth::set_store_path_for_test(dir.path().join("subscription.json"));
-                let backup_id = format!("codex-account-{}", uuid::Uuid::new_v4());
-                for (id, seat) in [("codex", "primary-seat"), (&backup_id, "backup-seat")] {
-                    store::upsert(
-                        id,
-                        StoredCredential::Oauth {
-                            access: format!("synthetic-{seat}"),
-                            refresh: "synthetic-refresh".into(),
-                            expires: chrono::Utc::now().timestamp_millis() + 3_600_000,
-                            account_id: Some(seat.into()),
-                            metadata: None,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                }
-                let config = Arc::new(
-                    ConfigService::with_settings(ConfigManagerSettings {
-                        path_manager: Some(Arc::new(
-                            crate::infrastructure::PathManager::with_user_root_for_tests(
-                                dir.path().join("host"),
-                            ),
-                        )),
-                        auto_save: true,
-                        backup_count: 0,
-                    })
-                    .await
-                    .unwrap(),
-                );
-                let model = AIModelConfig {
-                    id: "cancellation-model".into(),
-                    model_name: "fixture-model".into(),
-                    provider: "responses".into(),
-                    enabled: true,
-                    base_url: "https://saved-route.invalid".into(),
-                    auth: AuthConfig::SubscriptionPool {
-                        provider: SubscriptionProvider::Codex,
-                        accounts: vec!["codex".into(), backup_id.clone()],
-                        revision: 1,
-                    },
-                    ..Default::default()
-                };
-                config
-                    .install_runtime_ai_model(model.clone())
-                    .await
-                    .unwrap();
-                let factory = Arc::new(AIClientFactory::new_for_test(config.clone()));
-                let (client, source) = factory
-                    .prepare_native_model_client(
-                        &model.id,
-                        &model_runtime_binding_fingerprint(&model),
-                        None,
-                        Some("cancel-lineage"),
-                        None,
-                    )
-                    .await
-                    .unwrap();
-                let mut events = vec![
-                    json!({"type":"response.created","response":{"id":"cancel-fixture","model":"primary-snapshot"}}),
-                ];
-                if partial_output {
-                    events
-                        .push(json!({"type":"response.output_text.delta","delta":"Partial text"}));
-                }
-                let primary = RetryTestServer::with_open_stream(
-                    vec![(
-                        200,
-                        events
-                            .iter()
-                            .map(|event| format!("data: {event}\n\n"))
-                            .collect(),
-                    )],
-                    true,
-                );
-                let backup = RetryTestServer::new(vec![(
-                    200,
-                    format!(
-                        "data: {}\n\ndata: {}\n\n",
-                        json!({"type":"response.output_text.delta","delta":"Backup finished"}),
-                        json!({"type":"response.completed","response":{"id":"backup-fixture","model":"backup-snapshot","output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}),
-                    ),
-                )]);
-                let source = Arc::new(FactoryFixtureSource {
-                    inner: source.unwrap(),
-                    concurrent_refresh: None,
-                    urls: HashMap::from([
-                        ("codex".into(), primary.url.clone()),
-                        (backup_id.clone(), backup.url.clone()),
-                    ]),
-                });
-                let ledger_dir = dir.path().join("ledger");
-                let ledger = Arc::new(
-                    TokenUsageService::new_in_base_dir(ledger_dir.clone())
-                        .await
-                        .unwrap(),
-                );
-                let mut executor = test_round_executor();
-                executor.usage_service = Some(ledger.clone());
-                let cancel = CancellationToken::new();
-                executor.register_cancel_token("turn-1", cancel.clone());
-                let mut context = test_round_context();
-                context.model_config_id = model.id.clone();
-                context.effective_model_name = model.model_name.clone();
-                context.model_request_context.prompt_cache_route_key =
-                    Some("cancel-lineage".into());
-                context.account_client_source = Some(source.clone());
-                let mut lifecycle = ModelRoundLifecycle::new();
-                let execution = executor.execute_round_with_lifecycle(
-                    client.clone(),
-                    context.clone(),
-                    vec![super::AIMessage::user("Wait for cancellation".into())],
-                    None,
-                    None,
-                    &mut lifecycle,
-                    None,
-                    None,
-                );
-                let observe = async {
-                    let mut events = Vec::new();
-                    loop {
-                        events.extend(executor.event_queue.dequeue_batch(100).await);
-                        let output = events
-                            .iter()
-                            .any(|event| matches!(event.event, AgenticEvent::TextChunk { .. }));
-                        if (partial_output && output)
-                            || (!partial_output
-                                && primary.opened_streams.load(Ordering::SeqCst) == 1)
-                        {
-                            cancel.cancel();
-                            break events;
-                        }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                };
-                let (result, mut events) = tokio::time::timeout(Duration::from_secs(5), async {
-                    tokio::join!(execution, observe)
-                })
-                .await
-                .expect("cancellation must stop an open account stream");
-                assert!(matches!(result, Err(OpenBitFunError::Cancelled(_))));
-                assert_eq!(lifecycle.attempts_started(), 1);
-                events.extend(executor.event_queue.dequeue_batch(100).await);
-                assert!(!events.iter().any(|event| matches!(
-                    event.event,
-                    AgenticEvent::ModelRoundAttemptSuperseded { .. }
-                        | AgenticEvent::TokenUsageUpdated { .. }
-                )));
-                assert!(backup.requests.lock().unwrap().is_empty());
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while primary.disconnected.load(Ordering::SeqCst) != 1 {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .expect("cancelled HTTP stream must release its socket");
-                let routing = config.user_data_dir().await.join("subscription-routing");
-                for kind in ["affinity", "cooldown"] {
-                    let mut files = match tokio::fs::read_dir(routing.join(kind)).await {
-                        Ok(files) => files,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(error) => panic!("read fixture routing state: {error}"),
-                    };
-                    while let Some(file) = files.next_entry().await.unwrap() {
-                        assert_ne!(
-                            file.path()
-                                .extension()
-                                .and_then(|extension| extension.to_str()),
-                            Some("json"),
-                            "cancellation must not persist {kind}"
-                        );
-                    }
-                }
-                // Revoke after cancellation, then reuse the existing factory and
-                // source: neither its prepared preference nor cache may revive A.
-                if logout {
-                    subscription_auth::logout_account(
-                        subscription_auth::SubscriptionProvider::Codex,
-                        "codex",
-                    )
-                    .await
-                    .unwrap();
-                } else {
-                    subscription_auth::set_account_instance_enabled(
-                        subscription_auth::SubscriptionProvider::Codex,
-                        "codex",
-                        false,
-                    )
-                    .await
-                    .unwrap();
-                }
-                context.dialog_turn_id = "turn-2".into();
-                let completed = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    executor.execute_round(
-                        client,
-                        context,
-                        vec![super::AIMessage::user("Start a fresh request".into())],
-                        None,
-                        None,
-                    ),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-                let message: super::AIMessage = completed.assistant_message.into();
-                assert_eq!(message.content.as_deref(), Some("Backup finished"));
-                assert_eq!(primary.requests.lock().unwrap().len(), 1);
-                assert_eq!(backup.requests.lock().unwrap().len(), 1);
-                assert_eq!(
-                    primary.headers.lock().unwrap()[0]["chatgpt-account-id"],
-                    "primary-seat"
-                );
-                assert_eq!(
-                    backup.headers.lock().unwrap()[0]["chatgpt-account-id"],
-                    "backup-seat"
-                );
-                // Cancellation submits an owned ledger writer. Wait for its
-                // commit, then reopen the authority to exclude cached evidence.
-                let query = || TokenUsageQuery {
-                    model_id: None,
-                    session_id: None,
-                    time_range: TimeRange::All,
-                    time_zone: None,
-                    limit: None,
-                    offset: None,
-                    include_subagent: true,
-                };
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while ledger.query_records(query()).await.unwrap().len() != 2 {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .unwrap();
-                let reopened = TokenUsageService::new_in_base_dir(ledger_dir)
-                    .await
-                    .unwrap();
-                let records = reopened.query_records(query()).await.unwrap();
-                assert_eq!(records.len(), 2);
-                let cancelled = records
-                    .iter()
-                    .find(|record| {
-                        record.request_context().unwrap().outcome == ModelRequestOutcome::Cancelled
-                    })
-                    .unwrap();
-                let attempt = cancelled.request_context().unwrap();
-                assert_eq!(attempt.account.unwrap().account_id, "codex");
-                assert_eq!(attempt.attempt_index, 1);
-                assert!(attempt.retry_reason.is_none());
-                assert!(!cancelled.usage_is_known());
-                let success = records
-                    .iter()
-                    .find(|record| {
-                        record.request_context().unwrap().outcome == ModelRequestOutcome::Completed
-                    })
-                    .unwrap();
-                assert_eq!(
-                    success
-                        .request_context()
-                        .unwrap()
-                        .account
-                        .unwrap()
-                        .account_id,
-                    backup_id
-                );
-                assert_eq!(success.total_tokens, 5);
-                assert!(success.usage_is_known());
-                assert_eq!(
-                    records
-                        .iter()
-                        .map(|record| record.total_tokens)
-                        .sum::<u32>(),
-                    5
-                );
-            }
-        }
-    }
-
-    #[cfg(feature = "subscription-auth")]
-    #[tokio::test]
-    async fn factory_backed_conversation_switches_once_commits_tool_once_and_resumes_with_recorded_accounts(
-    ) {
-        use crate::agentic::persistence::PersistenceManager;
-        use crate::agentic::session::{SessionContextStore, SessionManager, SessionManagerConfig};
-        use crate::agentic::tools::pipeline::{ToolPipeline, ToolStateManager};
-        use crate::agentic::tools::registry::ToolRegistry;
-        use crate::infrastructure::ai::client_factory::{
-            AIClientFactory, SUBSCRIPTION_STORE_TEST_LOCK,
-        };
-        use crate::infrastructure::subscription_auth::{self, store, StoredCredential};
-        use crate::service::config::types::{
-            model_runtime_binding_fingerprint, AIModelConfig, AuthConfig, SubscriptionProvider,
-        };
-        use crate::service::config::{ConfigManagerSettings, ConfigService};
-        use crate::service::token_usage::{TimeRange, TokenUsageQuery, TokenUsageService};
-        use openbitfun_runtime_ports::PermissionMode;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let _guard = SUBSCRIPTION_STORE_TEST_LOCK.lock().await;
-        let dir = tempfile::tempdir().unwrap();
-        subscription_auth::set_store_path_for_test(dir.path().join("subscription.json"));
-        let backup_id = format!("codex-account-{}", uuid::Uuid::new_v4());
-        for (id, seat) in [
-            ("codex", "primary-seat"),
-            (backup_id.as_str(), "backup-seat"),
-        ] {
-            store::upsert(
-                id,
-                StoredCredential::Oauth {
-                    access: format!("synthetic-{seat}"),
-                    refresh: "synthetic-refresh".into(),
-                    expires: chrono::Utc::now().timestamp_millis() + 3_600_000,
-                    account_id: Some(seat.into()),
-                    metadata: None,
-                },
-            )
-            .await
-            .unwrap();
-        }
-        let path_manager = Arc::new(
-            crate::infrastructure::PathManager::with_user_root_for_tests(dir.path().join("host")),
-        );
-        let settings = ConfigManagerSettings {
-            path_manager: Some(path_manager.clone()),
-            auto_save: true,
-            backup_count: 0,
-        };
-        let config = Arc::new(
-            ConfigService::with_settings(settings.clone())
-                .await
-                .unwrap(),
-        );
-        let model = AIModelConfig {
-            id: "acceptance-model".into(),
-            name: "Mock subscription acceptance".into(),
-            model_name: "fixture-model".into(),
-            provider: "responses".into(),
-            enabled: true,
-            base_url: "https://saved-route.invalid".into(),
-            auth: AuthConfig::SubscriptionPool {
-                provider: SubscriptionProvider::Codex,
-                accounts: vec!["codex".into(), backup_id.clone()],
-                revision: 1,
-            },
-            ..Default::default()
-        };
-        config
-            .set_config("ai.models", vec![model.clone()])
-            .await
-            .unwrap();
-        let saved: Vec<AIModelConfig> = config.get_config(Some("ai.models")).await.unwrap();
-        let model = saved
-            .into_iter()
-            .find(|saved| saved.id == model.id)
-            .unwrap();
-        let fingerprint = model_runtime_binding_fingerprint(&model);
-        let sse = |events: Vec<serde_json::Value>| {
-            (
-                200,
-                events
-                    .into_iter()
-                    .map(|event| format!("data: {event}\n\n"))
-                    .collect::<String>(),
-            )
-        };
-        let tool_reply = |name: &str, call: &str, response_id: &str| {
-            let item = json!({"type":"function_call","id":format!("item-{call}"),"call_id":call,"name":name,"arguments":"{}"});
-            sse(vec![
-                json!({"type":"response.output_item.added","output_index":0,"item":item}),
-                json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}),
-                json!({"type":"response.output_item.done","output_index":0,"item":item}),
-                json!({"type":"response.completed","response":{"id":response_id,"model":"served-fixture-snapshot","output":[item],"usage":{"input_tokens":20,"output_tokens":8,"total_tokens":28}}}),
-            ])
-        };
-        let text_reply = |text: &str, response_id: &str| {
-            sse(vec![
-                json!({"type":"response.output_text.delta","delta":text}),
-                json!({"type":"response.completed","response":{"id":response_id,"model":"served-fixture-snapshot","output":[],"usage":{"input_tokens":20,"output_tokens":5,"total_tokens":25}}}),
-            ])
-        };
-        let primary = RetryTestServer::new(vec![
-            tool_reply("AcceptanceRead", "read-once", "read-response"),
-            text_reply("Read completed; seed-value is available", "first-turn"),
-            account_quota_error(),
-        ]);
-        let backup = RetryTestServer::new(vec![
-            tool_reply("AcceptanceCommit", "commit-once", "commit-response"),
-            text_reply("Committed fixture-checksum; commit count=1", "final-turn"),
-        ]);
-        let urls = HashMap::from([
-            ("codex".into(), primary.url.clone()),
-            (backup_id.clone(), backup.url.clone()),
-        ]);
-        let factory = Arc::new(AIClientFactory::new_for_test(config));
-        let (client, source) = factory
-            .prepare_native_model_client(
-                &model.id,
-                &fingerprint,
-                None,
-                Some("acceptance-lineage"),
-                None,
-            )
-            .await
-            .unwrap();
-        let source = Arc::new(FactoryFixtureSource {
-            inner: source.unwrap(),
-            concurrent_refresh: None,
-            urls: urls.clone(),
-        });
-        let context_store = Arc::new(SessionContextStore::new());
-        let manager = SessionManager::new(
-            context_store.clone(),
-            Arc::new(PersistenceManager::new(path_manager).unwrap()),
-            SessionManagerConfig {
-                enable_persistence: false,
-                ..Default::default()
-            },
-        );
-        let ledger_dir = dir.path().join("ledger");
-        let ledger = Arc::new(
-            TokenUsageService::new_in_base_dir(ledger_dir.clone())
-                .await
-                .unwrap(),
-        );
-        let marker = dir.path().join("mutation-proof.txt");
-        std::fs::write(&marker, b"seed-value\n").unwrap();
-        let reads = Arc::new(AtomicUsize::new(0));
-        let commits = Arc::new(AtomicUsize::new(0));
-        let mut registry = ToolRegistry::new();
-        for (mutates, calls, expected_account) in [
-            (false, reads.clone(), "codex".to_string()),
-            (true, commits.clone(), backup_id.clone()),
-        ] {
-            registry.register_tool(Arc::new(AcceptanceFixtureTool {
-                mutates,
-                path: marker.clone(),
-                calls,
-                context_store: context_store.clone(),
-                expected_account,
-                ledger: ledger.clone(),
-            }));
-        }
-        let mut executor = test_round_executor();
-        executor.usage_service = Some(ledger.clone());
-        executor.tool_pipeline = Some(Arc::new(ToolPipeline::new(
-            Arc::new(tokio::sync::RwLock::new(registry)),
-            Arc::new(ToolStateManager::new(executor.event_queue.clone())),
-            None,
-        )));
-        let tools = ["AcceptanceRead", "AcceptanceCommit"]
-            .map(|name| openbitfun_core_types::ToolDefinition {
-                name: name.into(),
-                description: "Isolated fixture".into(),
-                parameters: json!({"type":"object","properties":{},"additionalProperties":false}),
-            })
-            .to_vec();
-        let mut context = test_round_context();
-        context.model_config_id = model.id.clone();
-        context.effective_model_name = model.model_name.clone();
-        context.primary_model_facts = tool_runtime::context::PrimaryModelFacts::new(
-            &model.id,
-            &model.model_name,
-            &model.provider,
-            true,
-        );
-        context.model_request_context.prompt_cache_route_key = Some("acceptance-lineage".into());
-        context.workspace = Some(crate::agentic::WorkspaceBinding::new(
-            Some("acceptance-workspace".into()),
-            dir.path().to_path_buf(),
-        ));
-        context.available_tools = tools.iter().map(|tool| tool.name.clone()).collect();
-        context.context_vars.insert(
-            PERMISSION_MODE_CONTEXT_KEY.into(),
-            PermissionMode::FullAccess.as_str().into(),
-        );
-        context.account_client_source = Some(source);
-        manager
-            .add_message(
-                "session-1",
-                crate::agentic::core::Message::user("Read the fixture first".into()),
-            )
-            .await
-            .unwrap();
-        // The first turn executes one read tool on A and produces a completed
-        // answer; the next turn fails over to B and executes one mutation.
-        for stage in 0..3 {
-            if stage == 2 {
-                context.dialog_turn_id = "turn-2".into();
-                context.turn_index = 1;
-                context.round_number = 0;
-                manager
-                    .add_message(
-                        "session-1",
-                        crate::agentic::core::Message::user(
-                            "Commit once using the completed read result".into(),
-                        ),
-                    )
-                    .await
-                    .unwrap();
-            } else {
-                context.round_number = stage;
-            }
-            let messages = context_store
-                .get_context_messages("session-1")
-                .iter()
-                .map(super::AIMessage::from)
-                .collect();
-            let mut lifecycle = ModelRoundLifecycle::new();
-            let result = tokio::time::timeout(
-                Duration::from_secs(15),
-                executor.execute_round_with_lifecycle(
-                    client.clone(),
-                    context.clone(),
-                    messages,
-                    Some(tools.clone()),
-                    None,
-                    &mut lifecycle,
-                    Some(&manager),
-                    None,
-                ),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(result.assistant_message_committed, stage != 1);
-            if !result.assistant_message_committed {
-                // Mirror ExecutionEngine's normal text-only commit path.
-                manager
-                    .add_message("session-1", result.assistant_message.clone())
-                    .await
-                    .unwrap();
-            }
-            assert_eq!(lifecycle.attempts_started(), if stage == 2 { 2 } else { 1 });
-            assert_eq!(result.tool_result_messages.len(), usize::from(stage != 1));
-            for output in result.tool_result_messages {
-                if let crate::agentic::core::message::MessageContent::ToolResult {
-                    is_error,
-                    result,
-                    ..
-                } = &output.content
-                {
-                    assert!(
-                        !is_error,
-                        "acceptance fixture tool failed at stage {stage}: {result}"
-                    );
-                }
-                manager.add_message("session-1", output).await.unwrap();
-            }
-            if stage == 1 {
-                assert_eq!(commits.load(Ordering::SeqCst), 0);
-            }
-        }
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
-        assert_eq!(commits.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            std::fs::read_to_string(&marker).unwrap(),
-            "seed-value\ncommitted-once\n"
-        );
-        // Re-open saved model policy, routing preferences and usage authority.
-        // Replay the full persisted message shape through the normal converter.
-        let history_path = dir.path().join("history.json");
-        std::fs::write(
-            &history_path,
-            serde_json::to_vec(&context_store.get_context_messages("session-1")).unwrap(),
-        )
-        .unwrap();
-        let restored_messages: Vec<crate::agentic::core::Message> =
-            serde_json::from_slice(&std::fs::read(&history_path).unwrap()).unwrap();
-        let reloaded = Arc::new(ConfigService::with_settings(settings).await.unwrap());
-        let restored_models: Vec<AIModelConfig> =
-            reloaded.get_config(Some("ai.models")).await.unwrap();
-        let restored_model = restored_models
-            .iter()
-            .find(|restored| restored.id == model.id)
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(&restored_model.auth).unwrap(),
-            serde_json::to_value(&model.auth).unwrap()
-        );
-        assert_eq!(
-            model_runtime_binding_fingerprint(restored_model),
-            fingerprint
-        );
-        let restarted = Arc::new(AIClientFactory::new_for_test(reloaded));
-        let (client, source) = restarted
-            .prepare_native_model_client(
-                &model.id,
-                &fingerprint,
-                None,
-                Some("acceptance-lineage"),
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            client
-                .subscription_account_origin(&backup_id)
-                .unwrap()
-                .account_id,
-            backup_id
-        );
-        context.account_client_source = Some(Arc::new(FactoryFixtureSource {
-            inner: source.unwrap(),
-            concurrent_refresh: None,
-            urls,
-        }));
-        context.round_number = 1;
-        let restored_ledger = Arc::new(
-            TokenUsageService::new_in_base_dir(ledger_dir)
-                .await
-                .unwrap(),
-        );
-        executor.usage_service = Some(restored_ledger.clone());
-        let final_round = tokio::time::timeout(
-            Duration::from_secs(15),
-            executor.execute_round(
-                client,
-                context,
-                restored_messages
-                    .iter()
-                    .map(super::AIMessage::from)
-                    .collect(),
-                Some(tools),
-                None,
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(final_round.had_assistant_text && final_round.tool_calls.is_empty());
-        let final_message: super::AIMessage = final_round.assistant_message.into();
-        assert!(final_message.content.unwrap().contains("commit count=1"));
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
-        assert_eq!(commits.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            std::fs::read_to_string(&marker).unwrap(),
-            "seed-value\ncommitted-once\n"
-        );
-        {
-            let a_sent = primary.requests.lock().unwrap();
-            let b_sent = backup.requests.lock().unwrap();
-            assert_eq!(a_sent.len(), 3);
-            assert_eq!(b_sent.len(), 2);
-            assert_eq!(
-                a_sent[2]["input"], b_sent[0]["input"],
-                "fallback must preserve the completed first turn and read result"
-            );
-            let input = b_sent[1]["input"].as_array().unwrap();
-            assert_eq!(
-                input
-                    .iter()
-                    .filter(|item| item["type"] == "function_call")
-                    .count(),
-                2
-            );
-            assert_eq!(
-                input
-                    .iter()
-                    .filter(|item| item["type"] == "function_call_output")
-                    .count(),
-                2
-            );
-            assert!(input.iter().any(|item| item["call_id"] == "commit-once"
-                && item["output"]
-                    .as_str()
-                    .is_some_and(|output| output.contains("commit=fixture-checksum; count=1"))));
-            let primary_headers = primary.headers.lock().unwrap();
-            let backup_headers = backup.headers.lock().unwrap();
-            assert!(primary_headers
-                .iter()
-                .all(
-                    |headers| headers["authorization"] == "Bearer synthetic-primary-seat"
-                        && headers["chatgpt-account-id"] == "primary-seat"
-                ));
-            assert!(backup_headers.iter().all(|headers| headers["authorization"]
-                == "Bearer synthetic-backup-seat"
-                && headers["chatgpt-account-id"] == "backup-seat"));
-        }
-        let events = executor.event_queue.dequeue_batch(1000).await;
-        let usages: Vec<_> = events
-            .iter()
-            .filter_map(|event| match &event.event {
-                AgenticEvent::TokenUsageUpdated { total_tokens, .. } => Some(*total_tokens),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            usages.len(),
-            4,
-            "only the four known observations emit context usage"
-        );
-        assert_eq!(usages.iter().sum::<usize>(), 106);
-        let records = restored_ledger
-            .query_records(TokenUsageQuery {
-                model_id: None,
-                session_id: None,
-                time_range: TimeRange::All,
-                time_zone: None,
-                limit: None,
-                offset: None,
-                include_subagent: true,
-            })
-            .await
-            .unwrap();
-        assert_eq!(records.len(), 5);
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| !record.usage_is_known())
-                .count(),
-            1
-        );
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| record
-                    .request_context()
-                    .unwrap()
-                    .account
-                    .unwrap()
-                    .account_id
-                    == "codex")
-                .count(),
-            3
-        );
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| record
-                    .request_context()
-                    .unwrap()
-                    .account
-                    .unwrap()
-                    .account_id
-                    == backup_id)
-                .count(),
-            2
-        );
-        assert_eq!(
-            records
-                .iter()
-                .map(|record| u64::from(record.total_tokens))
-                .sum::<u64>(),
-            106
-        );
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| record.request_context().unwrap().outcome
-                    == openbitfun_services_core::token_usage::types::ModelRequestOutcome::Failed)
-                .count(),
-            1
-        );
-        assert!(records
-            .iter()
-            .all(|record| record.request_context().unwrap().requested_model == "fixture-model"));
     }
 
     struct TestAccountSource {
@@ -6623,7 +4187,7 @@ pub(super) mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(error.error_category(), ErrorCategory::Auth);
-            assert!(lifecycle.observed_effective_output);
+            assert!(lifecycle.observed_output());
             assert_eq!(primary.requests.lock().unwrap().len(), 2);
             assert!(source.recoveries.lock().unwrap().is_empty());
             assert!(backup.requests.lock().unwrap().is_empty());
@@ -7584,95 +5148,6 @@ pub(super) mod tests {
         assert!(backup.requests.lock().unwrap().is_empty());
     }
 
-    #[cfg(feature = "subscription-auth")]
-    struct AcceptanceFixtureTool {
-        mutates: bool,
-        path: std::path::PathBuf,
-        calls: Arc<std::sync::atomic::AtomicUsize>,
-        context_store: Arc<crate::agentic::session::SessionContextStore>,
-        expected_account: String,
-        ledger: Arc<crate::service::token_usage::TokenUsageService>,
-    }
-
-    #[cfg(feature = "subscription-auth")]
-    #[async_trait::async_trait]
-    impl crate::agentic::tools::framework::Tool for AcceptanceFixtureTool {
-        fn name(&self) -> &str {
-            if self.mutates {
-                "AcceptanceCommit"
-            } else {
-                "AcceptanceRead"
-            }
-        }
-        async fn description(&self) -> super::OpenBitFunResult<String> {
-            Ok(self.short_description())
-        }
-        fn short_description(&self) -> String {
-            "Isolated subscription acceptance fixture".into()
-        }
-        fn is_readonly(&self) -> bool {
-            !self.mutates
-        }
-        fn input_schema(&self) -> serde_json::Value {
-            json!({"type":"object","properties":{},"additionalProperties":false})
-        }
-        async fn validate_input(
-            &self,
-            input: &serde_json::Value,
-            _: Option<&crate::agentic::tools::framework::ToolUseContext>,
-        ) -> crate::agentic::tools::framework::ValidationResult {
-            crate::agentic::tools::framework::ValidationResult {
-                result: input.as_object().is_some_and(|object| object.is_empty()),
-                message: None,
-                error_code: None,
-                meta: None,
-            }
-        }
-        async fn call_impl(
-            &self,
-            _: &serde_json::Value,
-            _: &crate::agentic::tools::framework::ToolUseContext,
-        ) -> super::OpenBitFunResult<Vec<crate::agentic::tools::framework::ToolResult>> {
-            use std::io::Write;
-            // The real round/pipeline must commit the semantic response with
-            // the actual producing account before a mutation becomes possible.
-            let messages = self.context_store.get_context_messages("session-1");
-            let committed = messages
-                .last()
-                .expect("semantic tool call must precede execution");
-            let round_id = committed.metadata.round_id.as_deref().unwrap();
-            let records = self
-                .ledger
-                .query_records(crate::service::token_usage::TokenUsageQuery {
-                    model_id: None,
-                    session_id: Some("session-1".into()),
-                    time_range: crate::service::token_usage::TimeRange::All,
-                    time_zone: None,
-                    limit: None,
-                    offset: None,
-                    include_subagent: true,
-                })
-                .await
-                .unwrap();
-            let completed = records.iter().filter_map(|record| record.request_context()).find(|request| request.round_id == round_id
-                && request.outcome == openbitfun_services_core::token_usage::types::ModelRequestOutcome::Completed).expect("the producing attempt must be recorded before a tool can mutate");
-            assert_eq!(completed.account.unwrap().account_id, self.expected_account);
-            let count = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            let result = if self.mutates {
-                let mut file = std::fs::OpenOptions::new().append(true).open(&self.path)?;
-                file.write_all(b"committed-once\n")?;
-                format!("commit=fixture-checksum; count={count}")
-            } else {
-                std::fs::read_to_string(&self.path)?
-            };
-            Ok(vec![crate::agentic::tools::framework::ToolResult::Result {
-                data: json!({"result":result,"executions":count}),
-                result_for_assistant: Some(result),
-                image_attachments: None,
-            }])
-        }
-    }
-
     struct SemanticCommitTestTool {
         entered: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
@@ -8483,6 +5958,7 @@ pub(super) mod tests {
             first_chunk_ms: Some(10),
             first_visible_output_ms: None,
             partial_recovery_reason: Some("tool arguments invalid".to_string()),
+            finish_reason: Some("tool_calls".to_string()),
         };
 
         let trace = RoundExecutor::error_trace_response_from_stream_result(
@@ -8732,7 +6208,7 @@ pub(super) mod tests {
             assert_eq!(failure.requests.lock().unwrap().len(), 1);
             result.unwrap_err()
         };
-        assert!(lifecycle.safe_to_switch_model);
+        assert!(lifecycle.can_switch_model());
         let provider = match failure {
             OpenBitFunError::AIProvider(error) => error,
             error => openbitfun_core_types::errors::AiProviderError::classified(
@@ -8840,7 +6316,7 @@ pub(super) mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.error_category(), ErrorCategory::Network);
-        assert!(lifecycle.safe_to_switch_model);
+        assert!(lifecycle.can_switch_model());
         assert_eq!(lifecycle.attempts_started(), 1);
         let OpenBitFunError::AIProvider(provider) = error else {
             panic!("connection refusal must preserve the provider error");
@@ -8989,7 +6465,7 @@ pub(super) mod tests {
         assert_eq!(retries, 9);
         assert_eq!(server.requests.lock().unwrap().len(), 10);
         assert_eq!(lifecycle.attempts_started(), 10);
-        assert!(lifecycle.safe_to_switch_model);
+        assert!(lifecycle.can_switch_model());
         let OpenBitFunError::AIProvider(provider) = error else {
             panic!("expected provider error");
         };
@@ -9149,8 +6625,8 @@ pub(super) mod tests {
             .unwrap_err();
         assert_eq!(error.error_category(), ErrorCategory::Auth);
         assert_eq!(server.requests.lock().unwrap().len(), 3);
-        assert!(lifecycle.observed_effective_output);
-        assert!(!lifecycle.safe_to_switch_model);
+        assert!(lifecycle.observed_output());
+        assert!(!lifecycle.can_switch_model());
     }
 
     #[tokio::test]
@@ -9203,7 +6679,7 @@ pub(super) mod tests {
                 .await
                 .unwrap();
         assert!(matches!(result, Err(OpenBitFunError::Cancelled(_))));
-        assert!(!lifecycle.safe_to_switch_model);
+        assert!(!lifecycle.can_switch_model());
         assert_eq!(server.requests.lock().unwrap().len(), 1);
         drop(attempt);
         let next = crate::agentic::execution::model_pool::test_attempt(
@@ -9211,5 +6687,335 @@ pub(super) mod tests {
             dir.path().join("state.json"),
         );
         assert_eq!(next.reservation.binding.model_id, "a");
+    }
+
+    fn reasoning_only_length_reply(reasoning: &str, trailing_text: Option<&str>) -> (u16, String) {
+        let mut chunks = vec![format!(
+            "data: {}\n\n",
+            json!({
+                "id": "reasoning-length",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "retry-test-model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"reasoning_content": reasoning},
+                    "finish_reason": null
+                }]
+            })
+        )];
+        if let Some(text) = trailing_text {
+            chunks.push(format!(
+                "data: {}\n\n",
+                json!({
+                    "id": "reasoning-length",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "retry-test-model",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": text},
+                        "finish_reason": null
+                    }]
+                })
+            ));
+        }
+        chunks.push(format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "id": "reasoning-length",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "retry-test-model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "length"
+                }],
+                "usage": {
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 65536,
+                    "total_tokens": 66536,
+                    "completion_tokens_details": {"reasoning_tokens": 65536}
+                }
+            })
+        ));
+        (200, chunks.concat())
+    }
+
+    fn retry_test_tool_call_success() -> (u16, String) {
+        (
+            200,
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "tool-call-success",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "retry-test-model",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_recover_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "Read",
+                                    "arguments": r#"{"path":"proof.v"}"#
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_length_truncation_recovers_with_ephemeral_nudge_and_tool_call() {
+        let truncated_reasoning = "Exhaustive Coq proof attempt that hit max_tokens...";
+        let server = RetryTestServer::new(vec![
+            reasoning_only_length_reply(truncated_reasoning, None),
+            retry_test_tool_call_success(),
+        ]);
+        let executor = test_round_executor();
+        let initial_messages = vec![
+            super::AIMessage::system("You are a theorem proving assistant.".to_string()),
+            super::AIMessage::user("Prove lemma block_bound in proof.v".to_string()),
+        ];
+        let tools = Some(vec![super::ToolDefinition {
+            name: "Read".to_string(),
+            description: "Read a file".to_string(),
+            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }]);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            executor.execute_round(
+                server.client(),
+                test_round_context(),
+                initial_messages,
+                tools,
+                None,
+            ),
+        )
+        .await
+        .expect("reasoning length recovery should finish promptly without backoff")
+        .expect("round should recover on guided second attempt");
+
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0].tool_name, "Read");
+        assert_eq!(result.tool_calls[0].arguments, json!({"path": "proof.v"}));
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let first_messages = requests[0]["messages"].as_array().unwrap();
+        let second_messages = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(first_messages.len(), 2);
+        assert_eq!(second_messages.len(), 3);
+        assert_eq!(
+            &second_messages[..first_messages.len()],
+            first_messages.as_slice(),
+            "recovery must preserve the exact message prefix for KV-cache reuse"
+        );
+        assert_eq!(second_messages[2]["role"], json!("user"));
+        let nudge = second_messages[2]["content"].as_str().unwrap();
+        assert!(nudge.contains("<system_reminder>"));
+        assert!(nudge.contains("output token limit"));
+        assert!(nudge.contains("tool call"));
+        assert!(
+            !nudge.contains(truncated_reasoning),
+            "truncated reasoning trace must not be replayed into the recovery prompt"
+        );
+
+        let events = executor.event_queue.dequeue_batch(64).await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    &event.event,
+                    AgenticEvent::ModelRoundAttemptSuperseded { diagnostic, .. }
+                        if diagnostic.category == "reasoning_token_limit_truncation"
+                ))
+                .count(),
+            1
+        );
+        assert!(events.iter().any(|event| matches!(
+            &event.event,
+            AgenticEvent::ModelRoundCompleted {
+                attempt_count: Some(2),
+                has_tool_calls: true,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_length_truncation_without_tools_recovers_with_text_answer() {
+        let server = RetryTestServer::new(vec![
+            reasoning_only_length_reply("Long reasoning with whitespace tail...", Some("\n\n ")),
+            retry_test_success(),
+        ]);
+        let executor = test_round_executor();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            executor.execute_round(
+                server.client(),
+                test_round_context(),
+                vec![super::AIMessage::user("Answer directly".to_string())],
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("recovery should finish promptly")
+        .expect("round should recover with direct text");
+
+        assert!(result.had_assistant_text);
+        assert!(result.tool_calls.is_empty());
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let second_messages = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(second_messages.len(), 2);
+        let nudge = second_messages[1]["content"].as_str().unwrap();
+        assert!(nudge.contains("<system_reminder>"));
+        assert!(nudge.contains("direct response"));
+        assert!(
+            !nudge.contains("tool call"),
+            "tool-free recovery nudge must not tell the model to call a tool"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_reasoning_only_length_truncation_stops_after_bounded_recoveries() {
+        let server = RetryTestServer::new(vec![reasoning_only_length_reply(
+            "Still spiraling inside reasoning...",
+            None,
+        )]);
+        let executor = test_round_executor();
+        let mut lifecycle = ModelRoundLifecycle::new();
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            executor.execute_round_with_lifecycle(
+                server.client(),
+                test_round_context(),
+                vec![super::AIMessage::user("Solve hard proof".to_string())],
+                None,
+                None,
+                &mut lifecycle,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("bounded reasoning recovery should not stall for 10 retries")
+        .expect_err("repeated reasoning-only truncation should fail cleanly");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("output token limit during internal reasoning")
+                && message.contains("finish_reason=length")
+                && message.contains("3 attempts"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            !message.contains("No effective output received") && !message.contains("10 attempts"),
+            "must not fall through to 10-attempt empty-stream failure: {message}"
+        );
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            1 + RoundExecutor::MAX_REASONING_TRUNCATION_RECOVERIES
+        );
+        assert_eq!(lifecycle.attempts_started(), 3);
+        let req0 = requests[0]["messages"].as_array().unwrap();
+        let req1 = requests[1]["messages"].as_array().unwrap();
+        let req2 = requests[2]["messages"].as_array().unwrap();
+        assert_eq!(req0.len(), 1);
+        assert_eq!(req1.len(), 2);
+        assert_eq!(
+            req2.len(),
+            2,
+            "escalated recovery nudge should replace prior ephemeral nudge instead of stacking"
+        );
+        assert_eq!(req1[0], req0[0]);
+        assert_eq!(req2[0], req0[0]);
+        assert_ne!(req1[1], req2[1]);
+    }
+
+    #[tokio::test]
+    async fn genuine_empty_stream_still_retries_without_reasoning_nudge() {
+        let stop_reasoning_only = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "id": "stop-thinking",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "retry-test-model",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "Hmm"}, "finish_reason": null}]
+            }),
+            json!({
+                "id": "stop-thinking",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "retry-test-model",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+            })
+        );
+        let length_zero_reasoning = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "id": "empty-length",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "retry-test-model",
+                "choices": [{"index": 0, "delta": {"reasoning_content": ""}, "finish_reason": "length"}]
+            })
+        );
+
+        for (label, empty_body) in [
+            ("empty done stream", "data: [DONE]\n\n".to_string()),
+            ("non-length stop reasoning only", stop_reasoning_only),
+            ("length with zero reasoning", length_zero_reasoning),
+        ] {
+            let server = RetryTestServer::new(vec![(200, empty_body), retry_test_success()]);
+            let executor = test_round_executor();
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                executor.execute_round(
+                    server.client(),
+                    test_round_context(),
+                    vec![super::AIMessage::user("Normal retry".to_string())],
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .expect("empty stream retry should complete")
+            .expect("empty stream should recover on retry");
+
+            assert!(result.had_assistant_text, "case={label}");
+            let requests = server.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2, "case={label}");
+            assert_eq!(
+                requests[1]["messages"], requests[0]["messages"],
+                "case={label} must keep normal identical retry without reasoning nudge"
+            );
+            let events = executor.event_queue.dequeue_batch(64).await;
+            assert!(
+                events.iter().any(|event| matches!(
+                    &event.event,
+                    AgenticEvent::ModelRoundAttemptSuperseded { diagnostic, .. }
+                        if diagnostic.category == "no_effective_output"
+                )),
+                "case={label} must still classify as no_effective_output"
+            );
+        }
     }
 }

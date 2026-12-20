@@ -8,46 +8,22 @@
   ],
   "surfaceDefaults": {
     "android": "zh-CN",
-    "web-ui": "zh-CN",
-    "mobile-web": "en-US",
-    "installer": "en-US",
-    "core": "zh-CN"
+    "core": "zh-CN",
+    "superagent": "en-US"
   },
   "surfaceOrders": {
-    "web-ui": [
-      "zh-CN",
-      "en-US",
-      "zh-TW"
-    ],
-    "mobile-web": [
-      "zh-CN",
-      "zh-TW",
-      "en-US"
-    ],
-    "installer": [
-      "en-US",
-      "zh-CN",
-      "zh-TW"
-    ],
     "core": [
       "zh-CN",
       "zh-TW",
       "en-US"
+    ],
+    "superagent": [
+      "en-US",
+      "zh-CN",
+      "zh-TW"
     ]
   },
   "surfaces": {
-    "web-ui": {
-      "resourceRoot": "src/web-ui/src/locales",
-      "loading": "eager-namespaces"
-    },
-    "mobile-web": {
-      "resourceRoot": "src/mobile-web/src/i18n",
-      "loading": "surface-minimal"
-    },
-    "installer": {
-      "resourceRoot": "OpenBitFun-Installer/src/i18n/locales",
-      "loading": "surface-minimal"
-    },
     "core": {
       "resourceRoot": "src/crates/assembly/core/locales",
       "loading": "backend-service"
@@ -55,6 +31,10 @@
     "relay-static-homepage": {
       "resourceRoot": "src/apps/relay-server/static/homepage",
       "loading": "self-contained-static"
+    },
+    "superagent": {
+      "resourceRoot": "src/apps/relay-server/superagent/locales",
+      "loading": "backend-service"
     }
   },
   "locales": [
@@ -80,13 +60,7 @@
         "en-US"
       ],
       "modelLanguageName": "Simplified Chinese",
-      "shortModelInstruction": "使用简体中文",
-      "installer": {
-        "uiCode": "zh",
-        "label": "Chinese",
-        "nativeName": "简体中文",
-        "continueLabel": "继续"
-      }
+      "shortModelInstruction": "使用简体中文"
     },
     {
       "id": "en-US",
@@ -109,13 +83,7 @@
         "zh-CN"
       ],
       "modelLanguageName": "English",
-      "shortModelInstruction": "Use English",
-      "installer": {
-        "uiCode": "en",
-        "label": "English",
-        "nativeName": "English",
-        "continueLabel": "Continue"
-      }
+      "shortModelInstruction": "Use English"
     },
     {
       "id": "zh-TW",
@@ -141,13 +109,7 @@
         "en-US"
       ],
       "modelLanguageName": "Traditional Chinese",
-      "shortModelInstruction": "使用繁體中文",
-      "installer": {
-        "uiCode": "zh-TW",
-        "label": "Traditional Chinese",
-        "nativeName": "繁體中文",
-        "continueLabel": "繼續"
-      }
+      "shortModelInstruction": "使用繁體中文"
     }
   ]
 }

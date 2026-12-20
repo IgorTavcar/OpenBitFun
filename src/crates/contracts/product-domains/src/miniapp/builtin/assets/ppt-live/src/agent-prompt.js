@@ -47,6 +47,13 @@ export function buildAgentPrompt(input) {
   prompt = `先调用 Skill，并且 skill key 必须精确为 \`${PPT_DESIGN_SKILL_KEY}\`。\n${prompt}`;
   if (styleLine) prompt += `\n样式偏好：${styleLine}。`;
 
+  const deckDir = String(input?.deckDir || '').trim().replace(/\/+$/, '');
+  const deckPathRules = deckDir
+    ? `- 本次 deck 根目录为 \`${deckDir}\`（位于助理工作区 \`miniapp/\` 目录下）；请把所有文件直接写到该目录中。
+- 先写 \`${deckDir}/project.json\`，再写 \`${deckDir}/slides/slide-NN.html\`。`
+    : `- 当前 agent 工作区根目录就是 deck 根目录；所有路径均相对该工作区根目录。
+- 先写工作区根目录下的 \`project.json\`，再写工作区根目录下的 \`slides/slide-NN.html\`。`;
+
   prompt += `
 
 ## 节奏（必须，影响用户等待时间）
@@ -62,15 +69,14 @@ export function buildAgentPrompt(input) {
 
 ## 生成文件协议
 
-- 当前 agent 工作区根目录就是 deck 根目录；所有路径均相对该工作区根目录。
-- 先写工作区根目录下的 \`project.json\`，再写工作区根目录下的 \`slides/slide-NN.html\`。
+${deckPathRules}
 - 只有在 \`slide_order\` 引用的每一页都已有完整 HTML 后，才将 \`project.json\` 的 \`status\` 设为 \`"complete"\`。
 - 完成检查只在最后一轮工具批内完成（写完最后一页的同时改 status）；缺什么只补什么，然后立即结束。
 
 ## 约束
 
 - 用户从 OpenBitFun 会话气泡发起请求、在 PPT Live 画布上看结果，生成过程中不会回答提问。如有歧义自行判断最优方案并记录假设。
-- 不要调用 AskUserQuestion、ControlHub、GenerativeUI、ComputerUse 等交互工具。
+- 不要调用 AskUserQuestion、ControlHub、ComputerUse 等交互工具。
 
 ## Authoring subset（生成规则）
 

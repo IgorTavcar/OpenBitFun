@@ -63,6 +63,48 @@ fn timeout_duration(milliseconds: Option<u64>) -> Option<Duration> {
     milliseconds.map(Duration::from_millis)
 }
 
+/// Removes an in-flight request from `pending_requests` if the awaiting future
+/// is cancelled, timed out, or dropped before a response arrives.
+struct PendingRequestGuard {
+    pending: Arc<RwLock<HashMap<u64, oneshot::Sender<MCPResponse>>>>,
+    request_id: u64,
+    armed: bool,
+}
+
+impl PendingRequestGuard {
+    fn new(
+        pending: Arc<RwLock<HashMap<u64, oneshot::Sender<MCPResponse>>>>,
+        request_id: u64,
+    ) -> Self {
+        Self {
+            pending,
+            request_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut guard) = self.pending.try_write() {
+            guard.remove(&self.request_id);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pending = Arc::clone(&self.pending);
+            let request_id = self.request_id;
+            handle.spawn(async move {
+                pending.write().await.remove(&request_id);
+            });
+        }
+    }
+}
+
 impl MCPConnection {
     /// Creates a new local connection instance (stdin/stdout).
     pub fn new_local(stdin: ChildStdin, message_rx: mpsc::UnboundedReceiver<MCPMessage>) -> Self {
@@ -256,6 +298,8 @@ impl MCPConnection {
                     let mut pending = self.pending_requests.write().await;
                     pending.insert(request_id, tx);
                 }
+                let mut pending_guard =
+                    PendingRequestGuard::new(Arc::clone(&self.pending_requests), request_id);
 
                 if let Err(error) = transport
                     .send_request_with_id(request_id, method.clone(), params)
@@ -263,15 +307,20 @@ impl MCPConnection {
                 {
                     let mut pending = self.pending_requests.write().await;
                     pending.remove(&request_id);
+                    pending_guard.disarm();
                     return Err(error);
                 }
 
                 let response = if let Some(request_timeout) = request_timeout {
                     match tokio::time::timeout(request_timeout, rx).await {
-                        Ok(response) => response,
+                        Ok(response) => {
+                            pending_guard.disarm();
+                            response
+                        }
                         Err(_) => {
                             let mut pending = self.pending_requests.write().await;
                             pending.remove(&request_id);
+                            pending_guard.disarm();
                             return Err(MCPRuntimeError::timeout(format!(
                                 "Request timeout for method: {}",
                                 method
@@ -279,7 +328,9 @@ impl MCPConnection {
                         }
                     }
                 } else {
-                    rx.await
+                    let res = rx.await;
+                    pending_guard.disarm();
+                    res
                 };
 
                 match response {

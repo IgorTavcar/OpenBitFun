@@ -74,5 +74,4 @@
   .root[data-expanded="true"] { block-size: clamp(160px, 38cqh, 260px); transition-duration: 700ms; }
   .root[data-expanded="true"] .content { inline-size: 100%; max-inline-size: 100%; block-size: 100%; padding: var(--openbitfun-space-2); }
   .root[data-expanded="true"] .artwork { inline-size: 260px; block-size: 100%; transition-duration: 700ms; }
-  @media (prefers-reduced-motion: reduce) { .root, .artwork, .action::before { transition: none; } }
 }

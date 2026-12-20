@@ -171,10 +171,6 @@
   .divider:hover .actions, .divider:has(:focus-visible) .actions { opacity: 1; pointer-events: auto; }
   .root[data-resizing] .pane, .root[data-resizing] .actions { pointer-events: none; }
 
-  @media (prefers-reduced-motion: reduce) {
-    .resizeHandle::after, .actions { transition: none; }
-  }
-
   @media (hover: none) {
     .actions { opacity: 1; pointer-events: auto; }
     .resizeHandle { inset-inline: calc(-1 * var(--openbitfun-space-3)); }

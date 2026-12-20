@@ -13,13 +13,13 @@
 1. 先阅读仓库根目录的 `AGENTS.md`、本文件和
    [部署手册](../../deploy/miniapp-market/README.md)。
 2. 只修改任务要求涉及的文件；保留工作区里不属于本任务的改动。
-3. `/miniapp/` 是固定的 Vite base，`/miniapp/api/v1` 是固定的 API 前缀。
+3. `/miniapp/` 是固定的网页前缀，`/miniapp/api/v1` 是固定的 API 前缀。
    修改它们会同时影响 Nginx、OAuth callback、桌面客户端和生产链接，不能
    当作普通重命名处理。
 4. 网页必须通过 `src/api.ts` 访问同源 API，并保留 Cookie、CSRF 和统一错误
    envelope 的行为。组件里不要直接拼另一个服务器地址。
-5. 这个站点是独立的小型产品界面，不得导入 `src/web-ui` 的完整 locale
-   目录。用户可见文本要同时维护 `zh-CN`、`zh-TW`、`en-US` fallback。
+5. 这个站点是独立的小型产品界面，不得导入其他界面（如 `src/nsh-ui`）的完整
+   locale 目录。用户可见文本要同时维护 `zh-CN`、`zh-TW`、`en-US` fallback。
 6. 不要把 GitHub client secret、session secret、Cookie、token 或生产
    `.env` 写进源码、日志、截图或提交记录。
 7. 未完成本文件中的最小验证、没有明确 Git commit，或生产健康检查未通过
@@ -32,17 +32,19 @@
 
 | 位置 | 作用 |
 | --- | --- |
-| `src/App.tsx` | 目录、详情、受开关控制的投稿、只读“我的投稿”和管理员审核页面 |
+| `identity/App.tsx` | NSH 网页入口，展示市场、账号登录或登录完成页 |
+| `identity/Market*.tsx` | 目录、详情、投稿、投稿历史和管理员审核页面，使用共享 NSH 组件 |
+| `src/identityHost.ts` | 账号页面的浏览器桥接，复用同源市场 API、语言偏好和桌面回跳 |
+| `src/marketHost.ts` | 市场的浏览器桥接，调用同源 API 并持有文件选择和上传状态 |
 | `src/api.ts` | `/miniapp/api/v1` 客户端、CSRF、登录和下载 URL |
 | `src/types.ts` | 网页使用的 API DTO |
-| `src/MiniAppIcon.tsx` | 将 MiniApp 元数据中的 Lucide 图标名安全解析为图标组件 |
-| `src/GetOpenBitFunCta.tsx` | 目录页和详情页共用的「下载 OpenBitFun 客户端」引流入口 |
+| `identity/marketUi.tsx` | 市场共用图标、面板、操作按钮和 OpenBitFun 下载入口 |
 | `src/links.ts` | 官网与下载页的对外链接常量 |
 | `src/i18n.ts` | `zh-CN`、`zh-TW`、`en-US` 文案与 fallback |
 | `src/format.ts` | 市场页面的日期和数字格式化 |
-| `src/styles.css` | 响应式布局与视觉样式 |
+| `src/market-background.css` | 网页底层的背景，布局和控件样式由 NSH 负责 |
 | `src/api.test.ts` | API 客户端契约测试 |
-| `vite.config.ts` | `/miniapp/` base、本地端口和 API proxy |
+| `vite.config.ts` | 本地静态服务、`/miniapp/` 路由和 API proxy |
 | `public/` | 网页静态资源；见下方"站点图标" |
 | `dist/` | 本地构建产物；由构建生成，不手工修改、不单独部署 |
 
@@ -54,12 +56,11 @@
 去掉了面与面之间的缝隙并放大立方体，否则 16px 下三个面会糊成一团。
 
 改图标时先改 `favicon.svg`，再重新生成这几个 PNG/ICO，保证两者不会漂移。
-`index.html` 里的 `<link rel="icon">` 必须带 `/miniapp/` 前缀——站点不在
+`scripts/build.mjs` 生成的图标链接必须带 `/miniapp/` 前缀——站点不在
 域名根目录下，浏览器默认探测的 `/favicon.ico` 会被 Nginx 挡在 404。
 
-OpenBitFun 桌面端内嵌的原生市场 Scene 不在这里。它位于
-`src/web-ui/src/app/scenes/miniapps/`，通过
-`src/apps/desktop/src/api/miniapp_market_api.rs` 访问市场。
+OpenBitFun 桌面内嵌市场位于 `src/nsh-ui/src/ui/MiniAppMarket.tsx`，通过
+`src/apps/desktop/src/api/miniapp_market_api.rs` 使用市场后端。
 
 ## 市场展示图规格
 
@@ -68,16 +69,15 @@ OpenBitFun 桌面端内嵌的原生市场 Scene 不在这里。它位于
 市场展示图用于列表卡片和详情页。素材形式不做限制，建议画面清晰、主体突出，
 并把关键信息放在画面中部。
 
-网页市场和 OpenBitFun 桌面端的市场都用 `aspect-ratio: 16 / 9` + `object-fit: cover`
+网页市场和 OpenBitFun 桌面端的市场都用 16:9 容器和 `objectFit: "cover"`
 渲染展示图，所以非 16:9 的图会被**居中裁剪**，上下或左右被切掉：
 
 | 位置 | 文件 |
 | --- | --- |
-| 网页卡片 | `src/styles.css` 的 `.card-visual` |
-| 网页详情页 | `src/styles.css` 的 `.detail-gallery` |
-| 桌面端卡片 | `src/web-ui/src/app/scenes/miniapps/views/MiniAppMarketView.scss` |
+| 网页卡片 | `identity/MarketCatalog.tsx` |
+| 网页详情页 | `identity/MarketDetail.tsx` |
 
-改动其中一处必须同步另外两处，否则同一张展示图在两个界面里的裁剪结果会不一致。
+调整裁剪方式时同步检查两个网页入口和桌面市场。
 
 给投稿方的要点：
 
@@ -93,7 +93,7 @@ PNG/JPEG/WebP，单张 ≤ 5 MiB，单边 ≤ 16384px 且总像素 ≤ 40MP。�
 
 市场图片端点保留无 query 的规范化原图，同时支持两个有版本号的 WebP 变体：
 `?variant=compact-v1`（最大边 640px）和 `?variant=large-v1`（最大边 1280px）。
-列表卡片应使用 compact，详情页通过 `srcset` 在两者间选择；变体首次访问时由后端
+列表卡片使用 compact，详情页根据可用宽度选择变体。变体首次访问时由后端
 生成并落盘，之后按 immutable 内容缓存。不要去掉版本号或给端点传任意尺寸，否则
 会破坏缓存边界并放大服务端图片处理成本。
 
@@ -115,9 +115,13 @@ cargo run -p openbitfun-miniapp-market-server
 终端二启动 Vite：
 
 ```bash
-pnpm --dir design-system run build:packages # 首次运行或共享主题/UI 包变更后执行
+pnpm --dir design-system/packages/design-tokens build
+pnpm --dir design-system/packages/theme-openbitfun build
 pnpm run dev:miniapp-market
 ```
+
+开发与生产构建使用仓库固定版本的 NSH CLI。Vite 开发服务器直接提供已构建的
+`dist/`，修改 NSH 源码后重新运行开发命令。
 
 打开 `http://127.0.0.1:1431/miniapp/`。Vite 会把
 `/miniapp/api/*` 代理到 `http://127.0.0.1:9710`。后端不在默认地址时：
@@ -133,7 +137,7 @@ MARKET_DEV_API=http://127.0.0.1:19710 pnpm run dev:miniapp-market
 `MARKET_WEB_SUBMISSIONS_ENABLED=true`；生产保持 `false`。桌面客户端使用
 Bearer token 投稿，不受这个网页开关影响。
 
-`src/api.ts` 和 `SubmitPage` 暂时保留未来可能重新启用的 Web 投稿实现；它们存在
+`src/api.ts` 和 `identity/MarketPublisher.tsx` 保留可重新启用的 Web 投稿实现；它们存在
 不代表生产能力已开放。所有入口必须只根据后端 `/config` 返回的
 `webSubmissionsEnabled` 显示，配置加载失败时按关闭处理。不要增加仅由前端常量、
 URL 参数或本地存储绕过的开关。

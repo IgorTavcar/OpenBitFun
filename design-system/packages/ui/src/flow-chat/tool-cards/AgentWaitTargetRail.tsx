@@ -46,7 +46,7 @@ export function AgentWaitTargetRail({ items, previousLabel, nextLabel }: AgentWa
     const step = Math.max(32, viewport.clientWidth * 0.72);
     const left = Math.max(0, Math.min(viewport.scrollLeft + direction * step, viewport.scrollWidth - viewport.clientWidth));
     if (typeof viewport.scrollTo === 'function') {
-      viewport.scrollTo({ left, behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      viewport.scrollTo({ left, behavior: 'smooth' });
     } else {
       viewport.scrollLeft = left;
       updateScroll();

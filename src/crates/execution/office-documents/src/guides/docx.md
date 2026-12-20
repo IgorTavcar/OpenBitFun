@@ -14,7 +14,7 @@ Every block is an object with `type`. Text fields take either `text` (plain stri
 | `paragraph` | `text`/`runs`, `style` (`normal` `title` `subtitle` `caption`), `align` (`left` `center` `right` `justify`), `indent_cm`, `first_line_indent_cm` (negative = hanging), `space_before_pt`, `space_after_pt`, `line_spacing` (multiple, e.g. 1.5) |
 | `list` | `ordered` (bool), `start`, `items`: strings or `{text/runs, level}` (level 0–8 nests) |
 | `table` | `rows`: array of rows; a cell is a string/number or `{text/runs, bold, color, fill, align, colspan}`; `header_rows` (default 1), `column_widths_cm`, `borders` (default true), `font_size_pt`, `caption` |
-| `image` | `src` (absolute local path or data URL; PNG/JPEG/GIF/BMP), `width_cm` and/or `height_cm` (aspect kept when one is given; default = natural size capped at the text width), `align`, `caption`, `alt`. After embedding, `read` shows `asset`; pass `asset` instead of `src` to reuse an embedded picture |
+| `image` | `src` (workspace path — absolute or relative — `openbitfun://` URI, or data URL; PNG/JPEG/GIF/BMP), `width_cm` and/or `height_cm` (aspect kept when one is given; default = natural size capped at the text width), `align`, `caption`, `alt`. After embedding, `read` shows `asset`; pass `asset` instead of `src` to reuse an embedded picture |
 | `code` | `text`, `language` |
 | `quote` | `text`/`runs` |
 | `page_break` | — |

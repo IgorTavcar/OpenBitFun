@@ -102,6 +102,7 @@ impl RuntimeIpcClient {
             return Err(RuntimeIpcClientError::InvalidTimeout);
         }
         if discovery.protocol_version != PROTOCOL_VERSION
+            && discovery.protocol_version != 19
             && discovery.protocol_version != crate::protocol::LEGACY_WORKSPACE_PATH_PROTOCOL_VERSION
         {
             return Err(RuntimeIpcClientError::IncompatibleProtocol {

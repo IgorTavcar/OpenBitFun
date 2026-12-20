@@ -5,7 +5,7 @@ import {
   RpcMessageSchema,
   type RpcErrorObject,
 } from "./protocol"
-import { logEvent, logError, rpcMessageSummary } from "./log"
+import { getLogLevel, logEvent, logError, rpcMessageSummary } from "./log"
 
 export type RpcTransport = {
   write(data: Uint8Array): number | void | Promise<number | void>
@@ -219,7 +219,9 @@ export class RpcPeer {
     }
 
     const message = parsed.data
-    logEvent("rpc.receive", { ...rpcMessageSummary(message), frame_bytes: payload.byteLength }, "debug")
+    if (getLogLevel() === "trace") {
+      logEvent("rpc.receive", { ...rpcMessageSummary(message), frame_bytes: payload.byteLength }, "trace")
+    }
     if ("method" in message) {
       void this.#dispatch(message.method, message.params, "id" in message ? message.id : undefined)
       return
@@ -295,7 +297,9 @@ export class RpcPeer {
   async #send(message: unknown) {
     this.#assertOpen()
     const frame = encodeFrame(message, this.#maxFrameBytes)
-    logEvent("rpc.send", { ...rpcMessageSummary(message), frame_bytes: frame.byteLength - 4 }, "debug")
+    if (getLogLevel() === "trace") {
+      logEvent("rpc.send", { ...rpcMessageSummary(message), frame_bytes: frame.byteLength - 4 }, "trace")
+    }
     const write = this.#writeTail.then(async () => {
       this.#assertOpen()
       const written = await this.#transport.write(frame)

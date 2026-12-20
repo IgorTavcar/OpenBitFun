@@ -4,10 +4,11 @@
 //! desktop/system domains. ControlHub may still share the common error envelope
 //! types, but it no longer owns these Computer Use behaviors.
 
+use super::computer_use_program::{self, Feedback};
 use crate::agentic::tools::computer_use_host::{
-    AppSelector, AppWaitPredicate, ClickTarget, ComputerUseHostRef, InteractiveClickParams,
-    InteractiveScrollParams, InteractiveTypeTextParams, InteractiveViewOpts, VisualClickParams,
-    VisualMarkViewOpts,
+    AppSelector, AppStateReadOptions, AppWaitPredicate, ClickTarget, ComputerUseHostRef,
+    InteractiveClickParams, InteractiveScrollParams, InteractiveTypeTextParams,
+    InteractiveViewOpts, VisualClickParams, VisualMarkViewOpts,
 };
 use crate::agentic::tools::framework::{Tool, ToolResult, ToolUseContext};
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
@@ -20,7 +21,7 @@ use super::control_hub::{coded_tool_error, err_response, ControlHubError, ErrorC
 
 /// Opening a URL gives no observation; page tools are preferred, while native
 /// browser chrome and dialogs remain available through desktop control.
-const OPEN_URL_ROUTING_NOTE: &str = "The page opened in the user's default browser; this result gives no observation. Prefer ControlHub domain=\"browser\" for page content (browser.connect, then snapshot). For native browser chrome or dialogs, use ComputerUse with the intended application and a fresh observation.";
+const OPEN_URL_ROUTING_NOTE: &str = r#"The URL opened in the default browser. This gives no observation. If ControlHub domain="browser" is available and the user has authorized that browser, select the existing tab with browser.connect using a unique target_url or target_title, then snapshot. Use browser.navigate with observe="snapshot" only for a new navigation. Use ComputerUse for native browser chrome or dialogs after observing the intended window. Respect browser permission denial and disconnect."#;
 
 /// Routing note attached to successful `system.open_file` results. The file
 /// opens in an external application window the agent cannot see from this
@@ -50,7 +51,7 @@ fn clipboard_output_limit(params: &Value) -> OpenBitFunResult<usize> {
     }
 }
 
-const APP_BATCH_SHAPE: &str = r#"{"action":"app_batch","app":{"pid":123},"steps":[{"action":"app_type_text","text":"query"},{"action":"app_key_chord","keys":["return"]}]}"#;
+const APP_BATCH_SHAPE: &str = r#"{"action":"app_batch","app":{"pid":123},"steps":[{"action":"app_type_text","text":"query"},{"action":"app_click","target":{"kind":"node_idx","idx":7}}]}"#;
 
 /// Top-level keys the dispatcher still reads as compatibility aliases even
 /// though the published schema no longer lists them.
@@ -118,7 +119,7 @@ fn parse_app_program(
                 coded_tool_error(
                     ErrorCode::InvalidParams,
                     format!(
-                        "Invalid app program: steps[{index}] (action {step_action}): {e}. Each step uses one of app_click, app_type_text, app_key_chord, app_scroll, app_drag or wait with that action's fields. No step was executed."
+                        "Invalid app program: steps[{index}] (action {step_action}): {e}. Each step uses one of app_click, app_hover, app_type_text, app_key_chord, app_scroll, app_drag, app_set_value, app_select_text, app_perform_action or wait with that action's fields. No step was executed."
                     ),
                 )
             })
@@ -216,6 +217,59 @@ fn include_app_state_image(params: &Value) -> OpenBitFunResult<bool> {
             "include_image must be a boolean",
         )),
     }
+}
+
+fn parse_optional_bool(params: &Value, key: &str, default: bool) -> OpenBitFunResult<bool> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(coded_tool_error(
+            ErrorCode::InvalidParams,
+            format!("{key} must be a boolean"),
+        )),
+    }
+}
+
+fn parse_read_options(
+    params: &Value,
+    include_image: bool,
+) -> OpenBitFunResult<AppStateReadOptions> {
+    let max_depth = match params.get("max_depth") {
+        None | Some(Value::Null) => 32u32,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n >= 1)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                coded_tool_error(
+                    ErrorCode::InvalidParams,
+                    "max_depth must be a positive integer",
+                )
+            })?,
+    };
+    let max_elements = match params.get("max_elements") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|n| *n >= 1)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    coded_tool_error(
+                        ErrorCode::InvalidParams,
+                        "max_elements must be a positive integer",
+                    )
+                })?,
+        ),
+    };
+    Ok(AppStateReadOptions {
+        max_depth,
+        max_elements,
+        focus_window_only: parse_optional_bool(params, "focus_window_only", true)?,
+        include_image,
+        show_diff: parse_optional_bool(params, "show_diff", false)?,
+        include_menus: parse_optional_bool(params, "include_menus", false)?,
+        details: parse_optional_bool(params, "details", false)?,
+    })
 }
 
 impl Default for ComputerUseActions {
@@ -380,9 +434,8 @@ impl ComputerUseActions {
             | "interactive_scroll"
             | "build_visual_mark_view"
             | "visual_click" => {
-                let text_only = !context.primary_model_supports_image_understanding();
                 return self
-                    .handle_desktop_ax(host, action, params, text_only, Some(context))
+                    .handle_desktop_ax(host, action, params, Some(context))
                     .await;
             }
             "focus_display" => {
@@ -459,7 +512,6 @@ impl ComputerUseActions {
         host: &ComputerUseHostRef,
         action: &str,
         params: &Value,
-        text_only: bool,
         context: Option<&ToolUseContext>,
     ) -> OpenBitFunResult<Vec<ToolResult>> {
         // ── Helpers ─────────────────────────────────────────────────
@@ -490,8 +542,51 @@ impl ComputerUseActions {
         fn parse_click_target(v: &Value) -> OpenBitFunResult<ClickTarget> {
             if v.get("kind").is_some() {
                 return serde_json::from_value(v.clone()).map_err(|e| {
-                    coded_tool_error(ErrorCode::InvalidParams, format!("bad ClickTarget: {} (expected {{\"kind\":\"node_idx\", \"idx\":N}}, {{\"kind\":\"image_xy\",\"x\":0,\"y\":0}}, {{\"kind\":\"image_grid\",\"x0\":0,\"y0\":0,\"width\":300,\"height\":300,\"rows\":15,\"cols\":15,\"row\":7,\"col\":7,\"intersections\":true}}, {{\"kind\":\"visual_grid\",\"rows\":15,\"cols\":15,\"row\":7,\"col\":7,\"intersections\":true}}, {{\"kind\":\"screen_xy\",\"x\":0,\"y\":0}}, or {{\"kind\":\"ocr_text\",\"needle\":\"...\"}})",
+                    coded_tool_error(ErrorCode::InvalidParams, format!("bad ClickTarget: {} (expected {{\"kind\":\"node_idx\",\"idx\":N}}, {{\"kind\":\"ocr_text\",\"needle\":\"...\"}}, {{\"kind\":\"rel_xy\",\"x\":500,\"y\":300}}, or {{\"kind\":\"image_xy\",\"x\":0,\"y\":0,\"screenshot_id\":\"...\"}})",
                         e))
+                });
+            }
+            if let Some(rel) = v.get("rel_xy") {
+                let (rx, ry) = if let Some(arr) = rel.as_array() {
+                    if arr.len() != 2 {
+                        return Err(coded_tool_error(
+                            ErrorCode::InvalidParams,
+                            "rel_xy array must have exactly 2 integers [x, y] in 0..=999",
+                        ));
+                    }
+                    let x = arr[0].as_i64().ok_or_else(|| {
+                        coded_tool_error(ErrorCode::InvalidParams, "rel_xy[0] must be an integer")
+                    })?;
+                    let y = arr[1].as_i64().ok_or_else(|| {
+                        coded_tool_error(ErrorCode::InvalidParams, "rel_xy[1] must be an integer")
+                    })?;
+                    (x, y)
+                } else {
+                    let x = rel.get("x").and_then(|x| x.as_i64()).ok_or_else(|| {
+                        coded_tool_error(
+                            ErrorCode::InvalidParams,
+                            "rel_xy target requires integer x in 0..=999",
+                        )
+                    })?;
+                    let y = rel.get("y").and_then(|y| y.as_i64()).ok_or_else(|| {
+                        coded_tool_error(
+                            ErrorCode::InvalidParams,
+                            "rel_xy target requires integer y in 0..=999",
+                        )
+                    })?;
+                    (x, y)
+                };
+                if !(0..=999).contains(&rx) || !(0..=999).contains(&ry) {
+                    return Err(coded_tool_error(
+                        ErrorCode::InvalidParams,
+                        format!(
+                            "rel_xy coordinates ({rx}, {ry}) must be integers in 0..=999 (1000 is out of bounds)"
+                        ),
+                    ));
+                }
+                return Ok(ClickTarget::RelXy {
+                    x: rx as u16,
+                    y: ry as u16,
                 });
             }
             if let Some(idx) = v.get("node_idx").and_then(|x| x.as_u64()) {
@@ -607,7 +702,7 @@ impl ComputerUseActions {
                     needle: needle.to_string(),
                 });
             }
-            Err(coded_tool_error(ErrorCode::InvalidParams, "unsupported ClickTarget. Use {\"kind\":\"node_idx\",\"idx\":N}, {\"node_idx\":N}, {\"kind\":\"image_xy\",\"x\":0,\"y\":0}, {\"image_xy\":{\"x\":0,\"y\":0}}, {\"kind\":\"image_grid\",\"x0\":0,\"y0\":0,\"width\":300,\"height\":300,\"rows\":15,\"cols\":15,\"row\":7,\"col\":7,\"intersections\":true}, {\"kind\":\"visual_grid\",\"rows\":15,\"cols\":15,\"row\":7,\"col\":7,\"intersections\":true}, {\"kind\":\"screen_xy\",\"x\":0,\"y\":0}, or {\"ocr_text\":{\"needle\":\"...\"}}."))
+            Err(coded_tool_error(ErrorCode::InvalidParams, "unsupported ClickTarget. Use {\"kind\":\"node_idx\",\"idx\":N}, {\"kind\":\"ocr_text\",\"needle\":\"...\"}, {\"kind\":\"rel_xy\",\"x\":500,\"y\":300}, or {\"kind\":\"image_xy\",\"x\":0,\"y\":0,\"screenshot_id\":\"...\"}."))
         }
 
         fn parse_wait_predicate(v: &Value) -> OpenBitFunResult<AppWaitPredicate> {
@@ -703,8 +798,23 @@ impl ComputerUseActions {
                 "node_count": snap.nodes.len(),
                 "has_screenshot": snap.screenshot.is_some(),
             });
-            if let Some(shot) = snap.screenshot.as_ref() {
-                if let Some(obj) = v.as_object_mut() {
+            if let Some(obj) = v.as_object_mut() {
+                if snap.truncated {
+                    obj.insert("truncated".to_string(), json!(true));
+                }
+                if snap.has_unreadable_elements {
+                    obj.insert("has_unreadable_elements".to_string(), json!(true));
+                }
+                if snap.tree_diff_applied {
+                    obj.insert("tree_diff_applied".to_string(), json!(true));
+                }
+                if let Some(prev_id) = snap.previous_observation_id.as_ref() {
+                    obj.insert("previous_observation_id".to_string(), json!(prev_id));
+                }
+                if let Some(notice) = snap.external_activity_notice.as_ref() {
+                    obj.insert("external_activity_notice".to_string(), json!(notice));
+                }
+                if let Some(shot) = snap.screenshot.as_ref() {
                     obj.insert("screenshot_meta".to_string(), screenshot_meta_json(shot));
                 }
             }
@@ -932,6 +1042,8 @@ impl ComputerUseActions {
             result_with_optional_screenshot(data, summary, shot_opt)
         }
 
+        let text_only =
+            context.is_some_and(|ctx| ctx.image_observation_unavailable_reason().is_some());
         // These actions only make sense with a marked-up screenshot the model
         // can look at; text-only models are steered to the AX/OCR text paths.
         if text_only
@@ -946,7 +1058,7 @@ impl ComputerUseActions {
             return Err(coded_tool_error(
                 ErrorCode::NotAvailable,
                 format!(
-                    "`{}` requires a vision-capable primary model (its result is a marked-up screenshot). Use `describe_screen` or `get_app_state` to observe as text, then act with `app_click`, `click_target`, `move_to_text`, or `key_chord`.",
+                    "`{}` requires a vision-capable primary model (its result is a marked-up screenshot). Use `describe_screen` or `get_app_state` to observe as text, then act with `app_click`, `app_type_text`, `app_batch`, or `key_chord`.",
                     action
                 ),
             ));
@@ -972,7 +1084,15 @@ impl ComputerUseActions {
         // An omitted selector follows the window bound by the control session;
         // the host resolves the empty selector to that binding. Without one it
         // stays an error, so the human's frontmost app is never chosen.
-        let bound_target = host.control_snapshot().target.is_some();
+        let control = host.control_snapshot();
+        let frame_only = params.get("feedback").and_then(Value::as_str) == Some("frame");
+        if frame_only
+            && (text_only || !computer_use_program::frame_available(host.as_ref(), &control))
+        {
+            return Err(coded_tool_error(ErrorCode::NotAvailable,
+                "[FRAME_FEEDBACK_UNAVAILABLE] Observe a bound window with a vision-capable model and window-frame-feedback-v1 host. No input was sent."));
+        }
+        let bound_target = control.target.is_some();
         let parse_selector = |params: &Value| -> OpenBitFunResult<AppSelector> {
             if bound_target && params.get("app").is_none_or(Value::is_null) {
                 return Ok(AppSelector::default());
@@ -1063,22 +1183,13 @@ impl ComputerUseActions {
                 if text_only {
                     return Err(coded_tool_error(
                         ErrorCode::NotAvailable,
-                        "zoom returns an image and requires a vision-capable primary model; read tree_text from get_app_state instead",
+                        "zoom requires a vision-capable primary model with an API format that carries images in tool results. Read tree_text from get_app_state or use describe_screen for OCR.",
                     ));
                 }
                 if params.get("include_image").and_then(Value::as_bool) == Some(false) {
                     return Err(coded_tool_error(
                         ErrorCode::InvalidParams,
                         "zoom returns an image; omit include_image or set it to true",
-                    ));
-                }
-                if context.is_some_and(|context| {
-                    let facts = context.primary_model_facts();
-                    !facts.api_format.is_empty() && !facts.multimodal_tool_output_supported()
-                }) {
-                    return Err(coded_tool_error(
-                        ErrorCode::NotAvailable,
-                        "zoom images need a model API format that carries images in tool results (Anthropic, OpenAI Chat/Responses or Gemini); read tree_text from get_app_state instead",
                     ));
                 }
                 if !host
@@ -1124,30 +1235,54 @@ impl ComputerUseActions {
                     Some(&shot),
                 )])
             }
+            "get_app_state" if frame_only => {
+                let app = parse_selector(params)?;
+                let cancelled = || {
+                    context
+                        .and_then(ToolUseContext::cancellation_token)
+                        .is_some_and(|token| token.is_cancelled())
+                };
+                if cancelled() {
+                    return Err(OpenBitFunError::tool(
+                        "[CONTROL_CANCELLED] No window frame was requested.",
+                    ));
+                }
+                let shot = host.capture_window_frame().await?;
+                if cancelled()
+                    || !computer_use_program::same_active_control(
+                        &control,
+                        &host.control_snapshot(),
+                    )
+                {
+                    return Err(OpenBitFunError::tool("[CONTROL_STALE] Discarded a window frame after cancellation or target change."));
+                }
+                let data = json!({
+                    "action":action, "target_app":app, "feedback":"frame", "window":control.target,
+                    "screenshot_meta":screenshot_meta_json(&shot),
+                    "verification":"Window pixels only. Use full get_app_state before choosing AX nodes."
+                });
+                Ok(vec![result_with_optional_screenshot(
+                    data,
+                    None,
+                    Some(&shot),
+                )])
+            }
             "get_app_state" => {
                 let app = parse_selector(params)?;
-                let include_image = include_app_state_image(params)?;
-                let max_depth = params
-                    .get("max_depth")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(32) as u32;
-                let focus_window_only = params
-                    .get("focus_window_only")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let include_image = !text_only && include_app_state_image(params)?;
+                let read_opts = parse_read_options(params, include_image)?;
                 let snap = host
-                    .get_app_state_with_options(
-                        app.clone(),
-                        max_depth,
-                        focus_window_only,
-                        include_image,
-                    )
+                    .get_app_state_with_read_options(app.clone(), read_opts)
                     .await?;
+                let diff_tag = if snap.tree_diff_applied { ", diff" } else { "" };
+                let trunc_tag = if snap.truncated { ", truncated" } else { "" };
                 let summary = format!(
-                    "AX state for {} (digest={}, {} nodes)",
+                    "AX state for {} (digest={}, {} nodes{}{})",
                     snap.app.name,
                     &snap.digest[..snap.digest.len().min(12)],
-                    snap.nodes.len()
+                    snap.nodes.len(),
+                    diff_tag,
+                    trunc_tag,
                 );
                 let data = json!({
                     "target_app": app,
@@ -1180,10 +1315,12 @@ impl ComputerUseActions {
                     Some(summary),
                 )])
             }
-            "app_batch" | "app_drag" | "app_click" | "app_type_text" | "app_scroll"
-            | "app_key_chord" => {
+            "app_batch" | "app_drag" | "app_click" | "app_hover" | "app_type_text"
+            | "app_scroll" | "app_key_chord" | "app_set_value" | "app_select_text"
+            | "app_perform_action" => {
                 let app = parse_selector(params)?;
-                let include_image = include_app_state_image(params)?;
+                let include_image = !text_only && include_app_state_image(params)?;
+                let read_opts = parse_read_options(params, include_image)?;
                 // Legacy single-action calls are syntax aliases for a one-step
                 // input program. No separate input+capture execution path exists.
                 let raw = if action == "app_batch" {
@@ -1199,11 +1336,16 @@ impl ComputerUseActions {
                             "mouse_button",
                             "modifier_keys",
                             "wait_ms_after",
+                            "hold_ms",
                         ],
+                        "app_hover" => &["target"],
                         "app_type_text" => &["text", "focus"],
                         "app_scroll" => &["dx", "dy", "focus"],
                         "app_key_chord" => &["keys", "focus_idx"],
                         "app_drag" => &["from", "to", "mouse_button", "duration_ms"],
+                        "app_set_value" => &["idx", "value"],
+                        "app_select_text" => &["idx", "text", "prefix", "suffix", "selection_type"],
+                        "app_perform_action" => &["idx", "ax_action"],
                         _ => unreachable!(),
                     };
                     let mut step = json!({"action":action});
@@ -1216,6 +1358,15 @@ impl ComputerUseActions {
                             } else {
                                 value.clone()
                             };
+                        }
+                    }
+                    if matches!(
+                        action,
+                        "app_set_value" | "app_select_text" | "app_perform_action"
+                    ) && step.get("idx").is_none()
+                    {
+                        if let Some(value) = params.get("node_idx") {
+                            step["idx"] = value.clone();
                         }
                     }
                     if action == "app_click" && step.get("wait_ms_after").is_none() {
@@ -1250,12 +1401,32 @@ impl ComputerUseActions {
                     super::computer_use_program::validate_step(step)
                         .map_err(|e| coded_tool_error(ErrorCode::InvalidParams, e))?;
                 }
-                let result = super::computer_use_program::execute(
+                // A later unsupported chord must not leave earlier fields
+                // modified. This is an explicit host capability, never inferred
+                // from the controller OS or the absence of another capability.
+                let caps = host.control_snapshot().capabilities;
+                if caps
+                    .iter()
+                    .any(|cap| cap == "foreground-only-key-chords-v1")
+                {
+                    if let Some(index) = steps.iter().position(|step| matches!(
+                        step, crate::agentic::tools::computer_use_host::AppInputAction::KeyChord { .. }
+                    )) {
+                        return Err(OpenBitFunError::tool(format!(
+                            "[FOREGROUND_REQUIRED] steps[{index}] requests app_key_chord, which this host cannot direct to an app. No step was executed. Use an observed button or, if foreground control is allowed, activate the target and use global key_chord separately."
+                        )));
+                    }
+                }
+                let result = computer_use_program::execute_with_options(
                     host.as_ref(),
                     app,
                     steps,
                     context,
-                    include_image,
+                    if frame_only {
+                        Feedback::Frame
+                    } else {
+                        Feedback::Full(read_opts)
+                    },
                 )
                 .await;
                 let mut data = result.receipt;
@@ -1282,7 +1453,15 @@ impl ComputerUseActions {
                         .cloned()
                         .unwrap_or(Value::Null);
                 }
-                if let Some(snapshot) = result.snapshot.as_ref() {
+                if let Some(shot) = result.frame.as_ref() {
+                    data["screenshot_meta"] = screenshot_meta_json(shot);
+                    data["window"] = json!(control.target);
+                    Ok(vec![result_with_optional_screenshot(
+                        data,
+                        None,
+                        Some(shot),
+                    )])
+                } else if let Some(snapshot) = result.snapshot.as_ref() {
                     data["app_state"] = snap_state_json(snapshot);
                     Ok(vec![snap_result(data, None, snapshot)])
                 } else {
@@ -1306,9 +1485,16 @@ impl ComputerUseActions {
                     .get("poll_ms")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(150) as u32;
-                let after = host
+                let include_image = !text_only && include_app_state_image(params)?;
+                let mut after = host
                     .app_wait_for(app.clone(), predicate.clone(), timeout_ms, poll_ms)
                     .await?;
+                // Wait providers return a matching AX snapshot with optional pixels.
+                // Strip both the attachment and its targeting metadata when the
+                // next model request cannot carry them or the caller opted out.
+                if !include_image {
+                    after.screenshot = None;
+                }
                 let data = json!({
                     "target_app": app,
                     "background_input": bg,
@@ -1982,7 +2168,7 @@ mod tests {
                 });
                 let host: h::ComputerUseHostRef = recorded.clone();
                 let result = ComputerUseActions::new().handle_desktop_ax(&host, action,
-                    &json!({"app":{"pid":73},"target":{"node_idx":17},"focus":{"node_idx":17},"text":"fixture text","keys":["return"],"dy":80}), true, None).await.unwrap();
+                    &json!({"app":{"pid":73},"target":{"node_idx":17},"focus":{"node_idx":17},"text":"fixture text","keys":["return"],"dy":80}), None).await.unwrap();
                 let data = result[0].content();
                 assert_eq!(data["action_status"], "failed");
                 assert_eq!(data["input_may_have_been_submitted"], true);
@@ -2037,7 +2223,7 @@ mod tests {
                 // Repeated identical AX digests are legitimate for custom-rendered apps.
                 for _ in 0..3 {
                     let result = dispatcher
-                        .handle_desktop_ax(&host, action, &params, true, None)
+                        .handle_desktop_ax(&host, action, &params, None)
                         .await
                         .unwrap();
                     let data = result[0].content();
@@ -2079,7 +2265,7 @@ mod tests {
         ] {
             assert!(
                 ComputerUseActions::new()
-                    .handle_desktop_ax(&host, action, &params, true, None)
+                    .handle_desktop_ax(&host, action, &params, None)
                     .await
                     .is_err(),
                 "{action}"
@@ -2103,6 +2289,9 @@ mod tests {
         assert!(OPEN_URL_ROUTING_NOTE.contains("ComputerUse"));
         assert!(OPEN_URL_ROUTING_NOTE.contains("ControlHub domain=\"browser\""));
         assert!(OPEN_URL_ROUTING_NOTE.contains("browser.connect"));
+        assert!(OPEN_URL_ROUTING_NOTE.contains("existing tab"));
+        assert!(OPEN_URL_ROUTING_NOTE.contains("user has authorized"));
+        assert!(OPEN_URL_ROUTING_NOTE.contains("browser.navigate"));
         assert!(OPEN_URL_ROUTING_NOTE.contains("snapshot"));
     }
 
@@ -2115,5 +2304,157 @@ mod tests {
         assert!(OPEN_FILE_ROUTING_NOTE.contains("ComputerUse desktop"));
         assert!(OPEN_FILE_ROUTING_NOTE.contains("screenshot"));
         assert!(!OPEN_FILE_ROUTING_NOTE.contains("browser"));
+    }
+
+    #[derive(Debug, Default)]
+    struct SemanticAndDiffHost {
+        read_opts: Mutex<Vec<h::AppStateReadOptions>>,
+        dispatched: Mutex<Vec<h::AppInputAction>>,
+    }
+
+    #[async_trait::async_trait]
+    impl h::ComputerUseHost for SemanticAndDiffHost {
+        async fn permission_snapshot(&self) -> OpenBitFunResult<h::ComputerUsePermissionSnapshot> {
+            panic!("unexpected")
+        }
+        async fn request_accessibility_permission(&self) -> OpenBitFunResult<()> {
+            panic!("unexpected")
+        }
+        async fn request_screen_capture_permission(&self) -> OpenBitFunResult<()> {
+            panic!("unexpected")
+        }
+        async fn screenshot_display(
+            &self,
+            _: h::ComputerUseScreenshotParams,
+        ) -> OpenBitFunResult<h::ComputerScreenshot> {
+            panic!("unexpected")
+        }
+        fn map_image_coords_to_pointer(&self, _: i32, _: i32) -> OpenBitFunResult<(i32, i32)> {
+            panic!("unexpected")
+        }
+        fn map_normalized_coords_to_pointer(&self, _: i32, _: i32) -> OpenBitFunResult<(i32, i32)> {
+            panic!("unexpected")
+        }
+        async fn mouse_move(&self, _: i32, _: i32) -> OpenBitFunResult<()> {
+            panic!("unexpected")
+        }
+        async fn pointer_move_relative(&self, _: i32, _: i32) -> OpenBitFunResult<()> {
+            panic!("unexpected")
+        }
+        async fn mouse_click(&self, _: &str) -> OpenBitFunResult<()> {
+            panic!("unexpected")
+        }
+        async fn scroll(&self, _: i32, _: i32) -> OpenBitFunResult<()> {
+            panic!("unexpected")
+        }
+        async fn key_chord(&self, _: Vec<String>) -> OpenBitFunResult<()> {
+            panic!("unexpected")
+        }
+        async fn type_text(&self, _: &str) -> OpenBitFunResult<()> {
+            panic!("unexpected")
+        }
+        async fn wait_ms(&self, _: u64) -> OpenBitFunResult<()> {
+            panic!("unexpected")
+        }
+        async fn computer_use_session_snapshot(&self) -> h::ComputerUseSessionSnapshot {
+            h::ComputerUseSessionSnapshot::default()
+        }
+        async fn get_app_state_with_read_options(
+            &self,
+            _: h::AppSelector,
+            options: h::AppStateReadOptions,
+        ) -> OpenBitFunResult<h::AppStateSnapshot> {
+            self.read_opts.lock().unwrap().push(options.clone());
+            let mut snap = unchanged_snapshot();
+            snap.truncated = true;
+            snap.has_unreadable_elements = true;
+            snap.tree_diff_applied = options.show_diff;
+            snap.previous_observation_id = options.show_diff.then(|| "obs-prev".into());
+            snap.external_activity_notice = Some("Window changed externally".into());
+            Ok(snap)
+        }
+        async fn dispatch_app_input(
+            &self,
+            _: h::AppSelector,
+            action: h::AppInputAction,
+        ) -> OpenBitFunResult<()> {
+            self.dispatched.lock().unwrap().push(action);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn read_options_rel_xy_hold_ms_and_semantic_actions_round_trip() {
+        let recorded = Arc::new(SemanticAndDiffHost::default());
+        let host: h::ComputerUseHostRef = recorded.clone();
+        let actions = ComputerUseActions::new();
+
+        // 1. get_app_state propagates read options and snapshot telemetry.
+        let res = actions
+            .handle_desktop_ax(
+                &host,
+                "get_app_state",
+                &json!({
+                    "app": {"pid": 73},
+                    "show_diff": true,
+                    "max_depth": 40,
+                    "max_elements": 1500,
+                    "include_menus": true,
+                    "details": true,
+                    "include_image": false
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let state = &res[0].content()["app_state"];
+        assert_eq!(state["truncated"], true);
+        assert_eq!(state["has_unreadable_elements"], true);
+        assert_eq!(state["tree_diff_applied"], true);
+        assert_eq!(state["previous_observation_id"], "obs-prev");
+        assert_eq!(
+            state["external_activity_notice"],
+            "Window changed externally"
+        );
+        let opts = recorded.read_opts.lock().unwrap()[0].clone();
+        assert!(opts.show_diff && opts.include_menus && opts.details);
+        assert_eq!(opts.max_depth, 40);
+        assert_eq!(opts.max_elements, Some(1500));
+
+        // 2. rel_xy out-of-bounds (1000) is rejected before dispatch.
+        assert!(actions
+            .handle_desktop_ax(
+                &host,
+                "app_click",
+                &json!({"app":{"pid":73},"target":{"rel_xy":[1000, 500]}}),
+                None,
+            )
+            .await
+            .is_err());
+
+        // 3. app_batch with rel_xy, hold_ms, app_hover, app_set_value, app_select_text, app_perform_action.
+        let batch = actions
+            .handle_desktop_ax(
+                &host,
+                "app_batch",
+                &json!({
+                    "app": {"pid": 73},
+                    "show_diff": true,
+                    "include_image": false,
+                    "steps": [
+                        {"action":"app_hover","target":{"kind":"rel_xy","x":500,"y":250}},
+                        {"action":"app_click","target":{"kind":"rel_xy","x":500,"y":250},"hold_ms":300},
+                        {"action":"app_set_value","idx":4,"value":"updated"},
+                        {"action":"app_select_text","idx":4,"text":"date","prefix":"up","selection_type":"cursor_after"},
+                        {"action":"app_perform_action","idx":5,"ax_action":"invoke"}
+                    ]
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch[0].content()["completed_steps"], 5);
+        assert_eq!(batch[0].content()["app_state"]["tree_diff_applied"], true);
+        assert_eq!(recorded.dispatched.lock().unwrap().len(), 5);
     }
 }

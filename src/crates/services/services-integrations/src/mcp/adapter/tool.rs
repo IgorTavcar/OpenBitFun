@@ -104,6 +104,23 @@ fn truncate_for_assistant(text: String, max_result_text_chars: usize) -> String 
     )
 }
 
+pub fn extract_mcp_tool_result_images(result: &MCPToolResult) -> Vec<(String, String)> {
+    result
+        .content
+        .iter()
+        .flatten()
+        .filter_map(|item| match item {
+            MCPToolResultContent::Image { data, mime_type }
+                if !data.trim().is_empty()
+                    && mime_type.trim().to_ascii_lowercase().starts_with("image/") =>
+            {
+                Some((mime_type.trim().to_string(), data.trim().to_string()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn render_mcp_tool_result_for_assistant(
     tool_name: &str,
     result: &MCPToolResult,

@@ -46,8 +46,8 @@ pub struct TerminalConfig {
 
     /// Product-managed prefix for implicit PATH of new local Windows sessions.
     ///
-    /// Used only without explicit config/request PATH, ahead of the inherited
-    /// custom increment and fresh OS baseline. This is an initialization snapshot;
+    /// Used only without explicit config/request PATH, ahead of the merged
+    /// parent and live OS entries. This is an initialization snapshot;
     /// newly installed managed runtimes require host restart, as before. Ignored
     /// on other platforms, whose hosts retain their legacy merged PATH policy.
     #[serde(default)]
@@ -285,8 +285,7 @@ mod tests {
     fn legacy_payload_without_session_path_policy_uses_empty_defaults() {
         let mut legacy = TerminalConfig::default();
         legacy.env.insert("PATH".to_string(), "  ".to_string());
-        let mut payload =
-            serde_json::to_value(&legacy).expect("serialize terminal config");
+        let mut payload = serde_json::to_value(&legacy).expect("serialize terminal config");
         let object = payload
             .as_object_mut()
             .expect("terminal config serializes to an object");

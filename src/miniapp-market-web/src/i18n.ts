@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
 import localeContract from '../../shared/i18n/contract/locales.json';
 
 export type Locale = 'en-US' | 'zh-CN' | 'zh-TW';
+export const defaultMarketLocale = localeContract.fallbackLocale as Locale;
 
 const messages = {
   'en-US': {
@@ -537,6 +537,10 @@ const messages = {
 
 export type MessageKey = keyof (typeof messages)['en-US'];
 
+export function marketText(locale: Locale, key: MessageKey): string {
+  return messages[locale][key];
+}
+
 export function resolveMarketLocale(value: string | null): Locale | undefined {
   const normalized = value?.trim().replace(/_/g, '-').toLowerCase();
   if (!normalized) return undefined;
@@ -544,31 +548,4 @@ export function resolveMarketLocale(value: string | null): Locale | undefined {
     locale.aliases.map(alias => ({ alias: alias.toLowerCase(), locale: locale.id as Locale })),
   ).sort((left, right) => right.alias.length - left.alias.length);
   return aliases.find(({ alias }) => normalized === alias || normalized.startsWith(`${alias}-`))?.locale;
-}
-
-export function initialLocale(): Locale {
-  const requested = resolveMarketLocale(new URLSearchParams(window.location.search).get('locale'));
-  if (requested) return requested;
-  let stored: string | null = null;
-  try { stored = localStorage.getItem('openbitfun-market-locale'); } catch { /* Storage can be blocked in an auth popup. */ }
-  return resolveMarketLocale(stored) ?? resolveMarketLocale(navigator.language) ?? localeContract.fallbackLocale as Locale;
-}
-
-export function useLocale() {
-  const [locale, setLocaleState] = useState<Locale>(initialLocale);
-  const t = useCallback((key: MessageKey) => messages[locale][key], [locale]);
-  useEffect(() => {
-    document.documentElement.lang = locale;
-    try { localStorage.setItem('openbitfun-market-locale', locale); } catch { /* Keep the selected language in memory. */ }
-  }, [locale]);
-  return {
-    locale,
-    setLocale: (next: Locale) => {
-      const url = new URL(window.location.href);
-      url.searchParams.set('locale', next);
-      window.history.replaceState(null, '', url);
-      setLocaleState(next);
-    },
-    t,
-  };
 }

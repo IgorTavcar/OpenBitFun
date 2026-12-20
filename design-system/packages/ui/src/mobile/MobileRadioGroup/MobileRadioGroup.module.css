@@ -33,7 +33,5 @@
   .option[data-disabled="true"] .label, .option[data-disabled="true"] .description { color: inherit; }
   .leading { display: grid; inline-size: 20px; block-size: 20px; flex: 0 0 20px; place-items: center; color: var(--openbitfun-color-content-secondary); }
   .leading > :where(svg, img) { inline-size: 100%; block-size: 100%; }
-
-  @media (prefers-reduced-motion: reduce) { .option, .circle, .dot { transition: none; } }
   @media (forced-colors: active) { .root[data-appearance="surface"], .circle { border-color: ButtonText; } .option[data-checked="true"] .circle { border-color: Highlight; background: Highlight; } .option:has(.input:focus-visible), .root[data-openbitfun-preview-state="focus-visible"] .option[data-checked="true"] { outline-color: Highlight; } }
 }

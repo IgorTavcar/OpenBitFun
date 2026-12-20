@@ -14,6 +14,9 @@ use std::time::Instant;
 pub async fn test_configured_router_connection(
     candidate: &AIModelConfig,
 ) -> OpenBitFunResult<Option<ConnectionTestResult>> {
+    candidate
+        .validate_api_auth()
+        .map_err(crate::util::errors::OpenBitFunError::Validation)?;
     if candidate.id.is_empty() {
         return Ok(None);
     }
@@ -63,6 +66,8 @@ async fn probe_for_config(
         response_time_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
         model_response: None,
         message_code: None,
+        error_category: None,
+        http_status: None,
         error_details: result.err().map(|error| error.to_string()),
     })
 }

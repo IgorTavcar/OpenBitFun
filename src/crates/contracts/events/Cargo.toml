@@ -1,10 +1,13 @@
 [package]
 name = "openbitfun-events"
 version.workspace = true
+license-file.workspace = true
 edition.workspace = true
+description = "OpenBitFun runtime event contracts"
 
 [dependencies]
-openbitfun-core-types = { path = "../core-types" }
+obf-agent-core = { workspace = true }
+openbitfun-core-types = { version = "2.0.0", path = "../core-types" }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

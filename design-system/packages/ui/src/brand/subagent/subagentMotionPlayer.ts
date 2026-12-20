@@ -125,7 +125,7 @@ export function createSubagentMotionPlayer(host: HTMLElement, onFinish: () => vo
       const frames = (clip.tracks[part] ?? neutralMotionFrames()).map((keyframe) => ({ ...keyframe }));
       if (fromCurrent && !repeat && frames[0]) {
         const current = host.ownerDocument.defaultView!.getComputedStyle(element);
-        frames[0] = { ...frames[0], transform: current.transform, opacity: current.opacity };
+        frames[0] = { ...frames[0], transform: current.transform, opacity: Number(current.opacity) };
       }
       return { element, frames };
     }));

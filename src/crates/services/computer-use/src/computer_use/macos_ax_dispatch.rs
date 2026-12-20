@@ -19,6 +19,24 @@ mod ffi {
             attr: CFStringRef,
             out: *mut CFTypeRef,
         ) -> i32;
+        pub(super) fn AXUIElementCopyMultipleAttributeValues(
+            element: Element,
+            attributes: CFArrayRef,
+            options: u32,
+            out: *mut CFArrayRef,
+        ) -> i32;
+        pub(super) fn AXUIElementGetAttributeValueCount(
+            element: Element,
+            attr: CFStringRef,
+            count: *mut isize,
+        ) -> i32;
+        pub(super) fn AXUIElementCopyAttributeValues(
+            element: Element,
+            attr: CFStringRef,
+            index: isize,
+            max_values: isize,
+            out: *mut CFArrayRef,
+        ) -> i32;
         pub(super) fn AXUIElementCopyActionNames(element: Element, out: *mut CFArrayRef) -> i32;
         pub(super) fn AXUIElementCopyElementAtPosition(
             element: Element,
@@ -80,6 +98,9 @@ pub(super) unsafe fn actual_pid(element: Element) -> Result<i32, i32> {
 
 enum Operation {
     Attribute(CFStringRef, *mut CFTypeRef),
+    MultipleAttributes(CFArrayRef, u32, *mut CFArrayRef),
+    AttributeCount(CFStringRef, *mut isize),
+    AttributeValues(CFStringRef, isize, isize, *mut CFArrayRef),
     Actions(*mut CFArrayRef),
     HitTest(f32, f32, *mut Element),
     Settable(CFStringRef, *mut u8),
@@ -116,6 +137,15 @@ impl Request {
             match self.operation {
                 Operation::Attribute(attr, out) => {
                     ffi::AXUIElementCopyAttributeValue(self.element, attr, out)
+                }
+                Operation::MultipleAttributes(attrs, options, out) => {
+                    ffi::AXUIElementCopyMultipleAttributeValues(self.element, attrs, options, out)
+                }
+                Operation::AttributeCount(attr, count) => {
+                    ffi::AXUIElementGetAttributeValueCount(self.element, attr, count)
+                }
+                Operation::AttributeValues(attr, index, max_values, out) => {
+                    ffi::AXUIElementCopyAttributeValues(self.element, attr, index, max_values, out)
                 }
                 Operation::Actions(out) => ffi::AXUIElementCopyActionNames(self.element, out),
                 Operation::HitTest(x, y, out) => {
@@ -165,6 +195,45 @@ pub(super) unsafe fn copy_attribute_value(
     Request {
         element,
         operation: Operation::Attribute(attr, out),
+    }
+    .dispatch()
+}
+
+pub(super) unsafe fn copy_multiple_attribute_values(
+    element: Element,
+    attributes: CFArrayRef,
+    options: u32,
+    out: *mut CFArrayRef,
+) -> i32 {
+    Request {
+        element,
+        operation: Operation::MultipleAttributes(attributes, options, out),
+    }
+    .dispatch()
+}
+
+pub(super) unsafe fn get_attribute_value_count(
+    element: Element,
+    attr: CFStringRef,
+    count: *mut isize,
+) -> i32 {
+    Request {
+        element,
+        operation: Operation::AttributeCount(attr, count),
+    }
+    .dispatch()
+}
+
+pub(super) unsafe fn copy_attribute_values(
+    element: Element,
+    attr: CFStringRef,
+    index: isize,
+    max_values: isize,
+    out: *mut CFArrayRef,
+) -> i32 {
+    Request {
+        element,
+        operation: Operation::AttributeValues(attr, index, max_values, out),
     }
     .dispatch()
 }

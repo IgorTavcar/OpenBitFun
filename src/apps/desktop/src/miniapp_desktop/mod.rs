@@ -1,12 +1,16 @@
 //! Desktop presentation adapter for the portable MiniApp instance owner.
 //! The shell branch never initializes AppState, the Agent runtime, or the main UI.
+pub(crate) mod catalog;
 mod chat;
+pub(crate) mod deck_render;
+pub(crate) mod inline;
 mod ipc;
 mod launcher;
 mod sdk;
 mod system_install;
 
 use crate::api::{app_state::AppState, miniapp_api};
+use crate::host::HostHandle;
 use openbitfun_product_domains::miniapp::instances::*;
 use openbitfun_services_core::process_manager::create_command;
 use openbitfun_services_integrations::miniapp::instances::MiniAppInstances;
@@ -14,34 +18,49 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use tauri::{Emitter, Listener, Manager};
 
-pub(crate) use openbitfun_miniapp_ipc::launcher::launch_manifest;
-
-/// Old shortcuts may still target the Desktop executable.
-/// Delegate them to the installed lightweight shell before starting any runtime.
-pub(crate) fn run_shell(manifest: std::path::PathBuf) -> Result<(), String> {
-    let record = launcher::read_record(&manifest)?;
-    #[cfg(target_os = "macos")]
-    create_command("/usr/bin/open")
-        .arg("-n")
-        .arg(launcher::runtime_bundle(&record)?)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    #[cfg(not(target_os = "macos"))]
-    create_command(launcher::shell_executable(&record.host_executable)?)
-        .arg("--miniapp-launch")
-        .arg(manifest)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// Retain the old Desktop command name for installed clients. Shell commands
-/// are now implemented exclusively by the independent window executable.
+/// Retain the old Desktop command name for installed clients. Independent
+/// MiniApp windows are now native NSH windows driven through `miniapp_inline`.
 pub(crate) fn miniapp_shell_call(request: Value) -> Result<Value, String> {
     let _ = request;
     Err("MiniApp Shell command is unavailable on this surface".into())
+}
+
+/// Opens a MiniApp window requested via `--miniapp-launch <launch.json>` on
+/// cold startup once the native NSH shell attaches with `miniapp.window.open`.
+pub(crate) fn maybe_open_pending_cli_launch(app: &HostHandle) {
+    static CONSUMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if CONSUMED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let Ok(raw_path) = std::env::var("OPENBITFUN_PENDING_MINIAPP_LAUNCH") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(raw_path.trim());
+    if path.as_os_str().is_empty() || app.try_state::<DesktopMiniApps>().is_none() {
+        return;
+    }
+    let handle = app.clone();
+    tokio::spawn(async move {
+        let record = match launcher::read_record(&path) {
+            Ok(record) => record,
+            Err(error) => {
+                log::warn!(
+                    "Failed to read pending MiniApp launch record: path={}, error={}",
+                    path.display(),
+                    error
+                );
+                return;
+            }
+        };
+        if let Err(error) = open_window(&handle, record, None).await {
+            log::warn!(
+                "Failed to open pending MiniApp window on startup: path={}, error={}",
+                path.display(),
+                error
+            );
+        }
+    });
 }
 
 /// Arbitrate before initializing the Agent runtime. OS locks are released on
@@ -72,47 +91,46 @@ fn host_lock(
         .map_err(|e| e.to_string())
 }
 
-pub(crate) async fn claim_host(
-    background: bool,
+/// The native host's MiniApp host lease, taken without waiting: when another
+/// OpenBitFun host (the Tauri desktop) already owns this profile's MiniApp
+/// windows, the native host leaves them to it and says so on `open`.
+pub(crate) fn try_claim_host_now(
     channel: ipc::HostChannel,
 ) -> Result<Option<std::fs::File>, String> {
     let paths =
         openbitfun_core::infrastructure::try_get_path_manager_arc().map_err(|e| e.to_string())?;
     let owner = host_lock(&paths.user_data_dir(), channel)?;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(70);
-    loop {
-        match owner.try_lock() {
-            Ok(()) => return Ok(Some(owner)),
-            Err(std::fs::TryLockError::Error(error)) => return Err(error.to_string()),
-            Err(std::fs::TryLockError::WouldBlock) => {}
-        }
-        if let Ok(bytes) = tokio::fs::read(channel.endpoint_path(&paths.user_data_dir())).await {
-            if let Ok(endpoint) = serde_json::from_slice::<ipc::Endpoint>(&bytes) {
-                if endpoint.protocol_version != MINIAPP_PRESENTATION_PROTOCOL {
-                    return Err("The running OpenBitFun host uses an incompatible MiniApp protocol. Restart the host before opening this version.".into());
-                }
-                if let Ok(Ok(_)) = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    ipc::call(
-                        &endpoint,
-                        if background { "ping" } else { "showMain" },
-                        json!({}),
-                    ),
-                )
-                .await
-                {
-                    eprintln!("An existing OpenBitFun host in the {channel:?} channel accepted this launch; exiting the secondary process");
-                    return Ok(None);
-                }
+    match owner.try_lock() {
+        Ok(()) => Ok(Some(owner)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.to_string()),
+    }
+}
+
+/// Keeps the native host's MiniApp lease for the life of the process.
+pub(crate) struct MiniAppHostLease(#[allow(dead_code)] pub(crate) std::fs::File);
+
+/// Starts MiniApp windows in the native host: the lease, the instance owner
+/// and the local IPC endpoint the lightweight shell connects to.
+pub(crate) fn start_native(app: &HostHandle) {
+    // The account's MiniApp list follows this device's installs (wave 22, P4).
+    catalog::install(app);
+    let host = app.native();
+    let channel = host_channel();
+    match try_claim_host_now(channel) {
+        Ok(Some(lease)) => {
+            host.manage(MiniAppHostLease(lease));
+            host.manage(DesktopMiniApps::new(channel));
+            if let Err(error) = install(app) {
+                log::warn!("MiniApp windows are unavailable in the native host: {}", error);
+            } else {
+                log::info!("MiniApp window host started in the native host: channel={:?}", channel);
             }
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(
-                "The existing OpenBitFun host did not become ready; its data was left untouched"
-                    .into(),
-            );
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        Ok(None) => log::warn!(
+            "Another OpenBitFun host owns MiniApp windows for this profile; the native host leaves them to it"
+        ),
+        Err(error) => log::warn!("MiniApp host lease unavailable: {}", error),
     }
 }
 
@@ -126,8 +144,11 @@ pub(crate) struct DesktopMiniApps {
     launches: tokio::sync::Mutex<()>,
     operations: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
     endpoint: Mutex<Option<ipc::Endpoint>>,
+    #[cfg(unix)]
     socket_dir: Mutex<Option<tempfile::TempDir>>,
-    worker_listeners: Mutex<HashSet<String>>,
+    sdk_listeners: Mutex<Vec<crate::host::ListenerId>>,
+    liveness_wake: tokio::sync::Notify,
+    last_emitted_snapshot: Mutex<Option<Value>>,
     /// Agent bridge calls waiting on a Shell relay. Bounded, and every entry is
     /// removed by its waiter, so a Shell that never answers leaks nothing.
     agents: Mutex<HashMap<String, PendingAgentRequest>>,
@@ -150,9 +171,12 @@ impl DesktopMiniApps {
             .clone()
     }
 
-    /// The live window presentation of `app_id`, when that window can answer
-    /// agent-bridge requests. Windows the Shell never advertised a bridge for are
-    /// skipped on purpose: routing to them would only produce a timeout.
+    /// The live presentation of `app_id` that relays agent-bridge requests: an
+    /// independent window, or the NSH UI's in-product view (`inline`), which
+    /// speaks the same Shell protocol. Views that never advertised a bridge are
+    /// skipped on purpose: routing to them would only produce a timeout. A tab
+    /// view without a Shell lease belongs to the retired Web UI tab runtime and
+    /// is never a target here.
     pub(crate) fn agent_window(&self, app_id: &str) -> Option<AgentWindow> {
         let snapshot = self.instances.snapshot();
         let shells = self.shells.lock().unwrap_or_else(|p| p.into_inner());
@@ -161,9 +185,6 @@ impl DesktopMiniApps {
                 return None;
             }
             let view = instance.primary_view.as_ref()?;
-            if view.kind != MiniAppViewKind::Window {
-                return None;
-            }
             let lease = shells.get(&view.view_id)?;
             match lease.agent_bridge {
                 true => Some(AgentWindow {
@@ -569,22 +590,39 @@ struct Ticket {
     view: MiniAppView,
 }
 
-fn changed(app: &tauri::AppHandle) {
-    let snapshot = app.state::<DesktopMiniApps>().instances.snapshot();
+fn emit_snapshot_if_changed(app: &HostHandle, force: bool) {
+    let host = app.state::<DesktopMiniApps>();
+    let snapshot = host.instances.snapshot();
+    let has_instances = !snapshot.instances.is_empty();
+    if let Ok(value) = serde_json::to_value(&snapshot) {
+        let mut last = host
+            .last_emitted_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !force && last.as_ref() == Some(&value) {
+            return;
+        }
+        *last = Some(value);
+    }
     let _ = app.emit_to("main", "miniapp-instances-changed", snapshot);
+    if has_instances {
+        host.liveness_wake.notify_one();
+    }
 }
 
-async fn local_workspace(
-    app: &tauri::AppHandle,
-    path: Option<String>,
-) -> Result<Option<String>, String> {
+fn changed(app: &HostHandle) {
+    emit_snapshot_if_changed(app, true);
+    sdk::sync_event_subscriptions(app);
+}
+
+async fn local_workspace(app: &HostHandle, path: Option<String>) -> Result<Option<String>, String> {
     if let Some(path) = path.filter(|path| !path.is_empty()) {
-        let state = app.state::<AppState>();
+        let state = crate::host::State::from(app.state::<AppState>());
         let target =
             crate::api::path_target::resolve_desktop_path_target(&state, &path, None, None).await?;
         let local = target
             .as_local_path()
-            .ok_or("Independent MiniApp presentation does not yet support remote workspaces")?;
+            .ok_or("MiniApp presentation does not yet support remote workspaces; open the Space in a local workspace")?;
         return std::fs::canonicalize(local)
             .map(|path| Some(path.to_string_lossy().into_owned()))
             .map_err(|e| e.to_string());
@@ -593,11 +631,11 @@ async fn local_workspace(
 }
 
 async fn record(
-    app: &tauri::AppHandle,
+    app: &HostHandle,
     app_id: &str,
     workspace_path: Option<String>,
 ) -> Result<launcher::LaunchRecord, String> {
-    let state = app.state::<AppState>();
+    let state = crate::host::State::from(app.state::<AppState>());
     let miniapp = state
         .miniapp_manager
         .get(app_id)
@@ -645,69 +683,92 @@ async fn record(
 }
 
 async fn open_window(
-    app: &tauri::AppHandle,
+    app: &HostHandle,
     record: launcher::LaunchRecord,
-    icon_svg: Option<String>,
+    _icon_svg: Option<String>,
 ) -> Result<Ticket, String> {
-    let icon_record = record.clone();
-    tokio::task::spawn_blocking(move || launcher::prepare_icons(&icon_record, icon_svg.as_deref()))
-        .await
-        .map_err(|e| e.to_string())??;
+    let workspace = local_workspace(app, record.workspace_path.clone()).await?;
+    let miniapp = miniapp_api::get_miniapp(
+        crate::host::State::from(app.state()),
+        miniapp_api::GetMiniAppRequest {
+            app_id: record.app_id.clone(),
+            appearance_mode: Some(crate::appearance::AppearanceConfig::miniapp_mode().into()),
+            workspace_path: workspace.clone(),
+        },
+    )
+    .await?;
+    if miniapp.compiled_html.trim().is_empty() {
+        return Err("MiniApp document is empty; rebuild it in OpenBitFun".into());
+    }
+
     let host = app.state::<DesktopMiniApps>();
     let (instance, view) = host.instances.prepare(
         record.app_id.clone(),
-        record.workspace_path.clone(),
+        workspace.clone(),
         MiniAppViewKind::Window,
     )?;
-    if let Some(lease) = host
-        .shells
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get_mut(&view.view_id)
-    {
-        lease.push("focus", Value::Null);
+    let already_open = {
+        let mut shells = host.shells.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(lease) = shells.get_mut(&view.view_id) {
+            lease.push("focus", Value::Null);
+            true
+        } else {
+            false
+        }
+    };
+    if already_open {
+        let _ = app
+            .native()
+            .shell_request(
+                "miniapp.window.open",
+                json!({
+                    "appId": record.app_id,
+                    "workspacePath": workspace,
+                    "name": record.name,
+                    "launchId": record.launch_id,
+                    "transferConfirmed": true,
+                }),
+                crate::host::shell::SHELL_REQUEST_TIMEOUT,
+            )
+            .await;
         changed(app);
         return Ok(Ticket { instance, view });
     }
     // The main surface already asked before transferring an existing tab.
-    if instance
+    let transfer_confirmed = instance
         .primary_view
         .as_ref()
-        .is_some_and(|view| view.kind == MiniAppViewKind::Tab)
-    {
+        .is_some_and(|view| view.kind == MiniAppViewKind::Tab);
+    if transfer_confirmed {
         host.confirmed_transfers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(view.view_id.clone());
     }
-    let path = launcher::write_record(&record)?;
-    #[cfg(target_os = "macos")]
-    let spawn = {
-        let native = tokio::task::spawn_blocking(move || launcher::runtime_bundle(&record))
-            .await
-            .map_err(|e| e.to_string())??;
-        create_command("/usr/bin/open")
-            .arg("-n")
-            .arg(native)
-            .spawn()
-    };
-    #[cfg(not(target_os = "macos"))]
-    let spawn = create_command(launcher::shell_executable(&record.host_executable)?)
-        .arg("--miniapp-launch")
-        .arg(path)
-        .spawn();
-    let _ = path;
-    let mut child = match spawn {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = host.instances.detach(&instance.instance_id, &view.view_id);
-            return Err(error.to_string());
-        }
-    };
-    // Reap launchers without making Tokio shutdown wait for an independent shell.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    let _ = launcher::write_record(&record);
+    let open_result = app
+        .native()
+        .shell_request(
+            "miniapp.window.open",
+            json!({
+                "appId": record.app_id,
+                "workspacePath": workspace,
+                "name": record.name,
+                "launchId": record.launch_id,
+                "transferConfirmed": transfer_confirmed,
+            }),
+            crate::host::shell::SHELL_REQUEST_TIMEOUT,
+        )
+        .await;
+    if let Err(error) = open_result {
+        let _ = host.instances.detach(&instance.instance_id, &view.view_id);
+        host.confirmed_transfers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&view.view_id);
+        return Err(error);
+    }
+    host.liveness_wake.notify_one();
     changed(app);
     Ok(Ticket { instance, view })
 }
@@ -721,7 +782,7 @@ async fn open_window(
 /// Only macOS has a bundle that can be launched this way; the other platforms
 /// keep their menu entry and fall through to the in-product surface.
 pub(crate) async fn exported_desktop_app(
-    app: &tauri::AppHandle,
+    app: &HostHandle,
     app_id: &str,
 ) -> Result<Option<std::path::PathBuf>, String> {
     #[cfg(not(target_os = "macos"))]
@@ -770,21 +831,30 @@ pub(crate) fn launch_desktop_app(bundle: &std::path::Path) -> Result<(), String>
     }
 }
 
-pub(crate) async fn miniapp_presentation(
-    app: tauri::AppHandle,
-    webview: tauri::Webview,
+/// The native host's MiniApp presentation: independent windows only (the
+/// lightweight shell sidecar, as in Tauri). In-product tabs need the Web UI
+/// tab runtime, which the native UI does not host, so they are refused
+/// explicitly instead of preparing a view nobody renders.
+pub(crate) async fn native_presentation(
+    app: &HostHandle,
     request: PresentationRequest,
 ) -> Result<Value, String> {
-    if webview.label() != "main" {
-        return Err("MiniApp presentation requires the main product surface".into());
+    if app.try_state::<DesktopMiniApps>().is_none() {
+        return Err(crate::host::unsupported_in_native_host(
+            "miniapp_presentation (another OpenBitFun host owns MiniApp windows for this profile; quit it and restart)",
+        ));
     }
-    presentation(&app, request).await
+    if let PresentationRequest::Open { kind, .. } = &request {
+        if *kind != MiniAppViewKind::Window {
+            return Err(crate::host::unsupported_in_native_host(
+                "miniapp_presentation (in-product MiniApp tabs; open the Space in its own window)",
+            ));
+        }
+    }
+    presentation(app, request).await
 }
 
-async fn presentation(
-    app: &tauri::AppHandle,
-    request: PresentationRequest,
-) -> Result<Value, String> {
+async fn presentation(app: &HostHandle, request: PresentationRequest) -> Result<Value, String> {
     let host = app.state::<DesktopMiniApps>();
     let result = match request {
         PresentationRequest::Snapshot => json!(host.instances.snapshot()),
@@ -884,11 +954,7 @@ async fn presentation(
 
 /// Hold launches so a new view cannot attach between the last close
 /// and cleanup. A late close from a transfer source cannot stop its destination.
-async fn close_view(
-    app: &tauri::AppHandle,
-    instance_id: &str,
-    view_id: &str,
-) -> Result<(), String> {
+async fn close_view(app: &HostHandle, instance_id: &str, view_id: &str) -> Result<(), String> {
     let host = app.state::<DesktopMiniApps>();
     let _guard = host.launches.lock().await;
     if host.instances.detach(instance_id, view_id).is_some() {
@@ -899,7 +965,7 @@ async fn close_view(
 
 /// Serialize accepted shell starts before stopping their app-owned work. Tab
 /// starts are drained by the explicit frontend close path before it detaches.
-async fn stop_instance(app: &tauri::AppHandle, instance_id: &str) -> Result<(), String> {
+async fn stop_instance(app: &HostHandle, instance_id: &str) -> Result<(), String> {
     let host = app.state::<DesktopMiniApps>();
     let Ok(instance) = host.instances.get(instance_id) else {
         return Ok(());
@@ -919,8 +985,8 @@ async fn stop_instance(app: &tauri::AppHandle, instance_id: &str) -> Result<(), 
         .is_some_and(|permission| permission.enabled)
     {
         crate::api::miniapp_agent_api::miniapp_agent_cancel_stale_runs(
-            app.state(),
-            app.state(),
+            crate::host::State::from(app.state()),
+            crate::host::State::from(app.state()),
             crate::api::miniapp_agent_api::MiniAppAgentCancelStaleRunsRequest {
                 app_id: instance.app_id.clone(),
             },
@@ -928,7 +994,8 @@ async fn stop_instance(app: &tauri::AppHandle, instance_id: &str) -> Result<(), 
         .await?;
     }
     miniapp_api::cancel_miniapp_streams(&instance.app_id);
-    miniapp_api::miniapp_worker_stop(app.state(), instance.app_id).await?;
+    miniapp_api::miniapp_worker_stop(crate::host::State::from(app.state()), instance.app_id)
+        .await?;
     host.sessions
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -938,6 +1005,12 @@ async fn stop_instance(app: &tauri::AppHandle, instance_id: &str) -> Result<(), 
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(instance_id);
+    let snapshot = host.instances.snapshot();
+    host.shells
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|id, _| snapshot.instances.iter().any(|i| i.accepts_view(id)));
+    sdk::sync_event_subscriptions(app);
     Ok(())
 }
 
@@ -949,14 +1022,38 @@ fn string(value: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("Missing MiniApp {key}"))
 }
 
-async fn dispatch(app: &tauri::AppHandle, method: &str, params: Value) -> Result<Value, String> {
+async fn dispatch(app: &HostHandle, method: &str, params: Value) -> Result<Value, String> {
     let host = app.state::<DesktopMiniApps>();
     if method == "ping" {
         return Ok(json!({"hostEpoch":host.instances.snapshot().host_epoch}));
     }
     if method == "showMain" {
-        crate::handle_secondary_launch(app);
+        crate::handle_secondary_launch_host(app);
         return Ok(Value::Null);
+    }
+    if method == "openLaunch" {
+        // A second Windows launcher can arrive between IPC publication and
+        // shell attachment. Only opt-in clients know to retry this reply.
+        if params["checkShell"] == true && !app.native().shell().attached() {
+            return Ok(json!({"shellStarting": true}));
+        }
+        let _guard = host.launches.lock().await;
+        let launch_id = string(&params, "launchId")?;
+        uuid::Uuid::parse_str(&launch_id).map_err(|_| "Invalid MiniApp launch identity")?;
+        let data_dir = app
+            .state::<AppState>()
+            .miniapp_manager
+            .path_manager()
+            .user_data_dir();
+        let path = host
+            .channel
+            .directory(&data_dir)
+            .join("launchers")
+            .join(launch_id)
+            .join("launch.json");
+        let record = launcher::read_record(&path)?;
+        let ticket = open_window(app, record, None).await?;
+        return Ok(json!(ticket));
     }
     if method == "open" {
         let _guard = host.launches.lock().await;
@@ -974,17 +1071,9 @@ async fn dispatch(app: &tauri::AppHandle, method: &str, params: Value) -> Result
             .join(launch_id)
             .join("launch.json");
         let record = launcher::read_record(&path)?;
-        if host
-            .worker_listeners
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(record.app_id.clone())
-        {
-            sdk::install_worker_events(app, &record.app_id);
-        }
         let workspace = local_workspace(app, record.workspace_path.clone()).await?;
         let miniapp = miniapp_api::get_miniapp(
-            app.state(),
+            crate::host::State::from(app.state()),
             miniapp_api::GetMiniAppRequest {
                 app_id: record.app_id.clone(),
                 appearance_mode: Some(crate::appearance::AppearanceConfig::miniapp_mode().into()),
@@ -1025,29 +1114,19 @@ async fn dispatch(app: &tauri::AppHandle, method: &str, params: Value) -> Result
                 );
             }
         }
+        host.liveness_wake.notify_one();
+        sdk::sync_event_subscriptions(app);
         changed(app);
-        let locale = crate::api::i18n_api::i18n_get_current_language(app.state()).await?;
-        let catalog =
-            include_str!("../../../../shared/miniapp-chrome/presentation-labels.generated.json");
-        let catalog: Value = serde_json::from_str(catalog).map_err(|e| e.to_string())?;
-        let shared_terms = match locale.as_str() {
-            "zh-CN" => include_str!("../../../../shared/i18n/resources/shared/zh-CN/terms.json"),
-            "zh-TW" => include_str!("../../../../shared/i18n/resources/shared/zh-TW/terms.json"),
-            _ => include_str!("../../../../shared/i18n/resources/shared/en-US/terms.json"),
-        };
-        let shared_terms: Value = serde_json::from_str(shared_terms).map_err(|e| e.to_string())?;
-        let mut ui = catalog.get(&locale).unwrap_or(&catalog["en-US"]).clone();
-        for key in ["minimize", "maximize", "restore", "close"] {
-            ui[key] = shared_terms["window"][key].clone();
-        }
-
+        let locale =
+            crate::api::i18n_api::i18n_get_current_language(crate::host::State::from(app.state()))
+                .await?;
         let transfer_confirmed = host
             .confirmed_transfers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&view.view_id);
         return Ok(
-            json!({"presentationCapabilities":[ipc::MINIAPP_CUSTOM_CHROME_CAPABILITY,ipc::MINIAPP_CHAT_SNAPSHOT_CAPABILITY,ipc::MINIAPP_AGENT_BRIDGE_CAPABILITY],"transferConfirmed":transfer_confirmed,"instance":instance,"view":view,"app":miniapp,"hostEpoch":host.instances.snapshot().host_epoch,"locale":locale,"appearanceMode":crate::appearance::AppearanceConfig::miniapp_mode(),"ui":ui}),
+            json!({"presentationCapabilities":[ipc::MINIAPP_CUSTOM_CHROME_CAPABILITY,ipc::MINIAPP_CHAT_SNAPSHOT_CAPABILITY,ipc::MINIAPP_AGENT_BRIDGE_CAPABILITY],"transferConfirmed":transfer_confirmed,"instance":instance,"view":view,"app":miniapp,"hostEpoch":host.instances.snapshot().host_epoch,"locale":locale,"appearanceMode":crate::appearance::AppearanceConfig::miniapp_mode(),"ui":{}}),
         );
     }
     let instance_id = string(&params, "instanceId")?;
@@ -1149,7 +1228,7 @@ async fn dispatch(app: &tauri::AppHandle, method: &str, params: Value) -> Result
                 instance.workspace_path,
                 MiniAppViewKind::Tab,
             )?;
-            crate::handle_secondary_launch(app);
+            crate::handle_secondary_launch_host(app);
             changed(app);
             Ok(json!(Ticket { instance, view }))
         }
@@ -1161,7 +1240,9 @@ async fn dispatch(app: &tauri::AppHandle, method: &str, params: Value) -> Result
                 .get(&instance_id)
                 .cloned()
                 .unwrap_or_default();
-            let pending = crate::api::agentic_api::list_pending_permission_requests(app.state())?;
+            let pending = crate::api::agentic_api::list_pending_permission_requests(
+                crate::host::State::from(app.state()),
+            )?;
             let own: Vec<_> = pending
                 .into_iter()
                 .filter(|request| sessions.contains(&request.session_id))
@@ -1175,7 +1256,7 @@ async fn dispatch(app: &tauri::AppHandle, method: &str, params: Value) -> Result
                     return Err("Unsupported MiniApp permission response".into());
                 }
                 crate::api::agentic_api::respond_permission(
-                    app.state(),
+                    crate::host::State::from(app.state()),
                     serde_json::from_value(json!({"requestId":request_id,"reply":reply}))
                         .map_err(|e| e.to_string())?,
                 )
@@ -1253,7 +1334,7 @@ mod tests {
 
     #[test]
     fn the_agent_bridge_attaches_to_a_ready_window_that_advertised_it() {
-        let mut host = DesktopMiniApps::new(ipc::HostChannel::Development);
+        let host = DesktopMiniApps::new(ipc::HostChannel::Development);
         let (instance, view) = host
             .instances
             .prepare("demo".into(), None, MiniAppViewKind::Window)
@@ -1598,7 +1679,7 @@ mod tests {
 }
 
 async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
-    app: tauri::AppHandle,
+    app: HostHandle,
     mut stream: S,
     endpoint: ipc::Endpoint,
 ) {
@@ -1616,8 +1697,9 @@ async fn serve<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let _ = ipc::write(&mut stream, &response).await;
 }
 
-pub(crate) fn install(app: &tauri::AppHandle) -> Result<(), String> {
+pub(crate) fn install(app: &HostHandle) -> Result<(), String> {
     let host = app.state::<DesktopMiniApps>();
+    #[cfg(unix)]
     let dir = tempfile::Builder::new()
         .prefix("obf-miniapp-")
         .tempdir()
@@ -1652,12 +1734,15 @@ pub(crate) fn install(app: &tauri::AppHandle) -> Result<(), String> {
         .user_data_dir();
     ipc::private_json(&host.channel.endpoint_path(&data_dir), &endpoint)?;
     *host.endpoint.lock().unwrap_or_else(|p| p.into_inner()) = Some(endpoint.clone());
-    *host.socket_dir.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir);
+    #[cfg(unix)]
+    {
+        *host.socket_dir.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir);
+    }
     let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         #[cfg(unix)]
         while let Ok((stream, _)) = listener.accept().await {
-            tauri::async_runtime::spawn(serve(handle.clone(), stream, endpoint.clone()));
+            tokio::spawn(serve(handle.clone(), stream, endpoint.clone()));
         }
         #[cfg(windows)]
         {
@@ -1672,19 +1757,30 @@ pub(crate) fn install(app: &tauri::AppHandle) -> Result<(), String> {
                     Ok(next) => next,
                     Err(_) => break,
                 };
-                tauri::async_runtime::spawn(serve(handle.clone(), server, endpoint.clone()));
+                tokio::spawn(serve(handle.clone(), server, endpoint.clone()));
                 server = next;
             }
         }
     });
     let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         loop {
+            let state = handle.state::<DesktopMiniApps>();
+            let has_active = !state.instances.snapshot().instances.is_empty()
+                || !state
+                    .shells
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_empty();
+            if !has_active {
+                // Park completely when no MiniApps are running; wake on launch.
+                sdk::sync_event_subscriptions(&handle);
+                state.liveness_wake.notified().await;
+                continue;
+            }
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
             let state = handle.state::<DesktopMiniApps>();
-            if handle.get_webview("main").is_some() {
-                state.instances.renew_committed_views(MiniAppViewKind::Tab);
-            }
+            // The native UI renders no MiniApp tabs, so tab views are never renewed.
             {
                 let _guard = state.launches.lock().await;
                 // Expired/crashed shells and failed initial presentations must
@@ -1707,14 +1803,12 @@ pub(crate) fn install(app: &tauri::AppHandle) -> Result<(), String> {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .retain(|id, _| snapshot.instances.iter().any(|i| i.accepts_view(id)));
-            let _ = handle.emit_to("main", "miniapp-instances-changed", snapshot);
+            sdk::sync_event_subscriptions(&handle);
+            emit_snapshot_if_changed(&handle, false);
         }
     });
     let handle = app.clone();
-    app.listen("miniapp-deleted", move |event| {
-        let Ok(payload) = serde_json::from_str::<Value>(event.payload()) else {
-            return;
-        };
+    app.listen_value("miniapp-deleted", move |_event, payload| {
         let Some(app_id) = payload["id"].as_str() else {
             return;
         };
@@ -1732,9 +1826,13 @@ pub(crate) fn install(app: &tauri::AppHandle) -> Result<(), String> {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&instance.instance_id);
         }
+        let snapshot = host.instances.snapshot();
+        host.shells
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|id, _| snapshot.instances.iter().any(|i| i.accepts_view(id)));
         miniapp_api::cancel_miniapp_streams(app_id);
         changed(&handle);
     });
-    sdk::install_events(app);
     Ok(())
 }

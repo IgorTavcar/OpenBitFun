@@ -88,7 +88,7 @@ In the example above, read lines `1-2` first, then jump directly to `range=4-7`.
 - When omitted, exports all turns.
 
 Examples:
-1. Export the full transcript: leave `turns` empty
+1. Export the full transcript: omit `turns`
 2. Export the first turn only: `turns=[":1"]`
 3. Export the last 3 turns: `turns=["-3:"]`
 4. Export the first turn and the last 3 turns: `turns=[":1", "-3:"]`
@@ -98,8 +98,7 @@ Examples:
     }
 
     fn short_description(&self) -> String {
-        "Export an agent session transcript with an index for targeted history reads. Use this tool when you need the history of an agent session."
-            .to_string()
+        "Export an agent session transcript with an index for targeted history reads.".to_string()
     }
 
     fn default_exposure(&self) -> ToolExposure {
@@ -109,6 +108,7 @@ Examples:
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": ["session_id", "turns", "tools", "tool_inputs", "thinking"],
             "properties": {
                 "session_id": {
                     "type": "string",
@@ -128,10 +128,11 @@ Examples:
                 },
                 "turns": {
                     "type": "array",
+                    "minItems": 1,
                     "items": {
                         "type": "string"
                     },
-                    "description": "Optional list of turn selectors. Supports index and start:end forms such as \":1\", \"-20:\", \"10:30\", or \"15\"."
+                    "description": "Optional non-empty list of turn selectors (omit to export all turns). Supports index and start:end forms such as \":1\", \"-20:\", \"10:30\", or \"15\"."
                 }
             },
             "required": ["session_id"],
@@ -169,6 +170,10 @@ Examples:
     }
 
     fn is_readonly(&self) -> bool {
+        true
+    }
+
+    fn is_concurrency_safe(&self, _input: Option<&Value>) -> bool {
         true
     }
 

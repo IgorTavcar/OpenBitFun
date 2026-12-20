@@ -1,0 +1,12 @@
+{
+  "name": "OpenBitFun Playbook",
+  "id": "com.openbitfun.playbook",
+  "entry": "App.tsx",
+  "capabilities": {
+    "host": ["playbook.*"],
+    "openUrl": { "schemes": ["https"] }
+  },
+  "web": {
+    "host": "./host.js"
+  }
+}

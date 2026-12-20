@@ -184,12 +184,6 @@
     text-align: center;
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .option {
-      transition: none;
-    }
-  }
-
   @media (forced-colors: active) {
     .option:not(:disabled):is(:hover, [data-active="true"]) {
       color: HighlightText;

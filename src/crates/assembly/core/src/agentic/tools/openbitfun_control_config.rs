@@ -5,7 +5,7 @@
 //! [`ConfigService`]. Keeping their read/write behavior here lets Desktop,
 //! CLI, and other headless product hosts execute the same catalog handlers.
 
-use crate::service::config::types::{GlobalConfig, MemoriesConfig};
+use crate::service::config::types::MemoriesConfig;
 use crate::service::config::ConfigService;
 use openbitfun_product_domains::product_control::{
     catalog as product_control_catalog, inspect_contract, validate_option_value, ProductCapability,
@@ -219,9 +219,44 @@ impl SharedProductControlExecutor {
     /// option and share this executor's serialization and revision sequence.
     /// Unknown internal paths remain writable for upgrade compatibility, but
     /// they are never discoverable through ProductControl.
-    pub async fn configure_legacy_path(&self, path: &str, value: Value) -> Result<Value, String> {
+    /// Typed settings mutation: reads the stored value, applies one intent
+    /// (see `settings_mutations`) and commits it as a legacy-path write, all
+    /// under this executor's mutation lock so concurrent writers cannot
+    /// interleave between the read and the write. Returns the stored value.
+    pub async fn mutate_legacy_path(
+        &self,
+        path: &str,
+        mutate: impl FnOnce(&Value) -> Result<Value, String>,
+    ) -> Result<Value, String> {
         let _mutation = self.mutation_lock.lock().await;
-        let applied = apply_legacy_config_mutation(&self.config_service, path, value).await?;
+        let current = match self.config_service.get_config::<Value>(Some(path)).await {
+            Ok(value) => value,
+            Err(crate::util::errors::OpenBitFunError::NotFound(_)) => Value::Null,
+            Err(error) => return Err(error.to_string()),
+        };
+        let next = mutate(&current)?;
+        let applied = apply_legacy_config_mutation(&self.config_service, path, next).await?;
+        if applied.changed {
+            self.revision.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(applied.effective_value)
+    }
+
+    pub async fn configure_legacy_path(&self, path: &str, value: Value) -> Result<Value, String> {
+        self.configure_legacy_path_with_snapshot(path, value, None)
+            .await
+    }
+
+    pub async fn configure_legacy_path_with_snapshot(
+        &self,
+        path: &str,
+        value: Value,
+        expected: Option<Value>,
+    ) -> Result<Value, String> {
+        let _mutation = self.mutation_lock.lock().await;
+        let applied =
+            apply_legacy_config_mutation_with_snapshot(&self.config_service, path, value, expected)
+                .await?;
         let revision = if applied.changed {
             self.revision.fetch_add(1, Ordering::AcqRel) + 1
         } else {
@@ -315,11 +350,31 @@ fn set_nested_value(value: &mut Value, field: &str, next_value: Value) -> Result
 
 fn validate_config_semantics(path: &str, value: &Value) -> Result<(), String> {
     if path == "memories" {
-        let memories: MemoriesConfig = serde_json::from_value(value.clone())
-            .map_err(|error| format!("Invalid memory settings: {error}"))?;
-        if memories.max_rollout_age_days > memories.max_unused_days {
-            return Err("Memory rollout age must not exceed unused-memory retention".to_string());
-        }
+        openbitfun_config_contracts::settings_mutations::validate_memories_value(value)?;
+    }
+    if path == openbitfun_config_contracts::settings_mutations::SUPERAGENT_PATH {
+        openbitfun_config_contracts::settings_mutations::validate_superagent_value(value)?;
+    }
+    Ok(())
+}
+
+/// Cross-field rules for a leaf write: the candidate parent object (the stored
+/// one with this leaf replaced) must satisfy the same rule a whole-object
+/// write does, so a client writing `memories.max_rollout_age_days` alone
+/// cannot bypass the memory window rule.
+async fn validate_leaf_semantics(
+    config_service: &ConfigService,
+    path: &str,
+    value: &Value,
+) -> Result<(), String> {
+    if let Some(field) = path.strip_prefix("memories.") {
+        let mut memories: Value = match config_service.get_config(Some("memories")).await {
+            Ok(memories) => memories,
+            Err(_) => serde_json::to_value(MemoriesConfig::default())
+                .map_err(|error| error.to_string())?,
+        };
+        set_nested_value(&mut memories, field, value.clone())?;
+        validate_config_semantics("memories", &memories)?;
     }
     Ok(())
 }
@@ -457,13 +512,13 @@ pub async fn apply_legacy_config_mutation(
     path: &str,
     value: Value,
 ) -> Result<AppliedLegacyProductConfig, String> {
-    apply_legacy_config_mutation_with_model_snapshot(config_service, path, value, None).await
+    apply_legacy_config_mutation_with_snapshot(config_service, path, value, None).await
 }
 
 // JavaScript's JSON round trip encodes 1.0 as 1. Accept that wire-equivalent
 // representation without collapsing distinct large integer revisions/metadata
 // through a lossy f64 comparison.
-fn model_snapshot_matches(current: &Value, expected: &Value) -> bool {
+fn snapshot_matches(current: &Value, expected: &Value) -> bool {
     if current == expected {
         return true;
     }
@@ -476,53 +531,59 @@ fn model_snapshot_matches(current: &Value, expected: &Value) -> bool {
             float.abs() <= 9_007_199_254_740_991.0 && integer.as_f64() == Some(float)
         }
         (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| model_snapshot_matches(a, b))
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| snapshot_matches(a, b))
         }
         (Value::Object(a), Value::Object(b)) => {
             a.len() == b.len()
                 && a.iter().all(|(key, value)| {
                     b.get(key)
-                        .is_some_and(|expected| model_snapshot_matches(value, expected))
+                        .is_some_and(|expected| snapshot_matches(value, expected))
                 })
         }
         _ => false,
     }
 }
 
-/// Model editors on negotiated hosts submit the exact host snapshot they read.
-/// Compare it inside the configuration owner's mutation lock, including when a
-/// pool becomes a fixed binding (which no longer carries a policy revision).
-pub async fn apply_legacy_config_mutation_with_model_snapshot(
+/// Compare an editor snapshot inside the configuration owner's mutation lock.
+pub async fn apply_legacy_config_mutation_with_snapshot(
     config_service: &ConfigService,
     path: &str,
     value: Value,
-    expected_models: Option<Value>,
+    expected: Option<Value>,
 ) -> Result<AppliedLegacyProductConfig, String> {
     let controlled_bindings = validate_legacy_config_mutation(path, &value)?;
     validate_config_semantics(path, &value)?;
-    let changed = if let Some(expected) = expected_models {
-        if path != "ai.models" || !expected.is_array() {
-            return Err("A model snapshot requires the ai.models array path".into());
-        }
-        config_service.update_config::<Value, bool>(path, |current| {
-            if !model_snapshot_matches(current, &expected) {
-                return Err(crate::util::errors::OpenBitFunError::config(
-                    "SUBSCRIPTION_ACCOUNT_POOL_CONFLICT: Model configuration changed while it was being edited",
-                ));
+    validate_leaf_semantics(config_service, path, &value).await?;
+    let changed = if let Some(expected) = expected {
+        let conflict = match path {
+            "ai.models" if expected.is_array() => {
+                "SUBSCRIPTION_ACCOUNT_POOL_CONFLICT: Model configuration changed while it was being edited"
             }
-            let changed = *current != value;
-            *current = value;
-            Ok(changed)
-        }).await.map_err(|error| error.to_string())?
+            "ai.models" => return Err("A model snapshot requires the ai.models array path".into()),
+            "media" if expected.is_object() => {
+                "IMAGE_SERVICE_CONFIG_CONFLICT: Image services changed while they were being edited"
+            }
+            _ => return Err("Invalid configuration snapshot".into()),
+        };
+        config_service
+            .update_config::<Value, bool>(path, |current| {
+                if !snapshot_matches(current, &expected) {
+                    return Err(crate::util::errors::OpenBitFunError::config(conflict));
+                }
+                let changed = *current != value;
+                *current = value;
+                Ok(changed)
+            })
+            .await
+            .map_err(|error| error.to_string())?
     } else {
         config_service
             .set_config_if_changed(path, value)
             .await
             .map_err(|error| error.to_string())?
     };
-    // Some fields omit their default (or `None`) when serialized so legacy
-    // files stay unchanged, so a write that restores it leaves no leaf to read
-    // back. Report that as null, matching an optional read of the path. Only a
+    // Clearing an optional field leaves no leaf to read back. Report that
+    // as null, matching an optional read of the path. Only a
     // write that changed the config qualifies: serde drops unknown fields
     // without changing anything, and those writes must keep failing loudly.
     let effective_value = match config_service.get_config(Some(path)).await {
@@ -578,13 +639,10 @@ pub async fn read_config_backed_option(
             .get_config(Some("app.language"))
             .await
             .map_err(|error| error.to_string())?,
-        ProductCapabilityOptionHandler::FlowChatPermissionModeControl => {
-            let config: GlobalConfig = config_service
-                .get_config(None)
-                .await
-                .map_err(|error| error.to_string())?;
-            Value::Bool(config.app.flow_chat.show_permission_mode_control)
-        }
+        ProductCapabilityOptionHandler::FlowChatPermissionModeControl => config_service
+            .get_config(Some("app.flow_chat.show_permission_mode_control"))
+            .await
+            .map_err(|error| error.to_string())?,
         ProductCapabilityOptionHandler::Provider { .. } => return Ok(None),
     };
     Ok(Some(value))
@@ -609,16 +667,15 @@ pub async fn configure_config_backed_option(
             path.clone()
         }
         ProductCapabilityOptionHandler::MergeConfig { path, fields } => {
-            let mut current: Value = config_service
-                .get_config(Some(path))
-                .await
-                .map_err(|error| error.to_string())?;
-            for field in fields {
-                set_nested_value(&mut current, field, value.clone())?;
-            }
-            validate_config_semantics(path, &current)?;
             config_service
-                .set_config(path, current)
+                .update_config(path, |current: &mut Value| {
+                    for field in fields {
+                        set_nested_value(current, field, value.clone())
+                            .map_err(crate::util::errors::OpenBitFunError::validation)?;
+                    }
+                    validate_config_semantics(path, current)
+                        .map_err(crate::util::errors::OpenBitFunError::validation)
+                })
                 .await
                 .map_err(|error| error.to_string())?;
             path.clone()
@@ -750,21 +807,21 @@ mod tests {
         let (service, _dir) = test_service("legacy-omitted-default").await;
         let path = "app.flow_chat.send_during_turn";
 
-        let queued = apply_legacy_config_mutation(&service, path, json!("queue"))
-            .await
-            .expect("queue write");
-        assert!(queued.changed);
-        assert_eq!(queued.effective_value, json!("queue"));
-
         let immediate = apply_legacy_config_mutation(&service, path, json!("immediate"))
             .await
-            .expect("writing the omitted default must not fail its read-back");
+            .expect("immediate write");
         assert!(immediate.changed);
-        assert_eq!(immediate.effective_value, Value::Null);
+        assert_eq!(immediate.effective_value, json!("immediate"));
+
+        let queued = apply_legacy_config_mutation(&service, path, json!("queue"))
+            .await
+            .expect("writing the omitted default must not fail its read-back");
+        assert!(queued.changed);
+        assert_eq!(queued.effective_value, json!("queue"));
         let config: GlobalConfig = service.get_config(None).await.unwrap();
         assert_eq!(
             serde_json::to_value(config.app.flow_chat.send_during_turn).unwrap(),
-            json!("immediate")
+            json!("queue")
         );
 
         let cleared_path = "app.flow_chat.last_mode_id";
@@ -776,6 +833,25 @@ mod tests {
             .expect("clearing an optional leaf must not fail its read-back");
         assert!(cleared.changed);
         assert_eq!(cleared.effective_value, Value::Null);
+    }
+
+    #[tokio::test]
+    async fn memory_window_rule_applies_to_leaf_writes() {
+        let (service, _dir) = test_service("memory-leaf-window").await;
+        apply_legacy_config_mutation(&service, "memories.max_unused_days", json!(5))
+            .await
+            .expect_err("a retention below the stored rollout window is refused");
+        apply_legacy_config_mutation(&service, "memories.max_rollout_age_days", json!(3))
+            .await
+            .expect("a window inside the retention is accepted");
+        apply_legacy_config_mutation(&service, "memories.max_unused_days", json!(5))
+            .await
+            .expect("the retention can now shrink to the window");
+        let error =
+            apply_legacy_config_mutation(&service, "memories.max_rollout_age_days", json!(6))
+                .await
+                .expect_err("a window past the retention is refused");
+        assert!(error.contains("rollout age"), "{error}");
     }
 
     #[tokio::test]
@@ -827,7 +903,7 @@ mod tests {
         assert_eq!(
             read_config_backed_option(&service, option)
                 .await
-                .expect("native default should be readable"),
+                .expect("Native default should be readable"),
             Some(Value::String("native".to_string()))
         );
 
@@ -857,6 +933,23 @@ mod tests {
                 .expect("PTC Python should be readable"),
             Some(Value::String("ptc_python".to_string()))
         );
+
+        let applied_native =
+            configure_config_backed_option(&service, option, &Value::String("native".to_string()))
+                .await
+                .expect("Native should be accepted")
+                .expect("tool presentation mode is config-backed");
+        assert_eq!(applied_native.changed_path, "ai.tool_presentation_mode");
+        assert_eq!(
+            applied_native.effective_value,
+            Value::String("native".to_string())
+        );
+        assert_eq!(
+            read_config_backed_option(&service, option)
+                .await
+                .expect("Native should be readable"),
+            Some(Value::String("native".to_string()))
+        );
     }
 
     #[tokio::test]
@@ -866,6 +959,7 @@ mod tests {
         let typed = executor
             .configure(&ProductControlRequest {
                 action: ProductControlAction::Configure,
+                target: None,
                 query: None,
                 capability_id: Some("setting.tools.execution".to_string()),
                 item_id: None,
@@ -895,6 +989,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_snapshot_preserves_concurrent_changes() {
+        let (service, _dir) = test_service("media-cas").await;
+        let before: Value = service.get_config(Some("media")).await.unwrap();
+        let first = json!({
+            "image_services": [{ "id": "first" }],
+            "default_image_service": null
+        });
+        let stale = json!({ "image_services": [{ "id": "stale" }] });
+        apply_legacy_config_mutation_with_snapshot(&service, "media", first, Some(before.clone()))
+            .await
+            .unwrap();
+
+        let error =
+            apply_legacy_config_mutation_with_snapshot(&service, "media", stale, Some(before))
+                .await
+                .unwrap_err();
+        assert!(error.contains("IMAGE_SERVICE_CONFIG_CONFLICT"));
+        let stored: Value = service.get_config(Some("media")).await.unwrap();
+        assert_eq!(stored["image_services"][0]["id"], "first");
+    }
+
+    #[tokio::test]
     async fn model_snapshot_rejects_concurrent_same_epoch_and_pool_to_fixed_overwrites() {
         use crate::service::config::types::{AIModelConfig, AuthConfig, SubscriptionProvider};
         let (service, dir) = test_service("account-model-cas").await;
@@ -918,7 +1034,7 @@ mod tests {
         let mut second = snapshot.clone();
         second[0]["auth"]["accounts"] = serde_json::json!(["codex"]);
         second[0]["auth"]["revision"] = Value::from(6);
-        apply_legacy_config_mutation_with_model_snapshot(
+        apply_legacy_config_mutation_with_snapshot(
             &service,
             "ai.models",
             first,
@@ -937,7 +1053,7 @@ mod tests {
             fixed[0]["auth"] = serde_json::json!({"type":"subscription", "provider":"codex"});
             fixed
         }] {
-            let error = apply_legacy_config_mutation_with_model_snapshot(
+            let error = apply_legacy_config_mutation_with_snapshot(
                 &service,
                 "ai.models",
                 replacement,
@@ -961,37 +1077,32 @@ mod tests {
         }
         let mut fixed = committed.clone();
         fixed[0]["auth"] = serde_json::json!({"type":"subscription", "provider":"codex"});
-        apply_legacy_config_mutation_with_model_snapshot(
-            &service,
-            "ai.models",
-            fixed,
-            Some(committed),
-        )
-        .await
-        .unwrap();
+        apply_legacy_config_mutation_with_snapshot(&service, "ai.models", fixed, Some(committed))
+            .await
+            .unwrap();
         let current: Value = service.get_config(Some("ai.models")).await.unwrap();
         assert_eq!(current[0]["auth"]["type"], "subscription");
     }
 
     #[test]
     fn model_snapshot_comparison_preserves_large_epochs_and_opaque_metadata() {
-        assert!(model_snapshot_matches(
+        assert!(snapshot_matches(
             &serde_json::json!([{"temperature":1.0}]),
             &serde_json::json!([{"temperature":1}])
         ));
-        assert!(!model_snapshot_matches(
+        assert!(!snapshot_matches(
             &Value::from(9_007_199_254_740_993_u64),
             &Value::from(9_007_199_254_740_992_f64)
         ));
-        assert!(!model_snapshot_matches(
+        assert!(!snapshot_matches(
             &serde_json::json!({"epoch":9_007_199_254_740_993_u64}),
             &serde_json::json!({"epoch":9_007_199_254_740_992_u64})
         ));
-        assert!(!model_snapshot_matches(
+        assert!(!snapshot_matches(
             &serde_json::json!({"future":true}),
             &serde_json::json!({})
         ));
-        assert!(!model_snapshot_matches(
+        assert!(!snapshot_matches(
             &serde_json::json!(["a", "b"]),
             &serde_json::json!(["b", "a"])
         ));
@@ -1020,6 +1131,51 @@ mod tests {
                 "{} unexpectedly requires a host",
                 option.id
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_config_backed_switch_reads_back_both_states_on_its_settings_paths() {
+        let (service, _dir) = test_service("switch-readback").await;
+        for capability in &catalog().unwrap().capabilities {
+            for option in &capability.options {
+                let Some(path) = config_handler_path(option) else {
+                    continue;
+                };
+                if !matches!(
+                    option.value_schema.value_type,
+                    ProductControlValueType::Boolean
+                ) {
+                    continue;
+                }
+                let initial = read_config_backed_option(&service, option)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let initial = initial.as_bool().expect("default switch state");
+                for enabled in [!initial, initial] {
+                    let value = Value::Bool(enabled);
+                    let applied = configure_config_backed_option(&service, option, &value)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(applied.effective_value, value, "{path}");
+                    let section: Value = service.get_config(Some(path)).await.unwrap();
+                    if let ProductCapabilityOptionHandler::MergeConfig { fields, .. } =
+                        &option.handler
+                    {
+                        for field in fields {
+                            assert_eq!(
+                                read_nested_value(&section, field),
+                                Some(&value),
+                                "{path}.{field}"
+                            );
+                        }
+                    } else {
+                        assert_eq!(section, value, "{path}");
+                    }
+                }
+            }
         }
     }
 

@@ -79,6 +79,12 @@ impl ProductControlAction {
 #[serde(rename_all = "camelCase")]
 pub struct ProductControlRequest {
     pub action: ProductControlAction,
+    /// Optional target runtime device selector (`"self"`, `"local"`, device ID,
+    /// `device:<id>`, or exact device name/alias). Omitted or `"self"` executes
+    /// on this host; any other selector routes `get`/`configure`/`execute` to
+    /// that peer device via `fleet_call(target, "product_control_invoke", ...)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -100,6 +106,10 @@ pub struct ProductControlRequest {
     #[serde(default)]
     pub source: ProductControlSource,
 }
+
+/// A committed setting changed on the emitting runtime. Controllers re-read
+/// their projections from that runtime. Only the local presenter handles ACKs.
+pub const PRODUCT_CONTROL_APPLIED_EVENT: &str = "agentic://openbitfun-control-applied";
 
 pub type ProductControlFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
@@ -743,6 +753,9 @@ fn public_capability_value(capability: &ProductCapability) -> Result<Value, Stri
     let object = value
         .as_object_mut()
         .ok_or_else(|| "Product capability did not serialize to an object".to_string())?;
+    // `searchTerms` is an internal discovery index; stripping it keeps `get`
+    // responses compact so Agents spend context on schemas rather than search tokens.
+    object.remove("searchTerms");
     for collection in ["operations", "options"] {
         for entry in object
             .get_mut(collection)
@@ -866,6 +879,16 @@ pub fn discover(request: &ProductControlRequest) -> Result<Value, String> {
                     capability.title_en.as_str(),
                 ];
                 fields.extend(capability.search_terms.iter().map(String::as_str));
+                for option in &capability.options {
+                    fields.extend([option.id.as_str(), &option.title_zh, &option.title_en]);
+                }
+                for operation in &capability.operations {
+                    fields.extend([
+                        operation.id.as_str(),
+                        &operation.title_zh,
+                        &operation.title_en,
+                    ]);
+                }
                 score_text_match(query, &fields)
             } else {
                 1
@@ -1154,6 +1177,7 @@ mod tests {
     fn request(action: ProductControlAction, query: Option<&str>) -> ProductControlRequest {
         ProductControlRequest {
             action,
+            target: None,
             query: query.map(str::to_string),
             capability_id: None,
             item_id: None,
@@ -1495,6 +1519,17 @@ mod tests {
                     acceptance.id
                 );
             }
+        }
+    }
+
+    #[test]
+    fn discovery_finds_registered_setting_options_and_operations_by_id() {
+        for (query, owner) in [
+            ("send-during-turn", "setting.application.input"),
+            ("set-default-models", "setting.ai.models"),
+        ] {
+            let result = discover(&request(ProductControlAction::Search, Some(query))).unwrap();
+            assert_eq!(result["items"][0]["capabilityId"], owner);
         }
     }
 

@@ -178,14 +178,14 @@
       "description": "Moonshot Kimi series",
       "help_url": "https://platform.kimi.ai/console",
       "requires_api_key": true,
-      "catalog_provider_ids": ["moonshotai", "moonshotai-cn", "kimi-for-coding"],
+      "catalog_provider_ids": ["moonshotai", "moonshotai-cn", "kimi-code-plan-cn"],
       "endpoints": [
         { "id": "default", "base_url": "https://api.moonshot.cn/v1", "api_format": "openai", "label": "default", "is_default": true, "trusted_for_auto_detection": true, "catalog_provider_ids": ["moonshotai-cn"] },
         { "id": "anthropic", "base_url": "https://api.moonshot.cn/anthropic", "api_format": "anthropic", "label": "anthropic", "trusted_for_auto_detection": true, "catalog_provider_ids": ["moonshotai-cn"] },
         { "id": "international", "base_url": "https://api.moonshot.ai/v1", "api_format": "openai", "label": "intl", "trusted_for_auto_detection": true, "catalog_provider_ids": ["moonshotai"] },
         { "id": "international-anthropic", "base_url": "https://api.moonshot.ai/anthropic", "api_format": "anthropic", "label": "intlAnthropic", "trusted_for_auto_detection": true, "catalog_provider_ids": ["moonshotai"] },
-        { "id": "kimi-for-coding-openai", "base_url": "https://api.kimi.com/coding/v1", "api_format": "openai", "label": "kimiForCoding", "trusted_for_auto_detection": true, "catalog_provider_ids": ["kimi-for-coding"] },
-        { "id": "kimi-for-coding", "base_url": "https://api.kimi.com/coding", "api_format": "anthropic", "label": "kimiForCodingAnthropic", "trusted_for_auto_detection": true, "catalog_provider_ids": ["kimi-for-coding"] }
+        { "id": "kimi-for-coding-openai", "base_url": "https://api.kimi.com/coding/v1", "api_format": "openai", "label": "kimiForCoding", "trusted_for_auto_detection": true, "catalog_provider_ids": ["kimi-code-plan-cn"] },
+        { "id": "kimi-for-coding", "base_url": "https://api.kimi.com/coding", "api_format": "anthropic", "label": "kimiForCodingAnthropic", "trusted_for_auto_detection": true, "catalog_provider_ids": ["kimi-code-plan-cn"] }
       ],
       "model_policy": {
         "mode": "catalog_with_fallback",

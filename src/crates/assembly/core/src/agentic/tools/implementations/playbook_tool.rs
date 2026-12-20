@@ -144,6 +144,14 @@ impl PlaybookTool {
     /// Try to parse a string as a native JSON type (number / bool), falling
     /// back to a JSON string.
     fn parse_typed_value(s: &str) -> Value {
+        let trimmed = s.trim();
+        if (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            || (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        {
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                return parsed;
+            }
+        }
         if let Ok(n) = s.parse::<u64>() {
             return json!(n);
         }
@@ -237,22 +245,11 @@ impl Tool for PlaybookTool {
     async fn description(&self) -> OpenBitFunResult<String> {
         let list = self.build_playbook_list_description();
         Ok(format!(
-            r#"Execute a predefined operation playbook for common tasks.
+            r#"Return a predefined step-by-step operation guide for common browser (`ControlHub`) or desktop (`ComputerUse`) tasks.
+- `run`: resolve playbook `name` with `params`, then execute each step using `ControlHub` (for `browser`/`terminal`/`meta` domains) or `ComputerUse` (for `computer_use` domain). Adapt if UI state differs.
+- `list`: list available playbooks and parameters.
 
-A playbook is a step-by-step guide that tells you exactly which ControlHub actions to execute.
-Use this tool when you recognize a common task pattern — it saves planning time and ensures correct execution order.
-
-## How to use
-1. Call Playbook with the playbook `name` and required `params`.
-2. The tool returns a list of ControlHub steps with resolved parameters.
-3. Execute each step sequentially using the ControlHub tool.
-4. If a step fails or the page state differs from expectations, adapt accordingly.
-
-## Actions
-- **run**: Execute a playbook. Requires: `name`. Optional: `params` (object with parameter values).
-- **list**: List all available playbooks and their parameters.
-
-## Available Playbooks
+Available Playbooks:
 {}"#,
             list
         ))
@@ -269,6 +266,7 @@ Use this tool when you recognize a common task pattern — it saves planning tim
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": ["action", "name", "params"],
             "properties": {
                 "action": {
                     "type": "string",
@@ -285,7 +283,8 @@ Use this tool when you recognize a common task pattern — it saves planning tim
                     "additionalProperties": true
                 }
             },
-            "required": ["action"]
+            "required": ["action"],
+            "additionalProperties": false
         })
     }
 

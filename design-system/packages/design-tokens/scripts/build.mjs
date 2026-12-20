@@ -152,15 +152,6 @@ const css = [
     preserveReferences: true,
     selector: ':where([data-openbitfun-design-system-root][data-density="touch"])',
   }),
-  "@media (prefers-reduced-motion: reduce) {\n",
-  "  :where([data-openbitfun-design-system-root]) {\n",
-  "    --openbitfun-motion-duration-fast: 0ms;\n",
-  "    --openbitfun-motion-duration-normal: 0ms;\n",
-  "    --openbitfun-motion-duration-content-swap: 0ms;\n",
-  "    --openbitfun-motion-duration-slow: 0ms;\n",
-  "    --openbitfun-motion-duration-loop: 0ms;\n",
-  "  }\n",
-  "}\n",
 ].join("\n");
 
 await mkdir(outputDirectory, { recursive: true });

@@ -24,7 +24,5 @@
   .label { color: var(--openbitfun-color-content-primary); font-size: var(--openbitfun-type-body-md-font-size); font-weight: var(--openbitfun-type-label-lg-font-weight); }
   .description { color: var(--openbitfun-color-content-muted); font-size: var(--openbitfun-type-body-xs-font-size); }
   .root[data-disabled="true"] .label, .root[data-disabled="true"] .description { color: inherit; }
-
-  @media (prefers-reduced-motion: reduce) { .root, .box { transition: none; } }
   @media (forced-colors: active) { .root[data-appearance="surface"], .box { border-color: ButtonText; } .root[data-checked="true"] .box, .root[data-indeterminate="true"] .box { border-color: Highlight; color: HighlightText; background: Highlight; } .root:has(.input:focus-visible), .root[data-openbitfun-preview-state="focus-visible"] { outline-color: Highlight; } }
 }

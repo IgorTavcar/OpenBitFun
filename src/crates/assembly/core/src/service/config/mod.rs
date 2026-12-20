@@ -14,9 +14,14 @@ pub mod model_pool_store;
 pub mod model_projection;
 pub mod normalization;
 pub mod project_permission_store;
+#[cfg(all(feature = "ssh-remote", feature = "agent-runtime"))]
+pub mod project_rules;
 pub mod providers;
 pub mod service;
 pub mod types;
+
+/// Typed settings mutations every host applies before its config-write transaction.
+pub use openbitfun_config_contracts::settings_mutations;
 
 pub use app_language::{
     get_app_language, get_app_language_code, short_model_user_language_instruction,

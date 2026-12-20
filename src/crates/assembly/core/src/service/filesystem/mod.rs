@@ -2,10 +2,18 @@
 //!
 //! Integrates file operations, file tree building, search, and related functionality.
 
+#[cfg(feature = "remote-connect")]
+pub mod clipboard;
+#[cfg(all(feature = "agent-runtime", feature = "document-read"))]
+pub mod document_preview;
 pub mod factory;
 #[cfg(feature = "remote-connect")]
 pub mod html_preview;
 pub mod listing;
+#[cfg(feature = "remote-connect")]
+pub mod local_copy;
+#[cfg(all(feature = "agent-runtime", feature = "ssh-remote"))]
+pub mod merge;
 #[cfg(feature = "ssh-remote")]
 pub mod path_operations;
 pub mod service;

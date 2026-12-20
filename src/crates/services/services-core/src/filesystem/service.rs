@@ -51,10 +51,21 @@ impl FileSystemService {
         root_path: &str,
         preferred_remote_connection_id: Option<&str>,
     ) -> FileSystemResult<Vec<FileTreeNode>> {
+        self.build_file_tree_with_limits(root_path, preferred_remote_connection_id, None, None)
+            .await
+    }
+
+    pub async fn build_file_tree_with_limits(
+        &self,
+        root_path: &str,
+        preferred_remote_connection_id: Option<&str>,
+        max_depth: Option<u32>,
+        max_nodes: Option<usize>,
+    ) -> FileSystemResult<Vec<FileTreeNode>> {
         let started_at = std::time::Instant::now();
         let tree = self
             .file_tree_service
-            .build_tree_with_remote_hint(root_path, preferred_remote_connection_id)
+            .build_tree_with_limits(root_path, max_depth, max_nodes)
             .await
             .map_err(FileSystemError::service)?;
         let duration_ms = elapsed_ms_u64(started_at);

@@ -15,7 +15,8 @@ afterEach(async () => {
 
 describe("extension host process boundary", () => {
   test("authenticates its handshake and shuts down over the control socket", async () => {
-    const harness = await launch()
+    const harness = await launchExtensionHost({ logLevel: "trace" })
+    running.add(harness)
     expect(harness.handshake).toEqual(expectedHandshake())
 
     expect(await harness.peer.request<{ closed: boolean }>("host.shutdown", {})).toEqual({ closed: true })
@@ -60,8 +61,8 @@ describe("extension host process boundary", () => {
     expect(stderr).toContain(JSON.stringify([plugin]))
   })
 
-  test("filters debug diagnostics when the configured log level is info", async () => {
-    const harness = await launchExtensionHost({ logLevel: "info" })
+  test("omits per-frame diagnostics at the default debug level", async () => {
+    const harness = await launchExtensionHost()
     running.add(harness)
 
     expect(await harness.peer.request<{ closed: boolean }>("host.shutdown", {})).toEqual({ closed: true })
@@ -83,7 +84,7 @@ describe("extension host process boundary", () => {
   })
 
   test("updates the structured log threshold without restarting the host", async () => {
-    const harness = await launchExtensionHost({ logLevel: "debug" })
+    const harness = await launchExtensionHost({ logLevel: "trace" })
     running.add(harness)
 
     expect(await harness.peer.request<{ level: string }>("host.log.setLevel", { level: "off" })).toEqual({

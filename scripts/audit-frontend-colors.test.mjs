@@ -32,6 +32,28 @@ test('frontend color surface registry covers every discovered MiniApp and names 
   assert.ok(registry.exclusions.every(exclusion => exclusion.owner && exclusion.reason.length >= 24));
 });
 
+test('NSH cache exclusions require a project manifest even before the first build', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openbitfun-nsh-colors-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const audit = { engine: 'theme', excludePaths: ['native/.nsh'] };
+  const registry = {
+    version: 1,
+    contracts: {},
+    discovery: { miniappParents: ['app'] },
+    surfaces: [{ id: 'lab', label: 'Lab', kind: 'canonical-web', owner: 'lab', root: 'app', audit }],
+  };
+  const validate = () => validateRegistry(registry, { repositoryRoot: root });
+  const project = path.join(root, 'app/native');
+  fs.mkdirSync(project, { recursive: true });
+  assert.match(validate().join('\n'), /nsh\.json/);
+  writeText(path.join(project, 'nsh.json'), '{}');
+  assert.deepEqual(validate(), []);
+  fs.mkdirSync(path.join(project, '.nsh'));
+  assert.deepEqual(validate(), []);
+  audit.excludePaths = ['native/missing'];
+  assert.match(validate().join('\n'), /does not exist/);
+});
+
 test('MiniApp audit accepts a narrow data-viz owner and rejects ordinary raw colors or host fallbacks', (t) => {
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'openbitfun-miniapp-colors-'));
   t.after(() => fs.rmSync(fixtureRoot, { recursive: true, force: true }));

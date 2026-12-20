@@ -11,7 +11,7 @@ export const spinnerMeta = {
     { defaultValue: "true", name: "active", type: "boolean" },
     { name: "aria-label", type: "string" },
   ],
-  states: ["logo", "bars", "reduced-motion"],
+  states: ["logo", "bars"],
   tokens: [
     "color.content.secondary",
     "color.content.muted",

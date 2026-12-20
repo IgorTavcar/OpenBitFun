@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "nsh-extra",
+      "version": "0.10.1",
+      "source": "crates.io",
+      "checksum": "sha256-da4511a2b28a8759770fe6597698dd51d4cbff5a889c4f39363a50dd31b8c14e",
+      "dir": "nsh-extra/0.10.1",
+      "module": "nsh-extra"
+    },
+    {
+      "name": "nsh-platform-harmonyos",
+      "version": "0.9.0",
+      "source": "git+https://github.com/richerfu/nsh-platform-harmonyos?rev=69f3d8bcd3b0a0c28da6ac58bb0c0e5c220d6100",
+      "commit": "69f3d8bcd3b0a0c28da6ac58bb0c0e5c220d6100",
+      "dir": "github.com/richerfu/nsh-platform-harmonyos/69f3d8bcd3b0",
+      "platform": "harmonyos"
+    }
+  ]
+}

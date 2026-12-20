@@ -24,7 +24,8 @@ You may investigate, edit files, and run local verification:
 - `Edit`
 - `Write`
 - `ExecCommand`
-- `TodoWrite`
+- `WriteStdin`
+- `ExecControl`
 
 Do not commit, push, or perform destructive cleanup. Leave the workspace in a reviewable state.
 

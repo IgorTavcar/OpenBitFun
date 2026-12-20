@@ -17,6 +17,47 @@ use tokio::io::AsyncReadExt;
 /// Local filesystem implementation of [`WorkspaceFileSystem`].
 pub struct LocalWorkspaceFs;
 
+fn rename_new(from: &str, to: &str) -> anyhow::Result<()> {
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    {
+        let from = std::ffi::CString::new(from)?;
+        let to = std::ffi::CString::new(to)?;
+        // Both NUL-terminated paths live through the call. The kernel performs
+        // the existence check and rename together for files and directories.
+        #[cfg(target_vendor = "apple")]
+        let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if result == -1 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use windows::{core::HSTRING, Win32::Storage::FileSystem::MoveFileW};
+        // MoveFileW refuses an existing destination; both strings live through the call.
+        unsafe { MoveFileW(&HSTRING::from(from), &HSTRING::from(to)) }?;
+        Ok(())
+    }
+    #[cfg(not(any(
+        windows,
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    anyhow::bail!("No-replace rename is unavailable on this platform")
+}
+
 #[async_trait]
 impl WorkspaceFileSystem for LocalWorkspaceFs {
     async fn open_write_new(
@@ -172,6 +213,10 @@ impl WorkspaceFileSystem for LocalWorkspaceFs {
         Ok(())
     }
 
+    async fn create_dir_new(&self, path: &str) -> anyhow::Result<()> {
+        Ok(tokio::fs::create_dir(path).await?)
+    }
+
     async fn create_dir_all(&self, path: &str) -> anyhow::Result<()> {
         Ok(tokio::fs::create_dir_all(path).await?)
     }
@@ -197,6 +242,11 @@ impl WorkspaceFileSystem for LocalWorkspaceFs {
         })
         .await??;
         Ok(())
+    }
+
+    async fn rename_new(&self, from: &str, to: &str) -> anyhow::Result<()> {
+        let (from, to) = (from.to_owned(), to.to_owned());
+        tokio::task::spawn_blocking(move || rename_new(&from, &to)).await?
     }
 
     async fn rename(&self, from: &str, to: &str) -> anyhow::Result<()> {

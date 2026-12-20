@@ -1,0 +1,12 @@
+body {
+  background-color: var(--openbitfun-color-surface-canvas);
+  background-image:
+    radial-gradient(
+      circle at 76% 0%,
+      color-mix(in srgb, var(--openbitfun-color-accent-default) 6%, transparent),
+      transparent 34rem
+    ),
+    linear-gradient(color-mix(in srgb, var(--openbitfun-color-content-primary) 3%, transparent) 1px, transparent 1px),
+    linear-gradient(90deg, color-mix(in srgb, var(--openbitfun-color-content-primary) 3%, transparent) 1px, transparent 1px);
+  background-size: auto, 44px 44px, 44px 44px;
+}

@@ -2,25 +2,13 @@
 
 Scope: this guide applies to `src/crates/services/services-integrations`.
 
-For remote CLI installation scripts and recovery behavior, run
+For SSH dispatch target probing, protocol compatibility, and job transport, run
 `cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-ssh-concrete --lib remote_ssh::dispatch_ssh::tests`.
 Generated Bash execution tests require Unix; Windows covers protocol and script
 assembly checks. These fixtures do not establish live SSH behavior.
 
 `openbitfun-services-integrations` owns reviewed integration contracts and runtime
 slices that are outside pure product logic but still platform-neutral.
-
-## GenUI durable state
-
-GenUI IO is gated by generative-ui. The caller supplies the session artifact
-directory; this service must not resolve the current controller. Preserve
-unknown record/state fields and corrupt records. Acceptance checks the base
-owner revision; isolated probes never mutate accepted user data.
-
-    cargo test --locked -p openbitfun-services-integrations --no-default-features --features generative-ui --lib generative_ui
-
-These tests prove local atomic IO, conflicts, retry/readback and data retention;
-they do not prove live SSH/Peer/relay behavior.
 
 ## Guardrails
 
@@ -40,29 +28,21 @@ they do not prove live SSH/Peer/relay behavior.
   assembly, manifest filtering, `GetToolSpec` execution, and bridge
   presentation/validation behavior remain outside this crate unless a reviewed
   owner move proves behavior equivalence.
-- Remote-connect platform-neutral primitives belong here: device identity,
-  account device encryption, authenticated device invitation generation, relay client protocol, dialog/cancel
-  orchestration ports, LAN endpoint helpers, IM bot provider clients,
-  provider-private cursor caches, mobile-web relay upload, image-context adapter
+- Remote-connect platform-neutral primitives belong here: device identity, the
+  account device directory client (sign-in, device rows, pair keys), the host
+  device routing claim (`routing_lease::DeviceRoutingLease`: which local process
+  serves the device on Link), the `mesh_route` port (OBP over OpenBitFun Link,
+  `call_mesh`, explicit `device_not_on_link`), dialog/cancel orchestration ports,
+  IM bot provider clients, provider-private cursor caches, image-context adapter
   contracts, remote workspace helpers, and command/response assembly.
-- Device RPC requests, responses and one-way events share the optional
-  `accept_encoding: "zstd-1"` offer on their opaque encrypted envelope.
-  Machine hosts announce on presence. Hidden controllers offer on their first
-  ordinary request. Each reply uses its caller's offer. Connection and directory
-  changes expire learned capabilities. Relay-consumed fields keep their current
-  encoding.
-- Capable senders try Zstandard level 1 on UTF-8 bodies over 256 bytes, up to
-  64 MiB. Use the result only if the full frame is smaller. AES-GCM seals the
-  bytes `FF 4F 5A 01`, a little-endian u32 original length and one Zstandard
-  frame, or the original UTF-8 JSON. Receivers authenticate before decoding
-  and verify the size and frame boundary. The cross-client vector lives in
-  `src/shared/relay-protocol-contract-fixtures/relay-message-encoding.json`.
-- `remote_connect::host_stream` is the host-side owner of on-demand session,
-  terminal and catalog streams: an in-memory, byte-bounded per-stream log with
-  an epoch, `read_stream`/`unsubscribe_stream` handling, and `HostStreamNotifier`
-  hint leases. `remote_connect::host_stream_subscriber` is the Rust controller
-  reader. Neither the relay nor any client persists stream content; do not add
-  relay-stored history, `get_session_key`, or a durable stream cache here.
+- OpenBitFun 2.0 has no relay transport. The 1.x relay socket client
+  (`relay_client`, `realtime_client`), relay RPC (`AccountClient::device_rpc`),
+  the LAN relay helpers, the host-stream subscriber and the relay failure
+  classifier were removed; do not reintroduce a relay fallback. Still in the
+  tree and dead in 2.0 (to remove with a `RemoteCommand` wire change):
+  `host_stream` (the hub and `read_stream` types), `session_records`,
+  `rpc_execution`, `pairing`'s invitation helpers and `QrGenerator::build_device_url`,
+  `message_encoding` / `encryption::encrypt_relay_message`.
 - Compressed Relay ciphertext carries its peer capability generation through
   key lookup and bulk upload. Check that generation immediately before wire
   submission. A retired generation is an unsent failure. Preserve an already
@@ -106,9 +86,9 @@ they do not prove live SSH/Peer/relay behavior.
   session-selected `WorkspaceFileSystem`; `remote-connect` therefore selects
   `runtime-ports/workspace-ports` without enabling an SSH implementation. Core
   supplies the session root and provider. IM adapters consume authorized bytes
-  and must not re-resolve paths on the bot host. Explicit controller file reads may use
-  provider scope outside the workspace; automatic output delivery and runtime
-  artifact URIs retain workspace/root confinement.
+  and must not re-resolve paths on the bot host. Explicit and output file reads
+  may use provider scope outside the workspace; runtime artifact URIs
+  (`openbitfun://...`) retain runtime-root confinement.
 - Remote workspace facts, session metadata, file projection DTOs, and
   workspace/projection host traits belong in `openbitfun-runtime-ports`.
 - Workspace-root source selection, persistence/workspace service reads,
@@ -128,16 +108,16 @@ they do not prove live SSH/Peer/relay behavior.
   Docker install / GitHub sync so mainland China hosts use configured mirrors.
   Operator guide: `src/apps/relay-server/README.md`. The product wizard is retired. Desktop Tauri
   wrapper: `src/apps/desktop/src/api/relay_deploy_api.rs`.
-- Workspace search owns the local flashgrep daemon/session lifecycle and
+- Workspace search owns the local embedded Flashgrep session lifecycle and
   indexed-search result conversion behind `workspace-search`; product config
-  and workspace bootstrap stay in the core facade as injected hooks. The daemon
+  and workspace bootstrap stay in the core facade as injected hooks. Flashgrep
   returns match positions only, so content output uses
   `search/grouped_line_matches` and hydrates line text from disk in
   `workspace_search/line_hydration.rs`; the preview primitives it shares with
   the ripgrep path live in `openbitfun-services-core::filesystem::content_preview`.
-- Remote SSH workspace-search owns the disabled surface, path/scope/probe,
-  bundle/retry strategy, and flashgrep session/context lifecycle behind a
-  provider boundary.
+- Remote SSH workspace-search invokes the target OpenBitFun CLI over the
+  existing workspace shell. The versioned stdin protocol embeds Flashgrep,
+  keeps the index on the target, and reports unavailable CLI versions explicitly.
 - Browser-control owns provider-neutral browser detection, CDP endpoint HTTP
   probing/page creation, and CDP launch process handling behind
   `browser-control`; product profile paths and tool request/result types stay in higher
@@ -179,6 +159,19 @@ they do not prove live SSH/Peer/relay behavior.
 
 ## Verification
 
+For remote ExecCommand/WriteStdin output waits, steering, split UTF-8 cursors
+and runtime-port conversion:
+
+```bash
+cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-ssh-concrete --lib remote_ssh::remote_exec
+```
+
+Wait interruption commits the output cursor and leaves the remote process and
+already submitted input intact. Preserve partial UTF-8 bytes across polls and
+use the drained closure snapshot for session cleanup. These fixtures use the
+remote manager with simulated transport and local process owners; they do not
+establish live SSH, Peer Device, relay or Detached Dispatch behavior.
+
 Select one integration family and its minimum feature set. Remote SSH uses a
 grouped target for tests within the same boundary; use
 `--test <target> <module>::<filter>` for a single source module instead of
@@ -197,9 +190,10 @@ cargo test -p openbitfun-services-integrations --no-default-features --features 
 cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-ssh-concrete --lib remote_ssh::relay_deploy::tests::
 cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-connect --lib remote_connect::message_encoding::tests
 cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-connect --lib remote_connect::account::tests
-cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-connect --lib remote_connect::relay_client::tests::
+cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-connect --lib remote_connect::settings_sync
+cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-connect --lib remote_connect::routing_lease::
+cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-connect --lib remote_connect::mesh_route::
 cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-connect --lib remote_connect::host_stream::
-cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-connect --lib remote_connect::host_stream_subscriber::tests::
 cargo test -p openbitfun-services-integrations --no-default-features --features file-watch --test file_watch_contracts
 cargo test --locked -p openbitfun-services-integrations --no-default-features --features git,remote-ssh --test git_contracts tracked_change_count
 cargo test --locked -p openbitfun-services-integrations --no-default-features --features workspace-search --test workspace_search_contracts
@@ -254,7 +248,7 @@ SFTP requests, literal filenames, symlink preservation, invalid targets and
 command rejection, plus the Docker command adapter against a local POSIX shell.
 It does not establish real Docker, Windows WSL, Peer Device or mobile coverage.
 
-For the remote Flashgrep distribution gate and retained protocol helpers, use:
+For the remote Flashgrep availability contract, use:
 
 ```bash
 cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-ssh,workspace-search --lib remote_ssh::workspace_search::service::tests::
@@ -268,6 +262,18 @@ cargo test --locked -p openbitfun-services-integrations --no-default-features --
 
 These loopback protocol fixtures exercise the serving host's HTTP and filesystem
 behavior; they do not establish real SSH, relay, peer or dispatch support.
+
+For the account sign-in's refresh-token rotation (every `AccountIdentityClient`
+of a profile, in one process or a desktop and a CLI daemon together, spends a
+refresh token once under the vault update lock and re-reads the pair after
+losing the race; a 401 is not a sign-out until the stored pair is rejected):
+
+```bash
+cargo test --locked -p openbitfun-services-integrations --no-default-features --features account-identity --lib account_identity
+```
+
+The loopback identity fixture mirrors the service's per-family rotation; it
+does not establish live identity-service behavior.
 
 For models.dev snapshot reuse, last-valid recovery, and background refresh:
 

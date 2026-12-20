@@ -390,6 +390,18 @@ impl FileTreeService {
         root_path: &str,
         _preferred_remote_connection_id: Option<&str>,
     ) -> Result<Vec<FileTreeNode>, String> {
+        self.build_tree_with_limits(root_path, None, None).await
+    }
+
+    /// Build a file tree with an explicit depth cap and total node budget so
+    /// large repositories (e.g. with `target/` or `node_modules/`) cannot blow
+    /// up memory or stall callers.
+    pub async fn build_tree_with_limits(
+        &self,
+        root_path: &str,
+        max_depth_override: Option<u32>,
+        max_nodes: Option<usize>,
+    ) -> Result<Vec<FileTreeNode>, String> {
         let root_path_buf = PathBuf::from(root_path);
 
         if !root_path_buf.exists() {
@@ -400,9 +412,18 @@ impl FileTreeService {
             return Err("Path is not a directory".to_string());
         }
 
+        let effective_max_depth = max_depth_override.or(self.options.max_depth);
+        let mut remaining_nodes = max_nodes.unwrap_or(usize::MAX);
         let mut visited = HashSet::new();
-        self.build_tree_recursive(&root_path_buf, &root_path_buf, &mut visited, 0)
-            .await
+        self.build_tree_recursive(
+            &root_path_buf,
+            &root_path_buf,
+            &mut visited,
+            0,
+            effective_max_depth,
+            &mut remaining_nodes,
+        )
+        .await
     }
 
     pub async fn build_tree_with_stats(
@@ -455,11 +476,16 @@ impl FileTreeService {
         root_path: &'a PathBuf,
         visited: &'a mut HashSet<PathBuf>,
         depth: u32,
+        max_depth: Option<u32>,
+        remaining_nodes: &'a mut usize,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Vec<FileTreeNode>, String>> + Send + 'a>,
     > {
         Box::pin(async move {
-            if let Some(max_depth) = self.options.max_depth {
+            if *remaining_nodes == 0 {
+                return Ok(vec![]);
+            }
+            if let Some(max_depth) = max_depth {
                 if depth > max_depth {
                     return Ok(vec![]);
                 }
@@ -521,6 +547,11 @@ impl FileTreeService {
             let mut nodes = Vec::with_capacity(entries.len());
 
             for (entry, file_type, metadata) in entries {
+                if *remaining_nodes == 0 {
+                    break;
+                }
+                *remaining_nodes -= 1;
+
                 let file_name = entry.file_name();
                 let file_name_str = file_name.to_string_lossy();
 
@@ -576,9 +607,20 @@ impl FileTreeService {
                 .with_depth(depth)
                 .with_enhanced_info(is_symlink, permissions, mime_type, None);
 
-                if is_directory && (!is_symlink || self.options.follow_symlinks) {
+                if is_directory
+                    && (!is_symlink || self.options.follow_symlinks)
+                    && *remaining_nodes > 0
+                    && max_depth.is_none_or(|limit| depth < limit)
+                {
                     match self
-                        .build_tree_recursive(&entry_path, root_path, visited, depth + 1)
+                        .build_tree_recursive(
+                            &entry_path,
+                            root_path,
+                            visited,
+                            depth + 1,
+                            max_depth,
+                            remaining_nodes,
+                        )
                         .await
                     {
                         Ok(children) => {

@@ -548,6 +548,48 @@ pub(crate) fn render_transcript(
     }
 }
 
+/// Render the visible conversation in memory. Only the controller's Save dialog
+/// may create a file, including when the session lives on a different device.
+pub(crate) fn render_markdown_transcript(title: &str, turns: &[DialogTurnData]) -> String {
+    let options = SessionTranscriptExportOptions {
+        tools: true,
+        tool_inputs: false,
+        thinking: false,
+        turns: None,
+    };
+    let mut text = format!("# {}", title.lines().collect::<Vec<_>>().join(" "));
+    for turn in turns {
+        text.push_str(&format!(
+            "\n\n## Turn {}\n\n### User\n\n",
+            turn.turn_index + 1
+        ));
+        text.push_str(&transcript_display_user_content(turn));
+        for round in transcript_round_blocks(turn, &options) {
+            for block in round.blocks {
+                match block {
+                    TranscriptRoundBlock::Thinking(_) => continue,
+                    TranscriptRoundBlock::Assistant(content) => {
+                        text.push_str("\n\n### Assistant\n\n");
+                        text.push_str(&content);
+                    }
+                    TranscriptRoundBlock::Tool(tool) => {
+                        text.push_str(&format!("\n\n### Tool · {}", tool.tool_name));
+                        if let Some(result) = tool.result {
+                            // Tool output can itself contain fenced Markdown.
+                            let longest =
+                                result.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+                            let fence = "`".repeat(3.max(longest + 1));
+                            text.push_str(&format!("\n\n{fence}\n{result}\n{fence}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    text.push('\n');
+    text
+}
+
 fn transcript_omitted_turns_label(turns: &[DialogTurnData], start: usize, end: usize) -> String {
     let start_turn = turns[start].turn_index;
     let end_turn = turns[end].turn_index;
@@ -629,6 +671,7 @@ mod search_projection_tests {
             status: "completed".to_string(),
         };
         let turn = DialogTurnData {
+            published_figures: Default::default(),
             turn_id: "turn_1".to_string(),
             turn_index: 0,
             session_id: "session_1".to_string(),

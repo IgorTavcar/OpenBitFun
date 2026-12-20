@@ -99,34 +99,80 @@ pub fn enabled_feature_groups() -> Vec<ToolPackFeatureGroup> {
     .collect()
 }
 
+pub const WHITEBOARD_SCENE_TOOLS: &[&str] = &[
+    "list_scenes",
+    "get_scene",
+    "search_scene_content",
+    "get_scene_content",
+    "edit_scene_content",
+    "read_freeform_format",
+    "read_diagram_format",
+    "read_presentation_format",
+    "create_mermaid_diagram",
+    "create_diagram",
+    "get_diagram",
+    "create_sticky_notes",
+    "transform_elements",
+    "create_chart",
+    "create_table",
+    "add_image",
+    "check_scene_layout",
+    "take_screenshot",
+    "list_slides",
+    "create_slide",
+    "compose_slide",
+    "compose_slides",
+    "update_slide",
+    "duplicate_slide",
+    "delete_slide",
+    "set_slide_animations",
+];
+
 pub fn tool_feature_group(tool_name: &str) -> Option<ToolPackFeatureGroup> {
     match tool_name {
         "LS" | "Read" | "Glob" | "Grep" | "Write" | "Edit" | "Delete" | "ExecCommand"
-        | "WriteStdin" | "ExecControl" | "GetTime" | "ListModels" => {
-            Some(ToolPackFeatureGroup::Basic)
-        }
+        | "WriteStdin" | "ExecControl" | "ListModels" => Some(ToolPackFeatureGroup::Basic),
         "Worktree" | "ReviewPlatform" | "GetFileDiff" => Some(ToolPackFeatureGroup::Git),
         "ListMCPResources" | "ReadMCPResource" | "ListMCPPrompts" | "GetMCPPrompt" => {
             Some(ToolPackFeatureGroup::Mcp)
         }
         "WebSearch" | "WebFetch" | "ControlHub" => Some(ToolPackFeatureGroup::BrowserWeb),
         "ComputerUse" => Some(ToolPackFeatureGroup::ComputerUse),
-        "view_image" | "analyze_image" => Some(ToolPackFeatureGroup::ImageAnalysis),
+        "view_image" => Some(ToolPackFeatureGroup::ImageAnalysis),
         "generate_image" => Some(ToolPackFeatureGroup::ImageGeneration),
         "GenOfficeFile" => Some(ToolPackFeatureGroup::OfficeDocuments),
-        "GenerativeUI" | "InitMiniApp" | "FinalizeMiniApp" | "PublishMiniApp"
-        | "MiniAppBrowser" | "Playbook" => {
+        "InitMiniApp" | "FinalizeMiniApp" | "PublishMiniApp" | "MiniAppBrowser" => {
             Some(ToolPackFeatureGroup::MiniApp)
         }
-        "PageManage" | "PageDeploy" | "PagePublish" => Some(ToolPackFeatureGroup::Pages),
+        "PageManage" => Some(ToolPackFeatureGroup::Pages),
         "FrontendWorkbench" => Some(ToolPackFeatureGroup::Creation),
-        "Task" | "AgentSpawn" | "AgentSendInput" | "AgentControl" | "AgentList" | "AgentWait"
-        | "LaunchReviewAgent" | "Skill" | "AskUserQuestion" | "TodoWrite" | "get_goal"
-        | "create_goal" | "update_goal" | "submit_code_review" | "GetToolSpec"
-        | "CallDeferredTool" | "ListWorkspaces" | "SessionControl" | "SessionMessage"
-        | "SessionHistory" | "Cron" | "PortForward" | "DesktopCard" | "OpenBitFunControl" => {
-            Some(ToolPackFeatureGroup::AgentControl)
-        }
+        "AgentSpawn"
+        | "AgentFork"
+        | "AgentSendInput"
+        | "AgentControl"
+        | "AgentList"
+        | "AgentWait"
+        | "LaunchReviewAgent"
+        | "FindSkill"
+        | "Skill"
+        | "AskUserQuestion"
+        | "get_goal"
+        | "create_goal"
+        | "update_goal"
+        | "submit_code_review"
+        | "GetToolSpec"
+        | "CallDeferredTool"
+        | "ListWorkspaces"
+        | "SessionControl"
+        | "SessionMessage"
+        | "SessionHistory"
+        | "Cron"
+        | "PortForward"
+        | "DesktopCard"
+        | "NativeUI"
+        | "ProposeWhiteboardChanges"
+        | "OpenBitFunControl" => Some(ToolPackFeatureGroup::AgentControl),
+        name if WHITEBOARD_SCENE_TOOLS.contains(&name) => Some(ToolPackFeatureGroup::AgentControl),
         _ => None,
     }
 }
@@ -188,7 +234,6 @@ const PRODUCT_TOOL_PROVIDER_GROUP_PLAN: &[ToolProviderGroupPlan] = &[
             "LS",
             "Read",
             "view_image",
-            "analyze_image",
             "generate_image",
             "Glob",
             "Grep",
@@ -199,7 +244,6 @@ const PRODUCT_TOOL_PROVIDER_GROUP_PLAN: &[ToolProviderGroupPlan] = &[
             "ExecCommand",
             "WriteStdin",
             "ExecControl",
-            "GetTime",
             "ListModels",
         ],
     },
@@ -207,15 +251,15 @@ const PRODUCT_TOOL_PROVIDER_GROUP_PLAN: &[ToolProviderGroupPlan] = &[
         provider_id: "core.agent",
         feature_groups: CORE_AGENT_FEATURE_GROUPS,
         tool_names: &[
-            "Task",
             "AgentSpawn",
+            "AgentFork",
             "AgentSendInput",
             "AgentControl",
             "AgentList",
             "AgentWait",
+            "FindSkill",
             "Skill",
             "AskUserQuestion",
-            "TodoWrite",
             "get_goal",
             "create_goal",
             "update_goal",
@@ -232,9 +276,37 @@ const PRODUCT_TOOL_PROVIDER_GROUP_PLAN: &[ToolProviderGroupPlan] = &[
             "SessionControl",
             "SessionMessage",
             "SessionHistory",
+            "list_scenes",
+            "get_scene",
+            "search_scene_content",
+            "get_scene_content",
+            "edit_scene_content",
+            "read_freeform_format",
+            "read_diagram_format",
+            "read_presentation_format",
+            "create_mermaid_diagram",
+            "create_diagram",
+            "get_diagram",
+            "create_sticky_notes",
+            "transform_elements",
+            "create_chart",
+            "create_table",
+            "add_image",
+            "check_scene_layout",
+            "take_screenshot",
+            "list_slides",
+            "create_slide",
+            "compose_slide",
+            "compose_slides",
+            "update_slide",
+            "duplicate_slide",
+            "delete_slide",
+            "set_slide_animations",
+            "ProposeWhiteboardChanges",
             "Cron",
             "PortForward",
             "DesktopCard",
+            "NativeUI",
         ],
     },
     ToolProviderGroupPlan {
@@ -271,20 +343,16 @@ const PRODUCT_TOOL_PROVIDER_GROUP_PLAN: &[ToolProviderGroupPlan] = &[
         provider_id: "core.miniapp",
         feature_groups: CORE_MINIAPP_FEATURE_GROUPS,
         tool_names: &[
-            "GenerativeUI",
             "InitMiniApp",
             "FinalizeMiniApp",
             "PublishMiniApp",
             "MiniAppBrowser",
-            "Playbook",
         ],
     },
     ToolProviderGroupPlan {
         provider_id: "core.pages",
         feature_groups: &[ToolPackFeatureGroup::Pages],
-        // Legacy names remain available for persisted Agent allowlists and old calls.
-        // New Agent defaults expose only PageManage.
-        tool_names: &["PageManage", "PageDeploy", "PagePublish"],
+        tool_names: &["PageManage"],
     },
     ToolProviderGroupPlan {
         provider_id: "core.creation",
@@ -457,12 +525,10 @@ mod tests {
             tool_feature_group("generate_image"),
             Some(ToolPackFeatureGroup::ImageGeneration)
         );
-        for tool_name in ["view_image", "analyze_image"] {
-            assert_eq!(
-                tool_feature_group(tool_name),
-                Some(ToolPackFeatureGroup::ImageAnalysis)
-            );
-        }
+        assert_eq!(
+            tool_feature_group("view_image"),
+            Some(ToolPackFeatureGroup::ImageAnalysis)
+        );
     }
 
     #[test]
@@ -557,7 +623,6 @@ mod tests {
                 "LS",
                 "Read",
                 "view_image",
-                "analyze_image",
                 "generate_image",
                 "Glob",
                 "Grep",
@@ -568,17 +633,16 @@ mod tests {
                 "ExecCommand",
                 "WriteStdin",
                 "ExecControl",
-                "GetTime",
                 "ListModels",
-                "Task",
                 "AgentSpawn",
+                "AgentFork",
                 "AgentSendInput",
                 "AgentControl",
                 "AgentList",
                 "AgentWait",
+                "FindSkill",
                 "Skill",
                 "AskUserQuestion",
-                "TodoWrite",
                 "get_goal",
                 "create_goal",
                 "update_goal",
@@ -589,9 +653,37 @@ mod tests {
                 "SessionControl",
                 "SessionMessage",
                 "SessionHistory",
+                "list_scenes",
+                "get_scene",
+                "search_scene_content",
+                "get_scene_content",
+                "edit_scene_content",
+                "read_freeform_format",
+                "read_diagram_format",
+                "read_presentation_format",
+                "create_mermaid_diagram",
+                "create_diagram",
+                "get_diagram",
+                "create_sticky_notes",
+                "transform_elements",
+                "create_chart",
+                "create_table",
+                "add_image",
+                "check_scene_layout",
+                "take_screenshot",
+                "list_slides",
+                "create_slide",
+                "compose_slide",
+                "compose_slides",
+                "update_slide",
+                "duplicate_slide",
+                "delete_slide",
+                "set_slide_animations",
+                "ProposeWhiteboardChanges",
                 "Cron",
                 "PortForward",
                 "DesktopCard",
+                "NativeUI",
                 "GetFileDiff",
                 "Worktree",
                 "ReviewPlatform",
@@ -605,15 +697,11 @@ mod tests {
                 "ComputerUse",
                 "LaunchReviewAgent",
                 "submit_code_review",
-                "GenerativeUI",
                 "InitMiniApp",
                 "FinalizeMiniApp",
                 "PublishMiniApp",
                 "MiniAppBrowser",
-                "Playbook",
                 "PageManage",
-                "PageDeploy",
-                "PagePublish",
                 "FrontendWorkbench",
             ]
         );
@@ -685,5 +773,18 @@ mod tests {
                 provider_id: "core.missing"
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod retired_tools {
+    #[test]
+    fn generative_ui_has_no_generation_provider() {
+        assert!(super::tool_feature_group("GenerativeUI").is_none());
+    }
+
+    #[test]
+    fn analyze_image_is_retired_into_view_image() {
+        assert!(super::tool_feature_group("analyze_image").is_none());
     }
 }

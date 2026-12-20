@@ -17,7 +17,6 @@ impl GeneralPurposeAgent {
             default_tools: vec![
                 "Read".to_string(),
                 "view_image".to_string(),
-                "analyze_image".to_string(),
                 "generate_image".to_string(),
                 "Glob".to_string(),
                 "Grep".to_string(),
@@ -49,7 +48,7 @@ impl Agent for GeneralPurposeAgent {
     }
 
     fn description(&self) -> &str {
-        r#"General-purpose implementation and research subagent for multi-step tasks that need focused codebase search, targeted file edits."#
+        r#"General-purpose implementation and research subagent for multi-step tasks that need focused codebase search and targeted file edits."#
     }
 
     fn prompt_template_name(&self, _model_name: Option<&str>) -> &str {

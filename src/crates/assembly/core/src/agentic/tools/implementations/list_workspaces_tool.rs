@@ -238,13 +238,13 @@ impl Tool for ListWorkspacesTool {
         Ok("List registered workspaces on this runtime host, including local, assistant, remote SSH, closed, and offline workspaces. Returns opaque workspace_id values, ordered by last recorded access from newest to oldest; equal timestamps use workspace ID as a stable tie-breaker. Pagination reads the live catalog, so recent activity can change ordering between calls.".into())
     }
     fn short_description(&self) -> String {
-        "Discover registered workspace IDs for session operations.".into()
+        "Discover registered workspace IDs and paths for session operations.".into()
     }
     fn default_exposure(&self) -> ToolExposure {
         ToolExposure::Deferred
     }
     fn input_schema(&self) -> Value {
-        json!({"type":"object", "properties":{
+        json!({"type":"object", "x-property-order":["query","kind","limit","cursor"], "properties":{
             "query":{"type":"string", "description":"Optional search across workspace names, IDs, paths, and remote host/connection labels."},
             "kind":{"type":"string", "enum":["normal","assistant","remote"], "description":"Optional workspace kind; omit for all registered workspaces."},
             "limit":{"type":"integer", "minimum":1, "maximum":200, "description":"Page size; defaults to 50."},

@@ -302,13 +302,21 @@ Important exceptions:
   context and older persisted context snapshots
 - context compression intentionally rewrites conversation history into a shorter
   summary form, then invalidates prompt cache and starts a new stable prefix
-- image payloads are elided from older image-bearing messages at send time.
-  The latest two image-bearing messages always keep pixels; older ones are
-  elided four at a time (`MIN_RETAINED_IMAGE_MESSAGES`,
-  `IMAGE_ELISION_BATCH` in `execution_engine.rs`). Each elision rewrites an
-  already-sent message and invalidates the provider cache from that message
-  onward, so it must stay batched rather than sliding by one message per new
-  image. Model-pool image requirements use the same retained window.
+- Vision requests include all pending tool observations until a model-visible
+  assistant reply. Later requests keep tool call IDs, text and available image
+  references. The prefix can change at the newly answered tool batch. Starting
+  a new turn after a failed request leaves the pending observations intact.
+- User uploads remain available for visual follow-ups. At the input budget
+  threshold, answered uploads become references before the runtime considers
+  summarizing history. If the provider explicitly rejects the context before
+  output, the runtime can retry once without replayed uploads, even with
+  automatic compression disabled. Summary requests also omit answered images.
+- The provider adapter still bounds ordinary images to a 2,000 px long edge
+  and 5 MiB of base64. Coordinate-sensitive screenshots retain their pixel grid.
+  Above 25 MiB of inline images, the oldest are replaced with text until the
+  rest fit in 15 MiB. The model's optional image count limit also applies.
+  These projections leave stored snapshots intact. Session deletion removes
+  tool snapshots and forks copy those referenced by their retained history.
 
 ## Session Storage Layout
 

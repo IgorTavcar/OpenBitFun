@@ -1,0 +1,1128 @@
+//! Image generation over an explicit protocol dialect.
+//!
+//! The dialect and resolved endpoint decide the protocol without changing the
+//! transport. This module deliberately does not know the persisted config shape:
+//! callers resolve one configured service into [`ImageGenerationTarget`].
+//!
+//! Results always come back as decoded bytes. Several providers hand back
+//! short-lived URLs (DashScope: 24 hours), so persisting them is the caller's job.
+
+mod catalog;
+mod jobs;
+#[cfg(test)]
+mod provider_tests;
+mod providers;
+
+pub use catalog::{image_provider_presets, ImageProviderPreset, ImageProviderTarget};
+
+use crate::client::AIClient;
+use crate::types::ProxyConfig;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use log::debug;
+use obf_agent_core::types::ImageDialect;
+use reqwest::Client;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::time::Duration;
+
+/// Whole-request budget. Image generation is slow but not unbounded.
+const REQUEST_TIMEOUT_SECS: u64 = 180;
+/// Guard against a provider streaming an unbounded body.
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MIME: &str = "image/png";
+/// Substrings that mean the provider refused on safety grounds rather than
+/// failing. Reported separately so the UI can say "blocked" instead of "failed".
+const CONTENT_FILTER_MARKERS: &[&str] = &[
+    "content_policy",
+    "content policy",
+    "content_filter",
+    "moderation_blocked",
+    "safety system",
+    "datainspectionfailed",
+    "inappropriatecontent",
+    "sensitivecontent",
+    "risk control",
+];
+
+/// Protocol-level target resolved by the caller from one configured service.
+pub struct ImageGenerationTarget<'a> {
+    pub dialect: ImageDialect,
+    pub base_url: &'a str,
+    /// Full URL override. When set it replaces `base_url` + dialect path.
+    pub request_url: Option<&'a str>,
+    pub model: &'a str,
+    pub api_key: &'a str,
+    pub custom_headers: Option<&'a HashMap<String, String>>,
+    /// `Some("replace")` sends only the custom headers.
+    pub custom_headers_mode: Option<&'a str>,
+    pub skip_ssl_verify: bool,
+    pub num_inference_steps: Option<u32>,
+    pub guidance_scale: Option<f64>,
+    pub provider: Option<ImageProviderTarget<'a>>,
+    pub proxy: Option<ProxyConfig>,
+}
+
+impl ImageGenerationTarget<'_> {
+    /// Model ID sent to the image service, not an observed backend model.
+    pub fn requested_model(&self) -> &str {
+        self.model
+    }
+}
+
+/// One generation call. Unset fields fall back to the provider default.
+#[derive(Debug, Clone, Default)]
+pub struct ImageGenerationRequest {
+    pub prompt: String,
+    pub negative_prompt: Option<String>,
+    pub size: Option<String>,
+    pub n: Option<u32>,
+    pub quality: Option<String>,
+    pub background: Option<String>,
+    pub output_format: Option<String>,
+    pub watermark: Option<bool>,
+    pub prompt_extend: Option<bool>,
+    pub seed: Option<i64>,
+    pub aspect_ratio: Option<String>,
+    pub resolution: Option<String>,
+}
+
+/// One decoded image.
+#[derive(Debug)]
+pub struct GeneratedImage {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+}
+
+impl GeneratedImage {
+    /// Standard base64 payload for a settings-page preview. Kept on the adapter
+    /// so UI hosts do not need to depend on an encoder.
+    pub fn base64(&self) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(&self.bytes)
+    }
+}
+
+#[derive(Debug)]
+pub struct ImageGenerationResponse {
+    pub images: Vec<GeneratedImage>,
+}
+
+/// Why a generation failed. Kept coarse and stable: the settings surface maps
+/// these to distinct guidance instead of showing one opaque error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageGenerationErrorKind {
+    /// The configured service is unusable (missing endpoint, empty prompt).
+    Config,
+    /// Rejected credentials.
+    Auth,
+    Permission,
+    /// Rate limited or quota exhausted.
+    RateLimited,
+    /// Rejected request, most often a dialect or parameter mismatch.
+    InvalidRequest,
+    /// Refused by the provider's safety system.
+    ContentFiltered,
+    Timeout,
+    /// Network layer failure.
+    Transport,
+    /// Provider-side failure.
+    Provider,
+    /// The provider answered successfully but produced no image.
+    EmptyResult,
+}
+
+impl ImageGenerationErrorKind {
+    /// Stable wire name consumed by the settings surface. Adding a variant is a
+    /// frontend-visible change, so keep these names fixed.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Auth => "auth",
+            Self::Permission => "permission",
+            Self::RateLimited => "rate_limited",
+            Self::InvalidRequest => "invalid_request",
+            Self::ContentFiltered => "content_filtered",
+            Self::Timeout => "timeout",
+            Self::Transport => "transport",
+            Self::Provider => "provider",
+            Self::EmptyResult => "empty_result",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ImageGenerationError {
+    pub kind: ImageGenerationErrorKind,
+    pub message: String,
+}
+
+impl ImageGenerationError {
+    fn new(kind: ImageGenerationErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    fn config(message: impl Into<String>) -> Self {
+        Self::new(ImageGenerationErrorKind::Config, message)
+    }
+
+    fn empty_result(message: impl Into<String>) -> Self {
+        Self::new(ImageGenerationErrorKind::EmptyResult, message)
+    }
+}
+
+impl std::fmt::Display for ImageGenerationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for ImageGenerationError {}
+
+/// Resolve the absolute request URL for a target.
+///
+/// A user may paste either the service root or the full endpoint into the base
+/// URL field, so an already-terminated path is not appended twice.
+pub(crate) fn endpoint(target: &ImageGenerationTarget<'_>) -> Result<String, ImageGenerationError> {
+    if let Some(url) = target
+        .request_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        return Ok(url.to_string());
+    }
+
+    let base = target.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(ImageGenerationError::config(
+            "image service has no request url and no base url",
+        ));
+    }
+
+    let path = target.dialect.endpoint_path();
+    if base.ends_with(path) {
+        Ok(base.to_string())
+    } else {
+        Ok(format!("{base}{path}"))
+    }
+}
+
+/// Rewrite a size expression to the requested separator.
+///
+/// `size` stays a dialect-native string in config, so a user who typed the other
+/// dialect's separator still gets a valid request instead of a 400.
+fn normalize_size(raw: &str, separator: char) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    trimmed
+        .replace(['x', 'X', '×', '*'], "\u{0}")
+        .replace('\u{0}', &separator.to_string())
+}
+
+fn clamped_n(request: &ImageGenerationRequest, dialect: ImageDialect) -> u32 {
+    request
+        .n
+        .unwrap_or(1)
+        .clamp(1, dialect.max_images_per_request())
+}
+
+/// OpenAI Images body. `response_format` is deliberately omitted: the GPT image
+/// models return base64 unconditionally and reject the field, while compatible
+/// providers may answer with a URL. Both shapes are parsed.
+fn openai_body(target: &ImageGenerationTarget<'_>, request: &ImageGenerationRequest) -> Value {
+    let mut body = json!({
+        "model": target.model,
+        "prompt": request.prompt,
+        "n": clamped_n(request, target.dialect),
+    });
+    if let Some(size) = request.size.as_deref() {
+        body["size"] = json!(normalize_size(size, 'x'));
+    }
+    if let Some(quality) = request.quality.as_deref() {
+        body["quality"] = json!(quality);
+    }
+    if let Some(background) = request.background.as_deref() {
+        body["background"] = json!(background);
+    }
+    if let Some(output_format) = request.output_format.as_deref() {
+        body["output_format"] = json!(output_format);
+    }
+    body
+}
+
+/// Existing SiliconFlow configurations use the OpenAI Images dialect. Select
+/// the native wire format on its official API hosts without migrating them.
+fn uses_siliconflow_images(dialect: ImageDialect, url: &str) -> bool {
+    dialect == ImageDialect::OpenAiImages
+        && reqwest::Url::parse(url).is_ok_and(|url| {
+            matches!(
+                url.host_str(),
+                Some("api.siliconflow.cn" | "api.siliconflow.com")
+            )
+        })
+}
+
+fn siliconflow_body(target: &ImageGenerationTarget<'_>, request: &ImageGenerationRequest) -> Value {
+    let mut body = json!({ "model": target.model, "prompt": request.prompt });
+    if let Some(size) = request.size.as_deref() {
+        body["image_size"] = json!(normalize_size(size, 'x'));
+    }
+    if let Some(negative_prompt) = request.negative_prompt.as_deref() {
+        body["negative_prompt"] = json!(negative_prompt);
+    }
+    if let Some(seed) = request.seed {
+        body["seed"] = json!(seed);
+    }
+    if let Some(steps) = target.num_inference_steps {
+        body["num_inference_steps"] = json!(steps);
+    }
+    if let Some(scale) = target.guidance_scale {
+        body["guidance_scale"] = json!(scale);
+    }
+    body
+}
+
+/// DashScope native Qwen-Image body.
+fn dashscope_body(target: &ImageGenerationTarget<'_>, request: &ImageGenerationRequest) -> Value {
+    let mut parameters = Map::new();
+    if let Some(size) = request.size.as_deref() {
+        parameters.insert("size".to_string(), json!(normalize_size(size, '*')));
+    }
+    parameters.insert("n".to_string(), json!(clamped_n(request, target.dialect)));
+    if let Some(negative_prompt) = request.negative_prompt.as_deref() {
+        parameters.insert("negative_prompt".to_string(), json!(negative_prompt));
+    }
+    if let Some(watermark) = request.watermark {
+        parameters.insert("watermark".to_string(), json!(watermark));
+    }
+    if let Some(prompt_extend) = request.prompt_extend {
+        parameters.insert("prompt_extend".to_string(), json!(prompt_extend));
+    }
+    if let Some(seed) = request.seed {
+        parameters.insert("seed".to_string(), json!(seed));
+    }
+
+    json!({
+        "model": target.model,
+        "input": {
+            "messages": [{
+                "role": "user",
+                "content": [{ "text": request.prompt }],
+            }],
+        },
+        "parameters": Value::Object(parameters),
+    })
+}
+
+fn build_body(target: &ImageGenerationTarget<'_>, request: &ImageGenerationRequest) -> Value {
+    match target.dialect {
+        ImageDialect::OpenAiImages => openai_body(target, request),
+        ImageDialect::DashScopeNative => dashscope_body(target, request),
+        ImageDialect::ChatgptCodex => {
+            unreachable!("retired dialect rejected before building a request")
+        }
+    }
+}
+
+/// Where a parsed image still has to come from.
+#[derive(Debug)]
+enum ImageSource {
+    Inline { bytes: Vec<u8>, mime: String },
+    Remote(String),
+}
+
+fn parse_openai_images(value: &Value) -> Result<Vec<ImageSource>, ImageGenerationError> {
+    parse_image_array(value, "data")
+}
+
+fn parse_image_array(value: &Value, key: &str) -> Result<Vec<ImageSource>, ImageGenerationError> {
+    let Some(data) = value.get(key).and_then(Value::as_array) else {
+        return Err(ImageGenerationError::new(
+            ImageGenerationErrorKind::Provider,
+            format!("response is missing the '{key}' array"),
+        ));
+    };
+
+    let mut sources = Vec::new();
+    for item in data {
+        let inline = item
+            .get("b64_json")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("base64").and_then(Value::as_str));
+        if let Some(encoded) = inline {
+            let bytes = BASE64_STANDARD.decode(encoded.trim()).map_err(|err| {
+                ImageGenerationError::new(
+                    ImageGenerationErrorKind::Provider,
+                    format!("image payload is not valid base64: {err}"),
+                )
+            })?;
+            let mime = sniff_mime(&bytes).unwrap_or(DEFAULT_MIME).to_string();
+            sources.push(ImageSource::Inline { bytes, mime });
+            continue;
+        }
+
+        let remote = item
+            .get("url")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("image_url").and_then(Value::as_str));
+        if let Some(url) = remote {
+            sources.push(ImageSource::Remote(url.to_string()));
+        }
+    }
+
+    Ok(sources)
+}
+
+fn parse_dashscope_images(value: &Value) -> Result<Vec<ImageSource>, ImageGenerationError> {
+    let mut sources = Vec::new();
+
+    // Synchronous multimodal generation: output.choices[].message.content[].image
+    if let Some(choices) = value.pointer("/output/choices").and_then(Value::as_array) {
+        for choice in choices {
+            let Some(content) = choice.pointer("/message/content").and_then(Value::as_array) else {
+                continue;
+            };
+            for part in content {
+                if let Some(image) = part.get("image").and_then(Value::as_str) {
+                    sources.push(ImageSource::Remote(image.to_string()));
+                }
+            }
+        }
+    }
+
+    // Task-shaped results: output.results[].url
+    if let Some(results) = value.pointer("/output/results").and_then(Value::as_array) {
+        for result in results {
+            if let Some(url) = result.get("url").and_then(Value::as_str) {
+                sources.push(ImageSource::Remote(url.to_string()));
+            }
+        }
+    }
+
+    Ok(sources)
+}
+
+fn parse_images(
+    dialect: ImageDialect,
+    value: &Value,
+) -> Result<Vec<ImageSource>, ImageGenerationError> {
+    match dialect {
+        ImageDialect::OpenAiImages => parse_openai_images(value),
+        ImageDialect::DashScopeNative => parse_dashscope_images(value),
+        ImageDialect::ChatgptCodex => parse_openai_images(value),
+    }
+}
+
+fn extract_error(value: &Value) -> Option<(Option<String>, String)> {
+    if let Some(error) = value.get("error") {
+        if let Some(message) = error.get("message").and_then(Value::as_str) {
+            return Some((
+                error
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                message.to_string(),
+            ));
+        }
+        if let Some(message) = error.as_str() {
+            return Some((None, message.to_string()));
+        }
+    }
+
+    if let Some(message) = value.get("message").and_then(Value::as_str) {
+        return Some((
+            value
+                .get("code")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            message.to_string(),
+        ));
+    }
+
+    if let Some(output) = value.get("output") {
+        if let Some(message) = output.get("message").and_then(Value::as_str) {
+            return Some((
+                output
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                message.to_string(),
+            ));
+        }
+    }
+
+    None
+}
+
+fn looks_like_content_filter(message: &str) -> bool {
+    let lowered = message.to_lowercase();
+    CONTENT_FILTER_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
+}
+
+/// DashScope reports an asynchronous failure inside a 200 response.
+fn dialect_reported_failure(dialect: ImageDialect, value: &Value) -> Option<String> {
+    if dialect != ImageDialect::DashScopeNative {
+        return None;
+    }
+    let status = value
+        .pointer("/output/task_status")
+        .and_then(Value::as_str)?;
+    matches!(status, "FAILED" | "CANCELED" | "UNKNOWN").then(|| status.to_string())
+}
+
+fn classify_status(status: reqwest::StatusCode) -> ImageGenerationErrorKind {
+    match status.as_u16() {
+        401 => ImageGenerationErrorKind::Auth,
+        403 => ImageGenerationErrorKind::Permission,
+        429 => ImageGenerationErrorKind::RateLimited,
+        408 | 504 => ImageGenerationErrorKind::Timeout,
+        400 | 404 | 405 | 409 | 413 | 415 | 422 => ImageGenerationErrorKind::InvalidRequest,
+        _ => ImageGenerationErrorKind::Provider,
+    }
+}
+
+fn error_from_response(status: reqwest::StatusCode, value: &Value) -> ImageGenerationError {
+    let kind = classify_status(status);
+    let (code, message) = match extract_error(value) {
+        Some((code, message)) => (code, message),
+        None => (None, value.to_string()),
+    };
+    let message = match code {
+        Some(code) => format!("provider rejected the request ({code}): {message}"),
+        None => format!("provider rejected the request: {message}"),
+    };
+    let kind = if looks_like_content_filter(&message) {
+        ImageGenerationErrorKind::ContentFiltered
+    } else {
+        kind
+    };
+    ImageGenerationError::new(kind, message)
+}
+
+fn classify_transport(err: reqwest::Error) -> ImageGenerationError {
+    let kind = if err.is_timeout() {
+        ImageGenerationErrorKind::Timeout
+    } else {
+        ImageGenerationErrorKind::Transport
+    };
+    // A timeout message that names the budget lets the reader tell "slow
+    // provider" apart from "unreachable endpoint" without a rebuild.
+    let budget = if err.is_timeout() {
+        let seconds = if err.is_connect() {
+            AIClient::STREAM_CONNECT_TIMEOUT_SECS
+        } else {
+            REQUEST_TIMEOUT_SECS
+        };
+        format!(" after waiting up to {seconds}s")
+    } else {
+        String::new()
+    };
+    ImageGenerationError::new(
+        kind,
+        format!(
+            "image generation request failed while {}{budget}: {err}",
+            transport_stage(&err)
+        ),
+    )
+}
+
+/// Name the step that failed so a connection problem is diagnosable.
+///
+/// reqwest only exposes a flat error, so the stage is read from the source text.
+/// Callers see the same kind either way; this only improves the message.
+fn transport_stage(err: &reqwest::Error) -> &'static str {
+    let text = err.to_string().to_lowercase();
+    if text.contains("dns error") || text.contains("failed to lookup address") {
+        "resolving the host name"
+    } else if text.contains("certificate")
+        || text.contains("tls")
+        || text.contains("handshake")
+        || text.contains("invalidcertificate")
+    {
+        "negotiating TLS"
+    } else if text.contains("connection refused") || text.contains("connection reset") {
+        "connecting to the host"
+    } else if text.contains("timeout") || text.contains("timed out") {
+        "waiting for the response"
+    } else {
+        "sending the request"
+    }
+}
+
+fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"GIF8") {
+        return Some("image/gif");
+    }
+    None
+}
+
+async fn download_image(
+    client: &Client,
+    url: &str,
+) -> Result<(Vec<u8>, String), ImageGenerationError> {
+    let response = client
+        .get(url)
+        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .send()
+        .await
+        .map_err(classify_transport)?;
+
+    let status = response.status();
+    let header_mime = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or(DEFAULT_MIME)
+                .trim()
+                .to_string()
+        })
+        .filter(|value| value.starts_with("image/"));
+
+    let bytes = response.bytes().await.map_err(classify_transport)?;
+    if !status.is_success() {
+        return Err(ImageGenerationError::new(
+            classify_status(status),
+            format!("failed to download the generated image: HTTP {status}"),
+        ));
+    }
+    if bytes.len() > MAX_BODY_BYTES {
+        return Err(ImageGenerationError::new(
+            ImageGenerationErrorKind::Provider,
+            "generated image exceeds the size limit",
+        ));
+    }
+
+    let mime = header_mime
+        .or_else(|| sniff_mime(&bytes).map(str::to_string))
+        .unwrap_or_else(|| DEFAULT_MIME.to_string());
+    Ok((bytes.to_vec(), mime))
+}
+
+/// Generate images for one configured service.
+pub async fn generate(
+    target: &ImageGenerationTarget<'_>,
+    request: ImageGenerationRequest,
+) -> Result<ImageGenerationResponse, ImageGenerationError> {
+    if request.prompt.trim().is_empty() {
+        return Err(ImageGenerationError::config("prompt must not be empty"));
+    }
+    if target.dialect.requires_subscription() {
+        return Err(ImageGenerationError::config(
+            obf_agent_core::types::ai::UNSUPPORTED_MODEL_AUTH,
+        ));
+    }
+    if let Some(binding) = &target.provider {
+        return providers::generate(binding, target, &request).await;
+    }
+    if target.model.trim().is_empty() {
+        return Err(ImageGenerationError::config("model name must not be empty"));
+    }
+    let url = endpoint(target)?;
+    let client = crate::client::http::create_model_http_client(
+        target.proxy.clone(),
+        target.skip_ssl_verify,
+        &url,
+    );
+
+    let siliconflow = uses_siliconflow_images(target.dialect, &url);
+    let body = if siliconflow {
+        siliconflow_body(target, &request)
+    } else {
+        build_body(target, &request)
+    };
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    debug!(
+        "Image generation request: dialect={:?} model={} url={}",
+        target.dialect, model, url
+    );
+
+    let payload = serde_json::to_vec(&body).map_err(|err| {
+        ImageGenerationError::config(format!("failed to encode the request body: {err}"))
+    })?;
+
+    let has_custom_headers = target
+        .custom_headers
+        .is_some_and(|headers| !headers.is_empty());
+    let merge_headers = target.custom_headers_mode.as_deref() != Some("replace");
+
+    let mut builder = client
+        .post(&url)
+        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .body(payload);
+
+    if !has_custom_headers || merge_headers {
+        builder = builder
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", target.api_key.trim()),
+            );
+    }
+    if let Some(headers) = target.custom_headers {
+        for (key, value) in headers {
+            builder = builder.header(key.as_str(), value.as_str());
+        }
+    }
+
+    let response = builder.send().await.map_err(classify_transport)?;
+    let status = response.status();
+    let raw = response.bytes().await.map_err(classify_transport)?;
+    if raw.len() > MAX_BODY_BYTES {
+        return Err(ImageGenerationError::new(
+            ImageGenerationErrorKind::Provider,
+            "image generation response exceeds the size limit",
+        ));
+    }
+
+    let value: Value = serde_json::from_slice(&raw).map_err(|err| {
+        ImageGenerationError::new(
+            classify_status(status),
+            format!(
+                "provider returned a non-JSON response (HTTP {status}): {err}; body starts with {:?}",
+                String::from_utf8_lossy(&raw[..raw.len().min(120)])
+            ),
+        )
+    })?;
+
+    if !status.is_success() {
+        return Err(error_from_response(status, &value));
+    }
+
+    if let Some(task_status) = dialect_reported_failure(target.dialect, &value) {
+        let (code, message) = extract_error(&value)
+            .map(|(code, message)| (code, message))
+            .unwrap_or((None, format!("task finished with status {task_status}")));
+        return Err(ImageGenerationError::new(
+            ImageGenerationErrorKind::Provider,
+            match code {
+                Some(code) => format!("image task failed ({code}): {message}"),
+                None => format!("image task failed: {message}"),
+            },
+        ));
+    }
+
+    if let Some((code, message)) = extract_error(&value) {
+        // Some compatible providers answer 200 with an error envelope.
+        let kind = if looks_like_content_filter(&message) {
+            ImageGenerationErrorKind::ContentFiltered
+        } else {
+            ImageGenerationErrorKind::Provider
+        };
+        return Err(ImageGenerationError::new(
+            kind,
+            match code {
+                Some(code) => format!("provider returned an error ({code}): {message}"),
+                None => format!("provider returned an error: {message}"),
+            },
+        ));
+    }
+
+    let sources = if siliconflow && value.get("images").is_some() {
+        parse_image_array(&value, "images")?
+    } else {
+        parse_images(target.dialect, &value)?
+    };
+    finish_images(&client, sources).await
+}
+
+async fn finish_images(
+    client: &Client,
+    sources: Vec<ImageSource>,
+) -> Result<ImageGenerationResponse, ImageGenerationError> {
+    if sources.is_empty() {
+        return Err(ImageGenerationError::empty_result(
+            "provider returned no images",
+        ));
+    }
+
+    let mut images = Vec::with_capacity(sources.len());
+    for source in sources {
+        match source {
+            ImageSource::Inline { bytes, mime } => images.push(GeneratedImage { bytes, mime }),
+            ImageSource::Remote(url) => {
+                let (bytes, mime) = download_image(client, &url).await?;
+                images.push(GeneratedImage { bytes, mime });
+            }
+        }
+    }
+
+    Ok(ImageGenerationResponse { images })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target<'a>(dialect: ImageDialect, base_url: &'a str) -> ImageGenerationTarget<'a> {
+        ImageGenerationTarget {
+            dialect,
+            base_url,
+            request_url: None,
+            model: "test-model",
+            api_key: "sk-test",
+            custom_headers: None,
+            custom_headers_mode: None,
+            skip_ssl_verify: false,
+            num_inference_steps: None,
+            guidance_scale: None,
+            provider: None,
+            proxy: None,
+        }
+    }
+
+    #[test]
+    fn endpoint_appends_the_dialect_path() {
+        assert_eq!(
+            endpoint(&target(
+                ImageDialect::OpenAiImages,
+                "https://api.openai.com/v1"
+            ))
+            .unwrap(),
+            "https://api.openai.com/v1/images/generations"
+        );
+        assert_eq!(
+            endpoint(&target(
+                ImageDialect::DashScopeNative,
+                "https://dashscope.aliyuncs.com/api/v1/"
+            ))
+            .unwrap(),
+            "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+        );
+    }
+
+    #[test]
+    fn endpoint_does_not_append_the_path_twice() {
+        let url = "https://api.openai.com/v1/images/generations";
+        assert_eq!(
+            endpoint(&target(ImageDialect::OpenAiImages, url)).unwrap(),
+            url
+        );
+    }
+
+    #[test]
+    fn request_url_override_wins() {
+        let mut service = target(ImageDialect::OpenAiImages, "https://api.openai.com/v1");
+        service.request_url = Some("https://proxy.example.com/custom/path");
+        assert_eq!(
+            endpoint(&service).unwrap(),
+            "https://proxy.example.com/custom/path"
+        );
+    }
+
+    #[test]
+    fn endpoint_requires_some_url() {
+        let error = endpoint(&target(ImageDialect::OpenAiImages, "   ")).unwrap_err();
+        assert_eq!(error.kind, ImageGenerationErrorKind::Config);
+    }
+
+    #[test]
+    fn size_separator_follows_the_dialect() {
+        assert_eq!(normalize_size("1024x1024", 'x'), "1024x1024");
+        assert_eq!(normalize_size("1024*1024", 'x'), "1024x1024");
+        assert_eq!(normalize_size("2048*2048", '*'), "2048*2048");
+        assert_eq!(normalize_size("2048x1152", '*'), "2048*1152");
+    }
+
+    #[test]
+    fn siliconflow_uses_native_body_and_reads_native_response() {
+        let mut service = target(ImageDialect::OpenAiImages, "https://api.siliconflow.cn/v1");
+        service.model = "OpenMOSS-Team/MOSS-Image";
+        service.num_inference_steps = Some(20);
+        service.guidance_scale = Some(7.5);
+        let request = ImageGenerationRequest {
+            prompt: "an island".into(),
+            size: Some("1024x1024".into()),
+            n: Some(1),
+            ..Default::default()
+        };
+        assert!(uses_siliconflow_images(
+            service.dialect,
+            &endpoint(&service).unwrap()
+        ));
+        assert_eq!(
+            siliconflow_body(&service, &request),
+            json!({
+                "model": "OpenMOSS-Team/MOSS-Image",
+                "prompt": "an island",
+                "image_size": "1024x1024",
+                "num_inference_steps": 20,
+                "guidance_scale": 7.5
+            })
+        );
+        let result = parse_image_array(
+            &json!({ "images": [{ "url": "https://example.com/image.png" }] }),
+            "images",
+        )
+        .unwrap();
+        assert!(
+            matches!(result.as_slice(), [ImageSource::Remote(url)] if url.ends_with("/image.png"))
+        );
+        service.request_url = Some("https://api.siliconflow.cn.example.com/v1/images/generations");
+        assert!(!uses_siliconflow_images(
+            service.dialect,
+            &endpoint(&service).unwrap()
+        ));
+    }
+
+    #[test]
+    fn openai_body_omits_absent_optional_fields() {
+        let body = openai_body(
+            &target(ImageDialect::OpenAiImages, "https://api.openai.com/v1"),
+            &ImageGenerationRequest {
+                prompt: "a red fox".to_string(),
+                ..ImageGenerationRequest::default()
+            },
+        );
+
+        assert_eq!(body["model"], "test-model");
+        assert_eq!(body["prompt"], "a red fox");
+        assert_eq!(body["n"], 1);
+        assert!(body.get("size").is_none());
+        assert!(body.get("quality").is_none());
+        assert!(body.get("response_format").is_none());
+    }
+
+    #[test]
+    fn openai_body_uses_x_separator_and_clamps_n() {
+        let body = openai_body(
+            &target(ImageDialect::OpenAiImages, "https://api.openai.com/v1"),
+            &ImageGenerationRequest {
+                prompt: "a red fox".to_string(),
+                size: Some("1024*1536".to_string()),
+                n: Some(99),
+                quality: Some("high".to_string()),
+                ..ImageGenerationRequest::default()
+            },
+        );
+
+        assert_eq!(body["size"], "1024x1536");
+        assert_eq!(body["n"], 10);
+        assert_eq!(body["quality"], "high");
+    }
+
+    #[test]
+    fn dashscope_body_nests_prompt_and_uses_star_separator() {
+        let body = dashscope_body(
+            &target(
+                ImageDialect::DashScopeNative,
+                "https://dashscope.aliyuncs.com/api/v1",
+            ),
+            &ImageGenerationRequest {
+                prompt: "a red fox".to_string(),
+                size: Some("2048x1152".to_string()),
+                n: Some(99),
+                negative_prompt: Some("blur".to_string()),
+                watermark: Some(false),
+                prompt_extend: Some(true),
+                seed: Some(42),
+                ..ImageGenerationRequest::default()
+            },
+        );
+
+        assert_eq!(body["input"]["messages"][0]["role"], "user");
+        assert_eq!(
+            body["input"]["messages"][0]["content"][0]["text"],
+            "a red fox"
+        );
+        assert_eq!(body["parameters"]["size"], "2048*1152");
+        assert_eq!(body["parameters"]["n"], 6);
+        assert_eq!(body["parameters"]["negative_prompt"], "blur");
+        assert_eq!(body["parameters"]["watermark"], false);
+        assert_eq!(body["parameters"]["prompt_extend"], true);
+        assert_eq!(body["parameters"]["seed"], 42);
+    }
+
+    #[test]
+    fn openai_parser_reads_inline_and_remote_sources() {
+        let inline = BASE64_STANDARD.encode([0x89, b'P', b'N', b'G', 1, 2, 3]);
+        let value = json!({
+            "data": [
+                { "b64_json": inline },
+                { "url": "https://example.com/a.png" }
+            ]
+        });
+
+        let sources = parse_openai_images(&value).unwrap();
+
+        assert_eq!(sources.len(), 2);
+        match &sources[0] {
+            ImageSource::Inline { bytes, mime } => {
+                assert_eq!(mime, "image/png");
+                assert_eq!(bytes.len(), 7);
+            }
+            ImageSource::Remote(_) => panic!("expected an inline image"),
+        }
+        match &sources[1] {
+            ImageSource::Remote(url) => assert_eq!(url, "https://example.com/a.png"),
+            ImageSource::Inline { .. } => panic!("expected a remote image"),
+        }
+    }
+
+    #[test]
+    fn openai_parser_rejects_a_payload_without_data() {
+        let error = parse_openai_images(&json!({"unexpected": true})).unwrap_err();
+        assert_eq!(error.kind, ImageGenerationErrorKind::Provider);
+    }
+
+    #[test]
+    fn dashscope_parser_reads_nested_content_images() {
+        let value = json!({
+            "output": {
+                "task_status": "SUCCEEDED",
+                "choices": [{
+                    "message": {
+                        "content": [
+                            { "image": "https://example.com/a.png" },
+                            { "image": "https://example.com/b.png" }
+                        ]
+                    }
+                }]
+            }
+        });
+
+        let sources = parse_dashscope_images(&value).unwrap();
+
+        assert_eq!(sources.len(), 2);
+        match &sources[1] {
+            ImageSource::Remote(url) => assert_eq!(url, "https://example.com/b.png"),
+            ImageSource::Inline { .. } => panic!("expected a remote image"),
+        }
+    }
+
+    #[test]
+    fn dashscope_parser_reads_task_results() {
+        let value = json!({"output": {"results": [{"url": "https://example.com/a.png"}]}});
+
+        assert_eq!(parse_dashscope_images(&value).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn error_extraction_covers_the_common_envelopes() {
+        assert_eq!(
+            extract_error(&json!({"error": {"code": "bad", "message": "nope"}})).unwrap(),
+            (Some("bad".to_string()), "nope".to_string())
+        );
+        assert_eq!(
+            extract_error(&json!({"code": "InvalidParameter", "message": "size invalid"})).unwrap(),
+            (
+                Some("InvalidParameter".to_string()),
+                "size invalid".to_string()
+            )
+        );
+        assert_eq!(
+            extract_error(
+                &json!({"output": {"code": "DataInspectionFailed", "message": "blocked"}})
+            )
+            .unwrap(),
+            (
+                Some("DataInspectionFailed".to_string()),
+                "blocked".to_string()
+            )
+        );
+        assert!(extract_error(&json!({"data": []})).is_none());
+    }
+
+    #[test]
+    fn content_filter_is_detected_from_the_provider_message() {
+        assert!(looks_like_content_filter(
+            "Your request was rejected by the safety system"
+        ));
+        assert!(looks_like_content_filter("DataInspectionFailed"));
+        assert!(!looks_like_content_filter("invalid size parameter"));
+    }
+
+    #[test]
+    fn status_classification_maps_actionable_kinds() {
+        assert_eq!(
+            classify_status(reqwest::StatusCode::UNAUTHORIZED),
+            ImageGenerationErrorKind::Auth
+        );
+        assert_eq!(
+            classify_status(reqwest::StatusCode::FORBIDDEN),
+            ImageGenerationErrorKind::Permission
+        );
+        assert_eq!(
+            classify_status(reqwest::StatusCode::TOO_MANY_REQUESTS),
+            ImageGenerationErrorKind::RateLimited
+        );
+        assert_eq!(
+            classify_status(reqwest::StatusCode::BAD_REQUEST),
+            ImageGenerationErrorKind::InvalidRequest
+        );
+        assert_eq!(
+            classify_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+            ImageGenerationErrorKind::Provider
+        );
+    }
+
+    #[test]
+    fn dashscope_failed_task_status_is_reported() {
+        let value = json!({"output": {"task_status": "FAILED"}});
+        assert_eq!(
+            dialect_reported_failure(ImageDialect::DashScopeNative, &value),
+            Some("FAILED".to_string())
+        );
+        assert_eq!(
+            dialect_reported_failure(ImageDialect::OpenAiImages, &value),
+            None
+        );
+    }
+
+    #[test]
+    fn mime_sniffing_recognizes_common_formats() {
+        assert_eq!(sniff_mime(&[0x89, b'P', b'N', b'G', 0]), Some("image/png"));
+        assert_eq!(sniff_mime(&[0xFF, 0xD8, 0xFF, 0]), Some("image/jpeg"));
+        assert_eq!(sniff_mime(b"RIFF0000WEBP"), Some("image/webp"));
+        assert_eq!(sniff_mime(b"not an image"), None);
+    }
+
+    #[tokio::test]
+    async fn retired_image_dialect_fails_before_network_io() {
+        let target = target(ImageDialect::ChatgptCodex, "");
+        let request = ImageGenerationRequest {
+            prompt: "example".into(),
+            ..Default::default()
+        };
+        assert!(generate(&target, request)
+            .await
+            .unwrap_err()
+            .message
+            .contains("unsupported authentication method"));
+    }
+
+    #[tokio::test]
+    async fn generate_rejects_an_empty_prompt_before_any_request() {
+        let error = generate(
+            &target(ImageDialect::OpenAiImages, "https://api.openai.com/v1"),
+            ImageGenerationRequest::default(),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.kind, ImageGenerationErrorKind::Config);
+    }
+}

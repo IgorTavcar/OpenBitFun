@@ -50,6 +50,13 @@ pub struct AccountHintRecord {
     pub relay_url: String,
 }
 
+/// Unexpired device tokens still in use by other processes during rotation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupersededDeviceToken {
+    pub token: String,
+    pub expires_at: i64,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct AccountSessionRecord {
     pub token: String,
@@ -57,6 +64,8 @@ pub struct AccountSessionRecord {
     pub master_key: [u8; 32],
     pub relay_url: String,
     pub device_id: Option<String>,
+    pub issued_at: Option<i64>,
+    pub superseded_tokens: Vec<SupersededDeviceToken>,
 }
 
 impl std::fmt::Debug for AccountSessionRecord {
@@ -110,6 +119,10 @@ struct AccountSessionPayload {
     relay_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issued_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    superseded_tokens: Vec<SupersededDeviceToken>,
 }
 
 /// Whether a stored account session belongs to the same deployed Relay.
@@ -234,6 +247,8 @@ pub fn write_current_account_session(
         master_key_b64: BASE64.encode(session.master_key),
         relay_url: session.relay_url.clone(),
         device_id: session.device_id.clone(),
+        issued_at: session.issued_at,
+        superseded_tokens: session.superseded_tokens.clone(),
     };
     let plaintext = serde_json::to_vec(&payload).context("serialize account session payload")?;
     let key = derive_current_key(binding, &secret);
@@ -282,6 +297,8 @@ fn decode_account_session_payload(bytes: &[u8]) -> Result<AccountSessionRecord> 
         master_key,
         relay_url: payload.relay_url,
         device_id: payload.device_id,
+        issued_at: payload.issued_at,
+        superseded_tokens: payload.superseded_tokens,
     };
     validate_account_session(&session)?;
     Ok(session)
@@ -958,7 +975,19 @@ pub fn load_or_create_device_secret(
             .map_err(|_| anyhow!("stored device key has an invalid length")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Preserve the key of an already authenticated install on first migration.
-            let previous = read_current_account_session(directory, &MachineBinding::current())?;
+            // A record this machine cannot open (another product build, a changed
+            // hostname) has no key to preserve: it stays on disk untouched and the
+            // new account gets a fresh key instead of failing its registration.
+            let previous = match read_current_account_session(directory, &MachineBinding::current())
+            {
+                Ok(previous) => previous,
+                Err(error) => {
+                    log::warn!(
+                        "Saved account session is unreadable; creating a new device key: {error}"
+                    );
+                    None
+                }
+            };
             let secret = previous
                 .filter(|session| {
                     session.user_id == user_id
@@ -1132,6 +1161,8 @@ mod tests {
             v2: b"|retired-product::session_store::v2|",
         };
         let session = AccountSessionRecord {
+            issued_at: None,
+            superseded_tokens: Vec::new(),
             token: "synthetic-token".to_string(),
             user_id: "fixture-account".to_string(),
             master_key: [0x42; 32],
@@ -1154,6 +1185,30 @@ mod tests {
         let ciphertext =
             std::fs::read_to_string(target.path().join("account_session.enc")).unwrap();
         assert!(!ciphertext.contains("synthetic-token"));
+    }
+
+    #[test]
+    fn unreadable_saved_session_does_not_block_a_new_device_key() {
+        let store = test_tempdir("unreadable-session");
+        // A record sealed by another build or hostname: right shape, wrong key.
+        std::fs::write(store.path().join("account_session.key"), [0x11; 32]).unwrap();
+        let mut packed = vec![0u8; NONCE_SIZE];
+        packed.extend_from_slice(&[0x5a; 48]);
+        let unreadable = BASE64.encode(packed);
+        std::fs::write(store.path().join("account_session.enc"), &unreadable).unwrap();
+        assert!(read_current_account_session(store.path(), &MachineBinding::current()).is_err());
+
+        let id = "0123456789abcdef0123456789abcdef";
+        let relay = "https://relay.example.invalid";
+        let secret = load_or_create_device_secret(store.path(), relay, "account", id).unwrap();
+        assert_eq!(
+            load_or_create_device_secret(store.path(), relay, "account", id).unwrap(),
+            secret
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.path().join("account_session.enc")).unwrap(),
+            unreadable
+        );
     }
 
     #[test]
@@ -1264,6 +1319,8 @@ mod tests {
             master_key_b64: BASE64.encode(session.master_key),
             relay_url: session.relay_url.clone(),
             device_id: session.device_id.clone(),
+            issued_at: session.issued_at,
+            superseded_tokens: session.superseded_tokens.clone(),
         };
         let plaintext = serde_json::to_vec(&payload).unwrap();
         let key = derive_legacy_v2_key(binding, local_secret, domains);
@@ -1312,7 +1369,7 @@ mod device_secret_tests {
             key,
             load_or_create_device_secret(
                 dir.path(),
-                "https://remote.openbitfun.com/v/1.0.2",
+                "https://relay.example.com/v/1.0.2",
                 "1",
                 "device"
             )

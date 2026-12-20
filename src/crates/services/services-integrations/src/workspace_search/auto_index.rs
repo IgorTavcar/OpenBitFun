@@ -22,9 +22,10 @@ impl Default for AutoIndexPolicy {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AutoIndexDecision {
     /// Counting stops as soon as the threshold is reached, so this is a lower
-    /// bound rather than the workspace's real indexable file count.
+    /// bound rather than the workspace's real indexable file count. Reopening
+    /// a workspace with a previous index does not require counting its files.
     Eligible {
-        indexable_files_at_least: usize,
+        indexable_files_at_least: Option<usize>,
     },
     BelowThreshold {
         indexable_files: usize,
@@ -34,8 +35,12 @@ pub(crate) enum AutoIndexDecision {
     },
 }
 
-pub(crate) async fn evaluate(repo_root: PathBuf, policy: AutoIndexPolicy) -> AutoIndexDecision {
-    match spawn_blocking(move || evaluate_blocking(&repo_root, policy)).await {
+pub(crate) async fn evaluate(
+    repo_root: PathBuf,
+    storage_root: PathBuf,
+    policy: AutoIndexPolicy,
+) -> AutoIndexDecision {
+    match spawn_blocking(move || evaluate_blocking(&repo_root, &storage_root, policy)).await {
         Ok(decision) => decision,
         Err(error) => AutoIndexDecision::Unsupported {
             reason: format!("file-count worker failed: {error}"),
@@ -43,7 +48,7 @@ pub(crate) async fn evaluate(repo_root: PathBuf, policy: AutoIndexPolicy) -> Aut
     }
 }
 
-/// Checks the local indexed-search prerequisite without opening a daemon session
+/// Checks the local indexed-search prerequisite without opening a Flashgrep session
 /// or counting files. Callers must route remote paths before using this probe.
 /// A negative result lets content-search callers use their local filesystem backend.
 pub async fn workspace_search_supports_local_root(repo_root: impl AsRef<Path>) -> bool {
@@ -53,10 +58,25 @@ pub async fn workspace_search_supports_local_root(repo_root: impl AsRef<Path>) -
         .unwrap_or(false)
 }
 
-fn evaluate_blocking(repo_root: &Path, policy: AutoIndexPolicy) -> AutoIndexDecision {
+fn evaluate_blocking(
+    repo_root: &Path,
+    storage_root: &Path,
+    policy: AutoIndexPolicy,
+) -> AutoIndexDecision {
+    // Flashgrep can reject an older index format on open. Rebuild previously
+    // indexed workspaces even when they are below the threshold for new indexes.
+    if storage_root
+        .join("base-snapshot/BASE_SNAPSHOT_META.json")
+        .is_file()
+    {
+        return AutoIndexDecision::Eligible {
+            indexable_files_at_least: None,
+        };
+    }
+
     if policy.min_indexable_files == 0 {
         return AutoIndexDecision::Eligible {
-            indexable_files_at_least: 0,
+            indexable_files_at_least: Some(0),
         };
     }
 
@@ -69,7 +89,7 @@ fn evaluate_blocking(repo_root: &Path, policy: AutoIndexPolicy) -> AutoIndexDeci
 fn decision_for_count(count: usize, threshold: usize) -> AutoIndexDecision {
     if count >= threshold {
         AutoIndexDecision::Eligible {
-            indexable_files_at_least: count,
+            indexable_files_at_least: Some(count),
         }
     } else {
         AutoIndexDecision::BelowThreshold {
@@ -137,7 +157,7 @@ fn git_ls_files_indexable_count(
     Ok(count)
 }
 
-fn git_worktree_root(repo_root: &Path) -> Result<PathBuf, String> {
+pub(super) fn git_worktree_root(repo_root: &Path) -> Result<PathBuf, String> {
     let output = process_manager::create_command("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(repo_root)
@@ -150,7 +170,7 @@ fn git_worktree_root(repo_root: &Path) -> Result<PathBuf, String> {
         ));
     }
     let root = String::from_utf8_lossy(&output.stdout);
-    let root = root.trim();
+    let root = root.trim_end_matches(['\r', '\n']);
     if root.is_empty() {
         return Err("git worktree discovery returned an empty root".to_string());
     }
@@ -176,6 +196,7 @@ fn is_indexable_file(path: &Path, max_file_size: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace_search::index_budget;
     use std::fs::write;
     use tempfile::TempDir;
 
@@ -226,12 +247,39 @@ mod tests {
         // Tracked files alone reach this threshold, so the untracked walk is
         // skipped and `untracked.txt` is never counted.
         assert_eq!(git_indexable_file_count(repo.path(), policy(1, 100)), Ok(1));
+
+        assert!(matches!(
+            evaluate_blocking(
+                repo.path(),
+                &index_budget::storage_root(repo.path()),
+                policy(10, 100)
+            ),
+            AutoIndexDecision::BelowThreshold { .. }
+        ));
+        let base_snapshot = index_budget::storage_root(repo.path()).join("base-snapshot");
+        std::fs::create_dir_all(&base_snapshot).expect("create previous index directory");
+        write(base_snapshot.join("BASE_SNAPSHOT_META.json"), "{}")
+            .expect("write previous index marker");
+        assert_eq!(
+            evaluate_blocking(
+                repo.path(),
+                &index_budget::storage_root(repo.path()),
+                policy(10, 100)
+            ),
+            AutoIndexDecision::Eligible {
+                indexable_files_at_least: None
+            }
+        );
     }
 
     #[test]
     fn non_git_workspaces_are_explicitly_unsupported() {
         let repo = TempDir::new().expect("temp repo");
-        let decision = evaluate_blocking(repo.path(), policy(2, 100));
+        let decision = evaluate_blocking(
+            repo.path(),
+            &index_budget::storage_root(repo.path()),
+            policy(2, 100),
+        );
         assert!(matches!(decision, AutoIndexDecision::Unsupported { .. }));
     }
 
@@ -244,7 +292,11 @@ mod tests {
             .status()
             .expect("git should be available");
 
-        let decision = evaluate_blocking(repo.path(), policy(1, 100));
+        let decision = evaluate_blocking(
+            repo.path(),
+            &index_budget::storage_root(repo.path()),
+            policy(1, 100),
+        );
         assert!(matches!(decision, AutoIndexDecision::Unsupported { .. }));
     }
 }

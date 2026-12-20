@@ -3,7 +3,7 @@
 use super::types::{ImageContextData, ImageLimits};
 use crate::agentic::tools::framework::ToolUseContext;
 use crate::service::config::get_global_config_service;
-use crate::service::config::types::{AIConfig as ServiceAIConfig, AIModelConfig};
+use crate::service::config::types::{AIConfig as ServiceAIConfig, AIModelConfig, ModelCategory};
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use crate::util::types::Message;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -59,8 +59,30 @@ impl ProcessedImage {
     }
 }
 
+fn model_accepts_images(model: &AIModelConfig) -> bool {
+    model.supports_image_understanding() || matches!(model.category, ModelCategory::Multimodal)
+}
+
 pub fn resolve_vision_model_from_ai_config(
     ai_config: &ServiceAIConfig,
+) -> OpenBitFunResult<AIModelConfig> {
+    resolve_vision_model_from_ai_config_with_preferred(ai_config, None)
+}
+
+/// Resolve the model used for delegated image understanding (`view_image` fallback
+/// when the active model cannot inspect tool-result pixels directly).
+///
+/// Resolution order:
+/// 1. Explicit `ai.default_models.image_understanding`: strictly honored and
+///    validated (if missing, disabled, or text-only, fails loudly instead of
+///    silently switching models).
+/// 2. When `image_understanding` is unset (`None`), automatically falls back to:
+///    - `preferred_model_id` (e.g. the current session's multimodal model),
+///    - `ai.default_models.primary` (if enabled and image-capable),
+///    - `ai.default_models.fast` (if enabled and image-capable).
+pub fn resolve_vision_model_from_ai_config_with_preferred(
+    ai_config: &ServiceAIConfig,
+    preferred_model_id: Option<&str>,
 ) -> OpenBitFunResult<AIModelConfig> {
     let target_model_id = ai_config
         .default_models
@@ -69,45 +91,90 @@ pub fn resolve_vision_model_from_ai_config(
         .map(str::trim)
         .filter(|id| !id.is_empty());
 
-    let Some(id) = target_model_id else {
-        return Err(OpenBitFunError::service(
-            "Image understanding model is not configured.\nPlease select a model in Settings."
-                .to_string(),
-        ));
-    };
+    if let Some(id) = target_model_id {
+        let model = ai_config
+            .models
+            .iter()
+            .find(|m| m.id == id)
+            .cloned()
+            .ok_or_else(|| OpenBitFunError::config(format!("Model not found: {}", id)))?;
 
-    let model = ai_config
-        .models
-        .iter()
-        .find(|m| m.id == id)
-        .cloned()
-        .ok_or_else(|| OpenBitFunError::service(format!("Model not found: {}", id)))?;
+        if !model.enabled {
+            return Err(OpenBitFunError::config(format!(
+                "Model is disabled: {}",
+                id
+            )));
+        }
 
-    if !model.enabled {
-        return Err(OpenBitFunError::service(format!(
-            "Model is disabled: {}",
-            id
-        )));
+        if !model_accepts_images(&model) {
+            return Err(OpenBitFunError::config(format!(
+                "Model does not support image understanding: {}",
+                id
+            )));
+        }
+
+        return Ok(model);
     }
 
-    if !model.supports_image_understanding() {
-        return Err(OpenBitFunError::service(format!(
-            "Model does not support image understanding: {}",
-            id
-        )));
+    let fallback_selectors = [
+        preferred_model_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(ToString::to_string),
+        ai_config
+            .default_models
+            .primary
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| {
+                ai_config
+                    .resolve_model_reference(id)
+                    .or_else(|| Some(id.to_string()))
+            }),
+        ai_config
+            .default_models
+            .fast
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| {
+                ai_config
+                    .resolve_model_reference(id)
+                    .or_else(|| Some(id.to_string()))
+            }),
+    ];
+
+    for candidate_id in fallback_selectors.into_iter().flatten() {
+        if let Some(model) = ai_config
+            .models
+            .iter()
+            .find(|m| m.id == candidate_id && m.enabled && model_accepts_images(m))
+        {
+            return Ok(model.clone());
+        }
     }
 
-    Ok(model)
+    Err(OpenBitFunError::config(
+        "Image understanding model is not configured.\nPlease select a model in Settings."
+            .to_string(),
+    ))
 }
 
 pub async fn resolve_vision_model_from_global_config() -> OpenBitFunResult<AIModelConfig> {
+    resolve_vision_model_from_global_config_with_preferred(None).await
+}
+
+pub async fn resolve_vision_model_from_global_config_with_preferred(
+    preferred_model_id: Option<&str>,
+) -> OpenBitFunResult<AIModelConfig> {
     let config_service = get_global_config_service().await?;
-    let ai_config: ServiceAIConfig = config_service
-        .get_config(Some("ai"))
+    let ai_config = config_service
+        .get_effective_ai_config()
         .await
         .map_err(|e| OpenBitFunError::service(format!("Failed to get AI config: {}", e)))?;
 
-    resolve_vision_model_from_ai_config(&ai_config)
+    resolve_vision_model_from_ai_config_with_preferred(&ai_config, preferred_model_id)
 }
 
 /// Per-request image requirements, never persisted as session policy.
@@ -154,12 +221,12 @@ pub(crate) fn resolve_image_input_route(
         .ok_or_else(|| {
             OpenBitFunError::validation(format!("Model not found: {primary_model_id}"))
         })?;
-    if model.supports_image_understanding() {
+    if model_accepts_images(model) {
         return Ok(ImageInputRoute::Native);
     }
     if !analysis_tool_available {
         return Err(OpenBitFunError::validation(
-            "This model cannot read images because analyze_image is unavailable for this request. Select a multimodal model or enable analyze_image and configure an image understanding model.",
+            "This model cannot read images because view_image is unavailable for this request. Select a multimodal model or enable view_image and configure an image-capable model.",
         ));
     }
     if !model.capabilities.is_empty()
@@ -168,7 +235,7 @@ pub(crate) fn resolve_image_input_route(
             .contains(&crate::service::config::types::ModelCapability::FunctionCalling)
     {
         return Err(OpenBitFunError::validation(
-            "This model cannot call analyze_image. Select a model with image or tool-call support.",
+            "This model cannot call view_image. Select a model with image or tool-call support.",
         ));
     }
     resolve_vision_model_from_ai_config(ai_config).map(|_| ImageInputRoute::AnalysisTool)
@@ -198,10 +265,14 @@ mod input_model_tests {
         let mut config = ServiceAIConfig::default();
         config.models = vec![native, text];
         assert!(validate_image_input_model(&config, "native", false).is_ok());
-        assert!(validate_image_input_model(&config, "text", true)
-            .unwrap_err()
-            .to_string()
-            .contains("not configured"));
+        let assert_config_error = |config: &ServiceAIConfig, reason: &str| {
+            let error = validate_image_input_model(config, "text", true).unwrap_err();
+            assert!(
+                matches!(&error, OpenBitFunError::Configuration(message) if message.contains(reason)),
+                "Model configuration failures must not be retryable service failures: {error}"
+            );
+        };
+        assert_config_error(&config, "not configured");
         config.default_models.image_understanding = Some("native".into());
         assert!(validate_image_input_model(&config, "text", true).is_ok());
         assert!(validate_image_input_model(&config, "text", false).is_err());
@@ -217,23 +288,99 @@ mod input_model_tests {
         assert!(validate_image_input_model(&config, "text", true)
             .unwrap_err()
             .to_string()
-            .contains("cannot call analyze_image"));
+            .contains("cannot call view_image"));
         config.models[1]
             .capabilities
             .push(ModelCapability::FunctionCalling);
         config.default_models.image_understanding = Some("missing".into());
-        assert!(validate_image_input_model(&config, "text", true)
-            .unwrap_err()
-            .to_string()
-            .contains("Model not found"));
+        assert_config_error(&config, "Model not found");
         config.default_models.image_understanding = Some("native".into());
         config.models[0].enabled = false;
-        assert!(validate_image_input_model(&config, "text", true)
+        assert_config_error(&config, "disabled");
+        config.default_models.image_understanding = Some("text".into());
+        assert_config_error(&config, "does not support");
+    }
+
+    #[test]
+    fn unset_image_understanding_falls_back_to_preferred_primary_or_fast_multimodal_model() {
+        let primary_vision = AIModelConfig {
+            id: "primary-vision".into(),
+            category: ModelCategory::Multimodal,
+            capabilities: vec![
+                ModelCapability::TextChat,
+                ModelCapability::ImageUnderstanding,
+            ],
+            enabled: true,
+            ..Default::default()
+        };
+        let fast_vision = AIModelConfig {
+            id: "fast-vision".into(),
+            category: ModelCategory::Multimodal,
+            capabilities: vec![
+                ModelCapability::TextChat,
+                ModelCapability::ImageUnderstanding,
+            ],
+            enabled: true,
+            ..Default::default()
+        };
+        let session_vision = AIModelConfig {
+            id: "fleet:win/glm-5.4".into(),
+            category: ModelCategory::GeneralChat,
+            capabilities: vec![
+                ModelCapability::TextChat,
+                ModelCapability::ImageUnderstanding,
+            ],
+            enabled: true,
+            ..Default::default()
+        };
+        let text = AIModelConfig {
+            id: "text".into(),
+            category: ModelCategory::GeneralChat,
+            capabilities: vec![ModelCapability::TextChat, ModelCapability::FunctionCalling],
+            enabled: true,
+            ..Default::default()
+        };
+
+        let mut config = ServiceAIConfig::default();
+        config.models = vec![primary_vision, fast_vision, session_vision, text];
+        config.default_models.primary = Some("primary-vision".into());
+        config.default_models.fast = Some("fast-vision".into());
+
+        // When image_understanding is unset, preferred session model wins first,
+        // then multimodal primary, then multimodal fast.
+        assert_eq!(
+            resolve_vision_model_from_ai_config_with_preferred(&config, Some("fleet:win/glm-5.4"))
+                .unwrap()
+                .id,
+            "fleet:win/glm-5.4"
+        );
+        assert_eq!(
+            resolve_vision_model_from_ai_config(&config).unwrap().id,
+            "primary-vision"
+        );
+        assert_eq!(
+            resolve_image_input_route(&config, "text", true).unwrap(),
+            ImageInputRoute::AnalysisTool
+        );
+
+        // Text-only primary falls back to multimodal fast.
+        config.default_models.primary = Some("text".into());
+        assert_eq!(
+            resolve_vision_model_from_ai_config(&config).unwrap().id,
+            "fast-vision"
+        );
+
+        // Text-only primary and disabled fast fail cleanly.
+        config.models[1].enabled = false;
+        assert!(resolve_vision_model_from_ai_config(&config)
             .unwrap_err()
             .to_string()
-            .contains("disabled"));
+            .contains("not configured"));
+
+        // Explicit broken image_understanding still fails loudly even when primary is multimodal.
+        config.default_models.primary = Some("primary-vision".into());
         config.default_models.image_understanding = Some("text".into());
-        assert!(validate_image_input_model(&config, "text", true)
+        assert!(resolve_vision_model_from_ai_config(&config)
             .unwrap_err()
             .to_string()
             .contains("does not support"));
@@ -529,6 +676,21 @@ pub(crate) async fn process_image_contexts_in_workspace(
     .await
 }
 
+pub(super) async fn read_image_in_context(
+    path: &str,
+    context: &ToolUseContext,
+) -> OpenBitFunResult<Vec<u8>> {
+    if context.workspace.is_none() && super::attachments::is_saved_image(path, context) {
+        return load_image_from_path(Path::new(path), None).await;
+    }
+    let resolved = context.resolve_tool_path(path)?;
+    context
+        .file_system_for_path(&resolved)?
+        .read_file(&resolved.resolved_path)
+        .await
+        .map_err(|error| OpenBitFunError::io(format!("Failed to read image: {error}")))
+}
+
 async fn process_image_contexts(
     image_contexts: &[ImageContextData],
     provider: &str,
@@ -553,14 +715,7 @@ async fn process_image_contexts(
             (data, data_url_mime.or_else(|| Some(ctx.mime_type.clone())))
         } else if let Some(path_str) = &ctx.image_path {
             let data = if let Some(context) = context {
-                let resolved = context.resolve_tool_path(path_str)?;
-                context
-                    .file_system_for_path(&resolved)?
-                    .read_file(&resolved.resolved_path)
-                    .await
-                    .map_err(|error| {
-                        OpenBitFunError::io(format!("Failed to read image: {error}"))
-                    })?
+                read_image_in_context(path_str, context).await?
             } else {
                 let path = resolve_image_path(path_str, workspace_path)?;
                 load_image_from_path(&path, workspace_path).await?

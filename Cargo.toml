@@ -3,10 +3,11 @@ members = [
     "src/apps/cli",
     "src/apps/sdk-host",
     "src/apps/desktop",
-    "src/apps/miniapp-shell",
-    "src/apps/data-tools",
     "src/apps/server",
     "src/apps/relay-server",
+    "src/apps/relay-server/link-node",
+    "src/apps/relay-server/link-gateway",
+    "src/apps/relay-server/superagent",
     "src/apps/miniapp-market-server",
     "src/crates/interfaces/acp",
     "src/crates/interfaces/app-server",
@@ -17,6 +18,7 @@ members = [
     "src/crates/adapters/miniapp-ipc",
     "src/crates/assembly/agent-content",
     "src/crates/assembly/core",
+    "src/crates/assembly/agent",
     "src/crates/assembly/external-sources",
     "src/crates/adapters/ai-adapters",
     "src/crates/adapters/opencode-adapter",
@@ -30,6 +32,7 @@ members = [
     "src/crates/adapters/static-hook-support",
     "src/crates/adapters/webdriver",
     "src/crates/adapters/transport",
+    "src/crates/adapters/obp",
     "src/crates/services/services-core",
     "src/crates/services/computer-use",
     "src/crates/services/services-integrations",
@@ -39,8 +42,12 @@ members = [
     "src/crates/services/relay-service",
     "src/crates/services/page-function-runtime",
     "src/crates/services/terminal",
+    "src/crates/services/link",
+    "src/crates/services/remote-desktop",
+    "src/crates/services/remote-desktop-stream",
     "src/crates/assembly/product-capabilities",
     "src/crates/contracts/product-domains",
+    "src/crates/contracts/permission-contracts",
     "src/crates/execution/agent-runtime",
     "src/crates/execution/agent-workflows",
     "src/crates/execution/agent-stream",
@@ -50,6 +57,7 @@ members = [
     "src/crates/execution/tool-provider-groups",
     "src/crates/execution/tool-execution",
     "src/crates/execution/office-documents",
+    "src/crates/execution/native-ui",
     "src/crates/contracts/core-types",
     "src/crates/contracts/config-contracts",
     "src/crates/contracts/events",
@@ -57,18 +65,26 @@ members = [
 ]
 
 exclude = [
-    "OpenBitFun-Installer/src-tauri",
-    "third_party/eioc",
-    "third_party/tao",
-    "third_party/wry",
+    "third_party/agent-sdk",
+    "third_party/glass",
+    # The native NSH desktop runner resolves its own graph: NSH's crates need
+    # a newer unicode-width than the CLI's ratatui pins.
+    "src/apps/desktop-nsh/native",
+    # The NSH phone app's native module (same reason; NSH builds it in its own
+    # generated workspace).
+    "src/apps/mobile-nsh/native",
+    # OpenBitFun Link: the EasyTier fork keeps its own workspace (upstream
+    # manifests inherit from it); consumed by path from openbitfun-link.
+    "third_party/easytier",
 ]
 
 resolver = "2"
 
 # Shared package metadata — single source of truth for version
 [workspace.package]
-version = "1.0.11" # x-release-please-version
+version = "2.0.0" # x-release-please-version
 authors = ["OpenBitFun Team"]
+license-file = "LICENSE"
 edition = "2021"
 
 [workspace.lints.rust]
@@ -90,6 +106,12 @@ undocumented_unsafe_blocks = "warn"
 
 # Shared dependency versions to keep all crates aligned
 [workspace.dependencies]
+glass-media = { path = "third_party/glass" }
+subtle = "2.6"
+obf-agent-core = { path = "third_party/agent-sdk/src/crates/core", default-features = false }
+obf-agent-providers = { path = "third_party/agent-sdk/src/crates/providers", default-features = false }
+obf-agent-runtime = { path = "third_party/agent-sdk/src/crates/runtime", default-features = false }
+
 pkg-config = "0.3"
 x11rb = { version = "0.13", default-features = false }
 # Async runtime
@@ -102,13 +124,20 @@ futures-util = "0.3.31"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
+jsonschema = { version = "0.64", default-features = false }
+schemars = { version = "1.2.2", default-features = false, features = ["std"] }
 serde_json = "1.0"
-jsonrepair-rs = { version = "0.2.6", default-features = false }
+jsonrepair-rs = { version = "0.2.7", default-features = false }
 serde_yaml = "0.9"
+
+# Workspace search
+flashgrep = "0.2.22"
 
 # Document conversion
 anydoc = "=0.2.4"
+csv = "1.4"
 pdf-inspector = { version = "1.17.0", default-features = false }
+htmd = "0.6.1"
 roxmltree = { version = "0.21.1", default-features = false }
 
 # TypeScript binding generation (schema-first; gated by per-crate `ts` features)
@@ -127,18 +156,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.0", features = ["v4", "serde"] }
 chrono = { version = "0.4", default-features = false, features = ["serde", "clock", "std"] }
 chrono-tz = "0.10.4"
+fern = { version = "0.7.1", default-features = false }
 cron = "0.15.0"
-# Tauri 2.9.2 utilities conflict with time 0.3.48 on current stable Rust.
-time = { version = "=0.3.47", default-features = false }
-# brotli-decompressor 5.0.2 / alloc-stdlib 0.2.3 pull alloc-no-stdlib 3.x while brotli still uses 2.x.
-brotli-decompressor = "=5.0.0"
-alloc-no-stdlib = "=2.0.4"
-alloc-stdlib = "=0.2.2"
 regex = "1"
 tokenizers = { version = "0.22.2", default-features = false }
 base64 = "0.22"
-# Keep macOS Tauri's dispatch2/bitflags expansion on the known-good bitflags release.
-bitflags = "=2.11.1"
 image = { version = "0.25", default-features = false }
 md5 = "0.7"
 dashmap = "6"
@@ -163,19 +185,22 @@ tower-http = "0.6.11"
 # File system
 glob = "0.3"
 ignore = "0.4"
+same-file = "1.0.6"
 mime_guess = "2.0"
 notify = "8.2"
 dirs = "6.0"
 keyring-core = "1.0.0"
-apple-native-keyring-store = { version = "1.0.1", features = ["keychain"] }
 windows-native-keyring-store = "1.1.0"
 zbus-secret-service-keyring-store = { version = "1.0.0", features = ["crypto-rust"] }
+zbus = { version = "5.18", default-features = false }
+zeroize = { version = "1.9", default-features = false }
 dark-light = "1.1"
 dunce = "1"
 filetime = "0.2"
 fs2 = "0.4"
 zip = { version = "4.6", default-features = false, features = ["deflate"] } # archive extraction
 flate2 = "1.0"
+brotli-decompressor = { version = "5", default-features = false, features = ["std"] }
 tar = "0.4"
 bzip2 = "0.5"
 xz2 = "0.1"
@@ -191,12 +216,15 @@ vte = "0.15.0"
 clap = { version = "4.6.1", features = ["derive"] }
 crossterm = "0.28"
 ratatui = "0.29"
+unicode-normalization = { version = "0.1.25", default-features = false }
 unicode-width = "0.2"
 pulldown-cmark = { version = "0.11", default-features = false }
 math-core = { version = "0.6", default-features = false }
 syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-onig"] }
 once_cell = "1"
 libc = "0.2"
+libloading = "0.8.9"
+cap-std = "4.0.3"
 arboard = "3"
 shlex = "1.3"
 winsplit = "0.1"
@@ -214,27 +242,9 @@ sse-stream = "0.2.3"
 which = "8.0"
 similar = "2.5"
 urlencoding = "2.1"
-oxc = { version = "0.138.0", default-features = false, features = ["ast_visit", "codegen", "semantic", "transformer"] }
 oxc-parse = { package = "oxc", version = "0.138.0", default-features = false }
 sqlx = { version = "0.8", default-features = false }
 rusqlite = { version = "0.32", default-features = false }
-
-# Tauri (desktop only)
-tauri = { version = "2.11" }
-wry = { version = "0.56.0", default-features = false }
-tauri-plugin-opener = "2.5"
-tauri-plugin-dialog = "2.7"
-tauri-plugin-fs = "2.5"
-tauri-plugin-log = "2.8"
-tauri-plugin-autostart = "2.5"
-tauri-plugin-notification = "2.3"
-tauri-plugin-updater = "2.10"
-tauri-plugin-single-instance = "2.4"
-# 2.4+ requires tauri 2.12, which pulls webview2-com 0.39 and breaks the
-# webview2-com 0.38 COM types openbitfun-webdriver is built against.
-tauri-plugin-clipboard-manager = "~2.3.3"
-notify-rust = { version = "4.18", default-features = false }
-tauri-build = { version = "2.6", features = [] }
 keepawake = "0.6.0"
 
 # Desktop support
@@ -252,15 +262,9 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false }
 objc2-app-kit = { version = "0.3", default-features = false }
 objc2-vision = { version = "0.3.2", default-features = false }
-objc2-web-kit = { version = "0.3", default-features = false }
 tempfile = "3"
-webview2-com = "0.38"
 windows = "0.61"
 windows-core = "0.61"
-windows-version = "0.1"
-glib = "0.18"
-gtk = "0.18"
-webkit2gtk = "2.0"
 
 # Windows-specific dependencies
 win32job = "2.0"
@@ -276,7 +280,6 @@ sha2 = "0.10"
 hkdf = "0.12"
 minisign-verify = "0.2"
 sha1 = "0.10"
-argon2 = "0.5"
 rand = "0.8"
 
 # Device/Network info (Remote Connect)
@@ -289,10 +292,10 @@ qrcode = { version = "0.14", default-features = false }
 
 # WebSocket client
 tokio-tungstenite = { version = "0.29", default-features = false }
-sioc = { version = "0.5.0", default-features = false }
+# Remote Desktop (Sunshine + Moonlight-Web over OpenBitFun Link)
+openbitfun-remote-desktop = { path = "src/crates/services/remote-desktop" }
 
 # Local speech recognition
-sherpa-onnx = "1.13.4"
 
 # MCP and remote runtimes
 # Keep RMCP's Reqwest TLS provider-neutral; services-core owns ring selection.
@@ -312,24 +315,14 @@ russh-sftp = "2.1"
 russh-keys = "0.45"
 shellexpand = "3"
 rustls = { version = "0.23", default-features = false }
+webpki-roots = "1"
+# Backend protocol LAN listener: self-signed certificate and TLS accept.
+rcgen = { version = "0.14", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false }
 
 [patch.crates-io]
 # Restore compatibility with Rust's never-type fallback in the Linux D-Bus calls.
 screenshots = { path = "third_party/screenshots" }
-# Keep Socket.IO on the product-owned ring provider; see the patch note.
-eioc = { path = "third_party/eioc" }
-# Restore macOS traffic-light geometry after the queued native style reset.
-# See third_party/tao/OPENBITFUN-PATCH.md for the upstream source and removal condition.
-tao = { path = "third_party/tao" }
-# Keep macOS HTML drags in WebKit while preserving native file-drop paths.
-# See third_party/wry/OPENBITFUN-PATCH.md for source and removal conditions.
-wry = { path = "third_party/wry" }
-# Tauri 2.11 loses keyboard focus for child webviews after Windows reactivates
-# an `unstable` multi-webview window. Use the upstream fix until released;
-# this revision also adopts tao 0.36, which includes the Windows input deadlock fix.
-tauri-runtime = { git = "https://github.com/tauri-apps/tauri.git", rev = "7cc68e74ff6981f5c50a52a67d56c5eb2d227188" }
-tauri-runtime-wry = { git = "https://github.com/tauri-apps/tauri.git", rev = "7cc68e74ff6981f5c50a52a67d56c5eb2d227188" }
-tauri-utils = { git = "https://github.com/tauri-apps/tauri.git", rev = "7cc68e74ff6981f5c50a52a67d56c5eb2d227188" }
 
 [profile.dev]
 # Line tables only: keeps panic backtrace line numbers while shrinking PDB/DWARF
@@ -338,17 +331,46 @@ tauri-utils = { git = "https://github.com/tauri-apps/tauri.git", rev = "7cc68e74
 # CARGO_PROFILE_DEV_DEBUG=2.
 debug = "line-tables-only"
 
-[profile.release]
+# The native desktop's development loop (`pnpm run desktop:dev`): dependencies
+# (NSH, QuickJS, tokio, serde...) optimized, because every frame runs through
+# them; the workspace's own crates stay unoptimized so rebuilds stay incremental.
+# `scripts/desktop-nsh-dev.mjs` runs `target/desktop-dev/openbitfun-nsh`.
+[profile.desktop-dev]
+inherits = "dev"
+
+# objc2 verifies every AppKit call's encoding under debug assertions, on the
+# main thread, on every frame; the workspace's own assertions stay on.
+[profile.desktop-dev.package."*"]
 opt-level = 3
-# Thin LTO instead of fat LTO: 30-60% faster release codegen/link for ~0-2%
-# runtime cost. This was already proven on the Linux aarch64 packaging runner.
-# NOTE: needs one packaging regression round across all platforms (medium risk).
-lto = "thin"
-codegen-units = 1
+debug-assertions = false
+overflow-checks = false
+
+[profile.release]
+# Optimize for binary size (`opt-level = "s"` + `strip = true`) while keeping
+# crate-local ThinLTO (`lto = false`) so Cargo skips cross-crate LLVM bitcode
+# emission (`-C embed-bitcode=no`). Cross-crate `lto = "thin"` added 13–50 min
+# per platform in CI and roughly doubled Rust compiler cache size.
+opt-level = "s"
+lto = false
 strip = true
 # Keep unwinding enabled for scoped `catch_unwind` recovery, such as the relay
 # client's TLS connector construction. Aborting would turn those recoverable
 # failures into process crashes.
+
+# Keep the app size profile. Pixel resampling, colour conversion and Opus
+# encoding are isolated to the on-demand remote desktop helper and run on every
+# frame.
+[profile.release.package.glass-media]
+opt-level = 3
+
+[profile.release.package.fast_image_resize]
+opt-level = 3
+
+[profile.release.package.opus-pure]
+opt-level = 3
+
+[profile.release.package.yuv]
+opt-level = 3
 
 [profile.release-fast]
 inherits = "release"
@@ -356,12 +378,3 @@ lto = false
 codegen-units = 16
 strip = false
 incremental = true
-
-# Build the window-only sidecar independently, including during Desktop dev.
-# Never inherit Desktop's large debug artifact or its unified dependency features.
-[profile.miniapp-shell]
-inherits = "release"
-opt-level = "z"
-lto = "fat"
-debug = false
-strip = true

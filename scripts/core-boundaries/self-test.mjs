@@ -389,6 +389,7 @@ export function runManifestParserSelfTest({
     'workspace-watch',
     'product-capabilities',
     'function-agents',
+    'skill-market',
     'tool-packs',
   ]) {
     if (!coreProductFullFeatureAssemblyRule.requiredFeatureRefs.includes(featureName)) {
@@ -438,6 +439,7 @@ export function runManifestParserSelfTest({
       servicesCoreManifest,
       'local-storage',
       [
+        'dep:obf-agent-runtime',
         'dep:openbitfun-core-types',
         'dep:openbitfun-events',
         'dep:chrono',
@@ -509,15 +511,16 @@ export function runManifestParserSelfTest({
         'tokio/fs',
         'tokio/io-util',
         'tokio/sync',
+        'windows/Win32_Storage_FileSystem',
       ],
     ],
-    [servicesCoreManifest, 'session-git', ['local-storage', 'dep:git2']],
+    [servicesCoreManifest, 'session-git', ['obf-agent-runtime/session-git', 'local-storage', 'dep:git2']],
     [
       servicesCoreManifest,
       'token-usage-statistics',
-      ['local-storage', 'dep:chrono-tz'],
+      ['obf-agent-runtime/token-usage-statistics', 'local-storage', 'dep:chrono-tz'],
     ],
-    [servicesCoreManifest, 'workspace-identity', ['dep:dunce', 'dep:sha2']],
+    [servicesCoreManifest, 'workspace-identity', ['dep:obf-agent-core', 'dep:dunce', 'dep:sha2']],
     [
       coreManifest,
       'dispatch-store',
@@ -563,7 +566,7 @@ export function runManifestParserSelfTest({
     [
       coreManifest,
       'ssh-remote',
-      ['remote-workspace', 'openbitfun-services-integrations/remote-ssh-concrete'],
+      ['remote-workspace', 'dep:base64', 'openbitfun-services-integrations/remote-ssh-concrete'],
     ],
   ];
   for (const [manifestPath, featureName, expectedReferences] of expectedClosedCoreProfiles) {
@@ -596,6 +599,7 @@ export function runManifestParserSelfTest({
       'client',
       [
         'openbitfun-agent-tools/acp-bridge',
+        'dep:axum',
         'dep:futures',
         'dep:serde',
         // The bundled DeepSeek Harness profile the ACP client materializes:
@@ -620,7 +624,7 @@ export function runManifestParserSelfTest({
         'dep:sha2',
         'openbitfun-core/agent-runtime',
         'openbitfun-core/document-read',
-        'openbitfun-core/subscription-auth',
+
         'openbitfun-core/external-sources',
         'openbitfun-core/tools-basic',
         'openbitfun-core/tools-git',
@@ -694,6 +698,7 @@ export function runManifestParserSelfTest({
     ']',
     'ssh-remote = [',
     '    "remote-workspace",',
+    '    "dep:base64",',
     '    "openbitfun-services-integrations/remote-ssh-concrete",',
     ']',
     '[dependencies]',
@@ -830,7 +835,7 @@ export function runManifestParserSelfTest({
     }
   }
   const coreTaskToolRuleText = forbiddenRuleTextForPath(
-    'src/crates/assembly/core/src/agentic/tools/implementations/task/execution.rs',
+    'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/execution.rs',
   );
   if (!coreTaskToolRuleText) {
     throw new Error('missing core TaskTool DeepReview boundary rule');
@@ -872,7 +877,7 @@ export function runManifestParserSelfTest({
     }
   }
   const agentToolsFrameworkRule = requiredContentRules.find(
-    (rule) => rule.path === 'src/crates/execution/tool-contracts/src/framework.rs',
+    (rule) => rule.path === 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/framework.rs',
   );
   if (!agentToolsFrameworkRule) {
     throw new Error('missing agent-tools framework boundary rule');
@@ -1011,7 +1016,7 @@ export function runManifestParserSelfTest({
     }
   }
   const coreMessageRuleText = forbiddenRuleTextForPath(
-    'src/crates/assembly/core/src/agentic/core/message.rs',
+    'third_party/agent-sdk/src/crates/runtime/src/engine/message.rs',
   );
   if (!coreMessageRuleText) {
     throw new Error('missing core message boundary rule');
@@ -1391,7 +1396,7 @@ export function runManifestParserSelfTest({
     throw new Error('core-types dependency profile must forbid ai-adapter dependencies');
   }
   const coreTypesAiRuleText = forbiddenRuleTextForPath(
-    'src/crates/contracts/core-types/src/ai.rs',
+    'third_party/agent-sdk/src/crates/core/src/types/ai.rs',
   );
   for (const contract of ['resolve_request_url', 'chat\\/completions', 'v1\\/messages']) {
     if (!coreTypesAiRuleText.includes(contract)) {
@@ -1405,7 +1410,7 @@ export function runManifestParserSelfTest({
     throw new Error('runtime-ports dependency profile must forbid service implementations');
   }
   const pluginRuntimeContractRule = requiredContentRules.find(
-    (rule) => rule.path === 'src/crates/contracts/runtime-ports/src/plugin.rs',
+    (rule) => rule.path === 'third_party/agent-sdk/src/crates/core/src/ports/plugin.rs',
   );
   if (!pluginRuntimeContractRule) {
     throw new Error('plugin runtime contracts must have a module-local owner rule');
@@ -1424,7 +1429,7 @@ export function runManifestParserSelfTest({
     }
   }
   const pluginRuntimeForbiddenRuleText = forbiddenRuleTextForPath(
-    'src/crates/contracts/runtime-ports/src/plugin.rs',
+    'third_party/agent-sdk/src/crates/core/src/ports/plugin.rs',
   );
   for (const forbiddenContract of [
     'serde_json::Value',
@@ -1455,7 +1460,7 @@ export function runManifestParserSelfTest({
     }
   }
   const pluginPublicApiRule = publicApiAllowlistRules.find(
-    (rule) => rule.path === 'src/crates/contracts/runtime-ports/src/plugin.rs',
+    (rule) => rule.path === 'third_party/agent-sdk/src/crates/core/src/ports/plugin.rs',
   );
   const agentRuntimePublicApiRule = publicApiAllowlistRules.find(
     (rule) => rule.path === 'src/crates/execution/agent-runtime/src/lib.rs',
@@ -1950,17 +1955,6 @@ export function runManifestParserSelfTest({
   if (!opencodeManifestRule) {
     throw new Error('OpenCode adapter must have a forbidden manifest dependency rule');
   }
-  const speechEngineManifestRule = forbiddenManifestDependencyRules.find((rule) =>
-    rule.dependencyNames?.includes('sherpa-onnx'),
-  );
-  if (!speechEngineManifestRule) {
-    throw new Error('speech engine must have a forbidden manifest dependency rule');
-  }
-  if (!speechEngineManifestRule.allowManifestPaths?.includes(
-    'src/crates/services/services-integrations/Cargo.toml',
-  )) {
-    throw new Error('speech engine manifest guard must allow only its integration service owner');
-  }
   const rmcpManifestRule = forbiddenManifestDependencyRules.find((rule) =>
     rule.dependencyNames?.includes('rmcp'),
   );
@@ -1991,7 +1985,7 @@ export function runManifestParserSelfTest({
       throw new Error(`${dependencyName} must have a workspace-wide manifest dependency guard`);
     }
   }
-  for (const scanRoot of ['src/apps', 'src/crates', 'OpenBitFun-Installer/src-tauri']) {
+  for (const scanRoot of ['src/apps', 'src/crates']) {
     if (!opencodeManifestRule.scanRoots?.includes(scanRoot)) {
       throw new Error(`OpenCode adapter manifest guard must scan ${scanRoot}`);
     }
@@ -2016,7 +2010,7 @@ export function runManifestParserSelfTest({
   const opencodeSourceRules = forbiddenContentUnderRules.filter((rule) =>
     rule.reason.includes('OpenCode adapter production imports are limited'),
   );
-  for (const scanRoot of ['src', 'OpenBitFun-Installer/src-tauri']) {
+  for (const scanRoot of ['src']) {
     if (!opencodeSourceRules.some((rule) => rule.path === scanRoot)) {
       throw new Error(`OpenCode adapter source guard must scan ${scanRoot}`);
     }
@@ -2570,7 +2564,7 @@ export function runManifestParserSelfTest({
 
   const requiredContentContracts = [
     {
-      path: 'src/crates/contracts/runtime-ports/src/agent_api.rs',
+      path: 'third_party/agent-sdk/src/crates/core/src/ports/agent_api.rs',
       contracts: [
         'AgentDialogTurnRequest',
         'AgentDialogPrependedReminder',
@@ -2655,7 +2649,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/runtime-services/src/lib.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/services/mod.rs',
       contracts: [
         'RuntimeServices',
         'RuntimeServicesBuilder',
@@ -2668,7 +2662,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/runtime-services/src/backend_events.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/services/backend_events.rs',
       contracts: [
         'BackendEvent',
         'BackendEventSystem',
@@ -2687,11 +2681,11 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/adapters/transport/src/adapters/tauri.rs',
+      path: 'src/crates/adapters/transport/src/adapters/sink.rs',
       contracts: ['project_agentic_frontend_event', 'projected.event_name.as_str()'],
     },
     {
-      path: 'src/crates/execution/runtime-services/src/runtime_services_contracts.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/services/runtime_services_contracts.rs',
       contracts: [
         'builder_requires_mandatory_runtime_services',
         'fake_provider_registers_required_and_remote_services_through_registry',
@@ -2703,7 +2697,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/runtime.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/runtime.rs',
       contracts: [
         'AgentRuntime',
         'AgentRuntimeBuilder',
@@ -2758,7 +2752,7 @@ export function runManifestParserSelfTest({
       contracts: ['[features]', 'default = []'],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/session_state.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/session_state.rs',
       contracts: [
         'SessionState',
         'ProcessingPhase',
@@ -2768,7 +2762,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/session.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/session.rs',
       contracts: [
         'Session',
         'SessionConfig',
@@ -2780,11 +2774,11 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/dialog_turn.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/dialog_turn.rs',
       contracts: ['new_turn_id', 'TurnStats'],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/side_question.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/side_question.rs',
       contracts: [
         'SideQuestionRuntime',
         'ActiveBtwTurn',
@@ -2811,7 +2805,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/agents.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/agents.rs',
       contracts: [
         'SubagentQueryContext',
         'SubagentListScope',
@@ -2842,7 +2836,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/custom_agent.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/custom_agent.rs',
       contracts: [
         'CustomAgentKind',
         'CustomAgentDiscoveryRoots',
@@ -2863,7 +2857,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/custom_subagent.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/custom_subagent.rs',
       contracts: [
         'pub type CustomSubagentKind = CustomAgentLevel',
         'pub type CustomSubagentDefinition = CustomAgentDefinition',
@@ -2893,11 +2887,11 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/native_hooks/kind.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/native_hooks/kind.rs',
       contracts: ['RuntimeHookKind', 'SuccessfulToolPostCall'],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/native_hooks/registry.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/native_hooks/registry.rs',
       contracts: [
         'RuntimeHookErrorPolicy',
         'RuntimeHookPlan',
@@ -2920,7 +2914,7 @@ export function runManifestParserSelfTest({
       contracts: ['successful_tool_post_call_executor_runs_deep_review_measurement_route'],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/user_questions.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/user_questions.rs',
       contracts: [
         'AskUserQuestionInput',
         'UserInputResponse',
@@ -3056,7 +3050,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/checkpoint.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/checkpoint.rs',
       contracts: [
         'LightCheckpoint',
         'LightCheckpointWorkspaceFacts',
@@ -3065,7 +3059,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/scheduler.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/scheduler.rs',
       contracts: [
         'DEFAULT_MAX_DIALOG_QUEUE_DEPTH',
         'ActiveDialogTurn',
@@ -3118,7 +3112,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/thread_goal.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/thread_goal.rs',
       contracts: [
         'ThreadGoalRuntime',
         'SetThreadGoalRequest',
@@ -3140,7 +3134,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/prompt.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/prompt.rs',
       contracts: [
         'UserContextSection',
         'UserContextPolicy',
@@ -3149,7 +3143,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/prompt_cache.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/prompt_cache.rs',
       contracts: [
         'PROMPT_CACHE_SCHEMA_VERSION',
         'PromptCachePolicy',
@@ -3159,7 +3153,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/skill_agent_snapshot.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/skill_agent_snapshot.rs',
       contracts: [
         'SkillSnapshotEntry',
         'AgentSnapshotEntry',
@@ -3173,7 +3167,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/review_read_receipt.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/review_read_receipt.rs',
       contracts: [
         'FileRevision',
         'ReviewReadCoverage',
@@ -3183,7 +3177,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/evidence_ledger.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/evidence_ledger.rs',
       contracts: [
         'EvidenceLedgerTargetKind',
         'EvidenceLedgerEventStatus',
@@ -3198,7 +3192,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/turn_cancellation.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/turn_cancellation.rs',
       contracts: [
         'DialogTurnCancellationTokenStore',
         'get_or_insert_new',
@@ -3228,7 +3222,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/events.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/events.rs',
       contracts: ['FinishReason', 'session_state_label', 'turn_outcome_kind'],
     },
     {
@@ -3240,11 +3234,11 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/event_queue.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/event_queue.rs',
       contracts: ['EventQueue', 'impl StreamEventSink for EventQueue', 'clear_session'],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/session_state_manager.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/session_state_manager.rs',
       contracts: [
         'pub struct SessionStateManager',
         'DashMap<String, SessionState>',
@@ -3261,11 +3255,11 @@ export function runManifestParserSelfTest({
       contracts: ['pub use openbitfun_agent_runtime::session_state_manager::SessionStateManager'],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/event_router.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/event_router.rs',
       contracts: ['EventSubscriber', 'EventRouter', 'route_batch'],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/prompt_markup.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/prompt_markup.rs',
       contracts: [
         'PromptEnvelope',
         'render_user_query',
@@ -3274,7 +3268,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/remote_file_delivery.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/remote_file_delivery.rs',
       contracts: [
         'TOOL_CONTEXT_REMOTE_FILE_DELIVERY_KEY',
         'remote_file_delivery_reminder',
@@ -3282,7 +3276,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/scheduled_job.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/scheduled_job.rs',
       contracts: [
         'ScheduledJobRuntimeState',
         'ScheduledJobRunStatus',
@@ -3305,7 +3299,9 @@ export function runManifestParserSelfTest({
         'pending_wakeup_prefers_retry_time_when_present',
         'disabled_and_config_clear_remove_pending_retry_without_touching_history',
         'enqueue_success_sets_active_turn_and_disables_one_shot_next_run',
-        'enqueue_failure_preserves_retry_and_missing_session_disable_semantics',
+        'enqueue_failure_consumes_trigger_and_preserves_missing_session_disable_semantics',
+        'failed_trigger_waits_for_the_next_schedule_instead_of_retrying',
+        'failed_one_shot_trigger_stops_until_an_explicit_manual_run',
         'restart_recovery_marks_active_turn_error',
         'serde_shape_preserves_legacy_cron_state_wire_contract',
       ],
@@ -3373,23 +3369,29 @@ export function runManifestParserSelfTest({
       contracts: [
         'clone_prompt_cache',
         'start_dialog_turn_with_existing_context',
-        'start_dialog_turn_with_existing_context_persists_turn_and_snapshot',
-        'clone_prompt_cache_copies_runtime_and_persisted_entries',
       ],
+    },
+    {
+      path: 'src/crates/assembly/core/src/agentic/session/session_manager/tests/prompt_cache.rs',
+      contracts: ['clone_prompt_cache_copies_runtime_and_persisted_entries'],
+    },
+    {
+      path: 'src/crates/assembly/core/src/agentic/session/session_manager/tests/turn_admission.rs',
+      contracts: ['start_dialog_turn_with_existing_context_persists_turn_and_snapshot'],
     },
     {
       path: 'src/crates/assembly/core/src/agentic/persistence/session_branch.rs',
       contracts: ['SessionBranchRequest', 'SessionBranchResult', 'build_branched_session_metadata'],
     },
     {
-      path: 'src/crates/services/services-core/src/session/mod.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/local/session/mod.rs',
       contracts: [
         'mod metadata_store',
         'SessionMetadataStore',
       ],
     },
     {
-      path: 'src/crates/services/services-core/src/session/metadata_store.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/local/session/metadata_store.rs',
       contracts: [
         'SessionMetadataStore',
         'SessionMetadataStoreError',
@@ -3507,8 +3509,8 @@ export function runManifestParserSelfTest({
       contracts: [
         'remote_workspace_route_root_isolated_from_same_local_path',
         'once_and_always_replies_control_execution_and_remembered_grants',
-        'should_retry_tool_attempt',
-        'retry_delay_ms',
+        'run_tool_attempts',
+        'execute_segments',
         'build_normal_tool_json_repair_notice',
         'build_write_tail_closure_notice',
         'normal_json_repair_notice_for_interactive_tools_does_not_claim_file_write',
@@ -3530,7 +3532,7 @@ export function runManifestParserSelfTest({
       contracts: ['write_once', 'file\\.flush\\(\\)\\.await'],
     },
     {
-      path: 'src/crates/execution/tool-execution/src/pipeline.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/pipeline.rs',
       contracts: [
         'ToolBatch',
         'partition_tool_batches',
@@ -3576,7 +3578,7 @@ export function runManifestParserSelfTest({
       contracts: ['send_request_with_id', '\\.flush\\(\\)\\s*\\.await'],
     },
     {
-      path: 'src/crates/execution/tool-contracts/src/framework.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/framework.rs',
       contracts: [
         'GET_TOOL_SPEC_TOOL_NAME',
         'ToolExposure',
@@ -3630,7 +3632,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/tool-contracts/src/file_guidance.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/file_guidance.rs',
       contracts: [
         'FILE_TOOL_GUIDANCE_PREFIX',
         'file_tool_guidance_message',
@@ -3638,7 +3640,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/tool-contracts/src/tool_result_storage.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/tool_result_storage.rs',
       contracts: [
         'ToolResultStoragePolicy',
         'PersistedToolOutput',
@@ -3652,7 +3654,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/tool-contracts/src/tool_execution_presentation.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/tool_execution_presentation.rs',
       contracts: [
         'TOOL_ERROR_ARGUMENTS_PREVIEW_BYTES',
         'USER_STEERING_INTERRUPTED_MESSAGE',
@@ -3691,14 +3693,12 @@ export function runManifestParserSelfTest({
         'DialogSubmitOutcome',
         'DialogSubmitQueueAction',
         'DialogSubmitQueueFacts',
-        'ActiveDialogTurnStore',
+        'DialogExecution',
         'AgentSessionReplyAction',
         'AgentSessionReplyPlan',
         'BackgroundInjectionKind',
-        'DialogReplySuppressionSet',
         'DialogSteeringAction',
         'DialogTurnQueue',
-        'SessionAbortFlags',
         'resolve_agent_session_reply_action',
         'resolve_background_delivery_injection',
         'resolve_dialog_submit_queue_action',
@@ -3730,8 +3730,8 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/assembly/core/src/agentic/core/message.rs',
-      contracts: ['openbitfun_runtime_ports', 'CompressionContract', 'CompressionContractItem'],
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/message.rs',
+      contracts: ['obf_agent_core::ports', 'CompressionContract', 'CompressionContractItem'],
     },
     {
       path: 'src/crates/assembly/core/src/service/workspace/manager.rs',
@@ -3840,13 +3840,12 @@ export function runManifestParserSelfTest({
         'pub mod encryption',
         'pub mod pairing',
         'pub mod qr_generator',
-        'pub mod relay_client',
+        'pub mod routing_lease',
+        'pub mod mesh_route',
         'pub use device::DeviceIdentity',
         'pub use encryption::{decrypt_from_base64, encrypt_to_base64, KeyPair}',
         'PairingState',
         'pub use qr_generator::QrGenerator',
-        'RelayClient',
-        'RelayEvent',
         'RemoteSessionStateTracker',
         'TrackerEvent',
         'RemoteSessionTrackerHost',
@@ -3922,8 +3921,6 @@ export function runManifestParserSelfTest({
     {
       path: 'src/crates/services/services-integrations/tests/remote_connect_contracts.rs',
       contracts: [
-        'relay_invitations_and_authentication_use_the_same_protocol_for_all_endpoints',
-        'remote_connect_lan_url_builder_lives_in_services_owner',
         'remote_connect_command_wire_shape_lives_in_owner_contract',
         'remote_connect_response_wire_shape_lives_in_owner_contract',
         'remote_connect_model_catalog_delta_preserves_poll_invalidation_policy',
@@ -4049,7 +4046,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/tool-contracts/src/framework.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/framework.rs',
       contracts: [
         'ToolContextFacts',
         'PortableToolContextProvider',
@@ -4083,7 +4080,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/tool-contracts/src/tool_snapshot.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/tool_snapshot.rs',
       contracts: [
         'MaterializedToolSnapshot',
         'ToolProviderIdentity',
@@ -4096,7 +4093,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/tool-contracts/src/mcp_tool_bridge.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/mcp_tool_bridge.rs',
       contracts: [
         'build_mcp_tool_bridge_name',
         'McpToolBridgeDefinition',
@@ -4111,7 +4108,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/tool-contracts/src/acp_tool_bridge.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/acp_tool_bridge.rs',
       contracts: [
         'build_acp_external_agent_tool_name',
         'AcpExternalAgentToolDefinition',
@@ -4205,7 +4202,7 @@ export function runManifestParserSelfTest({
         'ensure_current_workspace_runtime',
         'resolve_tool_path',
         'enforce_path_operation',
-        'workspace_path_resolution_rejects_absolute_paths_outside_remote_workspace',
+        'workspace_path_resolution_allows_absolute_paths_outside_remote_workspace',
         'runtime_uri_resolution_rejects_different_workspace_scope',
         'path_policy_allows_only_configured_local_roots',
         'tool_call_runtime_hook_returns_cancelled_before_impl_completes',
@@ -4232,6 +4229,12 @@ export function runManifestParserSelfTest({
         'loaded_deferred_tool_specs',
         'deferred_tool_names',
         'GetToolSpec',
+        'on_completion',
+      ],
+    },
+    {
+      path: 'src/crates/assembly/core/src/agentic/system.rs',
+      contracts: [
         'should_post_process_research_report',
         'openbitfun_services_integrations::deep_research::run_for_session_workspace',
       ],
@@ -4267,7 +4270,7 @@ export function runManifestParserSelfTest({
       contracts: ['builtin_agent_specs', 'runtime_agents::default_model_id_for_builtin_agent'],
     },
     {
-      path: 'src/crates/assembly/core/src/agentic/tools/implementations/task/input.rs',
+      path: 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/input.rs',
       contracts: [
         'fork_context',
         'SubagentContextMode::Fork',
@@ -4275,7 +4278,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/assembly/core/src/agentic/tools/implementations/task/execution.rs',
+      path: 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/execution.rs',
       contracts: [
         'child_delegation_policy',
         'start_background_subagent',
@@ -4283,11 +4286,11 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/assembly/core/src/agentic/tools/implementations/task/background.rs',
+      path: 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/background.rs',
       contracts: ['Background subagent started successfully'],
     },
     {
-      path: 'src/crates/assembly/core/src/agentic/tools/implementations/task/tests.rs',
+      path: 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/tests.rs',
       contracts: [
         'background_subagent_start_acknowledgement_exposes_agent_wait_task_id',
         '<background_task',
@@ -4330,17 +4333,17 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/subagent_task.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/subagent_task.rs',
       contracts: [
         'SubagentTaskCompletionResultInput',
         'subagent_task_completion_result',
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/deep_review/task_execution.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/deep_review/task_execution.rs',
       contracts: [
         'deep_review_task_completion_result',
-        'crate::subagent_task::subagent_task_completion_result',
+        'crate::engine::subagent_task::subagent_task_completion_result',
         'deep_review_cancelled_reviewer_result',
         'should_emit_deep_review_retry_guidance',
         'deep_review_retry_guidance',
@@ -4354,11 +4357,11 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/deep_review/report.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/deep_review/report.rs',
       contracts: ['fill_deep_review_runtime_tracker_signal'],
     },
     {
-      path: 'src/crates/execution/agent-runtime/src/deep_review/diagnostics.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/engine/deep_review/diagnostics.rs',
       contracts: ['deep_review_runtime_diagnostics_log_line'],
     },
     {
@@ -4376,7 +4379,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/assembly/core/src/agentic/tools/implementations/task/deep_review.rs',
+      path: 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/deep_review.rs',
       contracts: [
         'deep_review_task_adapter::should_emit_deep_review_retry_guidance',
         'deep_review_task_adapter::auto_retry_suppression_reason',
@@ -4385,7 +4388,7 @@ export function runManifestParserSelfTest({
       ],
     },
     {
-      path: 'src/crates/assembly/core/src/agentic/tools/implementations/task/execution.rs',
+      path: 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/execution.rs',
       contracts: [
         'deep_review_task_adapter::deep_review_retry_guidance',
         'openbitfun_agent_runtime::subagent_task::subagent_task_completion_result',
@@ -4431,27 +4434,19 @@ export function runManifestParserSelfTest({
     },
     {
       path: 'src/crates/assembly/core/src/service/search/service.rs',
-      contracts: ['owner::WorkspaceSearchService::new_with_hooks', 'CoreWorkspaceSearchRuntimeHooks', 'WorkspaceSearchRepoConfig', 'get_global_config_service', 'ensure_workspace_gitignore_ignores_openbitfun'],
+      contracts: ['owner::WorkspaceSearchService::new_with_hooks', 'CoreWorkspaceSearchRuntimeHooks', 'WorkspaceSearchRepoConfig', 'get_global_config_service', 'ensure_project_gitignore'],
     },
     {
       path: 'src/crates/assembly/core/src/service/search/remote.rs',
-      contracts: ['ServiceRemoteWorkspaceSearchService', 'impl RemoteWorkspaceSearchProvider for CoreRemoteWorkspaceSearchProvider', 'require_workspace(workspace_id)', 'open_workspace_stdio', 'RemoteWorkspaceSearchStdioProtocol'],
+      contracts: ['ServiceRemoteWorkspaceSearchService', 'require_workspace(workspace_id)'],
     },
     {
       path: 'src/crates/services/services-integrations/src/remote_ssh/workspace_search/mod.rs',
-      contracts: [
-        'not(feature = "remote-ssh-concrete")',
-        'pub mod disabled',
-        'build_remote_scope',
-        'shell_escape',
-        'should_retry_remote_scan_fallback_as_files_with_matches',
-        'remote_workspace_search_paths_preserve_current_contract',
-        'remote_scan_fallback_retry_policy_preserves_current_contract',
-      ],
+      contracts: ['not(feature = "remote-ssh-concrete")', 'pub mod disabled'],
     },
     {
       path: 'src/crates/services/services-integrations/src/remote_ssh/workspace_search/service.rs',
-      contracts: ['RemoteWorkspaceSearchProvider', 'RemoteWorkspaceSearchService', 'RemoteWorkspaceSearchStdioProtocol', 'REMOTE_STDIO_SESSIONS', 'ensure_remote_search_context', 'fallback_query', 'remote_search_rejects_non_linux_before_stdio_open'],
+      contracts: ['RemoteWorkspaceSearchService', 'WORKSPACE_SEARCH_STDIO_COMMAND', 'remote_search_falls_back_when_target_cli_lacks_the_protocol'],
     },
     {
       path: 'src/crates/assembly/core/src/service/search/mod.rs',
@@ -4511,7 +4506,7 @@ export function runManifestParserSelfTest({
       contracts: [
         'feature = "ai-adapter-runtime"',
         'pub mod ai',
-        'pub mod subscription_auth',
+
       ],
     },
     {
@@ -4574,53 +4569,6 @@ export function runManifestParserSelfTest({
     {
       path: 'src/crates/interfaces/acp/src/client/manager.rs',
       contracts: ['CLIENT_STARTUP_TIMEOUT_SECS', 'startup_timeout_error_message', 'formats_startup_timeout_error_message'],
-    },
-    {
-      path: 'src/web-ui/src/flow_chat/tool-cards/FileOperationToolCard.tsx',
-      contracts: [
-        'InlineDiffPreview',
-        "previewVariant === 'completed-diff'",
-        'originalContent=\\{oldStringContent\\}',
-        'modifiedContent=\\{newStringContent\\}',
-        'originalContent=""',
-        'modifiedContent=\\{contentPreview\\}',
-      ],
-    },
-    {
-      path: 'src/web-ui/src/main.tsx',
-      contracts: ['startupTrace', 'backgroundTaskScheduler', 'initializeAllTools', 'after_render_start'],
-    },
-    {
-      path: 'src/web-ui/src/shared/utils/startupTrace.ts',
-      contracts: [
-        'sanitizeTraceData',
-        'isRemoteTraceRequest',
-        'recordApiCall',
-        'flushSummary',
-        'markPhaseAfterAnimationFrames',
-      ],
-    },
-    {
-      path: 'src/web-ui/src/shared/utils/backgroundTaskScheduler.ts',
-      contracts: [
-        'BackgroundTaskScheduler',
-        'inFlightKey',
-        'AbortController',
-        'BackgroundTaskCancelledError',
-        'cancelIdle',
-      ],
-    },
-    {
-      path: 'src/web-ui/src/tools/initializeTools.ts',
-      contracts: ['initializeAllTools', 'initializeGit', 'does not import every tool'],
-    },
-    {
-      path: 'src/web-ui/src/tools/editor/services/MonacoStartupWarmup.ts',
-      contracts: ['scheduleMonacoStartupWarmup', 'backgroundTaskScheduler', 'startup:monaco-warmup'],
-    },
-    {
-      path: 'src/web-ui/src/flow_chat/services/flow-chat-manager/SessionModule.ts',
-      contracts: ['historical_session_hydrate_request', 'Load history in the background', "historyState: 'ready'"],
     },
     {
       path: 'src/crates/assembly/core/src/miniapp/storage.rs',
@@ -4831,8 +4779,11 @@ export function runManifestParserSelfTest({
         'SSHConnectionManager',
         'russh::client::connect_stream',
         'SftpSession',
-        'retains_password_connection_and_workspace_without_vault_entry',
       ],
+    },
+    {
+      path: 'src/crates/services/services-integrations/src/remote_ssh/manager/tests/saved_profiles.rs',
+      contracts: ['retains_password_connection_and_workspace_without_vault_entry'],
     },
     {
       path: 'src/crates/services/services-integrations/src/remote_ssh/remote_exec.rs',
@@ -4847,7 +4798,7 @@ export function runManifestParserSelfTest({
       contracts: ['RemoteTerminalManager', 'PtyCommand', 'channel.window_change'],
     },
     {
-      path: 'src/crates/services/services-core/src/workspace_identity.rs',
+      path: 'third_party/agent-sdk/src/crates/runtime/src/local/workspace_identity.rs',
       contracts: [
         'WorkspaceSessionIdentity',
         'workspace_session_identity',

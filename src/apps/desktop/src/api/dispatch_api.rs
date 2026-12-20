@@ -10,16 +10,13 @@ use async_trait::async_trait;
 use openbitfun_core::infrastructure::PathManager;
 use openbitfun_core::service::dispatch::{
     answer_device_dispatch, answer_dispatch, append_device_dispatch, append_dispatch,
-    cancel_device_dispatch, cancel_dispatch, cancel_dispatch_cli_install,
-    continue_device_dispatch_job, continue_dispatch_job, decode_device_dispatch_response,
-    encode_device_dispatch_command, get_device_dispatch_status, get_dispatch_status,
+    cancel_device_dispatch, cancel_dispatch, continue_device_dispatch_job, continue_dispatch_job,
+    get_device_dispatch_status, get_dispatch_status, invoke_device_dispatch,
     list_device_dispatch_jobs, list_dispatch_jobs, list_dispatch_targets,
-    poll_dispatch_cli_install, probe_device_dispatch_target, probe_dispatch_target,
-    query_device_dispatch_job, query_dispatch_job, start_dispatch_cli_install,
-    submit_device_dispatch, submit_dispatch, sync_device_dispatch_result,
+    probe_device_dispatch_target, probe_dispatch_target, query_device_dispatch_job,
+    query_dispatch_job, submit_device_dispatch, submit_dispatch, sync_device_dispatch_result,
     sync_dispatch_model_config, sync_dispatch_result, DeviceDispatchRpc, DispatchAnswerRequest,
-    DispatchAppendRequest, DispatchConnectionRequest, DispatchContinueRequest,
-    DispatchInstallPollRequest, DispatchInstallStartRequest, DispatchJobRequest,
+    DispatchAppendRequest, DispatchConnectionRequest, DispatchContinueRequest, DispatchJobRequest,
     DispatchListJobsRequest, DispatchListTargetsRequest, DispatchProbeTargetRequest,
     DispatchQueryJobRequest, DispatchSaveTranscriptRequest, DispatchStatusRequest,
     DispatchSubmitRequest, DispatchSyncResultRequest, DispatchTarget, DispatchTargetOption,
@@ -29,31 +26,48 @@ use openbitfun_core::service::dispatch::{
     execute_dispatch_control, DispatchAccountAccess, DispatchControlContext,
 };
 use openbitfun_core::service::remote_connect::account_runtime::AccountDevice;
-use openbitfun_core::service::remote_ssh::dispatch_ssh::{
-    self, DispatchInstallPoll, DispatchInstallStart, DispatchSshProbe,
-};
+use openbitfun_core::service::remote_ssh::dispatch_ssh::DispatchSshProbe;
 use openbitfun_product_domains::detached_dispatch_control::DetachedDispatchControlRequest;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use tauri::State;
 
 use super::app_state::AppState;
+use crate::host::State;
+use serde_json::Value;
 
 struct AccountDeviceDispatchRpc;
 
 #[async_trait]
 impl DeviceDispatchRpc for AccountDeviceDispatchRpc {
+    /// Targets run the verb over OBP on OpenBitFun Link; a device that is not
+    /// on Link gets an explicit `device_not_on_link` error.
     async fn invoke(&self, device_id: &str, command: &str, args: Value) -> anyhow::Result<Value> {
-        let command_json = encode_device_dispatch_command(command, args)?;
-        let raw = super::remote_connect_api::account_device_rpc(
-            device_id.to_string(),
-            command_json,
-            None,
+        invoke_device_dispatch(
+            openbitfun_services_integrations::remote_connect::mesh_route::mesh_route(),
+            device_id,
+            command,
+            args,
         )
         .await
-        .map_err(anyhow::Error::msg)?;
-        decode_device_dispatch_response(command, &raw)
     }
+}
+
+/// Account devices merged with live OpenBitFun Link mesh presence.
+///
+/// OpenBitFun 2.0 peers connect over Link rather than the retired 1.x relay, and
+/// account-directory HTTP presence can lag behind live Link peers. Merging live
+/// Link peer IDs keeps Detached Dispatch aligned with `feature.fleet:navigator`.
+async fn list_account_devices_with_mesh_presence(
+) -> Result<Vec<super::remote_connect_api::AccountDeviceInfo>, String> {
+    let mut devices = super::remote_connect_api::account_list_devices().await?;
+    let mesh_online =
+        openbitfun_services_integrations::remote_connect::mesh_route::mesh_online_device_ids()
+            .await;
+    for device in &mut devices {
+        if mesh_online.contains(&device.device_id) {
+            device.online = true;
+            device.presence = "mesh";
+        }
+    }
+    Ok(devices)
 }
 
 /// Desktop account session for the shared Agent dispatch-control executor.
@@ -62,7 +76,7 @@ struct DesktopDispatchAccountAccess;
 #[async_trait]
 impl DispatchAccountAccess for DesktopDispatchAccountAccess {
     async fn list_devices(&self) -> anyhow::Result<Vec<AccountDevice>> {
-        let devices = super::remote_connect_api::account_list_devices()
+        let devices = list_account_devices_with_mesh_presence()
             .await
             .map_err(anyhow::Error::msg)?;
         Ok(devices
@@ -114,7 +128,7 @@ pub(crate) async fn execute_agent_dispatch_control(
         .map_err(|error| format!("{error:#}"))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn dispatch_list_targets(
     state: State<'_, AppState>,
     request: DispatchListTargetsRequest,
@@ -123,14 +137,18 @@ pub async fn dispatch_list_targets(
         .get_ssh_manager_async()
         .await
         .map_err(|error| error.to_string())?;
+    let ssh_only = request.ssh_only;
     let mut targets = list_dispatch_targets(&manager, request)
         .await
         .map_err(|error| error.to_string())?;
+    if ssh_only {
+        return Ok(targets);
+    }
     let current_device_id = super::remote_connect_api::remote_connect_get_device_info()
         .await
         .ok()
         .map(|device| device.device_id);
-    if let Ok(devices) = super::remote_connect_api::account_list_devices().await {
+    if let Ok(devices) = list_account_devices_with_mesh_presence().await {
         targets.extend(devices.into_iter().filter_map(|device| {
             if current_device_id.as_deref() == Some(device.device_id.as_str()) {
                 return None;
@@ -148,7 +166,7 @@ pub async fn dispatch_list_targets(
     Ok(targets)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn dispatch_probe_target(
     state: State<'_, AppState>,
     request: DispatchProbeTargetRequest,
@@ -167,126 +185,7 @@ pub async fn dispatch_probe_target(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-pub async fn dispatch_install_cli_start(
-    state: State<'_, AppState>,
-    request: DispatchInstallStartRequest,
-) -> Result<DispatchInstallStart, String> {
-    let manager = state
-        .get_ssh_manager_async()
-        .await
-        .map_err(|error| error.to_string())?;
-    start_dispatch_cli_install(&manager, request)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-pub async fn dispatch_install_cli_poll(
-    state: State<'_, AppState>,
-    request: DispatchInstallPollRequest,
-) -> Result<DispatchInstallPoll, String> {
-    let manager = state
-        .get_ssh_manager_async()
-        .await
-        .map_err(|error| error.to_string())?;
-    poll_dispatch_cli_install(&manager, request)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-pub async fn dispatch_install_cli_cancel(
-    state: State<'_, AppState>,
-    request: DispatchConnectionRequest,
-) -> Result<(), String> {
-    let manager = state
-        .get_ssh_manager_async()
-        .await
-        .map_err(|error| error.to_string())?;
-    cancel_dispatch_cli_install(&manager, request)
-        .await
-        .map_err(|error| error.to_string())
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DispatchAccountBootstrapStatus {
-    Synced,
-    SkippedNotLoggedIn,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DispatchProvisionTargetResult {
-    pub account_status: DispatchAccountBootstrapStatus,
-    pub daemon_installed: bool,
-}
-
-/// Finish a freshly installed SSH target without exposing account secrets to
-/// the renderer: mint a distinct relay device, stage its bootstrap over SFTP,
-/// install the user service, and prove that it connected before returning.
-#[tauri::command]
-pub async fn dispatch_provision_target(
-    state: State<'_, AppState>,
-    request: DispatchConnectionRequest,
-) -> Result<DispatchProvisionTargetResult, String> {
-    let connection_id = request.connection_id.trim();
-    if connection_id.is_empty() {
-        return Err("SSH connection id is required".to_string());
-    }
-    let manager = state
-        .get_ssh_manager_async()
-        .await
-        .map_err(|error| error.to_string())?;
-    let identity = dispatch_ssh::account_daemon_identity(&manager, connection_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let Some(provisioning) =
-        super::remote_connect_api::provision_dispatch_account_device(&identity).await?
-    else {
-        return Ok(DispatchProvisionTargetResult {
-            account_status: DispatchAccountBootstrapStatus::SkippedNotLoggedIn,
-            daemon_installed: false,
-        });
-    };
-
-    let provision_result =
-        dispatch_ssh::provision_account_daemon(&manager, connection_id, &provisioning.request)
-            .await;
-    if let Err(error) = provision_result {
-        let _ = dispatch_ssh::deprovision_account_daemon(
-            &manager,
-            connection_id,
-            provisioning.device_id(),
-            provisioning.user_id(),
-        )
-        .await;
-        let _ = super::remote_connect_api::remove_dispatch_account_device(&provisioning).await;
-        return Err(format!("provision persistent OpenBitFun daemon: {error}"));
-    }
-
-    if let Err(error) =
-        super::remote_connect_api::wait_for_dispatch_account_device_online(&provisioning).await
-    {
-        let _ = dispatch_ssh::deprovision_account_daemon(
-            &manager,
-            connection_id,
-            provisioning.device_id(),
-            provisioning.user_id(),
-        )
-        .await;
-        let _ = super::remote_connect_api::remove_dispatch_account_device(&provisioning).await;
-        return Err(error);
-    }
-
-    Ok(DispatchProvisionTargetResult {
-        account_status: DispatchAccountBootstrapStatus::Synced,
-        daemon_installed: true,
-    })
-}
-
-#[tauri::command]
+// @backend-command
 pub async fn dispatch_sync_model_config(
     state: State<'_, AppState>,
     request: DispatchConnectionRequest,
@@ -300,14 +199,14 @@ pub async fn dispatch_sync_model_config(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn dispatch_submit(
     state: State<'_, AppState>,
     path_manager: State<'_, Arc<PathManager>>,
     request: DispatchSubmitRequest,
 ) -> Result<Value, String> {
     if let DispatchTargetRequest::Device { device_id, .. } = &request.target {
-        let display_name = super::remote_connect_api::account_list_devices()
+        let display_name = list_account_devices_with_mesh_presence()
             .await
             .map_err(|error| format!("list account devices before dispatch: {error}"))?
             .into_iter()
@@ -333,7 +232,7 @@ pub async fn dispatch_submit(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn dispatch_status(
     state: State<'_, AppState>,
     path_manager: State<'_, Arc<PathManager>>,
@@ -367,7 +266,7 @@ pub async fn dispatch_status(
 /// controller fast-forwards its baseline onto the result. There is no separate
 /// apply step because there is nothing to reconcile — both sides branched from
 /// the same commit.
-#[tauri::command]
+// @backend-command
 pub async fn dispatch_sync_result(
     state: State<'_, AppState>,
     path_manager: State<'_, Arc<PathManager>>,
@@ -400,7 +299,7 @@ pub async fn dispatch_sync_result(
 /// A dispatch session is a conversation, not a single exchange: this reuses the
 /// target's session, worktree, and event log, so the projection keeps growing
 /// as one transcript.
-#[tauri::command]
+// @backend-command
 pub async fn dispatch_continue(
     state: State<'_, AppState>,
     path_manager: State<'_, Arc<PathManager>>,
@@ -428,7 +327,7 @@ pub async fn dispatch_continue(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn dispatch_query(
     state: State<'_, AppState>,
     path_manager: State<'_, Arc<PathManager>>,
@@ -456,7 +355,7 @@ pub async fn dispatch_query(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn dispatch_cancel(
     state: State<'_, AppState>,
     path_manager: State<'_, Arc<PathManager>>,
@@ -484,14 +383,14 @@ pub async fn dispatch_cancel(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn dispatch_list_jobs(
     state: State<'_, AppState>,
     path_manager: State<'_, Arc<PathManager>>,
     request: DispatchListJobsRequest,
 ) -> Result<Value, String> {
     if let Some(DispatchTargetRequest::Device { device_id, .. }) = &request.target {
-        let display_name = super::remote_connect_api::account_list_devices()
+        let display_name = list_account_devices_with_mesh_presence()
             .await
             .map_err(|error| format!("list account devices before observing dispatch: {error}"))?
             .into_iter()
@@ -517,7 +416,7 @@ pub async fn dispatch_list_jobs(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn dispatch_answer(
     state: State<'_, AppState>,
     path_manager: State<'_, Arc<PathManager>>,
@@ -545,7 +444,7 @@ pub async fn dispatch_answer(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn dispatch_append(
     state: State<'_, AppState>,
     path_manager: State<'_, Arc<PathManager>>,
@@ -578,7 +477,7 @@ pub async fn dispatch_append(
 /// Purely local: it touches neither the target nor any local session runtime.
 /// A missing or unreadable cache returns `null` and the observer replays the
 /// job from the beginning.
-#[tauri::command]
+// @backend-command
 pub async fn dispatch_load_transcript(
     path_manager: State<'_, Arc<PathManager>>,
     request: DispatchTranscriptRequest,
@@ -596,7 +495,7 @@ pub async fn dispatch_load_transcript(
 ///
 /// Returns `false` when the transcript exceeds the cache ceiling, in which case
 /// the previous entry is kept and the renderer keeps polling as before.
-#[tauri::command]
+// @backend-command
 pub async fn dispatch_save_transcript(
     path_manager: State<'_, Arc<PathManager>>,
     request: DispatchSaveTranscriptRequest,
@@ -613,45 +512,4 @@ pub async fn dispatch_save_transcript(
         .write_transcript(&request.job_id, &transcript)
         .await
         .map_err(|error| error.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        decode_device_dispatch_response, DispatchAccountBootstrapStatus,
-        DispatchProvisionTargetResult,
-    };
-
-    fn decode_device_dispatch_rpc(raw: &str) -> anyhow::Result<serde_json::Value> {
-        decode_device_dispatch_response("dispatch_target_submit", raw)
-    }
-
-    #[test]
-    fn device_dispatch_requires_a_correlated_host_invoke_acknowledgement() {
-        let value = decode_device_dispatch_rpc(
-            r#"{"resp":"host_invoke_result","ok":true,"value":{"accepted":true,"jobId":"job-1","sessionId":"session-1"}}"#,
-        )
-        .expect("true acknowledgement");
-        assert_eq!(value["jobId"], "job-1");
-        assert_eq!(value["sessionId"], "session-1");
-
-        let rejected = decode_device_dispatch_rpc(
-            r#"{"resp":"host_invoke_result","ok":false,"error":"target rejected"}"#,
-        )
-        .expect_err("negative acknowledgement");
-        assert!(rejected.to_string().contains("target rejected"));
-        assert!(decode_device_dispatch_rpc(r#"{"sent":true}"#).is_err());
-    }
-
-    #[test]
-    fn target_provisioning_response_is_redacted_and_stable() {
-        let value = serde_json::to_value(DispatchProvisionTargetResult {
-            account_status: DispatchAccountBootstrapStatus::Synced,
-            daemon_installed: true,
-        })
-        .unwrap();
-        assert_eq!(value["accountStatus"], "synced");
-        assert_eq!(value["daemonInstalled"], true);
-        assert_eq!(value.as_object().unwrap().len(), 2);
-    }
 }

@@ -4,7 +4,7 @@ pub enum BotCommand {
     /// Show welcome (unpaired) or main menu (paired).  Triggered by
     /// `/start`, `/menu`, `/m`, `菜单`, or `0` at the top level.
     Menu,
-    /// Show settings sub-menu.
+    /// Legacy settings commands and buttons return to the main menu.
     Settings,
     /// Show help text.
     Help,
@@ -18,7 +18,6 @@ pub enum BotCommand {
     NewSession,
     /// Specific session creators (kept as hidden aliases).
     NewCodeSession,
-    NewCoworkSession,
     NewClawSession,
     /// Resume an existing session (workspace or assistant by mode).
     ResumeSession,
@@ -63,25 +62,14 @@ fn strip_numeric_reply_suffix(s: &str) -> &str {
 pub fn parse_command(text: &str) -> BotCommand {
     let normalized = normalize_im_command_text(text);
     let trimmed = normalized.trim();
-    if let Some(rest) = trimmed.strip_prefix("/cancel_task") {
-        let arg = rest.trim();
-        return if arg.is_empty() {
-            BotCommand::CancelTask(None)
-        } else {
-            BotCommand::CancelTask(Some(arg.to_string()))
-        };
-    }
-    if let Some(rest) = trimmed.strip_prefix("/cancel") {
-        let arg = rest.trim();
-        return if arg.is_empty() {
-            BotCommand::CancelTask(None)
-        } else {
-            BotCommand::CancelTask(Some(arg.to_string()))
-        };
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    if matches!(parts.next(), Some("/stop" | "/cancel" | "/cancel_task")) {
+        let turn_id = parts.next().map(|id| id.trim_start().to_owned());
+        return BotCommand::CancelTask(turn_id);
     }
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
-        // Top-level navigation / settings.
+        // Top-level navigation.
         "/start" | "/menu" | "/m" | "菜单" => return BotCommand::Menu,
         "/settings" | "/s" | "设置" => return BotCommand::Settings,
         "/help" | "/?" | "/h" | "帮助" | "？" => return BotCommand::Help,
@@ -94,9 +82,10 @@ pub fn parse_command(text: &str) -> BotCommand {
             return BotCommand::SwitchMode(BotDisplayMode::Assistant);
         }
 
-        // Verbose toggles.
-        "/verbose" | "详细" => return BotCommand::SetVerbose(true),
-        "/concise" | "简洁" => return BotCommand::SetVerbose(false),
+        // Legacy verbose slash commands (kept only to return the automatic
+        // streaming notice; plain Chinese words are no longer hijacked).
+        "/verbose" => return BotCommand::SetVerbose(true),
+        "/concise" => return BotCommand::SetVerbose(false),
 
         // Generic switch (picks workspace or assistant by mode).
         "/switch" | "切换" => return BotCommand::SwitchContext,
@@ -106,10 +95,10 @@ pub fn parse_command(text: &str) -> BotCommand {
 
         // Generic "new" picks the right session type by mode.
         "/new" | "/n" | "新建" | "新建会话" | "新会话" => return BotCommand::NewSession,
-        // Hidden aliases / power users.
-        "/new_code_session" | "新建编码会话" => return BotCommand::NewCodeSession,
-        "/new_cowork_session" | "新建协作会话" => {
-            return BotCommand::NewCoworkSession;
+        // Hidden aliases / power users. Legacy cowork command falls back to code (Standard) session.
+        "/new_code_session" | "新建编码会话" | "/new_cowork_session" | "新建协作会话" =>
+        {
+            return BotCommand::NewCodeSession;
         }
         "/new_claw_session" | "新建助理会话" => return BotCommand::NewClawSession,
 
@@ -119,12 +108,17 @@ pub fn parse_command(text: &str) -> BotCommand {
         }
 
         // Switch model for the current session.
-        "/model" | "/switch_model" | "切换模型" => return BotCommand::SwitchModel,
+        "/model" | "/switch_model" | "切换模型" | "模型列表" => {
+            return BotCommand::SwitchModel
+        }
         _ => {}
     }
 
-    // Multi-device commands (require account login on paired desktop).
-    if lower == "/devices" || lower == "/list_devices" || lower == "设备列表" {
+    // Multi-device commands (via Fleet Link or account directory).
+    if matches!(
+        lower.as_str(),
+        "/devices" | "/list_devices" | "设备列表" | "切换设备"
+    ) {
         return BotCommand::ListDevices;
     }
 
@@ -157,10 +151,11 @@ mod tests {
             parse_command("/resume"),
             BotCommand::ResumeSession
         ));
+        assert!(matches!(parse_command("/devices"), BotCommand::ListDevices));
     }
 
     #[test]
-    fn parses_mode_verbose_and_cancel_commands() {
+    fn parses_mode_and_verbose_commands() {
         assert!(matches!(
             parse_command("/pro"),
             BotCommand::SwitchMode(BotDisplayMode::Pro)
@@ -177,14 +172,21 @@ mod tests {
             parse_command("/concise"),
             BotCommand::SetVerbose(false)
         ));
-        assert!(matches!(
-            parse_command("/cancel"),
-            BotCommand::CancelTask(None)
-        ));
-        assert!(matches!(
-            parse_command("/cancel_task turn-1"),
-            BotCommand::CancelTask(Some(id)) if id == "turn-1"
-        ));
+    }
+
+    #[test]
+    fn parses_stop_command_and_legacy_aliases() {
+        for command in ["/stop", "/cancel", "/cancel_task"] {
+            assert_eq!(parse_command(command), BotCommand::CancelTask(None));
+            assert_eq!(
+                parse_command(&format!("{command}  turn-1")),
+                BotCommand::CancelTask(Some("turn-1".into()))
+            );
+        }
+        assert_eq!(
+            parse_command("/stopwatch"),
+            BotCommand::ChatMessage("/stopwatch".into())
+        );
     }
 
     #[test]

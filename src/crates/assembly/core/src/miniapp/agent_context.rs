@@ -314,6 +314,22 @@ pub fn agent_context_file(scope: &str, file_name: &str) -> Option<Arc<str>> {
         .cloned()
 }
 
+pub fn owned_agent_context_file(
+    scope: &str,
+    app: &str,
+    session: &str,
+    turn: &str,
+    name: &str,
+) -> Option<Arc<str>> {
+    let registry = registry().read().ok()?;
+    let entry = registry.by_scope.get(scope)?;
+    if entry.app_id != app || entry.session_id.as_deref() != Some(session) || entry.turn_id != turn
+    {
+        return None;
+    }
+    entry.files.get(name).cloned()
+}
+
 pub fn agent_context_files(scope: &str) -> Option<Arc<BTreeMap<String, Arc<str>>>> {
     registry()
         .read()

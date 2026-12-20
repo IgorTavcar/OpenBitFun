@@ -250,11 +250,11 @@ mod macos {
     use objc2::msg_send;
     use objc2::rc::Retained;
     use objc2::AnyThread;
-    use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSString};
+    use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSRange, NSString};
     use objc2_vision::{
         VNImageOption, VNImageRectForNormalizedRect, VNImageRequestHandler, VNRecognizeTextRequest,
-        VNRecognizeTextRequestRevision3, VNRecognizedTextObservation, VNRequest,
-        VNRequestTextRecognitionLevel,
+        VNRecognizeTextRequestRevision3, VNRecognizedText, VNRecognizedTextObservation,
+        VNRectangleObservation, VNRequest, VNRequestTextRecognitionLevel,
     };
     use openbitfun_agent_tools::computer_use_host::error::{OpenBitFunError, OpenBitFunResult};
     use openbitfun_agent_tools::computer_use_host::ComputerScreenshot;
@@ -345,11 +345,13 @@ mod macos {
         request.setUsesLanguageCorrection(true);
         request.setAutomaticallyDetectsLanguage(true);
 
-        // Prefer Simplified Chinese, Traditional Chinese, then English (WeChat / mixed UIs).
+        // Prefer Simplified Chinese, Traditional Chinese, English, Japanese, and Korean.
         let zh_hans = NSString::from_str("zh-Hans");
         let zh_hant = NSString::from_str("zh-Hant");
         let en_us = NSString::from_str("en-US");
-        let langs = NSArray::from_retained_slice(&[zh_hans, zh_hant, en_us]);
+        let ja_jp = NSString::from_str("ja-JP");
+        let ko_kr = NSString::from_str("ko-KR");
+        let langs = NSArray::from_retained_slice(&[zh_hans, zh_hant, en_us, ja_jp, ko_kr]);
         request.setRecognitionLanguages(&langs);
 
         request.setMinimumTextHeight(0.005);
@@ -397,8 +399,10 @@ mod macos {
         let n = candidates.len();
         let q_norm = normalize_for_match(text_query);
 
+        let mut chosen_candidate: Option<&VNRecognizedText> = None;
         let mut chosen_text: Option<String> = None;
         let mut chosen_confidence: f32 = 0.0;
+        let mut exact_sub = false;
 
         for i in 0..n {
             let candidate = unsafe { candidates.objectAtIndex_unchecked(i) };
@@ -408,14 +412,16 @@ mod macos {
             }
             let conf = candidate.confidence();
             if chosen_text.is_none() || conf > chosen_confidence {
+                chosen_candidate = Some(candidate);
                 chosen_text = Some(text);
                 chosen_confidence = conf;
+                exact_sub = true;
             }
         }
 
         // Fuzzy fallback: Vision may insert spaces in CJK, mis-read one character, or split labels.
         if chosen_text.is_none() {
-            let mut best: Option<(String, f32, usize)> = None;
+            let mut best: Option<(&VNRecognizedText, String, f32, usize)> = None;
             for i in 0..n {
                 let candidate = unsafe { candidates.objectAtIndex_unchecked(i) };
                 let text = candidate.string().to_string();
@@ -427,20 +433,41 @@ mod macos {
                 let conf = candidate.confidence();
                 let take = match &best {
                     None => true,
-                    Some((_, bf, bd)) => dist < *bd || (dist == *bd && conf > *bf),
+                    Some((_, _, bf, bd)) => dist < *bd || (dist == *bd && conf > *bf),
                 };
                 if take {
-                    best = Some((text, conf, dist));
+                    best = Some((candidate, text, conf, dist));
                 }
             }
-            if let Some((t, c, _)) = best {
+            if let Some((cand, t, c, _)) = best {
+                chosen_candidate = Some(cand);
                 chosen_text = Some(t);
                 chosen_confidence = c;
             }
         }
 
         let text = chosen_text?;
-        project_observation(shot, obs, text, chosen_confidence)
+        // When matching a phrase inside a longer recognized line, ask Vision
+        // for the exact substring box (`boundingBoxForRange:error:`) so clicks
+        // land on the target phrase rather than the center of the whole line.
+        let sub_rect = if exact_sub {
+            chosen_candidate.and_then(|cand| {
+                let (loc, len) =
+                    super::super::ocr_context::find_utf16_substring_range(&text, text_query)?;
+                let range = NSRange::new(loc, len);
+                let rect_obs: Result<Retained<VNRectangleObservation>, Retained<NSError>> =
+                    unsafe { msg_send![cand, boundingBoxForRange: range, error: _] };
+                rect_obs.ok().map(|r| unsafe { r.boundingBox() })
+            })
+        } else {
+            None
+        };
+        project_normalized_rect(
+            shot,
+            sub_rect.unwrap_or_else(|| unsafe { obs.boundingBox() }),
+            text,
+            chosen_confidence,
+        )
     }
 
     fn project_observation(
@@ -449,8 +476,16 @@ mod macos {
         text: String,
         confidence: f32,
     ) -> Option<OcrTextMatch> {
+        project_normalized_rect(shot, unsafe { obs.boundingBox() }, text, confidence)
+    }
+
+    fn project_normalized_rect(
+        shot: &ComputerScreenshot,
+        bounding: objc2_foundation::NSRect,
+        text: String,
+        confidence: f32,
+    ) -> Option<OcrTextMatch> {
         // Vision bounding box is normalized to the **full** image (JPEG), not the content rect.
-        let bounding = unsafe { obs.boundingBox() };
         let image_rect = unsafe {
             VNImageRectForNormalizedRect(
                 bounding,
@@ -474,15 +509,13 @@ mod macos {
 // ---------------------------------------------------------------------------
 #[cfg(target_os = "windows")]
 mod windows_backend {
-    use super::{
-        filter_and_rank, fuzzy_text_matches_query, image_box_to_global_match,
-        image_content_rect_or_full, normalize_for_match, OcrTextMatch,
-    };
+    use super::super::ocr_context::{find_line_and_span_matches, OcrWordBox};
+    use super::{image_box_to_global_match, image_content_rect_or_full, OcrTextMatch};
     use openbitfun_agent_tools::computer_use_host::error::{OpenBitFunError, OpenBitFunResult};
     use openbitfun_agent_tools::computer_use_host::ComputerScreenshot;
     use windows::core::HSTRING;
     use windows::Graphics::Imaging::BitmapDecoder;
-    use windows::Media::Ocr::{OcrEngine, OcrWord};
+    use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
     use windows::Win32::System::Com::{
         CoDecrementMTAUsage, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize,
@@ -569,21 +602,28 @@ mod windows_backend {
             let line_count = w(lines.Size())?;
 
             let mut raw_matches = Vec::new();
+            let mut word_lines: Vec<Vec<OcrWordBox>> = Vec::with_capacity(line_count as usize);
             for line in &lines {
                 let words = w(line.Words())?;
-                if let Some(text_query) = query {
+                if query.is_some() {
+                    let mut row = Vec::new();
                     for word in &words {
-                        if let Some(hit) = ocr_word_to_match(
-                            shot,
-                            text_query,
-                            &word,
-                            content_left,
-                            content_top,
-                            content_width,
-                            content_height,
-                        ) {
-                            raw_matches.push(hit);
+                        if let (Ok(t), Ok(rect)) = (word.Text(), word.BoundingRect()) {
+                            let text = t.to_string();
+                            if !text.trim().is_empty() && rect.Width > 0.0 && rect.Height > 0.0 {
+                                row.push(OcrWordBox {
+                                    text,
+                                    left: f64::from(rect.X),
+                                    top: f64::from(rect.Y),
+                                    width: f64::from(rect.Width),
+                                    height: f64::from(rect.Height),
+                                    confidence: 0.8,
+                                });
+                            }
                         }
+                    }
+                    if !row.is_empty() {
+                        word_lines.push(row);
                     }
                 } else {
                     let text = w(line.Text())?.to_string();
@@ -629,7 +669,7 @@ mod windows_backend {
                 return Ok(raw_matches);
             };
 
-            let ranked = filter_and_rank(text_query, raw_matches);
+            let ranked = find_line_and_span_matches(shot, &word_lines, text_query);
             if ranked.is_empty() {
                 return Err(OpenBitFunError::tool(format!(
                     "No OCR text matched {:?} on screen (Windows OCR found {} text regions total).",
@@ -649,34 +689,6 @@ mod windows_backend {
 
         result
     }
-
-    fn ocr_word_to_match(
-        shot: &ComputerScreenshot,
-        text_query: &str,
-        word: &OcrWord,
-        _content_left: u32,
-        _content_top: u32,
-        _content_width: u32,
-        _content_height: u32,
-    ) -> Option<OcrTextMatch> {
-        let text = word.Text().ok()?.to_string();
-
-        // Pre-filter (same normalization + fuzzy as macOS / Linux)
-        let nq = normalize_for_match(text_query);
-        let nt = normalize_for_match(&text);
-        if !nt.contains(&nq) && !fuzzy_text_matches_query(&text, text_query) {
-            return None;
-        }
-
-        // Windows OCR returns bounding rect in pixels, top-left origin, within the image
-        let rect = word.BoundingRect().ok()?;
-        let local_left = f64::from(rect.X);
-        let local_top = f64::from(rect.Y);
-        let width = f64::from(rect.Width);
-        let height = f64::from(rect.Height);
-
-        image_box_to_global_match(shot, text, 0.8, local_left, local_top, width, height)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -684,10 +696,8 @@ mod windows_backend {
 // ---------------------------------------------------------------------------
 #[cfg(target_os = "linux")]
 mod linux_backend {
-    use super::{
-        filter_and_rank, fuzzy_text_matches_query, image_box_to_global_match,
-        image_content_rect_or_full, normalize_for_match, tesseract_lines_from_tsv, OcrTextMatch,
-    };
+    use super::super::ocr_context::{find_line_and_span_matches, tesseract_word_lines_from_tsv};
+    use super::{image_content_rect_or_full, tesseract_lines_from_tsv, OcrTextMatch};
     use openbitfun_agent_tools::computer_use_host::error::{OpenBitFunError, OpenBitFunResult};
     use openbitfun_agent_tools::computer_use_host::ComputerScreenshot;
 
@@ -706,7 +716,7 @@ mod linux_backend {
         shot: &ComputerScreenshot,
         query: Option<&str>,
     ) -> OpenBitFunResult<Vec<OcrTextMatch>> {
-        let (content_left, content_top, content_width, content_height) =
+        let (_content_left, _content_top, content_width, content_height) =
             image_content_rect_or_full(shot);
         if content_width == 0 || content_height == 0 {
             return Err(OpenBitFunError::tool(
@@ -714,33 +724,16 @@ mod linux_backend {
             ));
         }
 
-        let recognition = super::super::linux_native::recognize(&shot.bytes, query.is_some())
+        // Single-pass TSV recognition feeds both full-line reading and tight
+        // multi-word phrase matching without re-recognizing every word box.
+        let recognition = super::super::linux_native::recognize(&shot.bytes, false)
             .map_err(OpenBitFunError::tool)?;
         let Some(text_query) = query else {
             return Ok(tesseract_lines_from_tsv(shot, &recognition.tsv));
         };
-        let word_region_count = recognition.region_count;
-        let mut raw_matches = Vec::new();
-        for word in recognition.words {
-            if let Some(hit) = tesseract_word_to_match(
-                shot,
-                text_query,
-                &word.text,
-                word.confidence,
-                word.x,
-                word.y,
-                word.x + word.width,
-                word.y + word.height,
-                content_left,
-                content_top,
-                content_width,
-                content_height,
-            ) {
-                raw_matches.push(hit);
-            }
-        }
-
-        let ranked = filter_and_rank(text_query, raw_matches);
+        let word_lines = tesseract_word_lines_from_tsv(&recognition.tsv);
+        let word_region_count: usize = word_lines.iter().map(Vec::len).sum();
+        let ranked = find_line_and_span_matches(shot, &word_lines, text_query);
         if ranked.is_empty() {
             return Err(OpenBitFunError::tool(format!(
                 "No OCR text matched {:?} on screen (Tesseract found {} word regions total).",
@@ -748,46 +741,5 @@ mod linux_backend {
             )));
         }
         Ok(ranked)
-    }
-
-    fn tesseract_word_to_match(
-        shot: &ComputerScreenshot,
-        text_query: &str,
-        text: &str,
-        confidence: f32,
-        x1: i32,
-        y1: i32,
-        x2: i32,
-        y2: i32,
-        _content_left: u32,
-        _content_top: u32,
-        _content_width: u32,
-        _content_height: u32,
-    ) -> Option<OcrTextMatch> {
-        let nq = normalize_for_match(text_query);
-        let nt = normalize_for_match(text);
-        if !nt.contains(&nq) && !fuzzy_text_matches_query(text, text_query) {
-            return None;
-        }
-
-        // Tesseract returns bounding box in pixels, top-left origin, within the image
-        let local_left = x1 as f64;
-        let local_top = y1 as f64;
-        let width = (x2 - x1) as f64;
-        let height = (y2 - y1) as f64;
-
-        if width <= 0.0 || height <= 0.0 {
-            return None;
-        }
-
-        image_box_to_global_match(
-            shot,
-            text.to_string(),
-            confidence,
-            local_left,
-            local_top,
-            width,
-            height,
-        )
     }
 }

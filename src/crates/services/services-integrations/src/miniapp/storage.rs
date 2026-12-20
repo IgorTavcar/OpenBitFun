@@ -1,5 +1,6 @@
 //! MiniApp storage - persist and load MiniApp data under user data dir.
 
+use openbitfun_product_domains::miniapp::builtin::RETIRED_MIND_MAP_ID;
 use openbitfun_product_domains::miniapp::customization::MiniAppCustomizationMetadata;
 use openbitfun_product_domains::miniapp::ports::{
     MiniAppPortError, MiniAppPortErrorKind, MiniAppPortFuture, MiniAppStoragePort,
@@ -449,7 +450,7 @@ impl MiniAppStorage {
             let path = entry.path();
             if path.is_dir() {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if !name.starts_with('.') {
+                    if !name.starts_with('.') && name != RETIRED_MIND_MAP_ID {
                         ids.push(name.to_string());
                     }
                 }
@@ -460,16 +461,7 @@ impl MiniAppStorage {
 
     /// Load full MiniApp by id (meta + source + compiled_html).
     pub async fn load(&self, app_id: &str) -> MiniAppStorageResult<MiniApp> {
-        let meta_path = self.meta_path(app_id);
-        let meta_content = tokio::fs::read_to_string(&meta_path).await.map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                MiniAppStorageError::not_found(format!("MiniApp not found: {}", app_id))
-            } else {
-                MiniAppStorageError::io(format!("Failed to read meta: {}", e))
-            }
-        })?;
-        let meta: MiniAppMeta = serde_json::from_str(&meta_content)
-            .map_err(|e| MiniAppStorageError::parse(format!("Invalid meta.json: {}", e)))?;
+        let meta = self.load_meta(app_id).await?;
 
         let source = self.load_source(app_id).await?;
         let compiled_html = self.load_compiled_html(app_id).await?;
@@ -497,6 +489,11 @@ impl MiniAppStorage {
 
     /// Load only metadata (for list views).
     pub async fn load_meta(&self, app_id: &str) -> MiniAppStorageResult<MiniAppMeta> {
+        if app_id == RETIRED_MIND_MAP_ID {
+            return Err(MiniAppStorageError::not_found(format!(
+                "MiniApp not found: {app_id}"
+            )));
+        }
         let meta_path = self.meta_path(app_id);
         let content = tokio::fs::read_to_string(&meta_path).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -1440,6 +1437,41 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[tokio::test]
+    async fn retired_board_is_unavailable_but_preserves_its_stored_canvas() {
+        let root = TestTempDir::new("openbitfun-retired-board");
+        let storage = MiniAppStorage::new(root.path().join("miniapps"));
+        storage
+            .save(&sample_app(RETIRED_MIND_MAP_ID))
+            .await
+            .unwrap();
+        storage.save(&sample_app("custom-board")).await.unwrap();
+        let canvas = serde_json::json!({"drawing": ["my note"]});
+        storage
+            .save_app_storage(RETIRED_MIND_MAP_ID, "drawing", canvas["drawing"].clone())
+            .await
+            .unwrap();
+
+        assert_eq!(storage.list_app_ids().await.unwrap(), ["custom-board"]);
+        assert!(matches!(
+            storage
+                .load_meta(RETIRED_MIND_MAP_ID)
+                .await
+                .unwrap_err()
+                .kind,
+            MiniAppStorageErrorKind::NotFound
+        ));
+        assert!(matches!(
+            storage.load(RETIRED_MIND_MAP_ID).await.unwrap_err().kind,
+            MiniAppStorageErrorKind::NotFound
+        ));
+        assert_eq!(
+            storage.load_app_storage(RETIRED_MIND_MAP_ID).await.unwrap(),
+            canvas
+        );
+        assert!(storage.load("custom-board").await.is_ok());
     }
 
     #[tokio::test]

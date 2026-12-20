@@ -6,6 +6,7 @@
 mod external_history;
 #[cfg(feature = "external-sources")]
 pub(crate) use external_history::external_history_catalog;
+mod inline_figures;
 mod session_catalog;
 mod turn_window_index;
 mod usage_context;
@@ -17,6 +18,10 @@ use crate::agentic::core::{
     PersistedSessionStateFile as StoredSessionStateFile, Session, SessionConfig, SessionState,
     SessionSummary,
 };
+use crate::agentic::deep_review::outcome::{
+    persisted_review_target, rebuild_review_outcome, refresh_review_outcome_for_saved_turn,
+};
+use crate::agentic::deep_review::revision::{lock_review_record, PullRequestReviewRevision};
 use crate::agentic::memories::db::{MemoryDatabase, MEMORY_PHASE2_GLOBAL_JOB_KEY};
 use crate::agentic::memories::external_context::dialog_turn_uses_external_context;
 use crate::agentic::session::revert::{SessionRevertState, SESSION_REVERT_SCHEMA_VERSION};
@@ -397,25 +402,6 @@ struct StoredTokenAnchorsFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredTurnContextSnapshotFile {
-    schema_version: u32,
-    session_id: String,
-    turn_index: usize,
-    messages: Vec<Message>,
-}
-
-/// Borrowed write-side counterpart of [`StoredTurnContextSnapshotFile`]; lets
-/// snapshot writes serialize messages without cloning ones that need no
-/// sanitization. Field names/order must stay in sync with the stored struct.
-#[derive(Debug, Serialize)]
-struct TurnContextSnapshotWriteFile<'a> {
-    schema_version: u32,
-    session_id: &'a str,
-    turn_index: usize,
-    messages: Vec<Cow<'a, Message>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredTurnSkillAgentSnapshotFile {
     schema_version: u32,
     session_id: String,
@@ -524,6 +510,14 @@ pub struct MaterializedSessionReferenceTranscript {
     pub index_range: TranscriptLineRange,
     pub latest_turn_range: Option<TranscriptLineRange>,
     pub line_count: usize,
+}
+
+/// Bounded chronological page of persisted turns returned without scanning
+/// unrelated turn files on disk.
+#[derive(Debug, Clone)]
+pub struct PersistedSessionTurnPage {
+    pub turns: Vec<DialogTurnData>,
+    pub has_earlier: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -669,6 +663,10 @@ impl PersistenceManager {
     /// managed sessions directory. Local workspace roots use compact runtime
     /// keys under `~/.openbitfun/projects/`; already-resolved local/remote sessions
     /// directories are used as-is.
+    pub(crate) fn native_tool_journal(&self, workspace: &Path, session: &str) -> PathBuf {
+        SessionStorageLayout::new(self.project_sessions_dir(workspace)).native_tool_journal(session)
+    }
+
     fn project_sessions_dir(&self, workspace_path: &Path) -> PathBuf {
         if self.is_resolved_sessions_dir(workspace_path) {
             return workspace_path.to_path_buf();
@@ -709,8 +707,10 @@ impl PersistenceManager {
         session_id: &str,
     ) -> OpenBitFunResult<SessionWriteLock> {
         let sessions_dir = self.project_sessions_dir(workspace_path);
-        SessionWriteLock::try_acquire(&sessions_dir, session_id)
-            .map_err(|error| Self::session_write_lock_error(session_id, error))
+        let lock = SessionWriteLock::try_acquire(&sessions_dir, session_id)
+            .map_err(|error| Self::session_write_lock_error(session_id, error))?;
+        Self::check_embedded_tool_recovery(&sessions_dir, session_id)?;
+        Ok(lock)
     }
 
     pub(super) fn lock_session_write_operation(
@@ -719,8 +719,22 @@ impl PersistenceManager {
         session_id: &str,
     ) -> OpenBitFunResult<SessionWriteLock> {
         let sessions_dir = self.project_sessions_dir(workspace_path);
-        SessionWriteLock::try_acquire_for_operation(&sessions_dir, session_id)
-            .map_err(|error| Self::session_write_lock_error(session_id, error))
+        let lock = SessionWriteLock::try_acquire_for_operation(&sessions_dir, session_id)
+            .map_err(|error| Self::session_write_lock_error(session_id, error))?;
+        Self::check_embedded_tool_recovery(&sessions_dir, session_id)?;
+        Ok(lock)
+    }
+
+    fn check_embedded_tool_recovery(root: &Path, session_id: &str) -> OpenBitFunResult<()> {
+        if SessionStorageLayout::new(root)
+            .embedded_tool_journal(session_id)
+            .try_exists()?
+        {
+            return Err(OpenBitFunError::OutcomeUnknown(format!(
+                "Session {session_id} requires tool recovery in the originating embedded application"
+            )));
+        }
+        Ok(())
     }
 
     fn session_write_lock_error(session_id: &str, error: SessionWriteLockError) -> OpenBitFunError {
@@ -848,7 +862,7 @@ impl PersistenceManager {
         self.session_layout(workspace_path).index_path()
     }
 
-    fn session_layout(&self, workspace_path: &Path) -> SessionStorageLayout {
+    pub(crate) fn session_layout(&self, workspace_path: &Path) -> SessionStorageLayout {
         SessionStorageLayout::new(self.project_sessions_dir(workspace_path))
     }
 
@@ -1040,103 +1054,6 @@ impl PersistenceManager {
 
     fn unix_ms_to_system_time(timestamp_ms: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_millis(timestamp_ms)
-    }
-
-    fn sanitize_messages_for_persistence(messages: &[Message]) -> Vec<Cow<'_, Message>> {
-        messages
-            .iter()
-            .map(Self::sanitize_message_for_persistence)
-            .collect()
-    }
-
-    /// Returns whether a message would be modified by
-    /// [`Self::sanitize_message_for_persistence`]. Used to avoid deep-cloning
-    /// messages that need no sanitization (the vast majority).
-    fn message_needs_persistence_sanitization(message: &Message) -> bool {
-        match &message.content {
-            MessageContent::Multimodal { images, .. } => images
-                .iter()
-                .any(|image| image.data_url.as_ref().is_some_and(|v| !v.is_empty())),
-            MessageContent::ToolResult {
-                result,
-                image_attachments,
-                ..
-            } => image_attachments.is_some() || Self::json_contains_data_url(result),
-            _ => false,
-        }
-    }
-
-    fn json_contains_data_url(value: &serde_json::Value) -> bool {
-        match value {
-            serde_json::Value::Object(map) => {
-                map.contains_key("data_url") || map.values().any(Self::json_contains_data_url)
-            }
-            serde_json::Value::Array(arr) => arr.iter().any(Self::json_contains_data_url),
-            _ => false,
-        }
-    }
-
-    fn sanitize_message_for_persistence(message: &Message) -> Cow<'_, Message> {
-        if !Self::message_needs_persistence_sanitization(message) {
-            return Cow::Borrowed(message);
-        }
-
-        let mut sanitized = message.clone();
-
-        match &mut sanitized.content {
-            MessageContent::Multimodal { images, .. } => {
-                for image in images.iter_mut() {
-                    if image.data_url.as_ref().is_some_and(|v| !v.is_empty()) {
-                        image.data_url = None;
-
-                        let mut metadata = image
-                            .metadata
-                            .take()
-                            .unwrap_or_else(|| serde_json::json!({}));
-                        if !metadata.is_object() {
-                            metadata = serde_json::json!({ "raw_metadata": metadata });
-                        }
-                        if let Some(obj) = metadata.as_object_mut() {
-                            obj.insert("has_data_url".to_string(), serde_json::json!(true));
-                        }
-                        image.metadata = Some(metadata);
-                    }
-                }
-            }
-            MessageContent::ToolResult {
-                result,
-                image_attachments,
-                ..
-            } => {
-                Self::redact_data_url_in_json(result);
-                if image_attachments.is_some() {
-                    *image_attachments = None;
-                }
-            }
-            _ => {}
-        }
-
-        Cow::Owned(sanitized)
-    }
-
-    fn redact_data_url_in_json(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Object(map) => {
-                let had_data_url = map.remove("data_url").is_some();
-                if had_data_url {
-                    map.insert("has_data_url".to_string(), serde_json::json!(true));
-                }
-                for child in map.values_mut() {
-                    Self::redact_data_url_in_json(child);
-                }
-            }
-            serde_json::Value::Array(arr) => {
-                for child in arr {
-                    Self::redact_data_url_in_json(child);
-                }
-            }
-            _ => {}
-        }
     }
 
     pub(super) async fn build_session_metadata(
@@ -1363,6 +1280,20 @@ impl PersistenceManager {
         Ok(metadata)
     }
 
+    pub(crate) async fn project_indexed_session_metadata<T>(
+        &self,
+        workspace_path: &Path,
+        project: impl Fn(&SessionMetadata) -> Option<T>,
+    ) -> OpenBitFunResult<Vec<T>> {
+        if self.existing_project_sessions_dir(workspace_path).is_none() {
+            return Ok(Vec::new());
+        }
+        self.session_metadata_store(workspace_path)
+            .project_indexed_metadata(project)
+            .await
+            .map_err(Self::session_metadata_store_error)
+    }
+
     pub async fn session_metadata_by_ids(
         &self,
         workspace_path: &Path,
@@ -1512,6 +1443,18 @@ impl PersistenceManager {
         limit: usize,
         query: Option<&openbitfun_services_core::session::page::SessionCatalogQuery>,
     ) -> OpenBitFunResult<SessionMetadataPage> {
+        self.list_session_catalog_with_source_visibility(workspace_path, cursor, limit, query, None)
+            .await
+    }
+
+    pub(crate) async fn list_session_catalog_with_source_visibility(
+        &self,
+        workspace_path: &Path,
+        cursor: Option<&str>,
+        limit: usize,
+        query: Option<&openbitfun_services_core::session::page::SessionCatalogQuery>,
+        enabled_sources: Option<&[String]>,
+    ) -> OpenBitFunResult<SessionMetadataPage> {
         use openbitfun_services_core::session::page::build_session_metadata_page_with_query;
         if !workspace_path.exists() {
             return Ok(build_session_metadata_page_with_query(
@@ -1533,12 +1476,24 @@ impl PersistenceManager {
 
         if let Some(query) = query {
             return self
-                .list_cached_session_catalog_page(workspace_path, cursor, limit, query)
+                .list_cached_session_catalog_page(
+                    workspace_path,
+                    cursor,
+                    limit,
+                    query,
+                    enabled_sources,
+                )
                 .await;
         }
 
-        self.list_uncached_session_metadata_page(workspace_path, cursor, limit, None)
-            .await
+        self.list_uncached_session_metadata_page(
+            workspace_path,
+            cursor,
+            limit,
+            None,
+            enabled_sources,
+        )
+        .await
     }
 
     async fn list_uncached_session_metadata_page(
@@ -1547,6 +1502,7 @@ impl PersistenceManager {
         cursor: Option<&str>,
         limit: usize,
         query: Option<&openbitfun_services_core::session::page::SessionCatalogQuery>,
+        _enabled_sources: Option<&[String]>,
     ) -> OpenBitFunResult<SessionMetadataPage> {
         use openbitfun_services_core::session::page::build_session_metadata_page_with_query;
 
@@ -1567,8 +1523,12 @@ impl PersistenceManager {
                     page.discovery_warnings.push("External session index could not be read; existing native sessions remain available".into());
                     return Ok(page);
                 }
-                let metadata =
+                let mut metadata =
                     crate::external_session_import::deferred::merge_metadata(&root, native).await?;
+                crate::external_session_import::deferred::tracking::retain_enabled_sources(
+                    &mut metadata,
+                    _enabled_sources,
+                );
                 return Ok(build_session_metadata_page_with_query(
                     metadata, cursor, limit, query,
                 ));
@@ -2387,18 +2347,14 @@ impl PersistenceManager {
         self.ensure_snapshots_dir(workspace_path, session_id)
             .await?;
 
-        let snapshot = TurnContextSnapshotWriteFile {
-            schema_version: SESSION_STORAGE_SCHEMA_VERSION,
+        openbitfun_agent::records::save_context(
+            &self.context_snapshot_path(workspace_path, session_id, turn_index),
             session_id,
             turn_index,
-            messages: Self::sanitize_messages_for_persistence(messages),
-        };
-
-        self.write_json_atomic(
-            &self.context_snapshot_path(workspace_path, session_id, turn_index),
-            &snapshot,
+            messages,
         )
         .await
+        .map_err(Self::json_store_error)
     }
 
     pub async fn load_turn_context_snapshot(
@@ -2408,13 +2364,13 @@ impl PersistenceManager {
         turn_index: usize,
     ) -> OpenBitFunResult<Option<Vec<Message>>> {
         Self::validate_session_id(session_id)?;
-        let snapshot = self
-            .read_json_optional::<StoredTurnContextSnapshotFile>(&self.context_snapshot_path(
-                workspace_path,
-                session_id,
-                turn_index,
-            ))
-            .await?;
+        let snapshot = openbitfun_agent::records::load_context(&self.context_snapshot_path(
+            workspace_path,
+            session_id,
+            turn_index,
+        ))
+        .await
+        .map_err(Self::json_store_error)?;
         Ok(snapshot.map(|value| value.messages))
     }
 
@@ -2801,6 +2757,17 @@ impl PersistenceManager {
             "reasoning_preset".into(),
             serde_json::to_value(&session.config.reasoning_preset)?,
         );
+        match session.config.context_window_override {
+            Some(tokens) => {
+                config.insert(
+                    "context_window_override".into(),
+                    serde_json::to_value(tokens)?,
+                );
+            }
+            None => {
+                config.remove("context_window_override");
+            }
+        }
         config.insert(
             "model_pool_selection_revision".into(),
             serde_json::to_value(session.config.model_pool_selection_revision)?,
@@ -2969,7 +2936,21 @@ impl PersistenceManager {
                 .filter(|host| host != LOCAL_WORKSPACE_SSH_HOST && host != "_unresolved");
         }
         crate::agentic::workspace::normalize_session_workspace(&mut config).await?;
-        if config.model_id.is_none() && !metadata.model_name.is_empty() {
+        // Native metadata used "default" as a display label for an unbound session.
+        // Old metadata-only records can still supply an actual model selection.
+        let native_default_label = metadata.model_name == "default"
+            && !crate::agentic::session_policy::is_acp_mode_id(&metadata.agent_type)
+            && !metadata
+                .custom_metadata
+                .as_ref()
+                .and_then(|custom| custom.get(openbitfun_core_types::SESSION_PROVIDER_METADATA_KEY))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|provider| !provider.is_empty());
+        if config.model_id.is_none()
+            && config.model_pool_id.is_none()
+            && !metadata.model_name.is_empty()
+            && !native_default_label
+        {
             config.model_id = Some(metadata.model_name.clone());
         }
         if let Some(model_id) = config.model_id.as_mut() {
@@ -3102,7 +3083,7 @@ impl PersistenceManager {
 
         let read_started_at = Instant::now();
         let turn_file_count = indexed_paths.len();
-        let read_result = self.read_turn_paths(indexed_paths).await?;
+        let read_result = self.read_turn_paths(indexed_paths, true).await?;
         let read_duration_ms = elapsed_ms_u64(read_started_at);
         let missing_turn_file_count = read_result.missing_turn_file_count;
         let max_turn_read_duration_ms = read_result.max_turn_read_duration_ms;
@@ -3284,7 +3265,7 @@ impl PersistenceManager {
             let selected_paths = indexed_paths.into_iter().skip(start).collect::<Vec<_>>();
 
             let read_started_at = Instant::now();
-            let read_result = self.read_turn_paths(selected_paths).await?;
+            let read_result = self.read_turn_paths(selected_paths, true).await?;
             let read_duration = read_started_at.elapsed();
 
             (
@@ -3384,6 +3365,32 @@ impl PersistenceManager {
         session_id: &str,
     ) -> OpenBitFunResult<()> {
         Self::validate_session_id(session_id)?;
+        let _review_record_guard = if let Some(metadata) = self
+            .load_session_metadata(workspace_path, session_id)
+            .await?
+            .filter(|metadata| {
+                persisted_review_target(metadata)
+                    .is_some_and(|target| target.pull_request().is_some())
+            }) {
+            let record =
+                PullRequestReviewRevision::read(&metadata).map_err(OpenBitFunError::validation)?;
+            let guard = lock_review_record(&record.record_id).await;
+            let siblings = self
+                .project_indexed_session_metadata(workspace_path, |candidate| {
+                    if candidate.session_id == session_id {
+                        return None;
+                    }
+                    let revision = PullRequestReviewRevision::read(candidate).ok()?;
+                    (revision.record_id == record.record_id).then_some(())
+                })
+                .await?;
+            if !siblings.is_empty() {
+                return Err(OpenBitFunError::validation("This Review belongs to a record with multiple revisions. Individual revisions cannot be deleted."));
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let _session_write = self.lock_session_write_operation(workspace_path, session_id)?;
         let persistence_lock = self
             .get_session_persistence_lock(workspace_path, session_id)
@@ -3521,6 +3528,22 @@ impl PersistenceManager {
         let _persistence_guard = persistence_lock.lock().await;
 
         let observed_revision = self.turn_window_revision(workspace_path, session_id).await;
+        if let Some(revision) = observed_revision
+            .as_ref()
+            .filter(|_| loaded_turns.is_empty())
+        {
+            if let Some(catalog) = self
+                .cached_complete_turn_catalog(
+                    workspace_path,
+                    session_id,
+                    revision,
+                    visible_total_turn_count,
+                )
+                .await
+            {
+                return Ok(catalog);
+            }
+        }
         let mut scanned_paths = None;
         let (physical_indices, can_persist_physical_projection) = match self
             .list_indexed_turn_paths(workspace_path, session_id)
@@ -3766,7 +3789,7 @@ impl PersistenceManager {
             .iter()
             .map(|(index, _)| *index)
             .collect::<Vec<_>>();
-        let read_result = self.read_turn_paths(selected_paths).await?;
+        let read_result = self.read_turn_paths(selected_paths, true).await?;
 
         if read_result.missing_turn_file_count > 0
             || read_result.turns.len() != selected_indices.len()
@@ -3922,7 +3945,7 @@ impl PersistenceManager {
             }
             build_turn_catalog(&turn.session_id, entries)
         } else {
-            let read_result = self.read_turn_paths(indexed_paths).await?;
+            let read_result = self.read_turn_paths(indexed_paths, false).await?;
             let loaded_by_index = read_result
                 .turns
                 .iter()
@@ -3989,6 +4012,25 @@ impl PersistenceManager {
         workspace_path: &Path,
         turn: &DialogTurnData,
     ) -> OpenBitFunResult<()> {
+        self.write_dialog_turn(workspace_path, turn, false).await
+    }
+
+    /// UI checkpoints from older clients may still arrive after the host took
+    /// ownership. Decide under the same session write lock as the actual update.
+    pub async fn save_external_view_checkpoint(
+        &self,
+        workspace_path: &Path,
+        turn: &DialogTurnData,
+    ) -> OpenBitFunResult<()> {
+        self.write_dialog_turn(workspace_path, turn, true).await
+    }
+
+    async fn write_dialog_turn(
+        &self,
+        workspace_path: &Path,
+        turn: &DialogTurnData,
+        observer: bool,
+    ) -> OpenBitFunResult<()> {
         Self::validate_session_id(&turn.session_id)?;
         #[cfg(feature = "external-sources")]
         Box::pin(self.assert_native_history_mutation(workspace_path, &turn.session_id)).await?;
@@ -4019,6 +4061,17 @@ impl PersistenceManager {
                     turn.session_id
                 ))
             })?;
+        if observer
+            && turn.kind == DialogTurnKind::UserDialog
+            && metadata
+                .custom_metadata
+                .as_ref()
+                .and_then(|m| m.get("acpRuntimeFromTurn"))
+                .and_then(|v| v.as_u64())
+                .is_some_and(|first| turn.turn_index as u64 >= first)
+        {
+            return Ok(());
+        }
         self.ensure_turns_dir(workspace_path, &turn.session_id)
             .await?;
 
@@ -4069,6 +4122,16 @@ impl PersistenceManager {
         // after the host resolved delivery. Preserve that host-owned decision
         // while keeping every raw message and other projected field unchanged.
         let mut committed_turn = turn.clone();
+        // An older observer can replay a checkpoint without the host's sealed sources.
+        if let Some(previous) = previous_turn.as_ref().filter(|previous| {
+            previous.turn_id == turn.turn_id
+                && previous.recovery_epoch.unwrap_or(0) == turn.recovery_epoch.unwrap_or(0)
+                && !previous.published_figures.is_empty()
+        }) {
+            committed_turn
+                .published_figures
+                .clone_from(&previous.published_figures);
+        }
         if let Some(delivery) = previous_turn
             .as_ref()
             .and_then(|previous| {
@@ -4126,13 +4189,13 @@ impl PersistenceManager {
             }
         }
         let turn = &committed_turn;
-        let file = StoredDialogTurnFile::new(turn.clone());
         let write_started_at = Instant::now();
-        self.write_json_atomic(
+        openbitfun_agent::records::save_turn(
             &self.turn_path(workspace_path, &turn.session_id, turn.turn_index),
-            &file,
+            turn,
         )
-        .await?;
+        .await
+        .map_err(Self::json_store_error)?;
         let write_duration = write_started_at.elapsed();
 
         if let Err(error) = self
@@ -4151,6 +4214,7 @@ impl PersistenceManager {
         let mut metadata_refresh_mode = "incremental";
         let workspace_path_text = workspace_path.to_string_lossy();
         if previous_turn_load_failed
+            || !refresh_review_outcome_for_saved_turn(&mut metadata, turn)
             || !try_refresh_session_metadata_for_saved_turn(
                 &mut metadata,
                 workspace_path_text.as_ref(),
@@ -4169,6 +4233,7 @@ impl PersistenceManager {
                 &turns,
                 last_active_at,
             );
+            rebuild_review_outcome(&mut metadata, &turns);
         }
         let uses_external_context = dialog_turn_uses_external_context(turn);
         let should_pollute_memory = memory_pollution_guard_enabled().await && uses_external_context;
@@ -4233,6 +4298,24 @@ impl PersistenceManager {
             .map(|file| file.turn))
     }
 
+    /// Highest Turn position that has a stored file, independent of the
+    /// metadata Turn count, which can lag behind after an interrupted write.
+    pub async fn max_stored_turn_index(
+        &self,
+        workspace_path: &Path,
+        session_id: &str,
+    ) -> OpenBitFunResult<Option<usize>> {
+        Self::validate_session_id(session_id)?;
+        #[cfg(feature = "external-sources")]
+        self.ensure_external_session_materialized(workspace_path, session_id)
+            .await?;
+        Ok(self
+            .list_indexed_turn_paths(workspace_path, session_id)
+            .await?
+            .last()
+            .map(|(index, _)| *index))
+    }
+
     async fn list_indexed_turn_paths(
         &self,
         workspace_path: &Path,
@@ -4247,6 +4330,7 @@ impl PersistenceManager {
     async fn read_turn_paths(
         &self,
         indexed_paths: Vec<(usize, PathBuf)>,
+        for_display: bool,
     ) -> OpenBitFunResult<ReadTurnPathsResult> {
         let mut turns = Vec::with_capacity(indexed_paths.len());
         let mut missing_turn_file_count = 0usize;
@@ -4255,9 +4339,13 @@ impl PersistenceManager {
             let manager = self;
             async move {
                 let started_at = Instant::now();
-                let result = manager
-                    .read_json_optional::<StoredDialogTurnFile>(&path)
-                    .await;
+                let result = if for_display {
+                    manager.read_turn_for_display(&path).await
+                } else {
+                    manager
+                        .read_json_optional::<StoredDialogTurnFile>(&path)
+                        .await
+                };
                 (result, elapsed_ms_u64(started_at))
             }
         }))
@@ -4303,7 +4391,7 @@ impl PersistenceManager {
         let indexed_paths = (start..total_turn_count)
             .map(|index| (index, self.turn_path(workspace_path, session_id, index)))
             .collect::<Vec<_>>();
-        let result = self.read_turn_paths(indexed_paths).await?;
+        let result = self.read_turn_paths(indexed_paths, true).await?;
         if result.missing_turn_file_count > 0 {
             return Ok(None);
         }
@@ -4315,6 +4403,156 @@ impl PersistenceManager {
         &self,
         workspace_path: &Path,
         session_id: &str,
+    ) -> OpenBitFunResult<Vec<DialogTurnData>> {
+        self.read_session_turns(workspace_path, session_id, false)
+            .await
+    }
+
+    /// Load a bounded chronological page of persisted turns without parsing
+    /// unrelated turn files outside the requested slice.
+    ///
+    /// Both `visible_turn_end` (the staged-revert boundary) and
+    /// `before_turn_index` (backward pagination cursor) act as exclusive upper
+    /// bounds on storage `turn_index`. When `transcript_visible_only` is true,
+    /// non-visible records (e.g. `LocalCommand`) are skipped so a bounded page
+    /// still returns up to `limit` displayable turns.
+    pub async fn load_session_turns_page(
+        &self,
+        workspace_path: &Path,
+        session_id: &str,
+        visible_turn_end: Option<usize>,
+        before_turn_index: Option<usize>,
+        limit: Option<usize>,
+        transcript_visible_only: bool,
+        for_display: bool,
+    ) -> OpenBitFunResult<PersistedSessionTurnPage> {
+        Self::validate_session_id(session_id)?;
+        let ceiling = match (visible_turn_end, before_turn_index) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        #[cfg(feature = "external-sources")]
+        if let Some(bundle) =
+            Box::pin(self.external_history_snapshot(workspace_path, session_id, false)).await?
+        {
+            let mut filtered: Vec<DialogTurnData> = bundle
+                .into_bundle()
+                .turns
+                .into_iter()
+                .filter(|turn| ceiling.is_none_or(|end| turn.turn_index < end))
+                .filter(|turn| !transcript_visible_only || turn.kind.is_transcript_visible())
+                .collect();
+            let has_earlier = if let Some(limit) = limit {
+                if limit == 0 {
+                    let any = !filtered.is_empty();
+                    filtered.clear();
+                    any
+                } else if filtered.len() > limit {
+                    let start = filtered.len() - limit;
+                    filtered = filtered.split_off(start);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            return Ok(PersistedSessionTurnPage {
+                turns: filtered,
+                has_earlier,
+            });
+        }
+        #[cfg(feature = "external-sources")]
+        self.ensure_external_session_materialized(workspace_path, session_id)
+            .await?;
+
+        let mut indexed_paths = self
+            .list_indexed_turn_paths(workspace_path, session_id)
+            .await?;
+        if let Some(end) = ceiling {
+            indexed_paths.retain(|(index, _)| *index < end);
+        }
+        indexed_paths.sort_by_key(|(index, _)| *index);
+
+        let Some(limit) = limit else {
+            let mut turns = self
+                .read_turn_paths(indexed_paths, for_display)
+                .await?
+                .turns;
+            if transcript_visible_only {
+                turns.retain(|turn| turn.kind.is_transcript_visible());
+            }
+            return Ok(PersistedSessionTurnPage {
+                turns,
+                has_earlier: false,
+            });
+        };
+
+        if limit == 0 {
+            return Ok(PersistedSessionTurnPage {
+                turns: Vec::new(),
+                has_earlier: !indexed_paths.is_empty(),
+            });
+        }
+
+        if !transcript_visible_only {
+            let start = indexed_paths.len().saturating_sub(limit);
+            let has_earlier = start > 0;
+            let selected = indexed_paths.split_off(start);
+            let turns = self.read_turn_paths(selected, for_display).await?.turns;
+            return Ok(PersistedSessionTurnPage { turns, has_earlier });
+        }
+
+        let mut cursor = indexed_paths.len();
+        let mut chunks_rev: Vec<Vec<DialogTurnData>> = Vec::new();
+        let mut collected_len = 0usize;
+        let mut empty_batches = 0u32;
+
+        while collected_len < limit && cursor > 0 {
+            let remaining = limit - collected_len;
+            let batch_size = if empty_batches == 0 {
+                remaining
+            } else {
+                remaining.max(1usize << empty_batches.min(3))
+            };
+            let batch_start = cursor.saturating_sub(batch_size);
+            let selected = indexed_paths[batch_start..cursor].to_vec();
+            cursor = batch_start;
+
+            let mut batch_turns = self.read_turn_paths(selected, for_display).await?.turns;
+            batch_turns.retain(|turn| turn.kind.is_transcript_visible());
+            if batch_turns.is_empty() {
+                empty_batches = empty_batches.saturating_add(1);
+            } else {
+                empty_batches = 0;
+                collected_len += batch_turns.len();
+                chunks_rev.push(batch_turns);
+            }
+        }
+
+        let mut turns = Vec::with_capacity(collected_len);
+        for chunk in chunks_rev.into_iter().rev() {
+            turns.extend(chunk);
+        }
+
+        let mut dropped_visible = false;
+        if turns.len() > limit {
+            let extra = turns.len() - limit;
+            turns.drain(..extra);
+            dropped_visible = true;
+        }
+        let has_earlier = dropped_visible || cursor > 0;
+        Ok(PersistedSessionTurnPage { turns, has_earlier })
+    }
+
+    async fn read_session_turns(
+        &self,
+        workspace_path: &Path,
+        session_id: &str,
+        for_display: bool,
     ) -> OpenBitFunResult<Vec<DialogTurnData>> {
         Self::validate_session_id(session_id)?;
         #[cfg(feature = "external-sources")]
@@ -4335,7 +4573,7 @@ impl PersistenceManager {
 
         let read_started_at = Instant::now();
         let turn_file_count = indexed_paths.len();
-        let read_result = self.read_turn_paths(indexed_paths).await?;
+        let read_result = self.read_turn_paths(indexed_paths, for_display).await?;
         let read_duration = read_started_at.elapsed();
         let missing_turn_file_count = read_result.missing_turn_file_count;
         let max_turn_read_duration_ms = read_result.max_turn_read_duration_ms;
@@ -4422,7 +4660,7 @@ impl PersistenceManager {
             return Ok((Vec::new(), None));
         };
         let file = self
-            .read_json_optional::<StoredDialogTurnFile>(&path)
+            .read_turn_for_display(&path)
             .await?
             .ok_or_else(|| OpenBitFunError::NotFound("History changed during page read".into()))?;
         if file.turn.session_id != session_id || file.turn.turn_index != index {
@@ -4471,7 +4709,7 @@ impl PersistenceManager {
             return Ok(None);
         }
         let Some(file) = self
-            .read_json_optional::<StoredDialogTurnFile>(&self.turn_path(
+            .read_turn_for_display(&self.turn_path(
                 workspace_path,
                 session_id,
                 entry.storage_turn_index,
@@ -4498,7 +4736,9 @@ impl PersistenceManager {
             .load_session_revert_state(workspace_path, session_id)
             .await?
             .map(|state| state.boundary_turn);
-        let mut turns = self.load_session_turns(workspace_path, session_id).await?;
+        let mut turns = self
+            .read_session_turns(workspace_path, session_id, true)
+            .await?;
         if let Some(boundary_turn) = boundary_turn {
             turns.retain(|turn| turn.turn_index < boundary_turn);
         }
@@ -4579,7 +4819,7 @@ impl PersistenceManager {
             let selected_paths = indexed_paths.into_iter().skip(start).collect::<Vec<_>>();
 
             let read_started_at = Instant::now();
-            let read_result = self.read_turn_paths(selected_paths).await?;
+            let read_result = self.read_turn_paths(selected_paths, true).await?;
             let read_duration = read_started_at.elapsed();
 
             (
@@ -4669,6 +4909,7 @@ impl PersistenceManager {
                         &turns,
                         Self::system_time_to_unix_ms(SystemTime::now()),
                     );
+                    rebuild_review_outcome(metadata, &turns);
                     Ok(())
                 },
             )
@@ -5217,6 +5458,7 @@ impl PersistenceManager {
                         &remaining_turns,
                         Self::system_time_to_unix_ms(SystemTime::now()),
                     );
+                    rebuild_review_outcome(metadata, &remaining_turns);
                     Ok(())
                 },
             )
@@ -5286,6 +5528,7 @@ impl PersistenceManager {
                         &remaining_turns,
                         Self::system_time_to_unix_ms(SystemTime::now()),
                     );
+                    rebuild_review_outcome(metadata, &remaining_turns);
                     Ok(())
                 },
             )
@@ -5386,6 +5629,304 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[tokio::test]
+    async fn visual_artifact_seals_terminal_edits_once_on_the_producing_host() {
+        let workspace = TestWorkspace::new();
+        let manager = PersistenceManager::new(workspace.path_manager()).unwrap();
+        let uri = "openbitfun://current-session/artifacts/visualizations/v2/map.html";
+        let mut turn = DialogTurnData::new(
+            "answer".into(),
+            0,
+            "session".into(),
+            UserMessageData {
+                id: "u".into(),
+                content: "map".into(),
+                timestamp: 0,
+                metadata: None,
+            },
+        );
+        turn.model_rounds.push(serde_json::from_value(serde_json::json!({
+            "id":"r","turnId":"answer","roundIndex":0,"timestamp":0,"startTime":0,"status":"completed",
+            "toolItems":[{"id":"write","toolName":"Write","toolCall":{"id":"c","input":{"payload":format!("+++ {uri}\ndraft")}},
+                "toolResult":{"success":true,"result":{"file_path":uri,"visualization_uri":uri,"content_bytes":5}},
+                "status":"completed","startTime":0}]
+        })).unwrap());
+        turn.model_rounds[0].text_items.push(serde_json::from_value(serde_json::json!({
+            "id":"answer-text", "content":format!("visualize{}",serde_json::json!({"path":uri})),
+            "isStreaming":false,"timestamp":2,"isMarkdown":true
+        })).unwrap());
+        let dir = manager
+            .session_layout(workspace.path())
+            .session_dir("session")
+            .join("artifacts/visualizations/v2");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("map.html"), "地图").unwrap();
+        manager
+            .seal_completed_figures(workspace.path(), &mut turn)
+            .await;
+        std::fs::write(dir.join("map.html"), "a subsequent revision").unwrap();
+        manager
+            .seal_completed_figures(workspace.path(), &mut turn)
+            .await;
+        let result = &turn.model_rounds[0].tool_items[0]
+            .tool_result
+            .as_ref()
+            .unwrap()
+            .result;
+        assert_eq!(result["content_bytes"], 5);
+        let saved = turn.published_figures[uri].as_ref().unwrap();
+        assert_eq!(saved.source, "地图");
+        assert_eq!(saved.content_bytes, 6);
+        let mut checked = turn.clone();
+        checked.published_figures.clear();
+        let receipt = &mut checked.model_rounds[0].tool_items[0]
+            .tool_result
+            .as_mut()
+            .unwrap()
+            .result;
+        receipt["visualization_checked"] = true.into();
+        receipt["visualization_rendered_source"] = "<svg/>".into();
+        receipt["visualization_rendered_bytes"] = 6.into();
+        receipt["visualization_bindings"] =
+            serde_json::json!({"rows":{"kind":"json","value":[1,2]}});
+        manager
+            .seal_completed_figures(workspace.path(), &mut checked)
+            .await;
+        assert_eq!(
+            checked.published_figures[uri].as_ref().unwrap().source,
+            "<svg/>"
+        );
+        let persisted = serde_json::to_value(&checked).unwrap();
+        assert_eq!(
+            persisted["publishedFigures"][uri]["bindings"]["rows"]["value"],
+            serde_json::json!([1, 2])
+        );
+        for n in [0, 1024 * 1024 + 1] {
+            let mut overwritten = checked.clone();
+            let mut replacement = overwritten.model_rounds[0].tool_items[0].clone();
+            replacement.tool_result.as_mut().unwrap().result =
+                serde_json::json!({"file_path":uri, "content_bytes":n});
+            overwritten.model_rounds[0].tool_items.push(replacement);
+            manager
+                .seal_completed_figures(workspace.path(), &mut overwritten)
+                .await;
+            assert_eq!(overwritten.published_figures[uri], None);
+            overwritten.published_figures.clear();
+            manager
+                .seal_completed_figures(workspace.path(), &mut overwritten)
+                .await;
+            assert_eq!(overwritten.published_figures[uri], None);
+        }
+        checked.published_figures.clear();
+        checked.model_rounds[0].tool_items[0]
+            .tool_result
+            .as_mut()
+            .unwrap()
+            .result["visualization_checked"] = false.into();
+        manager
+            .seal_completed_figures(workspace.path(), &mut checked)
+            .await;
+        assert_eq!(checked.published_figures[uri], None);
+        let mut wire = serde_json::to_value(&turn).unwrap();
+        assert_eq!(wire["publishedFigures"][uri]["contentBytes"], 6);
+        wire.as_object_mut().unwrap().remove("publishedFigures");
+        let mut scripted: DialogTurnData = serde_json::from_value(wire).unwrap();
+        assert!(scripted.published_figures.is_empty());
+        let tool = &mut scripted.model_rounds[0].tool_items[0];
+        tool.tool_name = "Skill".into();
+        tool.tool_result.as_mut().unwrap().result = serde_json::json!({"skill_name":"visualize"});
+        scripted.start_time = 0;
+        manager
+            .seal_completed_figures(workspace.path(), &mut scripted)
+            .await;
+        assert_eq!(scripted.published_figures[uri], None);
+        let native = r#"{"kind":"openui-lang","content":"root = Text(1)"}"#;
+        std::fs::write(dir.join("map.html"), native).unwrap();
+        scripted.published_figures.clear();
+        manager
+            .seal_completed_figures(workspace.path(), &mut scripted)
+            .await;
+        assert_eq!(
+            scripted.published_figures[uri].as_ref().unwrap().source,
+            native
+        );
+        scripted.start_time = u64::MAX;
+        scripted.published_figures.clear();
+        manager
+            .seal_completed_figures(workspace.path(), &mut scripted)
+            .await;
+        assert_eq!(scripted.published_figures[uri], None);
+    }
+
+    #[tokio::test]
+    async fn visual_artifact_history_restores_legacy_absolute_edits_in_a_single_turn_page() {
+        use serde_json::json;
+        let workspace = TestWorkspace::new();
+        let manager = PersistenceManager::new(workspace.path_manager()).unwrap();
+        let owner = "clock-session";
+        let mut metadata = SessionMetadata::new(
+            owner.into(),
+            "clock".into(),
+            "Standard".into(),
+            "model".into(),
+        );
+        metadata.workspace_hostname = Some(super::LOCAL_WORKSPACE_SSH_HOST.into());
+        manager
+            .save_session_metadata(workspace.path(), &metadata)
+            .await
+            .unwrap();
+        let uri = "openbitfun://current-session/artifacts/visualizations/v2/clock.html";
+        let root = manager.session_layout(workspace.path()).session_dir(owner);
+        let disk = root.join("artifacts/visualizations/v2/clock.html");
+        let other = root
+            .parent()
+            .unwrap()
+            .join("another-session/artifacts/visualizations/v2/clock.html");
+        let edit = |path: &Path, old: &str, new: &str| {
+            let args = json!({"file_path":path, "old_string":old, "new_string":new});
+            let mut result = args.clone();
+            result["match_count"] = json!(1);
+            ("Edit", args, result)
+        };
+        let turns = [
+            vec![(
+                "Write",
+                json!({"payload":format!("+++ {uri}\n<b>1</b>")}),
+                json!({"file_path":uri, "bytes_written":8}),
+            )],
+            vec![edit(&disk, "1", "2"), edit(&other, "2", "wrong")],
+            vec![edit(&disk, "2", "3")],
+        ];
+        for (index, calls) in turns.into_iter().enumerate() {
+            let mut turn = DialogTurnData::new(
+                format!("t{index}"),
+                index,
+                owner.into(),
+                UserMessageData {
+                    id: "u".into(),
+                    content: "clock".into(),
+                    timestamp: 0,
+                    metadata: None,
+                },
+            );
+            let items: Vec<_> = calls.into_iter().enumerate().map(|(n,(name,input,result))| json!({
+                "id":format!("item{n}"),"toolName":name,"toolCall":{"id":format!("call{n}"),"input":input},
+                "toolResult":{"success":true,"result":result},"status":"completed","startTime":0
+            })).collect();
+            turn.model_rounds.push(
+                serde_json::from_value(json!({
+                    "id":"round","turnId":turn.turn_id,"roundIndex":0,"timestamp":0,"startTime":0,
+                    "status":"completed","toolItems":items
+                }))
+                .unwrap(),
+            );
+            let path = manager.turn_path(workspace.path(), owner, index);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                path,
+                serde_json::to_vec(&StoredDialogTurnFile::new(turn)).unwrap(),
+            )
+            .unwrap();
+        }
+        for (index, expected) in [(2, "<b>3</b>"), (1, "<b>2</b>")] {
+            let (page, _) = manager
+                .load_visible_history_turn(workspace.path(), owner, Some(index + 1))
+                .await
+                .unwrap();
+            let items = &page[0].model_rounds[0].tool_items;
+            let result = &items[0].tool_result.as_ref().unwrap().result;
+            assert_eq!(result["visualization_uri"], uri);
+            assert_eq!(result["visualization_source"], expected);
+            assert_eq!(result["content_bytes"], expected.len());
+            assert_eq!(result["file_path"], json!(disk));
+            if let Some(unrelated) = items.get(1) {
+                assert!(unrelated
+                    .tool_result
+                    .as_ref()
+                    .unwrap()
+                    .result
+                    .get("visualization_source")
+                    .is_none());
+            }
+            let raw = manager
+                .load_dialog_turn(workspace.path(), owner, index)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(raw.model_rounds[0].tool_items[0]
+                .tool_result
+                .as_ref()
+                .unwrap()
+                .result
+                .get("visualization_uri")
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn visual_artifact_display_republishes_legacy_v1_source() {
+        use serde_json::json;
+
+        let workspace = TestWorkspace::new();
+        let manager = PersistenceManager::new(workspace.path_manager()).unwrap();
+        let session_id = "legacy-visualize";
+        let uri = "openbitfun://current-session/artifacts/visualizations/v1/chart.html";
+        let root = manager
+            .session_layout(workspace.path())
+            .session_dir(session_id);
+        let artifact = root.join("artifacts/visualizations/v1/chart.html");
+        std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        std::fs::write(
+            &artifact,
+            "<figure data-openbitfun-visualize><script type=\"application/json\" data-openbitfun-openui>{}</script></figure>",
+        )
+        .unwrap();
+
+        let mut turn = DialogTurnData::new(
+            "turn".into(),
+            0,
+            session_id.into(),
+            UserMessageData {
+                id: "user".into(),
+                content: "chart".into(),
+                timestamp: 0,
+                metadata: None,
+            },
+        );
+        turn.model_rounds.push(
+            serde_json::from_value(json!({
+                "id":"round","turnId":"turn","roundIndex":0,"timestamp":0,
+                "startTime":0,"status":"completed",
+                "toolItems":[
+                    {"id":"skill","toolName":"Skill","toolCall":{"id":"skill-call","input":{"arguments":"chart","command":"visualize"}},
+                     "toolResult":{"success":true,"result":{"skill_name":"visualize"}},"status":"completed","startTime":0},
+                    {"id":"write","toolName":"Write","toolCall":{"id":"write-call","input":{"payload":format!("+++ {uri}\nsource")}},
+                     "toolResult":{"success":true,"result":{"file_path":uri,"content_bytes":6}},"status":"completed","startTime":0}
+                ],"textItems":[{"id":"reply","content":"```\nvisualize{\\\"path\\\":\\\"{uri}\\\"}\n```","isStreaming":false,"timestamp":1,"isMarkdown":true}]
+            }))
+            .unwrap(),
+        );
+        let path = manager.turn_path(workspace.path(), session_id, 0);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&StoredDialogTurnFile::new(turn)).unwrap(),
+        )
+        .unwrap();
+
+        let displayed = manager
+            .read_turn_for_display(&path)
+            .await
+            .unwrap()
+            .unwrap()
+            .turn;
+        let published = displayed.published_figures
+            ["openbitfun://current-session/artifacts/visualizations/v2/chart.html"]
+            .as_ref()
+            .expect("legacy v1 artifact should be available to the display reader");
+        assert_eq!(published.source, "<figure data-openbitfun-visualize><script type=\"application/json\" data-openbitfun-openui>{}</script></figure>");
     }
 
     #[tokio::test]
@@ -6053,6 +6594,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn load_session_turns_page_reads_only_requested_slice_and_skips_local_commands() {
+        let workspace = TestWorkspace::new();
+        let manager = PersistenceManager::new(workspace.path_manager()).unwrap();
+        let session_id = Uuid::new_v4().to_string();
+        let session = Session::new_with_id(
+            session_id.clone(),
+            "Bounded page test".into(),
+            "Standard".into(),
+            SessionConfig {
+                workspace_path: Some(workspace.path().to_string_lossy().into()),
+                ..Default::default()
+            },
+        );
+        manager
+            .save_session(workspace.path(), &session)
+            .await
+            .unwrap();
+
+        for index in 0..8usize {
+            let mut turn = DialogTurnData::new(
+                format!("turn-{index}"),
+                index,
+                session_id.clone(),
+                user_message(&format!("prompt {index}")),
+            );
+            if index == 7 {
+                turn.kind = crate::service::session::DialogTurnKind::LocalCommand;
+            }
+            manager
+                .save_dialog_turn(workspace.path(), &turn)
+                .await
+                .unwrap();
+        }
+
+        // Corrupt early turn files (0..=2) on disk: bounded tail/page reads for
+        // turns >= 3 must succeed without ever opening or deserializing them.
+        for corrupt_index in 0..=2usize {
+            let corrupt_path = manager.turn_path(workspace.path(), &session_id, corrupt_index);
+            tokio::fs::write(&corrupt_path, b"{corrupt json")
+                .await
+                .unwrap();
+        }
+
+        // Tail read with transcript_visible_only=true skips LocalCommand turn 7
+        // and delivers the newest 2 visible turns [5, 6] with has_earlier=true.
+        let tail = manager
+            .load_session_turns_page(
+                workspace.path(),
+                &session_id,
+                None,
+                None,
+                Some(2),
+                true,
+                true,
+            )
+            .await
+            .expect("bounded tail page must not read corrupted earlier files");
+        assert_eq!(
+            tail.turns.iter().map(|t| t.turn_index).collect::<Vec<_>>(),
+            vec![5, 6]
+        );
+        assert!(tail.has_earlier);
+
+        // Backward page before turn 5 returns [3, 4] with has_earlier=true,
+        // still without opening turns 0..=2 or 5..=7.
+        let earlier = manager
+            .load_session_turns_page(
+                workspace.path(),
+                &session_id,
+                None,
+                Some(5),
+                Some(2),
+                true,
+                true,
+            )
+            .await
+            .expect("backward page must read only turns 3 and 4");
+        assert_eq!(
+            earlier
+                .turns
+                .iter()
+                .map(|t| t.turn_index)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert!(earlier.has_earlier);
+
+        // Respects visible_turn_end (staged revert boundary) together with limit.
+        let reverted = manager
+            .load_session_turns_page(
+                workspace.path(),
+                &session_id,
+                Some(5),
+                None,
+                Some(2),
+                true,
+                true,
+            )
+            .await
+            .expect("reverted tail must respect visible_turn_end");
+        assert_eq!(
+            reverted
+                .turns
+                .iter()
+                .map(|t| t.turn_index)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert!(reverted.has_earlier);
+    }
+
+    #[tokio::test]
     #[ignore = "local staged-revert first-view performance comparison"]
     async fn staged_revert_tail_benchmark_against_full_materialization() {
         let workspace = TestWorkspace::new();
@@ -6711,6 +7364,11 @@ mod tests {
         )
         .expect("complete catalog should deserialize");
         assert_eq!(persisted_complete, complete);
+        let read_catalog =
+            || manager.load_session_turn_catalog(workspace.path(), &session_id, &[], 5);
+        assert_eq!(read_catalog().await.unwrap(), complete);
+        std::fs::remove_file(&catalog_path).expect("remove the repaired sidecar");
+        assert!(!read_catalog().await.unwrap().complete);
     }
 
     #[tokio::test]
@@ -7038,129 +7696,6 @@ mod tests {
         assert_eq!(rebuilt.entries[1].storage_turn_index, 1);
         assert_eq!(rebuilt.entries[2].storage_turn_index, 2);
         assert_eq!(rebuilt.entries[2].preview.as_deref(), Some("prompt 2"));
-    }
-
-    /// Opt-in measurement: real persisted files, identical first-page content,
-    /// and fresh stream hubs on each sample. No timing assertion in CI.
-    #[cfg(feature = "remote-connect")]
-    #[tokio::test]
-    #[ignore = "local first-page performance comparison"]
-    async fn history_page_benchmark_against_full_materialization() {
-        use openbitfun_services_integrations::remote_connect::{
-            host_stream::{HistoryBatch, HostStreamHub, HostStreamNotifier, StreamReadRequest},
-            session_records::records_from_turns,
-        };
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
-        struct Quiet;
-        impl HostStreamNotifier for Quiet {
-            fn notify(&self, _: &str, _: serde_json::Value) {}
-        }
-        let workspace = TestWorkspace::new();
-        let manager = PersistenceManager::new(workspace.path_manager()).unwrap();
-        let id = Uuid::new_v4().to_string();
-        let session = Session::new_with_id(
-            id.clone(),
-            "History benchmark".into(),
-            "Standard".into(),
-            SessionConfig {
-                tool_presentation_mode: Default::default(),
-                workspace_path: Some(workspace.path().to_string_lossy().into()),
-                ..Default::default()
-            },
-        );
-        manager
-            .save_session(workspace.path(), &session)
-            .await
-            .unwrap();
-        for index in 0..128 {
-            manager
-                .save_dialog_turn(
-                    workspace.path(),
-                    &DialogTurnData::new(
-                        format!("turn-{index}"),
-                        index,
-                        id.clone(),
-                        user_message(&"x".repeat(128 * 1024)),
-                    ),
-                )
-                .await
-                .unwrap();
-        }
-        let request = StreamReadRequest {
-            stream_id: id.clone(),
-            subscribe: true,
-            ..Default::default()
-        };
-        let mut old_times = Vec::new();
-        let mut new_times = Vec::new();
-        for _ in 0..5 {
-            let legacy = HostStreamHub::start(Arc::new(Quiet));
-            legacy.activate(&id);
-            let start = std::time::Instant::now();
-            legacy
-                .synchronize_records(id.clone(), true, || async {
-                    let turns = manager
-                        .load_visible_session_turns(workspace.path(), &id)
-                        .await?;
-                    records_from_turns(&turns, &|_| None)
-                })
-                .await
-                .unwrap();
-            let old_page = legacy.read("phone", &request).unwrap();
-            old_times.push(start.elapsed().as_micros());
-            let paged = HostStreamHub::start(Arc::new(Quiet));
-            let reads = AtomicUsize::new(0);
-            let start = std::time::Instant::now();
-            let new_page = paged
-                .read_history("phone", &request, |before| {
-                    reads.fetch_add(1, Ordering::SeqCst);
-                    let manager = &manager;
-                    let workspace = &workspace;
-                    let id = &id;
-                    async move {
-                        let (turns, before) = manager
-                            .load_visible_history_turn(workspace.path(), id, before)
-                            .await?;
-                        Ok(HistoryBatch {
-                            records: records_from_turns(&turns, &|_| None)?,
-                            before,
-                        })
-                    }
-                })
-                .await
-                .unwrap();
-            new_times.push(start.elapsed().as_micros());
-            let content = |events: Vec<
-                openbitfun_services_integrations::remote_connect::host_stream::StreamEvent,
-            >| {
-                events
-                    .into_iter()
-                    .map(|event| {
-                        let mut payload = event.payload;
-                        payload.as_object_mut().unwrap().remove("revision");
-                        payload
-                    })
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(content(old_page.events), content(new_page.events));
-            assert_eq!(old_page.has_more, new_page.has_more);
-            assert!(reads.load(Ordering::SeqCst) < 128);
-            eprintln!(
-                "history comparison: full_us={} paged_us={} full_turns=128 paged_turns={}",
-                old_times.last().unwrap(),
-                new_times.last().unwrap(),
-                reads.load(Ordering::SeqCst)
-            );
-        }
-        old_times.sort_unstable();
-        new_times.sort_unstable();
-        eprintln!(
-            "history median: full_us={} paged_us={}",
-            old_times[2], new_times[2]
-        );
     }
 
     #[tokio::test]
@@ -9240,7 +9775,10 @@ mod image_persistence_tests {
             .await
             .unwrap();
         let original = Message::user_multimodal("Read the screenshot".into(), images);
-        let persisted = PersistenceManager::sanitize_message_for_persistence(&original);
+        let persisted =
+            openbitfun_agent_runtime::message::snapshot::sanitize_message_for_persistence(
+                &original,
+            );
         let json = serde_json::to_value(persisted.as_ref()).unwrap();
         assert!(!json.to_string().contains("data:image/"));
         let restored: Message = serde_json::from_value(json).unwrap();
@@ -9248,6 +9786,8 @@ mod image_persistence_tests {
             panic!("image message")
         };
         assert!(images[0].data_url.is_none());
+        assert_eq!(images[0].metadata.as_ref().unwrap()["width"], 8);
+        assert_eq!(images[0].metadata.as_ref().unwrap()["height"], 6);
         assert!(images[0].metadata.as_ref().unwrap()["has_data_url"]
             .as_bool()
             .unwrap());

@@ -1,19 +1,46 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import { canonicalizeIcns } from './icns-container.mjs';
 
 const GENERATED_ICNS_FILES = [
   'src/apps/desktop/icons/openbitfun-app-icon.icns',
-  'OpenBitFun-Installer/src-tauri/icons/openbitfun-app-icon.icns',
 ];
 
-const HARMONY_MEDIA_DIRS = [
-  'src/apps/mobile/harmonyos/AppScope/resources/base/media',
-  'src/apps/mobile/harmonyos/entry/src/main/resources/base/media',
-];
+test('HarmonyOS launcher layers mask the corners and keep the mark at brand proportions', async t => {
+  const media = mkdtempSync(path.join(tmpdir(), 'openbitfun-icon-'));
+  t.after(() => rmSync(media, { recursive: true, force: true }));
+  const master = 'design-system/packages/ui/src/brand/assets/openbitfun-app-mark.png';
+  execFileSync(process.execPath, ['scripts/harmonyos-icon.mjs', master, media], { windowsHide: true });
+  const layers = JSON.parse(readFileSync(path.join(media, 'layered_icon.json')))['layered-image'];
+  for (const role of ['background', 'foreground']) {
+    assert.match(layers[role], /^\$media:\w+$/);
+    const png = sharp(path.join(media, layers[role].slice('$media:'.length) + '.png'));
+    const { width, height } = await png.metadata();
+    assert.deepEqual([width, height], [1024, 1024]);
+    if (role === 'background') {
+      // The launcher draws its own rounded mask, so the tile stays full bleed.
+      assert.equal((await png.stats()).isOpaque, true);
+    } else {
+      assert.equal((await png.stats()).isOpaque, false);
+      // The mark keeps the master's silhouette: scaled, centred and never
+      // stretched to the canvas, which would flatten it against the corners.
+      const { info } = await png.trim({ threshold: 0 }).raw().toBuffer({ resolveWithObject: true });
+      const source = await sharp(master).metadata();
+      const { info: mastered } = await sharp(master)
+        .trim({ threshold: 0 }).png().toBuffer({ resolveWithObject: true });
+      const scale = 1024 / source.width;
+      assert.ok(Math.abs(info.width - mastered.width * scale) <= 2, `width ${info.width}`);
+      assert.ok(Math.abs(info.height - mastered.height * scale) <= 2, `height ${info.height}`);
+      assert.ok(info.width < 1024 && info.height < 1024);
+    }
+  }
+});
 
 test('design-system brand masters and packaged icons agree with native projections', () => {
   const componentAssets = 'design-system/packages/ui/src/brand/assets';
@@ -56,11 +83,9 @@ test('ICNS canonicalization is independent of Tauri chunk order', () => {
 });
 
 test('generated macOS icons use the canonical ICNS layout', () => {
-  const [desktop, installer] = GENERATED_ICNS_FILES.map(filePath => readFileSync(filePath));
+  const [desktop] = GENERATED_ICNS_FILES.map(filePath => readFileSync(filePath));
 
   assert.ok(desktop.equals(canonicalizeIcns(desktop)), 'desktop ICNS is not canonical');
-  assert.ok(installer.equals(canonicalizeIcns(installer)), 'installer ICNS is not canonical');
-  assert.ok(desktop.equals(installer), 'desktop and installer ICNS files differ');
   assert.deepEqual(desktop, readFileSync('assets/brand/exports/openbitfun-app-icon.icns'));
 });
 
@@ -95,17 +120,12 @@ test('macOS ICNS PNG representations preserve a visible body and transparent Doc
   assert.equal(checked, 8);
 });
 
-test('desktop and installer retain independent Windows/Linux icons alongside the macOS fallback', () => {
-  for (const configPath of ['src/apps/desktop/tauri.conf.json', 'OpenBitFun-Installer/src-tauri/tauri.conf.json']) {
-    const { bundle } = JSON.parse(readFileSync(configPath, 'utf8'));
-    assert.equal(bundle.icon.find(icon => icon.endsWith('.icns')), 'icons/openbitfun-app-icon.icns');
-    assert.equal(bundle.icon.find(icon => icon.endsWith('.png')), 'icons/openbitfun-app-icon.png');
-    assert.equal(bundle.icon.find(icon => icon.endsWith('.ico')), 'icons/openbitfun-app-icon.ico');
-  }
-  for (const iconDir of ['src/apps/desktop/icons', 'OpenBitFun-Installer/src-tauri/icons']) {
-    assert.deepEqual(readFileSync(`${iconDir}/openbitfun-app-icon.png`),
-      readFileSync('assets/brand/exports/openbitfun-app-icon-1024.png'));
-  }
+test('desktop retains independent Windows/Linux icons alongside the macOS fallback', () => {
+  // The native desktop packages copy these files directly (scripts/package-desktop-nsh-*.mjs).
+  assert.deepEqual(
+    readFileSync('src/apps/desktop/icons/openbitfun-app-icon.png'),
+    readFileSync('assets/brand/exports/openbitfun-app-icon-1024.png'),
+  );
   for (const size of [16, 32, 48, 64, 96, 128, 256, 512]) {
     assert.deepEqual(readFileSync(`src/apps/desktop/icons/hicolor/${size}x${size}/apps/openbitfun-desktop.png`),
       readFileSync(`assets/brand/exports/openbitfun-app-icon-${size}.png`));
@@ -133,14 +153,6 @@ test('application icons preserve the submitted artwork independently from the st
   assert.equal(metadata.hasAlpha, true);
 });
 
-test('iOS App Store icon is a 1024 pixel RGB image without alpha', async () => {
-  const metadata = await sharp('src/apps/mobile/ios/OpenBitFun/Resources.xcassets/AppIcon.appiconset/openbitfun-app-icon.png').metadata();
-  assert.equal(metadata.width, 1024);
-  assert.equal(metadata.height, 1024);
-  assert.equal(metadata.hasAlpha, false);
-  assert.equal(metadata.channels, 3);
-});
-
 test('brand exports provide decodable transparent PNGs at every advertised size', async () => {
   const sizes = [16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024, 2048];
   for (const size of sizes) {
@@ -159,16 +171,6 @@ test('brand exports provide decodable transparent PNGs at every advertised size'
     readFileSync('assets/brand/exports/openbitfun-mark.svg'),
     readFileSync('assets/brand/source/openbitfun-mark.svg'),
   );
-});
-
-test('Web UI exposes the canonical mark as a reusable currentColor vector asset', () => {
-  const source = readFileSync('assets/brand/source/openbitfun-mark.svg', 'utf8');
-  const webAsset = readFileSync('src/web-ui/public/brand/openbitfun-mark.svg', 'utf8');
-
-  assert.equal(webAsset, source.replaceAll('stroke="black"', 'stroke="currentColor"'));
-  assert.equal(webAsset.match(/<path\b/g)?.length, 15);
-  assert.match(webAsset, /stroke="currentColor"/);
-  assert.doesNotMatch(webAsset, /#[0-9a-f]{3,8}\b/i);
 });
 
 test('Windows ICO frames contain the size-specific app PNGs', async () => {
@@ -190,7 +192,6 @@ test('Windows ICO frames contain the size-specific app PNGs', async () => {
     sizes.push(size);
   }
   assert.deepEqual(sizes.sort((a, b) => a - b), [16, 24, 32, 48, 64, 256]);
-  assert.deepEqual(ico, readFileSync('OpenBitFun-Installer/src-tauri/icons/openbitfun-app-icon.ico'));
 });
 
 test('small icons retain a bright rim around the entire silhouette', async () => {
@@ -212,23 +213,19 @@ test('small icons retain a bright rim around the entire silhouette', async () =>
   }
 });
 
-test('desktop tray uses a macOS template and the application icon on other platforms', () => {
-  const source = readFileSync('src/apps/desktop/src/tray.rs', 'utf8');
-  assert.match(source, /#\[cfg\(target_os = "macos"\)\]\s*let icon = macos_tray_icon\(\)\?/);
-  assert.match(source, /#\[cfg\(not\(target_os = "macos"\)\)\]\s*let icon = app\s*\.default_window_icon\(\)/);
-  assert.doesNotMatch(source, /openbitfun-tray-template/);
-  assert.match(source, /\.icon_as_template\(cfg!\(target_os = "macos"\)\)/);
-  // The unread badge is gone, so the mark is built once and never swapped:
-  // nothing may re-apply the icon or write a numeric tray title afterwards.
-  assert.doesNotMatch(source, /set_icon_with_as_template|set_title/);
+test('the native desktop tray uses the bundled template mark', () => {
+  // The NSH shell owns the tray (`nsh/desktop` Tray); the runner passes the mark in.
+  const transport = readFileSync('src/apps/desktop-nsh/src/nativeTransport.ts', 'utf8');
+  assert.match(transport, /import trayMark from "\.\.\/assets\/tray-mark\.svg";/);
+  assert.match(transport, /trayIcon: trayMark/);
+  const shell = readFileSync('src/nsh-ui/src/nshDesktopShell.ts', 'utf8');
+  assert.match(shell, /Tray\.set\(\{\s*icon: deps\.trayIcon/);
+  assert.doesNotMatch(transport, /openbitfun-tray-template/);
 });
 
 test('browser entry points reference generated application favicons', () => {
   for (const [htmlPath, assetDir] of [
-    ['src/web-ui/index.html', 'src/web-ui/public/brand'],
-    ['src/mobile-web/index.html', 'src/mobile-web/public/brand'],
     ['src/apps/relay-server/static/index.html', 'src/apps/relay-server/static/brand'],
-    ['OpenBitFun-Installer/index.html', 'OpenBitFun-Installer/src/assets'],
   ]) {
     const html = readFileSync(htmlPath, 'utf8');
     for (const size of [16, 32]) {
@@ -238,25 +235,6 @@ test('browser entry points reference generated application favicons', () => {
       assert.deepEqual(readFileSync(`${assetDir}/${name}`), readFileSync(`assets/brand/exports/${name}`));
     }
   }
-});
-
-test('HarmonyOS generated media use valid resource identifiers', () => {
-  for (const directory of HARMONY_MEDIA_DIRS) {
-    for (const fileName of readdirSync(directory)) {
-      const resourceName = fileName.replace(/\.[^.]+$/, '');
-      assert.match(
-        resourceName,
-        /^[a-zA-Z0-9_]+$/,
-        `${directory}/${fileName} is not a valid HarmonyOS resource name`,
-      );
-    }
-  }
-
-  const appConfig = readFileSync('src/apps/mobile/harmonyos/AppScope/app.json5', 'utf8');
-  const moduleConfig = readFileSync('src/apps/mobile/harmonyos/entry/src/main/module.json5', 'utf8');
-  assert.match(appConfig, /\$media:openbitfun_app_icon/);
-  assert.match(moduleConfig, /\$media:openbitfun_app_icon/);
-  assert.match(moduleConfig, /\$media:openbitfun_start_window/);
 });
 
 test('ICNS canonicalization rejects malformed containers', () => {
@@ -271,7 +249,7 @@ test('ICNS canonicalization rejects malformed containers', () => {
 
 test('verification email reuses the current mark and the OpenBitFun reference palette', () => {
   const emailMark = readFileSync('src/miniapp-market-web/public/assets/openbitfun-email-app-icon.png');
-  assert.deepEqual(emailMark, readFileSync('src/web-ui/public/brand/openbitfun-app-icon.png'));
+  assert.deepEqual(emailMark, readFileSync('src/apps/relay-server/static/brand/openbitfun-app-icon.png'));
   assert.deepEqual(emailMark, readFileSync('src/crates/services/miniapp-market-service/src/email/app-icon.png'));
   const html = readFileSync('src/crates/services/miniapp-market-service/src/email/sign-in.html', 'utf8');
   const tokens = JSON.parse(readFileSync('design-system/packages/theme-openbitfun/src/reference.tokens.json', 'utf8'));

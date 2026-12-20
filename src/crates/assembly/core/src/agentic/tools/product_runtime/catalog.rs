@@ -2,9 +2,10 @@
 
 use crate::agentic::agents::{get_agent_registry, AgentToolPolicyOverrides};
 use crate::agentic::tools::framework::{Tool, ToolExposure, ToolResult};
-use crate::agentic::tools::registry::{get_global_tool_registry, ToolRef};
+use crate::agentic::tools::implementations::agent_collaboration::with_collaboration_model_policy;
+use crate::agentic::tools::implementations::skills::core_skills::whiteboard_entry;
+use crate::agentic::tools::registry::{get_global_tool_registry, ToolRef, ToolRegistry};
 use crate::agentic::tools::tool_context_runtime::ToolUseContext;
-use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use crate::util::types::ToolDefinition;
 #[cfg(feature = "ptc-runtime")]
 use openbitfun_agent_tools::{
@@ -16,12 +17,13 @@ use openbitfun_agent_tools::{
 use openbitfun_agent_tools::{
     resolve_contextual_tool_manifest, resolve_contextual_visible_tools, ContextualToolManifest,
     ContextualVisibleTools, DynamicToolInfo, GetToolSpecCatalogProvider,
-    GetToolSpecDeferredToolSummary, GetToolSpecExecutionError, GetToolSpecRuntime,
-    ToolCatalogRuntime, ToolCatalogSnapshotProvider, ToolManifestDefinition,
+    GetToolSpecCatalogSnapshot, GetToolSpecDeferredToolSummary, GetToolSpecExecutionError,
+    GetToolSpecRuntime, ToolCatalogRuntime, ToolCatalogSnapshotProvider, ToolManifestDefinition,
     CALL_DEFERRED_TOOL_NAME, GET_TOOL_SPEC_TOOL_NAME,
 };
 #[cfg(feature = "ptc-runtime")]
 use openbitfun_core_types::PtcLanguage;
+use openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS;
 use serde::Serialize;
 #[cfg(feature = "ptc-runtime")]
 use serde_json::json;
@@ -57,19 +59,22 @@ pub struct ToolInfoDto {
 /// same `dynamic_tool_info`. Desktop now delegates here; CLI reuses the same
 /// path so the two hosts never drift.
 pub async fn build_tool_info(tool: &Arc<dyn Tool>) -> ToolInfoDto {
-    let description = tool
-        .description()
-        .await
-        .unwrap_or_else(|_| "No description available".to_string());
-    ToolInfoDto {
-        name: tool.name().to_string(),
-        description,
-        input_schema: tool.input_schema_for_model().await,
-        output_schema: tool.output_schema(),
-        is_readonly: tool.is_readonly(),
-        is_concurrency_safe: tool.is_concurrency_safe(None),
-        dynamic_info: tool.dynamic_tool_info(),
-    }
+    with_collaboration_model_policy(async {
+        let description = tool
+            .description()
+            .await
+            .unwrap_or_else(|_| "No description available".to_string());
+        ToolInfoDto {
+            name: tool.name().to_string(),
+            description,
+            input_schema: tool.input_schema_for_model().await,
+            output_schema: tool.output_schema(),
+            is_readonly: tool.is_readonly(),
+            is_concurrency_safe: tool.is_concurrency_safe(None),
+            dynamic_info: tool.dynamic_tool_info(),
+        }
+    })
+    .await
 }
 
 /// Build the catalog DTO for every tool in the global registry, in registry
@@ -86,13 +91,64 @@ pub async fn build_all_tools_info() -> Vec<ToolInfoDto> {
 
 #[derive(Debug, Clone)]
 pub struct ResolvedToolManifest {
+    pub(crate) whiteboard_skill:
+        Option<openbitfun_agent_runtime::skill_agent_snapshot::SkillSnapshotEntry>,
     pub allowed_tool_names: Vec<String>,
     pub tool_definitions: Vec<ToolDefinition>,
     pub deferred_tool_names: Vec<String>,
     pub deferred_tool_summaries: Vec<GetToolSpecDeferredToolSummary>,
     #[cfg(feature = "ptc-runtime")]
     pub ptc_tool_calling_guide: Option<String>,
+    #[cfg(feature = "ptc-runtime")]
+    pub ptc_direct_tool_names: Vec<String>,
     pub catalog_generation: u64,
+}
+
+impl ResolvedToolManifest {
+    pub fn is_ptc_mode(&self) -> bool {
+        #[cfg(feature = "ptc-runtime")]
+        {
+            self.ptc_tool_calling_guide.is_some()
+        }
+        #[cfg(not(feature = "ptc-runtime"))]
+        {
+            false
+        }
+    }
+
+    /// True when `tool_name` is directly callable by the model in this manifest
+    /// (native tool definition OR direct binding inside Code Mode `RunCode`).
+    pub fn exposes_direct_tool(&self, tool_name: &str) -> bool {
+        #[cfg(feature = "ptc-runtime")]
+        if self.ptc_tool_calling_guide.is_some() {
+            return self
+                .ptc_direct_tool_names
+                .iter()
+                .any(|name| name == tool_name);
+        }
+        self.tool_definitions
+            .iter()
+            .any(|definition| definition.name == tool_name)
+    }
+
+    /// All tool names reachable in this manifest (direct + deferred), used to
+    /// compute runtime context requirements identically in native and Code Mode.
+    pub fn all_visible_tool_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        #[cfg(feature = "ptc-runtime")]
+        if self.ptc_tool_calling_guide.is_some() {
+            names.extend(self.ptc_direct_tool_names.iter().map(String::as_str));
+            names.extend(self.deferred_tool_names.iter().map(String::as_str));
+            return names;
+        }
+        names.extend(
+            self.tool_definitions
+                .iter()
+                .map(|definition| definition.name.as_str()),
+        );
+        names.extend(self.deferred_tool_names.iter().map(String::as_str));
+        names
+    }
 }
 
 #[derive(Clone)]
@@ -101,7 +157,57 @@ pub struct ResolvedVisibleTools {
     pub deferred_tools: Vec<Arc<dyn Tool>>,
 }
 
-fn to_core_tool_definition(definition: ToolManifestDefinition) -> ToolDefinition {
+// Only these built-in calls have a model-facing progress field. Never reserve
+// a parameter on arbitrary plugin, MCP or deferred tool schemas.
+fn supports_activity_label(name: &str) -> bool {
+    matches!(
+        name,
+        "Read"
+            | "LS"
+            | "Glob"
+            | "Grep"
+            | "Edit"
+            | "Write"
+            | "Delete"
+            | "ExecCommand"
+            | "WriteStdin"
+            | "ExecControl"
+            | "RunCode"
+            | "WebSearch"
+            | "WebFetch"
+    )
+}
+
+const ACTIVITY_LABEL: &str = "activity_label";
+
+pub(crate) fn strip_activity_label(name: &str, arguments: &mut Value) {
+    if supports_activity_label(name) {
+        if let Some(args) = arguments.as_object_mut() {
+            args.remove(ACTIVITY_LABEL);
+        }
+    }
+}
+
+fn to_core_tool_definition(mut definition: ToolManifestDefinition) -> ToolDefinition {
+    // Ask for the label first so it can be displayed even while a large
+    // program or file payload is still streaming. Older calls omit it.
+    if supports_activity_label(&definition.name) {
+        let schema = &mut definition.parameters;
+        schema["properties"][ACTIVITY_LABEL] = serde_json::json!({
+            "type": "string",
+            "description": "Write first. Name the current goal in the user's language, e.g. 'Checking sign-in redirects'. One short phrase, no commands, counts, secrets or results."
+        });
+        if let Some(order) = schema
+            .get_mut("x-property-order")
+            .and_then(Value::as_array_mut)
+        {
+            order.insert(0, Value::String(ACTIVITY_LABEL.into()));
+        } else {
+            // Providers otherwise put required fields (e.g. Write's entire
+            // payload) before any optional property.
+            schema["x-property-order"] = serde_json::json!([ACTIVITY_LABEL]);
+        }
+    }
     ToolDefinition {
         name: definition.name,
         description: definition.description,
@@ -133,6 +239,7 @@ impl From<ContextualToolManifest<dyn Tool>> for ResolvedToolManifest {
             .collect();
 
         Self {
+            whiteboard_skill: None,
             allowed_tool_names: value.allowed_tool_names,
             tool_definitions: value
                 .tool_definitions
@@ -143,6 +250,8 @@ impl From<ContextualToolManifest<dyn Tool>> for ResolvedToolManifest {
             deferred_tool_summaries,
             #[cfg(feature = "ptc-runtime")]
             ptc_tool_calling_guide: None,
+            #[cfg(feature = "ptc-runtime")]
+            ptc_direct_tool_names: Vec::new(),
             catalog_generation: 0,
         }
     }
@@ -174,9 +283,9 @@ impl GetToolSpecCatalogProvider<dyn Tool, ToolUseContext> for ProductToolCatalog
     ) -> Result<Vec<ToolRef>, String> {
         match context {
             Some(context) => self
-                .contextual_deferred_tools(context)
+                .get_tool_spec_snapshot(context, &[])
                 .await
-                .map_err(|error| error.to_string()),
+                .map(|snapshot| snapshot.deferred_tools),
             None => Ok(self.default_deferred_tools().await),
         }
     }
@@ -187,11 +296,36 @@ impl GetToolSpecCatalogProvider<dyn Tool, ToolUseContext> for ProductToolCatalog
     ) -> Result<Vec<ToolRef>, String> {
         match context {
             Some(context) => self
-                .contextual_available_tools(context)
+                .get_tool_spec_snapshot(context, &[])
                 .await
-                .map_err(|error| error.to_string()),
+                .map(|mut snapshot| {
+                    snapshot.direct_tools.extend(snapshot.deferred_tools);
+                    snapshot.direct_tools
+                }),
             None => Ok(self.default_deferred_tools().await),
         }
+    }
+
+    async fn get_tool_spec_snapshot(
+        &self,
+        context: &ToolUseContext,
+        _names: &[&str],
+    ) -> Result<GetToolSpecCatalogSnapshot<dyn Tool>, String> {
+        let agent_type = context
+            .agent_type
+            .as_deref()
+            .ok_or_else(|| "GetToolSpec requires agent type context".to_string())?;
+        let policy = get_agent_registry()
+            .get_agent_tool_policy(agent_type, context.workspace_id())
+            .await;
+        let (catalog_generation, visible) =
+            product_visible_snapshot(&policy.allowed_tools, &policy.exposure_overrides, context)
+                .await;
+        Ok(GetToolSpecCatalogSnapshot {
+            catalog_generation,
+            direct_tools: visible.direct_tools,
+            deferred_tools: visible.deferred_tools,
+        })
     }
 
     async fn catalog_generation(&self) -> u64 {
@@ -219,11 +353,21 @@ impl ProductToolCatalogProvider {
         exposure_overrides: &AgentToolPolicyOverrides,
         context: &ToolUseContext,
     ) -> (Vec<String>, AgentToolPolicyOverrides) {
-        let allowed_tools = allowed_tools
+        let mut allowed_tools = allowed_tools
             .iter()
             .filter(|tool_name| context.runtime_tool_restrictions.is_tool_allowed(tool_name))
             .cloned()
             .collect::<Vec<_>>();
+        // Auto-admit FindSkill whenever Skill is allowed (for legacy/custom configs
+        // that predate FindSkill), unless runtime restrictions explicitly deny it.
+        if allowed_tools.iter().any(|name| name == "Skill")
+            && !allowed_tools.iter().any(|name| name == "FindSkill")
+            && context
+                .runtime_tool_restrictions
+                .is_tool_allowed("FindSkill")
+        {
+            allowed_tools.push("FindSkill".to_string());
+        }
         if Self::deferred_tool_loading_enabled(context) {
             return (allowed_tools, exposure_overrides.clone());
         }
@@ -251,52 +395,6 @@ impl ProductToolCatalogProvider {
             .filter(|tool| tool.default_exposure() == ToolExposure::Deferred)
             .collect()
     }
-
-    async fn contextual_deferred_tools(
-        &self,
-        context: &ToolUseContext,
-    ) -> OpenBitFunResult<Vec<ToolRef>> {
-        let agent_type = context.agent_type.as_deref().ok_or_else(|| {
-            OpenBitFunError::Validation("GetToolSpec requires agent type context".to_string())
-        })?;
-        let workspace_id = context.workspace_id();
-        let agent_registry = get_agent_registry();
-        let policy = agent_registry
-            .get_agent_tool_policy(agent_type, workspace_id)
-            .await;
-        let (allowed_tools, exposure_overrides) = Self::resolve_manifest_inputs(
-            &policy.allowed_tools,
-            &policy.exposure_overrides,
-            context,
-        );
-        let visible_tools =
-            resolve_product_visible_tools(&allowed_tools, &exposure_overrides, context).await;
-        Ok(visible_tools.deferred_tools)
-    }
-
-    async fn contextual_available_tools(
-        &self,
-        context: &ToolUseContext,
-    ) -> OpenBitFunResult<Vec<ToolRef>> {
-        let agent_type = context.agent_type.as_deref().ok_or_else(|| {
-            OpenBitFunError::Validation("GetToolSpec requires agent type context".to_string())
-        })?;
-        let workspace_id = context.workspace_id();
-        let agent_registry = get_agent_registry();
-        let policy = agent_registry
-            .get_agent_tool_policy(agent_type, workspace_id)
-            .await;
-        let (allowed_tools, exposure_overrides) = Self::resolve_manifest_inputs(
-            &policy.allowed_tools,
-            &policy.exposure_overrides,
-            context,
-        );
-        let visible_tools =
-            resolve_product_visible_tools(&allowed_tools, &exposure_overrides, context).await;
-        let mut tools = visible_tools.direct_tools;
-        tools.extend(visible_tools.deferred_tools);
-        Ok(tools)
-    }
 }
 
 pub(crate) fn product_get_tool_spec_runtime(
@@ -316,38 +414,26 @@ pub(crate) async fn resolve_product_visible_tools(
     exposure_overrides: &AgentToolPolicyOverrides,
     context: &ToolUseContext,
 ) -> ContextualVisibleTools<dyn Tool> {
-    let (mut allowed_tools, exposure_overrides) =
-        ProductToolCatalogProvider::resolve_manifest_inputs(
-            allowed_tools,
-            exposure_overrides,
-            context,
-        );
-    let tool_snapshot = contextual_tool_snapshot(context).await;
-    append_selected_plugin_tool_names(&mut allowed_tools, &tool_snapshot, context).await;
-    resolve_contextual_visible_tools(
-        &tool_snapshot,
-        &allowed_tools,
-        &exposure_overrides,
-        context,
-        GET_TOOL_SPEC_TOOL_NAME,
-    )
-    .await
+    product_visible_snapshot(allowed_tools, exposure_overrides, context)
+        .await
+        .1
 }
 
-pub(crate) async fn resolve_product_tool_manifest(
+async fn product_visible_snapshot(
     allowed_tools: &[String],
     exposure_overrides: &AgentToolPolicyOverrides,
     context: &ToolUseContext,
-) -> ContextualToolManifest<dyn Tool> {
+) -> (u64, ContextualVisibleTools<dyn Tool>) {
     let (mut allowed_tools, exposure_overrides) =
         ProductToolCatalogProvider::resolve_manifest_inputs(
             allowed_tools,
             exposure_overrides,
             context,
         );
-    let tool_snapshot = contextual_tool_snapshot(context).await;
+    let (generation, tool_snapshot) =
+        contextual_tool_snapshot(&get_global_tool_registry(), context).await;
     append_selected_plugin_tool_names(&mut allowed_tools, &tool_snapshot, context).await;
-    let mut manifest = resolve_contextual_tool_manifest(
+    let visible = resolve_contextual_visible_tools(
         &tool_snapshot,
         &allowed_tools,
         &exposure_overrides,
@@ -355,30 +441,59 @@ pub(crate) async fn resolve_product_tool_manifest(
         GET_TOOL_SPEC_TOOL_NAME,
     )
     .await;
+    (generation, visible)
+}
 
-    #[cfg(feature = "ptc-runtime")]
-    if context_is_ptc_mode(context) {
-        // PTC keeps deferred tools out of the initial full schema. Their
-        // generated SDK is attached to the prompt reminder by the resolved
-        // manifest facade below.
-        let language = ptc_language(context);
-        manifest.tool_definitions = vec![ToolManifestDefinition::new(
-            PTC_RUN_CODE_TOOL_NAME,
-            ptc_run_code_description_for_language(language),
-            ptc_run_code_input_schema_for_language(language),
-        )];
-        if !manifest
-            .allowed_tool_names
-            .iter()
-            .any(|name| name == PTC_RUN_CODE_TOOL_NAME)
-        {
-            manifest
+pub(crate) async fn resolve_product_tool_manifest(
+    registry: &tokio::sync::RwLock<ToolRegistry>,
+    allowed_tools: &[String],
+    exposure_overrides: &AgentToolPolicyOverrides,
+    context: &ToolUseContext,
+) -> ContextualToolManifest<dyn Tool> {
+    with_collaboration_model_policy(async {
+        let (mut allowed_tools, exposure_overrides) =
+            ProductToolCatalogProvider::resolve_manifest_inputs(
+                allowed_tools,
+                exposure_overrides,
+                context,
+            );
+        let (_, tool_snapshot) = contextual_tool_snapshot(registry, context).await;
+        append_selected_plugin_tool_names(&mut allowed_tools, &tool_snapshot, context).await;
+        #[cfg_attr(not(feature = "ptc-runtime"), allow(unused_mut))]
+        let mut manifest = resolve_contextual_tool_manifest(
+            &tool_snapshot,
+            &allowed_tools,
+            &exposure_overrides,
+            context,
+            GET_TOOL_SPEC_TOOL_NAME,
+        )
+        .await;
+
+        #[cfg(feature = "ptc-runtime")]
+        if context_is_ptc_mode(context) {
+            // PTC keeps deferred tools out of the initial full schema. Their
+            // generated SDK is attached to the prompt reminder by the resolved
+            // manifest facade below.
+            let language = ptc_language(context);
+            manifest.tool_definitions = vec![ToolManifestDefinition::new(
+                PTC_RUN_CODE_TOOL_NAME,
+                ptc_run_code_description_for_language(language),
+                ptc_run_code_input_schema_for_language(language),
+            )];
+            if !manifest
                 .allowed_tool_names
-                .push(PTC_RUN_CODE_TOOL_NAME.to_string());
+                .iter()
+                .any(|name| name == PTC_RUN_CODE_TOOL_NAME)
+            {
+                manifest
+                    .allowed_tool_names
+                    .push(PTC_RUN_CODE_TOOL_NAME.to_string());
+            }
         }
-    }
 
-    manifest
+        manifest
+    })
+    .await
 }
 
 #[cfg(feature = "ptc-runtime")]
@@ -515,29 +630,31 @@ async fn append_selected_plugin_tool_names(
     let _ = (allowed_tools, tool_snapshot, context);
 }
 
-async fn contextual_tool_snapshot(context: &ToolUseContext) -> Vec<ToolRef> {
+async fn contextual_tool_snapshot(
+    registry: &tokio::sync::RwLock<ToolRegistry>,
+    context: &ToolUseContext,
+) -> (u64, Vec<ToolRef>) {
     #[cfg(feature = "external-sources")]
-    {
-        if !context.is_remote() {
-            crate::external_sources::ensure_external_source_workspace_runtime(
-                context.workspace_id(),
-            )
+    if !context.is_remote() {
+        crate::external_sources::ensure_external_source_workspace_runtime(context.workspace_id())
             .await;
-        }
-        let registry = get_global_tool_registry();
-        let tools = registry.read().await.get_all_tools();
-        return tools
-            .into_iter()
-            .filter_map(|tool| {
-                crate::external_tools::resolve_external_tool_for_context(tool, context)
-            })
-            .collect();
     }
     #[cfg(not(feature = "external-sources"))]
-    {
-        let _ = context;
-        get_global_tool_registry().read().await.get_all_tools()
-    }
+    let _ = context;
+    // Bind the generation to the same registry read as the tool handles.
+    let (generation, tools) = {
+        let registry = registry.read().await;
+        (
+            registry.current_snapshot_generation(),
+            registry.get_all_tools(),
+        )
+    };
+    #[cfg(feature = "external-sources")]
+    let tools = tools
+        .into_iter()
+        .filter_map(|tool| crate::external_tools::resolve_external_tool_for_context(tool, context))
+        .collect();
+    (generation, tools)
 }
 
 pub(crate) async fn resolve_product_resolved_visible_tools(
@@ -555,48 +672,108 @@ pub(crate) async fn resolve_product_resolved_tool_manifest(
     exposure_overrides: &AgentToolPolicyOverrides,
     context: &ToolUseContext,
 ) -> ResolvedToolManifest {
-    let contextual_manifest =
-        resolve_product_tool_manifest(allowed_tools, exposure_overrides, context).await;
-    #[cfg(feature = "ptc-runtime")]
-    let ptc_tool_calling_guide = if context_is_ptc_mode(context) {
-        let include_deferred_tool_apis =
-            ProductToolCatalogProvider::deferred_tool_loading_enabled(context)
-                && !contextual_manifest.deferred_tool_names.is_empty();
-        let mut ptc_tools = contextual_manifest.direct_tools.clone();
-        for tool in &contextual_manifest.deferred_tools {
-            if !ptc_tools
-                .iter()
-                .any(|existing| existing.name() == tool.name())
-            {
-                ptc_tools.push(tool.clone());
-            }
-        }
-        let contracts = build_ptc_contracts(
-            &ptc_tools,
-            &contextual_manifest.deferred_tool_names,
-            context,
-        )
-        .await;
-        let language = ptc_language(context);
-        let sdk_source =
-            render_ptc_sdk_with_options(&contracts, language, include_deferred_tool_apis);
-        Some(render_ptc_tool_calling_guide_for_language(
-            &sdk_source,
-            language,
-            include_deferred_tool_apis,
-        ))
-    } else {
-        None
-    };
+    resolved_manifest_from_registry(
+        get_global_tool_registry().as_ref(),
+        allowed_tools,
+        exposure_overrides,
+        context,
+    )
+    .await
+}
 
-    let mut manifest: ResolvedToolManifest = contextual_manifest.into();
-    let provider = ProductToolCatalogProvider;
-    manifest.catalog_generation = provider.catalog_generation().await;
-    #[cfg(feature = "ptc-runtime")]
-    {
-        manifest.ptc_tool_calling_guide = ptc_tool_calling_guide;
-    }
-    manifest
+pub(crate) async fn resolved_manifest_from_registry(
+    registry: &tokio::sync::RwLock<ToolRegistry>,
+    allowed_tools: &[String],
+    exposure_overrides: &AgentToolPolicyOverrides,
+    context: &ToolUseContext,
+) -> ResolvedToolManifest {
+    with_collaboration_model_policy(async {
+        let contextual_manifest =
+            resolve_product_tool_manifest(registry, allowed_tools, exposure_overrides, context)
+                .await;
+        let direct = |name: &str| {
+            contextual_manifest
+                .direct_tools
+                .iter()
+                .any(|tool| tool.name() == name)
+        };
+        let has_board = contextual_manifest
+            .deferred_tool_names
+            .iter()
+            .any(|name| WHITEBOARD_SCENE_TOOLS.contains(&name.as_str()));
+        let whiteboard_skill = if has_board && direct("Skill") && direct("FindSkill") {
+            whiteboard_entry(context.agent_type.as_deref().unwrap_or_default()).await
+        } else {
+            None
+        };
+        let advertise_board_tools = whiteboard_skill.is_none();
+        // Project discovery only. GetToolSpec, CallDeferredTool and nested PTC
+        // calls must retain exactly the same admission and availability checks.
+        let listed = |name: &str| advertise_board_tools || !WHITEBOARD_SCENE_TOOLS.contains(&name);
+        #[cfg(feature = "ptc-runtime")]
+        let (ptc_tool_calling_guide, ptc_direct_tool_names) = if context_is_ptc_mode(context) {
+            let include_deferred_tool_apis =
+                ProductToolCatalogProvider::deferred_tool_loading_enabled(context)
+                    && !contextual_manifest.deferred_tool_names.is_empty();
+            let direct_names = contextual_manifest
+                .direct_tools
+                .iter()
+                .map(|tool| tool.name())
+                .filter(|name| {
+                    !matches!(
+                        *name,
+                        GET_TOOL_SPEC_TOOL_NAME | CALL_DEFERRED_TOOL_NAME | PTC_RUN_CODE_TOOL_NAME
+                    )
+                })
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            let mut ptc_tools = contextual_manifest.direct_tools.clone();
+            for tool in &contextual_manifest.deferred_tools {
+                if !listed(tool.name()) {
+                    continue;
+                }
+                if !ptc_tools
+                    .iter()
+                    .any(|existing| existing.name() == tool.name())
+                {
+                    ptc_tools.push(tool.clone());
+                }
+            }
+            let contracts = build_ptc_contracts(
+                &ptc_tools,
+                &contextual_manifest.deferred_tool_names,
+                context,
+            )
+            .await;
+            let language = ptc_language(context);
+            let sdk_source =
+                render_ptc_sdk_with_options(&contracts, language, include_deferred_tool_apis);
+            (
+                Some(render_ptc_tool_calling_guide_for_language(
+                    &sdk_source,
+                    language,
+                    include_deferred_tool_apis,
+                )),
+                direct_names,
+            )
+        } else {
+            (None, Vec::new())
+        };
+
+        let mut manifest: ResolvedToolManifest = contextual_manifest.into();
+        manifest.whiteboard_skill = whiteboard_skill;
+        manifest
+            .deferred_tool_summaries
+            .retain(|summary| listed(&summary.name));
+        manifest.catalog_generation = registry.read().await.current_snapshot_generation();
+        #[cfg(feature = "ptc-runtime")]
+        {
+            manifest.ptc_tool_calling_guide = ptc_tool_calling_guide;
+            manifest.ptc_direct_tool_names = ptc_direct_tool_names;
+        }
+        manifest
+    })
+    .await
 }
 
 pub(crate) async fn resolve_product_readonly_enabled_tools() -> Vec<ToolRef> {
@@ -606,15 +783,34 @@ pub(crate) async fn resolve_product_readonly_enabled_tools() -> Vec<ToolRef> {
         .await
 }
 
+#[cfg(feature = "ptc-runtime")]
+pub(crate) async fn resolve_product_deferred_tool_detail(
+    name: &str,
+    context: &ToolUseContext,
+) -> Result<openbitfun_agent_tools::GetToolSpecDetail, String> {
+    with_collaboration_model_policy(
+        openbitfun_agent_tools::resolve_get_tool_spec_detail_from_provider(
+            &ProductToolCatalogProvider,
+            name,
+            context,
+            GET_TOOL_SPEC_TOOL_NAME,
+        ),
+    )
+    .await
+}
+
 pub(crate) async fn resolve_product_get_tool_spec_results(
     input: &Value,
     context: &ToolUseContext,
     get_tool_spec_tool_name: &str,
 ) -> Result<Vec<ToolResult>, GetToolSpecExecutionError> {
-    let provider = ProductToolCatalogProvider;
-    GetToolSpecRuntime::new(&provider, get_tool_spec_tool_name)
-        .call_results(input, &context.loaded_deferred_tool_specs, context)
-        .await
+    with_collaboration_model_policy(async {
+        let provider = ProductToolCatalogProvider;
+        GetToolSpecRuntime::new(&provider, get_tool_spec_tool_name)
+            .call_results(input, &context.loaded_deferred_tool_specs, context)
+            .await
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -759,6 +955,31 @@ mod tests {
         context
     }
 
+    #[tokio::test]
+    async fn turn_manifest_reads_the_executing_registry() {
+        let mut registry = crate::agentic::tools::registry::ToolRegistry::new();
+        let name = "InjectedCatalogTool";
+        registry.register_tool(Arc::new(SelectedCatalogTool {
+            name,
+            provider: None,
+        }));
+        let registry = tokio::sync::RwLock::new(registry);
+        let allowed = vec![name.to_string()];
+        let policy = AgentToolPolicyOverrides::default();
+        let context = tool_context(None);
+        let before =
+            super::resolved_manifest_from_registry(&registry, &allowed, &policy, &context).await;
+        assert!(before.tool_definitions.iter().any(|tool| tool.name == name));
+        registry.write().await.unregister_tool(name).unwrap();
+        let after =
+            super::resolved_manifest_from_registry(&registry, &allowed, &policy, &context).await;
+        assert!(!after.tool_definitions.iter().any(|tool| tool.name == name));
+        assert_eq!(
+            after.catalog_generation,
+            registry.read().await.current_snapshot_generation()
+        );
+    }
+
     fn context_without_agent_type() -> ToolUseContext {
         tool_context(None)
     }
@@ -774,6 +995,7 @@ mod tests {
         let allowed_tools = vec!["Read".to_string(), "SessionHistory".to_string()];
 
         let manifest = resolve_product_tool_manifest(
+            super::get_global_tool_registry().as_ref(),
             &allowed_tools,
             &AgentToolPolicyOverrides::default(),
             &context,
@@ -801,7 +1023,7 @@ mod tests {
             .iter()
             .find(|definition| definition.name == PTC_RUN_CODE_TOOL_NAME)
             .is_some_and(|definition| {
-                definition.description.contains("TypeScript program")
+                definition.description.contains("JavaScript/TypeScript")
                     && !definition.description.contains("Generated SDK")
                     && !definition.description.contains("ToolArgsMap")
             }));
@@ -827,14 +1049,18 @@ mod tests {
             .iter()
             .find(|definition| definition.name == PTC_RUN_CODE_TOOL_NAME)
             .expect("PTC manifest should expose RunCode");
-        assert!(!run_code.description.contains("ToolArgsMap"));
+        assert!(!run_code.description.contains("declare function Read"));
+        assert_eq!(run_code.parameters["x-property-order"][0], "activity_label");
+        assert_eq!(run_code.parameters["required"], json!(["code"]));
         let guide = manifest
             .ptc_tool_calling_guide
             .as_deref()
             .expect("resolved PTC manifest should carry the SDK guide");
-        assert!(guide.starts_with("# Tool Calling Guide\n"));
-        assert!(guide.contains("ToolArgsMap"));
+        assert!(guide.starts_with("# Tool Calling Guide (Code Mode)\n"));
+        assert!(guide.contains("declare function Read"));
         assert!(guide.contains("SessionHistory"));
+        assert!(manifest.exposes_direct_tool("Read"));
+        assert!(!manifest.exposes_direct_tool("SessionHistory"));
     }
 
     #[cfg(feature = "ptc-runtime")]
@@ -861,9 +1087,7 @@ mod tests {
             .find(|definition| definition.name == PTC_RUN_CODE_TOOL_NAME)
             .expect("Python PTC manifest should expose RunCode");
         assert!(run_code.description.contains("Python program"));
-        assert!(run_code
-            .description
-            .contains("Do not emit TypeScript/JavaScript"));
+        assert!(run_code.description.contains("Python syntax only"));
         assert_eq!(run_code.parameters["properties"]["code"]["type"], "string");
         assert_eq!(
             run_code.parameters["properties"]["code"]["description"],
@@ -890,9 +1114,7 @@ mod tests {
         .await;
         let sdk = openbitfun_agent_tools::render_ptc_typescript_sdk(&contracts);
 
-        assert!(sdk.contains(
-            "/** Deferred tool: load its definition with tools.getToolSpec(\"mcp__github__search_repos\") first"
-        ));
+        assert!(sdk.contains("// - mcp__github__search_repos\n"));
         assert!(!sdk.contains("Search repositories through GitHub MCP"));
         assert!(!sdk.contains(" (GitHub)"));
     }
@@ -923,12 +1145,13 @@ mod tests {
             .expect("resolved PTC manifest should carry the SDK guide");
         assert!(!guide.contains("getToolSpec(name: string)"));
         assert!(!guide.contains("callTool(name: string, args: Record<string, unknown>)"));
-        assert!(!guide.contains("deferred tools"));
+        assert!(!guide.contains("deferred"));
     }
 
     #[tokio::test]
     async fn missing_presentation_mode_keeps_native_manifest() {
         let manifest = resolve_product_tool_manifest(
+            super::get_global_tool_registry().as_ref(),
             &["Read".to_string()],
             &AgentToolPolicyOverrides::default(),
             &tool_context(Some("Standard")),
@@ -996,11 +1219,6 @@ mod tests {
         assert!(exec["properties"].get("exit_code").is_some());
         assert!(exec["properties"].get("chunk_id").is_none());
         assert!(exec["properties"].get("shell").is_none());
-
-        let time = schema_for("GetTime");
-        assert!(time["properties"].get("local_time").is_some());
-        assert!(time["properties"].get("unix_timestamp_seconds").is_some());
-        assert!(time["properties"].get("unix_timestamp_millis").is_none());
     }
 
     #[cfg(feature = "opencode-plugin-host")]
@@ -1137,6 +1355,7 @@ mod tests {
             .extend(["Read".to_string(), "SessionHistory".to_string()]);
 
         let manifest = resolve_product_tool_manifest(
+            super::get_global_tool_registry().as_ref(),
             &allowed_tools,
             &AgentToolPolicyOverrides::default(),
             &context,
@@ -1281,6 +1500,160 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_whiteboard_tools_are_deferred_except_in_minimal_where_they_are_absent() {
+        use crate::agentic::agents::{builtin_agent_specs, AgentCategory, RuntimeContextNeeds};
+        use openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS;
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = tokio::sync::RwLock::new(create_tool_registry());
+        for spec in builtin_agent_specs()
+            .into_iter()
+            .filter(|s| s.category == AgentCategory::Mode)
+        {
+            let mode = (spec.factory)();
+            let mut context = tool_context(Some(mode.id()));
+            context.workspace = Some(crate::agentic::WorkspaceBinding::new(
+                Some("ws".into()),
+                dir.path().into(),
+            ));
+            context.session_id = Some("session".into());
+            context.custom_data.insert(
+                "whiteboardContext".into(),
+                json!({
+                    "sessionId": "session", "workspaceId": "ws", "scope": "session"
+                })
+                .to_string()
+                .into(),
+            );
+            let manifest = super::resolved_manifest_from_registry(
+                &registry,
+                &mode.default_tools(),
+                mode.tool_exposure_overrides(),
+                &context,
+            )
+            .await;
+            let expected = mode.id() != "Minimal";
+            let as_skill = matches!(mode.id(), "Standard" | "Creative" | "Claw" | "Ultimate");
+            assert_eq!(
+                manifest.whiteboard_skill.is_some(),
+                as_skill,
+                "{}",
+                mode.id()
+            );
+            for &name in WHITEBOARD_SCENE_TOOLS {
+                assert_eq!(
+                    manifest
+                        .deferred_tool_summaries
+                        .iter()
+                        .any(|t| t.name == name),
+                    expected && !as_skill,
+                    "{}: {name}",
+                    mode.id()
+                );
+                assert!(!manifest.exposes_direct_tool(name), "{}: {name}", mode.id());
+                assert_eq!(
+                    manifest.deferred_tool_names.iter().any(|t| t == name),
+                    expected,
+                    "{}: {name}",
+                    mode.id()
+                );
+            }
+            assert_eq!(
+                RuntimeContextNeeds::from_tool_names(manifest.all_visible_tool_names()).whiteboard,
+                expected
+            );
+            if mode.id() == "Standard" {
+                let specs = resolve_product_get_tool_spec_results(
+                    &json!({"tool_name": "get_scene_content"}),
+                    &context,
+                    GET_TOOL_SPEC_TOOL_NAME,
+                )
+                .await
+                .unwrap();
+                assert!(
+                    matches!(&specs[0], ToolResult::Result { data, .. } if data["input_schema"].is_object())
+                );
+                context
+                    .custom_data
+                    .insert(DEFERRED_TOOL_LOADING_CONTEXT_KEY.into(), json!(false));
+                let direct = super::resolved_manifest_from_registry(
+                    &registry,
+                    &mode.default_tools(),
+                    mode.tool_exposure_overrides(),
+                    &context,
+                )
+                .await;
+                assert!(direct.whiteboard_skill.is_none());
+                assert!(WHITEBOARD_SCENE_TOOLS
+                    .iter()
+                    .all(|name| direct.exposes_direct_tool(name)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn whiteboard_catalog_summaries_keep_full_descriptions_in_get_tool_spec() {
+        let registry = create_tool_registry();
+        let context = tool_context(Some("Standard"));
+        for name in openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS
+            .iter()
+            .copied()
+            .chain(["ProposeWhiteboardChanges"])
+        {
+            let tool = registry.get_tool(name).unwrap();
+            let summary = tool.short_description();
+            let detail =
+                openbitfun_agent_tools::contextual_tool_spec(tool.as_ref(), &context).await;
+            let action = summary.strip_prefix("Whiteboard: ").expect(name);
+            assert!(
+                !action.trim().is_empty() && !action.contains("Whiteboard:"),
+                "{name}"
+            );
+            assert!(summary.len() < detail.description.len(), "{name}");
+            if name == "edit_scene_content" {
+                assert!(!summary.contains("tempId"));
+                assert!(detail.description.contains("tempId"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_whiteboard_can_load_its_deferred_proposal_from_the_snapshot() {
+        use crate::agentic::agents::{Agent, PersonalWhiteboardAgent};
+        let agent = PersonalWhiteboardAgent;
+        let mut context = tool_context(Some(agent.id()));
+        context.runtime_tool_restrictions =
+            openbitfun_agent_tools::miniapp_agent_run_tool_restrictions(
+                Some(
+                    &json!({"surface":"miniapp_agent","contextScope":"0123456789abcdef0123456789abcdef"}),
+                ),
+                Some("miniapp-agent:builtin-mind-map:run-1"),
+            );
+        let manifest = resolve_product_resolved_tool_manifest(
+            &agent.default_tools(),
+            agent.tool_exposure_overrides(),
+            &context,
+        )
+        .await;
+        assert_eq!(manifest.deferred_tool_names, ["ProposeWhiteboardChanges"]);
+        for name in [GET_TOOL_SPEC_TOOL_NAME, CALL_DEFERRED_TOOL_NAME] {
+            assert!(manifest.exposes_direct_tool(name));
+            assert!(context.runtime_tool_restrictions.is_tool_allowed(name));
+        }
+        let results = resolve_product_get_tool_spec_results(
+            &json!({"tool_name": "ProposeWhiteboardChanges"}),
+            &context,
+            GET_TOOL_SPEC_TOOL_NAME,
+        )
+        .await
+        .unwrap();
+        let ToolResult::Result { data, .. } = &results[0] else {
+            panic!("expected a proposal schema");
+        };
+        assert_eq!(data["input_schema"]["required"], json!(["summary"]));
+    }
+
+    #[tokio::test]
     async fn disabled_deferred_tool_loading_exposes_builtin_and_mcp_tools_directly() {
         let registry = create_tool_registry();
         let tool_snapshot = vec![
@@ -1410,6 +1783,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_tool_spec_batch_resolves_mcp_and_builtin_from_one_snapshot() {
+        use openbitfun_agent_tools::{GetToolSpecCatalogSnapshot, GetToolSpecRuntime};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BatchProvider(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl GetToolSpecCatalogProvider<dyn Tool, ToolUseContext> for BatchProvider {
+            async fn deferred_tools_for_get_tool_spec(
+                &self,
+                _: Option<&ToolUseContext>,
+            ) -> Result<Vec<ToolRef>, String> {
+                panic!("unexpected per-tool catalog lookup")
+            }
+
+            async fn get_tool_spec_snapshot(
+                &self,
+                _: &ToolUseContext,
+                names: &[&str],
+            ) -> Result<GetToolSpecCatalogSnapshot<dyn Tool>, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(
+                    names,
+                    &["mcp__github__search_repos", "Missing", "SessionHistory"]
+                );
+                Ok(GetToolSpecCatalogSnapshot {
+                    catalog_generation: 42,
+                    deferred_tools: vec![
+                        Arc::new(DeferredMcpCatalogTool),
+                        create_tool_registry().get_tool("SessionHistory").unwrap(),
+                    ],
+                    direct_tools: vec![],
+                })
+            }
+        }
+
+        let provider = BatchProvider(AtomicUsize::new(0));
+        let runtime = GetToolSpecRuntime::new(&provider, GET_TOOL_SPEC_TOOL_NAME);
+        let input = json!({"tool_names": ["mcp__github__search_repos", "Missing", "SessionHistory", "Missing"]});
+        let results = runtime
+            .call_results(&input, &[], &tool_context(Some("Claw")))
+            .await
+            .unwrap();
+        assert_eq!(provider.0.load(Ordering::Relaxed), 1);
+        let [ToolResult::Result {
+            data,
+            result_for_assistant: Some(text),
+            ..
+        }] = results.as_slice()
+        else {
+            panic!("expected one result")
+        };
+        let items = data["results"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["input_schema"]["required"], json!(["query"]));
+        assert_eq!(items[1]["status"], "unavailable");
+        assert_eq!(items[2]["tool_name"], "SessionHistory");
+        for i in [0, 2] {
+            assert_eq!(items[i]["status"], "loaded");
+            assert_eq!(items[i]["catalog_generation"], 42);
+            assert!(items[i]["spec_fingerprint"].is_string());
+        }
+        assert_eq!(text.matches("<tool_spec name=").count(), 2);
+        assert!(text.contains("Search GitHub repositories"));
+    }
+
+    #[tokio::test]
+    async fn get_tool_spec_batch_uses_remote_context_and_keeps_the_manifest_stable() {
+        let mut context = tool_context(Some("Claw"));
+        let root = "/srv/project";
+        let identity = crate::service::remote_ssh::workspace_state::workspace_session_identity(
+            root,
+            Some("remote-connection"),
+            Some("remote.example"),
+        )
+        .unwrap();
+        context.workspace = Some(crate::agentic::WorkspaceBinding::new_remote(
+            Some("remote-workspace".into()),
+            root.into(),
+            "remote-connection".into(),
+            "Remote".into(),
+            identity,
+        ));
+        context
+            .runtime_tool_restrictions
+            .denied_tool_names
+            .insert("WebFetch".into());
+        let allowed = vec!["Read".into(), "SessionHistory".into(), "WebFetch".into()];
+        let policy = AgentToolPolicyOverrides::default();
+        let before = resolve_product_resolved_tool_manifest(&allowed, &policy, &context).await;
+        let input = json!({"tool_names": ["SessionHistory", "Read", "WebFetch", "SessionHistory"]});
+        let results =
+            resolve_product_get_tool_spec_results(&input, &context, GET_TOOL_SPEC_TOOL_NAME)
+                .await
+                .unwrap();
+        let [ToolResult::Result { data, .. }] = results.as_slice() else {
+            panic!("expected a single batch result")
+        };
+        let items = &data["results"];
+        assert_eq!(items.as_array().unwrap().len(), 3);
+        assert_eq!(items[0]["status"], "loaded");
+        assert_eq!(items[1]["status"], "already_available");
+        assert_eq!(items[2]["status"], "unavailable");
+        assert!(items[2].get("input_schema").is_none());
+
+        context
+            .loaded_deferred_tool_specs
+            .push(serde_json::from_value(items[0].clone()).unwrap());
+        let after = resolve_product_resolved_tool_manifest(&allowed, &policy, &context).await;
+        assert_eq!(
+            serde_json::to_value(&before.tool_definitions).unwrap(),
+            serde_json::to_value(&after.tool_definitions).unwrap()
+        );
+        let results =
+            resolve_product_get_tool_spec_results(&input, &context, GET_TOOL_SPEC_TOOL_NAME)
+                .await
+                .unwrap();
+        let [ToolResult::Result { data, .. }] = results.as_slice() else {
+            panic!("expected a single batch result")
+        };
+        assert_eq!(data["results"][0]["status"], "already_loaded");
+    }
+
+    #[tokio::test]
     async fn product_get_tool_spec_returns_assistant_hint_for_direct_tool() {
         let results = resolve_product_get_tool_spec_results(
             &json!({ "tool_name": "Read" }),
@@ -1461,6 +1958,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn activity_label_is_optional_and_only_advertised_on_owned_model_calls() {
+        let manifest = resolve_product_resolved_tool_manifest(
+            &[
+                "Read".into(),
+                "ExecCommand".into(),
+                "Write".into(),
+                "AskUserQuestion".into(),
+            ],
+            &AgentToolPolicyOverrides::default(),
+            &tool_context(Some("test-agent")),
+        )
+        .await;
+        for (name, required) in [
+            ("Read", "file_path"),
+            ("ExecCommand", "cmd"),
+            ("Write", "payload"),
+        ] {
+            let schema = &manifest
+                .tool_definitions
+                .iter()
+                .find(|tool| tool.name == name)
+                .expect(name)
+                .parameters;
+            assert_eq!(schema["properties"]["activity_label"]["type"], "string");
+            assert_eq!(schema["required"], json!([required]));
+            assert_eq!(schema["x-property-order"][0], "activity_label");
+        }
+        let question = manifest
+            .tool_definitions
+            .iter()
+            .find(|tool| tool.name == "AskUserQuestion")
+            .expect("question");
+        assert!(question.parameters["properties"]
+            .get("activity_label")
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn product_manifest_write_schema_requires_payload() {
         let context = tool_context(Some("test-agent"));
 
@@ -1507,7 +2042,19 @@ mod tests {
     async fn product_manifest_keeps_view_image_for_multimodal_anthropic_context() {
         let allowed_tools = vec!["Read".to_string(), "view_image".to_string()];
 
-        let manifest = resolve_product_resolved_tool_manifest(
+        // The baseline runtime intentionally excludes optional tool groups
+        // even when their implementations are compiled for a focused test.
+        #[cfg(not(feature = "product-full"))]
+        let registry = {
+            use crate::agentic::tools::implementations::ViewImageTool;
+            let mut registry = create_tool_registry();
+            registry.register_tool(Arc::new(ViewImageTool::new()));
+            Arc::new(tokio::sync::RwLock::new(registry))
+        };
+        #[cfg(feature = "product-full")]
+        let registry = super::get_global_tool_registry();
+        let manifest = super::resolved_manifest_from_registry(
+            &registry,
             &allowed_tools,
             &AgentToolPolicyOverrides::default(),
             &multimodal_anthropic_tool_context(Some("test-agent")),
@@ -1529,21 +2076,41 @@ mod tests {
         let registry = create_tool_registry();
         let tool_snapshot: Vec<Arc<dyn Tool>> = vec![
             registry.get_tool("Read").expect("Read tool"),
-            registry.get_tool("TodoWrite").expect("TodoWrite tool"),
+            registry
+                .get_tool("AskUserQuestion")
+                .expect("AskUserQuestion tool"),
             Arc::new(WebSearchTool::new()),
             Arc::new(WebFetchTool::new()),
         ];
         let allowed_tools = vec![
-            "TodoWrite".to_string(),
+            "AskUserQuestion".to_string(),
             "WebFetch".to_string(),
             "Read".to_string(),
             "WebSearch".to_string(),
         ];
 
-        let manifest = openbitfun_agent_tools::resolve_contextual_tool_manifest(
+        let default_manifest = openbitfun_agent_tools::resolve_contextual_tool_manifest(
             &tool_snapshot,
             &allowed_tools,
             &AgentToolPolicyOverrides::default(),
+            &tool_context(Some("test-agent")),
+            GET_TOOL_SPEC_TOOL_NAME,
+        )
+        .await;
+        assert_eq!(
+            default_manifest.deferred_tool_names,
+            vec!["WebSearch".to_string(), "WebFetch".to_string()],
+            "web tools should default to deferred exposure"
+        );
+
+        let mut direct_overrides = AgentToolPolicyOverrides::default();
+        direct_overrides.insert("WebSearch".to_string(), ToolExposure::Direct);
+        direct_overrides.insert("WebFetch".to_string(), ToolExposure::Direct);
+
+        let manifest = openbitfun_agent_tools::resolve_contextual_tool_manifest(
+            &tool_snapshot,
+            &allowed_tools,
+            &direct_overrides,
             &tool_context(Some("test-agent")),
             GET_TOOL_SPEC_TOOL_NAME,
         )
@@ -1552,7 +2119,7 @@ mod tests {
         assert_eq!(
             manifest.allowed_tool_names,
             vec![
-                "TodoWrite".to_string(),
+                "AskUserQuestion".to_string(),
                 "WebFetch".to_string(),
                 "Read".to_string(),
                 "WebSearch".to_string(),
@@ -1566,7 +2133,7 @@ mod tests {
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["Read", "WebFetch", "WebSearch", "TodoWrite"],
+            vec!["Read", "WebFetch", "WebSearch", "AskUserQuestion"],
             "direct web definitions must follow the model-facing tool order"
         );
     }

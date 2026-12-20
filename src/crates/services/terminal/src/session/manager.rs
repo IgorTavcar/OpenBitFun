@@ -12,12 +12,12 @@ use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch, RwLock};
 
-use crate::config::{ShellConfig, TerminalConfig};
 #[cfg(windows)]
 use crate::config::{
-    compose_session_path, inherited_path_increment, session_path_baseline, session_path_key,
-    take_session_path_entries,
+    compose_session_path, session_path_baseline, session_path_key, take_session_path_entries,
+    InheritedPath,
 };
+use crate::config::{ShellConfig, TerminalConfig};
 use crate::events::{TerminalEvent, TerminalEventEmitter};
 use crate::pty::{ProcessProperty, PtyService, PtyServiceEvent};
 use crate::shell::{
@@ -30,6 +30,35 @@ use crate::{TerminalError, TerminalResult};
 use super::{SessionSource, SessionStatus, TerminalSession};
 
 const COMMAND_TIMEOUT_INTERRUPT_GRACE_MS: Duration = Duration::from_millis(500);
+
+fn session_working_directory(requested: Option<&str>) -> TerminalResult<String> {
+    let path = match requested {
+        Some(dir) => std::path::absolute(dir).map_err(|err| {
+            TerminalError::InvalidConfig(format!(
+                "Cannot resolve terminal working directory '{dir}': {err}"
+            ))
+        })?,
+        None => std::env::current_dir()?,
+    };
+    // portable-pty substitutes the user's home when its is_dir() check fails.
+    let metadata = std::fs::metadata(&path).map_err(|err| {
+        TerminalError::InvalidConfig(format!(
+            "Cannot access terminal working directory '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if !metadata.is_dir() {
+        return Err(TerminalError::InvalidConfig(format!(
+            "Terminal working directory '{}' is not a directory",
+            path.display()
+        )));
+    }
+    path.into_os_string().into_string().map_err(|path| {
+        TerminalError::InvalidConfig(format!(
+            "Terminal working directory is not valid UTF-8: {path:?}"
+        ))
+    })
+}
 
 async fn prepare_shell_integration_input(
     session_integrations: &Arc<RwLock<HashMap<String, ShellIntegration>>>,
@@ -196,15 +225,9 @@ pub struct SessionManager {
     /// Persistent plain-text transcripts for manually created terminal sessions.
     transcript_recorder: Option<TranscriptRecorder>,
 
-    /// Host PATH entries that are not part of the live OS baseline.
-    ///
-    /// Captured once when the terminal service is initialized (hosts do this during
-    /// startup, but a lazily initialized host captures it at first terminal use) as
-    /// an increment, never as a full PATH: the live baseline is re-read for every
-    /// session so directories added to or removed from the machine or user PATH
-    /// after that point are honored.
+    /// Original search order used to position host tools among live OS entries.
     #[cfg(windows)]
-    inherited_path_entries: Vec<String>,
+    inherited_path: InheritedPath,
 }
 
 impl SessionManager {
@@ -223,11 +246,11 @@ impl SessionManager {
         let output_taps = Arc::new(DashMap::new());
         let transcript_recorder = TranscriptRecorder::from_config(&config.transcript);
 
-        // Only parent-only entries at initialization are custom. Already-stale
+        // Only entries unique to the parent at initialization are custom. Stale
         // parent entries cannot be distinguished and persist until host restart.
         // Subsequent baseline additions/removals/reordering are read per session.
         #[cfg(windows)]
-        let inherited_path_entries = inherited_path_increment(
+        let inherited_path = InheritedPath::capture(
             std::env::var_os(session_path_key()).as_deref(),
             session_path_baseline().as_deref(),
         );
@@ -246,7 +269,7 @@ impl SessionManager {
             replay_watchers: Arc::new(DashMap::new()),
             transcript_recorder,
             #[cfg(windows)]
-            inherited_path_entries,
+            inherited_path,
         };
 
         // Start event forwarding
@@ -707,14 +730,8 @@ impl SessionManager {
                 .unwrap_or_else(|| ShellDetector::get_default_shell().shell_type)
         });
 
-        // Determine working directory
-        let cwd = cwd.unwrap_or_else(|| {
-            self.config.default_cwd.clone().unwrap_or_else(|| {
-                std::env::current_dir()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| ".".to_string())
-            })
-        });
+        let requested_cwd = cwd.as_deref().or(self.config.default_cwd.as_deref());
+        let cwd = session_working_directory(requested_cwd)?;
 
         // Generate name
         let name = name.unwrap_or_else(|| {
@@ -758,7 +775,12 @@ impl SessionManager {
 
         // Inject shell integration if enabled and supported
         if enable_integration && shell_type.supports_integration() {
-            self.inject_shell_integration(&mut shell_config, &shell_type, &nonce);
+            self.inject_shell_integration(
+                &mut shell_config,
+                &shell_type,
+                &nonce,
+                requested_cwd.map(|_| cwd.as_str()),
+            );
         }
 
         // Use provided dimensions or fall back to config defaults
@@ -795,11 +817,22 @@ impl SessionManager {
                 .await;
         }
 
-        // Create the PTY process
-        let pty_id = self
+        // Create the PTY process; roll back inserted session state if spawning fails.
+        let pty_id = match self
             .pty_service
             .create_process(shell_config, shell_type, cols, rows)
-            .await?;
+            .await
+        {
+            Ok(id) => id,
+            Err(error) => {
+                self.sessions.write().await.remove(&session_id);
+                self.session_integrations.write().await.remove(&session_id);
+                self.integration_manager
+                    .unregister_session(&session_id)
+                    .await;
+                return Err(error);
+            }
+        };
 
         // Update session with PTY ID
         {
@@ -862,15 +895,18 @@ impl SessionManager {
             let path = request_path.or(config_path).or_else(|| {
                 compose_session_path(
                     &self.config.managed_path_prefix,
-                    &self.inherited_path_entries,
+                    &self.inherited_path,
                     _baseline,
                     &self.config.platform_path_suffix,
-                ).map(|path| path.to_string_lossy().into_owned())
+                )
+                .map(|path| path.to_string_lossy().into_owned())
             });
             if let Some(path) = path {
                 session_env.insert(session_path_key().to_string(), path);
             } else {
-                debug!("No terminal PATH baseline or policy available; preserving parent environment");
+                debug!(
+                    "No terminal PATH baseline or policy available; preserving parent environment"
+                );
             }
             session_env.extend(request_env);
         }
@@ -887,6 +923,7 @@ impl SessionManager {
         shell_config: &mut ShellConfig,
         shell_type: &ShellType,
         nonce: &str,
+        initial_directory: Option<&str>,
     ) {
         // Set environment variables for shell integration
         // NOTE: Do NOT set TERMINAL_SHELL_INTEGRATION here! The script checks this
@@ -962,6 +999,10 @@ impl SessionManager {
                 shell_config
                     .args
                     .push(script_path.to_string_lossy().to_string());
+                if let Some(directory) = initial_directory {
+                    shell_config.args.push("-InitialDirectory".to_string());
+                    shell_config.args.push(directory.to_owned());
+                }
             }
             _ => {}
         }
@@ -1760,6 +1801,7 @@ impl Drop for SessionManager {
 mod tests {
     use super::{compute_stream_output_delta, CommandCompletionReason, SessionManager};
     use crate::config::TerminalConfig;
+    use crate::shell::ShellType;
     use std::collections::HashMap;
     use std::ffi::OsStr;
 
@@ -1769,9 +1811,106 @@ mod tests {
     fn test_manager(config: TerminalConfig) -> (tempfile::TempDir, SessionManager) {
         let scripts_dir = tempfile::tempdir().expect("create temporary scripts dir");
         let mut config = config;
-        config.shell_integration.scripts_dir = Some(scripts_dir.path().to_path_buf());
+        config.shell_integration.scripts_dir = Some(scripts_dir.path().join("scripts"));
         let manager = SessionManager::new(config);
         (scripts_dir, manager)
+    }
+
+    #[tokio::test]
+    async fn unavailable_working_directory_does_not_start_a_session_in_home() {
+        let (temp, manager) = test_manager(TerminalConfig::default());
+        let file = temp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        for path in [temp.path().join("missing"), file] {
+            let shell = if cfg!(windows) {
+                ShellType::Cmd
+            } else {
+                ShellType::Sh
+            };
+            let result = manager
+                .create_session(
+                    Some("cwd-test".into()),
+                    None,
+                    Some(shell),
+                    Some(path.display().to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            if result.is_ok() {
+                manager.close_session("cwd-test", true).await.unwrap();
+            }
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains(path.to_str().unwrap()));
+            assert!(manager.get_session("cwd-test").await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_reads_from_the_requested_working_directory() {
+        let (temp, manager) = test_manager(TerminalConfig::default());
+        let workspace = temp.path().join("project [1]'s files");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("marker.txt"), "workspace-marker-content").unwrap();
+        let (shell, command) = if cfg!(windows) {
+            // Simulate a profile that changes location before the integration script runs,
+            // without writing to the user's PowerShell profile.
+            let scripts = manager.scripts_manager.scripts_dir();
+            let startup = scripts.join("powershell.ps1");
+            std::fs::rename(&startup, scripts.join("integration.ps1")).unwrap();
+            std::fs::write(
+                &startup,
+                r#"param([string]$InitialDirectory)
+Set-Location -LiteralPath $PSScriptRoot
+. (Join-Path $PSScriptRoot 'integration.ps1') -InitialDirectory $InitialDirectory
+"#,
+            )
+            .unwrap();
+            // Windows PowerShell 5.1 escapes brackets in the current directory
+            // when resolving a relative literal path. Read from the shell's actual cwd.
+            (
+                ShellType::PowerShell,
+                "Get-Content -LiteralPath ([IO.Path]::Combine($PWD.Path, 'marker.txt'))",
+            )
+        } else {
+            (ShellType::Sh, "cat marker.txt")
+        };
+        let id = "read-cwd";
+        let mut output = manager.subscribe_session_output(id);
+        manager
+            .create_session(
+                Some(id.into()),
+                None,
+                Some(shell),
+                Some(workspace.to_str().unwrap().replace('\\', "/")),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        manager.send_command(id, command).await.unwrap();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let mut text = String::new();
+            while let Some(chunk) = output.recv().await {
+                text.push_str(&chunk);
+                if text.contains("workspace-marker-content") {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        manager.close_session(id, true).await.unwrap();
+        assert!(
+            read.unwrap_or(false),
+            "shell could not read the workspace marker"
+        );
     }
 
     #[test]
@@ -1825,14 +1964,20 @@ mod tests {
         config.managed_path_prefix = vec!["C:/managed".into()];
         config.platform_path_suffix = vec!["C:/gui".into()];
         let (_scripts, mut manager) = test_manager(config);
-        manager.inherited_path_entries = crate::config::inherited_path_increment(
+        manager.inherited_path = crate::config::InheritedPath::capture(
             Some(OsStr::new("C:/custom;C:/one;C:/removed;C:/two")),
             Some(OsStr::new("C:/one;C:/removed;C:/two")),
         );
         let first = manager.build_session_env(None, Some(OsStr::new("C:/one;C:/removed;C:/two")));
         let second = manager.build_session_env(None, Some(OsStr::new("C:/two;C:/added;C:/one")));
-        assert_eq!(first["Path"], "C:/managed;C:/custom;C:/one;C:/removed;C:/two;C:/gui");
-        assert_eq!(second["Path"], "C:/managed;C:/custom;C:/two;C:/added;C:/one;C:/gui");
+        assert_eq!(
+            first["Path"],
+            "C:/managed;C:/custom;C:/one;C:/removed;C:/two;C:/gui"
+        );
+        assert_eq!(
+            second["Path"],
+            "C:/managed;C:/custom;C:/two;C:/added;C:/one;C:/gui"
+        );
     }
 
     #[cfg(windows)]
@@ -1849,7 +1994,13 @@ mod tests {
             let result = manager.build_session_env(None, Some(OsStr::new("C:/os")));
             assert_eq!(result["Path"], value);
             assert_eq!(result["CONFIG_ONLY"], "kept");
-            assert_eq!(result.keys().filter(|key| key.eq_ignore_ascii_case("path")).count(), 1);
+            assert_eq!(
+                result
+                    .keys()
+                    .filter(|key| key.eq_ignore_ascii_case("path"))
+                    .count(),
+                1
+            );
         }
     }
 
@@ -1870,7 +2021,13 @@ mod tests {
             let result = manager.build_session_env(Some(request), Some(OsStr::new("C:/os")));
             assert_eq!(result["Path"], value);
             assert_eq!(result["SHARED"], "request");
-            assert_eq!(result.keys().filter(|key| key.eq_ignore_ascii_case("path")).count(), 1);
+            assert_eq!(
+                result
+                    .keys()
+                    .filter(|key| key.eq_ignore_ascii_case("path"))
+                    .count(),
+                1
+            );
         }
     }
 
@@ -1880,7 +2037,10 @@ mod tests {
         let mut config = TerminalConfig::default();
         config.managed_path_prefix = vec!["C:/managed".into()];
         let (_scripts, mut manager) = test_manager(config);
-        manager.inherited_path_entries = vec!["C:/custom".into()];
+        manager.inherited_path = crate::config::InheritedPath::capture(
+            Some(OsStr::new("C:/custom")),
+            Some(OsStr::new("")),
+        );
         let request = HashMap::from([("EXTRA".into(), "kept".into())]);
         let result = manager.build_session_env(Some(request), Some(OsStr::new("C:/os")));
         assert_eq!(result["Path"], "C:/managed;C:/custom;C:/os");
@@ -1891,12 +2051,15 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn build_session_env_empty_baseline_overrides_stale_parent_but_missing_does_not() {
         let (_scripts, mut manager) = test_manager(TerminalConfig::default());
-        manager.inherited_path_entries.clear();
+        manager.inherited_path = Default::default();
         let result = manager.build_session_env(None, Some(OsStr::new("")));
         assert_eq!(result.get("Path").map(String::as_str), Some(""));
         assert!(!manager.build_session_env(None, None).contains_key("Path"));
         manager.config.managed_path_prefix = vec!["C:/managed".into()];
-        manager.inherited_path_entries = vec!["C:/custom".into()];
+        manager.inherited_path = crate::config::InheritedPath::capture(
+            Some(OsStr::new("C:/custom")),
+            Some(OsStr::new("")),
+        );
         manager.config.platform_path_suffix = vec!["C:/gui".into()];
         assert!(!manager.build_session_env(None, None).contains_key("Path"));
     }

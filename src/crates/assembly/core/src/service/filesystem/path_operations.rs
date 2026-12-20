@@ -74,6 +74,230 @@ pub async fn read_text(
     Ok(file.content)
 }
 
+pub async fn read_bytes(
+    service: &FileSystemService,
+    path: &str,
+    hint: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    if let Some((fs, id)) = remote(path, hint).await? {
+        return fs.read_file(&id, path).await.map_err(|e| e.to_string());
+    }
+    service
+        .read_file_bytes(path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Hard cap per `read_file_chunk` call (2 MiB raw -> ~2.67 MiB base64), safely
+/// bounded under OBP's wire frame limit on both current and legacy peers.
+pub const MAX_READ_FILE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+
+/// One bounded base64-encoded chunk of a local or remote file.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadFileChunkResult {
+    pub path: String,
+    pub offset: u64,
+    pub chunk_size: u64,
+    pub total_size: u64,
+    pub revision: String,
+    pub content_base64: String,
+    pub eof: bool,
+}
+
+fn local_file_revision(metadata: &std::fs::Metadata) -> String {
+    let modified_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{}:{modified_nanos}", metadata.len())
+}
+
+/// Reads a bounded byte range from a host-local file path (already resolved),
+/// checking file revision before and after the read to detect concurrent edits.
+pub async fn read_local_chunk(
+    requested_path: &str,
+    resolved_path: &std::path::Path,
+    offset: u64,
+    limit: u64,
+    expected_revision: Option<&str>,
+) -> Result<ReadFileChunkResult, String> {
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    if limit == 0 {
+        return Err("Chunk limit must be greater than zero".into());
+    }
+    let before = tokio::fs::metadata(resolved_path)
+        .await
+        .map_err(|e| format!("Failed to stat file '{requested_path}': {e}"))?;
+    if before.is_dir() {
+        return Err(format!(
+            "Cannot read directory '{requested_path}' as a file"
+        ));
+    }
+    let total_size = before.len();
+    let revision = local_file_revision(&before);
+    if let Some(expected) = expected_revision.filter(|value| !value.trim().is_empty()) {
+        if expected != revision {
+            return Err(format!(
+                "FILE_CHANGED: File '{requested_path}' changed during transfer (expected revision {expected}, got {revision}); retry"
+            ));
+        }
+    }
+    if offset > total_size {
+        return Err(format!(
+            "Chunk offset ({offset}) exceeds file size ({total_size})"
+        ));
+    }
+    let count = limit
+        .min(MAX_READ_FILE_CHUNK_BYTES)
+        .min(total_size - offset);
+    let mut bytes = Vec::with_capacity(count as usize);
+    if count > 0 {
+        let mut file = tokio::fs::File::open(resolved_path)
+            .await
+            .map_err(|e| format!("Failed to open file '{requested_path}': {e}"))?;
+        if offset > 0 {
+            file.seek(std::io::SeekFrom::Start(offset))
+                .await
+                .map_err(|e| format!("Failed to seek file '{requested_path}': {e}"))?;
+        }
+        file.take(count)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| format!("Failed to read file chunk '{requested_path}': {e}"))?;
+    }
+    let after = tokio::fs::metadata(resolved_path)
+        .await
+        .map_err(|e| format!("Failed to verify file '{requested_path}' after read: {e}"))?;
+    let after_revision = local_file_revision(&after);
+    if after_revision != revision {
+        return Err(format!(
+            "FILE_CHANGED: File '{requested_path}' changed during transfer; retry"
+        ));
+    }
+    if bytes.len() as u64 != count {
+        return Err(format!(
+            "File chunk was truncated for '{requested_path}' (expected {count} bytes, read {})",
+            bytes.len()
+        ));
+    }
+    let chunk_size = bytes.len() as u64;
+    Ok(ReadFileChunkResult {
+        path: requested_path.to_string(),
+        offset,
+        chunk_size,
+        total_size,
+        revision,
+        content_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        eof: offset.saturating_add(chunk_size) >= total_size,
+    })
+}
+
+/// Reads a bounded byte range from an explicit remote SSH connection.
+pub async fn read_remote_chunk(
+    fs: &RemoteFileService,
+    connection_id: &str,
+    path: &str,
+    offset: u64,
+    limit: u64,
+    expected_revision: Option<&str>,
+) -> Result<ReadFileChunkResult, String> {
+    use base64::Engine as _;
+
+    if limit == 0 {
+        return Err("Chunk limit must be greater than zero".into());
+    }
+    let entry = fs
+        .stat(connection_id, path)
+        .await
+        .map_err(|e| format!("Failed to stat remote file '{path}': {e}"))?
+        .ok_or_else(|| format!("Remote file does not exist: {path}"))?;
+    if entry.is_dir {
+        return Err(format!("Cannot read remote directory '{path}' as a file"));
+    }
+    let total_size = entry.size.unwrap_or(0);
+    let revision = format!("{total_size}:{}", entry.modified.unwrap_or(0));
+    if let Some(expected) = expected_revision.filter(|value| !value.trim().is_empty()) {
+        if expected != revision {
+            return Err(format!(
+                "FILE_CHANGED: Remote file '{path}' changed during transfer (expected revision {expected}, got {revision}); retry"
+            ));
+        }
+    }
+    if offset > total_size {
+        return Err(format!(
+            "Chunk offset ({offset}) exceeds remote file size ({total_size})"
+        ));
+    }
+    let count = limit
+        .min(MAX_READ_FILE_CHUNK_BYTES)
+        .min(total_size - offset);
+    let bytes = if count > 0 {
+        fs.read_file_range(connection_id, path, offset, count)
+            .await
+            .map_err(|e| format!("Failed to read remote file chunk '{path}': {e}"))?
+    } else {
+        Vec::new()
+    };
+    let after = fs
+        .stat(connection_id, path)
+        .await
+        .map_err(|e| format!("Failed to verify remote file '{path}' after read: {e}"))?
+        .ok_or_else(|| format!("Remote file disappeared during transfer: {path}"))?;
+    let after_revision = format!(
+        "{}:{}",
+        after.size.unwrap_or(0),
+        after.modified.unwrap_or(0)
+    );
+    if after_revision != revision {
+        return Err(format!(
+            "FILE_CHANGED: Remote file '{path}' changed during transfer; retry"
+        ));
+    }
+    if bytes.len() as u64 != count {
+        return Err(format!(
+            "Remote file chunk was truncated for '{path}' (expected {count} bytes, read {})",
+            bytes.len()
+        ));
+    }
+    let chunk_size = bytes.len() as u64;
+    Ok(ReadFileChunkResult {
+        path: path.to_string(),
+        offset,
+        chunk_size,
+        total_size,
+        revision,
+        content_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        eof: offset.saturating_add(chunk_size) >= total_size,
+    })
+}
+
+/// Reads a bounded byte range from either a local path or a remote SSH path.
+pub async fn read_chunk(
+    _service: &FileSystemService,
+    path: &str,
+    offset: u64,
+    limit: u64,
+    expected_revision: Option<&str>,
+    hint: Option<&str>,
+) -> Result<ReadFileChunkResult, String> {
+    if let Some((fs, id)) = remote(path, hint).await? {
+        return read_remote_chunk(&fs, &id, path, offset, limit, expected_revision).await;
+    }
+    read_local_chunk(
+        path,
+        std::path::Path::new(path),
+        offset,
+        limit,
+        expected_revision,
+    )
+    .await
+}
+
 /// Serialize optimistic writes by target/path. As in Happy's writeFile handler,
 /// expected_hash is checked on the runtime, never by a controller-side read.
 /// Empty hash means create-only; absent hash preserves ordinary runtime writes.
@@ -317,7 +541,7 @@ pub struct PathMetadata {
 }
 
 pub async fn metadata(
-    service: &FileSystemService,
+    _service: &FileSystemService,
     path: &str,
     hint: Option<&str>,
 ) -> Result<PathMetadata, String> {
@@ -643,5 +867,76 @@ mod tests {
         remove(&service, directory.to_str().unwrap(), true, false, None)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_local_chunk_streams_ranges_enforces_revision_and_rejects_directories() {
+        use base64::Engine as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let file_path = root.path().join("payload.bin");
+        let payload: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        tokio::fs::write(&file_path, &payload).await.unwrap();
+        let path_str = file_path.to_str().unwrap();
+
+        let mut assembled = Vec::new();
+        let mut offset = 0u64;
+        let mut revision: Option<String> = None;
+        let mut chunks = 0usize;
+        loop {
+            let chunk =
+                super::read_local_chunk(path_str, &file_path, offset, 3000, revision.as_deref())
+                    .await
+                    .unwrap();
+            assert_eq!(chunk.total_size, payload.len() as u64);
+            assert_eq!(chunk.offset, offset);
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&chunk.content_base64)
+                .unwrap();
+            assert_eq!(bytes.len() as u64, chunk.chunk_size);
+            assembled.extend_from_slice(&bytes);
+            offset += chunk.chunk_size;
+            revision.get_or_insert(chunk.revision);
+            chunks += 1;
+            if chunk.eof {
+                break;
+            }
+        }
+        assert_eq!(chunks, 4);
+        assert_eq!(assembled, payload);
+
+        // Stale revision is rejected cleanly.
+        let mismatch = super::read_local_chunk(path_str, &file_path, 0, 1024, Some("0:0"))
+            .await
+            .unwrap_err();
+        assert!(mismatch.contains("FILE_CHANGED"), "{mismatch}");
+
+        // Out-of-bounds offset and zero limit are rejected.
+        assert!(
+            super::read_local_chunk(path_str, &file_path, payload.len() as u64 + 1, 64, None)
+                .await
+                .is_err()
+        );
+        assert!(super::read_local_chunk(path_str, &file_path, 0, 0, None)
+            .await
+            .is_err());
+
+        // Directories are rejected.
+        assert!(
+            super::read_local_chunk(root.path().to_str().unwrap(), root.path(), 0, 64, None)
+                .await
+                .is_err()
+        );
+
+        // Empty files return a single EOF chunk cleanly.
+        let empty = root.path().join("empty.bin");
+        tokio::fs::write(&empty, b"").await.unwrap();
+        let chunk = super::read_local_chunk(empty.to_str().unwrap(), &empty, 0, 1024, None)
+            .await
+            .unwrap();
+        assert_eq!(chunk.total_size, 0);
+        assert_eq!(chunk.chunk_size, 0);
+        assert!(chunk.eof);
+        assert!(chunk.content_base64.is_empty());
     }
 }

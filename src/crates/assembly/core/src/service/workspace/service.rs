@@ -17,9 +17,7 @@ use super::WorktreeTopologyFreshness;
 use crate::infrastructure::storage::{PersistenceService, StorageOptions};
 use crate::infrastructure::{try_get_path_manager_arc, PathManager};
 use crate::legacy_migration::legacy_assistant_workspace_root;
-use crate::service::bootstrap::{
-    ensure_workspace_gitignore_ignores_openbitfun, initialize_workspace_persona_files,
-};
+use crate::service::bootstrap::{ensure_project_gitignore, initialize_workspace_persona_files};
 #[cfg(feature = "git")]
 use crate::service::git::{GitError, GitWorktreeInfo};
 #[cfg(feature = "remote-workspace")]
@@ -50,6 +48,11 @@ mod icons;
 
 const MAX_WORKSPACE_NAME_CHARS: usize = 80;
 
+/// Check a root on the runtime that owns it. Remote roots belong to their filesystem provider.
+pub fn workspace_directory_unavailable(workspace: &WorkspaceInfo) -> bool {
+    workspace.workspace_kind != WorkspaceKind::Remote && !workspace.root_path.is_dir()
+}
+
 fn remote_connection_owner_missing(owner: &str, saved_connection_ids: &[String]) -> bool {
     !saved_connection_ids
         .iter()
@@ -59,7 +62,6 @@ fn remote_connection_owner_missing(owner: &str, saved_connection_ids: &[String])
 /// Workspace service.
 pub struct WorkspaceService {
     manager: Arc<RwLock<WorkspaceManager>>,
-    #[allow(dead_code)]
     config: WorkspaceManagerConfig,
     persistence: Arc<PersistenceService>,
     path_manager: Arc<PathManager>,
@@ -246,10 +248,9 @@ impl WorkspaceService {
             return;
         }
 
-        if let Err(e) = ensure_workspace_gitignore_ignores_openbitfun(&workspace.root_path).await {
+        if let Err(e) = ensure_project_gitignore(&workspace.root_path).await {
             warn!(
-                "Failed to ensure workspace .gitignore ignores {}: workspace_path={} trigger={} error={}",
-                openbitfun_core_types::product_identity::hidden_data_directory(),
+                "Failed to initialize project ignore rules: workspace_path={} trigger={} error={}",
                 workspace.root_path.display(),
                 trigger,
                 e
@@ -441,6 +442,93 @@ impl WorkspaceService {
             WorkspaceActivityMode::TouchOnly,
         )
         .await
+    }
+
+    /// Makes a Detached Dispatch job's workspace (the managed worktree the
+    /// `openbitfun dispatch` runner works in, a separate process) one of this
+    /// host's recent workspaces, without opening it or changing the current
+    /// one. The runner records it in its own process only, so without this
+    /// the host's catalog, its fleet digest and every client's index miss the
+    /// job's workspace and session until the host restarts.
+    pub async fn track_dispatch_workspace(&self, path: PathBuf) -> OpenBitFunResult<WorkspaceInfo> {
+        let mut info = self
+            .track_workspace_activity(
+                path,
+                WorkspaceCreateOptions::default(),
+                WorkspaceActivityMode::TouchOnly,
+            )
+            .await?;
+        let mut changed = false;
+        {
+            let mut manager = self.manager.write().await;
+            if let Some(ws) = manager.get_workspaces_mut().get_mut(&info.id) {
+                if ws.metadata.get("dispatchTracked").and_then(|v| v.as_bool()) != Some(true) {
+                    ws.metadata
+                        .insert("dispatchTracked".to_string(), serde_json::Value::Bool(true));
+                    info.metadata = ws.metadata.clone();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            if let Err(e) = self.save_workspace_data().await {
+                warn!("Failed to persist dispatchTracked workspace flag: {}", e);
+            }
+        }
+        Ok(info)
+    }
+
+    /// Updates cached `connectionName` (alias) metadata on every remote workspace
+    /// bound to `connection_id` so renaming an SSH connection updates all of its
+    /// workspaces immediately.
+    pub async fn update_remote_connection_name(
+        &self,
+        connection_id: &str,
+        connection_name: &str,
+    ) -> OpenBitFunResult<usize> {
+        let cid = connection_id.trim();
+        let alias = connection_name.trim();
+        if cid.is_empty() || alias.is_empty() {
+            return Ok(0);
+        }
+        let mut updated = 0usize;
+        {
+            let mut manager = self.manager.write().await;
+            for ws in manager.get_workspaces_mut().values_mut() {
+                if ws.workspace_kind != WorkspaceKind::Remote {
+                    continue;
+                }
+                let matches = ws
+                    .metadata
+                    .get("connectionId")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| id == cid);
+                if !matches {
+                    continue;
+                }
+                let unchanged = ws
+                    .metadata
+                    .get("connectionName")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|existing| existing == alias);
+                if !unchanged {
+                    ws.metadata.insert(
+                        "connectionName".to_string(),
+                        serde_json::Value::String(alias.to_string()),
+                    );
+                    updated += 1;
+                }
+            }
+        }
+        if updated > 0 {
+            if let Err(e) = self.save_workspace_data().await {
+                warn!(
+                    "Failed to save workspace data after updating remote connection alias: {}",
+                    e
+                );
+            }
+        }
+        Ok(updated)
     }
 
     async fn register_worktree_project(
@@ -820,7 +908,11 @@ impl WorkspaceService {
             .manager
             .write()
             .await
-            .touch_workspace_by_id(&workspace.id, true, refresh_worktree)
+            .touch_workspace_by_id(
+                &workspace.id,
+                self.config.add_session_activity_to_recent,
+                refresh_worktree,
+            )
             .await;
         if let Ok(workspace) = result.as_ref() {
             self.ensure_workspace_runtime_best_effort(workspace, "tracked")
@@ -1056,6 +1148,16 @@ impl WorkspaceService {
 
     /// Sets the active workspace from the opened workspace list.
     pub async fn set_active_workspace(&self, workspace_id: &str) -> OpenBitFunResult<()> {
+        if self
+            .get_workspace(workspace_id)
+            .await
+            .as_ref()
+            .is_some_and(workspace_directory_unavailable)
+        {
+            return Err(OpenBitFunError::service(
+                "The selected local workspace directory is unavailable",
+            ));
+        }
         let result = {
             let mut manager = self.manager.write().await;
             manager.set_active_workspace(workspace_id)
@@ -1159,7 +1261,7 @@ impl WorkspaceService {
                 "Remote workspace support is not compiled into this product profile",
             ));
         }
-        if workspace.workspace_kind != WorkspaceKind::Remote && !workspace.root_path.is_dir() {
+        if workspace_directory_unavailable(&workspace) {
             return Err(OpenBitFunError::service(
                 "The selected local workspace directory is unavailable",
             ));
@@ -1169,6 +1271,8 @@ impl WorkspaceService {
             .await
             .set_current_workspace(workspace.id.clone())?;
         self.save_workspace_data().await?;
+        self.ensure_workspace_gitignore_best_effort(&workspace, "opened by ID")
+            .await;
         self.ensure_workspace_runtime_best_effort(&workspace, "opened by ID")
             .await;
         #[cfg(feature = "remote-workspace")]
@@ -1362,9 +1466,12 @@ impl WorkspaceService {
                     if let Some(search_service) =
                         crate::service::search::get_global_workspace_search_service()
                     {
-                        search_service
+                        if let Err(error) = search_service
                             .remove_workspace_index(&workspace.root_path)
-                            .await;
+                            .await
+                        {
+                            warn!("Failed to remove workspace search index: {error}");
+                        }
                     }
                 }
             }
@@ -1496,6 +1603,54 @@ impl WorkspaceService {
         Ok(new_workspace)
     }
 
+    /// Writes identity fields into an assistant's `IDENTITY.md` (logic batch 5).
+    ///
+    /// The stored document is read right before the write and only the given
+    /// fields change, so an edit made elsewhere survives; writes are serialized.
+    /// Returns the written document and the identity change, if any, which the
+    /// caller publishes as `workspace-identity-changed`.
+    pub async fn set_assistant_identity(
+        &self,
+        workspace_id: &str,
+        patch: &super::identity_document::IdentityFieldPatch,
+    ) -> OpenBitFunResult<(String, Option<WorkspaceIdentityChangedEvent>)> {
+        static IDENTITY_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let workspace = self.get_workspace(workspace_id).await.ok_or_else(|| {
+            OpenBitFunError::service(format!("Workspace not found: {}", workspace_id))
+        })?;
+        if workspace.workspace_kind != WorkspaceKind::Assistant {
+            return Err(OpenBitFunError::validation(format!(
+                "Workspace {} is not an assistant workspace",
+                workspace_id
+            )));
+        }
+        let _guard = IDENTITY_WRITE_LOCK.lock().await;
+        let identity_path = workspace.root_path.join(super::manager::IDENTITY_FILE_NAME);
+        let current = match fs::read_to_string(&identity_path).await {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                return Err(OpenBitFunError::service(format!(
+                    "Failed to read identity file '{}': {}",
+                    identity_path.display(),
+                    error
+                )))
+            }
+        };
+        let next = super::identity_document::apply_identity_patch(&current, patch);
+        if next != current {
+            fs::write(&identity_path, &next).await.map_err(|error| {
+                OpenBitFunError::service(format!(
+                    "Failed to write identity file '{}': {}",
+                    identity_path.display(),
+                    error
+                ))
+            })?;
+        }
+        let changed = self.refresh_workspace_identity(workspace_id).await?;
+        Ok((next, changed))
+    }
+
     /// Refreshes the parsed `IDENTITY.md` content for an assistant workspace.
     pub async fn refresh_workspace_identity(
         &self,
@@ -1563,6 +1718,15 @@ impl WorkspaceService {
 
             workspace.identity = updated_identity.clone();
             workspace.name = updated_name.clone();
+            if let Some(value) = workspace
+                .metadata
+                .get(openbitfun_core_types::workspace_icon::WORKSPACE_ICON_METADATA_KEY)
+            {
+                renamed.metadata.insert(
+                    openbitfun_core_types::workspace_icon::WORKSPACE_ICON_METADATA_KEY.into(),
+                    value.clone(),
+                );
+            }
             workspace.metadata = renamed.metadata;
         }
 
@@ -2055,9 +2219,12 @@ impl WorkspaceService {
         }
     }
 
-    /// Saves workspace data locally.
     pub fn subscribe_catalog_changes() -> tokio::sync::watch::Receiver<u64> {
         workspace_catalog_revision().subscribe()
+    }
+
+    pub(super) fn notify_catalog_changed() {
+        workspace_catalog_revision().send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     async fn save_workspace_data(&self) -> OpenBitFunResult<()> {
@@ -2082,7 +2249,7 @@ impl WorkspaceService {
             .map_err(|e| {
                 OpenBitFunError::service(format!("Failed to save workspace data: {}", e))
             })?;
-        workspace_catalog_revision().send_modify(|revision| *revision = revision.wrapping_add(1));
+        Self::notify_catalog_changed();
         Ok(())
     }
 
@@ -2542,12 +2709,66 @@ pub struct WorkspaceQuickSummary {
 
 // ── Global workspace service singleton ──────────────────────────────
 
+/// Selects the existing workspace owner. Desktop and some CLI entrypoints
+/// finish registration after constructing the session manager.
+#[derive(Clone)]
+pub enum WorkspaceServiceSource {
+    Registered,
+    Provided(Arc<WorkspaceService>),
+}
+
+impl WorkspaceServiceSource {
+    pub(crate) fn current(&self) -> Option<Arc<WorkspaceService>> {
+        match self {
+            Self::Registered => get_global_workspace_service(),
+            Self::Provided(service) => Some(service.clone()),
+        }
+    }
+}
+
+impl std::fmt::Debug for WorkspaceServiceSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Registered => "Registered",
+            Self::Provided(_) => "Provided",
+        })
+    }
+}
+
 static GLOBAL_WORKSPACE_SERVICE: std::sync::OnceLock<Arc<WorkspaceService>> =
     std::sync::OnceLock::new();
 
 pub fn set_global_workspace_service(service: Arc<WorkspaceService>) {
+    #[cfg(feature = "agent-runtime")]
+    let paths = service.path_manager.clone();
     match GLOBAL_WORKSPACE_SERVICE.set(service) {
-        Ok(_) => info!("Global workspace service set"),
+        Ok(_) => {
+            info!("Global workspace service set");
+            #[cfg(feature = "agent-runtime")]
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    if let Err(e) =
+                        crate::service::snapshot::maintenance::retry_pending_deletions(&paths).await
+                    {
+                        warn!("Could not resume pending snapshot deletions: {e}");
+                    }
+                });
+            }
+            #[cfg(all(feature = "agent-runtime", feature = "scheduled-jobs"))]
+            if let (Some(cron_service), Ok(runtime)) = (
+                crate::service::cron::get_global_cron_service(),
+                tokio::runtime::Handle::try_current(),
+            ) {
+                runtime.spawn(async move {
+                    if let Err(error) = cron_service.upgrade_legacy_workspace_targets().await {
+                        warn!(
+                            "Could not upgrade legacy scheduled job workspace targets after workspace service initialization: {}",
+                            error
+                        );
+                    }
+                });
+            }
+        }
         Err(_) => info!("Global workspace service already exists, skipping set"),
     }
 }
@@ -2599,6 +2820,27 @@ mod tests {
 
     async fn build_test_workspace_service(path_manager: Arc<PathManager>) -> WorkspaceService {
         WorkspaceService::new_for_test_path_manager(path_manager).await
+    }
+
+    #[tokio::test]
+    async fn workspace_directory_loss_keeps_the_record_and_blocks_activation_until_restored() {
+        let env = TestEnvironment::new();
+        let service = build_test_workspace_service(env.path_manager.clone()).await;
+        let path = env.create_workspace_dir("project");
+        let workspace = service.open_workspace(path.clone()).await.unwrap();
+        let moved = env.root.join("moved-project");
+        fs::rename(&path, &moved).await.unwrap();
+
+        let stored = service.get_opened_workspaces().await;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, workspace.id);
+        assert!(workspace_directory_unavailable(&stored[0]));
+        assert!(service.set_active_workspace(&workspace.id).await.is_err());
+        assert!(service.open_workspace_by_id(&workspace.id).await.is_err());
+
+        fs::rename(&moved, &path).await.unwrap();
+        assert!(!workspace_directory_unavailable(&stored[0]));
+        service.set_active_workspace(&workspace.id).await.unwrap();
     }
 
     #[tokio::test]
@@ -2732,10 +2974,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_gitignore_is_initialized_on_open_reopen_and_restore() {
+        let env = TestEnvironment::new();
+        let service = build_test_workspace_service(env.path_manager.clone()).await;
+        let project = env.create_workspace_dir("project");
+        assert!(crate::util::create_test_command("git")
+            .current_dir(&project)
+            .args(["init", "--quiet"])
+            .status()
+            .unwrap()
+            .success());
+        let ignore = env.path_manager.project_root(&project).join(".gitignore");
+
+        let opened = service.open_workspace(project.clone()).await.unwrap();
+        fs::remove_file(&ignore).await.unwrap();
+        service.open_workspace_by_id(&opened.id).await.unwrap();
+        fs::remove_file(&ignore).await.unwrap();
+        let restored = build_test_workspace_service(env.path_manager.clone()).await;
+        restored.load_workspace_history_only().await.unwrap();
+        assert!(ignore.is_file());
+        assert!(!project.join(".gitignore").exists());
+    }
+
+    #[tokio::test]
     async fn ensure_workspace_gitignore_best_effort_skips_remote_workspaces() {
         let env = TestEnvironment::new();
         let service = build_test_workspace_service(env.path_manager.clone()).await;
-        let remote_workspace_root = PathBuf::from("/srv/openbitfun/remote-workspace-shadow");
+        let remote_workspace_root = env.create_workspace_dir("remote-workspace-shadow");
+        std::fs::create_dir(remote_workspace_root.join(".git")).unwrap();
 
         let remote_workspace = WorkspaceInfo::new(
             remote_workspace_root.clone(),
@@ -2752,6 +3018,9 @@ mod tests {
         service
             .ensure_workspace_gitignore_best_effort(&remote_workspace, "test")
             .await;
+        assert!(!remote_workspace_root
+            .join(openbitfun_core_types::product_identity::hidden_data_directory())
+            .exists());
     }
 
     /// Directory operands handed to CLI/ACP hosts resolve to a stable record
@@ -3494,6 +3763,113 @@ mod tests {
             saved.recent_workspaces,
             vec![project.id, "offline-remote".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_job_workspace_becomes_recent_without_being_opened() {
+        let env = TestEnvironment::new();
+        let service = build_test_workspace_service(env.path_manager.clone()).await;
+        let current_root = env.create_workspace_dir("project");
+        let current = service.open_workspace(current_root).await.unwrap();
+        let job_root = env.create_workspace_dir("project-54957b04");
+
+        let job = service
+            .track_dispatch_workspace(job_root.clone())
+            .await
+            .expect("the job workspace is tracked");
+
+        assert!(service
+            .get_recent_workspaces()
+            .await
+            .iter()
+            .any(|workspace| workspace.id == job.id));
+        assert!(!service
+            .get_opened_workspaces()
+            .await
+            .iter()
+            .any(|workspace| workspace.id == job.id));
+        assert_eq!(
+            service.get_current_workspace().await.map(|w| w.id),
+            Some(current.id)
+        );
+        // Tracking it again (every job of the worktree) keeps one record.
+        let again = service.track_dispatch_workspace(job_root).await.unwrap();
+        assert_eq!(again.id, job.id);
+        assert_eq!(
+            again
+                .metadata
+                .get("dispatchTracked")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        // Closing it explicitly clears `dispatchTracked` so it leaves the fleet navigator.
+        service.close_workspace(&job.id).await.unwrap();
+        let closed = service.get_workspace(&job.id).await.unwrap();
+        assert!(closed.metadata.get("dispatchTracked").is_none());
+    }
+
+    #[cfg(feature = "remote-workspace")]
+    #[tokio::test]
+    async fn update_remote_connection_name_updates_only_matching_remote_workspaces() {
+        let env = TestEnvironment::new();
+        let service = build_test_workspace_service(env.path_manager.clone()).await;
+        let local_root = env.create_workspace_dir("local-proj");
+        let local = service.open_workspace(local_root).await.unwrap();
+
+        let remote_a = service
+            .open_workspace_with_options(
+                PathBuf::from("/root/repos"),
+                WorkspaceCreateOptions {
+                    workspace_kind: WorkspaceKind::Remote,
+                    remote_connection_id: Some("conn-a".to_string()),
+                    remote_ssh_host: Some("10.0.0.1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let remote_b = service
+            .open_workspace_with_options(
+                PathBuf::from("/root/other"),
+                WorkspaceCreateOptions {
+                    workspace_kind: WorkspaceKind::Remote,
+                    remote_connection_id: Some("conn-b".to_string()),
+                    remote_ssh_host: Some("10.0.0.2".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let updated = service
+            .update_remote_connection_name("conn-a", "prod-gpu")
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+        assert_eq!(
+            service
+                .get_workspace(&remote_a.id)
+                .await
+                .unwrap()
+                .metadata
+                .get("connectionName")
+                .and_then(|v| v.as_str()),
+            Some("prod-gpu")
+        );
+        assert!(service
+            .get_workspace(&remote_b.id)
+            .await
+            .unwrap()
+            .metadata
+            .get("connectionName")
+            .is_none());
+        assert!(service
+            .get_workspace(&local.id)
+            .await
+            .unwrap()
+            .metadata
+            .get("connectionName")
+            .is_none());
     }
 
     #[tokio::test]

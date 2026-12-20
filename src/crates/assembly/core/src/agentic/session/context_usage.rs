@@ -94,27 +94,29 @@ mod tests {
 
     #[test]
     fn maps_model_request_usage() {
-        let event = AgenticEvent::TokenUsageUpdated {
-            session_id: "session-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            model_config_id: "model-config".to_string(),
-            effective_model_name: "model".to_string(),
-            input_tokens: 42_000,
-            output_tokens: Some(1_500),
-            total_tokens: 43_500,
-            max_context_tokens: Some(128_000),
-            is_subagent: false,
-            cached_tokens: None,
-            token_details: None,
-        };
+        for (owner, is_subagent) in [("parent", false), ("child", true)] {
+            let event = AgenticEvent::TokenUsageUpdated {
+                session_id: owner.to_string(),
+                turn_id: "turn-1".to_string(),
+                model_config_id: "model-config".to_string(),
+                effective_model_name: "model".to_string(),
+                input_tokens: 42_000,
+                output_tokens: Some(1_500),
+                total_tokens: 43_500,
+                max_context_tokens: Some(128_000),
+                is_subagent,
+                cached_tokens: None,
+                token_details: None,
+            };
 
-        let (session_id, usage) = usage_from_event(&event).expect("usage event");
-        assert_eq!(session_id, "session-1");
-        assert_eq!(usage.turn_id, "turn-1");
-        assert_eq!(usage.input_tokens, 42_000);
-        assert_eq!(usage.output_tokens, Some(1_500));
-        assert_eq!(usage.total_tokens, 43_500);
-        assert_eq!(usage.source, SessionContextUsageSource::ModelRequest);
+            let (session_id, usage) = usage_from_event(&event).expect("usage event");
+            assert_eq!(session_id, owner);
+            assert_eq!(usage.turn_id, "turn-1");
+            assert_eq!(usage.input_tokens, 42_000);
+            assert_eq!(usage.output_tokens, Some(1_500));
+            assert_eq!(usage.total_tokens, 43_500);
+            assert_eq!(usage.source, SessionContextUsageSource::ModelRequest);
+        }
     }
 
     #[test]

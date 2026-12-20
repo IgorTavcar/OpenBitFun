@@ -1,5 +1,8 @@
 //! Real Tool -> desktop host -> native capture/input regression, opt-in only.
 use super::DesktopComputerUseHost;
+use crate::api::computer_use_api::{
+    computer_use_control_preview, computer_use_control_status, ComputerUseControlRequest,
+};
 use openbitfun_core::agentic::tools::computer_use_host::ComputerUseHost;
 use openbitfun_core::agentic::tools::framework::{Tool, ToolResult, ToolUseContext};
 use openbitfun_core::agentic::tools::implementations::ComputerUseTool;
@@ -195,6 +198,32 @@ fn assert_session(
         "tool pipeline changed the foreground application; human switching also invalidates this assertion");
 }
 
+async fn assert_control_preview(host: &DesktopComputerUseHost) -> u64 {
+    use base64::Engine;
+    let control = host.control_snapshot();
+    let status = serde_json::to_value(computer_use_control_status(None).await.unwrap()).unwrap();
+    assert_eq!(status["generation"], control.generation);
+    assert_eq!(status["owner"], OWNER);
+    let frame = computer_use_control_preview(ComputerUseControlRequest {
+        generation: control.generation,
+    })
+    .await
+    .unwrap()
+    .expect("Agent observations must publish a preview without a manual share");
+    assert_eq!(status["preview_revision"], frame.preview_revision);
+    assert!(frame.preview_revision > 0);
+    assert_eq!(frame.generation, control.generation);
+    assert_eq!(frame.target_revision, control.target_revision);
+    assert_eq!(Some(frame.target), control.target);
+    assert_eq!(frame.mime_type, "image/jpeg");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(frame.image_base64)
+        .unwrap();
+    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).unwrap();
+    assert_eq!((image.width(), image.height()), (frame.width, frame.height));
+    frame.preview_revision
+}
+
 async fn wait_for_observer(path: &str) -> Value {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -296,6 +325,7 @@ pub(crate) async fn run() {
         main["app_state"]["window_title"],
         "Computer Use Large Main Fixture"
     );
+    let main_preview = assert_control_preview(&host).await;
     let previous_revision = host.control_snapshot().target_revision;
     let observation = call(
         &tool,
@@ -308,6 +338,7 @@ pub(crate) async fn run() {
         "Computer Use Roundtrip Fixture"
     );
     assert!(host.control_snapshot().target_revision > previous_revision);
+    assert!(assert_control_preview(&host).await > main_preview);
     assert_eq!(
         host.control_snapshot().target,
         Some(format!("pid:{pid}/window:{window_id}"))
@@ -478,9 +509,18 @@ pub(crate) async fn run() {
     assert_eq!(batch["status"], "submitted", "{batch}");
     assert_session(&host, generation, &target, foreground);
 
-    // Exercise text-only observation/OCR against the same bound target.
+    // A stale or manually issued screenshot request on a text-only turn
+    // still needs usable evidence, without exposing image bytes to the model.
     context.primary_model_facts.supports_image_inputs = false;
-    let description = call(&tool, &context, json!({"action":"describe_screen"})).await;
+    let text_only = call_observation(&tool, &context, json!({"action":"screenshot"})).await;
+    assert_eq!(text_only.image_count, 0);
+    let description = text_only.data;
+    assert_eq!(description["action"], "describe_screen");
+    assert_eq!(description["image_bytes"], false);
+    assert!(description.get("screenshot_meta").is_none());
+    assert!(description["image_unavailable_reason"]
+        .as_str()
+        .is_some_and(|reason| !reason.is_empty()));
     assert_eq!(description["target_application"]["pid"], pid);
     assert_eq!(
         description["ocr_status"], "ok",
@@ -504,6 +544,10 @@ pub(crate) async fn run() {
     );
     let stop = call(&tool, &context, json!({"action":"stop_control"})).await;
     assert_eq!(stop["state"], "stopped");
+    assert!(matches!(
+        computer_use_control_preview(ComputerUseControlRequest { generation }).await,
+        Err(error) if error.contains("CONTROL_STALE")
+    ));
     assert_eq!(
         host.control_snapshot().generation,
         generation + 1,
@@ -750,7 +794,34 @@ async fn run_covered_semantic() {
             .as_str()
             .unwrap()
             .contains("foreground✓"));
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Separate global calls must let a user submit the field they just
+        // clicked, but must not turn one observation into two submissions.
+        let point = &initial["targets"]["field"];
+        assert_eq!(read(&path)["field_submissions"], 0);
+        let clicked = call(
+            &tool,
+            &context,
+            json!({"action":"click_target","app":app,"use_screen_coordinates":true,
+                  "x":point[0].as_f64().unwrap().round() as i32,
+                  "y":point[1].as_f64().unwrap().round() as i32}),
+        )
+        .await;
+        let enter = json!({"action":"key_chord","app":app,"keys":["ENTER"]});
+        let submitted = call(&tool, &context, enter.clone()).await;
+        assert_eq!(clicked["interaction_state"]["click_ready"], false);
+        assert_eq!(clicked["interaction_state"]["enter_ready"], true);
+        assert_eq!(submitted["interaction_state"]["enter_ready"], false);
+        let duplicate = tool.call_impl(&enter, &context).await.unwrap_err();
+        assert!(
+            duplicate.to_string().contains("STALE_CAPTURE"),
+            "{duplicate}"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while read(&path)["field_submissions"] == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(read(&path)["field_submissions"], 1);
+        eprintln!("PASS foreground click followed by Enter submitted the field exactly once");
         assert_eq!(read(&path)["field_text"], "foreground✓");
         assert_eq!(read(&path)["shortcut_actions"], 1);
         assert_eq!(read(&path)["foreign_actions"], 0);
@@ -763,13 +834,42 @@ async fn run_covered_semantic() {
         // with live alternatives; foreground activate_app restores the exact
         // window before activating it and returns a fresh observation.
         let window_id = initial["window_id"].as_u64().unwrap();
+        let prior = host.control_snapshot();
+        assert_eq!(prior.state, "active");
         openbitfun_computer_use::test_support::minimize_window(pid, window_id as u32).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut restarted = false;
         let unavailable = loop {
             match tool
                 .call_impl(&json!({"action":"get_app_state","app":app}), &context)
                 .await
             {
+                // ScreenCaptureKit can end the stream when the window is
+                // minimized. Verify revocation before explicitly starting a
+                // separate observation. Never resume after user Stop.
+                Err(error) if !restarted && error.to_string().contains("CONTROL_STOPPED") => {
+                    let stopped = host.control_snapshot();
+                    assert_eq!(stopped.generation, prior.generation + 1);
+                    assert_eq!(stopped.state, "stopped");
+                    assert_eq!(
+                        stopped.reason.as_deref(),
+                        Some("TARGET_WINDOW_UNAVAILABLE: Shared window became inactive")
+                    );
+                    assert!(matches!(
+                        computer_use_control_preview(ComputerUseControlRequest {
+                            generation: prior.generation,
+                        }).await,
+                        Err(error) if error.contains("CONTROL_STALE")
+                    ));
+                    assert_eq!(read(&path)["field_submissions"], 1);
+                    call(
+                        &tool,
+                        &context,
+                        json!({"action":"start_control","mode":"foreground"}),
+                    )
+                    .await;
+                    restarted = true;
+                }
                 Err(error) => break error.to_string(),
                 Ok(_) => {
                     assert!(
@@ -869,6 +969,15 @@ async fn run_covered_semantic() {
     )
     .await;
     let ax_id = assert_app_observation(&ax_only, false, Some(visual_id));
+    assert!(
+        computer_use_control_preview(ComputerUseControlRequest {
+            generation: host.control_snapshot().generation,
+        })
+        .await
+        .unwrap()
+        .is_none(),
+        "an AX-only observation must not display the previous frame"
+    );
     assert!(host.validate_observation(visual_id).is_err());
     let button_idx = observed_node_index(&ax_only.data, "Count one action");
     let ax_click = call_observation(

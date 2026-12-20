@@ -1231,21 +1231,22 @@ mod tests {
     }
 
     #[test]
-    fn rename_arguments_run_only_after_the_builtin_collision_route_wins() {
-        let action =
-            crate::actions::action_for_alias("/rename", crate::actions::ActionContext::Chat)
-                .expect("rename action");
-
-        assert!(builtin_arguments_route(
-            CommandRoute::Builtin,
-            action.handler,
-        ));
-        for route in [
-            CommandRoute::External,
-            CommandRoute::AskForCollisionChoice,
-            CommandRoute::WaitForDiscovery,
-        ] {
-            assert!(!builtin_arguments_route(route, action.handler));
+    fn rename_and_prune_arguments_run_only_after_the_builtin_collision_route_wins() {
+        use crate::actions::{action_for_alias, ActionContext};
+        for alias in ["/rename", "/prune"] {
+            let action = action_for_alias(alias, ActionContext::Chat).unwrap();
+            assert!(action.handler.available_in_shared_tui(ActionContext::Chat));
+            assert!(builtin_arguments_route(
+                CommandRoute::Builtin,
+                action.handler
+            ));
+            for route in [
+                CommandRoute::External,
+                CommandRoute::AskForCollisionChoice,
+                CommandRoute::WaitForDiscovery,
+            ] {
+                assert!(!builtin_arguments_route(route, action.handler));
+            }
         }
     }
 
@@ -1849,7 +1850,7 @@ mod tests {
     fn previous_session_update_failure_is_not_reported_as_a_success() {
         let status = previous_session_update_status(
             "mode",
-            "Cowork",
+            "Ultimate",
             &SessionUpdateApplyOutcome::SessionUpdateFailed("storage unavailable".to_string()),
         );
 

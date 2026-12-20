@@ -31,6 +31,7 @@ struct FixtureTerminal {
 }
 fn response(output: String, code: i32) -> TerminalExecCommandResponse {
     TerminalExecCommandResponse {
+        wait_interrupted: false,
         chunk_id: "fixture".into(),
         wall_time_seconds: 0.0,
         original_output_chars: output.chars().count(),
@@ -330,4 +331,60 @@ async fn complete_shell_sh_zsh_common_syntax_executes_without_rewrite() {
             cmd
         );
     }
+}
+
+#[tokio::test]
+async fn self_kill_guard_blocks_matching_local_pkill_and_allows_non_matching_or_remote() {
+    let root = tempfile::tempdir().unwrap();
+    let terminal = Arc::new(FixtureTerminal::default());
+    let local_context = context(root.path(), terminal.clone());
+    let remote_context = super::tests::remote_tool_context("/remote/project");
+
+    let mut tool = ExecCommandTool::new();
+    tool.self_kill_host_fixture = Some(HostProcessIdentity {
+        pid: 7777,
+        ppid: Some(100),
+        pgid: Some(7777),
+        sid: Some(100),
+        comm: "openbitfun".to_string(),
+        cmdline: "/usr/local/bin/openbitfun exec --auto -- Fix vinext dev server".to_string(),
+    });
+
+    // Local `pkill -f` matching host cmdline is rejected in both validate_input and call_impl
+    // without ever invoking the terminal port.
+    let self_killing = json!({"cmd": "pkill -9f \"vinext dev\""});
+    let validation = tool
+        .validate_input(&self_killing, Some(&local_context))
+        .await;
+    assert!(!validation.result);
+    assert_eq!(validation.error_code, Some(403));
+    assert_eq!(
+        validation.meta.as_ref().unwrap()["failure_kind"],
+        "self_kill_guard"
+    );
+    let message = validation.message.as_deref().unwrap();
+    assert!(message.contains("7777"), "{message}");
+    assert!(message.contains("ExecControl"), "{message}");
+
+    let err = tool
+        .call_impl(&self_killing, &local_context)
+        .await
+        .expect_err("call_impl must also block self-killing local command");
+    assert!(err.to_string().contains("7777"), "{err}");
+    assert_eq!(terminal.calls.load(Ordering::SeqCst), 0);
+
+    // Ordinary `pkill -f` that does NOT match host cmdline passes preflight validation.
+    let safe_pkill = json!({"cmd": "pkill -f \"unrelated-worker-999\""});
+    assert!(
+        tool.validate_input(&safe_pkill, Some(&local_context))
+            .await
+            .result
+    );
+
+    // Remote SSH commands execute on a different host, so local host cmdline does not apply.
+    assert!(
+        tool.validate_input(&self_killing, Some(&remote_context))
+            .await
+            .result
+    );
 }

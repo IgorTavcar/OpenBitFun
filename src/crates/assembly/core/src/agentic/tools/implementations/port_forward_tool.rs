@@ -322,10 +322,21 @@ Forwards bind 127.0.0.1 and last until stopped or the connection drops. Set expo
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": [
+                "operation",
+                "target",
+                "remote_port",
+                "local_port",
+                "remote_host",
+                "expose_on_lan",
+                "label",
+                "forward_id"
+            ],
             "properties": {
                 "operation": {
                     "type": "string",
-                    "enum": ["targets", "detect", "start", "list", "stop"]
+                    "enum": ["targets", "detect", "start", "list", "stop"],
+                    "description": "Operation to perform: targets (list SSH hosts), detect (list remote listening ports), start (create forward), list (active forwards), or stop (remove forward)."
                 },
                 "target": {
                     "type": "string",
@@ -390,6 +401,15 @@ Forwards bind 127.0.0.1 and last until stopped or the connection drops. Set expo
 
     fn is_readonly(&self) -> bool {
         false
+    }
+
+    fn is_concurrency_safe(&self, input: Option<&Value>) -> bool {
+        matches!(
+            input
+                .and_then(|value| value.get("operation"))
+                .and_then(Value::as_str),
+            Some("targets" | "detect" | "list")
+        )
     }
 
     fn permission_intents(

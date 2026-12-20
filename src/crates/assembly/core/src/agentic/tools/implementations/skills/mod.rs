@@ -4,6 +4,9 @@
 
 pub mod builtin;
 pub mod catalog;
+pub(crate) mod core_skills;
+#[cfg(feature = "skill-market")]
+pub mod market;
 pub mod mode_overrides;
 pub mod policy;
 pub mod registry;

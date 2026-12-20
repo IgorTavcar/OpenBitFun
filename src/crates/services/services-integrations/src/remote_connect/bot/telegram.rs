@@ -305,10 +305,9 @@ impl TelegramBotApi {
                 { "command": "resume", "description": "Resume an existing session" },
                 { "command": "switch", "description": "Switch assistant or workspace" },
                 { "command": "model", "description": "Switch the session model" },
-                { "command": "cancel", "description": "Cancel the current task" },
+                { "command": "stop", "description": "Stop the current task" },
                 { "command": "expert", "description": "Switch to Expert mode" },
                 { "command": "assistant", "description": "Switch to Assistant mode" },
-                { "command": "settings", "description": "Open settings" },
                 { "command": "help", "description": "Show help" },
             ]
         });
@@ -378,9 +377,9 @@ impl TelegramBotApi {
         &self,
         last_update_id: i64,
     ) -> Result<(i64, Vec<TelegramIncomingMessage>)> {
-        let client = crate::reqwest_client_builder()
-            .timeout(std::time::Duration::from_secs(35))
-            .build()?;
+        let client = crate::build_reqwest_client(|builder| {
+            builder.timeout(std::time::Duration::from_secs(35))
+        })?;
 
         let resp = client
             .get(self.api_url("getUpdates"))

@@ -1,10 +1,9 @@
 use super::builtin::default_model_id_for_builtin_agent;
 use super::types::AgentCategory;
 use super::AgentRegistry;
-use crate::service::config::global::GlobalConfigManager;
 use crate::service::config::SubagentModelSelection;
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
-use log::{debug, error, warn};
+use log::{debug, error};
 
 impl AgentRegistry {
     /// Returns a source-neutral explicit model selection for a delegated
@@ -30,16 +29,13 @@ impl AgentRegistry {
         }
     }
 
-    /// Resolves an execution fallback for an agent whose session has no model.
-    ///
-    /// Delegated subagents receive an explicit resolved model from the
-    /// coordinator. Modes use the shared future-session selector, while custom
-    /// agents retain their portable Markdown model default.
-    pub async fn get_model_id_for_agent(
+    /// Legacy sessions without a selection use the Agent's own model preference.
+    /// A built-in mode delegates its default to the session's project configuration.
+    pub(crate) fn model_preference_for_agent(
         &self,
         agent_type: &str,
         workspace_id: Option<&str>,
-    ) -> OpenBitFunResult<String> {
+    ) -> OpenBitFunResult<Option<String>> {
         let externally_owned = workspace_id
             .is_some_and(|workspace| self.is_external_subagent_route(agent_type, Some(workspace)));
         let entry = if externally_owned {
@@ -59,38 +55,20 @@ impl AgentRegistry {
                     "[AgentRegistry] Custom agent '{}' using model from cache: {}",
                     agent_type, model
                 );
-                return Ok(model.to_string());
+                return Ok(Some(model.to_string()));
             }
 
             debug!(
                 "[AgentRegistry] Custom agent '{}' has no standalone model, using fallback default",
                 agent_type
             );
-            return Ok("fast".to_string());
+            return Ok(Some("fast".to_string()));
         }
 
         if entry.category == AgentCategory::Mode {
-            if let Ok(config_service) = GlobalConfigManager::get_service().await {
-                let ai_config = config_service.get_project_ai_config(workspace_id).await?;
-                match ai_config.effective_model_selections().map_err(OpenBitFunError::validation)?.mode {
-                    openbitfun_core_types::model_pool::ModelSelection::Model { model_ref } if !model_ref.trim().is_empty() => return Ok(model_ref),
-                    openbitfun_core_types::model_pool::ModelSelection::Pool { .. } => return Err(OpenBitFunError::validation("A pool default requires a session model target; it cannot be resolved as a fixed model")),
-                    _ => {}
-                }
-            } else {
-                error!(
-                "[AgentRegistry] Config service not available, cannot get model config for Agent '{}'",
-                agent_type
-            );
-            }
+            return Ok(None);
         }
-
-        let default_model_id = default_model_id_for_builtin_agent(agent_type);
-        warn!(
-            "[AgentRegistry] Agent '{}' has no model configured, using default model '{}'",
-            agent_type, default_model_id
-        );
-        Ok(default_model_id.to_string())
+        Ok(Some(default_model_id_for_builtin_agent(agent_type).into()))
     }
 
     pub fn default_agent_type(&self) -> &str {

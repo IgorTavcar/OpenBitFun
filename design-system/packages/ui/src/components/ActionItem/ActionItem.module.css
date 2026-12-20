@@ -144,12 +144,6 @@
     gap: var(--openbitfun-space-1);
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .root {
-      transition: none;
-    }
-  }
-
   @media (forced-colors: active) {
     .root:has(.trigger:focus-visible) {
       box-shadow: 0 0 0 var(--openbitfun-focus-width) Highlight;

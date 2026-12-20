@@ -234,6 +234,11 @@
         "track": { "$type": "color", "$value": "{ref.color.neutral.750}" },
         "trackChecked": { "$type": "color", "$value": "{color.control.highlight.background}" },
         "thumb": { "$type": "color", "$value": "{ref.color.neutral.0}" }
+      },
+      "segmented": {
+        "$description": "Recessed segmented control track and raised active thumb. Separated from neutral action fills because dark schemes require a darker tray beneath a lighter thumb while light schemes pair a tinted tray with a white thumb.",
+        "track": { "$type": "color", "$value": "{color.surface.tertiary}" },
+        "thumb": { "$type": "color", "$value": "{ref.color.neutral.850}" }
       }
     },
     "focus": {
@@ -313,6 +318,10 @@
     "lg": { "$value": "0 8px 16px rgba(0, 0, 0, 0.6)" },
     "xl": { "$value": "0 12px 24px rgba(0, 0, 0, 0.5)" },
     "raised": { "$value": "{shadow.sm}" },
+    "segmentedThumb": {
+      "$description": "Active segmented thumb separation: subtle contact shadow and hairline ring in light mode; specular top edge and tight contact shadow in dark mode.",
+      "$value": "inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.24)"
+    },
     "composer": { "$value": "0 2px 6px rgba(0, 0, 0, 0.32)" },
     "menu": { "$value": "0 4px 10px rgba(0, 0, 0, 0.48)" },
     "overlay": { "$value": "0 4px 20px rgba(0, 0, 0, 0.48)" },

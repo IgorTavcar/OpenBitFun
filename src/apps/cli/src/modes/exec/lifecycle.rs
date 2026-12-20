@@ -108,6 +108,39 @@ pub(super) struct ExecPatchOutput {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExecInterruptSignal {
+    Interrupt,
+    #[cfg(unix)]
+    Terminate,
+}
+
+#[cfg(unix)]
+async fn wait_for_exec_interrupt(
+    sigterm: &mut Option<tokio::signal::unix::Signal>,
+) -> std::io::Result<ExecInterruptSignal> {
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result.map(|()| ExecInterruptSignal::Interrupt),
+        _ = async {
+            match sigterm.as_mut() {
+                Some(signal) => {
+                    signal.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => Ok(ExecInterruptSignal::Terminate),
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_exec_interrupt(
+    _sigterm: &mut Option<()>,
+) -> std::io::Result<ExecInterruptSignal> {
+    tokio::signal::ctrl_c()
+        .await
+        .map(|()| ExecInterruptSignal::Interrupt)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExecTerminalStatus {
     Success,
     Error,
@@ -739,6 +772,17 @@ impl ExecMode {
         > = None;
         let mut cancellation_settlement: Option<std::result::Result<(), RuntimeError>> = None;
         let mut cancelled_terminal_override: Option<(ExecTerminalStatus, ExitKind, String)> = None;
+        #[cfg(unix)]
+        let mut sigterm =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => Some(signal),
+                Err(error) => {
+                    tracing::warn!("Failed to install SIGTERM handler for exec mode: {error}");
+                    None
+                }
+            };
+        #[cfg(not(unix))]
+        let mut sigterm: Option<()> = None;
 
         'event_loop: loop {
             let envelope = tokio::select! {
@@ -789,10 +833,16 @@ impl ExecMode {
                     terminal_outcome = Some(Err(anyhow::anyhow!(message)));
                     break 'event_loop;
                 }
-                signal = tokio::signal::ctrl_c() => {
+                signal = wait_for_exec_interrupt(&mut sigterm) => {
                     let interrupted = signal.is_ok();
                     let mut message = match signal {
-                        Ok(()) => "Execution cancelled by interrupt".to_string(),
+                        Ok(ExecInterruptSignal::Interrupt) => {
+                            "Execution cancelled by interrupt".to_string()
+                        }
+                        #[cfg(unix)]
+                        Ok(ExecInterruptSignal::Terminate) => {
+                            "Execution cancelled by SIGTERM".to_string()
+                        }
                         Err(error) => format!("Failed to listen for execution interrupt: {error}"),
                     };
                     let cancellation = if pending_goal_turn.is_some() {
@@ -1221,6 +1271,22 @@ impl ExecMode {
                     }))?
                 );
             }
+        }
+
+        let mut owned_sessions = Vec::with_capacity(1 + subagent_parent_turns.len());
+        owned_sessions.push(session_id.clone());
+        owned_sessions.extend(subagent_parent_turns.keys().cloned());
+        let killed_exec_sessions =
+            openbitfun_core::agentic::tools::implementations::exec_command::terminate_active_local_exec_sessions_for_agent_sessions(
+                &owned_sessions,
+            )
+            .await;
+        if killed_exec_sessions > 0 {
+            tracing::info!(
+                session_id = %session_id,
+                killed_exec_sessions,
+                "Terminated remaining local ExecCommand session(s) on exec exit"
+            );
         }
 
         let (patch, patch_error) = if turn_settled {

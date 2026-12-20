@@ -78,10 +78,6 @@
     block-size: 100%;
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .root { transition: none; }
-  }
-
   @media (forced-colors: active) {
     .root { border-color: ButtonText; }
     .root:focus-within { border-color: Highlight; }

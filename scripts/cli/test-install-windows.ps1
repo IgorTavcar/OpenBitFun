@@ -14,6 +14,7 @@ $binDir = Join-Path $testRoot 'bin'
 
 try {
     $env:CARGO_BUILD_TARGET = $Target
+    $env:OPENBITFUN_CLI_REMOTE_DESKTOP = '1'
     & $installer -BinDir $binDir -SkipPathUpdate
     & $installer -BinDir $binDir -SkipPathUpdate
 
@@ -28,6 +29,13 @@ try {
     }
 
     $primary = Join-Path $binDir 'openbitfun.exe'
+    function Assert-InstalledMedia {
+        & node (Join-Path $PSScriptRoot 'stage-remote-desktop.mjs') --verify (Join-Path $binDir 'resources\openbitfun-rd-stream') --probe
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Installed Remote Desktop resources failed verification'
+        }
+    }
+    Assert-InstalledMedia
     [IO.File]::WriteAllText($primary, 'previous primary')
     $primaryHash = (Get-FileHash -LiteralPath $primary -Algorithm SHA256).Hash
 
@@ -49,6 +57,7 @@ try {
     if ((Get-FileHash -LiteralPath $primary -Algorithm SHA256).Hash -cne $primaryHash) {
         throw 'Failed update did not restore the previous primary entrypoint'
     }
+    Assert-InstalledMedia
 }
 finally {
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue

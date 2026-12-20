@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 pub const BUILTIN_INSTALL_MARKER: &str = ".builtin-manifest.json";
 pub const BUILTIN_PLACEHOLDER_COMPILED_HTML: &str =
     "<!DOCTYPE html><html><body>Loading...</body></html>";
+/// Reserved ID of the retired standalone board. Old installations keep their local data.
+pub const RETIRED_MIND_MAP_ID: &str = "builtin-mind-map";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuiltinInstallMarker {
@@ -106,7 +108,9 @@ pub struct BuiltinMiniAppBundle {
 ///
 /// The concrete seeding runtime still lives in the app/core integration layer;
 /// this list owns only the stable bundle identity and embedded source assets.
-pub const BUILTIN_APPS: &[BuiltinMiniAppBundle] = &[
+/// Declared `static` (not `const`) so downstream crates share one copy in
+/// read-only data instead of duplicating the embedded asset strings per crate.
+pub static BUILTIN_APPS: &[BuiltinMiniAppBundle] = &[
     BuiltinMiniAppBundle {
         id: "builtin-gomoku",
         version: 11,
@@ -149,7 +153,7 @@ pub const BUILTIN_APPS: &[BuiltinMiniAppBundle] = &[
     },
     BuiltinMiniAppBundle {
         id: "builtin-ppt-live",
-        version: 262,
+        version: 264,
         meta_json: include_str!("builtin/assets/ppt-live/meta.json"),
         html: include_str!("builtin/assets/ppt-live/index.html"),
         css: include_str!("builtin/assets/ppt-live/style.css"),

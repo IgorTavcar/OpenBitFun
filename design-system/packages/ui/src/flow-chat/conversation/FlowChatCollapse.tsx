@@ -31,10 +31,6 @@ export const FlowChatCollapse = ({
   const [phase, setPhase] = useState<CollapsePhase>(() => (isOpen ? 'open' : 'closed'));
   const [height, setHeight] = useState<string>(() => (isOpen ? 'auto' : '0px'));
   const shouldRender = isOpen || phase !== 'closed';
-  const prefersReducedMotion =
-    typeof window !== 'undefined' &&
-    (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
-  const shouldAnimate = !disableAnimation && !prefersReducedMotion;
 
   useLayoutEffect(() => {
     const previousIsOpen = previousIsOpenRef.current;
@@ -53,7 +49,7 @@ export const FlowChatCollapse = ({
     let frameId = 0;
     let timeoutId = 0;
 
-    if (!shouldAnimate || previousIsOpen === isOpen) {
+    if (disableAnimation || previousIsOpen === isOpen) {
       setPhase(isOpen ? 'open' : 'closed');
       setHeight(isOpen ? 'auto' : '0px');
       return;
@@ -91,14 +87,14 @@ export const FlowChatCollapse = ({
       window.cancelAnimationFrame(frameId);
       window.clearTimeout(timeoutId);
     };
-  }, [disableAnimation, durationMs, isOpen, shouldAnimate]);
+  }, [disableAnimation, durationMs, isOpen]);
 
   useLayoutEffect(() => {
     const inner = innerRef.current;
     if (
       !inner ||
       (phase !== 'opening' && phase !== 'open') ||
-      !shouldAnimate ||
+      disableAnimation ||
       typeof ResizeObserver === 'undefined'
     ) {
       return;
@@ -109,7 +105,7 @@ export const FlowChatCollapse = ({
     });
     observer.observe(inner);
     return () => observer.disconnect();
-  }, [phase, shouldAnimate]);
+  }, [phase, disableAnimation]);
 
   const transitionDuration = `${durationMs}ms`;
 
@@ -120,7 +116,7 @@ export const FlowChatCollapse = ({
       className={[
         'smooth-height-collapse',
         `smooth-height-collapse--${phase}`,
-        !shouldAnimate ? 'smooth-height-collapse--instant' : '',
+        disableAnimation ? 'smooth-height-collapse--instant' : '',
         className,
       ].filter(Boolean).join(' ')}
       style={{

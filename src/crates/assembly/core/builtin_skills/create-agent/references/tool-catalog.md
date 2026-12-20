@@ -32,13 +32,15 @@ Use these tables to select tools for the user's tasks, then put their exact name
 
 | Tool name | Purpose |
 | --- | --- |
-| `AgentSpawn` | Launch an agent to work independently in the background. |
+| `AgentSpawn` | Launch a fresh background agent of the specified `agent_type`. |
+| `AgentFork` | Launch a background agent with a copy of the current conversation context. |
 | `AgentSendInput` | Send an instruction to an existing agent. |
 | `AgentWait` | Wait for selected background agent results. |
 | `AgentList` | List direct child agents and their status. |
 | `AgentControl` | Interrupt or delete agent subtrees recursively. |
 | `ListModels` | List enabled OpenBitFun model configurations. |
-| `Skill` | Discover and load reusable skills for specialized workflows. |
+| `FindSkill` | Search installed skills by keyword or list them before calling `Skill`. |
+| `Skill` | Load a reusable skill's instructions by name or stable key. |
 
 ## Web access
 
@@ -55,19 +57,18 @@ Use these tables to select tools for the user's tasks, then put their exact name
 | `get_goal` | Read the current session's active goal. |
 | `update_goal` | Mark the current session's goal complete or blocked. |
 
-## Image understanding
+## Image understanding and generation
 
 | Tool name | Purpose |
 | --- | --- |
-| `analyze_image` | Analyze an image file with the configured vision model. |
-| `view_image` | Attach an image file for the current model to inspect visually. |
+| `view_image` | Inspect an image file directly when the active model supports vision, or delegate to a vision model (with optional `prompt`) when it does not. |
+| `generate_image` | Generate images from a text prompt using the configured image service. |
 
-## Interaction and generated UI
+## Interaction
 
 | Tool name | Purpose |
 | --- | --- |
 | `AskUserQuestion` | Ask the user focused follow-up questions during execution. |
-| `GenerativeUI` | Render HTML or SVG visualizations and lightweight interactive widgets in chat. |
 
 ## Computer use and automation
 
@@ -75,14 +76,13 @@ Use these tables to select tools for the user's tasks, then put their exact name
 | --- | --- |
 | `ComputerUse` | Inspect the screen and control desktop input. |
 | `ControlHub` | Control built-in or external browsers and existing terminal sessions. |
-| `Playbook` | Retrieve predefined operation guides for common tasks. |
+| `MiniAppBrowser` | Open, observe, and operate running OpenBitFun MiniApps via bridge or DOM controls. |
 
 ## OpenBitFun customization
 
 | Tool name | Purpose |
 | --- | --- |
 | `OpenBitFunControl` | Discover and control OpenBitFun features and settings. |
-| `FrontendWorkbench` | Draft and hot-apply the packaged OpenBitFun frontend with rollback protection. |
 
 ## MiniApp development and publishing
 
@@ -96,8 +96,7 @@ Use these tables to select tools for the user's tasks, then put their exact name
 
 | Tool name | Purpose |
 | --- | --- |
-| `TodoWrite` | Create and update the session's todo list. |
-| `Cron` | Manage scheduled jobs. |
+| `Cron` | Manage scheduled jobs and query current local/UTC time (`action: "get_time"`). |
 | `DesktopCard` | Show glanceable cards (countdowns, checklists, metrics, charts, status) on the user's desktop outside the main window; desktop host only. |
 | `Worktree` | List worktrees and manage isolated sessions, branches, and worktree removal. |
 | `GetFileDiff` | Show a file's diff against its baseline snapshot or Git HEAD. |
@@ -112,4 +111,3 @@ Use these tables to select tools for the user's tasks, then put their exact name
 | `SessionHistory` | Export an agent session transcript and index for targeted history reads. |
 | `PortForward` | Forward a port from an SSH host to the user's machine. |
 | `PageManage` | List, publish, update, delete, manage visibility, and deploy saved OpenBitFun Page versions. |
-| `GetTime` | Return the current time, weekday, and Unix timestamp. |

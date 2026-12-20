@@ -75,6 +75,9 @@ impl TerminalReplayHistory {
     pub const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024;
     /// Maximum event count retained for replay.
     pub const DEFAULT_MAX_EVENTS: usize = 2_000;
+    /// Maximum size of a single coalesced replay chunk so trimming evicts whole
+    /// front chunks in O(1) instead of shifting a multi-megabyte buffer on every write.
+    const MAX_COALESCED_CHUNK_BYTES: usize = 64 * 1024;
 
     pub fn record_output(&mut self, cols: u16, rows: u16, data: &str) {
         if data.is_empty() {
@@ -83,10 +86,16 @@ impl TerminalReplayHistory {
 
         self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
 
-        // Keep contiguous output with identical PTY dimensions in one event so
-        // replay applies geometry only at real resize boundaries.
+        // Coalesce contiguous output with identical PTY dimensions up to the
+        // chunk cap so replay keeps geometry boundaries without turning trim()
+        // into an O(max_bytes) memmove on every chunk.
+        let chunk_limit = self.max_bytes.min(Self::MAX_COALESCED_CHUNK_BYTES);
         match self.events.back_mut() {
-            Some(last) if last.cols == cols && last.rows == rows => {
+            Some(last)
+                if last.cols == cols
+                    && last.rows == rows
+                    && last.data.len().saturating_add(data.len()) <= chunk_limit =>
+            {
                 last.data.push_str(data);
             }
             _ => self
@@ -184,6 +193,7 @@ impl TerminalReplayHistory {
 
     pub fn clear(&mut self) {
         self.events.clear();
+        self.events.shrink_to_fit();
     }
 
     pub fn size_bytes(&self) -> usize {
@@ -205,6 +215,9 @@ impl TerminalReplayHistory {
                         cut += 1;
                     }
                     oldest.data.drain(..cut);
+                    if oldest.data.capacity() > self.max_bytes.saturating_mul(2) {
+                        oldest.data.shrink_to(self.max_bytes);
+                    }
                     total_size -= cut;
                 } else if let Some(oldest) = self.events.pop_front() {
                     total_size -= oldest.data.len();

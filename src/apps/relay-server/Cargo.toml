@@ -1,6 +1,6 @@
 [package]
 name = "openbitfun-relay-server"
-version = "1.0.11" # x-release-please-version
+version = "2.0.0" # x-release-please-version
 authors = ["OpenBitFun Team"]
 edition = "2021"
 description = "OpenBitFun standalone Remote Connect relay server"
@@ -16,6 +16,11 @@ path = "src/main.rs"
 [[bin]]
 name = "relay-admin"
 path = "src/bin/relay_admin.rs"
+
+# Per-account mesh credentials (EasyTier); see deploy/easytier/README.md.
+[[bin]]
+name = "openbitfun-mesh-issuer"
+path = "src/bin/mesh_issuer.rs"
 
 [dependencies]
 # Dependencies stay explicit so this application and relay-service can be

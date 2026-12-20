@@ -23,10 +23,10 @@ use openbitfun_events::AgenticEvent;
 #[cfg(feature = "remote-connect")]
 use openbitfun_runtime_ports::{
     AgentDialogSteerRequest, AgentInputAttachment, AgentSessionComposerUpdate,
-    AgentSubmissionSource, AgentTurnCancellationRequest, DialogSteerOutcome,
-    PermissionApprovalStrategy, PermissionPolicyPreset, RemoteControlStatePort,
-    RemoteControlStateRequest, RemoteControlStateSnapshot, RemoteSessionWorkspaceIdentity,
-    RuntimeServiceCapability, RuntimeServicePort, ToolPermissionConfig,
+    AgentSubmissionSource, AgentTurnCancellationRequest, DialogSteerOutcome, PermissionMode,
+    RemoteControlStatePort, RemoteControlStateRequest, RemoteControlStateSnapshot,
+    RemoteSessionWorkspaceIdentity, RuntimeServiceCapability, RuntimeServicePort,
+    ToolPermissionConfig,
 };
 use openbitfun_runtime_ports::{
     AgentDialogTurnPort, AgentDialogTurnRequest, AgentLifecycleDeliveryPort,
@@ -437,6 +437,33 @@ impl AgentDialogTurnPort for ConfiguredPluginDialogTurnPort {
         self.inner.steer_dialog_turn(request).await
     }
 
+    fn supports_native_tool_batch_recovery(&self) -> bool {
+        self.inner.supports_native_tool_batch_recovery()
+    }
+
+    /// Whether this execution owner can correct final output without tool execution.
+    fn supports_output_corrections(&self) -> bool {
+        self.inner.supports_output_corrections()
+    }
+
+    /// Whether this execution owner can resume a journaled native tool batch with its original output schema.
+    fn supports_structured_tool_recovery(&self) -> bool {
+        self.inner.supports_structured_tool_recovery()
+    }
+
+    fn supports_extended_native_tool_recovery(&self) -> bool {
+        self.inner.supports_extended_native_tool_recovery()
+    }
+
+    async fn native_tool_recovery(
+        &self,
+        session_id: &str,
+        reconciliation: Option<openbitfun_runtime_ports::ToolReconciliation>,
+    ) -> PortResult<Option<openbitfun_runtime_ports::NativeToolRecovery>> {
+        self.inner
+            .native_tool_recovery(session_id, reconciliation)
+            .await
+    }
     async fn recover_interrupted_turn(
         &self,
         request: openbitfun_runtime_ports::AgentDialogTurnRecoveryRequest,
@@ -883,6 +910,7 @@ fn normalize_remote_model_selection(
 }
 
 #[cfg(feature = "remote-connect")]
+#[cfg(test)]
 fn session_uses_shared_mode_default(session: &Session) -> bool {
     session.kind == SessionKind::Standard
 }
@@ -968,6 +996,10 @@ async fn persist_remote_model_defaults(
     fast: Option<Option<&str>>,
     image_understanding: Option<Option<&str>>,
 ) -> Result<(), String> {
+    // Missing slots mean "leave unchanged". Some(None) explicitly clears a role.
+    if primary.is_none() && fast.is_none() && image_understanding.is_none() {
+        return Ok(());
+    }
     let rejection = config_service
         .update_config("ai", |ai: &mut AIConfig| {
             match merge_remote_model_defaults(ai, primary, fast, image_understanding) {
@@ -1023,52 +1055,284 @@ fn remote_chat_messages_from_turns(
     let projected_turns = turns
         .iter()
         .filter(|turn| turn.kind.is_model_visible())
-        .map(|turn| remote_chat_history_turn_from_core_turn(turn, read_image_pixels))
+        .map(|turn| remote_chat_history_turn_from_core_turn(turn, Some(read_image_pixels)))
         .collect::<Vec<_>>();
     build_remote_chat_messages(projected_turns)
 }
 
+/// The typed transcript view of persisted turns (logic batch 4), the same
+/// projection `remote_chat_messages_from_turns` derives mobile history from.
+/// Attachments travel as recorded (no file reads, no re-encode); the turns are
+/// the window the caller loaded, oldest first.
+#[cfg(feature = "remote-connect")]
+pub fn session_transcript_view_from_turns(
+    session_id: &str,
+    turns: &[DialogTurnData],
+    cursor: Option<&str>,
+    has_earlier: bool,
+) -> openbitfun_services_integrations::remote_connect::SessionTranscriptView {
+    use openbitfun_services_integrations::remote_connect::session_transcript_view;
+    session_transcript_view(
+        session_id,
+        transcript_turns_with_figure_summaries(turns),
+        cursor,
+        has_earlier,
+    )
+}
+
+/// Backward history page projection (`mode: "before"`), used when a client
+/// prepends older turns strictly before its earliest held `turn_index`.
+#[cfg(feature = "remote-connect")]
+pub fn session_transcript_view_before_from_turns(
+    session_id: &str,
+    turns: &[DialogTurnData],
+    has_earlier: bool,
+) -> openbitfun_services_integrations::remote_connect::SessionTranscriptView {
+    use openbitfun_services_integrations::remote_connect::session_transcript_view_before;
+    session_transcript_view_before(
+        session_id,
+        transcript_turns_with_figure_summaries(turns),
+        has_earlier,
+    )
+}
+
+#[cfg(feature = "remote-connect")]
+fn transcript_turns_with_figure_summaries(
+    turns: &[DialogTurnData],
+) -> Vec<openbitfun_services_integrations::remote_connect::TranscriptTurnView> {
+    use crate::agentic::inline_figure::figure_uri;
+    use openbitfun_services_integrations::remote_connect::{
+        build_transcript_view, TranscriptPublishedFigure,
+    };
+    let visible = turns
+        .iter()
+        .filter(|turn| turn.kind.is_transcript_visible());
+    let projected = visible
+        .clone()
+        .map(|turn| remote_chat_history_turn_from_core_turn(turn, None))
+        .collect();
+    let mut views = build_transcript_view(projected);
+    for (view, turn) in views.iter_mut().zip(visible) {
+        if !view.settled {
+            continue;
+        }
+        view.published_figures = turn
+            .published_figures
+            .iter()
+            .filter_map(|(uri, snapshot)| {
+                let uri = figure_uri(uri, None)?;
+                let snapshot = snapshot
+                    .as_ref()
+                    .filter(|figure| valid_figure_snapshot(figure));
+                Some(TranscriptPublishedFigure {
+                    uri,
+                    content_bytes: snapshot.map(|figure| figure.content_bytes),
+                    inspection_deferred: snapshot.is_some_and(|figure| figure.inspection_deferred),
+                    source: None,
+                    bindings: None,
+                    binding_refresh_supported: false,
+                    binding_refresh: None,
+                })
+            })
+            .collect();
+    }
+    views
+}
+
+#[cfg(feature = "remote-connect")]
+fn valid_figure_snapshot(figure: &crate::service::session::PublishedFigure) -> bool {
+    figure.content_bytes <= crate::agentic::inline_figure::MAX_SOURCE_BYTES
+        && figure.content_bytes == figure.source.len()
+        && !figure.source.trim().is_empty()
+}
+
+/// Attaches one sealed source after a single-turn transcript read. The URI is
+/// looked up in the turn, without resolving a filesystem or network location.
+#[cfg(feature = "remote-connect")]
+pub fn attach_transcript_figure_source(
+    view: &mut openbitfun_services_integrations::remote_connect::SessionTranscriptView,
+    turns: &[DialogTurnData],
+    request: &openbitfun_services_integrations::remote_connect::TranscriptFigureSourceRequest,
+    later_turns: &[DialogTurnData],
+) -> Result<(), String> {
+    let [projected] = view.turns.as_mut_slice() else {
+        return Err("Published figure requires an exact transcript turn".to_string());
+    };
+    if !projected.settled || projected.turn_id != request.turn_id {
+        return Err("Published figure turn is unavailable".to_string());
+    }
+    let snapshot = turns
+        .iter()
+        .find(|turn| turn.turn_id == projected.turn_id && turn.turn_index == projected.turn_index)
+        .and_then(|turn| {
+            let figure = turn.published_figures.get(&request.uri)?.as_ref()?;
+            valid_figure_snapshot(figure).then_some((turn, figure))
+        });
+    let figure = projected
+        .published_figures
+        .iter_mut()
+        .find(|figure| figure.uri == request.uri);
+    match (figure, snapshot) {
+        (Some(figure), Some((turn, snapshot))) => {
+            figure.binding_refresh_supported = true;
+            if let Some(refresh) = &request.binding_refresh {
+                figure.binding_refresh = later_turns.iter().find_map(|candidate| {
+                    let value = crate::agentic::inline_figure::refreshed_figure_binding(
+                        turn,
+                        candidate,
+                        &request.uri,
+                        snapshot,
+                        refresh,
+                    )?;
+                    Some(openbitfun_services_integrations::remote_connect::TranscriptFigureBindingRefresh {
+                        name: refresh.name.clone(),
+                        turn_id: candidate.turn_id.clone(),
+                        value,
+                    })
+                });
+            } else {
+                figure.source = Some(snapshot.source.clone());
+                figure.bindings = crate::agentic::inline_figure::sealed_figure_bindings(
+                    turn,
+                    &request.uri,
+                    snapshot,
+                );
+            }
+            Ok(())
+        }
+        _ => Err("Published figure source is unavailable".to_string()),
+    }
+}
+
+/// Returns the persisted next-input suggestion when it still applies to the
+/// session's latest completed user dialog turn.
+#[cfg(feature = "remote-connect")]
+pub fn resolved_transcript_prompt_suggestion(
+    metadata: Option<&crate::service::session::SessionMetadata>,
+    turns: &[DialogTurnData],
+) -> Option<openbitfun_services_integrations::remote_connect::TranscriptPromptSuggestion> {
+    use crate::service::session::{DialogTurnKind, TurnStatus};
+    let hint = metadata?.last_prompt_suggestion.as_ref()?;
+    let text = hint.suggestion.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let latest = turns
+        .iter()
+        .filter(|turn| turn.kind == DialogTurnKind::UserDialog)
+        .max_by_key(|turn| turn.turn_index)?;
+    if latest.turn_id != hint.source_turn_id || latest.status != TurnStatus::Completed {
+        return None;
+    }
+    Some(
+        openbitfun_services_integrations::remote_connect::TranscriptPromptSuggestion {
+            source_turn_id: hint.source_turn_id.clone(),
+            suggestion: text.to_string(),
+        },
+    )
+}
+
+/// Whether `app.ai_experience.enable_prompt_suggestion` is currently enabled on
+/// this host (defaults to `true` when the setting is unset).
+#[cfg(feature = "agent-runtime")]
+pub async fn is_prompt_suggestion_enabled() -> bool {
+    match crate::service::config::get_global_config_service().await {
+        Ok(service) => service
+            .get_config::<bool>(Some("app.ai_experience.enable_prompt_suggestion"))
+            .await
+            .unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
+/// `read_image_pixels` is `Some` for mobile history (attachments become
+/// thumbnails); `None` keeps them as recorded for the transcript view.
 #[cfg(feature = "remote-connect")]
 fn remote_chat_history_turn_from_core_turn(
     turn: &DialogTurnData,
-    read_image_pixels: &dyn Fn(&str) -> Option<Vec<u8>>,
+    read_image_pixels: Option<&dyn Fn(&str) -> Option<Vec<u8>>>,
 ) -> RemoteChatHistoryTurn {
+    use crate::service::session::types::{DialogTurnKind, DialogTurnRecoveryStatus};
+    use openbitfun_services_integrations::remote_connect::{
+        remote_chat_user_display_text, transcript_user_images, TranscriptTokenUsage,
+        TranscriptTurnRecovery,
+    };
     let prompt_visible_content =
         crate::agentic::core::strip_prompt_markup(&turn.user_message.content);
-    let user_projection = project_remote_chat_user(
-        turn.user_message.metadata.as_ref(),
-        &prompt_visible_content,
-        read_image_pixels,
-    );
+    let (user_display_content, user_images, user_image_refs) = match read_image_pixels {
+        Some(read_image_pixels) => {
+            let projection = project_remote_chat_user(
+                turn.user_message.metadata.as_ref(),
+                &prompt_visible_content,
+                read_image_pixels,
+            );
+            (projection.content, projection.images, Vec::new())
+        }
+        None => (
+            remote_chat_user_display_text(
+                turn.user_message.metadata.as_ref(),
+                &prompt_visible_content,
+            ),
+            Vec::new(),
+            transcript_user_images(turn.user_message.metadata.as_ref()),
+        ),
+    };
 
     let rounds = turn
         .model_rounds
         .iter()
         .map(|round| RemoteChatHistoryRound {
+            id: round.id.clone(),
             start_time_ms: round.start_time,
             end_time_ms: round.end_time,
+            duration_ms: round.duration_ms,
+            ttft_ms: round.ttft_ms,
+            attempt_count: round.attempt_count,
+            effective_model_name: round.effective_model_name.clone(),
             text_items: round
                 .text_items
                 .iter()
                 .map(|item| RemoteChatHistoryTextItem {
-                    content: item.content.clone(),
+                    id: item.id.clone(),
+                    content: if turn
+                        .agent_type
+                        .as_deref()
+                        .is_none_or(|agent| agent == "DeepResearch")
+                    {
+                        openbitfun_product_domains::research_display::research_display_markdown(
+                            &item.content,
+                        )
+                    } else {
+                        item.content.clone()
+                    },
                     order_index: item.order_index,
                     is_subagent: item.is_subagent_item.unwrap_or(false),
+                    parent_task_tool_id: item.parent_task_tool_id.clone(),
                 })
                 .collect(),
             thinking_items: round
                 .thinking_items
                 .iter()
                 .map(|item| RemoteChatHistoryThinkingItem {
+                    id: item.id.clone(),
                     content: item.content.clone(),
                     order_index: item.order_index,
                     is_subagent: item.is_subagent_item.unwrap_or(false),
+                    parent_task_tool_id: item.parent_task_tool_id.clone(),
+                    reasoning_kind: item.reasoning_kind.map(|kind| {
+                        match kind {
+                            openbitfun_core_types::ReasoningContentKind::Reasoning => "reasoning",
+                            openbitfun_core_types::ReasoningContentKind::Summary => "summary",
+                        }
+                        .to_string()
+                    }),
                 })
                 .collect(),
             tool_items: round
                 .tool_items
                 .iter()
                 .map(|item| RemoteChatHistoryToolItem {
+                    subagent_session_id: item.subagent_session_id.clone(),
                     id: item.id.clone(),
                     name: item.effective_name().to_string(),
                     call: RemoteChatHistoryToolCall {
@@ -1080,11 +1344,29 @@ fn remote_chat_history_turn_from_core_turn(
                         .as_ref()
                         .map(|result| result.result.clone()),
                     has_result: item.tool_result.is_some(),
+                    success: item.tool_result.as_ref().map(|result| result.success),
+                    error: item
+                        .tool_result
+                        .as_ref()
+                        .and_then(|result| result.error.clone())
+                        .filter(|error| !error.is_empty()),
+                    result_for_assistant: item
+                        .tool_result
+                        .as_ref()
+                        .and_then(|result| result.result_for_assistant.clone())
+                        .filter(|text| !text.is_empty()),
                     status: item.status.clone(),
-                    duration_ms: item.duration_ms,
+                    duration_ms: item.duration_ms.or_else(|| {
+                        item.tool_result
+                            .as_ref()
+                            .and_then(|result| result.duration_ms)
+                    }),
                     start_ms: item.start_time,
                     order_index: item.order_index,
                     is_subagent: item.is_subagent_item.unwrap_or(false),
+                    parent_task_tool_id: item.parent_task_tool_id.clone(),
+                    subagent_model_id: item.subagent_model_id.clone(),
+                    subagent_model_display_name: item.subagent_model_display_name.clone(),
                 })
                 .collect(),
         })
@@ -1099,10 +1381,23 @@ fn remote_chat_history_turn_from_core_turn(
             .filter(|delivery| delivery.execution_generation == turn.recovery_epoch.unwrap_or(0)),
         turn_id: turn.turn_id.clone(),
         turn_index: turn.turn_index,
+        agent_type: turn.agent_type.clone(),
         user_message_id: turn.user_message.id.clone(),
-        user_display_content: user_projection.content,
+        kind: match turn.kind {
+            DialogTurnKind::UserDialog => None,
+            DialogTurnKind::ManualCompaction => Some("manual_compaction".to_string()),
+            DialogTurnKind::LocalCommand => Some("local_command".to_string()),
+        },
+        user_display_content,
+        user_composer_presentation: turn
+            .user_message
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("composerPresentation"))
+            .cloned(),
         user_timestamp_ms: turn.user_message.timestamp,
-        user_images: user_projection.images,
+        user_images,
+        user_image_refs,
         is_in_progress: turn.status == TurnStatus::InProgress,
         status: match &turn.status {
             TurnStatus::InProgress => "active",
@@ -1112,8 +1407,47 @@ fn remote_chat_history_turn_from_core_turn(
         }
         .to_string(),
         error: turn.error.clone(),
+        error_detail: turn
+            .error_detail
+            .as_ref()
+            .and_then(|detail| serde_json::to_value(detail).ok()),
+        duration_ms: turn.duration_ms,
+        token_usage: turn.token_usage.as_ref().map(|usage| TranscriptTokenUsage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cached_tokens: usage.cached_tokens,
+            total_tokens: usage.total_tokens,
+        }),
+        recovery: turn
+            .recovery
+            .as_ref()
+            .map(|recovery| TranscriptTurnRecovery {
+                status: match recovery.status {
+                    DialogTurnRecoveryStatus::Interrupted => "interrupted",
+                    DialogTurnRecoveryStatus::Recovering => "recovering",
+                }
+                .to_string(),
+                execution_generation: recovery.execution_generation,
+            }),
         start_time_ms: turn.start_time,
         rounds,
+        published_figures: turn
+            .published_figures
+            .iter()
+            .map(|(uri, figure)| {
+                openbitfun_services_integrations::remote_connect::TranscriptPublishedFigure {
+                    uri: uri.clone(),
+                    content_bytes: figure.as_ref().map(|figure| figure.content_bytes),
+                    source: figure.as_ref().map(|figure| figure.source.clone()),
+                    inspection_deferred: figure
+                        .as_ref()
+                        .is_some_and(|figure| figure.inspection_deferred),
+                    bindings: figure.as_ref().and_then(|figure| figure.bindings.clone()),
+                    binding_refresh_supported: false,
+                    binding_refresh: None,
+                }
+            })
+            .collect(),
     }
 }
 
@@ -1170,24 +1504,35 @@ fn core_dialog_submission_policy(policy: RemoteDialogSubmissionPolicy) -> Dialog
 }
 
 #[cfg(feature = "remote-connect")]
-fn remote_dialog_scheduler_outcome_fact(
-    outcome: DialogSubmitOutcome,
-) -> RemoteDialogSchedulerOutcomeFact {
+fn remote_dialog_submit_outcome_from_user_message(
+    outcome: crate::agentic::coordination::UserMessageSubmitOutcome,
+) -> RemoteDialogSubmitOutcome {
+    use crate::agentic::coordination::UserMessageSubmitOutcome;
     match outcome {
-        DialogSubmitOutcome::Started {
+        UserMessageSubmitOutcome::Started {
             session_id,
             turn_id,
-        } => RemoteDialogSchedulerOutcomeFact::Started {
+        } => {
+            remote_dialog_submit_outcome_from_scheduler(RemoteDialogSchedulerOutcomeFact::Started {
+                session_id,
+                turn_id,
+            })
+        }
+        UserMessageSubmitOutcome::Queued {
             session_id,
             turn_id,
-        },
-        DialogSubmitOutcome::Queued {
+        }
+        | UserMessageSubmitOutcome::Steered {
             session_id,
-            turn_id,
-        } => RemoteDialogSchedulerOutcomeFact::Queued {
-            session_id,
-            turn_id,
-        },
+            queue_item_id: turn_id,
+            ..
+        } => {
+            // Remote callers watch the newly admitted turn for its own reply.
+            remote_dialog_submit_outcome_from_scheduler(RemoteDialogSchedulerOutcomeFact::Queued {
+                session_id,
+                turn_id,
+            })
+        }
     }
 }
 
@@ -1615,9 +1960,18 @@ impl AgentSessionRevertPort for ScheduledSessionManagementPort {
     }
 }
 
-/// ACP accepts one prompt at a time per session. Keep that protocol-specific
-/// admission rule in the product assembly instead of changing the shared
-/// scheduler policy used by GUI, TUI, and remote-control surfaces.
+/// Build a scoped submission adapter over an existing host scheduler. Admission
+/// and the busy check share its session lock, including races with desktop input.
+pub fn idle_session_dialog_port(
+    coordinator: Arc<ConversationCoordinator>,
+    scheduler: Arc<DialogScheduler>,
+) -> Arc<dyn AgentDialogTurnPort> {
+    configured_plugin_dialog_turn_port(
+        coordinator,
+        Arc::new(RejectBusyAgentDialogTurnPort(scheduler)),
+    )
+}
+
 struct RejectBusyAgentDialogTurnPort(Arc<DialogScheduler>);
 
 #[async_trait::async_trait]
@@ -1629,6 +1983,41 @@ impl AgentDialogTurnPort for RejectBusyAgentDialogTurnPort {
         self.0
             .submit_agent_dialog_turn_reject_if_busy(request)
             .await
+    }
+
+    fn supports_native_tool_batch_recovery(&self) -> bool {
+        self.0.supports_native_tool_batch_recovery()
+    }
+
+    /// Whether this execution owner can correct final output without tool execution.
+    fn supports_output_corrections(&self) -> bool {
+        self.0.supports_output_corrections()
+    }
+
+    /// Whether this execution owner can resume a journaled native tool batch with its original output schema.
+    fn supports_structured_tool_recovery(&self) -> bool {
+        self.0.supports_structured_tool_recovery()
+    }
+
+    fn supports_extended_native_tool_recovery(&self) -> bool {
+        self.0.supports_extended_native_tool_recovery()
+    }
+
+    async fn native_tool_recovery(
+        &self,
+        session_id: &str,
+        reconciliation: Option<openbitfun_runtime_ports::ToolReconciliation>,
+    ) -> PortResult<Option<openbitfun_runtime_ports::NativeToolRecovery>> {
+        self.0
+            .native_tool_recovery(session_id, reconciliation)
+            .await
+    }
+
+    async fn recover_interrupted_turn(
+        &self,
+        request: openbitfun_runtime_ports::AgentDialogTurnRecoveryRequest,
+    ) -> PortResult<openbitfun_runtime_ports::AgentDialogTurnRecoveryOutcome> {
+        self.0.recover_interrupted_turn(request).await
     }
 
     async fn steer_dialog_turn(
@@ -1899,6 +2288,35 @@ fn scheduled_session_revert_port(
     Arc::new(ScheduledSessionManagementPort::new(coordinator, scheduler))
 }
 
+#[cfg(feature = "remote-connect")]
+fn bot_agent_choice(
+    requested: Option<&str>,
+    live: Option<&str>,
+    saved: Option<&crate::service::session::SessionMetadata>,
+) -> Option<String> {
+    use crate::service::session::{SESSION_PROVIDER_ACP, SESSION_PROVIDER_METADATA_KEY};
+
+    let stored = saved.map(|metadata| metadata.agent_type.as_str());
+    let provider = saved
+        .and_then(|metadata| metadata.custom_metadata.as_ref())
+        .and_then(|fields| fields.get(SESSION_PROVIDER_METADATA_KEY)?.as_str());
+    if provider == Some(SESSION_PROVIDER_ACP)
+        || [requested, live, stored]
+            .into_iter()
+            .flatten()
+            .any(crate::agentic::session_policy::is_acp_mode_id)
+    {
+        return None;
+    }
+    Some(
+        requested
+            .or(live)
+            .or(stored)
+            .unwrap_or("Standard")
+            .to_owned(),
+    )
+}
+
 pub(crate) struct CoreServiceAgentRuntime;
 
 impl CoreServiceAgentRuntime {
@@ -1930,6 +2348,36 @@ impl CoreServiceAgentRuntime {
         Self::resolve_session_workspace_paths(session_id)
             .await
             .map(|(_, storage_dir)| storage_dir)
+    }
+
+    /// IM supports the native scheduler only. Inspect the saved owner before
+    /// restoring a cold session, since native restore can normalize an unknown
+    /// external agent to Standard. None means the bot cannot drive this session.
+    #[cfg(feature = "remote-connect")]
+    pub(crate) async fn bot_dialog_agent(
+        session_id: &str,
+        requested: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let Some(coordinator) = get_global_coordinator() else {
+            return Ok(bot_agent_choice(requested, None, None));
+        };
+        let sessions = coordinator.get_session_manager();
+        let live = sessions.get_session(session_id);
+        let agent = live.as_ref().map(|session| session.agent_type.as_str());
+        // Older hosts could leave an ACP session open as Standard. Its ID
+        // just calls for rechecking ownership, it never decides eligibility.
+        if live.is_none() || session_id.starts_with("acp_") {
+            if let Some(path) = Self::resolve_session_storage_dir(session_id).await {
+                if let Some(saved) = sessions
+                    .load_session_metadata(&path, session_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    return Ok(bot_agent_choice(requested, agent, Some(&saved)));
+                }
+            }
+        }
+        Ok(bot_agent_choice(requested, agent, None))
     }
 
     #[cfg(feature = "remote-connect")]
@@ -1993,11 +2441,12 @@ impl CoreServiceAgentRuntime {
                 remote_ssh_host: current.remote_ssh_host,
                 ..Default::default()
             };
-            ConversationCoordinator::build_workspace_binding(&config)
-                .await
-                .ok_or_else(|| {
-                    "Cannot resolve the selected workspace for file access".to_string()
-                })?
+            crate::agentic::workspace::WorkspaceBinding::from_session(
+                &crate::service::workspace::WorkspaceServiceSource::Registered,
+                &config,
+            )
+            .await
+            .ok_or_else(|| "Cannot resolve the selected workspace for file access".to_string())?
         };
         let connection_id = binding.connection_id().map(str::to_string);
         let target = Self::file_target_for_binding(path, session_id, binding).await?;
@@ -2066,9 +2515,12 @@ impl CoreServiceAgentRuntime {
                 workspace_id: Some(workspace_id.to_string()),
                 ..Default::default()
             };
-            let binding = ConversationCoordinator::build_workspace_binding(&config)
-                .await
-                .ok_or_else(|| format!("File workspace {} cannot be resolved", workspace_id))?;
+            let binding = crate::agentic::workspace::WorkspaceBinding::from_session(
+                &crate::service::workspace::WorkspaceServiceSource::Registered,
+                &config,
+            )
+            .await
+            .ok_or_else(|| format!("File workspace {} cannot be resolved", workspace_id))?;
             if let Some(expected) = remote_connection_id {
                 if binding.connection_id() != Some(expected) {
                     return Err(
@@ -2137,9 +2589,12 @@ impl CoreServiceAgentRuntime {
             remote_connection_id: remote_connection_id.map(str::to_string),
             ..Default::default()
         };
-        let binding = ConversationCoordinator::build_workspace_binding(&config)
-            .await
-            .ok_or("Explicit file workspace cannot be resolved")?;
+        let binding = crate::agentic::workspace::WorkspaceBinding::from_session(
+            &crate::service::workspace::WorkspaceServiceSource::Registered,
+            &config,
+        )
+        .await
+        .ok_or("Explicit file workspace cannot be resolved")?;
         if binding.connection_id() != remote_connection_id {
             return Err(
                 "Explicit file workspace provider does not match its connection identity".into(),
@@ -2248,59 +2703,6 @@ impl CoreServiceAgentRuntime {
         image_context_from_remote_image_context(context)
     }
 
-    /// Read just one persisted historical turn for the host's backward cursor.
-    #[cfg(feature = "remote-connect")]
-    pub(crate) async fn load_relay_history_batch(
-        session_id: &str,
-        before: Option<usize>,
-    ) -> anyhow::Result<openbitfun_services_integrations::remote_connect::host_stream::HistoryBatch>
-    {
-        let directory = Self::resolve_session_storage_dir(session_id)
-            .await
-            .ok_or_else(|| anyhow::anyhow!("Session storage is unavailable on this host"))?;
-        let coordinator =
-            get_global_coordinator().ok_or_else(|| anyhow::anyhow!("Runtime is unavailable"))?;
-        let (turns, before) = coordinator
-            .load_relay_history_turn(&directory, session_id, before)
-            .await?;
-        let records = tokio::task::spawn_blocking(move || {
-            openbitfun_services_integrations::remote_connect::session_records::records_from_turns(
-                &turns,
-                &read_remote_chat_image_pixels,
-            )
-        })
-        .await??;
-        Ok(
-            openbitfun_services_integrations::remote_connect::host_stream::HistoryBatch {
-                records,
-                before,
-            },
-        )
-    }
-
-    /// One source read/commit owner for both migration and live block updates.
-    #[cfg(feature = "remote-connect")]
-    pub(crate) async fn synchronize_relay_session(
-        hub: &openbitfun_services_integrations::remote_connect::host_stream::HostStreamHub,
-        session_id: &str,
-        turn_id: Option<&str>,
-    ) -> Result<(), String> {
-        if turn_id.is_none() && hub.invalidate_paged_history(session_id).await {
-            return Ok(());
-        }
-        hub.synchronize_records(session_id.to_owned(),turn_id.is_none(),||async {
-            let directory=Self::resolve_session_storage_dir(session_id).await
-                .ok_or_else(||anyhow::anyhow!("Session storage is unavailable on this host"))?;
-            let coordinator=get_global_coordinator().ok_or_else(||anyhow::anyhow!("Runtime is unavailable"))?;
-            let turns=coordinator.load_relay_session_turns(&directory,session_id,turn_id).await?;
-            // Attachment paths are read and images re-encoded here, so the work
-            // leaves the reactor rather than stalling the session's other events.
-            tokio::task::spawn_blocking(move||{
-                openbitfun_services_integrations::remote_connect::session_records::records_from_turns(&turns,&read_remote_chat_image_pixels)
-            }).await?
-        }).await.map_err(|error|error.to_string())
-    }
-
     #[cfg(feature = "remote-connect")]
     pub(crate) async fn load_remote_chat_messages(
         session_storage_dir: &std::path::Path,
@@ -2347,6 +2749,7 @@ impl CoreServiceAgentRuntime {
         session_id: Option<&str>,
         include_host_catalogs: bool,
     ) -> Result<RemoteModelCatalog, String> {
+        use futures::{stream, StreamExt};
         let config_service = crate::service::config::get_global_config_service()
             .await
             .map_err(|e| format!("Config service not available: {e}"))?;
@@ -2354,35 +2757,54 @@ impl CoreServiceAgentRuntime {
             .get_config(None)
             .await
             .map_err(|e| format!("Failed to load global config: {e}"))?;
-        let ai_config: AIConfig = global_config.ai;
+        let effective_ai = config_service
+            .get_effective_ai_config()
+            .await
+            .map_err(|e| format!("Failed to load effective AI config: {e}"))?;
+        let mode_default_model_id =
+            crate::service::config::model_projection::effective_new_session_model_id(
+                &global_config,
+                &effective_ai,
+            );
+        let mut ai_config = global_config.ai;
+        global_config
+            .media
+            .disable_image_service_models(&mut ai_config);
+        let defaults = ai_config.api_default_models();
         let models_dev = load_models_dev_reasoning_catalog().await;
         let models_dev_reasoning_catalog =
             remote_models_dev_reasoning_catalog(&models_dev, include_host_catalogs);
         let provider_catalog = remote_provider_catalog(&models_dev, include_host_catalogs);
 
-        let models: Vec<RemoteModelFacts> = ai_config
-            .models
-            .into_iter()
-            .map(|model| {
-                let reasoning =
-                    project_model_reasoning_catalog(&model, models_dev.catalog.as_deref());
-                RemoteModelFacts {
-                    id: model.id,
-                    name: model.name,
-                    provider: model.provider,
-                    base_url: model.base_url,
-                    model_name: model.model_name,
-                    context_window: model.context_window,
-                    enabled: model.enabled,
-                    capabilities: model
-                        .capabilities
-                        .into_iter()
-                        .map(remote_model_capability_fact)
-                        .collect(),
-                    reasoning: Some(reasoning),
-                }
-            })
-            .collect();
+        let proxy = &effective_ai.proxy;
+        let reasoning_catalog = models_dev.catalog.as_deref();
+        let models: Vec<RemoteModelFacts> = stream::iter(
+            ai_config
+                .models
+                .into_iter()
+                .filter(|model| !model.uses_retired_subscription()),
+        )
+        .map(|model| async move {
+            let reasoning = project_model_reasoning_catalog(&model, reasoning_catalog, proxy).await;
+            RemoteModelFacts {
+                id: model.id,
+                name: model.name,
+                provider: model.provider,
+                base_url: model.base_url,
+                model_name: model.model_name,
+                context_window: model.context_window,
+                enabled: model.enabled,
+                capabilities: model
+                    .capabilities
+                    .into_iter()
+                    .map(remote_model_capability_fact)
+                    .collect(),
+                reasoning: Some(reasoning),
+            }
+        })
+        .buffered(8)
+        .collect()
+        .await;
 
         let (session_model_id, session_reasoning_preset) = if let Some(session_id) = session_id {
             let session = resolve_session_model_selection(session_id).await?;
@@ -2396,16 +2818,18 @@ impl CoreServiceAgentRuntime {
         } else {
             (None, None)
         };
-        Ok(build_remote_model_catalog(RemoteModelCatalogFacts {
+        let mut catalog = build_remote_model_catalog(RemoteModelCatalogFacts {
             last_modified_ms: global_config.last_modified.timestamp_millis(),
             source_version: Some(models_dev.version),
             models,
             provider_catalog,
             models_dev_reasoning_catalog,
-            default_models: remote_default_models_config(&ai_config.default_models),
+            default_models: remote_default_models_config(&defaults),
             session_model_id,
             session_reasoning_preset,
-        }))
+        });
+        catalog.mode_default_model_id = mode_default_model_id;
+        Ok(catalog)
     }
 
     /// Project this machine's own models.dev snapshot for a controller that
@@ -2437,7 +2861,7 @@ impl CoreServiceAgentRuntime {
                 .map_err(|_| "Config service not available".to_string())?;
             Some(
                 config_service
-                    .get_config::<AIConfig>(Some("ai"))
+                    .get_effective_ai_config()
                     .await
                     .map_err(|e| format!("Failed to load AI config: {e}"))?,
             )
@@ -2473,7 +2897,12 @@ impl CoreServiceAgentRuntime {
                 .find(|model| model.enabled && model.id == concrete_model_id)
                 .ok_or_else(|| format!("Model is unavailable: {concrete_model_id}"))?;
             let models_dev = load_models_dev_reasoning_catalog().await;
-            let reasoning = project_model_reasoning_catalog(model, models_dev.catalog.as_deref());
+            let reasoning = project_model_reasoning_catalog(
+                model,
+                models_dev.catalog.as_deref(),
+                &ai_config.proxy,
+            )
+            .await;
             if resolve_reasoning_preset(&reasoning, preset_id).is_none() {
                 return Err(format!(
                     "Reasoning preset '{preset_id}' is not available for model '{concrete_model_id}'"
@@ -2504,21 +2933,11 @@ impl CoreServiceAgentRuntime {
                 )
                 .await
                 .map_err(|error| format!("Failed to update session model: {error}"))?;
-            if session_uses_shared_mode_default(&session) {
-                Self::persist_mode_model(&normalized_model_id).await;
-            }
             return Ok(RemoteSessionModelSelection {
                 model_id: session.config.model_id.unwrap_or(normalized_model_id),
                 reasoning_preset: session.config.reasoning_preset,
             });
         }
-
-        let previous_model_id = coordinator
-            .get_session_manager()
-            .get_session(session_id)
-            .and_then(|session| {
-                normalize_remote_session_model_id(session.config.model_id.as_deref())
-            });
 
         if reasoning_preset.is_none() {
             runtime
@@ -2536,23 +2955,11 @@ impl CoreServiceAgentRuntime {
                         model_id: normalized_model_id.clone(),
                         reasoning_preset: normalized_reasoning_preset.clone().flatten(),
                         routing_mode: None,
+                        context_window_override: None,
                     },
                 })
                 .await
                 .map_err(Self::runtime_error_message)?;
-        }
-
-        let model_changed =
-            previous_model_id.as_deref().unwrap_or("primary") != normalized_model_id;
-        if model_changed
-            && coordinator
-                .get_session_manager()
-                .get_session(session_id)
-                .is_some_and(|session| session_uses_shared_mode_default(&session))
-        {
-            // New sessions of every mode share one selector. Delegated
-            // subagents intentionally keep their own defaults.
-            Self::persist_mode_model(&normalized_model_id).await;
         }
 
         Ok(coordinator
@@ -2567,20 +2974,6 @@ impl CoreServiceAgentRuntime {
                 model_id: normalized_model_id,
                 reasoning_preset: normalized_reasoning_preset.flatten(),
             }))
-    }
-
-    /// Persist the shared selector used by future mode sessions.
-    #[cfg(feature = "remote-connect")]
-    async fn persist_mode_model(model_id: &str) {
-        let Ok(config_service) = crate::service::config::get_global_config_service().await else {
-            return;
-        };
-        let _ = config_service
-            .set_config(
-                "ai.agent_model_selections.mode",
-                serde_json::json!({"kind":"model", "model_ref": model_id}),
-            )
-            .await;
     }
 
     /// Apply a controller's three device role defaults and report the device's
@@ -2601,6 +2994,9 @@ impl CoreServiceAgentRuntime {
             .await
             .map_err(|_| "Config service not available".to_string())?;
         persist_remote_model_defaults(&config_service, primary, fast, image_understanding).await?;
+        if primary.is_some() {
+            config_service.reset_session_model_memory_to_primary().await;
+        }
 
         let reconciled: AIConfig = config_service
             .get_config(Some("ai"))
@@ -3059,6 +3455,7 @@ impl RemoteSessionTrackerHost for CoreRemoteSessionTrackerHost {
 pub(crate) struct CoreRemoteDialogRuntimeHost<'a> {
     dispatcher: &'a RemoteExecutionDispatcher,
     coordinator: Arc<ConversationCoordinator>,
+    scheduler: Arc<DialogScheduler>,
     runtime: AgentRuntime,
 }
 
@@ -3071,12 +3468,13 @@ impl<'a> CoreRemoteDialogRuntimeHost<'a> {
             .ok_or_else(|| "Dialog scheduler is not initialized".to_string())?;
         let runtime = CoreServiceAgentRuntime::agent_runtime_with_dialog_turns(
             coordinator.clone(),
-            scheduler,
+            scheduler.clone(),
         )?;
 
         Ok(Self {
             dispatcher,
             coordinator,
+            scheduler,
             runtime,
         })
     }
@@ -3405,8 +3803,11 @@ impl RemoteDialogRuntimeHost for CoreRemoteDialogRuntimeHost<'_> {
                 .map_err(|error| error.to_string())?;
         }
 
-        self.runtime
-            .submit_dialog_turn(AgentDialogTurnRequest {
+        // Mobile, bots and the desktop composer share one mid-turn rule.
+        crate::agentic::coordination::submit_user_message_with_runtime(
+            &self.runtime,
+            &self.scheduler,
+            AgentDialogTurnRequest {
                 session_id: submission.session_id,
                 message: submission.content,
                 output_schema: None,
@@ -3423,11 +3824,12 @@ impl RemoteDialogRuntimeHost for CoreRemoteDialogRuntimeHost<'_> {
                 prepended_reminders: Vec::new(),
                 attachments,
                 metadata: serde_json::Map::new(),
-            })
-            .await
-            .map(remote_dialog_scheduler_outcome_fact)
-            .map(remote_dialog_submit_outcome_from_scheduler)
-            .map_err(CoreServiceAgentRuntime::runtime_error_message)
+            },
+            None,
+        )
+        .await
+        .map(remote_dialog_submit_outcome_from_user_message)
+        .map_err(|error| error.message)
     }
 }
 
@@ -3517,7 +3919,7 @@ impl RemoteWorkspaceFileRuntimeHost for CoreRemoteWorkspaceFileRuntimeHost {
 
 #[cfg(feature = "remote-connect")]
 #[async_trait::async_trait]
-impl RemoteWorkspaceRuntimeHost for CoreRemoteWorkspaceRuntimeHost {
+impl openbitfun_runtime_ports::RemoteWorkspaceIconHost for CoreRemoteWorkspaceRuntimeHost {
     fn supports_workspace_icons(&self) -> bool {
         cfg!(feature = "workspace-icons")
     }
@@ -3537,6 +3939,11 @@ impl RemoteWorkspaceRuntimeHost for CoreRemoteWorkspaceRuntimeHost {
             Err("This host does not support workspace icons".into())
         }
     }
+}
+
+#[cfg(feature = "remote-connect")]
+#[async_trait::async_trait]
+impl RemoteWorkspaceRuntimeHost for CoreRemoteWorkspaceRuntimeHost {
     async fn current_workspace(&self) -> Option<RemoteWorkspaceFacts> {
         current_remote_workspace_facts().await
     }
@@ -3661,9 +4068,6 @@ impl RemoteWorkspaceRuntimeHost for CoreRemoteWorkspaceRuntimeHost {
 #[cfg(feature = "remote-connect")]
 #[async_trait::async_trait]
 impl RemoteInitialSyncRuntimeHost for CoreRemoteWorkspaceRuntimeHost {
-    fn supports_workspace_icons(&self) -> bool {
-        cfg!(feature = "workspace-icons")
-    }
     async fn current_workspace(&self) -> Option<RemoteWorkspaceFacts> {
         current_remote_workspace_facts().await
     }
@@ -3993,17 +4397,10 @@ impl RemoteInteractionRuntimeHost for CoreRemoteInteractionRuntimeHost {
             .get_config(Some("tool_permissions"))
             .await
             .map_err(|error| error.to_string())?;
-        Ok(match config.policy.preset {
-            PermissionPolicyPreset::FullAccess => RemotePermissionMode::FullAccess,
-            PermissionPolicyPreset::Ask
-                if matches!(
-                    config.approval.strategy,
-                    PermissionApprovalStrategy::Model | PermissionApprovalStrategy::ImmediateAllow
-                ) || config.interaction.auto_approve_ask =>
-            {
-                RemotePermissionMode::Auto
-            }
-            PermissionPolicyPreset::Ask => RemotePermissionMode::Ask,
+        Ok(match config.settings_mode() {
+            PermissionMode::FullAccess => RemotePermissionMode::FullAccess,
+            PermissionMode::AutoApprove => RemotePermissionMode::Auto,
+            PermissionMode::Ask => RemotePermissionMode::Ask,
         })
     }
 
@@ -4018,23 +4415,11 @@ impl RemoteInteractionRuntimeHost for CoreRemoteInteractionRuntimeHost {
             .get_config(Some("tool_permissions"))
             .await
             .map_err(|error| error.to_string())?;
-        match mode {
-            RemotePermissionMode::Ask => {
-                config.policy.preset = PermissionPolicyPreset::Ask;
-                config.interaction.auto_approve_ask = false;
-                config.approval.strategy = PermissionApprovalStrategy::Interactive;
-            }
-            RemotePermissionMode::Auto => {
-                config.policy.preset = PermissionPolicyPreset::Ask;
-                config.interaction.auto_approve_ask = true;
-                config.approval.strategy = PermissionApprovalStrategy::Model;
-            }
-            RemotePermissionMode::FullAccess => {
-                config.policy.preset = PermissionPolicyPreset::FullAccess;
-                config.interaction.auto_approve_ask = false;
-                config.approval.strategy = PermissionApprovalStrategy::Interactive;
-            }
-        }
+        config.apply_mode(match mode {
+            RemotePermissionMode::Ask => PermissionMode::Ask,
+            RemotePermissionMode::Auto => PermissionMode::AutoApprove,
+            RemotePermissionMode::FullAccess => PermissionMode::FullAccess,
+        });
         service
             .set_config("tool_permissions", &config)
             .await
@@ -4579,8 +4964,11 @@ mod tests {
         let selector = source
             .split("pub(crate) async fn update_remote_session_model")
             .nth(1)
-            .and_then(|source| source.split("/// Persist the shared selector").next())
-            .unwrap();
+            .and_then(|source| {
+                source.split_once("pub(crate) async fn update_remote_model_defaults")
+            })
+            .map(|(selector, _)| selector)
+            .expect("remote session selector before device defaults writer");
         assert!(selector.contains("ensure_remote_binding_runtime_ownership"));
         assert!(selector.contains(
             "coordinator\n                .update_session_model_selection_from_storage_path"
@@ -5068,6 +5456,78 @@ mod tests {
     }
 
     #[test]
+    fn bot_dialog_never_overrides_an_acp_owner_with_a_native_mode() {
+        use crate::service::session::{SessionMetadata, SESSION_PROVIDER_METADATA_KEY};
+        let mut saved = SessionMetadata::new(
+            "chat".into(),
+            "Chat".into(),
+            "acp:claude".into(),
+            "primary".into(),
+        );
+        assert_eq!(bot_agent_choice(Some("Standard"), None, Some(&saved)), None);
+        assert_eq!(bot_agent_choice(None, Some("acp:codex"), None), None);
+        assert_eq!(
+            bot_agent_choice(Some("acp:agy"), Some("Standard"), None),
+            None
+        );
+        saved.agent_type = "Standard".into();
+        saved.custom_metadata = Some(serde_json::json!({SESSION_PROVIDER_METADATA_KEY:"acp"}));
+        assert_eq!(bot_agent_choice(None, Some("Standard"), Some(&saved)), None);
+        assert_eq!(
+            bot_agent_choice(None, Some("Claw"), None).as_deref(),
+            Some("Claw")
+        );
+        assert_eq!(
+            bot_agent_choice(Some("Ultimate"), Some("Claw"), None).as_deref(),
+            Some("Ultimate")
+        );
+    }
+
+    #[test]
+    fn remote_and_bot_submissions_share_the_user_message_policy() {
+        // Mobile `send_message` and IM bots enter through this host; the mid-turn
+        // rule must be the one the desktop composer uses, not a second copy.
+        let source = include_str!("service_agent_runtime.rs");
+        let body = source
+            .split("impl RemoteDialogRuntimeHost for CoreRemoteDialogRuntimeHost")
+            .nth(1)
+            .and_then(|rest| rest.split("async fn submit_dialog(").nth(1))
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("remote dialog submission");
+        assert!(body.contains("submit_user_message_with_runtime"));
+        assert!(!body.contains(".submit_dialog_turn("));
+
+        let steered = remote_dialog_submit_outcome_from_user_message(
+            crate::agentic::coordination::UserMessageSubmitOutcome::Steered {
+                session_id: "s".into(),
+                turn_id: "running".into(),
+                steering_id: "steer".into(),
+                queue_item_id: "next".into(),
+            },
+        );
+        assert_eq!(
+            steered,
+            RemoteDialogSubmitOutcome::Queued {
+                session_id: "s".into(),
+                turn_id: "next".into(),
+            }
+        );
+        let queued = remote_dialog_submit_outcome_from_user_message(
+            crate::agentic::coordination::UserMessageSubmitOutcome::Queued {
+                session_id: "s".into(),
+                turn_id: "t".into(),
+            },
+        );
+        assert_eq!(
+            queued,
+            RemoteDialogSubmitOutcome::Queued {
+                session_id: "s".into(),
+                turn_id: "t".into(),
+            }
+        );
+    }
+
+    #[test]
     fn core_service_agent_runtime_owner_maps_remote_dialog_policy() {
         let relay = core_dialog_submission_policy(RemoteDialogSubmissionPolicy {
             source: RemoteConnectSubmissionSource::Relay,
@@ -5180,6 +5640,362 @@ mod tests {
     }
 
     #[test]
+    fn transcript_view_projects_the_same_turn_mobile_history_reads() {
+        let mut turn = remote_history_test_turn(
+            TurnStatus::Completed,
+            Some(serde_json::json!({
+                "original_text": "original question",
+                "images": [{"name": "shot.png", "image_path": "/tmp/shot.png"}]
+            })),
+        );
+        turn.agent_type = Some("acp:codex".into());
+        let messages = remote_chat_messages_from_turns(&[turn.clone()], &no_host_image_pixels);
+        let view = crate::session_transcript_view_from_turns("s", &[turn], None, false);
+        assert_eq!(view.mode, "full");
+        let projected = &view.turns[0];
+        assert!(projected.settled);
+        assert_eq!(projected.agent_type.as_deref(), Some("acp:codex"));
+        assert_eq!(projected.user.text, messages[0].content);
+        // The view keeps the recorded attachment instead of a mobile thumbnail.
+        assert_eq!(
+            projected.user.images[0].image_path.as_deref(),
+            Some("/tmp/shot.png")
+        );
+        assert_eq!(
+            view.cursor
+                .as_deref()
+                .map(|cursor| cursor.starts_with("tv1:0:")),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn research_projection_cleans_legacy_history_without_rewriting_records() {
+        use openbitfun_services_integrations::remote_connect::TranscriptItemView;
+        let raw = "来源已登记\n[[CITATION:cit_001|high|false|https://example.org/paper]]\n[[PHASE:phase-3-debate-r1]]\n参考[原文](https://example.org/paper)\n";
+        let mut turn = remote_history_test_turn(TurnStatus::Completed, None);
+        turn.agent_type = Some("DeepResearch".into());
+        turn.model_rounds[0].text_items[1].content = raw.into();
+        // Read a serialized old payload as well as the current in-memory shape.
+        let record = serde_json::to_value(&turn).unwrap();
+        let legacy: DialogTurnData = serde_json::from_value(record.clone()).unwrap();
+        let view = session_transcript_view_from_turns("session-1", &[legacy.clone()], None, false);
+        let shown = view.turns[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                TranscriptItemView::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .unwrap();
+        assert!(shown.contains("参考[原文](https://example.org/paper)"));
+        assert!(!shown.contains("[1](<https://example.org/paper>)"));
+        assert!(!shown.contains("[["));
+        let mobile = remote_chat_messages_from_turns(&[legacy.clone()], &no_host_image_pixels);
+        assert!(mobile.iter().any(|message| message
+            .content
+            .contains("参考[原文](https://example.org/paper)")));
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), record);
+        turn.agent_type = None;
+        let view = session_transcript_view_from_turns("session-1", &[turn.clone()], None, false);
+        assert!(!serde_json::to_value(&view.turns[0].items)
+            .unwrap()
+            .to_string()
+            .contains("[[CITATION:"));
+        turn.agent_type = Some("Standard".into());
+        let view = session_transcript_view_from_turns("session-1", &[turn], None, false);
+        assert!(serde_json::to_value(&view.turns[0].items)
+            .unwrap()
+            .to_string()
+            .contains("[[CITATION:"));
+    }
+
+    #[test]
+    fn transcript_figure_source_is_bounded_and_matches_the_published_turn() {
+        use crate::service::session::PublishedFigure;
+        use openbitfun_services_integrations::remote_connect::TranscriptFigureSourceRequest;
+        let mut turn = remote_history_test_turn(TurnStatus::Completed, None);
+        let uri = "openbitfun://current-session/artifacts/visualizations/v2/latency.html";
+        let rejected = "openbitfun://current-session/artifacts/visualizations/v2/rejected.html";
+        let source = "<svg><title>延迟</title></svg>";
+        let bindings = serde_json::json!({ "latency": { "kind": "json", "value": 32 } })
+            .as_object()
+            .cloned();
+        turn.published_figures.insert(
+            uri.into(),
+            Some(PublishedFigure {
+                source: source.into(),
+                content_bytes: source.len(),
+                bindings: bindings.clone(),
+                inspection_deferred: true,
+            }),
+        );
+        turn.published_figures.insert(rejected.into(), None);
+        turn.published_figures
+            .insert("/controller/figure.html".into(), None);
+        let mut turns = [turn];
+        let summary = session_transcript_view_from_turns("session-1", &turns, None, false);
+        let figures = &summary.turns[0].published_figures;
+        assert_eq!(figures.len(), 2);
+        assert_eq!(figures[0].content_bytes, Some(source.len()));
+        assert_eq!(figures[1].content_bytes, None);
+        assert!(figures
+            .iter()
+            .all(|figure| figure.source.is_none() && figure.bindings.is_none()));
+        let legacy_json = serde_json::to_value(&figures[0]).unwrap();
+        assert!(legacy_json.get("bindings").is_none());
+        let legacy: openbitfun_services_integrations::remote_connect::TranscriptPublishedFigure =
+            serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.bindings.is_none());
+        assert!(!legacy.binding_refresh_supported);
+
+        let mut exact = session_transcript_view_before_from_turns("session-1", &turns, false);
+        let mut request: TranscriptFigureSourceRequest =
+            serde_json::from_value(serde_json::json!({
+                "turnId": "other-turn", "uri": uri,
+            }))
+            .unwrap();
+        assert!(request.binding_refresh.is_none());
+        assert!(attach_transcript_figure_source(&mut exact, &turns, &request, &[]).is_err());
+        request.turn_id = "turn-1".into();
+        attach_transcript_figure_source(&mut exact, &turns, &request, &[]).unwrap();
+        assert_eq!(
+            exact.turns[0].published_figures[0].source.as_deref(),
+            Some(source)
+        );
+        assert!(exact.turns[0].published_figures[0].inspection_deferred);
+        assert!(exact.turns[0].published_figures[0].binding_refresh_supported);
+        assert_eq!(exact.turns[0].published_figures[0].bindings, bindings);
+        let encoded = serde_json::to_string(&exact.turns[0].published_figures[0]).unwrap();
+        let decoded: openbitfun_services_integrations::remote_connect::TranscriptPublishedFigure =
+            serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, exact.turns[0].published_figures[0]);
+        request.uri = rejected.into();
+        assert!(attach_transcript_figure_source(&mut exact, &turns, &request, &[]).is_err());
+        request.uri = uri.into();
+        let snapshot = turns[0]
+            .published_figures
+            .get_mut(uri)
+            .unwrap()
+            .as_mut()
+            .unwrap();
+        snapshot.bindings = serde_json::json!({
+            "oversize": { "kind": "json", "value": "x".repeat(1024 * 1024) },
+        })
+        .as_object()
+        .cloned();
+        attach_transcript_figure_source(&mut exact, &turns, &request, &[]).unwrap();
+        assert!(exact.turns[0].published_figures[0].bindings.is_none());
+    }
+
+    #[test]
+    fn transcript_figure_source_recovers_only_prior_producer_values() {
+        use crate::service::session::PublishedFigure;
+        use openbitfun_services_integrations::remote_connect::TranscriptFigureSourceRequest;
+        use serde_json::{json, Value};
+
+        fn tool(name: &str, input: Value, result: Value, start: u64, end: u64) -> ToolItemData {
+            serde_json::from_value(json!({
+                "id": format!("item-{start}"),
+                "toolName": name,
+                "toolCall": { "id": format!("call-{start}"), "input": input },
+                "toolResult": { "success": true, "result": result },
+                "status": "completed",
+                "startTime": start,
+                "endTime": end,
+            }))
+            .unwrap()
+        }
+
+        let uri = "openbitfun://current-session/artifacts/visualizations/v2/traffic.html";
+        let file = "openbitfun://current-session/artifacts/visualizations/v2/series.csv";
+        let source = r#"<!-- vis-bindings
+{"series":{"type":"file","path":"./series.csv"},"counts":{"type":"tool","tool":"GetCounts","arguments":{"team":"UI"},"refreshIntervalSeconds":60}}
+-->
+<p>Traffic</p>"#;
+        let csv = "name,value\nα,3\n";
+        let mut turn = remote_history_test_turn(TurnStatus::Completed, None);
+        let mut child = tool("GetCounts", json!({"team":"UI"}), json!(77), 22, 23);
+        child.subagent_session_id = Some("child-1".into());
+        turn.model_rounds[0].tool_items = vec![
+            tool("GetCounts", json!({"team":"UI"}), json!(14), 10, 11),
+            tool("GetCounts", json!({"team":"Data"}), json!(88), 12, 13),
+            tool(
+                "Write",
+                json!({"payload": format!("+++ {file}\n{csv}")}),
+                json!({"file_path":file,"content_bytes":csv.len()}),
+                15,
+                16,
+            ),
+            child,
+            tool("GetCounts", json!({"team":"UI"}), json!(66), 25, 80),
+            tool(
+                "Write",
+                json!({"payload": format!("+++ {uri}\n{source}")}),
+                json!({"file_path":uri,"content_bytes":source.len(),"visualization_check_deferred":true}),
+                30,
+                31,
+            ),
+            tool("GetCounts", json!({"team":"UI"}), json!(99), 32, 33),
+        ];
+        turn.published_figures.insert(
+            uri.into(),
+            Some(PublishedFigure {
+                inspection_deferred: true,
+                bindings: None,
+                source: source.into(),
+                content_bytes: source.len(),
+            }),
+        );
+        let turns = [turn];
+        let mut view = session_transcript_view_before_from_turns("session-1", &turns, false);
+        attach_transcript_figure_source(
+            &mut view,
+            &turns,
+            &TranscriptFigureSourceRequest {
+                turn_id: "turn-1".into(),
+                uri: uri.into(),
+                binding_refresh: None,
+            },
+            &[],
+        )
+        .unwrap();
+        let saved = view.turns[0].published_figures[0]
+            .bindings
+            .as_ref()
+            .unwrap();
+        assert_eq!(saved["counts"], json!({ "kind": "json", "value": 14 }));
+        assert_eq!(saved["series"]["value"]["text"], csv);
+
+        let token = "[visualize:9834c743993a4dca97075c44ba1d38a0]";
+        let mut later = remote_history_test_turn(TurnStatus::Completed, None);
+        later.turn_id = "refresh-turn".into();
+        later.turn_index = turns[0].turn_index + 1;
+        later.user_message.content = format!("Refresh the figure. {token}");
+        let mut child = tool("GetCounts", json!({"team":"UI"}), json!(55), 22, 23);
+        child.subagent_session_id = Some("child-2".into());
+        later.model_rounds[0].tool_items = vec![
+            tool("GetCounts", json!({"team":"UI"}), json!(32), 10, 11),
+            tool("GetCounts", json!({"team":"Data"}), json!(91), 12, 13),
+            child,
+        ];
+        let request: TranscriptFigureSourceRequest = serde_json::from_value(json!({
+            "turnId": "turn-1", "uri": uri,
+            "bindingRefresh": {
+                "name": "counts", "turnId": later.turn_id,
+                "turnIndex": later.turn_index, "requestToken": token,
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            request
+                .binding_refresh_before_index(turns[0].turn_index + 1)
+                .unwrap(),
+            Some(later.turn_index + 1)
+        );
+        assert!(request
+            .binding_refresh_before_index(later.turn_index + 1)
+            .is_err());
+        let read = |candidate: &crate::service::session::DialogTurnData| {
+            let mut view = session_transcript_view_before_from_turns("session-1", &turns, false);
+            attach_transcript_figure_source(
+                &mut view,
+                &turns,
+                &request,
+                std::slice::from_ref(candidate),
+            )
+            .unwrap();
+            let figure = view.turns[0].published_figures.pop().unwrap();
+            assert!(figure.source.is_none() && figure.bindings.is_none());
+            figure.binding_refresh.map(|update| update.value)
+        };
+        assert_eq!(read(&later), Some(json!({"kind":"json", "value":32})));
+        let mut other_session = later.clone();
+        other_session.session_id = "other-session".into();
+        assert!(read(&other_session).is_none());
+        later.user_message.content = "An unrelated request".into();
+        assert!(read(&later).is_none());
+    }
+
+    #[test]
+    fn resolved_transcript_prompt_suggestion_matches_latest_completed_turn_only() {
+        let mut turn = remote_history_test_turn(TurnStatus::Completed, None);
+        turn.turn_id = "turn-latest".to_string();
+        turn.turn_index = 1;
+        let mut meta = crate::service::session::SessionMetadata::new(
+            "session-s".to_string(),
+            "Session".to_string(),
+            "Standard".to_string(),
+            "primary".to_string(),
+        );
+        meta.last_prompt_suggestion = Some(crate::service::session::SessionPromptSuggestion {
+            source_turn_id: "turn-latest".to_string(),
+            suggestion: "  Run cargo test next  ".to_string(),
+        });
+
+        let resolved = crate::resolved_transcript_prompt_suggestion(Some(&meta), &[turn.clone()])
+            .expect("matching completed turn should project suggestion");
+        assert_eq!(resolved.source_turn_id, "turn-latest");
+        assert_eq!(resolved.suggestion, "Run cargo test next");
+
+        // Non-completed latest turn hides the suggestion.
+        let mut failed_turn = turn.clone();
+        failed_turn.status = TurnStatus::Error;
+        assert!(
+            crate::resolved_transcript_prompt_suggestion(Some(&meta), &[failed_turn]).is_none()
+        );
+
+        // Newer turn with different ID hides the stale suggestion.
+        let mut newer_turn = turn.clone();
+        newer_turn.turn_id = "turn-newer".to_string();
+        newer_turn.turn_index = 2;
+        assert!(
+            crate::resolved_transcript_prompt_suggestion(Some(&meta), &[turn, newer_turn])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn transcript_view_reads_turns_persisted_before_the_view_existed() {
+        // A record written by an older build: snake_case aliases, no reasoning
+        // kind, no recovery, an in-progress status and a legacy tool result.
+        let legacy: DialogTurnData = serde_json::from_value(serde_json::json!({
+            "turn_id": "turn-old",
+            "turn_index": 3,
+            "session_id": "s",
+            "timestamp": 1_000,
+            "user_message": {"id": "u", "content": "hello", "timestamp": 1_000},
+            "model_rounds": [{
+                "id": "r", "turn_id": "turn-old", "round_index": 0, "timestamp": 1_000,
+                "text_items": [{"id": "t", "content": "hi there", "is_streaming": false, "timestamp": 1_000, "order_index": 1}],
+                "thinking_items": [{"id": "k", "content": "hmm", "is_streaming": false, "is_collapsed": true, "timestamp": 1_000, "order_index": 0}],
+                "tool_items": [{
+                    "id": "tool", "tool_name": "Read", "start_time": 1_000, "order_index": 2,
+                    "tool_call": {"id": "c", "input": {"file_path": "a.rs"}},
+                    "tool_result": {"result": "ok", "success": false, "error": "denied", "duration_ms": 7}
+                }],
+                "start_time": 1_000, "status": "completed"
+            }],
+            "start_time": 1_000,
+            "status": "inprogress"
+        }))
+        .unwrap();
+        let view = crate::session_transcript_view_from_turns("s", &[legacy], None, false);
+        let turn = &view.turns[0];
+        assert!(!turn.settled);
+        assert!(turn.agent_type.is_none());
+        assert_eq!(turn.status, "active");
+        assert_eq!(turn.turn_index, 3);
+        assert!(view.cursor.is_none());
+        let kinds = serde_json::to_value(&turn.items).unwrap();
+        assert_eq!(kinds[0]["kind"], "thinking");
+        assert_eq!(kinds[1]["kind"], "text");
+        assert_eq!(kinds[2]["tool"]["success"], false);
+        assert_eq!(kinds[2]["tool"]["error"], "denied");
+        assert_eq!(kinds[2]["tool"]["durationMs"], 7);
+    }
+
+    #[test]
     fn core_service_agent_runtime_owner_preserves_remote_chat_history_shape() {
         let turn = remote_history_test_turn(
             TurnStatus::Completed,
@@ -5277,6 +6093,7 @@ mod tests {
         metadata: Option<serde_json::Value>,
     ) -> DialogTurnData {
         DialogTurnData {
+            published_figures: Default::default(),
             turn_id: "turn-1".to_string(),
             turn_index: 0,
             session_id: "session-1".to_string(),

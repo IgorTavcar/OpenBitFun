@@ -11,6 +11,7 @@ static NSWindow *targetWindow, *foreignWindow;
 static NSMutableArray *events;
 static NSMutableString *canvasText;
 static NSUInteger buttonActions, canvasDowns, canvasCommandDowns, foreignActions, canvasScrolls, shortcutActions, canvasEscapes;
+static NSUInteger fieldSubmissions;
 static double canvasScrollX, canvasScrollY;
 static NSDictionary *targets;
 static void installLifecycleHistory(void) {
@@ -23,7 +24,7 @@ static void installLifecycleHistory(void) {
     }
 }
 static void publish(void) {
-    NSDictionary *data = @{@"bundle_id":NSBundle.mainBundle.bundleIdentifier ?: @"", @"frontmost_pid":@(NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier), @"activation_history":activationHistory ?: @[], @"lifecycle_history":lifecycleHistory ?: @[], @"foreign_actions":@(foreignActions), @"selected_count":@(table.selectedRowIndexes.count), @"selected_row":@(table.selectedRow), @"canvas_scrolls":@(canvasScrolls), @"canvas_scroll_x":@(canvasScrollX), @"canvas_scroll_y":@(canvasScrollY), @"button_actions":@(buttonActions), @"shortcut_actions":@(shortcutActions), @"field_text":field.stringValue ?: @"", @"canvas_command_downs":@(canvasCommandDowns), @"canvas_downs":@(canvasDowns), @"canvas_text":canvasText, @"canvas_escape_presses":@(canvasEscapes), @"events":events, @"targets":targets ?: @{}, @"window_id":@(targetWindow.windowNumber), @"key_window":@(targetWindow.keyWindow), @"active":@(NSApp.active)};
+    NSDictionary *data = @{@"bundle_id":NSBundle.mainBundle.bundleIdentifier ?: @"", @"frontmost_pid":@(NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier), @"activation_history":activationHistory ?: @[], @"lifecycle_history":lifecycleHistory ?: @[], @"foreign_actions":@(foreignActions), @"selected_count":@(table.selectedRowIndexes.count), @"selected_row":@(table.selectedRow), @"canvas_scrolls":@(canvasScrolls), @"canvas_scroll_x":@(canvasScrollX), @"canvas_scroll_y":@(canvasScrollY), @"button_actions":@(buttonActions), @"shortcut_actions":@(shortcutActions), @"field_submissions":@(fieldSubmissions), @"field_text":field.stringValue ?: @"", @"canvas_command_downs":@(canvasCommandDowns), @"canvas_downs":@(canvasDowns), @"canvas_text":canvasText, @"canvas_escape_presses":@(canvasEscapes), @"events":events, @"targets":targets ?: @{}, @"window_id":@(targetWindow.windowNumber), @"key_window":@(targetWindow.keyWindow), @"active":@(NSApp.active)};
     [[NSJSONSerialization dataWithJSONObject:data options:0 error:nil] writeToFile:resultPath atomically:YES];
 }
 @interface OBFControlsApp : NSApplication
@@ -68,6 +69,7 @@ static void publish(void) {
 - (void)foreignClicked:(id)sender { foreignActions++; publish(); }
 - (void)clicked:(id)sender { buttonActions++; publish(); }
 - (void)shortcut:(id)sender { shortcutActions++; publish(); }
+- (void)submitField:(id)sender { fieldSubmissions++; publish(); }
 - (void)controlTextDidChange:(NSNotification *)notification { publish(); }
 @end
 static NSArray *screenPoint(NSView *view) {
@@ -186,6 +188,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
     field = [[NSTextField alloc] initWithFrame:NSMakeRect(20,180,300,30)];
     [field setAccessibilityIdentifier:@"fixture-text-field"];
     field.delegate = actions;
+    field.target = actions;
+    field.action = @selector(submitField:);
     OBFPlainCanvas *canvas = [[OBFPlainCanvas alloc] initWithFrame:NSMakeRect(20,20,300,100)];
     [targetWindow.contentView addSubview:button]; [targetWindow.contentView addSubview:field]; [targetWindow.contentView addSubview:canvas];
     table = [[NSTableView alloc] initWithFrame:NSMakeRect(440,20,220,240)];

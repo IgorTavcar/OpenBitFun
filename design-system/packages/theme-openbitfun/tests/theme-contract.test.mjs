@@ -257,6 +257,19 @@ test("text, action, and field focus pairs meet their contrast requirements", () 
       ) >= 4.5,
       `${mode} control highlight contrast fell below 4.5:1`,
     );
+    assert.ok(
+      contrastRatio(
+        variant["color.control.segmented.thumb"].value,
+        variant["color.content.primary"].value,
+        backdrop,
+      ) >= 4.5,
+      `${mode} segmented thumb content contrast fell below 4.5:1`,
+    );
+    assert.ok(
+      luminance(variant["color.control.segmented.thumb"].value, backdrop)
+        > luminance(variant["color.control.segmented.track"].value, backdrop),
+      `${mode} segmented thumb must be lighter than its recessed track`,
+    );
     assert.equal(
       variant["color.content.requiredIndicator"].value,
       variant["color.control.highlight.background"].value,

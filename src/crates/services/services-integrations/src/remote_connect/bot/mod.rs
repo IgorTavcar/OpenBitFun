@@ -4,8 +4,10 @@
 //! concrete session/runtime dependencies are reduced to service ports.
 
 mod command;
+pub mod delegation;
 pub mod delivery;
 pub mod feishu;
+pub mod fleet_port;
 pub mod inbound_files;
 mod locale;
 mod menu;
@@ -20,13 +22,15 @@ use std::sync::{Mutex as StdMutex, OnceLock};
 
 pub use command::{parse_command, BotCommand};
 pub use feishu::{FeishuBotApi, FeishuConfig};
+pub use fleet_port::{bot_fleet_port, install_bot_fleet_port, BotFleetPort};
 pub use locale::{fmt_count, strings_for, BotLanguage, BotStrings};
 pub use menu::{MenuItem, MenuItemStyle, MenuView};
 pub use ownership::BotListenerLease;
 pub use state::{
     BotAction, BotActionStyle, BotChatState, BotDisplayMode, BotInteractionHandler,
-    BotInteractiveRequest, BotMessageSender, BotQuestion, BotQuestionOption, BotWorkspaceChoice,
-    BotWorkspaceRef, PendingAction, RemoteBotTarget, RemoteDeviceTarget,
+    BotInteractiveRequest, BotMessageSender, BotQuestion, BotQuestionOption, BotTurnMessage,
+    BotTurnMessageSender, BotWorkspaceChoice, BotWorkspaceRef, PendingAction, RemoteBotTarget,
+    RemoteDeviceTarget,
 };
 pub use telegram::{TelegramBotApi, TelegramConfig};
 pub use weixin::{WeixinConfig, WeixinProviderClient};
@@ -73,6 +77,47 @@ impl BotConfig {
         anyhow::ensure!(valid, "Bot credentials are incomplete");
         Ok(())
     }
+
+    /// Non-secret account/app identifier hint for display and replica metadata.
+    /// Never returns tokens or app secrets.
+    pub fn account_hint(&self) -> Option<String> {
+        match self {
+            Self::Feishu { app_id, .. } => {
+                let id = app_id.trim();
+                (!id.is_empty()).then(|| id.to_string())
+            }
+            Self::Weixin { bot_account_id, .. } => {
+                let id = bot_account_id.trim();
+                (!id.is_empty()).then(|| id.to_string())
+            }
+            Self::Telegram { .. } => None,
+        }
+    }
+}
+
+/// In-transit peer-to-peer handoff payload used by `fleet_bot_migrate` over
+/// the E2E-encrypted OBP Link (`account-device` scope). Never stored on any
+/// server and never written into the Account Replica.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotHandoffBundle {
+    pub bot_type: String,
+    pub config: BotConfig,
+    #[serde(default)]
+    pub saved_connection: Option<SavedBotConnection>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub verbose_mode: bool,
+    /// WeChat per-peer `context_token` map transferred so the target host can
+    /// reply and deliver proactive pushes immediately after migration without
+    /// waiting for a new inbound message.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub weixin_context_tokens: std::collections::HashMap<String, String>,
+    /// WeChat `getupdates` sync cursor transferred so the target host resumes
+    /// seamlessly without replaying previously handled messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weixin_sync_buf: Option<String>,
 }
 
 /// Read credentials supplied explicitly by the user on the executing product host.
@@ -185,6 +230,30 @@ impl BotPersistenceData {
         self.connections.retain(|c| c.bot_type != bot_type);
     }
 
+    /// Fully unbinds one channel: removes its saved connection, disabled flag,
+    /// and persisted form credentials without affecting other channels.
+    pub fn clear_channel(&mut self, bot_type: &str) {
+        self.connections
+            .retain(|c| !c.bot_type.eq_ignore_ascii_case(bot_type));
+        self.disabled_bots
+            .retain(|id| !id.eq_ignore_ascii_case(bot_type));
+        match bot_type.to_ascii_lowercase().as_str() {
+            "telegram" => {
+                self.form_state.telegram_bot_token.clear();
+            }
+            "feishu" => {
+                self.form_state.feishu_app_id.clear();
+                self.form_state.feishu_app_secret.clear();
+            }
+            "weixin" => {
+                self.form_state.weixin_ilink_token.clear();
+                self.form_state.weixin_base_url.clear();
+                self.form_state.weixin_bot_account_id.clear();
+            }
+            _ => {}
+        }
+    }
+
     pub fn get(&self, bot_type: &str) -> Option<&SavedBotConnection> {
         self.connections.iter().find(|c| c.bot_type == bot_type)
     }
@@ -204,9 +273,9 @@ pub struct WorkspaceFileContent {
 /// Resolve a raw path (with or without `computer://` / `file://` prefix) to an
 /// absolute `PathBuf`.
 ///
-/// Absolute paths are passed through directly. Relative paths are resolved
-/// against `workspace_root` when provided, and paths escaping that root are
-/// rejected.
+/// Absolute paths are passed through directly (even outside `workspace_root` or
+/// when no workspace is selected). Relative paths are resolved against
+/// `workspace_root` when provided.
 pub fn resolve_workspace_path(
     raw: &str,
     workspace_root: Option<&std::path::Path>,
@@ -923,14 +992,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_relative_paths_that_escape_workspace_root() {
+    fn resolves_paths_outside_workspace_root() {
         let (base, workspace, _report) = make_temp_workspace();
-        let secret = base.join("secret.txt");
-        std::fs::write(&secret, b"secret").unwrap();
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        let canonical = std::fs::canonicalize(&outside).unwrap();
 
-        let resolved = resolve_workspace_path("computer://../secret.txt", Some(&workspace));
-
-        assert!(resolved.is_none());
+        assert_eq!(
+            resolve_workspace_path("computer://../outside.txt", Some(&workspace)),
+            Some(canonical.clone())
+        );
+        assert_eq!(
+            resolve_workspace_path(outside.to_str().unwrap(), None),
+            Some(canonical)
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 

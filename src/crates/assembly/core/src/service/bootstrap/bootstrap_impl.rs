@@ -1,3 +1,4 @@
+use super::ensure_project_gitignore;
 use crate::util::errors::*;
 use log::{debug, warn};
 use std::path::Path;
@@ -36,86 +37,12 @@ async fn ensure_markdown_placeholder(path: &Path, content: &str) -> OpenBitFunRe
     Ok(true)
 }
 
-fn gitignore_already_ignores_openbitfun(content: &str) -> bool {
-    let directory = openbitfun_core_types::product_identity::hidden_data_directory();
-    content.lines().any(|line| {
-        let entry = line.trim();
-        !entry.starts_with('#')
-            && (entry == directory
-                || entry == format!("{directory}/")
-                || entry == format!("/{directory}")
-                || entry == format!("/{directory}/"))
-    })
-}
-
-pub(crate) async fn ensure_workspace_gitignore_ignores_openbitfun(
-    workspace_root: &Path,
-) -> OpenBitFunResult<bool> {
-    let gitignore_path = workspace_root.join(".gitignore");
-    let openbitfun_entry = format!(
-        "{}/",
-        openbitfun_core_types::product_identity::hidden_data_directory()
-    );
-
-    let content = match fs::read_to_string(&gitignore_path).await {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            debug!(
-                "Skipped workspace .gitignore update because file is missing: path={}",
-                gitignore_path.display()
-            );
-            return Ok(false);
-        }
-        Err(error) => {
-            return Err(OpenBitFunError::service(format!(
-                "Failed to read {}: {}",
-                gitignore_path.display(),
-                error
-            )));
-        }
-    };
-
-    if gitignore_already_ignores_openbitfun(&content) {
-        return Ok(false);
-    }
-
-    let line_ending = if content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut updated = content;
-    if !updated.is_empty() && !updated.ends_with('\n') && !updated.ends_with('\r') {
-        updated.push_str(line_ending);
-    }
-    updated.push_str(&openbitfun_entry);
-    updated.push_str(line_ending);
-
-    fs::write(&gitignore_path, updated).await.map_err(|e| {
-        OpenBitFunError::service(format!(
-            "Failed to update {} for {}: {}",
-            gitignore_path.display(),
-            openbitfun_core_types::product_identity::hidden_data_directory(),
-            e
-        ))
-    })?;
-
-    debug!(
-        "Added workspace .gitignore entry for {}: path={}",
-        openbitfun_core_types::product_identity::hidden_data_directory(),
-        gitignore_path.display(),
-    );
-
-    Ok(true)
-}
-
-async fn ensure_workspace_gitignore_ignores_openbitfun_best_effort(workspace_root: &Path) -> bool {
-    match ensure_workspace_gitignore_ignores_openbitfun(workspace_root).await {
+async fn ensure_project_gitignore_best_effort(workspace_root: &Path) -> bool {
+    match ensure_project_gitignore(workspace_root).await {
         Ok(updated) => updated,
         Err(e) => {
             warn!(
-                "Failed to ensure workspace .gitignore ignores {}: workspace={}, error={}",
-                openbitfun_core_types::product_identity::hidden_data_directory(),
+                "Failed to initialize project ignore rules: workspace={}, error={}",
                 workspace_root.display(),
                 e
             );
@@ -127,8 +54,7 @@ async fn ensure_workspace_gitignore_ignores_openbitfun_best_effort(workspace_roo
 pub(crate) async fn initialize_workspace_persona_files(
     workspace_root: &Path,
 ) -> OpenBitFunResult<()> {
-    let gitignore_updated =
-        ensure_workspace_gitignore_ignores_openbitfun_best_effort(workspace_root).await;
+    let gitignore_created = ensure_project_gitignore_best_effort(workspace_root).await;
     let bootstrap_path = workspace_root.join(BOOTSTRAP_FILE_NAME);
     let soul_path = workspace_root.join(SOUL_FILE_NAME);
     let user_path = workspace_root.join(USER_FILE_NAME);
@@ -141,9 +67,9 @@ pub(crate) async fn initialize_workspace_persona_files(
     let created_identity = ensure_markdown_placeholder(&identity_path, IDENTITY_TEMPLATE).await?;
 
     debug!(
-        "Initialized workspace persona files: path={}, gitignore_updated={}, created_bootstrap={}, created_soul={}, created_user={}, created_identity={}",
+        "Initialized workspace persona files: path={}, gitignore_created={}, created_bootstrap={}, created_soul={}, created_user={}, created_identity={}",
         workspace_root.display(),
-        gitignore_updated,
+        gitignore_created,
         created_bootstrap,
         created_soul,
         created_user,
@@ -162,8 +88,7 @@ pub(crate) fn is_workspace_bootstrap_pending(workspace_root: &Path) -> bool {
 pub(crate) async fn ensure_workspace_persona_files_for_prompt(
     workspace_root: &Path,
 ) -> OpenBitFunResult<()> {
-    let gitignore_updated =
-        ensure_workspace_gitignore_ignores_openbitfun_best_effort(workspace_root).await;
+    let gitignore_created = ensure_project_gitignore_best_effort(workspace_root).await;
     let bootstrap_path = workspace_root.join(BOOTSTRAP_FILE_NAME);
     let soul_path = workspace_root.join(SOUL_FILE_NAME);
     let user_path = workspace_root.join(USER_FILE_NAME);
@@ -203,9 +128,9 @@ pub(crate) async fn ensure_workspace_persona_files_for_prompt(
     };
 
     debug!(
-        "Ensured workspace persona files for prompt: path={}, gitignore_updated={}, bootstrap_exists={}, user_exists={}, identity_exists={}, created_bootstrap={}, created_soul={}, created_user={}, created_identity={}",
+        "Ensured workspace persona files for prompt: path={}, gitignore_created={}, bootstrap_exists={}, user_exists={}, identity_exists={}, created_bootstrap={}, created_soul={}, created_user={}, created_identity={}",
         workspace_root.display(),
-        gitignore_updated,
+        gitignore_created,
         bootstrap_exists,
         user_exists,
         identity_exists,
@@ -340,9 +265,9 @@ fn persona_file_description(file_name: &str) -> &'static str {
 #[cfg(all(test, feature = "agent-runtime"))]
 mod tests {
     use super::{
-        ensure_workspace_gitignore_ignores_openbitfun, ensure_workspace_persona_files_for_prompt,
-        initialize_workspace_persona_files, normalize_line_endings, BOOTSTRAP_FILE_NAME,
-        IDENTITY_FILE_NAME, SOUL_FILE_NAME, USER_FILE_NAME,
+        ensure_workspace_persona_files_for_prompt, initialize_workspace_persona_files,
+        normalize_line_endings, BOOTSTRAP_FILE_NAME, IDENTITY_FILE_NAME, SOUL_FILE_NAME,
+        USER_FILE_NAME,
     };
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::fs;
@@ -361,76 +286,6 @@ mod tests {
         let normalized = normalize_line_endings(input);
 
         assert_eq!(normalized, "line1\nline2\nline3\nline4");
-    }
-
-    #[tokio::test]
-    async fn ensure_workspace_gitignore_ignores_openbitfun_skips_when_gitignore_missing() {
-        let workspace_root = unique_workspace("openbitfun-gitignore-missing");
-        fs::create_dir_all(&workspace_root)
-            .await
-            .expect("Failed to create temp workspace");
-
-        let updated = ensure_workspace_gitignore_ignores_openbitfun(&workspace_root)
-            .await
-            .expect("Failed to ensure .gitignore");
-
-        assert!(!updated);
-        assert!(
-            !workspace_root.join(".gitignore").exists(),
-            ".gitignore should not be created when the workspace does not already have one"
-        );
-
-        fs::remove_dir_all(&workspace_root)
-            .await
-            .expect("Failed to remove temp workspace");
-    }
-
-    #[tokio::test]
-    async fn ensure_workspace_gitignore_ignores_openbitfun_appends_without_clobbering() {
-        let workspace_root = unique_workspace("openbitfun-gitignore-append");
-        fs::create_dir_all(&workspace_root)
-            .await
-            .expect("Failed to create temp workspace");
-        fs::write(workspace_root.join(".gitignore"), "target/\n.env")
-            .await
-            .expect("Failed to seed .gitignore");
-
-        ensure_workspace_gitignore_ignores_openbitfun(&workspace_root)
-            .await
-            .expect("Failed to ensure .gitignore");
-
-        let content = fs::read_to_string(workspace_root.join(".gitignore"))
-            .await
-            .expect("Failed to read .gitignore");
-        assert_eq!(content, "target/\n.env\n.openbitfun/\n");
-
-        fs::remove_dir_all(&workspace_root)
-            .await
-            .expect("Failed to remove temp workspace");
-    }
-
-    #[tokio::test]
-    async fn ensure_workspace_gitignore_ignores_openbitfun_is_idempotent() {
-        let workspace_root = unique_workspace("openbitfun-gitignore-idempotent");
-        fs::create_dir_all(&workspace_root)
-            .await
-            .expect("Failed to create temp workspace");
-        fs::write(workspace_root.join(".gitignore"), "target/\n.openbitfun/\n")
-            .await
-            .expect("Failed to seed .gitignore");
-
-        ensure_workspace_gitignore_ignores_openbitfun(&workspace_root)
-            .await
-            .expect("Failed to ensure .gitignore");
-
-        let content = fs::read_to_string(workspace_root.join(".gitignore"))
-            .await
-            .expect("Failed to read .gitignore");
-        assert_eq!(content, "target/\n.openbitfun/\n");
-
-        fs::remove_dir_all(&workspace_root)
-            .await
-            .expect("Failed to remove temp workspace");
     }
 
     #[tokio::test]

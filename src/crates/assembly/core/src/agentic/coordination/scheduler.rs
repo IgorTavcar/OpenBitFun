@@ -13,6 +13,16 @@
 #[path = "host_message_queue.rs"]
 mod host_message_queue;
 use host_message_queue::HostQueueState;
+#[path = "session_commands.rs"]
+mod session_commands;
+#[path = "user_message.rs"]
+mod user_message;
+pub(crate) use session_commands::reload_loaded_session_context;
+pub use session_commands::{reload_target_of, SessionCommandOutcome, SESSION_COMMAND_BUSY_CODE};
+pub use user_message::{
+    configured_send_during_turn, submit_user_message, submit_user_message_with_runtime,
+    RuntimeUserMessageTarget, UserMessageSubmissionTarget, UserMessageSubmitOutcome,
+};
 
 use super::coordinator::{
     ensure_session_accepts_conversation, resolve_loaded_session_storage_by_id,
@@ -35,8 +45,8 @@ use crate::agentic::session::session_store_port::CoreSessionStorePort;
 use crate::agentic::session::SessionManager;
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use log::{debug, info, warn};
+use openbitfun_agent_runtime::scheduler::execution::{CancellationEffects, DialogExecution};
 use openbitfun_runtime_ports::{ThreadGoal, MAX_THREAD_GOAL_AUTO_CONTINUATIONS};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -44,7 +54,6 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
-use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -53,11 +62,10 @@ use openbitfun_agent_runtime::scheduler::{
     resolve_agent_session_reply_action, resolve_background_delivery_action,
     resolve_background_delivery_injection, resolve_dialog_start_route,
     resolve_dialog_steering_action, resolve_turn_outcome_lifecycle_plan,
-    target_background_delivery_injection_to_turn, ActiveDialogTurn, ActiveDialogTurnStore,
-    ActiveDialogTurnTakeResult, AgentSessionReplyAction, AgentSessionReplyPlan,
-    BackgroundDeliveryAction, BackgroundDeliveryFacts, BackgroundInjectionKind,
-    DialogReplySuppressionSet, DialogStartRoute, DialogStartRouteFacts, DialogSteeringAction,
-    DialogTurnQueue, GoalContinuationAfterTurnAction, SessionAbortFlags,
+    target_background_delivery_injection_to_turn, ActiveDialogTurn, ActiveDialogTurnTakeResult,
+    AgentSessionReplyAction, AgentSessionReplyPlan, BackgroundDeliveryAction,
+    BackgroundDeliveryFacts, BackgroundInjectionKind, DialogStartRoute, DialogStartRouteFacts,
+    DialogSteeringAction, DialogTurnQueue, GoalContinuationAfterTurnAction,
     ThreadGoalDeliveryReminder, ThreadGoalDeliveryReminderKind, TurnOutcomeQueueAction,
     TurnOutcomeStatus,
 };
@@ -285,11 +293,6 @@ pub(crate) struct HiddenSubagentQueueCancelHandle {
     result_tx: SharedSubagentResultSender,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveInternalTurn {
-    HiddenSubagent,
-}
-
 #[derive(Clone)]
 struct BackgroundResultDelivery {
     session_id: String,
@@ -370,38 +373,10 @@ pub struct DialogScheduler {
     host_queue_locks: KeyedAsyncLock,
     coordinator: Arc<ConversationCoordinator>,
     session_manager: Arc<SessionManager>,
-    /// Per-session priority message queues.
-    queues: Arc<DialogTurnQueue<QueuedTurn>>,
-    /// Serializes submit, dispatch, and targeted cancellation for one session.
-    /// This closes the dequeue-to-start gap where cancellation could otherwise
-    /// miss both the queue and the coordinator's active execution.
-    session_operation_locks: KeyedAsyncLock,
-    /// Currently active turn metadata keyed by target session ID
-    active_turns: Arc<ActiveDialogTurnStore>,
-    active_internal_turns: Arc<dashmap::DashMap<String, ActiveInternalTurn>>,
-    /// Turns whose cancelled auto-reply should be suppressed because the source
-    /// agent explicitly cancelled its own outstanding SessionMessage request.
-    suppressed_cancelled_replies: Arc<DialogReplySuppressionSet>,
-    /// Exact outcomes retired by destructive session maintenance. The outcome
-    /// channel may receive them only after the maintenance permit releases its
-    /// per-session operation lock; tombstoning prevents them from mutating a
-    /// newly created session that reuses the same explicit ID.
-    retired_maintenance_outcomes: Arc<DialogReplySuppressionSet>,
-    /// Set when the user cancels an in-flight turn; aborts goal-continuation submit retries.
-    goal_continuation_abort: Arc<SessionAbortFlags>,
-    /// Wakes recovery admission after the previous execution generation has
-    /// retired from the authoritative active-turn table.
-    active_turn_retired: Arc<Notify>,
+    execution: DialogExecution<QueuedTurn>,
     /// Cloneable sender given to ConversationCoordinator for turn outcome notifications
     outcome_tx: mpsc::UnboundedSender<(String, TurnOutcome)>,
-    /// Per-session FIFO buffer of round injections drained at round boundaries
-    /// by the engine and injected into the running dialog turn.
-    round_injection_buffer: Arc<SessionRoundInjectionBuffer>,
     round_injection_source: Arc<SchedulerRoundInjectionSource>,
-    /// Child sessions already cancelled for a parent maintenance attempt but
-    /// not yet observed as drained. Retain them across retryable timeouts even
-    /// after their one-shot cancellation controls have been claimed.
-    maintenance_background_sessions: Arc<dashmap::DashMap<String, HashSet<String>>>,
 }
 
 /// Holds the scheduler's exclusive session-operation boundary while a caller
@@ -414,45 +389,6 @@ pub(crate) struct SessionMaintenancePermit {
 impl SessionMaintenancePermit {
     pub(crate) fn retired_turn_ids(&self) -> &[String] {
         &self.retired_turn_ids
-    }
-}
-
-fn take_active_turn_for_outcome(
-    active_turns: &ActiveDialogTurnStore,
-    retired_maintenance_outcomes: &DialogReplySuppressionSet,
-    session_id: &str,
-    turn_id: &str,
-) -> Option<ActiveDialogTurnTakeResult> {
-    if retired_maintenance_outcomes.take(session_id, turn_id) {
-        None
-    } else {
-        Some(active_turns.take_for_outcome(session_id, turn_id))
-    }
-}
-
-struct RecoveryActiveTurnAdmission {
-    active_turns: Arc<ActiveDialogTurnStore>,
-    active_turn_retired: Arc<Notify>,
-    session_id: String,
-    turn_id: String,
-    armed: bool,
-}
-
-impl RecoveryActiveTurnAdmission {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for RecoveryActiveTurnAdmission {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let _ = self
-            .active_turns
-            .take_for_outcome(&self.session_id, &self.turn_id);
-        self.active_turn_retired.notify_waiters();
     }
 }
 
@@ -473,6 +409,67 @@ fn queued_submission_outcome(
     }
 }
 
+#[async_trait::async_trait]
+impl CancellationEffects<QueuedTurn> for DialogScheduler {
+    async fn finish_queued(&self, session_id: &str, turn: QueuedTurn) {
+        self.finish_removed_queued_turn(session_id, turn).await;
+    }
+
+    async fn stop_active(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        descendants: bool,
+    ) -> Result<(), String> {
+        self.coordinator
+            .cancel_dialog_turn_with_descendant_policy(
+                session_id,
+                turn_id,
+                descendants,
+                Duration::from_millis(1500),
+                DialogTurnStopDisposition::Cancelled,
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    fn session_matches_active_turn(&self, session_id: &str, turn_id: &str) -> bool {
+        matches!(
+            self.session_manager.get_session_state(session_id),
+            Some(SessionState::Processing {
+                current_turn_id, ..
+            }) if current_turn_id == turn_id
+        )
+    }
+
+    async fn abandon_interrupted(&self, session_id: &str, turn_id: &str) -> Result<(), String> {
+        if self
+            .session_manager
+            .abandon_interrupted_dialog_turn(session_id, Some(turn_id))
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            self.execution
+                .round_injection_buffer
+                .drain_for_turn(session_id, turn_id);
+            self.coordinator
+                .emit_event(AgenticEvent::DialogTurnCancelled {
+                    session_id: session_id.to_string(),
+                    turn_id: turn_id.to_string(),
+                })
+                .await;
+            if let Err(error) = self.try_start_next_queued_locked(session_id).await {
+                warn!(
+                    "Failed to dispatch held queue after hard cancellation abandoned interrupted recovery: session_id={}, turn_id={}, error={}",
+                    session_id, turn_id, error
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 impl DialogScheduler {
     /// Create a new DialogScheduler and start its background outcome handler.
     ///
@@ -487,10 +484,10 @@ impl DialogScheduler {
         // must never be dropped or back-pressured behind the interrupt RPC:
         // retirement of the active-turn owner depends on their delivery.
         let (outcome_tx, outcome_rx) = mpsc::unbounded_channel();
-        let round_injection_buffer = Arc::new(SessionRoundInjectionBuffer::default());
+        let execution = DialogExecution::default();
         let host_queue = Arc::new(std::sync::Mutex::new(HostQueueState::default()));
         let round_injection_source = Arc::new(SchedulerRoundInjectionSource {
-            buffer: round_injection_buffer.clone(),
+            buffer: execution.round_injection_buffer.clone(),
             host_queue: host_queue.clone(),
         });
 
@@ -500,23 +497,15 @@ impl DialogScheduler {
             host_queue_locks: KeyedAsyncLock::default(),
             coordinator,
             session_manager,
-            queues: Arc::new(DialogTurnQueue::default()),
-            session_operation_locks: KeyedAsyncLock::default(),
-            active_turns: Arc::new(ActiveDialogTurnStore::default()),
-            active_internal_turns: Arc::new(dashmap::DashMap::new()),
-            suppressed_cancelled_replies: Arc::new(DialogReplySuppressionSet::default()),
-            retired_maintenance_outcomes: Arc::new(DialogReplySuppressionSet::default()),
-            goal_continuation_abort: Arc::new(SessionAbortFlags::default()),
-            active_turn_retired: Arc::new(Notify::new()),
+            execution,
             outcome_tx,
-            round_injection_buffer,
             round_injection_source,
-            maintenance_background_sessions: Arc::new(dashmap::DashMap::new()),
         });
 
-        let scheduler_for_handler = Arc::clone(&scheduler);
+        scheduler.session_manager.attach_scheduler(&scheduler);
+        let scheduler_for_handler = Arc::downgrade(&scheduler);
         tokio::spawn(async move {
-            scheduler_for_handler.run_outcome_handler(outcome_rx).await;
+            Self::run_outcome_handler(scheduler_for_handler, outcome_rx).await;
         });
 
         scheduler
@@ -527,8 +516,18 @@ impl DialogScheduler {
         self.outcome_tx.clone()
     }
 
+    pub(super) fn owns_coordinator(&self, coordinator: &ConversationCoordinator) -> bool {
+        std::ptr::eq(self.coordinator.as_ref(), coordinator)
+    }
+
+    pub(super) fn goal_abort_flags(
+        &self,
+    ) -> &openbitfun_agent_runtime::scheduler::SessionAbortFlags {
+        &self.execution.goal_continuation_abort
+    }
+
     async fn lock_session_operation(&self, session_id: &str) -> KeyedAsyncLockGuard {
-        self.session_operation_locks.lock(session_id).await
+        self.execution.lock_session(session_id).await
     }
 
     /// Pass to [`ConversationCoordinator::set_round_injection_source`](super::coordinator::ConversationCoordinator::set_round_injection_source).
@@ -573,6 +572,7 @@ impl DialogScheduler {
             Some(SessionState::Processing {
                 current_turn_id, ..
             }) if self
+                .execution
                 .active_turns
                 .matches_turn(&session_id, &current_turn_id) =>
             {
@@ -624,14 +624,16 @@ impl DialogScheduler {
                 self.prepare_goal_steering(&session_id, &turn_id, &mut injection)
                     .await
                     .map_err(|error| PortError::new(PortErrorKind::SessionInUse, error))?;
-                self.round_injection_buffer.push(&session_id, injection);
+                self.execution
+                    .round_injection_buffer
+                    .push(&session_id, injection);
                 let DialogSteerOutcome::Buffered { steering_id, .. } = &outcome;
                 info!(
                     "Steering message buffered: session_id={}, turn_id={}, steering_id={}, pending={}",
                     session_id,
                     turn_id,
                     steering_id,
-                    self.round_injection_buffer.pending_count(&session_id)
+                    self.execution.round_injection_buffer.pending_count(&session_id)
                 );
 
                 Ok(outcome)
@@ -694,7 +696,7 @@ impl DialogScheduler {
                         "Thread goal resume resolved to injection without an active turn: session_id={session_id}"
                     ));
                 };
-                self.round_injection_buffer.push(
+                self.execution.round_injection_buffer.push(
                     &session_id,
                     target_background_delivery_injection_to_turn(
                         resolve_background_delivery_injection(
@@ -764,7 +766,7 @@ impl DialogScheduler {
                         "Thread goal update resolved to injection without an active turn: session_id={session_id}"
                     ));
                 };
-                self.round_injection_buffer.push(
+                self.execution.round_injection_buffer.push(
                     &session_id,
                     target_background_delivery_injection_to_turn(
                         resolve_background_delivery_injection(
@@ -879,7 +881,9 @@ impl DialogScheduler {
                     ),
                     current_turn_id,
                 );
-                self.round_injection_buffer.push(&session_id, injection);
+                self.execution
+                    .round_injection_buffer
+                    .push(&session_id, injection);
                 Ok(())
             }
             BackgroundDeliveryAction::SubmitAgentSessionFollowUp { queue_priority } => {
@@ -922,12 +926,15 @@ impl DialogScheduler {
                 resolved_turn_id.clone(),
                 queued_turn,
                 false,
+                None,
             )
             .await;
         if result.is_err() {
-            if let Some(removed_turn) =
-                remove_queued_turn_by_id(&self.queues, &delivery.session_id, &resolved_turn_id)
-            {
+            if let Some(removed_turn) = remove_queued_turn_by_id(
+                &self.execution.queues,
+                &delivery.session_id,
+                &resolved_turn_id,
+            ) {
                 self.finish_removed_queued_turn(&delivery.session_id, removed_turn)
                     .await;
             }
@@ -1302,8 +1309,14 @@ impl DialogScheduler {
         reject_if_busy: bool,
     ) -> Result<DialogSubmitOutcome, SchedulerSubmitError> {
         let _operation_guard = self.lock_session_operation(&session_id).await;
-        self.submit_queued_turn_locked(session_id, resolved_turn_id, queued_turn, reject_if_busy)
-            .await
+        self.submit_queued_turn_locked(
+            session_id,
+            resolved_turn_id,
+            queued_turn,
+            reject_if_busy,
+            None,
+        )
+        .await
     }
 
     async fn submit_queued_turn_locked(
@@ -1312,6 +1325,7 @@ impl DialogScheduler {
         resolved_turn_id: String,
         mut queued_turn: QueuedTurn,
         reject_if_busy: bool,
+        steer_target: Option<&str>,
     ) -> Result<DialogSubmitOutcome, SchedulerSubmitError> {
         if !self
             .host_queue
@@ -1442,7 +1456,7 @@ impl DialogScheduler {
                 .session_manager
                 .get_session(&session_id)
                 .and_then(|s| s.dialog_turn_ids.last().cloned())
-                .filter(|id| self.active_turns.matches_turn(&session_id, id))
+                .filter(|id| self.execution.active_turns.matches_turn(&session_id, id))
             {
                 self.host_queue
                     .lock()
@@ -1479,7 +1493,7 @@ impl DialogScheduler {
             .unwrap_or_else(|e| e.into_inner())
             .pending_held(&session_id)
             > 0;
-        let state_fact = if self.active_turns.contains(&session_id)
+        let state_fact = if self.execution.active_turns.contains(&session_id)
             || interrupted_hold
             || (held_user_messages && !queued_turn.is_user_submission())
         {
@@ -1488,7 +1502,7 @@ impl DialogScheduler {
             Self::session_state_fact(state.as_ref())
         };
 
-        let queue_has_items = self.queues.has_items(&session_id);
+        let queue_has_items = self.execution.queues.has_items(&session_id);
         if matches!(
             &queued_turn.execution,
             QueuedTurnExecution::FreshExternalSubagent(_)
@@ -1598,7 +1612,19 @@ impl DialogScheduler {
 
             DialogSubmitQueueAction::EnqueueForActiveTurn => {
                 let accepted_agent_type = queued_turn.agent_type.clone();
-                self.enqueue(&session_id, queued_turn.clone())?;
+                if let Some(target) = steer_target.filter(|target| {
+                    self.active_dialog_turn_id(&session_id).as_deref() == Some(*target)
+                }) {
+                    self.ensure_queue_capacity(&session_id)?;
+                    self.hold_for_steering(
+                        &session_id,
+                        &resolved_turn_id,
+                        target,
+                        queued_turn.clone(),
+                    )?;
+                } else {
+                    self.enqueue(&session_id, queued_turn.clone())?;
+                }
                 self.abandon_interrupted_turn_after_enqueue(
                     &session_id,
                     &resolved_turn_id,
@@ -1629,7 +1655,8 @@ impl DialogScheduler {
             .abandon_interrupted_dialog_turn(session_id, Some(interrupted_turn_id))
             .await?
         {
-            self.round_injection_buffer
+            self.execution
+                .round_injection_buffer
                 .drain_for_turn(session_id, &abandoned_turn_id);
         }
         Ok(())
@@ -1646,7 +1673,7 @@ impl DialogScheduler {
             .await
         {
             if let Some(removed_turn) =
-                remove_queued_turn_by_id(&self.queues, session_id, queued_turn_id)
+                remove_queued_turn_by_id(&self.execution.queues, session_id, queued_turn_id)
             {
                 self.finish_removed_queued_turn(session_id, removed_turn)
                     .await;
@@ -1669,9 +1696,37 @@ impl DialogScheduler {
         }
     }
 
+    /// Use the maintenance lock order without waiting or cancelling anything.
+    /// A create/restore may already hold another Session's locks.
+    pub(in crate::agentic) fn try_lock_idle_session(
+        &self,
+        session_id: &str,
+    ) -> Option<(KeyedAsyncLockGuard, KeyedAsyncLockGuard)> {
+        use futures::FutureExt;
+        let admission = self.host_queue_locks.lock(session_id).now_or_never()?;
+        let operation = self.lock_session_operation(session_id).now_or_never()?;
+        self.can_evict_session(session_id)
+            .then_some((admission, operation))
+    }
+
+    pub(in crate::agentic) fn can_evict_session(&self, session_id: &str) -> bool {
+        !self.is_session_busy_or_queued(session_id)
+            && !self.has_queued_host_message(session_id)
+            && self
+                .execution
+                .round_injection_buffer
+                .pending_count(session_id)
+                == 0
+            && self
+                .execution
+                .track_draining_children(session_id, vec![])
+                .is_empty()
+            && !self.coordinator.has_session_work(session_id)
+    }
+
     /// Number of messages currently queued for a session.
     pub fn queue_depth(&self, session_id: &str) -> usize {
-        self.queues.depth(session_id)
+        self.execution.queues.depth(session_id)
             + self
                 .host_queue
                 .lock()
@@ -1683,7 +1738,7 @@ impl DialogScheduler {
     /// narrow observation API for features that need an idle target without
     /// depending on scheduler internals.
     pub fn is_session_busy_or_queued(&self, session_id: &str) -> bool {
-        self.active_turns.contains(session_id)
+        self.execution.active_turns.contains(session_id)
             || self.queue_depth(session_id) > 0
             || self
                 .session_manager
@@ -1743,86 +1798,11 @@ impl DialogScheduler {
         turn_id: &str,
         cancel_descendants: bool,
     ) -> Result<bool, String> {
-        let _operation_guard = self.lock_session_operation(session_id).await;
-        let removed_turn = remove_queued_turn_by_id(&self.queues, session_id, turn_id);
-        if let Some(removed_turn) = removed_turn {
-            self.finish_removed_queued_turn(session_id, removed_turn)
-                .await;
-            debug!(
-                "Removed queued turn after targeted cancellation: session_id={}, turn_id={}",
-                session_id, turn_id
-            );
-            return Ok(true);
-        }
-
-        if !self.active_turns.matches_turn(session_id, turn_id) {
-            if self
-                .session_manager
-                .abandon_interrupted_dialog_turn(session_id, Some(turn_id))
-                .await
-                .map_err(|error| error.to_string())?
-                .is_some()
-            {
-                self.round_injection_buffer
-                    .drain_for_turn(session_id, turn_id);
-                self.coordinator
-                    .emit_event(AgenticEvent::DialogTurnCancelled {
-                        session_id: session_id.to_string(),
-                        turn_id: turn_id.to_string(),
-                    })
-                    .await;
-                if let Err(error) = self.try_start_next_queued_locked(session_id).await {
-                    warn!(
-                        "Failed to dispatch held queue after abandoning interrupted turn: session_id={}, turn_id={}, error={}",
-                        session_id, turn_id, error
-                    );
-                }
-            }
-            debug!(
-                "Ignoring cancellation for a turn that is not active in the requested session: session_id={}, turn_id={}",
-                session_id, turn_id
-            );
-            return Ok(false);
-        }
-
-        self.coordinator
-            .cancel_dialog_turn_with_descendant_policy(
-                session_id,
-                turn_id,
-                cancel_descendants,
-                Duration::from_millis(1500),
-                DialogTurnStopDisposition::Cancelled,
-            )
-            .await?;
-        // The coordinator may have committed an Interrupted recovery fact
-        // while this hard-cancel request was waiting for the active execution
-        // to drain. Always attempt the generation-aware abandon after the
-        // drain so the result does not depend on whether the scheduler outcome
-        // retired the active projection first. Ordinary Cancelled turns return
-        // None, making this an idempotent no-op.
-        if self
-            .session_manager
-            .abandon_interrupted_dialog_turn(session_id, Some(turn_id))
+        self.execution
+            .cancel(self, session_id, turn_id, cancel_descendants, |turn| {
+                turn.turn_id.as_deref() == Some(turn_id)
+            })
             .await
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            self.round_injection_buffer
-                .drain_for_turn(session_id, turn_id);
-            self.coordinator
-                .emit_event(AgenticEvent::DialogTurnCancelled {
-                    session_id: session_id.to_string(),
-                    turn_id: turn_id.to_string(),
-                })
-                .await;
-            if let Err(error) = self.try_start_next_queued_locked(session_id).await {
-                warn!(
-                    "Failed to dispatch held queue after hard cancellation abandoned interrupted recovery: session_id={}, turn_id={}, error={}",
-                    session_id, turn_id, error
-                );
-            }
-        }
-        Ok(false)
     }
 
     /// Cancel the target session's active turn on behalf of a requester session.
@@ -1838,6 +1818,7 @@ impl DialogScheduler {
     ) -> crate::util::errors::OpenBitFunResult<Option<String>> {
         let _operation_guard = self.lock_session_operation(target_session_id).await;
         let suppression_key = self
+            .execution
             .active_turns
             .suppression_key_for_requester(target_session_id, requester_session_id);
 
@@ -1846,10 +1827,14 @@ impl DialogScheduler {
                 "Suppressing cancelled auto-reply for agent-session turn: target_session_id={}, turn_id={}, requester_session_id={}",
                 session_id, turn_id, requester_session_id
             );
-            self.suppressed_cancelled_replies.mark(session_id, turn_id);
+            self.execution
+                .suppressed_cancelled_replies
+                .mark(session_id, turn_id);
         }
 
-        abort_thread_goal_continuation_for_session(target_session_id);
+        self.execution
+            .goal_continuation_abort
+            .mark(target_session_id);
 
         match self
             .coordinator
@@ -1859,7 +1844,8 @@ impl DialogScheduler {
             Ok(cancelled_turn_id) => {
                 if cancelled_turn_id.is_none() {
                     if let Some((session_id, turn_id)) = suppression_key {
-                        self.suppressed_cancelled_replies
+                        self.execution
+                            .suppressed_cancelled_replies
                             .clear(&session_id, &turn_id);
                     }
                 }
@@ -1867,7 +1853,8 @@ impl DialogScheduler {
             }
             Err(error) => {
                 if let Some((session_id, turn_id)) = suppression_key {
-                    self.suppressed_cancelled_replies
+                    self.execution
+                        .suppressed_cancelled_replies
                         .clear(&session_id, &turn_id);
                 }
                 Err(error)
@@ -1937,7 +1924,7 @@ impl DialogScheduler {
         cancel_descendants: bool,
     ) -> OpenBitFunResult<Option<String>> {
         let _operation_guard = self.lock_session_operation(session_id).await;
-        abort_thread_goal_continuation_for_session(session_id);
+        self.execution.goal_continuation_abort.mark(session_id);
         self.coordinator
             .cancel_active_turn_for_session_with_descendant_policy(
                 session_id,
@@ -1983,7 +1970,11 @@ impl DialogScheduler {
         if require_idle
             && (self.is_session_busy_or_queued(session_id)
                 || self.queue_depth(session_id) > 0
-                || self.round_injection_buffer.pending_count(session_id) > 0)
+                || self
+                    .execution
+                    .round_injection_buffer
+                    .pending_count(session_id)
+                    > 0)
         {
             return Err(OpenBitFunError::Validation(
                 "Session rollback requires an idle session with an empty queue".to_string(),
@@ -2000,22 +1991,14 @@ impl DialogScheduler {
             self.finish_removed_queued_turn(session_id, turn).await;
         }
         retired_turn_ids.extend(self.clear_queue_with_policy(session_id, false).await);
-        abort_thread_goal_continuation_for_session(session_id);
+        self.execution.goal_continuation_abort.mark(session_id);
         let deadline = Instant::now() + wait_timeout;
         let cancelled_before_parent = self
             .coordinator
             .cancel_background_subagents_for_parent_session(session_id)
             .await?;
-        let mut subagent_session_ids = self
-            .maintenance_background_sessions
-            .get(session_id)
-            .map(|sessions| sessions.clone())
-            .unwrap_or_default();
-        subagent_session_ids.extend(cancelled_before_parent);
-        if !subagent_session_ids.is_empty() {
-            self.maintenance_background_sessions
-                .insert(session_id.to_string(), subagent_session_ids.clone());
-        }
+        self.execution
+            .track_draining_children(session_id, cancelled_before_parent);
         let cancelled_turn_id = self
             .coordinator
             .cancel_active_turn_for_session(
@@ -2027,11 +2010,9 @@ impl DialogScheduler {
             .coordinator
             .cancel_background_subagents_for_parent_session(session_id)
             .await?;
-        subagent_session_ids.extend(cancelled_during_parent);
-        if !subagent_session_ids.is_empty() {
-            self.maintenance_background_sessions
-                .insert(session_id.to_string(), subagent_session_ids.clone());
-        }
+        let subagent_session_ids = self
+            .execution
+            .track_draining_children(session_id, cancelled_during_parent);
         for subagent_session_id in &subagent_session_ids {
             self.coordinator
                 .ensure_session_execution_drained(
@@ -2046,7 +2027,7 @@ impl DialogScheduler {
                 deadline.saturating_duration_since(Instant::now()),
             )
             .await?;
-        self.maintenance_background_sessions.remove(session_id);
+        self.execution.finish_child_drain(session_id);
         let scheduler_turn_id = self.retire_active_turn_for_maintenance(session_id);
         for retired_turn_id in [cancelled_turn_id, scheduler_turn_id].into_iter().flatten() {
             if !retired_turn_ids.contains(&retired_turn_id) {
@@ -2068,21 +2049,12 @@ impl DialogScheduler {
         let permit = self
             .begin_session_maintenance(session_id, requested_storage_path, wait_timeout)
             .await?;
-        self.round_injection_buffer.clear(session_id);
+        self.execution.round_injection_buffer.clear(session_id);
         Ok(permit)
     }
 
     fn retire_active_turn_for_maintenance(&self, session_id: &str) -> Option<String> {
-        let Some(active_turn) = self.active_turns.remove(session_id) else {
-            return None;
-        };
-        let turn_id = active_turn.turn_id().to_string();
-        self.retired_maintenance_outcomes.mark(session_id, &turn_id);
-        self.active_turn_retired.notify_waiters();
-        self.active_internal_turns.remove(session_id);
-        self.round_injection_buffer
-            .drain_for_turn(session_id, &turn_id);
-        self.take_suppressed_cancelled_reply(session_id, &turn_id);
+        let turn_id = self.execution.retire_for_maintenance(session_id)?;
         debug!(
             "Retired active turn before destructive session maintenance: session_id={}, turn_id={}",
             session_id, turn_id
@@ -2092,17 +2064,25 @@ impl DialogScheduler {
 
     // ── Private helpers ──────────────────────────────────────────────────────
 
-    fn enqueue(&self, session_id: &str, queued_turn: QueuedTurn) -> Result<(), String> {
-        // Called under the session operation lock: held user messages consume
-        // the same capacity as physical queue entries, including for old producers.
-        if self.queue_depth(session_id) >= self.queues.max_depth() {
+    fn ensure_queue_capacity(&self, session_id: &str) -> Result<(), String> {
+        // Called under the session operation lock, after any competing producers.
+        if self.queue_depth(session_id) >= self.execution.queues.max_depth() {
             return Err("Message queue is full".into());
         }
+        Ok(())
+    }
+
+    fn enqueue(&self, session_id: &str, queued_turn: QueuedTurn) -> Result<(), String> {
+        self.ensure_queue_capacity(session_id)?;
         let priority = queued_turn.policy.queue_priority;
-        let new_len = match self.queues.enqueue(session_id, queued_turn, priority) {
+        let new_len = match self
+            .execution
+            .queues
+            .enqueue(session_id, queued_turn, priority)
+        {
             Ok(new_len) => new_len,
             Err(error) => {
-                let max_depth = self.queues.max_depth();
+                let max_depth = self.execution.queues.max_depth();
                 warn!(
                     "Queue full, rejecting message: session_id={}, max={}",
                     session_id, max_depth
@@ -2127,7 +2107,7 @@ impl DialogScheduler {
         session_id: &str,
         preserve_user_messages: bool,
     ) -> Vec<String> {
-        let cleared_turns = self.queues.clear(session_id);
+        let cleared_turns = self.execution.queues.clear(session_id);
         let count = cleared_turns.len();
         let mut retired_turn_ids = Vec::new();
         for queued_turn in cleared_turns {
@@ -2186,12 +2166,14 @@ impl DialogScheduler {
     }
 
     fn dequeue_next(&self, session_id: &str) -> Option<QueuedTurn> {
-        self.queues.dequeue_next(session_id)
+        self.execution.queues.dequeue_next(session_id)
     }
 
     fn requeue_front(&self, session_id: &str, turn: QueuedTurn) {
         let priority = turn.policy.queue_priority;
-        self.queues.requeue_front(session_id, turn, priority);
+        self.execution
+            .queues
+            .requeue_front(session_id, turn, priority);
     }
 
     async fn try_start_next_queued(
@@ -2210,7 +2192,7 @@ impl DialogScheduler {
             .session_manager
             .get_session(session_id)
             .map(|s| s.state.clone());
-        if self.active_turns.contains(session_id)
+        if self.execution.active_turns.contains(session_id)
             || matches!(state, Some(SessionState::Processing { .. }))
         {
             return Ok(None);
@@ -2233,7 +2215,8 @@ impl DialogScheduler {
         // waits, and obsolete goal continuations are discarded before start.
         let next_turn = loop {
             let next = if held_user_messages {
-                self.queues
+                self.execution
+                    .queues
                     .remove_first_matching(session_id, QueuedTurn::is_user_submission)
             } else {
                 self.dequeue_next(session_id)
@@ -2275,7 +2258,7 @@ impl DialogScheduler {
             break next_turn;
         };
 
-        let remaining = self.queues.depth(session_id);
+        let remaining = self.execution.queues.depth(session_id);
         info!(
             "Dispatching queued message: session_id={}, priority={:?}, remaining_queue_depth={}",
             session_id, next_turn.policy.queue_priority, remaining
@@ -2348,7 +2331,7 @@ impl DialogScheduler {
                         "Scheduled external subagent delegation is missing turn_id: session_id={session_id}"
                     )
                 })?;
-                self.active_turns.insert(
+                self.execution.active_turns.insert(
                     session_id,
                     ActiveDialogTurn::new(
                         resolved.clone(),
@@ -2464,23 +2447,25 @@ impl DialogScheduler {
             format!("Scheduled dialog turn is missing turn_id: session_id={session_id}")
         })?;
 
-        self.active_turns.insert(
-            session_id,
-            ActiveDialogTurn::new(
-                resolved.clone(),
-                queued_turn.workspace_path.clone(),
-                queued_turn.remote_connection_id.clone(),
-                queued_turn.remote_ssh_host.clone(),
-                queued_turn.agent_type.clone(),
-                queued_turn
-                    .original_user_input
-                    .clone()
-                    .unwrap_or_else(|| queued_turn.user_input.clone()),
-                queued_turn.user_message_metadata.clone(),
-                queued_turn.policy,
-                queued_turn.reply_route.clone(),
-            ),
-        );
+        self.execution
+            .admit_turn(
+                session_id,
+                ActiveDialogTurn::new(
+                    resolved.clone(),
+                    queued_turn.workspace_path.clone(),
+                    queued_turn.remote_connection_id.clone(),
+                    queued_turn.remote_ssh_host.clone(),
+                    queued_turn.agent_type.clone(),
+                    queued_turn
+                        .original_user_input
+                        .clone()
+                        .unwrap_or_else(|| queued_turn.user_input.clone()),
+                    queued_turn.user_message_metadata.clone(),
+                    queued_turn.policy,
+                    queued_turn.reply_route.clone(),
+                ),
+            )
+            .disarm();
 
         Ok(resolved)
     }
@@ -2548,7 +2533,7 @@ impl DialogScheduler {
             }),
         };
 
-        self.active_turns.insert(
+        self.execution.active_turns.insert(
             session_id,
             ActiveDialogTurn::new(
                 turn_id.clone(),
@@ -2565,8 +2550,7 @@ impl DialogScheduler {
                 queued_turn.reply_route.clone(),
             ),
         );
-        self.active_internal_turns
-            .insert(session_id.to_string(), ActiveInternalTurn::HiddenSubagent);
+        self.execution.mark_internal(session_id);
 
         tokio::spawn(async move {
             let outcome = coordinator
@@ -2656,7 +2640,9 @@ impl DialogScheduler {
     }
 
     fn take_suppressed_cancelled_reply(&self, session_id: &str, turn_id: &str) -> bool {
-        self.suppressed_cancelled_replies.take(session_id, turn_id)
+        self.execution
+            .suppressed_cancelled_replies
+            .take(session_id, turn_id)
     }
 
     async fn dispatch_next_if_idle(&self, session_id: &str) -> Result<(), String> {
@@ -2702,7 +2688,7 @@ impl DialogScheduler {
                     break;
                 }
             }
-            if self.goal_continuation_abort.contains(&session_id) {
+            if self.execution.goal_continuation_abort.contains(&session_id) {
                 debug!(
     "Aborting goal continuation submit retries after user cancellation: session_id={}",
     session_id
@@ -2733,7 +2719,7 @@ impl DialogScheduler {
                 }
                 Err(error) => {
                     last_error = Some(error);
-                    if self.goal_continuation_abort.contains(&session_id) {
+                    if self.execution.goal_continuation_abort.contains(&session_id) {
                         debug!(
             "Aborting goal continuation submit retries after user cancellation: session_id={}",
             session_id
@@ -2756,7 +2742,7 @@ impl DialogScheduler {
             }
         }
         if let Some(error) = last_error {
-            if !self.goal_continuation_abort.contains(&session_id) {
+            if !self.execution.goal_continuation_abort.contains(&session_id) {
                 if let Err(block_error) = self
                     .coordinator
                     .block_failed_goal_continuation(&session_id, &plan.user_message_metadata)
@@ -2782,21 +2768,24 @@ impl DialogScheduler {
 
     /// Background loop that receives turn outcome notifications from the coordinator.
     async fn run_outcome_handler(
-        self: &Arc<Self>,
+        owner: std::sync::Weak<Self>,
         mut outcome_rx: mpsc::UnboundedReceiver<(String, TurnOutcome)>,
     ) {
         while let Some((session_id, outcome)) = outcome_rx.recv().await {
-            let (active_turn, active_internal_turn, lifecycle_plan, has_user_successor) = {
-                let _operation_guard = self.lock_session_operation(&session_id).await;
-                let Some(active_turn_result) = take_active_turn_for_outcome(
-                    &self.active_turns,
-                    &self.retired_maintenance_outcomes,
-                    &session_id,
-                    outcome.turn_id(),
-                ) else {
-                    self.round_injection_buffer
+            let Some(scheduler) = owner.upgrade() else {
+                break;
+            };
+            let (active_turn, is_internal_turn, lifecycle_plan, has_user_successor) = {
+                let _operation_guard = scheduler.lock_session_operation(&session_id).await;
+                let Some(active_turn_result) = scheduler
+                    .execution
+                    .take_outcome(&session_id, outcome.turn_id())
+                else {
+                    scheduler
+                        .execution
+                        .round_injection_buffer
                         .drain_for_turn(&session_id, outcome.turn_id());
-                    self.take_suppressed_cancelled_reply(&session_id, outcome.turn_id());
+                    scheduler.take_suppressed_cancelled_reply(&session_id, outcome.turn_id());
                     debug!(
                         "Ignoring outcome retired by session deletion: session_id={}, turn_id={}",
                         session_id,
@@ -2806,14 +2795,16 @@ impl DialogScheduler {
                 };
                 let active_turn = match active_turn_result {
                     ActiveDialogTurnTakeResult::Matched(turn) => {
-                        self.active_turn_retired.notify_waiters();
+                        scheduler.execution.active_turn_retired.notify_waiters();
                         Some(turn)
                     }
                     ActiveDialogTurnTakeResult::Absent => None,
                     ActiveDialogTurnTakeResult::DifferentTurn => {
-                        self.round_injection_buffer
+                        scheduler
+                            .execution
+                            .round_injection_buffer
                             .drain_for_turn(&session_id, outcome.turn_id());
-                        self.take_suppressed_cancelled_reply(&session_id, outcome.turn_id());
+                        scheduler.take_suppressed_cancelled_reply(&session_id, outcome.turn_id());
                         debug!(
                             "Ignoring stale turn outcome: session_id={}, turn_id={}",
                             session_id,
@@ -2822,30 +2813,29 @@ impl DialogScheduler {
                         continue;
                     }
                 };
-                let active_internal_turn = active_turn.as_ref().and_then(|_| {
-                    self.active_internal_turns
-                        .remove(&session_id)
-                        .map(|(_, turn)| turn)
-                });
+                let is_internal_turn =
+                    active_turn.is_some() && scheduler.execution.take_internal(&session_id);
                 let lifecycle_plan =
                     resolve_turn_outcome_lifecycle_plan(&outcome, active_turn.is_some());
                 if active_turn.is_some() && lifecycle_plan.status == TurnOutcomeStatus::Completed {
-                    self.release_steering_turns(&session_id, outcome.turn_id());
+                    scheduler.release_steering_turns(&session_id, outcome.turn_id());
                 }
                 // Include inputs already released by an earlier handoff. Each
                 // queued human turn takes priority over automatic goal follow-ups.
-                let has_user_successor = self.has_queued_host_message(&session_id);
-                let retired_injections = self
+                let has_user_successor = scheduler.has_queued_host_message(&session_id);
+                let retired_injections = scheduler
                     .host_queue
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .outcome(&session_id, outcome.turn_id(), lifecycle_plan.status);
                 for injection_id in retired_injections {
-                    self.round_injection_buffer
+                    scheduler
+                        .execution
+                        .round_injection_buffer
                         .remove_by_id(&session_id, &injection_id);
                 }
                 if lifecycle_plan.status == TurnOutcomeStatus::Interrupted {
-                    self.hold_managed_queue_for_outcome(
+                    scheduler.hold_managed_queue_for_outcome(
                         &session_id,
                         "Turn interrupted; recover it before retrying queued messages",
                         Some(outcome.turn_id()),
@@ -2858,27 +2848,32 @@ impl DialogScheduler {
                     );
                     // Snapshot receipt IDs before taking the physical queue
                     // lock; admission takes these locks in the opposite order.
-                    let newer_ids = self
+                    let newer_ids = scheduler
                         .host_queue
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .admitted_after(&session_id, outcome.turn_id());
                     let mut newer_user_work = Vec::new();
-                    while let Some(turn) = self.queues.remove_first_matching(&session_id, |turn| {
-                        turn.turn_id
-                            .as_ref()
-                            .is_some_and(|id| newer_ids.contains(id))
-                    }) {
+                    while let Some(turn) =
+                        scheduler
+                            .execution
+                            .queues
+                            .remove_first_matching(&session_id, |turn| {
+                                turn.turn_id
+                                    .as_ref()
+                                    .is_some_and(|id| newer_ids.contains(id))
+                            })
+                    {
                         newer_user_work.push(turn);
                     }
-                    let _ = self.clear_queue(&session_id).await;
+                    let _ = scheduler.clear_queue(&session_id).await;
                     for turn in newer_user_work.into_iter().rev() {
-                        self.requeue_front(&session_id, turn);
+                        scheduler.requeue_front(&session_id, turn);
                     }
                 }
                 (
                     active_turn,
-                    active_internal_turn,
+                    is_internal_turn,
                     lifecycle_plan,
                     has_user_successor,
                 )
@@ -2892,15 +2887,18 @@ impl DialogScheduler {
             // outcome is processed (race window between turn finalize and the
             // next turn starting). Targeting by turn_id keeps those alive.
             if lifecycle_plan.drain_finished_turn_injections {
-                self.round_injection_buffer
+                scheduler
+                    .execution
+                    .round_injection_buffer
                     .drain_for_turn(&session_id, outcome.turn_id());
             } else if status == TurnOutcomeStatus::Interrupted {
-                self.round_injection_buffer
+                scheduler
+                    .execution
+                    .round_injection_buffer
                     .discard_current_running(&session_id);
             }
             let suppressed_cancelled_reply =
-                self.take_suppressed_cancelled_reply(&session_id, outcome.turn_id());
-            let is_internal_turn = active_internal_turn.is_some();
+                scheduler.take_suppressed_cancelled_reply(&session_id, outcome.turn_id());
             if !is_internal_turn {
                 if let Some(active_turn) = active_turn.as_ref() {
                     match resolve_agent_session_reply_action(
@@ -2918,7 +2916,9 @@ impl DialogScheduler {
                         );
                         }
                         AgentSessionReplyAction::Forward(plan) => {
-                            self.forward_agent_session_reply(&session_id, plan).await;
+                            scheduler
+                                .forward_agent_session_reply(&session_id, plan)
+                                .await;
                         }
                     }
                 }
@@ -2929,7 +2929,10 @@ impl DialogScheduler {
                     match lifecycle_plan.goal_continuation {
                         GoalContinuationAfterTurnAction::SkipNoActiveTurn => {}
                         GoalContinuationAfterTurnAction::AbortForCancelled => {
-                            self.goal_continuation_abort.mark(&session_id);
+                            scheduler
+                                .execution
+                                .goal_continuation_abort
+                                .mark(&session_id);
                             debug!(
                             "Skipping thread goal continuation after user-cancelled turn: session_id={}, turn_id={}",
                             session_id,
@@ -2937,7 +2940,10 @@ impl DialogScheduler {
                         );
                         }
                         GoalContinuationAfterTurnAction::AbortForInterrupted => {
-                            self.goal_continuation_abort.mark(&session_id);
+                            scheduler
+                                .execution
+                                .goal_continuation_abort
+                                .mark(&session_id);
                             debug!(
                                 "Holding thread goal continuation after interrupted turn: session_id={}, turn_id={}",
                                 session_id,
@@ -2945,8 +2951,11 @@ impl DialogScheduler {
                             );
                         }
                         GoalContinuationAfterTurnAction::Evaluate { turn_completed } => {
-                            self.goal_continuation_abort.clear(&session_id);
-                            match self
+                            scheduler
+                                .execution
+                                .goal_continuation_abort
+                                .clear(&session_id);
+                            match scheduler
                                 .coordinator
                                 .prepare_goal_continuation_after_turn(
                                     &session_id,
@@ -2962,7 +2971,7 @@ impl DialogScheduler {
                                 Ok(Some(plan)) => {
                                     // A transport/model failure in one goal must not block
                                     // outcome processing for every other session.
-                                    let scheduler = Arc::clone(self);
+                                    let scheduler = Arc::clone(&scheduler);
                                     let session_id = session_id.clone();
                                     let active_turn = active_turn.clone();
                                     tokio::spawn(scheduler.submit_goal_continuation(
@@ -2977,7 +2986,8 @@ impl DialogScheduler {
                                 "Goal verification failed after turn stopped: session_id={}, status={}, error={}",
                                 session_id, status, error
                             );
-                                    self.coordinator
+                                    scheduler
+                                        .coordinator
                                         .emit_event(AgenticEvent::SystemError {
                                             session_id: Some(session_id.clone()),
                                             error: format!(
@@ -3002,7 +3012,7 @@ impl DialogScheduler {
                         );
                     }
 
-                    if let Err(e) = self.dispatch_next_if_idle(&session_id).await {
+                    if let Err(e) = scheduler.dispatch_next_if_idle(&session_id).await {
                         warn!(
                             "Failed to dispatch next queued message after {}: session_id={}, error={}",
                             status, session_id, e
@@ -3010,7 +3020,7 @@ impl DialogScheduler {
                     }
                 }
                 TurnOutcomeQueueAction::HoldQueue => {
-                    match self
+                    match scheduler
                         .session_manager
                         .latest_dialog_turn_holds_dispatch(&session_id)
                         .await
@@ -3023,7 +3033,7 @@ impl DialogScheduler {
                             // An explicit user submission can abandon recovery
                             // after the coordinator has settled Idle but before
                             // this outcome retires the previous active entry.
-                            if let Err(error) = self.dispatch_next_if_idle(&session_id).await {
+                            if let Err(error) = scheduler.dispatch_next_if_idle(&session_id).await {
                                 warn!(
                                     "Failed to dispatch queue after interrupted hold was released: session_id={}, error={}",
                                     session_id, error
@@ -3039,7 +3049,7 @@ impl DialogScheduler {
                 TurnOutcomeQueueAction::ClearQueue => {
                     // Only user work admitted after the failed turn settled was
                     // retained above. Previously queued work remains blocked.
-                    if let Err(error) = self.dispatch_next_if_idle(&session_id).await {
+                    if let Err(error) = scheduler.dispatch_next_if_idle(&session_id).await {
                         warn!("Failed to dispatch newly admitted work after failed turn cleanup: session_id={}, error={}", session_id, error);
                     }
                 }
@@ -3194,6 +3204,19 @@ impl DialogScheduler {
         request: AgentDialogTurnRequest,
         reject_if_busy: bool,
     ) -> PortResult<DialogSubmitOutcome> {
+        let session_id = request.session_id.clone();
+        let (turn_id, turn, reject_if_busy) =
+            self.prepare_agent_dialog_turn(request, reject_if_busy)?;
+        self.submit_queued_turn(session_id, turn_id, turn, reject_if_busy)
+            .await
+            .map_err(SchedulerSubmitError::into_port_error)
+    }
+
+    fn prepare_agent_dialog_turn(
+        &self,
+        request: AgentDialogTurnRequest,
+        reject_if_busy: bool,
+    ) -> PortResult<(String, QueuedTurn, bool)> {
         let (execution, reject_if_busy) = match &request.execution {
             AgentDialogTurnExecution::Standard => (QueuedTurnExecution::Standard, reject_if_busy),
             AgentDialogTurnExecution::FreshExternalSubagent {
@@ -3273,14 +3296,7 @@ impl DialogScheduler {
             execution,
         };
 
-        self.submit_queued_turn(
-            request.session_id,
-            resolved_turn_id,
-            queued_turn,
-            reject_if_busy,
-        )
-        .await
-        .map_err(SchedulerSubmitError::into_port_error)
+        Ok((resolved_turn_id, queued_turn, reject_if_busy))
     }
 }
 
@@ -3317,15 +3333,70 @@ impl AgentDialogTurnPort for DialogScheduler {
         .await
     }
 
+    fn supports_native_tool_batch_recovery(&self) -> bool {
+        true
+    }
+
+    /// Whether this execution owner can correct final output without tool execution.
+    fn supports_output_corrections(&self) -> bool {
+        true
+    }
+
+    /// Whether this execution owner can resume a journaled native tool batch with its original output schema.
+    fn supports_structured_tool_recovery(&self) -> bool {
+        true
+    }
+
+    fn supports_extended_native_tool_recovery(&self) -> bool {
+        true
+    }
+
+    async fn native_tool_recovery(
+        &self,
+        session_id: &str,
+        reconciliation: Option<openbitfun_runtime_ports::ToolReconciliation>,
+    ) -> PortResult<Option<openbitfun_runtime_ports::NativeToolRecovery>> {
+        let _operation = self.lock_session_operation(session_id).await;
+        if self.execution.active_turns.contains(session_id) {
+            return Err(PortError::new(
+                PortErrorKind::SessionInUse,
+                "Session has an active turn",
+            ));
+        }
+        self.coordinator
+            .native_family_tool_recovery(session_id, reconciliation)
+            .await
+            .map_err(|e| SchedulerSubmitError::Core(e).into_port_error())
+    }
+
     async fn recover_interrupted_turn(
         &self,
         request: openbitfun_runtime_ports::AgentDialogTurnRecoveryRequest,
     ) -> PortResult<openbitfun_runtime_ports::AgentDialogTurnRecoveryOutcome> {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let mut retired = Box::pin(self.active_turn_retired.notified());
+            let mut retired = Box::pin(self.execution.active_turn_retired.notified());
             retired.as_mut().enable();
             let operation_guard = self.lock_session_operation(&request.session_id).await;
+            if self
+                .session_manager
+                .get_session(&request.session_id)
+                .is_none()
+            {
+                // Idle eviction may have released this session from memory after
+                // the turn was interrupted (#4209). Restore it from persistence
+                // exactly like the turn-start and user-message paths so that
+                // Continue keeps working after idle eviction instead of failing
+                // with NotFound.
+                debug!(
+                    "Session not found in memory, attempting restore before recovering interrupted dialog turn: session_id={}",
+                    request.session_id
+                );
+                self.coordinator
+                    .restore_unloaded_session_for_admission(&request.session_id)
+                    .await
+                    .map_err(|error| SchedulerSubmitError::Core(error).into_port_error())?;
+            }
             let session = self
                 .session_manager
                 .get_session(&request.session_id)
@@ -3335,7 +3406,7 @@ impl AgentDialogTurnPort for DialogScheduler {
                         format!("Session not found: {}", request.session_id),
                     )
                 })?;
-            if !self.active_turns.contains(&request.session_id) {
+            if !self.execution.active_turns.contains(&request.session_id) {
                 let active_turn = ActiveDialogTurn::new(
                     request.turn_id.clone(),
                     request
@@ -3351,17 +3422,12 @@ impl AgentDialogTurnPort for DialogScheduler {
                     DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi),
                     None,
                 );
-                self.active_turns.insert(&request.session_id, active_turn);
-                let active_admission = RecoveryActiveTurnAdmission {
-                    active_turns: self.active_turns.clone(),
-                    active_turn_retired: self.active_turn_retired.clone(),
-                    session_id: request.session_id.clone(),
-                    turn_id: request.turn_id.clone(),
-                    armed: true,
-                };
+                let active_admission = self
+                    .execution
+                    .admit_recovery(&request.session_id, active_turn);
                 let coordinator = self.coordinator.clone();
                 let (recovery_tx, recovery_rx) = oneshot::channel();
-                tokio::spawn(async move {
+                let recovery_task = async move {
                     let mut active_admission = active_admission;
                     let outcome = coordinator.recover_interrupted_dialog_turn(&request).await;
                     if outcome.is_ok() {
@@ -3369,7 +3435,10 @@ impl AgentDialogTurnPort for DialogScheduler {
                     }
                     let _ = recovery_tx.send(outcome);
                     drop(operation_guard);
-                });
+                };
+                #[cfg(test)]
+                let recovery_task = tests::inherit_model_config(recovery_task);
+                tokio::spawn(recovery_task);
                 let outcome = recovery_rx
                     .await
                     .map_err(|_| {
@@ -3392,6 +3461,7 @@ impl AgentDialogTurnPort for DialogScheduler {
                 return Ok(outcome);
             }
             if !self
+                .execution
                 .active_turns
                 .matches_turn(&request.session_id, &request.turn_id)
             {
@@ -3536,6 +3606,7 @@ impl AgentTurnCancellationPort for DialogScheduler {
         // without the route required to settle its requester.
         let _operation_guard = self.lock_session_operation(&request.session_id).await;
         if self
+            .execution
             .active_turns
             .matches_agent_session_request(&request.session_id, &request.turn_id)
         {
@@ -3636,14 +3707,17 @@ pub fn set_global_scheduler(scheduler: Arc<DialogScheduler>) {
 /// Stop in-flight thread-goal continuation submit retries when the user cancels a turn.
 pub fn abort_thread_goal_continuation_for_session(session_id: &str) {
     if let Some(scheduler) = get_global_scheduler() {
-        scheduler.goal_continuation_abort.mark(session_id);
+        scheduler.execution.goal_continuation_abort.mark(session_id);
     }
 }
 
 /// Allow goal auto-continuation again after the user explicitly resumes a paused goal.
 pub fn clear_thread_goal_continuation_abort(session_id: &str) {
     if let Some(scheduler) = get_global_scheduler() {
-        scheduler.goal_continuation_abort.clear(session_id);
+        scheduler
+            .execution
+            .goal_continuation_abort
+            .clear(session_id);
     }
 }
 
@@ -3747,6 +3821,18 @@ mod tests {
         Arc<EventQueue>,
         tempfile::TempDir,
     ) {
+        test_scheduler_with_capacity(enable_persistence, 100)
+    }
+
+    fn test_scheduler_with_capacity(
+        enable_persistence: bool,
+        max_active_sessions: usize,
+    ) -> (
+        Arc<DialogScheduler>,
+        Arc<SessionManager>,
+        Arc<EventQueue>,
+        tempfile::TempDir,
+    ) {
         let root = tempfile::tempdir().expect("test root");
         let event_queue = Arc::new(EventQueue::new(EventQueueConfig::default()));
         let session_manager = Arc::new(SessionManager::new(
@@ -3758,7 +3844,7 @@ mod tests {
                 .expect("persistence manager"),
             ),
             SessionManagerConfig {
-                max_active_sessions: 100,
+                max_active_sessions,
                 session_idle_timeout: Duration::from_secs(3600),
                 auto_save_interval: Duration::from_secs(300),
                 enable_persistence,
@@ -4069,6 +4155,138 @@ mod tests {
             .expect("hold should remain durable"));
     }
 
+    // Tokio does not propagate task locals across the recovery spawn.
+    pub(super) fn inherit_model_config(
+        task: impl std::future::Future<Output = ()>,
+    ) -> impl std::future::Future<Output = ()> {
+        let config = TEST_MODEL_RESOLUTION_AI_CONFIG.try_with(Clone::clone);
+        async move {
+            match config {
+                Ok(config) => TEST_MODEL_RESOLUTION_AI_CONFIG.scope(config, task).await,
+                Err(_) => task.await,
+            }
+        }
+    }
+
+    async fn evicted_recovery_fixture() -> (
+        Arc<DialogScheduler>,
+        openbitfun_runtime_ports::AgentDialogTurnRecoveryRequest,
+        AIConfig,
+        tempfile::TempDir,
+    ) {
+        let (scheduler, session_manager, _, root) = test_scheduler_with_persistence(true);
+        let session_id = "evicted-recovery-session";
+        let turn_id = "evicted-recovery-turn";
+        let workspace = fixture_workspace_dir(root.path().join("workspace"));
+        // Persistence records the canonicalized workspace root; the request
+        // locator must restate that exact identity (#4209 recovery check).
+        let workspace = dunce::canonicalize(&workspace).unwrap_or(workspace);
+        let model = AIModelConfig {
+            id: "model-original".to_string(),
+            name: "model-original".to_string(),
+            model_name: "model-original".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        session_manager
+            .create_session_with_id(
+                Some(session_id.to_string()),
+                "Evicted recovery".to_string(),
+                "Standard".to_string(),
+                SessionConfig {
+                    tool_presentation_mode: Default::default(),
+                    workspace_path: Some(workspace.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create session");
+        session_manager
+            .start_dialog_turn(
+                session_id,
+                "Standard".to_string(),
+                "finish this".to_string(),
+                Some(turn_id.to_string()),
+                None,
+                Some(serde_json::json!({
+                    "resolved_permission_mode": "ask",
+                    "runtime_resolved_model_id": model.id,
+                    "runtime_model_binding_fingerprint": model_runtime_binding_fingerprint(&model),
+                    "runtime_reasoning_preset": null,
+                    "runtime_reasoning_selection": null,
+                    "runtime_reasoning_fingerprint": reasoning_preset_runtime_fingerprint(None)
+                })),
+            )
+            .await
+            .expect("start turn");
+        let recovery = session_manager
+            .mark_dialog_turn_interrupted(session_id, turn_id)
+            .await
+            .expect("interrupt turn");
+        session_manager
+            .update_session_state_for_turn_if_processing(session_id, turn_id, SessionState::Idle)
+            .await
+            .expect("settle session idle");
+        session_manager.evict_loaded_session_for_test(session_id);
+        assert!(session_manager.get_session(session_id).is_none());
+
+        let request = openbitfun_runtime_ports::AgentDialogTurnRecoveryRequest {
+            session_id: session_id.to_string(),
+            turn_id: turn_id.to_string(),
+            execution_generation: recovery.execution_generation,
+            workspace_path: Some(workspace.to_string_lossy().into_owned()),
+            workspace_id: None,
+            remote_connection_id: None,
+            remote_ssh_host: None,
+        };
+        let config = AIConfig {
+            models: vec![model],
+            ..Default::default()
+        };
+        (scheduler, request, config, root)
+    }
+
+    #[tokio::test]
+    async fn recover_interrupted_turn_preserves_writer_conflict_after_eviction() {
+        let (scheduler, request, _, _root) = evicted_recovery_fixture().await;
+        let manager = &scheduler.session_manager;
+        let storage = manager
+            .committed_session_storage_path_for(&request.session_id)
+            .expect("eviction retains the committed storage binding");
+        let _writer = manager
+            .persistence_manager()
+            .lock_session_writes(&storage, &request.session_id)
+            .expect("another writer can open the evicted session");
+
+        let error = scheduler
+            .recover_interrupted_turn(request.clone())
+            .await
+            .expect_err("recovery must respect the current writer");
+        assert_eq!(error.kind, PortErrorKind::SessionInUse);
+        assert!(manager.get_session(&request.session_id).is_none());
+    }
+
+    /// #4209: Continue must resume the same interrupted turn after idle eviction.
+    #[tokio::test]
+    async fn recover_interrupted_turn_restores_idle_evicted_session() {
+        let (scheduler, request, config, _root) = evicted_recovery_fixture().await;
+        let outcome = TEST_MODEL_RESOLUTION_AI_CONFIG
+            .scope(config, scheduler.recover_interrupted_turn(request.clone()))
+            .await
+            .expect("recover the evicted turn with its frozen model");
+
+        assert_eq!(outcome.session_id, request.session_id);
+        assert_eq!(outcome.turn_id, request.turn_id);
+        assert_eq!(
+            outcome.execution_generation,
+            request.execution_generation + 1
+        );
+        assert!(scheduler
+            .session_manager
+            .get_session(&request.session_id)
+            .is_some());
+    }
+
     #[tokio::test]
     async fn running_thread_goal_delivery_targets_the_concrete_turn() {
         let (scheduler, session_manager, _, root) = test_scheduler();
@@ -4153,6 +4371,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn capacity_eviction_respects_scheduler_admission_and_pending_work() {
+        let (scheduler, manager, _, root) = test_scheduler_with_capacity(true, 1);
+        let config = SessionConfig {
+            workspace_path: Some(
+                fixture_workspace_dir(root.path().join("workspace"))
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..Default::default()
+        };
+        let session = manager
+            .create_session("Parent".into(), "Standard".into(), config.clone())
+            .await
+            .unwrap();
+        let id = &session.session_id;
+        let create = || manager.create_session("Next".into(), "Standard".into(), config.clone());
+        let admission = scheduler.lock_session_operation(id).await;
+        assert!(create().await.is_err());
+        drop(admission);
+        scheduler
+            .enqueue(id, standard_queued_turn("queued"))
+            .unwrap();
+        assert!(create().await.is_err());
+        assert_eq!(scheduler.queue_depth(id), 1);
+        scheduler.dequeue_next(id).unwrap();
+        let lease = scheduler.coordinator.register_session_execution(id);
+        assert!(create().await.is_err());
+        drop(lease);
+        assert!(manager.get_session(id).is_some());
+        create()
+            .await
+            .expect("drained session should now be evictable");
+        assert!(manager.get_session(id).is_none());
+    }
+
     #[test]
     fn targeted_queue_removal_cancels_a_standard_turn_by_id() {
         let queues = DialogTurnQueue::default();
@@ -4173,6 +4427,7 @@ mod tests {
         let (scheduler, _, event_queue, _root) = test_scheduler();
         let mut events = event_queue.subscribe();
         scheduler
+            .execution
             .queues
             .enqueue(
                 "session",
@@ -4240,6 +4495,7 @@ mod tests {
             .await
             .expect("settle idle");
         scheduler
+            .execution
             .queues
             .enqueue(
                 session_id,
@@ -4282,9 +4538,11 @@ mod tests {
         scheduler
             .coordinator
             .register_background_subagent_task_for_test(1, parent_session_id, child_session_id);
-        scheduler
+        assert!(!scheduler.can_evict_session(parent_session_id));
+        assert!(!scheduler.can_evict_session(child_session_id));
+        let child_lease = scheduler
             .coordinator
-            .set_active_turn_count_for_test(child_session_id, 1);
+            .register_session_execution(child_session_id);
 
         let result = scheduler
             .begin_session_maintenance(parent_session_id, &storage_path, Duration::from_millis(40))
@@ -4308,17 +4566,16 @@ mod tests {
         assert!(matches!(retry_error, OpenBitFunError::Timeout(_)));
         assert!(retry_error.to_string().contains(child_session_id));
 
-        scheduler
-            .coordinator
-            .set_active_turn_count_for_test(child_session_id, 0);
+        drop(child_lease);
         let maintenance = scheduler
             .begin_session_maintenance(parent_session_id, &storage_path, Duration::from_millis(40))
             .await
             .expect("maintenance should succeed after the child drains");
         drop(maintenance);
-        assert!(!scheduler
-            .maintenance_background_sessions
-            .contains_key(parent_session_id));
+        assert!(scheduler
+            .execution
+            .track_draining_children(parent_session_id, vec![])
+            .is_empty());
     }
 
     #[test]
@@ -4383,8 +4640,12 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(outcome, DialogSubmitOutcome::Queued { .. }));
-        let queued =
-            remove_queued_turn_by_id(&scheduler.queues, &session.session_id, "next-turn").unwrap();
+        let queued = remove_queued_turn_by_id(
+            &scheduler.execution.queues,
+            &session.session_id,
+            "next-turn",
+        )
+        .unwrap();
         assert_eq!(queued.workspace_id, session.config.workspace_id);
         assert_eq!(queued.workspace_path, None);
     }
@@ -4455,7 +4716,8 @@ mod tests {
                 .expect("pre-ID submission must resolve the loaded session by its workspace ID");
             assert!(matches!(outcome, DialogSubmitOutcome::Queued { .. }));
             let queued =
-                remove_queued_turn_by_id(&scheduler.queues, &session.session_id, turn_id).unwrap();
+                remove_queued_turn_by_id(&scheduler.execution.queues, &session.session_id, turn_id)
+                    .unwrap();
             // The coordinator reuses the ID-bound storage instead of the path.
             assert_eq!(queued.workspace_path, None);
         }
@@ -5165,6 +5427,7 @@ mod tests {
                 .await
                 .unwrap();
             scheduler
+                .execution
                 .active_turns
                 .insert(session_id, desktop_active_turn("active-turn"));
             let context_before =
@@ -5239,7 +5502,10 @@ mod tests {
             assert!(error.message.contains("4 > 3"), "{error}");
             assert_eq!(scheduler.queue_depth(session_id), 0);
             assert_eq!(
-                scheduler.round_injection_buffer.pending_count(session_id),
+                scheduler
+                    .execution
+                    .round_injection_buffer
+                    .pending_count(session_id),
                 0
             );
             assert_eq!(
@@ -5275,7 +5541,7 @@ mod tests {
                 .update_session_state(session, SessionState::Idle)
                 .await
                 .unwrap();
-            scheduler.active_turns.insert(
+            scheduler.execution.active_turns.insert(
                 session,
                 ActiveDialogTurn::new(
                     turn.into(),
@@ -5311,13 +5577,20 @@ mod tests {
                 .unwrap();
         }
         tokio::time::timeout(Duration::from_secs(5), async {
-            while scheduler.active_turns.contains("unrelated-goal-session") {
+            while scheduler
+                .execution
+                .active_turns
+                .contains("unrelated-goal-session")
+            {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("one session's retry backoff must not block other outcomes");
-        scheduler.goal_continuation_abort.mark("goal-retry-busy");
+        scheduler
+            .execution
+            .goal_continuation_abort
+            .mark("goal-retry-busy");
     }
 
     #[tokio::test]
@@ -5548,6 +5821,7 @@ mod tests {
         let turn_id = "active-goal-turn";
         mark_session_processing(&session_manager, &root, session_id, turn_id).await;
         scheduler
+            .execution
             .active_turns
             .insert(session_id, desktop_active_turn(turn_id));
         scheduler
@@ -5595,10 +5869,8 @@ mod tests {
             .take_pending(session_id, turn_id);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].display_content, "/goal finish tests");
-        assert!(pending[0]
-            .content
-            .contains("<untrusted_objective>\nfinish tests"));
-        assert!(!scheduler.queues.has_items(session_id));
+        assert!(pending[0].content.contains("<objective>\nfinish tests"));
+        assert!(!scheduler.execution.queues.has_items(session_id));
         scheduler
             .coordinator
             .thread_goal_runtime(session_id)
@@ -5619,6 +5891,7 @@ mod tests {
         let turn_id = "active-turn";
         mark_session_processing(&session_manager, &root, session_id, turn_id).await;
         scheduler
+            .execution
             .active_turns
             .insert(session_id, desktop_active_turn(turn_id));
 
@@ -5653,6 +5926,7 @@ mod tests {
     async fn explicit_cancel_cannot_cross_session_by_reusing_a_turn_id() {
         let (scheduler, _, _, _root) = test_scheduler();
         scheduler
+            .execution
             .active_turns
             .insert("session-a", desktop_active_turn("shared-turn"));
 
@@ -5663,6 +5937,7 @@ mod tests {
 
         assert!(!removed);
         assert!(scheduler
+            .execution
             .active_turns
             .matches_turn("session-a", "shared-turn"));
     }
@@ -5690,6 +5965,7 @@ mod tests {
                 .is_err()
         );
         scheduler
+            .execution
             .queues
             .enqueue(
                 session_id,
@@ -5698,6 +5974,7 @@ mod tests {
             )
             .unwrap();
         scheduler
+            .execution
             .active_turns
             .insert(session_id, desktop_active_turn("active"));
         drop(guard);
@@ -5707,10 +5984,13 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("idle session"));
-        assert!(scheduler.active_turns.matches_turn(session_id, "active"));
+        assert!(scheduler
+            .execution
+            .active_turns
+            .matches_turn(session_id, "active"));
         assert_eq!(scheduler.queue_depth(session_id), 1);
 
-        scheduler.active_turns.remove(session_id);
+        scheduler.execution.active_turns.remove(session_id);
         assert!(
             scheduler
                 .begin_session_maintenance_with_policy(session_id, &storage, Duration::ZERO, true)
@@ -5739,6 +6019,7 @@ mod tests {
             .ensure_session_storage_path(session_id, &storage_a)
             .expect("bind session storage");
         scheduler
+            .execution
             .queues
             .enqueue(
                 session_id,
@@ -5747,6 +6028,7 @@ mod tests {
             )
             .expect("queue turn");
         scheduler
+            .execution
             .active_turns
             .insert(session_id, desktop_active_turn("turn-active"));
 
@@ -5759,6 +6041,7 @@ mod tests {
         assert!(matches!(error, OpenBitFunError::Validation(_)));
         assert_eq!(scheduler.queue_depth(session_id), 1);
         assert!(scheduler
+            .execution
             .active_turns
             .matches_turn(session_id, "turn-active"));
     }
@@ -5771,7 +6054,7 @@ mod tests {
         session_manager
             .ensure_session_storage_path(session_id, &storage)
             .expect("bind session storage");
-        scheduler.round_injection_buffer.push(
+        scheduler.execution.round_injection_buffer.push(
             session_id,
             target_background_delivery_injection_to_turn(
                 resolve_background_delivery_injection(
@@ -5785,7 +6068,10 @@ mod tests {
             ),
         );
         assert_eq!(
-            scheduler.round_injection_buffer.pending_count(session_id),
+            scheduler
+                .execution
+                .round_injection_buffer
+                .pending_count(session_id),
             1
         );
 
@@ -5795,7 +6081,10 @@ mod tests {
             .expect("deletion maintenance should quiesce the idle session");
 
         assert_eq!(
-            scheduler.round_injection_buffer.pending_count(session_id),
+            scheduler
+                .execution
+                .round_injection_buffer
+                .pending_count(session_id),
             0
         );
     }
@@ -5830,6 +6119,7 @@ mod tests {
             .await
             .expect("mark processing");
         scheduler
+            .execution
             .active_turns
             .insert(session_id, desktop_active_turn(turn_id));
         let storage_path = session_manager
@@ -5842,20 +6132,21 @@ mod tests {
             .expect("maintenance");
 
         assert_eq!(maintenance.retired_turn_ids(), &[turn_id.to_string()]);
-        assert!(!scheduler.active_turns.matches_turn(session_id, turn_id));
-        assert!(take_active_turn_for_outcome(
-            &scheduler.active_turns,
-            &scheduler.retired_maintenance_outcomes,
-            session_id,
-            turn_id,
-        )
-        .is_none());
+        assert!(!scheduler
+            .execution
+            .active_turns
+            .matches_turn(session_id, turn_id));
+        assert!(scheduler
+            .execution
+            .take_outcome(session_id, turn_id,)
+            .is_none());
     }
 
     #[test]
     fn retired_maintenance_outcome_cannot_mutate_a_recreated_session_generation() {
-        let active_turns = ActiveDialogTurnStore::default();
-        let retired = DialogReplySuppressionSet::default();
+        let execution = DialogExecution::<QueuedTurn>::default();
+        let active_turns = &execution.active_turns;
+        let retired = &execution.retired_maintenance_outcomes;
         let session_id = "reused-session";
         active_turns.insert(session_id, desktop_active_turn("turn-old"));
         let old = active_turns
@@ -5864,12 +6155,10 @@ mod tests {
         retired.mark(session_id, old.turn_id());
         active_turns.insert(session_id, desktop_active_turn("turn-new"));
 
-        assert!(
-            take_active_turn_for_outcome(&active_turns, &retired, session_id, "turn-old").is_none()
-        );
+        assert!(execution.take_outcome(session_id, "turn-old").is_none());
         assert!(active_turns.matches_turn(session_id, "turn-new"));
         assert!(matches!(
-            take_active_turn_for_outcome(&active_turns, &retired, session_id, "turn-new"),
+            execution.take_outcome(session_id, "turn-new"),
             Some(ActiveDialogTurnTakeResult::Matched(_))
         ));
     }

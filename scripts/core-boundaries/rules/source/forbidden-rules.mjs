@@ -2,9 +2,21 @@
 
 import { agentRuntimeRootPublicModules } from './public-api-rules.mjs';
 
+const runtimeModules = agentRuntimeRootPublicModules.join('|');
+const flatRuntimeLines = [
+  String.raw`//.*`,
+  'extern crate self as engine;',
+  String.raw`#\[cfg\(not\(feature = "agent-runtime"\)\)\]`,
+  String.raw`#\[path = "(?:\.\./){5}third_party/agent-sdk/src/crates/runtime/src/engine/(?:account_routing|channel_routing|custom_agent|prompt|structured_output)\.rs"\]`,
+  String.raw`[ \t]*`, String.raw`//!.*`,
+  String.raw`#\[cfg\(feature = "agent-runtime"\)\]`,
+  String.raw`#\[cfg\(all\(not\(feature = "agent-runtime"\), feature = "(?:account-routing|native-hook-settings|structured-output|definition-contracts)"\)\)\]`,
+  `pub mod (?:${runtimeModules});`,
+  `pub use obf_agent_runtime::host::(?:${runtimeModules});`,
+  'pub use obf_agent_runtime::drive_turn_rounds;',
+];
 const agentRuntimeRootUnexpectedLine = new RegExp(
-  `^(?!(?:[ \\t]*|[ \\t]*\\/\\/!.*|[ \\t]*#\\[cfg\\(feature = "(?:agent-runtime|account-routing|deep-research|native-hook-settings)"\\)\\][ \\t]*|[ \\t]*#\\[cfg\\(any\\(feature = "agent-runtime", feature = "definition-contracts"\\)\\)\\][ \\t]*|[ \\t]*pub mod (?:${agentRuntimeRootPublicModules.join('|')});[ \\t]*)\\r?$).+$`,
-  'm',
+  '^(?!(?:' + flatRuntimeLines.join('|') + ')\\r?$).+$', 'm',
 );
 
 export const forbiddenContentRules = [
@@ -96,7 +108,7 @@ export const forbiddenContentRules = [
     reason: 'agent-runtime-ipc operation scope is frozen to the reviewed Shared TUI slice',
     patterns: [
       {
-        regex: /^\s+(?!(?:Health|ListAgentModes|ListSessions|CreateSession|RestoreSession|DeleteSession|ForkSession|RenameSession|UpdateSessionMode|UpdateSessionModel|ReloadSessionContext|CompactSession|UndoSession|RedoSession|SessionUsage|WaitForSettlement|RecordLocalCommandTurn|SearchWorkspaceReferences|WorkspaceReferencesForMessage|GetSessionLineage|InspectLineageSession|CancelLineageSession|WorkspaceDiff|SubmitTurn|SteerTurn|RunUserShellCommand|CancelTurn|PendingPermissions|RespondPermission|StartQuestionInteraction|CancelUserQuestion|SubmitUserAnswers|Unit|AgentModes|Sessions|SessionCreated|SessionRestored|SessionForked|SessionReverted|SessionLineage|LineageSessionInspection|WorkspaceReferenceSearch|WorkspaceReferences|TurnAccepted|TurnSteered|TurnCancelled|LocalCommandTurnRecorded|Idle|Processing|Error|Starting|Compacting|Thinking|Streaming|ToolCalling|ToolConfirming|None|CurrentController|AttachExisting|UncontrolledTarget|Self|RuntimeIpcSessionRequirement|RuntimeIpcOperationRules|RuntimeSessionForkRequest|RuntimeSessionState|RuntimeSessionProcessingPhase|AgentContextReloadRequest|AgentDialogSteerRequest|AgentDialogTurnRequest|AgentLocalCommandTurnRecordRequest|AgentLocalCommandTurnRecordResult|AgentMessageWorkspaceReferencesRequest|AgentSessionCompactionRequest|AgentSessionCreateRequest|AgentSessionCreateResult|AgentSessionLineageCancellationRequest|AgentSessionLineageInspection|AgentSessionLineageRequest|AgentSessionLineageSnapshot|AgentSessionLineageTranscriptRequest|AgentSessionListRequest|AgentSessionModeUpdateRequest|AgentSessionModelUpdateRequest|AgentSessionRevertRequest|AgentSessionRevertResult|AgentSessionSummary|AgentSessionUsageRequest|AgentTurnCancellationRequest|AgentTurnCancellationResult|AgentTurnSettlementRequest|AgentUserShellCommandRequest|AgentWorkspaceReference|AgentWorkspaceReferenceSearchRequest|AgentWorkspaceReferenceSearchResult|SessionTranscript|SessionUsageReport|WorkspaceDiffSnapshot)\b)[A-Z][A-Za-z0-9_]*\b/,
+        regex: /^\s+(?!(?:Health|ListAgentModes|ListSessions|CreateSession|RestoreSession|DeleteSession|ForkSession|RenameSession|UpdateSessionMode|UpdateSessionModel|ReloadSessionContext|CompactSession|PruneSession|SessionPruned|UndoSession|RedoSession|SessionUsage|WaitForSettlement|RecordLocalCommandTurn|SearchWorkspaceReferences|WorkspaceReferencesForMessage|GetSessionLineage|InspectLineageSession|CancelLineageSession|WorkspaceDiff|SubmitTurn|SteerTurn|RunUserShellCommand|CancelTurn|PendingPermissions|RespondPermission|StartQuestionInteraction|CancelUserQuestion|SubmitUserAnswers|Unit|AgentModes|Sessions|SessionCreated|SessionRestored|SessionForked|SessionReverted|SessionLineage|LineageSessionInspection|WorkspaceReferenceSearch|WorkspaceReferences|TurnAccepted|TurnSteered|TurnCancelled|LocalCommandTurnRecorded|Idle|Processing|Error|Starting|Compacting|Thinking|Streaming|ToolCalling|ToolConfirming|None|CurrentController|AttachExisting|UncontrolledTarget|Self|RuntimeIpcSessionRequirement|RuntimeIpcOperationRules|RuntimeSessionForkRequest|RuntimeSessionState|RuntimeSessionProcessingPhase|AgentContextReloadRequest|AgentDialogSteerRequest|AgentDialogTurnRequest|AgentLocalCommandTurnRecordRequest|AgentLocalCommandTurnRecordResult|AgentMessageWorkspaceReferencesRequest|AgentSessionCompactionRequest|AgentSessionCreateRequest|AgentSessionCreateResult|AgentSessionLineageCancellationRequest|AgentSessionLineageInspection|AgentSessionLineageRequest|AgentSessionLineageSnapshot|AgentSessionLineageTranscriptRequest|AgentSessionListRequest|AgentSessionModeUpdateRequest|AgentSessionModelUpdateRequest|AgentSessionRevertRequest|AgentSessionRevertResult|AgentSessionSummary|AgentSessionUsageRequest|AgentTurnCancellationRequest|AgentTurnCancellationResult|AgentTurnSettlementRequest|AgentUserShellCommandRequest|AgentWorkspaceReference|AgentWorkspaceReferenceSearchRequest|AgentWorkspaceReferenceSearchResult|SessionTranscript|SessionUsageReport|WorkspaceDiffSnapshot)\b)[A-Z][A-Za-z0-9_]*\b/,
         message:
           'agent-runtime-ipc may not add archive, replay, observer, general controller-transfer, or other operations beyond the reviewed Shared TUI slice',
       },
@@ -187,7 +199,7 @@ export const forbiddenContentRules = [
     ],
   },
   {
-    path: 'src/crates/contracts/runtime-ports/src/plugin.rs',
+    path: 'third_party/agent-sdk/src/crates/core/src/ports/plugin.rs',
     patterns: [
       {
         regex: /\bserde_json::Value\b|\bserde_json::Map\b|\bjson!\b/,
@@ -232,12 +244,12 @@ export const forbiddenContentRules = [
     ],
   },
   {
-    path: 'src/crates/adapters/transport/src/adapters/tauri.rs',
+    path: 'src/crates/adapters/transport/src/adapters/sink.rs',
     patterns: [
       {
         regex: /\bAgenticEvent::[A-Z]/,
         message:
-          'Tauri transport adapter must not match agentic event variants directly; use openbitfun-events frontend projection',
+          'the sink transport adapter must not match agentic event variants directly; use openbitfun-events frontend projection',
       },
     ],
   },
@@ -625,7 +637,7 @@ export const forbiddenContentRules = [
     ],
   },
   {
-    path: 'src/crates/contracts/core-types/src/ai.rs',
+    path: 'third_party/agent-sdk/src/crates/core/src/types/ai.rs',
     patterns: [
       {
         regex: /\bresolve_request_url\b/,
@@ -1140,7 +1152,7 @@ export const forbiddenContentRules = [
     ],
   },
   {
-    path: 'src/crates/assembly/core/src/agentic/tools/implementations/task/execution.rs',
+    path: 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/execution.rs',
     patterns: [
       {
         regex: /\bDeepReviewIncrementalCache\b/,
@@ -1460,7 +1472,7 @@ export const forbiddenContentRules = [
       {
         regex: /\bopenbitfun_services_integrations::workspace_search::flashgrep\b/,
         message:
-          'core must not import flashgrep internals; use the remote workspace-search stdio facade instead',
+          'Core must consume workspace-search service APIs to access Flashgrep',
       },
     ],
   },
@@ -1483,41 +1495,8 @@ export const forbiddenContentRules = [
         message: 'remote search must use the ID-bound workspace object, never reselect a workspace by a path',
       },
       {
-        regex: /\bconst\s+REMOTE_FLASHGREP_INSTALL_DIR\b/,
-        message:
-          'core remote workspace search must not own remote flashgrep install facts; use openbitfun-services-integrations::remote_ssh::workspace_search',
-      },
-      {
-        regex: /\bconst\s+REMOTE_(?:OS|ARCHITECTURE)_PROBES\b/,
-        message:
-          'core remote workspace search must not own remote probe facts; use openbitfun-services-integrations::remote_ssh::workspace_search',
-      },
-      {
-        regex: /\bstruct\s+LocalFlashgrepBundle\b/,
-        message:
-          'core remote workspace search must not own local remote-search bundle DTOs; use openbitfun-services-integrations::remote_ssh::workspace_search',
-      },
-      {
-        regex:
-          /\bfn\s+(?:build_remote_scope|normalize_remote_scope_path|remote_flashgrep_install_dir|parse_remote_architecture_output|parse_remote_os_output|local_flashgrep_bundle_for_arch|remote_stdio_search_mode|should_retry_remote_scan_fallback_as_files_with_matches|join_remote_path|shell_escape)\b/,
-        message:
-          'core remote workspace search must not re-own provider-neutral remote search strategy helpers',
-      },
-      {
-        regex: /\b(?:RemoteStdioRepoSession|RemoteStdioDaemonClient|RemoteSearchContext|REMOTE_STDIO_SESSIONS|REMOTE_SEARCH_CONTEXTS)\b/,
-        message:
-          'core remote workspace search must not own remote flashgrep session/context lifecycle; use openbitfun-services-integrations::remote_ssh::workspace_search',
-      },
-      {
-        regex: /\bfn\s+(?:ensure_remote_search_context|convert_stdio_search_results|remote_stdio_session_key|remote_search_context_key|schedule_remote_stdio_session_release)\b/,
-        message:
-          'core remote workspace search must not re-own remote search concrete lifecycle helpers',
-      },
-      {
-        regex:
-          /\b(?:ProtocolClient|drain_content_length_messages|log_flashgrep_stderr_line_with_context|FLASHGREP_LOG_TARGET)\b/,
-        message:
-          'core remote workspace search must not depend on flashgrep protocol internals; use RemoteWorkspaceSearchStdioProtocol',
+        regex: /\b(?:open_workspace_stdio|RemoteWorkspaceSearchStdioProtocol)\b/,
+        message: 'Core must delegate remote Flashgrep transport to services-integrations',
       },
     ],
   },
@@ -1532,13 +1511,11 @@ export const forbiddenContentRules = [
     ],
   },
   {
-    path: 'src/crates/services/services-integrations/src/remote_ssh/workspace_search/mod.rs',
+    path: 'src/crates/services/services-integrations/src/remote_ssh/workspace_search/service.rs',
     patterns: [
       {
-        regex:
-          /\bpub\s+(?:const|struct|fn)\s+(?:REMOTE_OS_PROBES|REMOTE_ARCHITECTURE_PROBES|LocalFlashgrepBundle|build_remote_scope|remote_flashgrep_install_dir|remote_workspace_search_storage_root|looks_like_linux_workspace_root|parse_remote_architecture_output|parse_remote_os_output|local_flashgrep_bundle_for_arch|remote_stdio_search_mode|should_retry_remote_scan_fallback_as_files_with_matches|join_remote_path|shell_escape)\b/,
-        message:
-          'remote workspace-search helper APIs must stay crate-internal; expose only reviewed provider/service contracts',
+        regex: /\b(?:LocalFlashgrepBundle|spawn_stdio_daemon|ensure_remote_flashgrep_binary)\b/,
+        message: 'remote indexed search must not restore Flashgrep binary installation',
       },
     ],
   },
@@ -2712,7 +2689,7 @@ export const forbiddenContentRules = [
     ],
   },
   {
-    path: 'src/crates/assembly/core/src/agentic/core/message.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/message.rs',
     patterns: [
       {
         regex: /\bstruct\s+CompressionContract\b/,
@@ -3995,15 +3972,15 @@ export const rustWebUiSourceBoundaryRule = {
           text: 'target: "pnpm --dir src/web-ui run test:run".to_string(),',
         },
         {
-          path: 'src/crates/execution/agent-runtime/src/deep_review/manifest.rs',
+          path: 'third_party/agent-sdk/src/crates/runtime/src/engine/deep_review/manifest.rs',
           text: '"changed_files": ["src/web-ui/src/locales/en-US/flow-chat.json"],',
         },
         {
-          path: 'src/crates/execution/agent-runtime/src/deep_review/manifest.rs',
+          path: 'third_party/agent-sdk/src/crates/runtime/src/engine/deep_review/manifest.rs',
           text: '"file_path": "src/web-ui/src/locales/en-US/flow-chat.json",',
         },
         {
-          path: 'src/crates/execution/agent-runtime/src/deep_review/manifest.rs',
+          path: 'third_party/agent-sdk/src/crates/runtime/src/engine/deep_review/manifest.rs',
           text: '"src/web-ui/src/locales/en-US/flow-chat.json"',
         },
       ],
@@ -4103,7 +4080,7 @@ export const forbiddenContentUnderRules = [
     ],
   },
   {
-    path: 'src/web-ui',
+    path: 'src/nsh-ui',
     reason:
       'frontend surfaces must consume capability-surface projections instead of raw plugin runtime client contracts',
     patterns: [
@@ -4112,32 +4089,6 @@ export const forbiddenContentUnderRules = [
           /\b(?:PluginRuntimeReadResponse|PluginStatusSnapshot|PluginResponseEnvelope|PluginDispatchEnvelope|PluginEffectCandidate|PluginQuarantineState|PluginRuntimeClient|PluginRuntimeBinding|openbitfun_plugin_runtime_client|openbitfun_agent_runtime::runtime)\b/,
         message:
           'frontend surfaces must not consume raw plugin runtime client contracts; project through the capability surface contract first',
-      },
-    ],
-  },
-  {
-    path: 'src/mobile-web',
-    reason:
-      'mobile surfaces must consume capability-surface projections instead of raw plugin runtime client contracts',
-    patterns: [
-      {
-        regex:
-          /\b(?:PluginRuntimeReadResponse|PluginStatusSnapshot|PluginResponseEnvelope|PluginDispatchEnvelope|PluginEffectCandidate|PluginQuarantineState|PluginRuntimeClient|PluginRuntimeBinding|openbitfun_plugin_runtime_client|openbitfun_agent_runtime::runtime)\b/,
-        message:
-          'mobile surfaces must not consume raw plugin runtime client contracts; project through the capability surface contract first',
-      },
-    ],
-  },
-  {
-    path: 'OpenBitFun-Installer',
-    reason:
-      'installer surfaces must consume capability-surface projections instead of raw plugin runtime client contracts',
-    patterns: [
-      {
-        regex:
-          /\b(?:PluginRuntimeReadResponse|PluginStatusSnapshot|PluginResponseEnvelope|PluginDispatchEnvelope|PluginEffectCandidate|PluginQuarantineState|PluginRuntimeClient|PluginRuntimeBinding|openbitfun_plugin_runtime_client|openbitfun_agent_runtime::runtime)\b/,
-        message:
-          'installer surfaces must not consume raw plugin runtime client contracts; project through the capability surface contract first',
       },
     ],
   },
@@ -4168,19 +4119,6 @@ export const forbiddenContentUnderRules = [
         ],
         message:
           'only a reviewed product composition root may import openbitfun-opencode-adapter through a capability-specific provider boundary',
-      },
-    ],
-  },
-  {
-    path: 'OpenBitFun-Installer/src-tauri',
-    reason:
-      'OpenCode adapter production imports are limited to the reviewed composition root',
-    patterns: [
-      {
-        regex:
-          /\b(?:use\s+openbitfun_opencode_adapter\b|extern\s+crate\s+openbitfun_opencode_adapter\b|openbitfun_opencode_adapter::)/,
-        message:
-          'only a reviewed product composition root may import openbitfun-opencode-adapter and inject it into PluginRuntimeClient',
       },
     ],
   },

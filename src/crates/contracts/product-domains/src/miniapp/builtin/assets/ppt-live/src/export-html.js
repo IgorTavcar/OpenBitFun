@@ -52,17 +52,50 @@ html,body{margin:0;background:#111;color:#fff;font-family:system-ui,-apple-syste
 </html>`;
 }
 
-export function downloadHtmlDeck(state) {
-  const blob = new Blob([buildHtmlDeck(state)], { type: 'text/html;charset=utf-8' });
+function triggerBrowserDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
-  const filename = `${fileSafe(state.title || 'ppt-live')}.html`;
   link.href = url;
   link.download = filename;
   document.body.append(link);
   link.click();
   link.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+export async function saveExportTextFile(text, filename, mimeType, title) {
+  const hostSave = globalThis.app?.system?.saveFile;
+  if (typeof hostSave === 'function') {
+    const result = await hostSave({ filename, text, mimeType, title });
+    return {
+      filename: result?.filename || filename,
+      outcome: result?.outcome || 'saved',
+    };
+  }
+  triggerBrowserDownload(new Blob([text], { type: mimeType }), filename);
+  return { filename, outcome: 'started' };
+}
+
+export async function saveExportBase64File(base64, filename, mimeType, title) {
+  const cleanBase64 = String(base64 || '').replace(/^data:.*;base64,/, '');
+  const hostSave = globalThis.app?.system?.saveFile;
+  if (typeof hostSave === 'function') {
+    const result = await hostSave({ filename, base64: cleanBase64, mimeType, title });
+    return {
+      filename: result?.filename || filename,
+      outcome: result?.outcome || 'saved',
+    };
+  }
+  const binary = atob(cleanBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  triggerBrowserDownload(new Blob([bytes], { type: mimeType }), filename);
+  return { filename, outcome: 'started' };
+}
+
+export function downloadHtmlDeck(state) {
+  const filename = `${fileSafe(state.title || 'ppt-live')}.html`;
+  triggerBrowserDownload(new Blob([buildHtmlDeck(state)], { type: 'text/html;charset=utf-8' }), filename);
   return filename;
 }
 
@@ -70,15 +103,7 @@ export function downloadBase64File(base64, filename, mimeType) {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  const blob = new Blob([bytes], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(url);
+  triggerBrowserDownload(new Blob([bytes], { type: mimeType }), filename);
 }
 
 export function fileSafe(value) {

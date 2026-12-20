@@ -896,6 +896,53 @@ mod tests {
     }
 
     #[test]
+    fn kimi_code_endpoints_accept_old_and_new_catalog_keys() {
+        let current = "kimi-code-plan-cn";
+        let legacy = "kimi-for-coding";
+        let model_id = "kimi-for-coding";
+        for (snapshot_key, alternate_key) in [(current, legacy), (legacy, current)] {
+            let catalog = ModelsDevCatalog::parse_str(
+                &serde_json::json!({
+                    (snapshot_key): {"models": {(model_id): {"id": model_id}}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                catalog
+                    .canonical_model_id(alternate_key, model_id)
+                    .as_deref(),
+                Some(model_id)
+            );
+            for (format, url) in [
+                ("openai", "https://api.kimi.com/coding/v1/chat/completions"),
+                ("anthropic", "https://api.kimi.com/coding/v1/messages"),
+            ] {
+                assert_eq!(
+                    trusted_models_dev_binding(format, url, model_id, &catalog),
+                    Some((current.to_owned(), model_id.to_owned()))
+                );
+            }
+            let resolved = resolve_builtin_provider_catalog(
+                Some(&catalog),
+                "fixture".into(),
+                ProviderCatalogSource::Bundle,
+            );
+            let model = resolved
+                .providers
+                .iter()
+                .find(|provider| provider.id == "moonshot")
+                .and_then(|provider| provider.models.iter().find(|model| model.id == model_id))
+                .unwrap();
+            assert_eq!(model.catalog_provider_ids, [current]);
+            assert_eq!(
+                model.endpoint_ids,
+                ["kimi-for-coding-openai", "kimi-for-coding"]
+            );
+        }
+    }
+
+    #[test]
     fn trusted_endpoint_resolves_catalog_identity_but_custom_gateway_does_not() {
         let catalog = ModelsDevCatalog::parse_str(
             r#"{"alibaba":{"models":{"qwen-test":{"id":"qwen-test"}}}}"#,

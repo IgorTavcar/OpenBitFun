@@ -56,11 +56,4 @@
   .muted {
     color: var(--openbitfun-color-content-muted);
   }
-
-  @media (prefers-reduced-motion: reduce) {
-    .statusLayer,
-    .iconLayer {
-      transition: none;
-    }
-  }
 }

@@ -23,7 +23,5 @@
   .root[data-checked="true"] .track { background: var(--openbitfun-color-control-switch-track-checked); }
   .root[data-checked="true"] .thumb { transform: translateX(var(--openbitfun-control-switch-thumb-travel)); }
   .root:dir(rtl)[data-checked="true"] .thumb { transform: translateX(var(--openbitfun-control-switch-thumb-travel-reverse)); }
-
-  @media (prefers-reduced-motion: reduce) { .root, .track, .thumb { transition: none; } }
   @media (forced-colors: active) { .root[data-appearance="surface"] { border-color: ButtonText; } .track { border: var(--openbitfun-border-width-default) solid ButtonText; } .root:has(.input:focus-visible), .root[data-openbitfun-preview-state="focus-visible"] { outline-color: Highlight; } }
 }

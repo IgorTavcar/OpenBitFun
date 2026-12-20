@@ -14,7 +14,7 @@ Bold Editorial。融合黑白红时尚编辑、现代报纸头版与杂志排版
 - 高品质排版和文字层级是视觉主体，而非图片；每页只表达一个核心信息。
 - 版式严禁简单居中：优先左上、左下或边缘锚定的非对称构图；文字可大裁切、局部溢出（负边距或超大字号）。
 - 红色只用于关键点缀：短线（width: 40px; height: 3px）、圆点、编号、关键词或强调框。
-- 可用荧光笔式黄色高亮（background: linear-gradient(transparent 60%, #facc15 60%)）点缀关键数字或结论。
+- 可用荧光黄纯色底条 `div`（`background: #facc15`）或底部细条点缀关键数字或结论（不使用 CSS gradient）。
 
 ## 配色（CSS 可用）
 - 背景：#ffffff（白色）
@@ -28,14 +28,14 @@ Bold Editorial。融合黑白红时尚编辑、现代报纸头版与杂志排版
 - 标题与正文字号比例极端（如 48px vs 14px），形成报纸头版式跳跃；副标题极小（12-14px）。
 - 允许动态排版：竖排（writing-mode: vertical-rl）、跨层叠加、局部出血；红色文字只用于最关键的 1-2 个词。
 
-## 推荐版式（960×540pt）
+## 推荐版式（1280×720px）
 - 封面：2-5 个字或一个短词作视觉锚点 + 极小副标题，非对称布局。
 - 结论页：一句金句占满画面，局部溢出边缘，红色短线作锚点。
 - 数据页：巨大黑色数字（font-size: 80-120px）+ 红色单位/注释 + 高亮线。
 - 观点页：左侧密集文字块与右侧大留白形成对比。
 
 ## CSS 实现要点
-- 响应式大字：`font-size: clamp(24px, 5vw, 56px)`；溢出效果：`font-size: 120px; line-height: 0.9; overflow: hidden;`
+- 固定画布大字：直接用像素字号（如 `font-size: 48px`–`64px`，不使用 `vw`/`vh`）；溢出效果：`font-size: 120px; line-height: 0.9; overflow: hidden;`
 - 红色点缀线：`width: 40px; height: 3px; background: #dc2626;`
 - 非对称布局：`display: grid; grid-template-columns: 2fr 1fr;` 或绝对定位。
 - 细线分隔：`border-top: 1px solid #1c1917; width: 60px;`

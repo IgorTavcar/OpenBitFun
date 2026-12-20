@@ -210,7 +210,7 @@ impl GenOfficeFileTool {
             let lower = source.to_ascii_lowercase();
             if lower.starts_with("http://") || lower.starts_with("https://") {
                 return Err(OpenBitFunError::tool(format!(
-                    "image `{source}` is a web URL; download it to a local file first (for example with ExecCommand) and pass the absolute file path"
+                    "image `{source}` is a web URL; download it into the workspace first (for example with ExecCommand) and pass the workspace path (absolute or relative)"
                 )));
             }
             let resolved = context.resolve_tool_path(&source)?;
@@ -310,7 +310,7 @@ Fonts: omit font choices unless the user or template requires a particular famil
 
 Actions:
 - guide: pass format (docx | xlsx | pptx) for fields, defaults and examples.
-- create: absolute file_path, optional settings and operations. Existing files require explicit overwrite:true.
+- create: file_path (absolute, workspace-relative, or openbitfun:// URI), optional settings and operations. Existing files require explicit overwrite:true.
 - edit: file_path and non-empty operations. For content corrections, replace/update in place; do not insert/delete/move just to replace content.
 - read: only for a file this tool generated, to verify output or get current indexes before edit. file_path, offset/limit, detail:"full" for exact content and current indexes. XLSX accepts sheet and range (A1:D20); use next_offset to continue.
 
@@ -323,7 +323,7 @@ Common edits:
 
 Completion for ALL formats: finish edits, inspect warnings, then read back changed content and references. This is structural verification, not visual rendering; PPTX layout warnings are estimates. External rendering is optional, not a generation dependency. Do not automatically probe/install/repair LibreOffice/soffice or other Office packages, or build a substitute renderer. When visual inspection is required, use a known available viewer on the file-owning machine; otherwise deliver and state the unverified scope. Never infer compatibility with one viewer from another. Choose fonts for the target environment; DOCX/PPTX language can be overridden with lang.
 
-Images accept absolute workspace paths or data URLs (PNG/JPEG/GIF/BMP); download web images first. Reuse embedded asset names from read. Only files created by this tool can be read or edited here. External modifications are preserved by refusing edits; discard_external_changes:true explicitly rebuilds from the last embedded model and drops those modifications."#
+Images accept workspace paths (absolute or relative), openbitfun:// URIs, or data URLs (PNG/JPEG/GIF/BMP); download web images first. Reuse embedded asset names from read. Only files created by this tool can be read or edited here. External modifications are preserved by refusing edits; discard_external_changes:true explicitly rebuilds from the last embedded model and drops those modifications."#
             .to_string()
     }
 }
@@ -342,9 +342,17 @@ impl Tool for GenOfficeFileTool {
         "Create and incrementally edit Word, Excel, and PowerPoint files; use Read to read existing documents.".to_string()
     }
 
+    fn default_exposure(&self) -> crate::agentic::tools::framework::ToolExposure {
+        crate::agentic::tools::framework::ToolExposure::Deferred
+    }
+
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": [
+                "action", "file_path", "format", "operations", "sheet", "range",
+                "detail", "offset", "limit", "settings", "overwrite", "discard_external_changes"
+            ],
             "properties": {
                 "action": {
                     "type": "string",
@@ -353,7 +361,7 @@ impl Tool for GenOfficeFileTool {
                 },
                 "file_path": {
                     "type": "string",
-                    "description": "Absolute path of the .docx, .xlsx, or .pptx file. Required except for guide with `format`."
+                    "description": "Path (absolute or workspace-relative) of the .docx, .xlsx, or .pptx file. Required except for guide with `format`."
                 },
                 "format": {
                     "type": "string",
@@ -394,12 +402,12 @@ impl Tool for GenOfficeFileTool {
                 "file_path": { "type": "string" },
                 "revision": { "type": "integer" },
                 "bytes": { "type": "integer" },
-                "counts": { "type": "object" },
+                "counts": { "type": "object", "additionalProperties": true },
                 "changes": { "type": "array", "items": { "type": "string" } },
                 "warnings": { "type": "array", "items": { "type": "string" } },
                 "visual_rendered": { "type": "boolean" },
                 "fonts_verified": { "type": "boolean", "description":"Whether this tool verified fonts in the target viewer. Always false for structural generation/read." },
-                "view": { "type": "object" },
+                "view": { "type": "object", "additionalProperties": true },
                 "guide": { "type": "string" }
             },
             "required": ["action", "format"],

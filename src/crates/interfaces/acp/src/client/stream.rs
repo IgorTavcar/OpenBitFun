@@ -40,6 +40,7 @@ enum AcpStreamItemKind {
 pub(super) struct AcpStreamRoundTracker {
     next_round_index: usize,
     last_item_kind: Option<AcpStreamItemKind>,
+    has_visible_output: bool,
 }
 
 #[derive(Debug, Default)]
@@ -68,9 +69,17 @@ impl AcpStreamRoundTracker {
         Self::default()
     }
 
+    pub(super) fn has_visible_output(&self) -> bool {
+        self.has_visible_output
+    }
+
     pub(super) fn apply(&mut self, event: AcpClientStreamEvent) -> Vec<AcpClientStreamEvent> {
         match event {
-            AcpClientStreamEvent::AgentText(_) | AcpClientStreamEvent::AgentThought(_) => {
+            AcpClientStreamEvent::AgentText(ref text)
+            | AcpClientStreamEvent::AgentThought(ref text) => {
+                if !text.trim().is_empty() {
+                    self.has_visible_output = true;
+                }
                 let mut events = Vec::new();
                 if self.last_item_kind.is_none()
                     || self.last_item_kind == Some(AcpStreamItemKind::Tool)
@@ -82,6 +91,7 @@ impl AcpStreamRoundTracker {
                 events
             }
             AcpClientStreamEvent::ToolEvent(_) => {
+                self.has_visible_output = true;
                 let mut events = Vec::new();
                 if self.last_item_kind.is_none() {
                     events.push(self.next_round_started_event());
@@ -90,10 +100,15 @@ impl AcpStreamRoundTracker {
                 events.push(event);
                 events
             }
+            AcpClientStreamEvent::PlanUpdated(ref entries) => {
+                if !entries.is_empty() {
+                    self.has_visible_output = true;
+                }
+                vec![event]
+            }
             AcpClientStreamEvent::ModelRoundStarted { .. }
             | AcpClientStreamEvent::ContextUsageUpdated(_)
             | AcpClientStreamEvent::AvailableCommandsUpdated(_)
-            | AcpClientStreamEvent::PlanUpdated(_)
             | AcpClientStreamEvent::ConfigOptionsUpdated(_)
             | AcpClientStreamEvent::Completed
             | AcpClientStreamEvent::Cancelled => vec![event],
@@ -119,10 +134,27 @@ pub(super) async fn acp_dispatch_to_stream_events_with_tracker(
     dispatch: agent_client_protocol::Dispatch,
     tracker: &mut AcpToolCallTracker,
 ) -> OpenBitFunResult<Vec<AcpClientStreamEvent>> {
+    decode_session_update(dispatch, tracker)
+        .await
+        .map(|(_, events)| events)
+}
+
+/// User chunks delimit historical turns and carry an optional stable ACP message ID.
+pub(super) async fn decode_session_update(
+    dispatch: agent_client_protocol::Dispatch,
+    tracker: &mut AcpToolCallTracker,
+) -> OpenBitFunResult<(
+    Option<(Option<String>, Option<String>)>,
+    Vec<AcpClientStreamEvent>,
+)> {
+    let mut user = None;
     let mut events = Vec::new();
     MatchDispatch::new(dispatch)
         .if_notification(async |notification: SessionNotification| {
             match notification.update {
+                SessionUpdate::UserMessageChunk(chunk) => {
+                    user = Some((chunk.message_id.clone(), content_chunk_text(chunk)));
+                }
                 SessionUpdate::AgentMessageChunk(chunk) => {
                     if let Some(text) = content_chunk_text(chunk) {
                         events.push(AcpClientStreamEvent::AgentText(text));
@@ -170,7 +202,7 @@ pub(super) async fn acp_dispatch_to_stream_events_with_tracker(
         .await
         .otherwise_ignore()
         .map_err(protocol_error)?;
-    Ok(events)
+    Ok((user, events))
 }
 
 fn content_chunk_text(chunk: ContentChunk) -> Option<String> {

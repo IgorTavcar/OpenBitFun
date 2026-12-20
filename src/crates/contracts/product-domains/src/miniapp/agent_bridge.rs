@@ -14,7 +14,9 @@ use std::sync::Mutex;
 
 pub const MINIAPP_AGENT_SURFACE: &str = "miniapp_agent";
 pub const MINIAPP_AGENT_SESSION_NAME: &str = "MiniApp Agent Run";
-pub const MINIAPP_AGENT_KIND: &str = "Cowork";
+pub const MINIAPP_AGENT_KIND: &str = "Standard";
+pub const WHITEBOARD_AGENT_KIND: &str = "PersonalWhiteboard";
+pub use super::builtin::RETIRED_MIND_MAP_ID as WHITEBOARD_APP_ID;
 pub const AGENT_ACCESS_DISABLED_MESSAGE: &str = "Agent access is not enabled for this MiniApp";
 pub const UNKNOWN_AGENT_SESSION_MESSAGE: &str = "Unknown MiniApp agent session";
 pub const UNKNOWN_AGENT_RUN_MESSAGE: &str = "Unknown MiniApp agent run";
@@ -59,6 +61,7 @@ pub struct MiniAppAgentSubmissionPlan {
     pub session_name: String,
     pub requested_session_id: Option<String>,
     pub workspace_path: String,
+    pub agent_kind: &'static str,
     pub enable_tools: bool,
     pub metadata: Value,
 }
@@ -66,6 +69,8 @@ pub struct MiniAppAgentSubmissionPlan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MiniAppAgentRunRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_status: Option<String>,
     pub app_id: String,
     pub session_id: String,
     pub turn_id: String,
@@ -73,7 +78,7 @@ pub struct MiniAppAgentRunRecord {
 
 #[derive(Debug)]
 pub struct MiniAppAgentRunRegistry {
-    records: Mutex<HashMap<String, MiniAppAgentRunRecord>>,
+    records: Mutex<HashMap<(String, String), MiniAppAgentRunRecord>>,
     max_records: usize,
 }
 
@@ -91,17 +96,26 @@ impl MiniAppAgentRunRegistry {
         }
     }
 
-    pub fn register(&self, record: MiniAppAgentRunRecord) {
+    pub fn register(&self, record: MiniAppAgentRunRecord) -> Result<(), String> {
         let mut records = self
             .records
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (record.session_id.clone(), record.turn_id.clone());
+        if records.contains_key(&key) {
+            return Err("MiniApp Agent turn ID already in use".into());
+        }
         if records.len() >= self.max_records {
-            if let Some(key) = records.keys().next().cloned() {
-                records.remove(&key);
+            let finished = records.iter().find(|(_, r)| r.terminal_status.is_some());
+            if let Some((old, _)) = finished {
+                let old = old.clone();
+                records.remove(&old);
+            } else {
+                return Err("MiniApp Agent run registry is full of active turns".into());
             }
         }
-        records.insert(record.turn_id.clone(), record);
+        records.insert(key, record);
+        Ok(())
     }
 
     pub fn lookup(
@@ -115,9 +129,16 @@ impl MiniAppAgentRunRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         records
-            .get(turn_id)
+            .get(&(session_id.to_owned(), turn_id.to_owned()))
             .filter(|record| record.app_id == app_id && record.session_id == session_id)
             .cloned()
+    }
+
+    pub fn finish(&self, session_id: &str, turn_id: &str, status: &str) {
+        let mut records = self.records.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(record) = records.get_mut(&(session_id.to_owned(), turn_id.to_owned())) {
+            record.terminal_status = Some(status.to_owned());
+        }
     }
 
     pub fn take_for_app(&self, app_id: &str) -> Vec<MiniAppAgentRunRecord> {
@@ -125,7 +146,7 @@ impl MiniAppAgentRunRegistry {
             .records
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let turn_ids: Vec<String> = records
+        let turn_ids: Vec<_> = records
             .iter()
             .filter(|(_, record)| record.app_id == app_id)
             .map(|(turn_id, _)| turn_id.clone())
@@ -136,12 +157,12 @@ impl MiniAppAgentRunRegistry {
             .collect()
     }
 
-    pub fn remove(&self, turn_id: &str) {
+    pub fn remove(&self, session_id: &str, turn_id: &str) {
         let mut records = self
             .records
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        records.remove(turn_id);
+        records.remove(&(session_id.to_owned(), turn_id.to_owned()));
     }
 }
 
@@ -335,6 +356,11 @@ pub fn build_agent_submission_plan(
     MiniAppAgentSubmissionPlan {
         run_id: run_id.to_string(),
         owner: agent_owner(app_id, run_id),
+        agent_kind: if app_id == WHITEBOARD_APP_ID {
+            WHITEBOARD_AGENT_KIND
+        } else {
+            MINIAPP_AGENT_KIND
+        },
         session_name: session_name_or_default(session_name),
         requested_session_id: requested_session_id(requested_session),
         workspace_path: workspace_path.to_string(),
@@ -428,19 +454,43 @@ mod tests {
     #[test]
     fn run_registry_preserves_owner_lookup_and_bounded_cleanup() {
         let registry = MiniAppAgentRunRegistry::new(1);
-        registry.register(MiniAppAgentRunRecord {
-            app_id: "app-1".to_string(),
-            session_id: "session-1".to_string(),
-            turn_id: "turn-1".to_string(),
-        });
+        registry
+            .register(MiniAppAgentRunRecord {
+                terminal_status: None,
+                app_id: "app-1".to_string(),
+                session_id: "session-1".to_string(),
+                turn_id: "turn-1".to_string(),
+            })
+            .unwrap();
         assert!(registry.lookup("app-1", "session-1", "turn-1").is_some());
         assert!(registry.lookup("other", "session-1", "turn-1").is_none());
 
-        registry.register(MiniAppAgentRunRecord {
-            app_id: "app-1".to_string(),
-            session_id: "session-2".to_string(),
-            turn_id: "turn-2".to_string(),
-        });
+        let first = registry.lookup("app-1", "session-1", "turn-1").unwrap();
+        assert!(registry.register(first).is_err());
+        registry.finish("wrong-session", "turn-1", "failed");
+        assert!(registry
+            .lookup("app-1", "session-1", "turn-1")
+            .unwrap()
+            .terminal_status
+            .is_none());
+        registry.finish("session-1", "turn-1", "completed");
+        assert_eq!(
+            registry
+                .lookup("app-1", "session-1", "turn-1")
+                .unwrap()
+                .terminal_status
+                .as_deref(),
+            Some("completed")
+        );
+
+        registry
+            .register(MiniAppAgentRunRecord {
+                terminal_status: None,
+                app_id: "app-1".to_string(),
+                session_id: "session-2".to_string(),
+                turn_id: "turn-2".to_string(),
+            })
+            .unwrap();
         assert_eq!(registry.take_for_app("app-1").len(), 1);
     }
 

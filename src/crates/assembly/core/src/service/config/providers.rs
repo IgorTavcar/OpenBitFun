@@ -166,9 +166,16 @@ impl ConfigProvider for AIConfigProvider {
             }
 
             for (index, model) in ai_config.models.iter().enumerate() {
+                if model.uses_retired_subscription() {
+                    continue;
+                }
                 openbitfun_config_contracts::normalization::validate_model_config(model, index)
                     .map_err(OpenBitFunError::validation)?;
                 if !model.enabled {
+                    continue;
+                }
+                if let Err(reason) = model.validate_api_auth() {
+                    warnings.push(format!("Model '{}': {reason}", model.name));
                     continue;
                 }
                 if model.api_key.trim().is_empty() {
@@ -351,6 +358,13 @@ impl ConfigProvider for AppearanceConfigProvider {
                 return Err(OpenBitFunError::validation(
                     "Appearance selection must not be empty".to_string(),
                 ));
+            }
+            if let Some(items) = appearance_config.sidebar_pinned_items.as_ref() {
+                if items.iter().any(|item| item.trim().is_empty()) {
+                    return Err(OpenBitFunError::validation(
+                        "Appearance sidebar pinned item id must not be empty".to_string(),
+                    ));
+                }
             }
         } else {
             return Err(OpenBitFunError::validation(
@@ -621,6 +635,9 @@ impl ConfigProvider for MediaConfigProvider {
 
         let mut warnings = Vec::new();
         for (index, service) in media.image_services.iter().enumerate() {
+            if service.uses_retired_subscription() {
+                continue;
+            }
             if service.id.trim().is_empty() {
                 return Err(OpenBitFunError::validation(format!(
                     "media.image_services[{index}]: service id is required"
@@ -629,16 +646,14 @@ impl ConfigProvider for MediaConfigProvider {
             if !service.enabled {
                 continue;
             }
-            // The subscription dialect discovers its model from the account's
-            // catalog, so an empty field there is a supported choice.
-            if service.model_name.trim().is_empty() && !service.dialect.requires_subscription() {
+            if service.model_name.trim().is_empty() {
                 warnings.push(format!(
                     "media.image_services[{index}]: model name is empty"
                 ));
             }
-            if service.base_url.trim().is_empty()
+            if service.provider.is_none()
+                && service.base_url.trim().is_empty()
                 && service.request_url.is_none()
-                && !matches!(service.auth, AuthConfig::Subscription { .. })
             {
                 warnings.push(format!("media.image_services[{index}]: base url is empty"));
             }
@@ -653,7 +668,9 @@ impl ConfigProvider for MediaConfigProvider {
         }
 
         if let Some(default_id) = media.default_image_service.as_deref() {
-            if media.enabled_image_service(default_id).is_none() {
+            if !media.image_services.iter().any(|service| {
+                service.id == default_id && (service.enabled || service.uses_retired_subscription())
+            }) {
                 warnings.push(format!(
                     "media.default_image_service: '{default_id}' is not an enabled image service"
                 ));
@@ -1142,7 +1159,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn media_validation_accepts_a_subscription_service_without_a_base_url() {
+    async fn media_validation_ignores_retired_subscription_services() {
         let mut service = image_service("svc-a", true);
         service.base_url = String::new();
         service.api_key = String::new();

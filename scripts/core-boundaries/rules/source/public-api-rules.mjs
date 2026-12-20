@@ -37,6 +37,8 @@ export const agentRuntimeRootPublicModules = [
   'events',
   'evidence_ledger',
   'model_pool',
+  'message',
+  'model_round',
   'review_read_receipt',
   'native_hooks',
   'permission',
@@ -61,10 +63,12 @@ export const agentRuntimeRootPublicModules = [
   'side_question',
   'skill_agent_snapshot',
   'skills',
+  'structured_output',
   'subagent_task',
   'thread_goal',
   'thread_goal_tools',
   'turn_cancellation',
+  'turn_execution',
   'user_questions',
 ];
 
@@ -1486,10 +1490,10 @@ export const publicApiAllowlistRules = [
     path: 'src/crates/execution/agent-runtime/src/lib.rs',
     reason:
       'Agent Runtime root must expose only the reviewed feature-owned capability modules',
-    allowedSymbols: agentRuntimeRootPublicModules,
+    allowedSymbols: [...agentRuntimeRootPublicModules, 'drive_turn_rounds'],
   },
   {
-    path: 'src/crates/contracts/runtime-ports/src/plugin.rs',
+    path: 'third_party/agent-sdk/src/crates/core/src/ports/plugin.rs',
     reason:
       'plugin runtime public contract symbols must stay explicitly budgeted and consumer-backed',
     allowedSymbolEntries: pluginRuntimePublicApiEntries,

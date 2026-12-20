@@ -2,6 +2,8 @@
 
 适用范围：OpenBitFun 1.0 系列的 SSH / Docker 工作区、Remote Connect、mobile-web、飞书 / Telegram / 微信 bot、Peer Device Mode、Detached Dispatch，以及它们依赖的账号、同步、权限、文件和事件通道。补充覆盖 Server / App Server、Shared TUI IPC、MCP、ACP、模型流式连接。此文是可重复执行的验证规范；用例存在、代码审阅或单测通过均不表示真机通过。
 
+2.0 说明：mobile-web（1.0 的手机网页端，`src/mobile-web`）已在 OpenBitFun 2.0 中移除，下文涉及 mobile-web 的用例只适用于 1.0 发布分支；2.0 的手机和浏览器使用 NSH UI（`src/nsh-ui`）。
+
 本手册不要求兼容 0.2.xx 旧产品。1.0 的通信双方仍需协商协议、产品身份和行为能力，不能用版本字符串相同代替能力检查。拒绝不兼容连接应保留用户数据；不能借升级重置账号、会话或远程配置。
 
 ## 1. 事实源和执行位置
@@ -9,10 +11,10 @@
 | 链路 | 请求和状态的所有者 | 验证时必须区分的事实 |
 | --- | --- | --- |
 | SSH / Docker 工作区 | [SSH 服务](../../src/crates/services/services-integrations/src/remote_ssh)、[工作区传输设计](../architecture/remote-workspace-transport.md) | Agent Runtime 在 OpenBitFun 宿主，工作区文件和子进程在所选 SSH / 容器目标；目标不需要安装 Agent 守护程序 |
-| 手机房间通道 | [mobile-web](../../src/mobile-web)、[RemoteCommand](../../src/crates/services/services-integrations/src/remote_connect.rs)、[Relay](../../src/crates/services/relay-service) | 手机发 HTTP，Relay 经宿主 WebSocket 桥接；二维码配对与账号设备身份是不同通道 |
+| 手机房间通道 | mobile-web（1.0，已移除）、[RemoteCommand](../../src/crates/services/services-integrations/src/remote_connect.rs)、[Relay](../../src/crates/services/relay-service) | 手机发 HTTP，Relay 经宿主 WebSocket 桥接；二维码配对与账号设备身份是不同通道 |
 | IM bot | [共享 provider](../../src/crates/services/services-integrations/src/remote_connect/bot)、[产品路由](../../src/crates/assembly/core/src/service/remote_connect/bot) | provider 投递游标、聊天对象、设备选择、会话及交互请求各有范围；IM 平台是外部依赖 |
-| Peer Device | [设计](../architecture/peer-device-mode.md)、[前端不变量](../../src/web-ui/src/infrastructure/peer-device/README.md)、[CLI host](../../src/apps/cli/src/peer_host) | A 保持本地界面，B 拥有产品执行；切换所显示设备不等于取消 B 的任务 |
-| Dispatch | [设计](../architecture/detached-task-dispatch.md)、[CLI 目标](../../src/apps/cli/src/dispatch)、[控制端](../../src/web-ui/src/features/dispatch) | 目标拥有 job、session、worktree、worker、事件及权限邮箱；控制端是观察者 |
+| Peer Device | [设计](../architecture/peer-device-mode.md)、[前端路由](../../src/nsh-ui/src/peerRouting.ts)、[CLI host](../../src/apps/cli/src/peer_host) | A 保持本地界面，B 拥有产品执行；切换所显示设备不等于取消 B 的任务 |
+| Dispatch | [设计](../architecture/detached-task-dispatch.md)、[CLI 目标](../../src/apps/cli/src/dispatch)、[控制端](../../src/nsh-ui/src/dispatchStore.ts) | 目标拥有 job、session、worktree、worker、事件及权限邮箱；控制端是观察者 |
 | 其他传输 | [App Server](../architecture/app-server-architecture.md)、[Runtime 部署](../architecture/agent-runtime-deployment-design.md)、[Transport](../../src/crates/adapters/transport) | Server、Relay、Shared TUI、SDK、插件进程不能被当成同一个服务或同一条 wire |
 
 产品操作范围取自 [Product Operation Registry](../../src/crates/contracts/product-domains/src/generated/remote-surface-registry.json)，不得另写一份允许命令表。`LegacyUnaudited` 表示仍需审计，不能算作支持；`RemoteUnsupported`、CLI `unsupported` 要实测明确拒绝。`soft_empty` 只在注册表确实声明的展示占位范围验收，不能替实际能力伪造成功。
@@ -176,7 +178,7 @@ node scripts/diagnostics/export-communications-matrix.mjs --output /tmp/openbitf
 | --- | --- | --- |
 | BOT-01 | 正常配置、错误凭据、缺平台权限、连接失效 | 正确连接或具体配置错误；没有永久假在线 |
 | BOT-02 | 正确/错误/过期配对码，其他聊天对象使用配对码 | 绑定范围和配对有效期可验证；未授权聊天不能控制会话 |
-| BOT-03 | menu/help/settings、中文/数字/全角输入、返回和翻页 | 数字选择与当前 PendingAction 对应，不误作消息或配对 |
+| BOT-03 | 打开 `/menu`，用第 6 项切换模式、第 7 项查看帮助，测试旧 `/settings`、中文/数字/全角输入、返回和翻页 | 主菜单无“设置”，旧命令返回主菜单。数字选择与当前 PendingAction 对应，不误作消息或配对 |
 | BOT-04 | workspace/assistant 切换及创建/恢复会话 | 使用共享会话 owner；SSH 工作区保留 connection identity |
 | BOT-05 | 切换模型、专业/助理模式、verbose/concise | 已支持选项生效；不支持的产品模式有明确说明 |
 | BOT-06 | 普通文本、长中文、Markdown、图片及生成文件返回 | 按 provider 上限分块，顺序完整；文件摘要正确，无静默截尾 |
@@ -293,10 +295,6 @@ SSH 与账号设备 RPC 两种传输各跑一轮；目标分别为 CLI daemon �
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm --dir src/web-ui run gen:types
-pnpm --dir src/mobile-web run type-check
-pnpm run build:mobile-web
-pnpm run check:web
 pnpm run check:core-boundaries
 ```
 
@@ -314,13 +312,13 @@ cargo test --locked -p openbitfun-app-server-protocol --test legacy_wire_contrac
 ```
 
 ```bash
-pnpm --dir src/web-ui run test:run src/infrastructure/peer-device src/infrastructure/api/adapters/peer-device-adapter.test.ts src/infrastructure/api/generated/remoteSurface.test.ts src/features/dispatch src/features/ssh-remote src/features/relay-deploy src/app/components/RemoteConnectDialog src/flow_chat/services/flow-chat-manager/PeerSessionRefreshModule.test.ts src/flow_chat/session-stream src/shared/utils/remoteSessionScope.test.ts
+cd src/nsh-ui && nsh test .   # native desktop UI: peer mesh, OBP, external import, dispatch observer
 ```
 
 真实 Docker 集成测试需显式提供测试容器名（该容器允许创建及删除测试文件）：
 
 ```bash
-OPENBITFUN_TEST_DOCKER_CONTAINER=openbitfun-comm-fixture cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-ssh-concrete --lib remote_ssh::manager::tests::local_docker_workspace_round_trip -- --ignored
+OPENBITFUN_TEST_DOCKER_CONTAINER=openbitfun-comm-fixture cargo test --locked -p openbitfun-services-integrations --no-default-features --features remote-ssh-concrete --lib remote_ssh::manager::tests::container_execution::local_docker_workspace_round_trip -- --ignored
 ```
 
 Desktop 命令闭包和 Core 行为变更还需执行其最近 [Desktop guide](../../src/apps/desktop/AGENTS.md)、[Core guide](../../src/crates/assembly/core/AGENTS.md) 指定的检查；MCP、ACP 和 SDK 分别遵循各 owner guide。清单没有运行日志时，不得把这里的命令标成已通过。

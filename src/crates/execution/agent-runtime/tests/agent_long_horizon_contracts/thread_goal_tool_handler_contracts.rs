@@ -70,8 +70,15 @@ fn goal_tool_result_preserves_empty_and_complete_wire_shape() {
         .as_str()
         .expect("completion report should be string")
         .contains("Goal achieved"));
-    assert_eq!(
-        complete.result_for_assistant,
-        "Thread goal status: complete"
-    );
+    assert!(complete
+        .result_for_assistant
+        .starts_with("Thread goal status: complete\n"));
+    assert!(complete
+        .result_for_assistant
+        .contains("Objective: finish migration"));
+    assert!(complete
+        .result_for_assistant
+        .contains("Token budget: 80 used / 100 total (20 remaining)"));
+    assert!(complete.result_for_assistant.contains("Elapsed seconds: 3"));
+    assert!(complete.result_for_assistant.contains("Goal achieved."));
 }

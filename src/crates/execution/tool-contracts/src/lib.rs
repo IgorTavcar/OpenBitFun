@@ -1,42 +1,40 @@
-//! Agent tool contracts.
-//!
-//! Pure tool DTOs and helpers live here before the concrete tool framework and
-//! tool packs are moved out of the core facade.
+//! Product feature gates for the SDK tool contracts.
 
 #[cfg(feature = "acp-bridge")]
-pub mod acp_tool_bridge;
+pub use obf_agent_runtime::host::tools::acp_tool_bridge;
+pub use obf_agent_runtime::host::tools::command_permission;
 #[cfg(feature = "computer-use-contract")]
-pub mod computer_use;
+pub use obf_agent_runtime::host::tools::computer_use;
 #[cfg(feature = "computer-use-contract")]
-pub mod computer_use_control;
+pub use obf_agent_runtime::host::tools::computer_use_control;
 #[cfg(feature = "computer-use-contract")]
-pub mod computer_use_geometry;
+pub use obf_agent_runtime::host::tools::computer_use_geometry;
 #[cfg(feature = "computer-use-contract")]
-pub mod computer_use_permissions;
-pub mod deferred_tool;
+pub use obf_agent_runtime::host::tools::computer_use_permissions;
+pub use obf_agent_runtime::host::tools::deferred_tool;
 #[cfg(feature = "element-token")]
-pub mod element_token;
-pub mod execution_gate;
-pub mod file_guidance;
-pub mod framework;
-pub mod input_validator;
+pub use obf_agent_runtime::host::tools::element_token;
+pub use obf_agent_runtime::host::tools::execution_gate;
+pub use obf_agent_runtime::host::tools::file_guidance;
+pub use obf_agent_runtime::host::tools::framework;
+pub use obf_agent_runtime::host::tools::input_validator;
 #[cfg(feature = "mcp-bridge")]
-pub mod mcp_tool_bridge;
-pub mod permission_intent;
-pub mod ptc;
-pub mod tool_execution_presentation;
-pub mod tool_result_storage;
-pub mod tool_snapshot;
+pub use obf_agent_runtime::host::tools::mcp_tool_bridge;
+pub use obf_agent_runtime::host::tools::permission_intent;
+pub use obf_agent_runtime::host::tools::ptc;
+pub use obf_agent_runtime::host::tools::tool_execution_presentation;
+pub use obf_agent_runtime::host::tools::tool_result_storage;
+pub use obf_agent_runtime::host::tools::tool_snapshot;
 
 #[cfg(feature = "acp-bridge")]
 pub use acp_tool_bridge::{
-    acp_external_agent_tool_input_schema, build_acp_external_agent_tool_definition,
-    build_acp_external_agent_tool_name, build_acp_external_agent_tool_result,
-    normalize_name_for_acp_tool_part, render_acp_external_agent_rejected_message,
-    render_acp_external_agent_result_for_assistant, render_acp_external_agent_result_message,
-    render_acp_external_agent_use_message, validate_acp_external_agent_tool_input,
-    AcpExternalAgentToolDefinition, AcpExternalAgentToolDefinitionInput, ACP_TOOL_PREFIX,
-    ACP_TOOL_SUFFIX,
+    acp_external_agent_tool_input_schema, acp_external_agent_tool_output_schema,
+    build_acp_external_agent_tool_definition, build_acp_external_agent_tool_name,
+    build_acp_external_agent_tool_result, normalize_name_for_acp_tool_part,
+    render_acp_external_agent_rejected_message, render_acp_external_agent_result_for_assistant,
+    render_acp_external_agent_result_message, render_acp_external_agent_use_message,
+    validate_acp_external_agent_tool_input, AcpExternalAgentToolDefinition,
+    AcpExternalAgentToolDefinitionInput, ACP_TOOL_PREFIX, ACP_TOOL_SUFFIX,
 };
 pub use deferred_tool::{
     call_deferred_tool_description, call_deferred_tool_input_schema,
@@ -59,7 +57,7 @@ pub use framework::{
     build_openbitfun_runtime_uri, build_prompt_visible_tool_manifest_definitions,
     build_tool_manifest_policy_tools, build_tool_path_policy_denial_message,
     build_tool_runtime_artifact_reference, build_tool_session_runtime_artifact_reference,
-    collect_loaded_deferred_tool_specs, get_tool_spec_input_schema,
+    collect_loaded_deferred_tool_specs, contextual_tool_spec, get_tool_spec_input_schema,
     get_tool_spec_is_concurrency_safe, get_tool_spec_is_readonly, get_tool_spec_short_description,
     is_miniapp_headless_agent_run, is_miniapp_market_strict_agent_run,
     is_openbitfun_current_session_uri, is_openbitfun_runtime_uri, is_openbitfun_tool_uri,
@@ -83,25 +81,26 @@ pub use framework::{
     validate_deferred_tool_usage, validate_get_tool_spec_input, validate_tool_allowed_by_list,
     ContextualToolManifest, ContextualToolManifestItem, ContextualVisibleTools,
     DeferredToolUsageError, DynamicMcpToolInfo, DynamicToolInfo, GetToolSpecCatalogProvider,
-    GetToolSpecDeferredToolSummary, GetToolSpecDetail, GetToolSpecExecutionError,
-    GetToolSpecExecutionPlan, GetToolSpecLoadObservation, GetToolSpecRuntime,
-    LoadedDeferredToolSpec, ParsedOpenBitFunCurrentSessionUri, ParsedOpenBitFunRuntimeUri,
-    PortableToolContextProvider, PromptVisibleToolManifestItem, SnapshotToolDecorator,
-    SnapshotToolWrapper, SnapshotToolWrapperRef, StaticToolMaterializationError,
-    StaticToolProvider, StaticToolProviderFactory, StaticToolProviderGroup, StaticToolProviderPlan,
-    ToolCatalogRuntime, ToolCatalogSnapshotProvider, ToolContextFacts, ToolDecoratorRef,
-    ToolExecutionAccessError, ToolExposure, ToolManifestDefinition, ToolManifestPolicyResolution,
-    ToolManifestPolicyTool, ToolPathBackend, ToolPathContractError, ToolPathOperation,
-    ToolPathPolicy, ToolPathResolution, ToolRef, ToolRegistry, ToolRegistryItem, ToolRenderOptions,
-    ToolRestrictionError, ToolResult, ToolRuntimeAssembly, ToolRuntimeRestrictions,
-    ToolWorkspaceKind, ValidationResult, GET_TOOL_SPEC_TOOL_NAME,
-    OPENBITFUN_CURRENT_SESSION_URI_PREFIX, OPENBITFUN_RUNTIME_URI_PREFIX,
+    GetToolSpecCatalogSnapshot, GetToolSpecDeferredToolSummary, GetToolSpecDetail,
+    GetToolSpecExecutionError, GetToolSpecExecutionPlan, GetToolSpecLoadObservation,
+    GetToolSpecRuntime, LoadedDeferredToolSpec, ParsedOpenBitFunCurrentSessionUri,
+    ParsedOpenBitFunRuntimeUri, PortableToolContextProvider, PromptVisibleToolManifestItem,
+    SnapshotToolDecorator, SnapshotToolWrapper, SnapshotToolWrapperRef,
+    StaticToolMaterializationError, StaticToolProvider, StaticToolProviderFactory,
+    StaticToolProviderGroup, StaticToolProviderPlan, ToolCatalogRuntime,
+    ToolCatalogSnapshotProvider, ToolContextFacts, ToolDecoratorRef, ToolExecutionAccessError,
+    ToolExposure, ToolManifestDefinition, ToolManifestPolicyResolution, ToolManifestPolicyTool,
+    ToolPathBackend, ToolPathContractError, ToolPathOperation, ToolPathPolicy, ToolPathResolution,
+    ToolRef, ToolRegistry, ToolRegistryItem, ToolRenderOptions, ToolRestrictionError, ToolResult,
+    ToolRuntimeAssembly, ToolRuntimeRestrictions, ToolWorkspaceKind, ValidationResult,
+    GET_TOOL_SPEC_TOOL_NAME, OPENBITFUN_CURRENT_SESSION_URI_PREFIX, OPENBITFUN_RUNTIME_URI_PREFIX,
 };
 pub use input_validator::InputValidator;
 #[cfg(feature = "mcp-bridge")]
 pub use mcp_tool_bridge::{
     build_mcp_tool_bridge_definition, build_mcp_tool_bridge_name, build_mcp_tool_bridge_result,
-    mcp_tool_bridge_dynamic_tool_info, mcp_tool_bridge_short_description, normalize_name_for_mcp,
+    build_mcp_tool_bridge_result_with_images, mcp_tool_bridge_dynamic_tool_info,
+    mcp_tool_bridge_short_description, normalize_name_for_mcp,
     render_mcp_tool_bridge_rejected_message, render_mcp_tool_bridge_result_message,
     render_mcp_tool_bridge_use_message, validate_mcp_tool_bridge_input, McpToolBridgeBehaviorHints,
     McpToolBridgeDefinition, McpToolBridgeDefinitionInput, McpToolBridgeToolInfo,
@@ -147,4 +146,4 @@ pub use tool_snapshot::{
 };
 
 #[cfg(feature = "computer-use-contract")]
-pub mod computer_use_host;
+pub use obf_agent_runtime::host::tools::computer_use_host;

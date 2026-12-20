@@ -1,7 +1,7 @@
 //! Unified account-backed Pages management for Agents.
 
 use crate::agentic::tools::framework::{
-    PermissionIntent, Tool, ToolResult, ToolUseContext, ValidationResult,
+    PermissionIntent, Tool, ToolExposure, ToolResult, ToolUseContext, ValidationResult,
 };
 use crate::agentic::tools::page_manage_host::{invoke_page_manage, PageManageRequest};
 use crate::agentic::tools::page_publish_host::page_account_available;
@@ -132,9 +132,10 @@ Actions:
 - unpublish: take a Page offline while retaining saved versions.
 
 Prefer inline files (relative path -> UTF-8 content); include index.html and/or server/worker.js. Do not create workspace files solely to publish. directory is only for sources already on disk or explicitly requested local copies; remote workspaces must use files. Content updates replace the entire bundle, not a patch.
+When you produce self-contained publishable web content (such as a landing page, interactive prototype, visual report, or docs site) that the user may want to view or share at a live URL, you may proactively offer to publish it as an OpenBitFun Page with a suggested slug and visibility.
 Use the returned version_id to retry deployment after a saved-version/deploy failure. Do not upload again blindly.
 Content updates require Relay metadata precondition support. If unsupported, report it; do not substitute publish, which can change access settings. If metadata changes during an update, list the Page again before retrying.
-Public URLs can be shared directly. Private/relay URLs require authenticated access; open them through the Pages scene/tool card. Never describe raw restricted URLs as public share links.
+Public URLs can be shared directly. Private/relay URLs require OpenBitFun account sign-in in the browser (owner only for private; any signed-in account for relay); state that access requirement clearly and never describe restricted URLs as public share links. Put a trailing space after any URL you paste so chat linkifiers do not swallow the next character.
 When the user requests an operation, call it directly. The permission system handles confirmation in Ask mode; Auto Approve and Full Access need no extra confirmation."#.into())
     }
 
@@ -142,12 +143,27 @@ When the user requests an operation, call it directly. The permission system han
         "List, publish, update, delete, and manage access to OpenBitFun Pages.".into()
     }
 
+    fn default_exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
+    }
+
     fn input_schema(&self) -> Value {
         json!({
             "type": "object", "additionalProperties": false, "required": ["action"],
+            "x-property-order": ["action", "slug", "title", "visibility", "files", "directory", "note", "deploy", "version_id", "published_only"],
             "properties": {
-                "action": {"type": "string", "enum": ["list", "publish", "update", "permissions", "delete", "versions", "deploy", "unpublish"]},
-                "slug": {"type": "string", "description": "Required except for list. Lowercase letters, digits, hyphens."},
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "publish", "update", "permissions", "delete", "versions", "deploy", "unpublish"],
+                    "description": "Page management action to perform."
+                },
+                "slug": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+                    "description": "Required except for list. 1-64 lowercase letters, digits, or hyphens starting with a letter or digit."
+                },
                 "published_only": {"type": "boolean", "description": "list only. Defaults to true; false also includes unpublished Pages."},
                 "title": {"type": "string", "description": "publish/update only. Page name."},
                 "visibility": {"type": "string", "enum": ["private", "relay", "public"], "description": "publish (default private) or permissions (required)."},
@@ -285,7 +301,10 @@ When the user requests an operation, call it directly. The permission system han
         let result = invoke_page_manage(request)
             .await
             .map_err(OpenBitFunError::tool)?;
-        let assistant = format!("{}\nPrivate/relay URLs require authenticated access; use the Pages scene/tool card to open them.", serde_json::to_string(&result).map_err(|error| OpenBitFunError::tool(error.to_string()))?);
+        let assistant = format!(
+            "{}\nPublic URLs can be shared directly. Private/relay URLs require OpenBitFun account sign-in in the browser (owner only for private; any signed-in account for relay); never describe them as public share links.",
+            serde_json::to_string(&result).map_err(|error| OpenBitFunError::tool(error.to_string()))?
+        );
         Ok(vec![ToolResult::Result {
             data: result,
             result_for_assistant: Some(assistant),

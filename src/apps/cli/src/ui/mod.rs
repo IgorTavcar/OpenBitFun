@@ -10,6 +10,7 @@ mod conversation_selector;
 mod diff_render;
 pub(crate) mod export_dialog;
 pub(crate) mod fork_selector;
+pub(crate) mod github_login;
 pub(crate) mod image_paste;
 pub(crate) mod input;
 pub(crate) mod login_form;

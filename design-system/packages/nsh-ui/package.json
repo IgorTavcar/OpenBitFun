@@ -1,0 +1,22 @@
+{
+  "name": "@openbitfun/nsh-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.tsx",
+    "./mobile": "./src/mobile.tsx",
+    "./conversation": "./src/conversation.tsx",
+    "./color-picker": "./src/colorPicker.tsx",
+    "./flow-chat": "./src/flowChatEntry.ts",
+    "./brand": "./src/brand.tsx",
+    "./calendar-web": "./src/calendarWeb.ts",
+    "./registry": "./src/registry.ts",
+    "./catalog": "./src/catalog.mjs"
+  },
+  "scripts": {
+    "generate:artwork": "node scripts/prepare-artwork.mjs",
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/test.mjs"
+  }
+}

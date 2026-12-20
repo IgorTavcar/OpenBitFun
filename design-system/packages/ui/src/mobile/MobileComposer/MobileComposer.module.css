@@ -126,10 +126,6 @@
     flex-wrap: wrap;
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .root { transition: none; }
-  }
-
   @media (forced-colors: active) {
     .root { border-color: CanvasText; }
   }

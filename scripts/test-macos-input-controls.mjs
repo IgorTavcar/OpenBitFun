@@ -9,8 +9,8 @@ const latency = process.argv.includes('--latency');
 const busyAx = process.argv.includes('--busy-ax');
 const foreground = process.argv.includes('--foreground');
 const orchestration = process.argv.includes('--orchestration') || process.argv.includes('--semantic') || latency || busyAx || foreground;
-const semantic = process.argv.includes('--semantic') || orchestration;
-assert.ok(process.argv.length === 2 || (process.argv.length === 3 && semantic), 'Usage: node scripts/test-macos-input-controls.mjs [--semantic | --orchestration | --latency | --busy-ax | --foreground]');
+const semantic = process.argv.includes('--native-semantic') || orchestration;
+assert.ok(process.argv.length === 2 || (process.argv.length === 3 && semantic), 'Usage: node scripts/test-macos-input-controls.mjs [--native-semantic | --semantic | --orchestration | --latency | --busy-ax | --foreground]');
 const root = fileURLToPath(new URL('../', import.meta.url));
 const run = (command, args, env = process.env, onSpawn) => new Promise((resolve, reject) => {
   const child = spawn(command, args, { cwd: root, stdio: 'inherit', windowsHide: true, env });
@@ -163,6 +163,9 @@ try {
     assert.equal(finalTarget.key_window, true);
     assert.equal(finalTarget.frontmost_pid, Number(pid));
     assert.equal(finalTarget.field_text, 'foreground✓');
+    const clicks = finalTarget.events.filter(event => event.type === 1 && !event.outside_frame);
+    assert.deepEqual(clicks.map(event => event.window_id), [initialWindow], 'only one click may reach the chosen window');
+    assert.equal(finalTarget.field_submissions, 1, 'click followed by Enter must submit the field exactly once');
     assert.equal(finalTarget.shortcut_actions, 1);
     assert.deepEqual(finalObserver.input_events, [], 'wrong foreground must receive no input');
     console.log('PASS: explicit foreground recovery keeps the exact target and verifies native input destination');

@@ -1,6 +1,7 @@
 [package]
 name = "openbitfun-agent-runtime"
 version.workspace = true
+license-file.workspace = true
 authors.workspace = true
 edition.workspace = true
 description = "Agent runtime contracts and owner decisions for OpenBitFun"
@@ -16,9 +17,11 @@ path = "examples/sdk_minimal.rs"
 required-features = ["agent-runtime"]
 
 [features]
+structured-output = ["dep:jsonschema", "dep:serde_json", "dep:thiserror"]
 default = []
-account-routing = ["dep:openbitfun-core-types"]
+account-routing = ["dep:obf-agent-core", "dep:openbitfun-core-types"]
 definition-contracts = [
+    "dep:obf-agent-core",
     "native-hook-settings",
     "dep:openbitfun-core-types",
     "dep:regex",
@@ -45,6 +48,7 @@ native-hook-runtime = [
     "tokio/time",
 ]
 agent-runtime = [
+    "dep:obf-agent-runtime",
     "account-routing",
     "definition-contracts",
     "native-hook-runtime",
@@ -73,13 +77,16 @@ agent-runtime = [
 ]
 
 [dependencies]
+obf-agent-core = { workspace = true, optional = true }
+obf-agent-runtime = { workspace = true, optional = true }
+jsonschema = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
-openbitfun-agent-stream = { path = "../agent-stream", optional = true }
-openbitfun-agent-tools = { path = "../tool-contracts", optional = true }
-openbitfun-core-types = { path = "../../contracts/core-types", optional = true }
-openbitfun-events = { path = "../../contracts/events", optional = true }
-openbitfun-runtime-ports = { path = "../../contracts/runtime-ports", optional = true, features = ["agent-api", "git-port", "permission", "plugin-runtime", "remote-workspace-ports", "runtime-event-port", "terminal-port", "workspace-ports"] }
-openbitfun-runtime-services = { path = "../runtime-services", optional = true }
+openbitfun-agent-stream = { version = "2.0.0", path = "../agent-stream", optional = true }
+openbitfun-agent-tools = { version = "2.0.0", path = "../tool-contracts", optional = true }
+openbitfun-core-types = { version = "2.0.0", path = "../../contracts/core-types", optional = true }
+openbitfun-events = { version = "2.0.0", path = "../../contracts/events", optional = true }
+openbitfun-runtime-ports = { version = "2.0.0", path = "../../contracts/runtime-ports", optional = true, features = ["agent-api", "git-port", "permission", "plugin-runtime", "remote-workspace-ports", "runtime-event-port", "terminal-port", "workspace-ports"] }
+openbitfun-runtime-services = { version = "2.0.0", path = "../runtime-services", optional = true }
 dashmap = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 log = { workspace = true, optional = true }

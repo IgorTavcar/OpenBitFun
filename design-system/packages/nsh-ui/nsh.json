@@ -1,0 +1,6 @@
+{
+  "name": "OpenBitFun Components",
+  "id": "com.openbitfun.components",
+  "entry": "App.tsx",
+  "capabilities": { "picker": true }
+}

@@ -391,6 +391,23 @@ async fn raw_status_line(addr: std::net::SocketAddr, request: &str) -> String {
         .to_string()
 }
 
+async fn handle_auth_challenge(
+    mut stream: TcpStream,
+    status: &'static str,
+    challenge: &'static str,
+) -> std::io::Result<()> {
+    if read_request(&mut stream).await?.is_some() {
+        write_response(
+            &mut stream,
+            status,
+            &[("WWW-Authenticate", challenge)],
+            "authentication challenge",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn assert_streamable_http_tool_errors_reach_assistant(use_post_sse: bool) {
     let state = TestState::default();
     state.tool_call_sse.store(use_post_sse, Ordering::SeqCst);
@@ -534,6 +551,149 @@ async fn remote_startup_timeout_preserves_timeout_kind_and_cleans_connection() {
         MCPServerStatus::Failed
     );
     assert!(runtime.process_connection(&config.id).await.is_none());
+}
+
+#[tokio::test]
+async fn remote_mcp_placeholder_authorization_is_not_sent() {
+    let mut headers = HashMap::new();
+    headers.insert(
+        "Authorization".to_string(),
+        "Bearer YOUR_GITHUB_PAT".to_string(),
+    );
+    let connection = MCPConnection::new_remote(
+        "placeholder-auth",
+        "https://api.githubcopilot.com/mcp/".to_string(),
+        headers,
+        false,
+    )
+    .await
+    .expect("remote connection should be created");
+
+    assert_eq!(connection.get_auth_token().await, None);
+}
+
+#[tokio::test]
+async fn remote_mcp_auth_challenge_on_bad_request_sets_needs_auth() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                handle_auth_challenge(
+                    stream,
+                    "400 Bad Request",
+                    "Bearer error=\"invalid_token\", resource_metadata=\"https://example.test/.well-known/oauth-protected-resource\"",
+                )
+                    .await
+                    .expect("auth challenge should be served");
+            });
+        }
+    });
+
+    let runtime = MCPServerRuntimeState::new();
+    let config = MCPServerConfig {
+        id: "bad-request-auth".to_string(),
+        name: "Bad request auth".to_string(),
+        server_type: MCPServerType::Remote,
+        transport: Some(MCPServerTransport::StreamableHttp),
+        command: None,
+        args: Vec::new(),
+        env: Default::default(),
+        working_directory: None,
+        inherit_parent_environment: None,
+        headers: Default::default(),
+        url: Some(format!("http://{addr}/mcp")),
+        auto_start: true,
+        enabled: true,
+        location: ConfigLocation::BuiltIn,
+        capabilities: Vec::new(),
+        settings: Default::default(),
+        oauth: None,
+        oauth_enabled: Some(false),
+        xaa: None,
+        timeouts: MCPServerTimeouts::default(),
+    };
+    let data_dir = tempfile::tempdir().unwrap();
+
+    let error = runtime
+        .start_process(
+            &config,
+            MCPProcessStartContext::Remote {
+                data_dir: data_dir.path().to_path_buf(),
+            },
+        )
+        .await
+        .expect_err("an auth challenge should fail startup");
+
+    assert!(error.to_string().contains("Auth required"));
+    assert_eq!(
+        runtime.process_status(&config.id).await.unwrap(),
+        MCPServerStatus::NeedsAuth
+    );
+    assert!(runtime.process_connection(&config.id).await.is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_mcp_insufficient_scope_on_forbidden_sets_needs_auth() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                handle_auth_challenge(
+                    stream,
+                    "403 Forbidden",
+                    "Bearer error=\"insufficient_scope\", scope=\"repo\"",
+                )
+                .await
+                .expect("auth challenge should be served");
+            });
+        }
+    });
+
+    let runtime = MCPServerRuntimeState::new();
+    let config = MCPServerConfig {
+        id: "bad-request-auth".to_string(),
+        name: "Bad request auth".to_string(),
+        server_type: MCPServerType::Remote,
+        transport: Some(MCPServerTransport::StreamableHttp),
+        command: None,
+        args: Vec::new(),
+        env: Default::default(),
+        working_directory: None,
+        inherit_parent_environment: None,
+        headers: Default::default(),
+        url: Some(format!("http://{addr}/mcp")),
+        auto_start: true,
+        enabled: true,
+        location: ConfigLocation::BuiltIn,
+        capabilities: Vec::new(),
+        settings: Default::default(),
+        oauth: None,
+        oauth_enabled: Some(false),
+        xaa: None,
+        timeouts: MCPServerTimeouts::default(),
+    };
+    let data_dir = tempfile::tempdir().unwrap();
+
+    let error = runtime
+        .start_process(
+            &config,
+            MCPProcessStartContext::Remote {
+                data_dir: data_dir.path().to_path_buf(),
+            },
+        )
+        .await
+        .expect_err("an auth challenge should fail startup");
+
+    assert!(error.to_string().contains("Insufficient scope"));
+    assert_eq!(
+        runtime.process_status(&config.id).await.unwrap(),
+        MCPServerStatus::NeedsAuth
+    );
+    assert!(runtime.process_connection(&config.id).await.is_none());
+    server.abort();
 }
 
 #[tokio::test]

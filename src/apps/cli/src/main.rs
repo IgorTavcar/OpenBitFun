@@ -10,6 +10,9 @@
 /// - Batch task processing
 mod account;
 mod account_guidance;
+// wave24-replica: account records on the account replica.
+mod account_records;
+mod account_settings_sync;
 mod acp_cli;
 mod actions;
 mod agent;
@@ -19,12 +22,15 @@ mod config;
 mod daemon;
 mod diagnostics;
 mod dispatch;
+mod fleet_host;
 mod hook_import;
 mod logging;
 mod management;
 mod mcp_import;
+mod mesh_route;
 mod model_selection;
 mod modes;
+mod obp_host;
 mod peer_host;
 mod plugin_diagnostics;
 mod plugin_host_activation;
@@ -39,6 +45,7 @@ mod server_host;
 mod shared_runtime;
 mod terminal_attention;
 mod ui;
+mod ui_bundle;
 
 use anyhow::{anyhow, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -136,6 +143,66 @@ pub(crate) fn ensure_cli_mcp_service(
     Some(service)
 }
 
+// ======================== Global ACP Client Service ========================
+
+static ACP_CLIENT_SERVICE: OnceLock<std::sync::Arc<openbitfun_acp::AcpClientService>> =
+    OnceLock::new();
+
+/// Get the global ACP client service instance (if initialized).
+pub(crate) fn get_acp_client_service() -> Option<Arc<openbitfun_acp::AcpClientService>> {
+    ACP_CLIENT_SERVICE.get().cloned()
+}
+
+/// Ensure the process-wide ACP client service exists and kick off background
+/// client/tool initialization so enabled ACP harnesses (`acp__<id>__prompt`)
+/// are registered for CLI sessions and Peer Host controllers alike.
+pub(crate) fn ensure_cli_acp_service(
+    config_service: Arc<openbitfun_core::service::config::ConfigService>,
+) -> Option<Arc<openbitfun_acp::AcpClientService>> {
+    if let Some(service) = get_acp_client_service() {
+        return Some(service);
+    }
+
+    let path_manager = match openbitfun_core::infrastructure::try_get_path_manager_arc() {
+        Ok(pm) => pm,
+        Err(error) => {
+            tracing::warn!("Failed to get path manager for ACP client service: {error}");
+            return None;
+        }
+    };
+
+    let service = match openbitfun_acp::AcpClientService::new(config_service, path_manager) {
+        Ok(service) => service,
+        Err(error) => {
+            tracing::warn!("Failed to create ACP client service: {error}");
+            return None;
+        }
+    };
+
+    if ACP_CLIENT_SERVICE.set(service.clone()).is_err() {
+        return get_acp_client_service();
+    }
+    let weak_acp = Arc::downgrade(&service);
+    openbitfun_core::product_runtime::register_external_session_execution_probe(Arc::new(
+        move |session_id| {
+            weak_acp
+                .upgrade()
+                .and_then(|service| service.running_turn_id(session_id))
+        },
+    ));
+
+    let initializing = service.clone();
+    tokio::spawn(async move {
+        if let Err(error) = initializing.initialize_all().await {
+            tracing::warn!("Failed to initialize ACP clients: {error}");
+        } else {
+            tracing::info!("ACP clients initialized successfully");
+        }
+    });
+
+    Some(service)
+}
+
 #[derive(Parser)]
 #[command(name = "openbitfun")]
 #[command(about = "OpenBitFun CLI - AI agent-driven command-line programming assistant", long_about = None)]
@@ -153,6 +220,13 @@ struct Cli {
     /// Automation, desktop, and remote modes remain unchanged.
     #[arg(long, verbatim_doc_comment)]
     shared: bool,
+
+    /// Print or serve the local/LAN Web UI URL instead of entering the interactive TUI
+    #[arg(
+        long,
+        conflicts_with_all = ["continue_last", "session", "model", "agent", "harness_profile"]
+    )]
+    web: bool,
 
     /// Continue the most recent session (skip startup page)
     #[arg(long = "continue", conflicts_with = "session")]
@@ -180,6 +254,23 @@ fn harness_profile_parser() -> clap::builder::PossibleValuesParser {
     clap::builder::PossibleValuesParser::new(HarnessId::ALL.map(|id| {
         clap::builder::PossibleValue::new(id.as_str()).aliases(id.legacy_ids().iter().copied())
     }))
+}
+
+fn validate_web_flag(web: bool, shared: bool, command: &Option<Commands>) -> Result<()> {
+    if !web {
+        return Ok(());
+    }
+    if shared {
+        return Err(anyhow!(
+            "--web cannot be combined with --shared; run `openbitfun --web` directly"
+        ));
+    }
+    if command.is_some() {
+        return Err(anyhow!(
+            "--web starts the standalone local web UI server instead of TUI; run `openbitfun --web` without a subcommand"
+        ));
+    }
+    Ok(())
 }
 
 fn shared_tui_requested(shared: bool, command: &Option<Commands>) -> Result<bool> {
@@ -247,6 +338,13 @@ enum Commands {
         harness_profile: Option<String>,
     },
 
+    /// Print the local/LAN Web UI URL (uses the background daemon when running, or serves in foreground)
+    Web {
+        /// Always start a standalone foreground Web UI server instead of querying the background daemon
+        #[arg(long)]
+        foreground: bool,
+    },
+
     #[command(name = "__shared-runtime", hide = true)]
     SharedRuntime {
         #[arg(long)]
@@ -257,8 +355,17 @@ enum Commands {
 
     /// Execute single command
     Exec {
-        /// User message. If omitted, stdin is used when piped.
+        /// User message. If omitted, read from --prompt-file or piped stdin.
         message: Option<String>,
+
+        /// Read the UTF-8 prompt text from a file instead of passing it on the command line
+        #[arg(
+            short = 'f',
+            long = "prompt-file",
+            value_name = "PATH",
+            conflicts_with = "message"
+        )]
+        prompt_file: Option<std::path::PathBuf>,
 
         /// Agent type
         #[arg(short, long, default_value = "Standard")]
@@ -381,10 +488,22 @@ enum Commands {
         check: bool,
     },
 
+    /// Show or switch remote control of this device (on by default when signed in)
+    ///
+    /// With remote control on, the CLI host that serves this device (the
+    /// daemon, or an interactive CLI when no daemon runs) joins your account's
+    /// OpenBitFun Link network, so your desktop, phone and browser can drive
+    /// it after signing in with the same account. The switch is shared with
+    /// the desktop app on this machine.
+    RemoteControl {
+        #[command(subcommand)]
+        action: Option<RemoteControlAction>,
+    },
+
     /// Manage the always-on account device host daemon
     ///
-    /// The daemon holds the relay device-routing connection in a headless
-    /// process so this device stays reachable by account peers whenever the
+    /// The daemon serves this device on OpenBitFun Link in a headless process
+    /// so it stays reachable by the account's other devices whenever the
     /// machine is up, even without an interactive CLI running.
     Daemon {
         #[command(subcommand)]
@@ -759,12 +878,29 @@ enum DaemonAction {
     Uninstall,
     /// Show daemon and auto-start service status
     Status,
-    #[command(name = "__dispatch_identity", hide = true)]
-    DispatchIdentity,
-    #[command(name = "__dispatch_provision", hide = true)]
-    DispatchProvision { request_path: std::path::PathBuf },
-    #[command(name = "__dispatch_deprovision", hide = true)]
-    DispatchDeprovision { device_id: String, user_id: String },
+    #[command(hide = true)]
+    RestartAfterUpdate,
+    /// Show or change whether this device accepts remote control (shared with Desktop)
+    RemoteControl {
+        #[arg(value_enum)]
+        setting: Option<RemoteControlSetting>,
+    },
+}
+
+#[derive(Subcommand, Clone, Copy)]
+enum RemoteControlAction {
+    /// Show whether remote control is on and what this device's host is doing
+    Status,
+    /// Allow your other devices to control this one
+    On,
+    /// Stop serving remote control on this device
+    Off,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RemoteControlSetting {
+    On,
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -794,6 +930,11 @@ pub(crate) enum DispatchAction {
     },
     #[command(name = "__workspace_provision", hide = true)]
     WorkspaceProvision,
+    #[command(name = "__workspace_provision_source", hide = true)]
+    WorkspaceProvisionSource,
+    /// Pending permission requests of live jobs (read-only, for the desktop)
+    #[command(name = "__pending_prompts", hide = true)]
+    PendingPrompts,
     #[command(name = "__workspace_bundle_begin", hide = true)]
     WorkspaceBundleBegin,
     #[command(name = "__workspace_bundle_chunk", hide = true)]
@@ -804,6 +945,15 @@ pub(crate) enum DispatchAction {
     WorkspaceSync,
     #[command(name = "__workspace_sync_chunk", hide = true)]
     WorkspaceSyncChunk,
+    /// Push a finished job's branch to its workspace's remote (never forced)
+    #[command(name = "__workspace_publish", hide = true)]
+    WorkspacePublish,
+    /// Import a peer job's uploaded bundle (host-internal, peer import)
+    #[command(name = "__peer_import_commit", hide = true)]
+    PeerImportCommit,
+    /// Waiting questions of live jobs (read-only, for the desktop)
+    #[command(name = "__pending_questions", hide = true)]
+    PendingQuestions,
     #[command(name = "__workspace_provision_run", hide = true)]
     WorkspaceProvisionRun {
         #[arg(long)]
@@ -1046,13 +1196,20 @@ async fn initialize_core_services_for_deployment(
             tracing::warn!("Failed to initialize CLI peer host services: {e}");
         } else {
             tracing::info!("CLI peer host services initialized");
+            // Preferences and permission configuration follow the signed-in
+            // account (independent of Link).
+            account_settings_sync::start(&runtime);
+            // Remote control over OpenBitFun Link (joins only while this
+            // process serves the device; see `obp_host`).
+            obp_host::install(&runtime);
         }
     }
 
-    // Initialize MCP service in background (non-blocking).
+    // Initialize MCP and ACP services in background (non-blocking).
     if bootstrap_profile.starts_mcp() {
         if let Some(config_service) = config_service {
-            ensure_cli_mcp_service(config_service);
+            ensure_cli_mcp_service(config_service.clone());
+            ensure_cli_acp_service(config_service);
         }
     }
 
@@ -1064,8 +1221,36 @@ async fn initialize_core_services_for_deployment(
     Ok(runtime)
 }
 
-/// Shutdown MCP servers gracefully
+/// Shutdown MCP servers, ACP clients, and active local ExecCommand child process groups gracefully
 async fn shutdown_mcp_servers() {
+    let killed_exec_sessions = openbitfun_core::agentic::tools::implementations::exec_command::terminate_active_local_exec_sessions().await;
+    if killed_exec_sessions > 0 {
+        tracing::info!(
+            "Terminated {} active local ExecCommand session(s) during shutdown",
+            killed_exec_sessions
+        );
+    }
+    if let Ok(terminal_api) = openbitfun_core::service::terminal::TerminalApi::from_singleton() {
+        terminal_api.shutdown_all().await;
+    }
+    // Process exit: leave the account's Link network as well (no-op when this
+    // process never joined it).
+    obp_host::shutdown().await;
+    if let Some(acp_service) = get_acp_client_service() {
+        if let Ok(clients) = acp_service.list_clients().await {
+            for client in clients {
+                if matches!(
+                    client.status,
+                    openbitfun_acp::client::AcpClientStatus::Running
+                        | openbitfun_acp::client::AcpClientStatus::Starting
+                ) {
+                    if let Err(e) = acp_service.stop_client(&client.id).await {
+                        tracing::warn!("Failed to stop ACP client '{}': {}", client.id, e);
+                    }
+                }
+            }
+        }
+    }
     if let Some(mcp_service) = get_mcp_service() {
         if let Err(e) = mcp_service.server_manager().shutdown().await {
             tracing::warn!("Failed to shutdown MCP servers: {}", e);
@@ -1342,7 +1527,10 @@ async fn run_cli() -> Result<()> {
         Err(error) => error.exit(),
     };
 
-    let is_tui_mode = matches!(cli.command, None | Some(Commands::Chat { .. }));
+    validate_web_flag(cli.web, cli.shared, &cli.command)?;
+    let is_web_mode =
+        matches!(cli.command, Some(Commands::Web { .. })) || (cli.web && cli.command.is_none());
+    let is_tui_mode = !is_web_mode && matches!(cli.command, None | Some(Commands::Chat { .. }));
     let is_shared_service = matches!(cli.command, Some(Commands::SharedRuntime { .. }));
     let use_shared_runtime = match shared_tui_requested(cli.shared, &cli.command) {
         Ok(shared) => shared,
@@ -1372,7 +1560,7 @@ async fn run_cli() -> Result<()> {
         let service_log_dir =
             logging::resolve_logs_root().join(format!("shared-runtime-{}", std::process::id()));
         logging::init_file_logging_at(&service_log_dir, file_log_level);
-    } else if is_tui_mode || is_exec_mode || is_daemon_run || is_dispatch_mode {
+    } else if is_tui_mode || is_web_mode || is_exec_mode || is_daemon_run || is_dispatch_mode {
         logging::init_file_logging(file_log_level);
     } else {
         tracing_subscriber::fmt()
@@ -1421,6 +1609,7 @@ async fn run_cli() -> Result<()> {
 
         Some(Commands::Exec {
             message,
+            prompt_file,
             agent,
             harness_profile,
             continue_last,
@@ -1452,6 +1641,7 @@ async fn run_cli() -> Result<()> {
                 config,
                 root_handlers::ExecCommandArgs {
                     message,
+                    prompt_file,
                     agent: agent_type_with_harness_profile(
                         agent,
                         resolved_command_harness_profile(&cli.harness_profile, harness_profile)
@@ -1606,15 +1796,41 @@ async fn run_cli() -> Result<()> {
             self_update::run_manual(check).await?;
         }
 
+        Some(Commands::RemoteControl { action }) => {
+            root_handlers::handle_remote_control(action.unwrap_or(RemoteControlAction::Status))?;
+        }
+
         Some(Commands::Daemon { action }) => match action {
             DaemonAction::Run => daemon::run_daemon().await?,
             DaemonAction::Install => daemon::install_service()?,
             DaemonAction::Uninstall => daemon::uninstall_service()?,
             DaemonAction::Status => daemon::print_status()?,
-            DaemonAction::DispatchIdentity => daemon::print_identity()?,
-            DaemonAction::DispatchProvision { request_path } => daemon::provision(request_path)?,
-            DaemonAction::DispatchDeprovision { device_id, user_id } => {
-                daemon::deprovision(device_id, user_id)?
+            DaemonAction::RestartAfterUpdate => {
+                let outcome = daemon::restart_daemon_after_update(&std::env::current_exe()?);
+                if !matches!(
+                    outcome,
+                    daemon::DaemonUpdateRestartOutcome::DetachedRestarted
+                        | daemon::DaemonUpdateRestartOutcome::ServiceRestarted { .. }
+                ) {
+                    anyhow::bail!("CLI restart after update did not complete: {outcome:?}");
+                }
+            }
+            DaemonAction::RemoteControl { setting } => {
+                use openbitfun_core::service::remote_connect::device;
+                if let Some(setting) = setting {
+                    device::set_remote_control_allowed(matches!(
+                        setting,
+                        RemoteControlSetting::On
+                    ))?;
+                }
+                println!(
+                    "{}",
+                    if device::remote_control_allowed()? {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                );
             }
         },
 
@@ -1683,6 +1899,14 @@ async fn run_cli() -> Result<()> {
             acp_cli::run_external_client(client, prompt, workspace, timeout, permission).await?;
         }
 
+        Some(Commands::Web { foreground }) => {
+            run_web_mode(foreground).await?;
+        }
+
+        None if cli.web => {
+            run_web_mode(false).await?;
+        }
+
         None => {
             // Default: interactive TUI with startup page
             let workspace_str = ".".to_string();
@@ -1710,6 +1934,103 @@ async fn run_cli() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn print_web_urls(header: &str, info: &obp_host::WebLoopbackInfo) {
+    use std::io::Write;
+    println!("{header}");
+    if let Some(lan_owner_url) = &info.lan_owner_url {
+        println!("  Local: {}", info.owner_url);
+        println!("  LAN:   {}", lan_owner_url);
+    } else {
+        println!("  URL: {}", info.owner_url);
+    }
+    let _ = std::io::stdout().flush();
+}
+
+/// Print the background daemon's live Web UI URL and exit immediately when a
+/// daemon is running (unless `--foreground` is requested); otherwise start the
+/// local/LAN web UI listener in the foreground until interrupted.
+async fn run_web_mode(foreground: bool) -> Result<()> {
+    use openbitfun_core::service::remote_connect::DeviceIdentity;
+    use std::io::Write;
+
+    if !foreground {
+        match daemon::control::query_web_url().await? {
+            daemon::control::DaemonWebUrl::Running(info) => {
+                print_web_urls("OpenBitFun Web UI (background daemon):", &info);
+                return Ok(());
+            }
+            daemon::control::DaemonWebUrl::OutdatedDaemon => {
+                return Err(anyhow!(
+                    "A running openbitfun daemon was detected, but it does not support background Web UI yet. Restart the daemon (or re-run `pnpm run cli:install`) and run `openbitfun web` again, or pass `openbitfun web --foreground`."
+                ));
+            }
+            daemon::control::DaemonWebUrl::NotRunning => {}
+        }
+    }
+
+    let workspace_root = setup_workspace()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let runtime = initialize_core_services(
+        &workspace_root,
+        runtime::approval::CliApprovalPolicy::Ask,
+        BootstrapProfile::Interactive,
+    )
+    .await?;
+    obp_host::bind_runtime(&runtime);
+
+    if let Ok(account_info) = runtime.account_runtime().account_info().await {
+        tracing::info!(
+            "Restored account session for user {} in web foreground mode",
+            account_info.user_id
+        );
+        if daemon::is_daemon_running() {
+            tracing::info!(
+                "CLI daemon is running; skipping in-process device routing for web foreground mode (daemon owns it)"
+            );
+        } else if let Ok(device) = DeviceIdentity::from_current_machine() {
+            if let Err(error) = runtime
+                .account_runtime()
+                .restore_device_routing(&device.device_name)
+                .await
+            {
+                tracing::warn!("Failed to restore device routing in web mode: {error}");
+            }
+        }
+    }
+
+    let info = match obp_host::start_web_loopback().await {
+        Ok(info) => info,
+        Err(error) => {
+            runtime.account_routing().stop_device_routing().await;
+            shutdown_mcp_servers().await;
+            return Err(error);
+        }
+    };
+
+    tracing::info!(
+        "CLI web UI listening at {} (lan={})",
+        info.loopback_url,
+        info.lan_url.as_deref().unwrap_or("none")
+    );
+    print_web_urls("OpenBitFun Web UI is running (foreground):", &info);
+    println!();
+    if !foreground {
+        println!(
+            "Press Ctrl+C to stop. (Tip: run `openbitfun daemon install` to keep Web UI running in the background.)"
+        );
+    } else {
+        println!("Press Ctrl+C to stop.");
+    }
+    let _ = std::io::stdout().flush();
+
+    daemon::shutdown_signal().await;
+
+    runtime.account_routing().stop_device_routing().await;
+    shutdown_mcp_servers().await;
     Ok(())
 }
 
@@ -1782,10 +2103,34 @@ fn main() {
         }
         return;
     }
+    use openbitfun_core::service::search::{
+        serve_workspace_search_stdio, WORKSPACE_SEARCH_STDIO_COMMAND,
+    };
+    if std::env::args_os()
+        .skip(1)
+        .eq([WORKSPACE_SEARCH_STDIO_COMMAND])
+    {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())
+            .and_then(|runtime| {
+                runtime.block_on(serve_workspace_search_stdio(
+                    std::io::stdin().lock(),
+                    std::io::stdout().lock(),
+                ))
+            });
+        if let Err(error) = result {
+            eprintln!("Workspace search failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Install the workspace-owned ring CryptoProvider before any TLS-capable
-    // work (relay WS, reqwest rustls paths, Feishu wss) so every client uses
+    // work (OBP and Link TLS, reqwest rustls paths, Feishu wss) so every client uses
     // the same explicit process-level provider.
     openbitfun_core::service::remote_connect::ensure_rustls_crypto_provider();
+    ui_bundle::register_whiteboard_runtime_provider();
 
     let worker = std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
@@ -2144,6 +2489,95 @@ mod final_change_verification_cli_tests {
 }
 
 #[cfg(test)]
+mod exec_prompt_file_cli_tests {
+    use super::{exec_requests_json_output, Cli, Commands};
+    use clap::{CommandFactory, Parser, Subcommand};
+    use std::path::PathBuf;
+
+    #[test]
+    fn prompt_file_parses_long_and_short_forms_without_positional_message() {
+        let long = Cli::try_parse_from([
+            "openbitfun",
+            "exec",
+            "--prompt-file",
+            "/tmp/instruction.md",
+            "--auto",
+        ])
+        .expect("parse --prompt-file");
+        assert!(matches!(
+            long.command,
+            Some(Commands::Exec {
+                message: None,
+                prompt_file: Some(ref path),
+                auto: true,
+                ..
+            }) if path == &PathBuf::from("/tmp/instruction.md")
+        ));
+
+        let short =
+            Cli::try_parse_from(["openbitfun", "exec", "-f", "prompt.txt"]).expect("parse -f");
+        assert!(matches!(
+            short.command,
+            Some(Commands::Exec {
+                message: None,
+                prompt_file: Some(ref path),
+                ..
+            }) if path == &PathBuf::from("prompt.txt")
+        ));
+    }
+
+    #[test]
+    fn prompt_file_conflicts_with_positional_message() {
+        for argv in [
+            [
+                "openbitfun",
+                "exec",
+                "inline prompt",
+                "--prompt-file",
+                "p.md",
+            ],
+            [
+                "openbitfun",
+                "exec",
+                "--prompt-file",
+                "p.md",
+                "inline prompt",
+            ],
+            ["openbitfun", "exec", "-f", "p.md", "inline prompt"],
+        ] {
+            let err = Cli::try_parse_from(argv)
+                .err()
+                .expect("positional message and --prompt-file must conflict");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+
+        let json_conflict_args = [
+            "openbitfun",
+            "exec",
+            "inline",
+            "--prompt-file",
+            "p.md",
+            "--output-format",
+            "json",
+        ]
+        .map(std::ffi::OsString::from);
+        assert!(exec_requests_json_output(&json_conflict_args));
+    }
+
+    #[test]
+    fn exec_help_documents_prompt_file_option() {
+        let exec_help = Commands::augment_subcommands(Cli::command())
+            .find_subcommand("exec")
+            .expect("exec subcommand")
+            .clone()
+            .render_long_help()
+            .to_string();
+        assert!(exec_help.contains("--prompt-file"), "{exec_help}");
+        assert!(exec_help.contains("-f"), "{exec_help}");
+    }
+}
+
+#[cfg(test)]
 mod hook_import_command_tests {
     use super::{Cli, Commands};
     use crate::hook_import::{HookAction, HookImportOutputFormat};
@@ -2275,6 +2709,55 @@ mod shared_tui_command_tests {
             .to_string();
         assert!(!exec_help.contains("--shared"));
     }
+
+    #[test]
+    fn web_flag_parses_standalone_and_rejects_subcommands_or_shared() {
+        let web = Cli::try_parse_from(["openbitfun", "--web"]).expect("parse --web");
+        assert!(web.web);
+        assert!(web.command.is_none());
+        super::validate_web_flag(web.web, web.shared, &web.command)
+            .expect("valid standalone --web");
+
+        let web_cmd = Cli::try_parse_from(["openbitfun", "web"]).expect("parse web subcommand");
+        assert!(matches!(
+            web_cmd.command,
+            Some(Commands::Web { foreground: false })
+        ));
+        let web_fg = Cli::try_parse_from(["openbitfun", "web", "--foreground"])
+            .expect("parse web --foreground");
+        assert!(matches!(
+            web_fg.command,
+            Some(Commands::Web { foreground: true })
+        ));
+
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--web"));
+        assert!(help.contains("web"));
+
+        // Incompatible TUI session flags conflict directly in clap.
+        assert!(Cli::try_parse_from(["openbitfun", "--web", "--continue"]).is_err());
+        assert!(Cli::try_parse_from(["openbitfun", "--web", "--session", "last"]).is_err());
+        assert!(Cli::try_parse_from(["openbitfun", "--web", "--model", "gpt-5"]).is_err());
+
+        // Combining --web with --shared or a subcommand is rejected cleanly.
+        let with_shared =
+            Cli::try_parse_from(["openbitfun", "--web", "--shared"]).expect("parse --web --shared");
+        assert!(super::validate_web_flag(
+            with_shared.web,
+            with_shared.shared,
+            &with_shared.command
+        )
+        .is_err());
+
+        let with_subcommand =
+            Cli::try_parse_from(["openbitfun", "--web", "chat"]).expect("parse --web chat");
+        assert!(super::validate_web_flag(
+            with_subcommand.web,
+            with_subcommand.shared,
+            &with_subcommand.command,
+        )
+        .is_err());
+    }
 }
 
 #[cfg(test)]
@@ -2357,6 +2840,82 @@ mod dispatch_command_tests {
             "prompt",
         ])
         .is_err());
+
+        for argv in [
+            vec![
+                "openbitfun",
+                "dispatch",
+                "outbound",
+                "probe",
+                "--target",
+                "device:win-id",
+            ],
+            vec![
+                "openbitfun",
+                "dispatch",
+                "outbound",
+                "wait",
+                "job-1",
+                "job-2",
+                "--until",
+                "all-terminal",
+                "--timeout",
+                "90",
+            ],
+            vec![
+                "openbitfun",
+                "dispatch",
+                "outbound",
+                "fetch-file",
+                "job-1",
+                "--remote-path",
+                "target/release/app.exe",
+                "--local-path",
+                "/tmp/app.exe",
+                "--overwrite",
+            ],
+            vec!["openbitfun", "dispatch", "outbound", "sync-result", "job-1"],
+            vec![
+                "openbitfun",
+                "dispatch",
+                "outbound",
+                "result-summary",
+                "job-1",
+            ],
+            vec![
+                "openbitfun",
+                "dispatch",
+                "outbound",
+                "continue",
+                "job-1",
+                "fix windows link error",
+            ],
+            vec![
+                "openbitfun",
+                "dispatch",
+                "outbound",
+                "publish-branch",
+                "job-1",
+            ],
+            vec![
+                "openbitfun",
+                "dispatch",
+                "outbound",
+                "submit",
+                "--target",
+                "device:linux-id",
+                "--approval-policy",
+                "auto",
+                "--source-workspace",
+                "ws-linux",
+                "build release",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&argv).is_ok(),
+                "expected outbound CLI args to parse: {argv:?}"
+            );
+        }
     }
 }
 
@@ -2374,7 +2933,10 @@ mod harness_profile_compatibility_tests {
             let cli =
                 Cli::try_parse_from(["openbitfun", "--harness-profile", id.as_str()]).unwrap();
             assert_eq!(
-                agent_type_with_harness_profile("Cowork".into(), cli.harness_profile.as_deref()),
+                agent_type_with_harness_profile(
+                    "DeepResearch".into(),
+                    cli.harness_profile.as_deref()
+                ),
                 id.as_str()
             );
         }
@@ -2387,8 +2949,8 @@ mod harness_profile_compatibility_tests {
             "Minimal"
         );
         assert_eq!(
-            agent_type_with_harness_profile("Cowork".to_string(), Some("balanced")),
-            "Cowork"
+            agent_type_with_harness_profile("DeepResearch".to_string(), Some("balanced")),
+            "DeepResearch"
         );
     }
 
@@ -2414,63 +2976,6 @@ mod harness_profile_compatibility_tests {
             resolved_command_harness_profile(&cli.harness_profile, harness_profile).as_deref(),
             Some("minimal")
         );
-    }
-}
-
-#[cfg(test)]
-mod daemon_command_tests {
-    use super::{Cli, Commands, DaemonAction};
-    use clap::{CommandFactory, Parser};
-
-    #[test]
-    fn dispatch_daemon_bootstrap_commands_parse_and_stay_hidden() {
-        let identity = Cli::try_parse_from(["openbitfun", "daemon", "__dispatch_identity"])
-            .expect("parse target identity command");
-        assert!(matches!(
-            identity.command,
-            Some(Commands::Daemon {
-                action: DaemonAction::DispatchIdentity
-            })
-        ));
-
-        let provision = Cli::try_parse_from([
-            "openbitfun",
-            "daemon",
-            "__dispatch_provision",
-            "/tmp/request.json",
-        ])
-        .expect("parse target provisioning command");
-        assert!(matches!(
-            provision.command,
-            Some(Commands::Daemon {
-                action: DaemonAction::DispatchProvision { ref request_path }
-            }) if request_path == std::path::Path::new("/tmp/request.json")
-        ));
-
-        let rollback = Cli::try_parse_from([
-            "openbitfun",
-            "daemon",
-            "__dispatch_deprovision",
-            "device-1",
-            "user-1",
-        ])
-        .expect("parse target rollback command");
-        assert!(matches!(
-            rollback.command,
-            Some(Commands::Daemon {
-                action: DaemonAction::DispatchDeprovision {
-                    ref device_id,
-                    ref user_id,
-                }
-            }) if device_id == "device-1" && user_id == "user-1"
-        ));
-
-        let daemon_help = Cli::command()
-            .find_subcommand_mut("daemon")
-            .expect("daemon command")
-            .render_long_help()
-            .to_string();
-        assert!(!daemon_help.contains("__dispatch_"));
     }
 }
 

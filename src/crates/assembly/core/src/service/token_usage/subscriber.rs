@@ -2,7 +2,7 @@
 
 use crate::agentic::events::{AgenticEvent, EventSubscriber};
 use crate::service::token_usage::TokenUsageService;
-use log::{debug, warn};
+use log::warn;
 use openbitfun_agent_runtime::event_bus::EventSubscriberResult;
 use std::sync::Arc;
 
@@ -31,7 +31,6 @@ impl EventSubscriber for TokenUsageSubscriber {
             effective_model_name,
             input_tokens,
             output_tokens,
-            total_tokens,
             is_subagent,
             cached_tokens,
             token_details,
@@ -39,19 +38,6 @@ impl EventSubscriber for TokenUsageSubscriber {
         } = event
         {
             let output = output_tokens.unwrap_or(0);
-
-            debug!(
-                "Recording token usage: model_config_id={}, effective_model_name={}, session={}, turn={}, input={}, output={}, total={}, cached_available={}, is_subagent={}",
-                model_config_id,
-                effective_model_name,
-                session_id,
-                turn_id,
-                input_tokens,
-                output,
-                total_tokens,
-                cached_tokens.is_some(),
-                is_subagent
-            );
 
             if let Err(e) = self
                 .token_usage_service

@@ -304,13 +304,6 @@
   @keyframes openbitfun-dialog-surface-enter { from { opacity: 0; transform: translateY(var(--openbitfun-motion-distance-sm)) scale(0.98); } to { opacity: 1; transform: none; } }
   @keyframes openbitfun-dialog-surface-exit { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateY(var(--openbitfun-motion-distance-sm)) scale(0.98); } }
 
-  @media (prefers-reduced-motion: reduce) {
-    .overlay,
-    .surface {
-      animation-duration: 1ms;
-    }
-  }
-
   @media (forced-colors: active), (prefers-reduced-transparency: reduce) {
     .footer[data-appearance="floating"]::before {
       inset-block-start: 0;

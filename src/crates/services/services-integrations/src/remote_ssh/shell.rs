@@ -47,18 +47,6 @@ pub(crate) fn escape_terminal_cwd(value: &str) -> String {
     }
 }
 
-#[cfg(feature = "workspace-search")]
-pub(crate) fn escape_command_arg(value: &str) -> String {
-    if value
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '='))
-    {
-        value.to_string()
-    } else {
-        quote_arg(value)
-    }
-}
-
 pub(crate) fn cd_and(workspace_root: &str, command: &str) -> String {
     format!("cd {} && {}", quote_arg(workspace_root), command)
 }
@@ -81,19 +69,6 @@ mod tests {
         assert_eq!(escape_terminal_cwd("/home/user/repo"), "/home/user/repo");
         assert_eq!(
             escape_terminal_cwd("/home/user/my repo"),
-            "'/home/user/my repo'"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "workspace-search")]
-    fn escape_command_arg_preserves_workspace_search_bare_policy() {
-        assert_eq!(
-            escape_command_arg("/home/user/repo:key=value"),
-            "/home/user/repo:key=value"
-        );
-        assert_eq!(
-            escape_command_arg("/home/user/my repo"),
             "'/home/user/my repo'"
         );
     }

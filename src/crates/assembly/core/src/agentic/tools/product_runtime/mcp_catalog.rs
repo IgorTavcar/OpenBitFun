@@ -74,9 +74,6 @@ pub async fn build_chat_mcp_catalog(
         ),
         None => None,
     };
-    if workspace.as_ref().is_some_and(WorkspaceBinding::is_remote) {
-        return Err("MCP chat discovery is unsupported for remote workspaces".into());
-    }
     let mode_id = request.mode_id.trim();
     let registry = get_agent_registry();
     let workspace_id = workspace
@@ -283,7 +280,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_requests_are_rejected_before_reading_local_registries() {
+    async fn remote_requests_filter_tools_by_context_availability() {
         let record = crate::service::workspace::legacy_compat::register_remote_fixture(
             "/srv/mcp-project",
             "mcp-ssh",
@@ -294,10 +291,10 @@ mod tests {
             "modeId": "Standard", "workspaceId": record.id,
         }))
         .unwrap();
-        assert!(build_chat_mcp_catalog(request)
+        let catalog = build_chat_mcp_catalog(request)
             .await
-            .unwrap_err()
-            .contains("unsupported for remote workspaces"));
+            .expect("remote workspaces should project context-available MCP tools");
+        assert!(!catalog.mode_restricted);
     }
 
     #[test]

@@ -37,7 +37,6 @@
   .textarea::placeholder, .hint, .count { color: var(--openbitfun-color-content-muted); }
   .support { display: flex; justify-content: space-between; gap: var(--openbitfun-space-3); font-family: var(--openbitfun-type-support-font-family); font-size: var(--openbitfun-type-support-font-size); font-weight: var(--openbitfun-type-support-font-weight); line-height: var(--openbitfun-type-support-line-height); letter-spacing: var(--openbitfun-type-support-letter-spacing); }
   .count { margin-inline-start: auto; white-space: nowrap; }
-  @media (prefers-reduced-motion: reduce) { .textarea { transition: none; } }
   @media (forced-colors: active) { .textarea { border-color: ButtonText; } .root .textarea:focus { border-color: Highlight; } }
 
   /* Filled fields keep standard borders over the grouped-field background. */

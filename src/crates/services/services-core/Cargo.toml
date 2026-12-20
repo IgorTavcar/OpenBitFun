@@ -1,6 +1,7 @@
 [package]
 name = "openbitfun-services-core"
 version.workspace = true
+license-file.workspace = true
 authors.workspace = true
 edition.workspace = true
 description = "OpenBitFun core service owner crate"
@@ -11,16 +12,19 @@ name = "openbitfun_services_core"
 crate-type = ["rlib"]
 
 [dependencies]
+obf-agent-runtime = { workspace = true, optional = true }
+obf-agent-core = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+cap-std = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 zip = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v4"], optional = true }
 anyhow = { workspace = true, optional = true }
 aes-gcm = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
-openbitfun-core-types = { path = "../../contracts/core-types", optional = true }
-openbitfun-events = { path = "../../contracts/events", optional = true }
-openbitfun-runtime-ports = { path = "../../contracts/runtime-ports", optional = true }
-openbitfun-product-domains = { path = "../../contracts/product-domains", optional = true }
+openbitfun-core-types = { version = "2.0.0", path = "../../contracts/core-types", optional = true }
+openbitfun-events = { version = "2.0.0", path = "../../contracts/events", optional = true }
+openbitfun-runtime-ports = { version = "2.0.0", path = "../../contracts/runtime-ports", optional = true }
 tokio = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -30,6 +34,7 @@ chrono = { workspace = true, optional = true }
 chrono-tz = { workspace = true, optional = true }
 git2 = { workspace = true, optional = true }
 dunce = { workspace = true, optional = true }
+encoding_rs = { workspace = true, optional = true }
 thiserror = { workspace = true }
 log = { workspace = true }
 fs2 = { workspace = true, optional = true }
@@ -43,6 +48,7 @@ similar = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 rustls = { workspace = true, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 win32job = { workspace = true, optional = true }
@@ -52,6 +58,7 @@ windows = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 
 [features]
+workspace-reader = ["dep:cap-std", "dep:libc", "tokio/fs", "tokio/rt"]
 asar = []
 installed-apps = ["dep:windows", "windows/Win32_Foundation", "windows/Win32_System_Registry"]
 default = []
@@ -64,6 +71,7 @@ routing-state = ["json-io", "dep:sha2"]
 resource-capacity = ["json-io", "dep:sha2", "dep:uuid"]
 session-event-format = ["dep:openbitfun-events"]
 tls-provider = ["dep:rustls"]
+tls-webpki-roots = ["dep:webpki-roots"]
 system-proxy = ["dep:windows", "windows/Win32_Foundation", "windows/Win32_System_Registry"]
 credential-vault = [
     "dep:aes-gcm",
@@ -91,6 +99,7 @@ filesystem = [
     "tokio/fs",
     "tokio/rt",
 ]
+file-text-encoding = ["dep:encoding_rs", "dep:sha2"]
 json-io = [
     "dep:fs2",
     "dep:tokio",
@@ -103,6 +112,7 @@ json-io = [
     "windows/Win32_Storage_FileSystem",
 ]
 local-storage = [
+    "dep:obf-agent-runtime",
     "dep:openbitfun-core-types",
     "dep:openbitfun-events",
     "dep:chrono",
@@ -122,7 +132,8 @@ local-storage = [
 ]
 memory-store = ["dep:rusqlite"]
 product-identity = ["dep:openbitfun-core-types"]
-token-usage-statistics = ["local-storage", "dep:chrono-tz"]
+token-usage-statistics = ["obf-agent-runtime/token-usage-statistics", "local-storage", "dep:chrono-tz"]
+offline-renderer = ["process-runtime", "dep:anyhow", "dep:tempfile", "dep:uuid"]
 process-runtime = [
     "dep:libc",
     "dep:tokio",
@@ -160,6 +171,7 @@ workspace-transfer = [
     "tokio/sync",
 ]
 workspace-runtime = [
+    "windows/Win32_Storage_FileSystem",
     "dep:anyhow",
     "dep:async-trait",
     "dep:openbitfun-runtime-ports",
@@ -172,9 +184,10 @@ workspace-runtime = [
     "tokio/io-util",
     "tokio/sync",
 ]
-workspace-identity = ["dep:dunce", "dep:sha2"]
+workspace-identity = ["dep:obf-agent-core", "dep:dunce", "dep:sha2"]
 runtime-ownership = ["dep:dunce", "dep:fs2", "dep:sha2"]
 permission = [
+    "dep:obf-agent-runtime",
     "dep:async-trait",
     "dep:openbitfun-runtime-ports",
     "dep:rusqlite",
@@ -183,13 +196,15 @@ permission = [
     "tokio/rt",
 ]
 session-search = [
-    "dep:openbitfun-product-domains",
+    "dep:openbitfun-core-types",
     "dep:rusqlite",
     "dep:tokio",
     "tokio/rt",
 ]
 dispatch-workspace = ["dep:anyhow", "dep:sha2"]
-session-git = ["local-storage", "dep:git2"]
+# The detached-dispatch target request/response DTOs (`dispatch_contract::wire`).
+dispatch-wire = ["dep:openbitfun-core-types"]
+session-git = ["obf-agent-runtime/session-git", "local-storage", "dep:git2"]
 workspace-text-runtime = ["dep:tokio", "tokio/rt"]
 
 [dev-dependencies]

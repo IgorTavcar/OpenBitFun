@@ -336,19 +336,6 @@
     }
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .button,
-    .button::before {
-      transition: none;
-    }
-
-    .button[data-loading="true"] .progress {
-      animation: none;
-      border-inline-end-color: currentColor;
-      opacity: 0.72;
-    }
-  }
-
   @media (forced-colors: active) {
     .button {
       border-color: ButtonText;

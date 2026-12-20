@@ -30,6 +30,7 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true, optional = true }
 cron = { workspace = true, optional = true }
+htmd = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 image = { workspace = true, features = ["bmp", "gif", "jpeg", "png", "webp"], optional = true }
@@ -64,6 +65,7 @@ openbitfun-agent-stream = { path = "../../execution/agent-stream", optional = tr
 openbitfun-agent-content = { path = "../agent-content", optional = true }
 
 # Agent runtime owner contracts
+openbitfun-agent = { path = "../agent", optional = true }
 openbitfun-agent-runtime = { path = "../../execution/agent-runtime", optional = true }
 openbitfun-agent-workflows = { path = "../../execution/agent-workflows", optional = true }
 
@@ -79,6 +81,7 @@ openbitfun-agent-tools = { path = "../../execution/tool-contracts", optional = t
 # Tool pack provider plan
 openbitfun-tool-packs = { path = "../../execution/tool-provider-groups", optional = true }
 openbitfun-office-documents = { path = "../../execution/office-documents", optional = true }
+openbitfun-native-ui = { path = "../../execution/native-ui", optional = true }
 
 # Core service owner crate
 openbitfun-services-core = { path = "../../services/services-core", features = ["json-io", "product-identity", "workspace-identity"] }
@@ -156,7 +159,6 @@ product-full = [
     "document-read",
     "diagnostics",
     "diff",
-    "subscription-auth",
     "i18n-runtime",
     "model-catalog",
     "mcp-runtime",
@@ -179,6 +181,7 @@ product-full = [
     "tools-creation",
     "tools-agent-control",
     "function-agents",
+    "skill-market",
     "external-sources",
     "plugin-runtime",
     "opencode-plugin-host",
@@ -209,13 +212,18 @@ test-support = []
 # owns the existing agent/session/tool lifecycle, not app presentation or
 # external ecosystem discovery.
 agent-runtime = [
+    "dep:htmd",
+    "openbitfun-agent/permissions",
+    "openbitfun-agent/recovery-records",
     "dep:openbitfun-product-domains",
     "openbitfun-services-core/coordination-store",
     "openbitfun-services-core/session-event-format",
     "ai-adapter-runtime",
     "openbitfun-ai-adapters/local-tokenizer",
+    "openbitfun-ai-adapters/vision-input",
     "dep:openbitfun-agent-runtime",
     "openbitfun-agent-runtime/agent-runtime",
+    "openbitfun-agent-runtime/structured-output",
     "dep:openbitfun-agent-content",
     "dep:openbitfun-agent-stream",
     "dep:openbitfun-agent-tools",
@@ -311,6 +319,7 @@ mcp-runtime = [
     "tokio/rt-multi-thread",
 ]
 remote-connect = [
+    "openbitfun-services-core/workspace-reader",
     "openbitfun-services-core/workspace-transfer",
     "agent-runtime",
     "git",
@@ -355,7 +364,6 @@ scheduled-jobs = [
 # Additive dependency modifiers. Weak dependency feature references preserve
 # the owning runtime boundary instead of activating that runtime by themselves.
 document-read = ["tool-runtime?/document-read"]
-subscription-auth = ["openbitfun-ai-adapters?/subscription-auth"]
 
 # Tool groups mirror the provider-neutral groups in openbitfun-tool-packs. They
 # compose concrete service owners but never form a product-shaped umbrella.
@@ -409,8 +417,10 @@ tools-creation = [
     "openbitfun-tool-packs/creation",
 ]
 tools-agent-control = [
+    "openbitfun-services-core/offline-renderer",
     "openbitfun-tool-packs/agent-control",
     "scheduled-jobs",
+    "dep:openbitfun-native-ui",
 ]
 plugin-runtime = [
     "external-sources",
@@ -438,6 +448,10 @@ plugin-source = [
     "dep:openbitfun-product-domains",
     "openbitfun-product-domains/plugin-source",
     "openbitfun-services-integrations/plugin-source",
+]
+skill-market = [
+    "dep:reqwest",
+    "openbitfun-services-integrations/skillhub",
 ]
 function-agents = [
     "dep:openbitfun-product-domains",
@@ -478,11 +492,9 @@ remote-workspace = [
     "openbitfun-services-integrations/remote-ssh",
 ]
 tool-packs = ["dep:openbitfun-tool-packs"]
-# Deprecated compatibility feature. Tauri integration is desktop-owned now;
-# keep the public feature name as a no-op for downstream manifests.
-tauri-support = []
 ssh-remote = [
     "remote-workspace",
+    "dep:base64",
     "openbitfun-services-integrations/remote-ssh-concrete",
 ]
 
@@ -492,6 +504,10 @@ tokio-tungstenite = { workspace = true, default-features = true }
 openbitfun-runtime-services = { path = "../../execution/runtime-services", features = ["test-support"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[[example]]
+name = "embedded_session"
+required-features = ["agent-runtime"]
 
 [[test]]
 name = "git_contracts"

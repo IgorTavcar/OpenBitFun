@@ -13,8 +13,48 @@ use super::config::{AcpClientConfig, AcpRequirementProbeItem};
 use super::remote_shell::{remote_user_shell_command, render_remote_env_assignments, shell_escape};
 
 const REQUIREMENT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const PROXY_DETECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const ADAPTER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const CLI_INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
+
+const PROXY_ENV_KEYS: [&str; 6] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+const NO_PROXY_ENV_KEYS: [&str; 2] = ["NO_PROXY", "no_proxy"];
+const LOOPBACK_NO_PROXY_ENTRIES: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ResolvedProxyEnv {
+    pub(crate) http_proxy: Option<String>,
+    pub(crate) https_proxy: Option<String>,
+    pub(crate) all_proxy: Option<String>,
+    pub(crate) no_proxy: Option<String>,
+}
+
+impl ResolvedProxyEnv {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.http_proxy.is_none() && self.https_proxy.is_none() && self.all_proxy.is_none()
+    }
+
+    pub(crate) fn redacted_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(url) = self.http_proxy.as_deref() {
+            parts.push(format!("http={}", redact_proxy_url(url)));
+        }
+        if let Some(url) = self.https_proxy.as_deref() {
+            parts.push(format!("https={}", redact_proxy_url(url)));
+        }
+        if let Some(url) = self.all_proxy.as_deref() {
+            parts.push(format!("all={}", redact_proxy_url(url)));
+        }
+        parts.join(", ")
+    }
+}
 
 pub(crate) struct AcpRequirementSpec<'a> {
     pub(crate) tool_command: &'a str,
@@ -404,6 +444,462 @@ pub(crate) fn apply_command_environment(
     }
 }
 
+pub(crate) fn has_explicit_proxy_env(extra_env: Option<&HashMap<String, String>>) -> bool {
+    has_explicit_proxy_env_with(extra_env, |key| env::var(key).ok())
+}
+
+fn has_explicit_proxy_env_with<F>(
+    extra_env: Option<&HashMap<String, String>>,
+    mut lookup_env: F,
+) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(extra_env) = extra_env {
+        if extra_env
+            .keys()
+            .any(|key| PROXY_ENV_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k)))
+        {
+            return true;
+        }
+    }
+    PROXY_ENV_KEYS.iter().any(|key| {
+        lookup_env(key)
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+    })
+}
+
+fn has_explicit_no_proxy_env_with<F>(
+    extra_env: Option<&HashMap<String, String>>,
+    mut lookup_env: F,
+) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(extra_env) = extra_env {
+        if extra_env.keys().any(|key| {
+            NO_PROXY_ENV_KEYS
+                .iter()
+                .any(|k| key.eq_ignore_ascii_case(k))
+        }) {
+            return true;
+        }
+    }
+    NO_PROXY_ENV_KEYS.iter().any(|key| {
+        lookup_env(key)
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+    })
+}
+
+pub(crate) fn apply_fallback_proxy_environment(
+    command: &mut Command,
+    extra_env: Option<&HashMap<String, String>>,
+    proxy: &ResolvedProxyEnv,
+) -> bool {
+    let pairs = fallback_proxy_env_pairs_with(extra_env, proxy, |key| env::var(key).ok());
+    if pairs.is_empty() {
+        return false;
+    }
+    for (key, value) in pairs {
+        command.env(key, value);
+    }
+    true
+}
+
+fn fallback_proxy_env_pairs_with<F>(
+    extra_env: Option<&HashMap<String, String>>,
+    proxy: &ResolvedProxyEnv,
+    mut lookup_env: F,
+) -> Vec<(&'static str, String)>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if proxy.is_empty() || has_explicit_proxy_env_with(extra_env, &mut lookup_env) {
+        return Vec::new();
+    }
+    let mut pairs = Vec::new();
+    if let Some(http_proxy) = proxy.http_proxy.as_ref() {
+        pairs.push(("HTTP_PROXY", http_proxy.clone()));
+        pairs.push(("http_proxy", http_proxy.clone()));
+    }
+    if let Some(https_proxy) = proxy.https_proxy.as_ref() {
+        pairs.push(("HTTPS_PROXY", https_proxy.clone()));
+        pairs.push(("https_proxy", https_proxy.clone()));
+    }
+    if let Some(all_proxy) = proxy.all_proxy.as_ref() {
+        pairs.push(("ALL_PROXY", all_proxy.clone()));
+        pairs.push(("all_proxy", all_proxy.clone()));
+    }
+    if !pairs.is_empty() && !has_explicit_no_proxy_env_with(extra_env, &mut lookup_env) {
+        let no_proxy = proxy
+            .no_proxy
+            .clone()
+            .unwrap_or_else(|| LOOPBACK_NO_PROXY_ENTRIES.join(","));
+        if !no_proxy.trim().is_empty() {
+            pairs.push(("NO_PROXY", no_proxy.clone()));
+            pairs.push(("no_proxy", no_proxy));
+        }
+    }
+    pairs
+}
+
+pub(crate) fn proxy_env_from_config(
+    proxy: &openbitfun_core::service::config::types::ProxyConfig,
+) -> Option<ResolvedProxyEnv> {
+    if !proxy.enabled {
+        return None;
+    }
+    let raw_url = proxy.url.trim();
+    if raw_url.is_empty() {
+        return None;
+    }
+    let url = format_proxy_url_with_auth(
+        raw_url,
+        proxy.username.as_deref(),
+        proxy.password.as_deref(),
+    );
+    let lower = url.to_ascii_lowercase();
+    let no_proxy = Some(LOOPBACK_NO_PROXY_ENTRIES.join(","));
+    if lower.starts_with("socks") {
+        Some(ResolvedProxyEnv {
+            http_proxy: None,
+            https_proxy: None,
+            all_proxy: Some(url),
+            no_proxy,
+        })
+    } else {
+        Some(ResolvedProxyEnv {
+            http_proxy: Some(url.clone()),
+            https_proxy: Some(url),
+            all_proxy: None,
+            no_proxy,
+        })
+    }
+}
+
+pub(crate) async fn detect_os_proxy_env() -> Option<ResolvedProxyEnv> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut command =
+            openbitfun_core::util::process_manager::create_tokio_command("/usr/sbin/scutil");
+        command.arg("--proxy");
+        let output = tokio::time::timeout(PROXY_DETECT_TIMEOUT, command.output())
+            .await
+            .ok()?
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        return parse_macos_scutil_proxy(&String::from_utf8_lossy(&output.stdout));
+    }
+
+    #[cfg(windows)]
+    {
+        let mut command = openbitfun_core::util::process_manager::create_tokio_command("reg");
+        command.args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ]);
+        let output = tokio::time::timeout(PROXY_DETECT_TIMEOUT, command.output())
+            .await
+            .ok()?
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        return parse_windows_reg_proxy(&String::from_utf8_lossy(&output.stdout));
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        None
+    }
+}
+
+fn format_proxy_url_with_auth(
+    raw_url: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> String {
+    let normalized = if raw_url.contains("://") {
+        raw_url.to_string()
+    } else {
+        format!("http://{raw_url}")
+    };
+    let Some(username) = username.map(str::trim).filter(|value| !value.is_empty()) else {
+        return normalized;
+    };
+    let Some((scheme, rest)) = normalized.split_once("://") else {
+        return normalized;
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    if rest[..authority_end].contains('@') {
+        return normalized;
+    }
+    let encoded_user = percent_encode_userinfo(username);
+    let credentials = match password.filter(|value| !value.is_empty()) {
+        Some(password) => format!("{encoded_user}:{}", percent_encode_userinfo(password)),
+        None => encoded_user,
+    };
+    format!("{scheme}://{credentials}@{rest}")
+}
+
+fn percent_encode_userinfo(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if is_unreserved {
+            encoded.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn redact_proxy_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some((_, host)) = authority.rsplit_once('@') else {
+        return url.to_string();
+    };
+    format!("{scheme}://***@{host}{}", &rest[authority_end..])
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_host_port_proxy(scheme: &str, host: &str, port: &str) -> Option<String> {
+    let host = host.trim();
+    let port = port.trim();
+    if host.is_empty() || port.is_empty() {
+        return None;
+    }
+    if host.contains("://") {
+        return Some(format!("{host}:{port}"));
+    }
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    Some(format!("{scheme}://{formatted_host}:{port}"))
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn merge_no_proxy_entries<I>(entries: I) -> String
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut merged: Vec<String> = LOOPBACK_NO_PROXY_ENTRIES
+        .iter()
+        .map(|entry| (*entry).to_string())
+        .collect();
+    for entry in entries {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("<local>") {
+            continue;
+        }
+        if !merged
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            merged.push(trimmed.to_string());
+        }
+    }
+    merged.join(",")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_scutil_proxy(output: &str) -> Option<ResolvedProxyEnv> {
+    let mut values: HashMap<String, String> = HashMap::new();
+    let mut exceptions: Vec<String> = Vec::new();
+    let mut in_exceptions = false;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if in_exceptions {
+            if line == "}" {
+                in_exceptions = false;
+                continue;
+            }
+            if let Some((_, value)) = line.split_once(':') {
+                let entry = value.trim();
+                if !entry.is_empty() {
+                    exceptions.push(entry.to_string());
+                }
+            }
+            continue;
+        }
+        if line.starts_with("ExceptionsList") && line.contains("<array>") {
+            in_exceptions = true;
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            let key = key.trim();
+            let value = value.trim();
+            if !key.is_empty() && !value.is_empty() && !value.starts_with('<') {
+                values.insert(key.to_string(), value.to_string());
+            }
+        }
+    }
+
+    let mut http_proxy = if values.get("HTTPEnable").map(String::as_str) == Some("1") {
+        values
+            .get("HTTPProxy")
+            .zip(values.get("HTTPPort"))
+            .and_then(|(host, port)| format_host_port_proxy("http", host, port))
+    } else {
+        None
+    };
+    let mut https_proxy = if values.get("HTTPSEnable").map(String::as_str) == Some("1") {
+        values
+            .get("HTTPSProxy")
+            .zip(values.get("HTTPSPort"))
+            .and_then(|(host, port)| format_host_port_proxy("http", host, port))
+    } else {
+        None
+    };
+    if http_proxy.is_none() {
+        http_proxy = https_proxy.clone();
+    }
+    if https_proxy.is_none() {
+        https_proxy = http_proxy.clone();
+    }
+    let all_proxy = if values.get("SOCKSEnable").map(String::as_str) == Some("1") {
+        values
+            .get("SOCKSProxy")
+            .zip(values.get("SOCKSPort"))
+            .and_then(|(host, port)| format_host_port_proxy("socks5", host, port))
+    } else {
+        None
+    };
+
+    let resolved = ResolvedProxyEnv {
+        http_proxy,
+        https_proxy,
+        all_proxy,
+        no_proxy: Some(merge_no_proxy_entries(exceptions)),
+    };
+    (!resolved.is_empty()).then_some(resolved)
+}
+
+#[cfg(any(windows, test))]
+fn split_first_token(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let idx = trimmed.find(char::is_whitespace)?;
+    Some((&trimmed[..idx], trimmed[idx..].trim_start()))
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_reg_proxy(output: &str) -> Option<ResolvedProxyEnv> {
+    let mut proxy_enable = false;
+    let mut proxy_server: Option<String> = None;
+    let mut proxy_override: Option<String> = None;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let Some((name, rest)) = split_first_token(line) else {
+            continue;
+        };
+        let Some((_reg_type, value)) = split_first_token(rest) else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("ProxyEnable") {
+            let parsed = value
+                .strip_prefix("0x")
+                .or_else(|| value.strip_prefix("0X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| value.parse::<u32>().ok())
+                .unwrap_or(0);
+            proxy_enable = parsed != 0;
+        } else if name.eq_ignore_ascii_case("ProxyServer") && !value.is_empty() {
+            proxy_server = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("ProxyOverride") && !value.is_empty() {
+            proxy_override = Some(value.to_string());
+        }
+    }
+
+    if !proxy_enable {
+        return None;
+    }
+    let server = proxy_server?;
+    let mut http_proxy = None;
+    let mut https_proxy = None;
+    let mut all_proxy = None;
+    if server.contains('=') {
+        for entry in server.split(';') {
+            let Some((scheme, target)) = entry.split_once('=') else {
+                continue;
+            };
+            let target = target.trim();
+            if target.is_empty() {
+                continue;
+            }
+            let with_http = if target.contains("://") {
+                target.to_string()
+            } else {
+                format!("http://{target}")
+            };
+            match scheme.trim().to_ascii_lowercase().as_str() {
+                "http" => http_proxy = Some(with_http),
+                "https" => https_proxy = Some(with_http),
+                "socks" => {
+                    all_proxy = Some(if target.contains("://") {
+                        target.to_string()
+                    } else {
+                        format!("socks5://{target}")
+                    });
+                }
+                _ => {}
+            }
+        }
+        if http_proxy.is_none() {
+            http_proxy = https_proxy.clone();
+        }
+        if https_proxy.is_none() {
+            https_proxy = http_proxy.clone();
+        }
+    } else if server.to_ascii_lowercase().starts_with("socks") {
+        all_proxy = Some(server);
+    } else {
+        let normalized = if server.contains("://") {
+            server
+        } else {
+            format!("http://{server}")
+        };
+        http_proxy = Some(normalized.clone());
+        https_proxy = Some(normalized);
+    }
+
+    let overrides = proxy_override
+        .unwrap_or_default()
+        .split(';')
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let resolved = ResolvedProxyEnv {
+        http_proxy,
+        https_proxy,
+        all_proxy,
+        no_proxy: Some(merge_no_proxy_entries(overrides)),
+    };
+    (!resolved.is_empty()).then_some(resolved)
+}
+
 async fn run_command_with_timeout<I, S>(
     program: &OsStr,
     args: I,
@@ -764,6 +1260,106 @@ mod tests {
             render_remote_env_prefix(Some(&env)),
             "ACP_HOME='/tmp/acp home' PATH=/remote/bin:/usr/bin "
         );
+    }
+
+    #[test]
+    fn parse_macos_scutil_proxy_extracts_http_https_socks_and_no_proxy() {
+        let sample = r#"<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : 192.168.0.0/16
+    2 : <local>
+    3 : *.local
+  }
+  HTTPEnable : 1
+  HTTPPort : 10081
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 10081
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 10082
+  SOCKSProxy : 127.0.0.1
+}"#;
+
+        let parsed = parse_macos_scutil_proxy(sample).expect("proxy should be parsed");
+        assert_eq!(parsed.http_proxy.as_deref(), Some("http://127.0.0.1:10081"));
+        assert_eq!(
+            parsed.https_proxy.as_deref(),
+            Some("http://127.0.0.1:10081")
+        );
+        assert_eq!(
+            parsed.all_proxy.as_deref(),
+            Some("socks5://127.0.0.1:10082")
+        );
+        assert_eq!(
+            parsed.no_proxy.as_deref(),
+            Some("localhost,127.0.0.1,::1,192.168.0.0/16,*.local")
+        );
+    }
+
+    #[test]
+    fn parse_windows_reg_proxy_extracts_enabled_proxy_and_overrides() {
+        let sample = r#"
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ    127.0.0.1:7897
+    ProxyOverride    REG_SZ    *.internal;<local>
+"#;
+        let parsed = parse_windows_reg_proxy(sample).expect("windows proxy should be parsed");
+        assert_eq!(parsed.http_proxy.as_deref(), Some("http://127.0.0.1:7897"));
+        assert_eq!(parsed.https_proxy.as_deref(), Some("http://127.0.0.1:7897"));
+        assert_eq!(
+            parsed.no_proxy.as_deref(),
+            Some("localhost,127.0.0.1,::1,*.internal")
+        );
+    }
+
+    #[test]
+    fn proxy_env_from_config_embeds_credentials_and_redacts_summary() {
+        let config = openbitfun_core::service::config::types::ProxyConfig {
+            enabled: true,
+            url: "127.0.0.1:7890".to_string(),
+            username: Some("alice".to_string()),
+            password: Some("p@ss:1".to_string()),
+        };
+        let resolved = proxy_env_from_config(&config).expect("config proxy should resolve");
+        assert_eq!(
+            resolved.http_proxy.as_deref(),
+            Some("http://alice:p%40ss%3A1@127.0.0.1:7890")
+        );
+        assert_eq!(
+            resolved.https_proxy.as_deref(),
+            Some("http://alice:p%40ss%3A1@127.0.0.1:7890")
+        );
+        assert!(!resolved.redacted_summary().contains("p%40ss"));
+        assert!(resolved.redacted_summary().contains("***@127.0.0.1:7890"));
+    }
+
+    #[test]
+    fn fallback_proxy_env_respects_explicit_client_and_process_overrides() {
+        let fallback = ResolvedProxyEnv {
+            http_proxy: Some("http://127.0.0.1:10081".to_string()),
+            https_proxy: Some("http://127.0.0.1:10081".to_string()),
+            all_proxy: None,
+            no_proxy: Some("localhost,127.0.0.1,::1".to_string()),
+        };
+
+        // Explicit empty override in client config disables fallback injection.
+        let disabled = HashMap::from([("HTTPS_PROXY".to_string(), String::new())]);
+        assert!(fallback_proxy_env_pairs_with(Some(&disabled), &fallback, |_| None).is_empty());
+
+        // Process env proxy disables fallback injection.
+        assert!(fallback_proxy_env_pairs_with(None, &fallback, |key| {
+            (key == "https_proxy").then(|| "http://127.0.0.1:9999".to_string())
+        })
+        .is_empty());
+
+        // Otherwise injects both upper and lower case keys plus NO_PROXY.
+        let injected = fallback_proxy_env_pairs_with(None, &fallback, |_| None);
+        assert!(injected.contains(&("HTTP_PROXY", "http://127.0.0.1:10081".to_string())));
+        assert!(injected.contains(&("https_proxy", "http://127.0.0.1:10081".to_string())));
+        assert!(injected.contains(&("NO_PROXY", "localhost,127.0.0.1,::1".to_string())));
     }
 
     fn write_command_stub(directory: &Path, command: &str, body: &str) -> PathBuf {

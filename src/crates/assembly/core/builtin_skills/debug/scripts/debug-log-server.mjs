@@ -156,8 +156,8 @@ const server = http.createServer(async (req, res) => {
 
       fs.appendFileSync(options.logFile, `${JSON.stringify(entry)}\n`, 'utf8');
 
-      const loc = payload.location ?? '?';
-      const msg = payload.message ?? '';
+      const loc = payload.location ?? payload.loc ?? '?';
+      const msg = payload.message ?? payload.msg ?? '';
       const data = payload.data === undefined ? '' : JSON.stringify(payload.data);
       console.log(`[LOG] ${loc} | ${msg} | ${data}`);
 

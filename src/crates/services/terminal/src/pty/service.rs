@@ -9,7 +9,7 @@
 //! - Write and control operations don't require locks
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use log::{info, warn};
@@ -93,6 +93,9 @@ pub struct PtyService {
 
     /// Event receiver
     event_rx: Arc<Mutex<mpsc::Receiver<PtyServiceEvent>>>,
+
+    /// Per-instance guard so buffer forwarding runs once per PtyService.
+    buffer_forwarding_started: AtomicBool,
 }
 
 impl PtyService {
@@ -108,6 +111,7 @@ impl PtyService {
             next_id: AtomicU32::new(1),
             event_tx,
             event_rx: Arc::new(Mutex::new(event_rx)),
+            buffer_forwarding_started: AtomicBool::new(false),
         }
     }
 
@@ -164,6 +168,7 @@ impl PtyService {
     ) {
         let event_tx = self.event_tx.clone();
         let bufferer = self.bufferer.clone();
+        let processes = Arc::clone(&self.processes);
 
         tokio::spawn(async move {
             // Event loop - NO LOCKS needed here!
@@ -212,17 +217,15 @@ impl PtyService {
                 }
             }
 
-            // Clean up buffering
+            // Clean up buffering and remove naturally exited process handle.
             bufferer.stop_buffering(id).await;
+            processes.write().await.remove(&id);
         });
     }
 
     /// Start forwarding buffered data as events
     async fn start_buffer_forwarding(&self) {
-        // Only start once
-        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-        if STARTED.swap(true, Ordering::Relaxed) {
+        if self.buffer_forwarding_started.swap(true, Ordering::AcqRel) {
             return;
         }
 
@@ -230,14 +233,16 @@ impl PtyService {
         let event_tx = self.event_tx.clone();
 
         tokio::spawn(async move {
-            loop {
-                if let Some(buffered) = bufferer.recv().await {
-                    let _ = event_tx
-                        .send(PtyServiceEvent::ProcessData {
-                            id: buffered.process_id,
-                            data: buffered.data,
-                        })
-                        .await;
+            while let Some(buffered) = bufferer.recv().await {
+                if event_tx
+                    .send(PtyServiceEvent::ProcessData {
+                        id: buffered.process_id,
+                        data: buffered.data,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
         });
@@ -428,7 +433,6 @@ mod tests {
             .shutdown(true)
             .await
             .expect("confirm child exit before service eviction");
-        assert!(service.has_process(process_id).await);
 
         service
             .shutdown(process_id, true)

@@ -70,9 +70,22 @@ pub mod service; // Workspace, Config, FileSystem, Terminal, Git
 pub(crate) mod service_agent_runtime;
 pub mod util; // General types, errors, helper functions
 
+/// The typed transcript view every client reads (logic batch 4).
+#[cfg(feature = "remote-connect")]
+pub use openbitfun_services_integrations::remote_connect::{
+    ExternalTranscriptHistory, SessionTranscriptView, TranscriptFigureSourceRequest,
+    TranscriptPromptSuggestion, TranscriptTurnFileChange, TRANSCRIPT_TOOL_DETAIL_SUMMARY,
+};
 #[cfg(feature = "remote-connect")]
 pub use openbitfun_services_integrations::remote_connect::{
     LocalModelsDevCatalogs, RemoteModelCatalog as AIModelCatalog,
+};
+#[cfg(feature = "agent-runtime")]
+pub use service_agent_runtime::is_prompt_suggestion_enabled;
+#[cfg(feature = "remote-connect")]
+pub use service_agent_runtime::{
+    attach_transcript_figure_source, resolved_transcript_prompt_suggestion,
+    session_transcript_view_before_from_turns, session_transcript_view_from_turns,
 };
 
 #[cfg(feature = "agent-runtime")]

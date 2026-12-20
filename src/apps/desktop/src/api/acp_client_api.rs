@@ -1,6 +1,8 @@
 //! ACP client API
 
 use crate::api::app_state::AppState;
+use crate::host::HostHandle;
+use crate::host::State;
 use crate::startup_trace::DesktopStartupTrace;
 use openbitfun_acp::client::{
     AcpAvailableCommand, AcpClientInfo, AcpClientPermissionResponse, AcpClientRequirementProbe,
@@ -8,12 +10,12 @@ use openbitfun_acp::client::{
     SetAcpSessionConfigOptionRequest, SetAcpSessionModelRequest,
     SubmitAcpPermissionResponseRequest,
 };
+use openbitfun_core::agentic::image_analysis::ImageContextData;
 use openbitfun_core::service::workspace::WorkspaceInfo;
 use openbitfun_runtime_ports::SessionStorePort;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Instant;
-use tauri::{AppHandle, Emitter, State};
 
 /// Workspace facts an ACP session command executes against, derived from the
 /// authoritative workspace record rather than from caller-supplied paths.
@@ -114,6 +116,37 @@ async fn resolve_optional_acp_workspace_scope(
     .map(Some)
 }
 
+pub(crate) async fn attach_external_branch_to_acp(
+    app_state: &AppState,
+    openbitfun_session_id: &str,
+    client_id: &str,
+    workspace_id: Option<&str>,
+    workspace_path: Option<&str>,
+    remote_connection_id: Option<&str>,
+    remote_ssh_host: Option<&str>,
+) -> Result<String, String> {
+    let service = app_state
+        .acp_client_service
+        .as_ref()
+        .ok_or_else(|| "ACP client service not initialized".to_string())?;
+    let scope = resolve_acp_workspace_scope(
+        app_state,
+        workspace_id,
+        workspace_path,
+        remote_connection_id,
+        remote_ssh_host,
+    )
+    .await?;
+    service
+        .attach_external_branch_to_acp(
+            &scope.session_storage_path,
+            openbitfun_session_id,
+            client_id,
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpClientIdRequest {
@@ -150,6 +183,10 @@ pub struct StartAcpDialogTurnRequest {
     pub user_input: String,
     #[serde(default)]
     pub original_user_input: Option<String>,
+    #[serde(default)]
+    pub image_contexts: Option<Vec<ImageContextData>>,
+    #[serde(default)]
+    pub user_message_metadata: Option<serde_json::Value>,
     pub turn_id: String,
     /// Workspace identity; authoritative when present.
     #[serde(default)]
@@ -169,6 +206,8 @@ pub struct StartAcpDialogTurnRequest {
 pub struct CancelAcpDialogTurnRequest {
     pub session_id: String,
     pub client_id: String,
+    #[serde(default)]
+    pub turn_id: Option<String>,
     /// Workspace identity; authoritative when present.
     #[serde(default)]
     pub workspace_id: Option<String>,
@@ -183,6 +222,10 @@ pub struct CancelAcpDialogTurnRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetAcpSessionOptionsRequest {
+    #[serde(default)]
+    pub observe_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_from_client_id: Option<String>,
     pub session_id: String,
     pub client_id: String,
     /// Workspace identity; authoritative when present.
@@ -205,8 +248,55 @@ pub struct ProbeAcpClientRequirementsRequest {
     pub force_refresh: bool,
 }
 
+// One ordered delivery task per admitted prompt; disconnecting a WebView
+// never cancels it. Both local views and Peer host streams consume this path.
+#[derive(Clone)]
+struct AcpEventEmitter {
+    service: std::sync::Arc<openbitfun_acp::AcpClientService>,
+    sender: tokio::sync::mpsc::UnboundedSender<openbitfun_events::AgenticFrontendEvent>,
+}
+
+impl AcpEventEmitter {
+    fn new(app: HostHandle, service: std::sync::Arc<openbitfun_acp::AcpClientService>) -> Self {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let transport = crate::host::HostTransportAdapter::new(app);
+            while let Some(event) = receiver.recv().await {
+                crate::deliver_projected_event(&transport, event).await;
+            }
+        });
+        Self { service, sender }
+    }
+
+    fn emit(
+        &self,
+        name: &str,
+        mut payload: serde_json::Value,
+    ) -> Result<(), openbitfun_core::util::errors::OpenBitFunError> {
+        use openbitfun_core::util::errors::OpenBitFunError;
+        self.service
+            .record_dialog_event(name, &mut payload)
+            .map_err(OpenBitFunError::service)?;
+        self.publish(name, payload)
+    }
+
+    fn publish(
+        &self,
+        name: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), openbitfun_core::util::errors::OpenBitFunError> {
+        use openbitfun_core::util::errors::OpenBitFunError;
+        self.sender
+            .send(openbitfun_events::AgenticFrontendEvent {
+                event_name: name.into(),
+                payload,
+            })
+            .map_err(|_| OpenBitFunError::service("ACP event delivery stopped"))
+    }
+}
+
 fn emit_acp_model_round_completed(
-    app_handle: &AppHandle,
+    app_handle: &AcpEventEmitter,
     session_id: &str,
     turn_id: &str,
     round_id: String,
@@ -225,7 +315,7 @@ fn emit_acp_model_round_completed(
         .map_err(|e| openbitfun_core::util::errors::OpenBitFunError::service(e.to_string()))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn initialize_acp_clients(
     state: State<'_, AppState>,
     startup_trace: State<'_, DesktopStartupTrace>,
@@ -239,11 +329,11 @@ pub async fn initialize_acp_clients(
         service.initialize_all().await.map_err(|e| e.to_string())
     }
     .await;
-    startup_trace.record_tauri_command_elapsed("initialize_acp_clients", None, trace_started);
+    startup_trace.record_command_elapsed("initialize_acp_clients", None, trace_started);
     result
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_acp_clients(state: State<'_, AppState>) -> Result<Vec<AcpClientInfo>, String> {
     let service = state
         .acp_client_service
@@ -252,7 +342,7 @@ pub async fn get_acp_clients(state: State<'_, AppState>) -> Result<Vec<AcpClient
     service.list_clients().await.map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn probe_acp_client_requirements(
     state: State<'_, AppState>,
     startup_trace: State<'_, DesktopStartupTrace>,
@@ -273,15 +363,11 @@ pub async fn probe_acp_client_requirements(
             .map_err(|e| e.to_string())
     }
     .await;
-    startup_trace.record_tauri_command_elapsed(
-        "probe_acp_client_requirements",
-        None,
-        trace_started,
-    );
+    startup_trace.record_command_elapsed("probe_acp_client_requirements", None, trace_started);
     result
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn predownload_acp_client_adapter(
     state: State<'_, AppState>,
     request: AcpClientIdRequest,
@@ -296,7 +382,7 @@ pub async fn predownload_acp_client_adapter(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn install_acp_client_cli(
     state: State<'_, AppState>,
     request: AcpClientIdRequest,
@@ -311,10 +397,10 @@ pub async fn install_acp_client_cli(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn create_acp_flow_session(
     state: State<'_, AppState>,
-    app_handle: AppHandle,
+    app_handle: HostHandle,
     request: CreateAcpFlowSessionRequest,
 ) -> Result<CreateAcpFlowSessionResponse, String> {
     let service = state
@@ -378,10 +464,18 @@ pub async fn create_acp_flow_session(
     Ok(response)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn start_acp_dialog_turn(
     state: State<'_, AppState>,
-    app_handle: AppHandle,
+    app_handle: HostHandle,
+    request: StartAcpDialogTurnRequest,
+) -> Result<(), String> {
+    dispatch_acp_dialog_turn(state.inner(), app_handle, request).await
+}
+
+pub(crate) async fn dispatch_acp_dialog_turn(
+    state: &AppState,
+    app_handle: HostHandle,
     request: StartAcpDialogTurnRequest,
 ) -> Result<(), String> {
     let service = state
@@ -398,7 +492,7 @@ pub async fn start_acp_dialog_turn(
         .clone()
         .unwrap_or_else(|| request.user_input.clone());
     let scope = resolve_optional_acp_workspace_scope(
-        &state,
+        state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
         request.remote_connection_id.as_deref(),
@@ -406,31 +500,77 @@ pub async fn start_acp_dialog_turn(
     )
     .await?;
     let (workspace_path, remote_connection_id, session_storage_path) = match scope {
-        Some(scope) => (
-            Some(scope.workspace_path),
-            scope.remote_connection_id,
-            Some(scope.session_storage_path),
-        ),
+        Some(scope) => {
+            // Seamlessly promote a lazily bound blank session (created via
+            // `create_session` + `update_session_mode("acp:<id>")`) on its
+            // first turn without ever spawning the ACP process beforehand.
+            service
+                .prepare_dialog_scope(
+                    &scope.session_storage_path,
+                    &scope.workspace_id,
+                    &scope.workspace_path,
+                    &session_id,
+                    &request.client_id,
+                    request.user_message_metadata.as_ref(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            (
+                Some(scope.workspace_path),
+                scope.remote_connection_id,
+                Some(scope.session_storage_path),
+            )
+        }
         None => (None, None, None),
     };
 
-    app_handle
-        .emit(
-            "agentic://dialog-turn-started",
-            serde_json::json!({
-                "sessionId": session_id,
-                "turnId": turn_id,
-                "turnIndex": null,
-                "userInput": user_input,
-                "originalUserInput": original_user_input,
-                "userMessageMetadata": null,
-                "subagentParentInfo": null,
-            }),
+    let mut user_metadata = request.user_message_metadata;
+    if let Some(images) = request.image_contexts.filter(|images| !images.is_empty()) {
+        let mut fields = super::agentic_api::desktop_user_message_metadata(user_metadata);
+        fields.entry("images").or_insert_with(|| {
+            let images = images.into_iter().map(|image| {
+                let name = image
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("name"))
+                    .and_then(serde_json::Value::as_str);
+                serde_json::json!({
+                    "id": image.id,
+                    "name": name,
+                    "mime_type": image.mime_type,
+                    "image_path": image.image_path,
+                    "data_url": image.data_url,
+                })
+            });
+            serde_json::Value::Array(images.collect())
+        });
+        fields
+            .entry("original_text")
+            .or_insert_with(|| original_user_input.clone().into());
+        user_metadata = Some(fields.into());
+    }
+    let Some(start) = service
+        .admit_dialog_turn(
+            &session_id,
+            &turn_id,
+            &request.client_id,
+            &user_input,
+            &original_user_input,
+            user_metadata,
+            session_storage_path.as_deref(),
         )
+        .await?
+    else {
+        return Ok(());
+    };
+    let app_handle = AcpEventEmitter::new(app_handle, service.clone());
+    app_handle
+        .publish("agentic://dialog-turn-started", start)
         .map_err(|e| e.to_string())?;
     tokio::spawn(async move {
         let mut current_round_id: Option<String> = None;
         let mut current_round_has_tool_calls = false;
+        let mut terminal = None;
         let result = service
             .prompt_agent_stream(
                 &request.client_id,
@@ -438,7 +578,8 @@ pub async fn start_acp_dialog_turn(
                 workspace_path,
                 remote_connection_id,
                 request.session_id.clone(),
-                session_storage_path,
+                Some(&turn_id),
+                session_storage_path.clone(),
                 request.timeout_seconds,
                 |event| {
                     match event {
@@ -618,7 +759,7 @@ pub async fn start_acp_dialog_turn(
                                     )
                                 })?;
                         }
-                        AcpClientStreamEvent::Completed => {
+                        AcpClientStreamEvent::Completed | AcpClientStreamEvent::Cancelled => {
                             if let Some(round_id) = current_round_id.take() {
                                 emit_acp_model_round_completed(
                                     &app_handle,
@@ -628,46 +769,20 @@ pub async fn start_acp_dialog_turn(
                                     current_round_has_tool_calls,
                                 )?;
                             }
-                            app_handle
-                                .emit(
-                                    "agentic://dialog-turn-completed",
-                                    serde_json::json!({
-                                        "sessionId": request.session_id,
-                                        "turnId": request.turn_id,
-                                        "subagentParentInfo": null,
-                                        "partialRecoveryReason": null,
-                                    }),
-                                )
-                                .map_err(|e| {
-                                    openbitfun_core::util::errors::OpenBitFunError::service(
-                                        e.to_string(),
-                                    )
-                                })?;
-                        }
-                        AcpClientStreamEvent::Cancelled => {
-                            if let Some(round_id) = current_round_id.take() {
-                                emit_acp_model_round_completed(
-                                    &app_handle,
-                                    &request.session_id,
-                                    &request.turn_id,
-                                    round_id,
-                                    current_round_has_tool_calls,
-                                )?;
-                            }
-                            app_handle
-                                .emit(
-                                    "agentic://dialog-turn-cancelled",
-                                    serde_json::json!({
-                                        "sessionId": request.session_id,
-                                        "turnId": request.turn_id,
-                                        "subagentParentInfo": null,
-                                    }),
-                                )
-                                .map_err(|e| {
-                                    openbitfun_core::util::errors::OpenBitFunError::service(
-                                        e.to_string(),
-                                    )
-                                })?;
+                            let name = if matches!(event, AcpClientStreamEvent::Cancelled) {
+                                "agentic://dialog-turn-cancelled"
+                            } else {
+                                "agentic://dialog-turn-completed"
+                            };
+                            terminal = Some((
+                                name,
+                                serde_json::json!({
+                                    "sessionId": request.session_id,
+                                    "turnId": request.turn_id,
+                                    "subagentParentInfo": null,
+                                    "partialRecoveryReason": null,
+                                }),
+                            ));
                         }
                     }
                     Ok(())
@@ -676,24 +791,68 @@ pub async fn start_acp_dialog_turn(
             .await;
 
         if let Err(error) = result {
-            let _ = app_handle.emit(
+            use openbitfun_core::util::errors::OpenBitFunError;
+            let mut detail = error.error_detail();
+            let detail = match &error {
+                OpenBitFunError::OutcomeUnknown(_) => {
+                    detail.recovery_constraint = Some("acp_stop_unconfirmed".into());
+                    detail.retryable = Some(false);
+                    detail.action_hints = vec!["copy_diagnostics".into()];
+                    Some(detail)
+                }
+                OpenBitFunError::Session(reason) => {
+                    detail.provider = Some(format!("acp:{}", request.client_id));
+                    detail.provider_message = Some(reason.clone());
+                    Some(detail)
+                }
+                OpenBitFunError::AIProvider(_) => Some(detail),
+                _ => None,
+            };
+            terminal = Some((
                 "agentic://dialog-turn-failed",
                 serde_json::json!({
                     "sessionId": request.session_id,
                     "turnId": request.turn_id,
                     "error": error.to_string(),
-                    "errorCategory": null,
-                    "errorDetail": null,
+                    "errorCategory": detail.as_ref().map(|detail| &detail.category),
+                    "errorDetail": detail,
                     "subagentParentInfo": null,
                 }),
-            );
+            ));
+        }
+        if let Some((name, mut payload)) = terminal {
+            match service
+                .finish_dialog_turn(
+                    &session_id,
+                    session_storage_path.as_deref(),
+                    name,
+                    &mut payload,
+                )
+                .await
+            {
+                Ok(()) => {
+                    let _ = app_handle.publish(name, payload);
+                }
+                Err(error) => {
+                    log::error!("Failed to commit ACP turn {turn_id}: {error}");
+                    // A retired turn belongs to a newer execution and is dropped. A
+                    // released session has no execution left, so a view that is still
+                    // mounted (for example after a failed delete) would stay running.
+                    // Settle it with the outcome the agent confirmed, as an uncursored
+                    // event, which live subscribers accept without a snapshot cursor.
+                    // Its history was not written, and that turn is recovered on open.
+                    if service.execution_snapshot(&session_id).is_none() {
+                        let _ = app_handle.publish(name, payload);
+                    }
+                }
+            }
         }
     });
 
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn cancel_acp_dialog_turn(
     state: State<'_, AppState>,
     request: CancelAcpDialogTurnRequest,
@@ -715,12 +874,13 @@ pub async fn cancel_acp_dialog_turn(
             &request.client_id,
             scope.map(|scope| scope.workspace_path),
             request.session_id,
+            request.turn_id.as_deref(),
         )
         .await
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_acp_session_options(
     state: State<'_, AppState>,
     request: GetAcpSessionOptionsRequest,
@@ -737,6 +897,21 @@ pub async fn get_acp_session_options(
         request.remote_ssh_host.as_deref(),
     )
     .await?;
+    if let Some(from) = request.handoff_from_client_id.as_deref() {
+        let scope =
+            scope.ok_or("An ACP agent handoff requires a workspace-backed conversation.")?;
+        let options = service
+            .handoff_options(
+                &scope.session_storage_path,
+                &scope.workspace_id,
+                &request.session_id,
+                from,
+                &request.client_id,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(options);
+    }
     let (workspace_path, remote_connection_id, session_storage_path) = match scope {
         Some(scope) => (
             Some(scope.workspace_path),
@@ -745,6 +920,17 @@ pub async fn get_acp_session_options(
         ),
         None => (None, None, None),
     };
+    if request.observe_only {
+        return service
+            .observe_session_options(
+                &request.client_id,
+                &request.session_id,
+                workspace_path.as_deref(),
+                session_storage_path.as_deref(),
+            )
+            .await
+            .map_err(|e| e.to_string());
+    }
     service
         .get_session_options(
             &request.client_id,
@@ -757,7 +943,7 @@ pub async fn get_acp_session_options(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_acp_session_commands(
     state: State<'_, AppState>,
     request: GetAcpSessionOptionsRequest,
@@ -782,6 +968,18 @@ pub async fn get_acp_session_commands(
         ),
         None => (None, None, None),
     };
+    if request.observe_only {
+        return service
+            .observe_session_options(
+                &request.client_id,
+                &request.session_id,
+                workspace_path.as_deref(),
+                session_storage_path.as_deref(),
+            )
+            .await
+            .map(|options| options.available_commands.unwrap_or_default())
+            .map_err(|e| e.to_string());
+    }
     service
         .get_session_commands(
             &request.client_id,
@@ -794,7 +992,7 @@ pub async fn get_acp_session_commands(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn set_acp_session_model(
     state: State<'_, AppState>,
     request: SetAcpSessionModelRequest,
@@ -823,7 +1021,7 @@ pub async fn set_acp_session_model(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn set_acp_session_config_option(
     state: State<'_, AppState>,
     request: SetAcpSessionConfigOptionRequest,
@@ -852,7 +1050,22 @@ pub async fn set_acp_session_config_option(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
+pub async fn add_acp_client_preset(
+    state: State<'_, AppState>,
+    request: AcpClientIdRequest,
+) -> Result<(), String> {
+    let service = state
+        .acp_client_service
+        .as_ref()
+        .ok_or_else(|| "ACP client service not initialized".to_string())?;
+    service
+        .add_client_preset(&request.client_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// @backend-command
 pub async fn stop_acp_client(
     state: State<'_, AppState>,
     request: AcpClientIdRequest,
@@ -867,7 +1080,31 @@ pub async fn stop_acp_client(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetAcpClientPermissionModeRequest {
+    pub client_id: String,
+    pub permission_mode: openbitfun_acp::client::AcpClientPermissionMode,
+}
+
+/// Sets one configured client's permission mode and returns the client list,
+/// instead of a client rewriting the whole ACP JSON document.
+// @backend-command
+pub async fn set_acp_client_permission_mode(
+    state: State<'_, AppState>,
+    request: SetAcpClientPermissionModeRequest,
+) -> Result<Vec<AcpClientInfo>, String> {
+    let service = state
+        .acp_client_service
+        .as_ref()
+        .ok_or_else(|| "ACP client service not initialized".to_string())?;
+    service
+        .set_client_permission_mode(&request.client_id, request.permission_mode)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// @backend-command
 pub async fn load_acp_json_config(state: State<'_, AppState>) -> Result<String, String> {
     let service = state
         .acp_client_service
@@ -876,7 +1113,7 @@ pub async fn load_acp_json_config(state: State<'_, AppState>) -> Result<String, 
     service.load_json_config().await.map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn save_acp_json_config(
     state: State<'_, AppState>,
     json_config: String,
@@ -891,7 +1128,7 @@ pub async fn save_acp_json_config(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn submit_acp_permission_response(
     state: State<'_, AppState>,
     request: SubmitAcpPermissionResponseRequest,
@@ -904,4 +1141,62 @@ pub async fn submit_acp_permission_response(
         .submit_permission_response(request)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CancelAcpDialogTurnRequest, GetAcpSessionOptionsRequest};
+    use serde_json::json;
+
+    #[test]
+    fn acp_handoff_request_preserves_legacy_options() {
+        let legacy = json!({"sessionId":"chat", "clientId":"claude", "workspaceId":"project"});
+        let request: GetAcpSessionOptionsRequest = serde_json::from_value(legacy.clone()).unwrap();
+        let encoded = serde_json::to_value(request).unwrap();
+        assert!(encoded.get("handoffFromClientId").is_none());
+        for (key, value) in legacy.as_object().unwrap() {
+            assert_eq!(&encoded[key], value);
+        }
+        let request: GetAcpSessionOptionsRequest = serde_json::from_value(json!({
+            "sessionId":"chat", "clientId":"codex", "handoffFromClientId":"claude",
+            "workspaceId":"project", "observeOnly":true
+        }))
+        .unwrap();
+        assert_eq!(request.client_id, "codex");
+        assert_eq!(request.handoff_from_client_id.as_deref(), Some("claude"));
+        assert_eq!(
+            serde_json::to_value(request).unwrap()["handoffFromClientId"],
+            "claude"
+        );
+    }
+
+    #[test]
+    fn acp_cancel_request_preserves_legacy_payload_round_trip() {
+        let legacy = json!({
+            "sessionId": "session-1",
+            "clientId": "controlled",
+            "workspacePath": "/workspace",
+            "remoteConnectionId": "remote-1"
+        });
+        let request: CancelAcpDialogTurnRequest = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(request.turn_id.is_none());
+        let encoded = serde_json::to_value(&request).unwrap();
+        for (key, value) in legacy.as_object().unwrap() {
+            assert_eq!(&encoded[key], value);
+        }
+        let decoded: CancelAcpDialogTurnRequest = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.turn_id.is_none());
+        assert_eq!(decoded.remote_connection_id.as_deref(), Some("remote-1"));
+    }
+
+    #[test]
+    fn acp_cancel_request_round_trips_the_optional_turn_binding() {
+        let request: CancelAcpDialogTurnRequest = serde_json::from_value(json!({
+            "sessionId": "session-1", "clientId": "controlled", "turnId": "turn-1"
+        }))
+        .unwrap();
+        let decoded: CancelAcpDialogTurnRequest =
+            serde_json::from_value(serde_json::to_value(request).unwrap()).unwrap();
+        assert_eq!(decoded.turn_id.as_deref(), Some("turn-1"));
+    }
 }

@@ -54,38 +54,22 @@ fn tool_listing_sections_render_only_present_sections() {
     };
 
     assert!(!sections.is_empty());
-    assert!(sections
+    let skill_listing = sections
         .render_skill_listing_reminder()
-        .expect("skill listing should render")
-        .starts_with("# Skill Listing\nA skill is a set of instructions"));
+        .expect("skill listing should render");
+    assert!(skill_listing.starts_with(
+        "# Skill Listing\nSkills provide specialized instructions from `SKILL.md` sources."
+    ));
+    assert!(skill_listing.ends_with("skill-a\nskill-b"));
     assert!(sections.render_agent_listing_reminder().is_none());
     let deferred_tool_listing = sections
         .render_deferred_tool_listing_reminder()
         .expect("deferred tool listing should render");
-    assert!(deferred_tool_listing.starts_with("# Tool Calling Guide\n"));
-    assert!(deferred_tool_listing.contains("You can access two types of tools."));
-    assert!(deferred_tool_listing.contains("## Direct tools\n"));
-    assert!(deferred_tool_listing
-        .contains("Their definitions are already available. You can call them directly."));
-    assert!(deferred_tool_listing.contains("## Deferred tools\n"));
-    assert!(deferred_tool_listing
-        .contains("Their definitions are not loaded at the start of the conversation."));
-    assert!(deferred_tool_listing
-        .contains("Use GetToolSpec to read a deferred tool's full definition before invoking it through CallDeferredTool."));
+    assert!(deferred_tool_listing.starts_with("# Deferred Tools\n"));
     assert!(deferred_tool_listing.contains(
-        "Reuse it while the successful GetToolSpec result remains in the current context."
+        "Load the full schemas of the deferred tools you need together in one `GetToolSpec` call using `tool_names`. Invoke each with `CallDeferredTool`. Reload definitions removed by compaction or truncation."
     ));
-    assert!(deferred_tool_listing.contains(
-        "If compaction or truncation removed that result, load it again; a summary or a past call does not keep the definition loaded."
-    ));
-    assert!(deferred_tool_listing
-        .contains("Each entry below is a deferred tool name with an optional short description."));
-    assert!(deferred_tool_listing.contains(
-        "## Direct tools\nTheir definitions are already available. You can call them directly.\nEach entry below is a directly callable tool name.\n\n<direct_tools>\n- Read\n- GetToolSpec\n- CallDeferredTool\n</direct_tools>"
-    ));
-    assert!(deferred_tool_listing.contains(
-        "## Deferred tools\nTheir definitions are not loaded at the start of the conversation.\nUse GetToolSpec"
-    ));
+    assert!(!deferred_tool_listing.contains("<direct_tools>"));
     assert!(deferred_tool_listing.ends_with("Search: summary"));
 }
 
@@ -171,6 +155,8 @@ fn runtime_context_renderer_preserves_local_exec_and_computer_use_guidance() {
             invocation: "powershell.exe -NoLogo".to_string(),
         }),
         supports_image_understanding: None,
+        terminal_transcript_guide_path: None,
+        deep_research_session: None,
     })
     .expect("runtime context should render");
 
@@ -208,6 +194,8 @@ fn runtime_context_renderer_preserves_remote_workspace_split() {
             invocation: "powershell.exe".to_string(),
         }),
         supports_image_understanding: None,
+        terminal_transcript_guide_path: None,
+        deep_research_session: None,
     })
     .expect("remote runtime context should render");
 
@@ -230,6 +218,8 @@ fn runtime_context_renderer_adds_text_only_computer_use_guidance_for_non_visual_
         remote_execution: None,
         local_shell: None,
         supports_image_understanding: Some(false),
+        terminal_transcript_guide_path: None,
+        deep_research_session: None,
     })
     .expect("runtime context should render");
 
@@ -270,6 +260,8 @@ fn runtime_context_renderer_omits_text_only_guidance_for_visual_or_unknown_model
             remote_execution: None,
             local_shell: None,
             supports_image_understanding,
+            terminal_transcript_guide_path: None,
+            deep_research_session: None,
         })
         .expect("runtime context should render");
 

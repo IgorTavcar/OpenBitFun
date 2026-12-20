@@ -1,12 +1,18 @@
 use super::plan_artifact_diagnostics::{
     diagnose_plan_artifact, is_plan_artifact_path, PlanArtifactIssue,
 };
-use crate::agentic::tools::file_permissions::file_permission_intents_allowing_managed_plan_edits;
+use crate::agentic::inline_figure::{
+    canonical_figure_write_path, model_figure_path, verify_written_figure, written_figure_uri,
+};
+use crate::agentic::tools::file_permissions::{
+    file_permission_intents, file_permission_intents_allowing_managed_plan_edits,
+};
 use crate::agentic::tools::file_tool_guidance::is_file_tool_guidance_message;
 use crate::agentic::tools::framework::{
     PermissionIntent, Tool, ToolPathResolution, ToolRenderOptions, ToolResult, ToolUseContext,
     ValidationResult,
 };
+use crate::agentic::tools::mcp_artifact;
 use crate::agentic::tools::ToolPathOperation;
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use async_trait::async_trait;
@@ -15,6 +21,7 @@ use openbitfun_core_types::product_identity::hidden_data_directory;
 use serde_json::{json, Value};
 use tool_runtime::fs::{
     write_file_success_outcome, write_same_content_outcome, WriteLocalFileOutcome,
+    WriteLocalFileStatus,
 };
 
 pub struct FileWriteTool;
@@ -74,11 +81,11 @@ impl FileWriteTool {
     async fn existing_file_matches_content(
         context: &ToolUseContext,
         resolved: &ToolPathResolution,
-        content: &str,
+        content: &[u8],
     ) -> OpenBitFunResult<bool> {
         let existing = context
             .file_system_for_path(resolved)?
-            .read_file(&resolved.resolved_path)
+            .read_file_bounded(&resolved.resolved_path, content.len())
             .await
             .map_err(|error| {
                 OpenBitFunError::tool(format!(
@@ -86,7 +93,7 @@ impl FileWriteTool {
                     resolved.logical_path, error
                 ))
             })?;
-        Ok(existing == content.as_bytes())
+        Ok(existing.as_deref() == Some(content))
     }
 
     pub(crate) async fn preflight_write_error(
@@ -115,6 +122,22 @@ impl FileWriteTool {
             .ok_or_else(|| "payload is required".to_string())?;
         let (first_line, content) = value.split_once('\n').unwrap_or((value, ""));
         let first_line = first_line.strip_suffix('\r').unwrap_or(first_line);
+        if let Some(source) = input
+            .get("source_artifact")
+            .filter(|value| !value.is_null())
+        {
+            mcp_artifact::validate_reference(source.as_str().unwrap_or_default())?;
+            if !content.is_empty()
+                || !first_line
+                    .strip_prefix(WRITE_PAYLOAD_PATH_PREFIX)
+                    .is_some_and(|path| !path.trim().is_empty())
+            {
+                return Err(
+                    "source_artifact requires an explicit +++ destination without a text body"
+                        .to_string(),
+                );
+            }
+        }
         let Some(file_path) = first_line.strip_prefix(WRITE_PAYLOAD_PATH_PREFIX) else {
             return Ok(ParsedWritePayload::MissingPath { content: value });
         };
@@ -151,25 +174,44 @@ impl FileWriteTool {
             .as_object()
             .into_iter()
             .flat_map(|object| object.keys())
-            .filter(|name| !matches!(name.as_str(), "payload" | "force"))
+            .filter(|name| !matches!(name.as_str(), "payload" | "force" | "source_artifact"))
             .cloned()
             .collect::<Vec<_>>();
         parameter_names.sort();
         parameter_names
     }
 
+    async fn check_figure(context: &ToolUseContext, result: &mut ToolResult, source: &str) {
+        if let ToolResult::Result {
+            data,
+            result_for_assistant: Some(message),
+            ..
+        } = result
+        {
+            if let Some(model_uri) = data["visualization_uri"].as_str().map(str::to_owned) {
+                let uri = canonical_figure_write_path(&model_uri);
+                verify_written_figure(context, &uri, source, data, message).await;
+                data["visualization_uri"] = json!(model_figure_path(&uri));
+                data["message"] = json!(message);
+            }
+        }
+    }
+
     fn write_success_result(
         logical_path: &str,
+        figure_uri: Option<&str>,
         outcome: WriteLocalFileOutcome,
+        content_bytes: usize,
         missing_path_fallback: bool,
         path_format_warning: Option<&str>,
         ignored_parameter_names: &[String],
         plan_artifact_issues: Option<&[PlanArtifactIssue]>,
     ) -> ToolResult {
+        let model_path = model_figure_path(logical_path);
         let mut assistant_message = if missing_path_fallback {
             format!(
                 "The entire payload was saved to {}. Use your shell tool to move this file to the intended path. Do not call Write to resubmit the same content because doing so wastes tokens and time. This happened because the Write payload did not start with the required '+++ {{file_path}}' marker. Future Write calls must follow the required payload format.",
-                logical_path
+                model_path
             )
         } else {
             outcome.assistant_message
@@ -185,7 +227,7 @@ impl FileWriteTool {
                 .collect::<Vec<_>>()
                 .join(", ");
             assistant_message.push_str(&format!(
-                " The Write tool accepts only the `payload` parameter; these additional parameters were ignored and should not be passed again: {}.",
+                " Write ignored these unsupported parameters: {}.",
                 formatted_names
             ));
         }
@@ -198,9 +240,13 @@ impl FileWriteTool {
             assistant_message
                 .push_str("\nUse Edit on the written file to fix these issues before finishing.");
         }
+        if model_path != logical_path {
+            assistant_message = assistant_message.replace(logical_path, &model_path);
+        }
         let mut data = json!({
-            "file_path": logical_path,
+            "file_path": model_path,
             "bytes_written": outcome.bytes_written,
+            "content_bytes": content_bytes,
             "lines_written": outcome.lines_written,
             "success": true,
             "status": outcome.status.as_str(),
@@ -208,6 +254,9 @@ impl FileWriteTool {
             "path_format_warning": path_format_warning,
             "message": assistant_message,
         });
+        if let Some(uri) = figure_uri {
+            data["visualization_uri"] = json!(model_figure_path(uri));
+        }
         if let Some(issues) = plan_artifact_issues {
             data["plan_format"] = json!({
                 "valid": issues.is_empty(),
@@ -239,9 +288,13 @@ impl FileWriteTool {
         json!({
             "type": "object",
             "properties": {
+                "source_artifact": {
+                    "type": "string",
+                    "description": "Optional exact current-session binary artifact URI returned by MCP. Use with a path-only payload to copy original bytes."
+                },
                 "payload": {
                     "type": "string",
-                    "description": "A path-first Write payload in the format `+++ {absolute_file_path_or_openbitfun_uri}\n{file_content}`. Content lines do not need a leading `+`."
+                    "description": "A path-first Write payload in the format `+++ {file_path}\n{file_content}` (workspace-relative path, absolute path on the workspace host, exact `openbitfun://...` URI, or the session-relative `artifacts/visualizations/v2/<slug>.html` path for inline figures). New inline figures default to native OpenUI JSON (kind openui-lang with nonempty content) and use self-contained HTML only when browser runtime capabilities (Canvas/animations/games) are needed. Content lines do not need a leading `+`."
                 }
             },
             "required": ["payload"],
@@ -252,49 +305,15 @@ impl FileWriteTool {
     fn description() -> String {
         r#"Create or overwrite a file.
 
-Parameter: `payload` (a single string)
-- Format: `+++ {file_path}\n{file_content}`
-- This is a path-first Write payload format: the first line uses Git's `+++` marker to specify the target file, but content lines do NOT need a leading `+`. Do not include `---`, `@@`, or other Git diff headers.
-- `{file_path}` must be an absolute path or an exact `openbitfun://...` URI. Everything after the first newline is the complete content to write to that file.
-- The `+++ ` marker is required. If it is missing or has no file path, the tool saves the entire `payload` unchanged to `__OPENBITFUN_WRITE_FALLBACK_DIRECTORY__/write_{suffix}.tmp` in the workspace.
-- Do NOT pass `path`, `file_path`, or `content`, etc. They are not valid parameters for this tool. Only `payload` is accepted.
-
-Usage:
-- This tool creates the file if it does not exist; otherwise, it overwrites the existing file.
-- If this is an existing file, you MUST use the Read tool first to read the file's contents. This tool will fail if you did not read the file first.
-- Prefer the Edit tool for modifying existing files — it only sends the diff. Only use this tool to create new files or for complete rewrites.
-- NEVER create documentation files (*.md) or README files unless explicitly requested by the User.
-- Only use emojis if the user explicitly requests it. Avoid writing emojis to files unless asked.
-
-Examples:
-<good-example platform="macos-linux">
-`{"payload":"+++ /example/main.py\ndef main():\n\tprint(\"Hello world\")\n\nmain()"}`
-
-This call creates or overwrites `/example/main.py` with the following content:
-```
-def main():
-	print("Hello world")
-
-main()
-```
-</good-example>
-
-<good-example platform="windows">
-`{"payload":"+++ C:/foo/main.py\ndef main():\n\tprint(\"Hello world\")\n\nmain()"}`
-</good-example>
-
-<bad-example>
-`{"file_path":"/example/main.py","content":"print(\"Hello world\")"}`
-
-This call is invalid because Write requires the single `payload` parameter. Do not pass `file_path` and `content` separately.
-</bad-example>
-
-<bad-example>
-`{"payload":"+++ /example/main.py\nprint(\"Hello world\")","file_path":"/example/main.py"}`
-
-This call includes an unnecessary `file_path` parameter. Write only uses `payload`; specify the target path in the first `+++ {file_path}` line and do not pass additional parameters.
-</bad-example>
-"#
+For text use the `payload` string in format:
+`+++ {file_path}\n{file_content}`
+- Line 1 must start with `+++ ` followed by a workspace-relative path, an absolute path on the workspace host, or an exact `openbitfun://...` URI; everything after the first newline is written verbatim (do NOT add leading `+` or diff headers; do NOT pass `file_path` or `content` as separate keys).
+- New inline figures must use `artifacts/visualizations/v2/<slug>.html` (native OpenUI JSON by default, or self-contained HTML for free-form browser simulations/animations). This path is scoped to the current session and is stored by the runtime as a session artifact. Existing v1 figures remain readable when requested for revision.
+- For an MCP binary artifact, set `source_artifact` to its exact current-session URI and use only `+++ {file_path}` as the payload, without any file content.
+- If `+++ {file_path}` is missing, the text payload is saved to `__OPENBITFUN_WRITE_FALLBACK_DIRECTORY__/write_{suffix}.tmp`.
+- Prefer `Edit` for existing files; if overwriting an existing file, use the Read tool first.
+- Do not create unsolicited documentation/README files or add emojis unless requested.
+Example: `{"payload":"+++ src/main.py\ndef main():\n    print(\"Hello\")\n"}`"#
             .replace(
                 WRITE_FALLBACK_DIRECTORY_PLACEHOLDER,
                 &write_fallback_directory(),
@@ -344,6 +363,7 @@ impl Tool for FileWriteTool {
             "properties": {
                 "file_path": {"type": "string"},
                 "bytes_written": {"type": "integer"},
+                "content_bytes": {"type": "integer"},
                 "lines_written": {"type": "integer"},
                 "success": {"type": "boolean"},
                 "status": {"type": "string"},
@@ -370,9 +390,18 @@ impl Tool for FileWriteTool {
     ) -> OpenBitFunResult<Vec<PermissionIntent>> {
         let parsed = Self::parse_payload(input).map_err(OpenBitFunError::validation)?;
         let file_path = match parsed {
-            ParsedWritePayload::Target { file_path, .. } => file_path.to_string(),
+            ParsedWritePayload::Target { file_path, .. } => canonical_figure_write_path(file_path),
             ParsedWritePayload::MissingPath { .. } => Self::fallback_file_path(context),
         };
+        if let Some(source) = input.get("source_artifact").and_then(Value::as_str) {
+            let mut intents = file_permission_intents("read", [source], context)?;
+            intents.extend(file_permission_intents(
+                "edit",
+                [file_path.as_str()],
+                context,
+            )?);
+            return Ok(intents);
+        }
         file_permission_intents_allowing_managed_plan_edits("edit", [file_path.as_str()], context)
     }
 
@@ -410,7 +439,7 @@ impl Tool for FileWriteTool {
                 context,
                 "Write",
                 "write",
-                file_path,
+                &canonical_figure_write_path(file_path),
                 force_requested,
             )
             .await
@@ -422,7 +451,8 @@ impl Tool for FileWriteTool {
         if let Some(ctx) = context {
             let preflight_error = match &parsed {
                 ParsedWritePayload::Target { file_path, .. } => {
-                    Self::preflight_write_error(ctx, file_path).await
+                    let canonical = canonical_figure_write_path(file_path);
+                    Self::preflight_write_error(ctx, &canonical).await
                 }
                 ParsedWritePayload::MissingPath { .. } => {
                     let fallback_path = Self::fallback_file_path(ctx);
@@ -471,9 +501,13 @@ impl Tool for FileWriteTool {
         match Self::parse_payload(input) {
             Ok(ParsedWritePayload::Target { file_path, content }) => {
                 if options.verbose {
-                    format!("Writing {} characters to {}", content.len(), file_path)
+                    format!(
+                        "Writing {} characters to {}",
+                        content.len(),
+                        canonical_figure_write_path(file_path)
+                    )
                 } else {
-                    format!("Write {}", file_path)
+                    format!("Write {}", canonical_figure_write_path(file_path))
                 }
             }
             Ok(ParsedWritePayload::MissingPath { content }) => {
@@ -498,9 +532,11 @@ impl Tool for FileWriteTool {
         let ignored_parameter_names = Self::ignored_top_level_parameter_names(input);
         let parsed = Self::parse_payload(input).map_err(OpenBitFunError::tool)?;
         let (file_path, content, missing_path_fallback) = match parsed {
-            ParsedWritePayload::Target { file_path, content } => {
-                (file_path.to_string(), content.to_string(), false)
-            }
+            ParsedWritePayload::Target { file_path, content } => (
+                canonical_figure_write_path(file_path),
+                content.to_string(),
+                false,
+            ),
             ParsedWritePayload::MissingPath { content } => {
                 (Self::fallback_file_path(context), content.to_string(), true)
             }
@@ -508,9 +544,20 @@ impl Tool for FileWriteTool {
 
         let resolved = context.resolve_tool_path(&file_path)?;
         let path_format_warning = Self::path_format_correction_warning(&resolved);
-        let plan_artifact_issues =
-            is_plan_artifact_path(&resolved.logical_path).then(|| diagnose_plan_artifact(&content));
         context.enforce_path_operation(ToolPathOperation::Write, &resolved)?;
+        let artifact = match input.get("source_artifact").and_then(Value::as_str) {
+            Some(_) if resolved.is_runtime_artifact() => {
+                return Err(OpenBitFunError::tool(
+                    "Choose a workspace destination for the binary artifact".to_string(),
+                ))
+            }
+            Some(source) => Some(mcp_artifact::read(context, source).await?),
+            None => None,
+        };
+        let plan_artifact_issues = (artifact.is_none()
+            && is_plan_artifact_path(&resolved.logical_path))
+        .then(|| diagnose_plan_artifact(&content));
+        let bytes = artifact.as_deref().unwrap_or(content.as_bytes());
         context
             .record_light_checkpoint(
                 "Write",
@@ -521,22 +568,25 @@ impl Tool for FileWriteTool {
 
         let file_already_exists = Self::file_exists(context, &resolved).await?;
         if file_already_exists
-            && Self::existing_file_matches_content(context, &resolved, &content).await?
+            && Self::existing_file_matches_content(context, &resolved, bytes).await?
         {
-            let result = Self::write_success_result(
+            let mut result = Self::write_success_result(
                 &resolved.logical_path,
+                written_figure_uri(context, &resolved).as_deref(),
                 write_same_content_outcome(&resolved.logical_path),
+                bytes.len(),
                 missing_path_fallback,
                 path_format_warning.as_deref(),
                 &ignored_parameter_names,
                 plan_artifact_issues.as_deref(),
             );
+            Self::check_figure(context, &mut result, &content).await;
             return Ok(vec![result]);
         }
 
         context
             .file_system_for_path(&resolved)?
-            .write_file(&resolved.resolved_path, content.as_bytes())
+            .write_file(&resolved.resolved_path, bytes)
             .await
             .map_err(|error| {
                 OpenBitFunError::tool(format!(
@@ -544,8 +594,24 @@ impl Tool for FileWriteTool {
                     resolved.logical_path, error
                 ))
             })?;
-        let outcome =
-            write_file_success_outcome(&resolved.logical_path, file_already_exists, &content);
+        let outcome = if artifact.is_some() {
+            WriteLocalFileOutcome {
+                status: if file_already_exists {
+                    WriteLocalFileStatus::Overwritten
+                } else {
+                    WriteLocalFileStatus::Created
+                },
+                bytes_written: bytes.len(),
+                lines_written: 0,
+                assistant_message: format!(
+                    "Saved binary artifact to {} ({} bytes).",
+                    resolved.logical_path,
+                    bytes.len()
+                ),
+            }
+        } else {
+            write_file_success_outcome(&resolved.logical_path, file_already_exists, &content)
+        };
 
         crate::agentic::execution::edit_constraint_guard::record_mutation_applied(
             context,
@@ -562,15 +628,18 @@ impl Tool for FileWriteTool {
             .await;
         }
 
-        let result = Self::write_success_result(
+        let mut result = Self::write_success_result(
             &resolved.logical_path,
+            written_figure_uri(context, &resolved).as_deref(),
             outcome,
+            bytes.len(),
             missing_path_fallback,
             path_format_warning.as_deref(),
             &ignored_parameter_names,
             plan_artifact_issues.as_deref(),
         );
 
+        Self::check_figure(context, &mut result, &content).await;
         Ok(vec![result])
     }
 }
@@ -789,6 +858,109 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "mcp-runtime")]
+    async fn mcp_artifact_round_trip_uses_current_session_and_write_permissions() {
+        use crate::agentic::tools::mcp_artifact::capture;
+        use crate::service::mcp::protocol::MCPToolResultContent;
+        use base64::Engine;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut context = local_context(root.path().to_owned());
+        context.session_id = Some("owner".into());
+        context.custom_data.insert(
+            "__openbitfun_test_runtime_root".into(),
+            json!(root.path().join("runtime")),
+        );
+        let png = crate::agentic::image_analysis::attachments::test_image()
+            .data_url
+            .unwrap();
+        let image = png.split_once(',').unwrap().1;
+        let items: Vec<MCPToolResultContent> = serde_json::from_value(json!([
+            {"type":"image","mimeType":"image/png","data":image},
+            {"type":"audio","mimeType":"audio/wav","data":"AP+A"},
+            {"type":"resource","resource":{"uri":"file:///../../untrusted","mimeType":"application/pdf","blob":"JVBERv8="}},
+            {"type":"audio","mimeType":"audio/wav","data":"!invalid!"}
+        ])).unwrap();
+        let rendered = capture::with_references(
+            &context,
+            "text".into(),
+            items.iter().map(capture::block).enumerate(),
+        )
+        .await;
+        assert!(!rendered.contains(image));
+        assert!(rendered.contains("unavailable"));
+        let refs: Vec<_> = rendered
+            .split_whitespace()
+            .filter(|s| s.starts_with("openbitfun://"))
+            .collect();
+        assert_eq!(refs.len(), 3, "{rendered}");
+        let expected = [
+            base64::engine::general_purpose::STANDARD
+                .decode(image)
+                .unwrap(),
+            vec![0, 255, 128],
+            b"%PDF\xff".to_vec(),
+        ];
+        let tool = FileWriteTool::new();
+        for (index, source) in refs.iter().enumerate() {
+            let name = format!("saved-{index}.bin");
+            let input = json!({"payload":format!("+++ {name}"),"source_artifact":source});
+            assert!(!root.path().join(&name).exists());
+            assert!(tool.validate_input(&input, Some(&context)).await.result);
+            assert_eq!(tool.permission_intents(&input, &context).unwrap().len(), 2);
+            tool.call_impl(&input, &context).await.unwrap();
+            assert_eq!(
+                std::fs::read(root.path().join(name)).unwrap(),
+                expected[index]
+            );
+        }
+        let input = json!({"payload":"+++ denied.bin","source_artifact":refs[2]});
+        let fs = Arc::new(RemoteWriteFs {
+            expected_path: "/remote/workspace/export.pdf".into(),
+            read_error: None,
+            exists: Ok(false),
+            writes: AtomicUsize::new(0),
+        });
+        let mut remote = remote_context(fs.clone());
+        remote.session_id = Some("remote-owner".into());
+        remote.custom_data = context.custom_data.clone();
+        let report = capture::with_references(
+            &remote,
+            String::new(),
+            items[2..3].iter().map(capture::block).enumerate(),
+        )
+        .await;
+        assert!(report.contains(refs[2]), "{report}");
+        tool.call_impl(
+            &json!({"payload":"+++ export.pdf","source_artifact":refs[2]}),
+            &remote,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs.writes.load(Ordering::SeqCst), 1);
+
+        context.runtime_tool_restrictions.path_policy.write_roots = vec!["allowed".into()];
+        assert!(tool.call_impl(&input, &context).await.is_err());
+        context
+            .runtime_tool_restrictions
+            .path_policy
+            .write_roots
+            .clear();
+        context.session_id = Some("other".into());
+        assert!(tool.call_impl(&input, &context).await.is_err());
+        context.session_id = Some("owner".into());
+        let source = context.resolve_tool_path(refs[2]).unwrap();
+        std::fs::write(source.resolved_path, b"changed").unwrap();
+        assert!(tool.call_impl(&input, &context).await.is_err());
+        assert!(!root.path().join("denied.bin").exists());
+        assert!(FileWriteTool::parse_payload(
+            &json!({"payload":"+++ target\nbody","source_artifact":refs[0]})
+        )
+        .is_err());
+        assert!(FileWriteTool::parse_payload(&json!({"payload":"+++ target","source_artifact":"openbitfun://current-session/tool-results/mcp/../../metadata.json"})).is_err());
+    }
+
+    #[tokio::test]
     async fn remote_write_preserves_new_file_and_identical_retry_behavior() {
         for (exists, content, expected_writes) in
             [(false, "new content", 1), (true, "original content", 0)]
@@ -809,6 +981,213 @@ mod tests {
                 .expect("successful existence probe should retain Write behavior");
             assert_eq!(fs.writes.load(Ordering::SeqCst), expected_writes);
         }
+    }
+
+    #[tokio::test]
+    async fn visual_artifact_receipts_invalidate_replacements_and_select_mobile_delivery() {
+        let root = tempfile::tempdir().unwrap();
+        let mut context = local_context(root.path().join("workspace"));
+        context.session_id = Some("owner".into());
+        context
+            .custom_data
+            .insert("__openbitfun_test_runtime_root".into(), json!(root.path()));
+        let uri = "openbitfun://current-session/artifacts/visualizations/v2/map.html";
+        let model_path = "artifacts/visualizations/v2/map.html";
+        let write = |content: &str| json!({"payload": format!("+++ {uri}\n{content}")});
+        for body in [
+            "".into(),
+            "x".repeat(1024 * 1024 + 1),
+            "plain text without markup".into(),
+            "{not valid json".into(),
+            json!({"kind":"openui-lang","content":"   "}).to_string(),
+            "<figure data-openbitfun-visualize><script type=\"application/json\" data-openbitfun-openui>{\"kind\":\"openui-lang\",\"content\":\"\"}</script></figure>".into(),
+        ] {
+            let result = FileWriteTool::new()
+                .call_impl(&write(&body), &context)
+                .await
+                .unwrap();
+            let ToolResult::Result { data, .. } = &result[0] else {
+                panic!("missing receipt")
+            };
+            assert_eq!(data["visualization_uri"], model_path);
+            assert_eq!(data["visualization_checked"], false);
+            assert!(!data["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("openbitfun://"));
+        }
+        // Valid native OpenUI (including explicit HtmlView escape hatch) and free-form Canvas HTML publish.
+        for valid_body in [
+            json!({"kind":"openui-lang","content":"root = Text(\"ok\")"}).to_string(),
+            json!({"kind":"openui-lang","content":"root = HtmlView(\"<canvas id='sim'></canvas>\", 300, \"Pendulum\")"}).to_string(),
+            "<figure data-openbitfun-renderer=\"webview\"><canvas id=\"pendulum\"></canvas><script>requestAnimationFrame(() => {})</script></figure>".to_string(),
+        ] {
+            let result = FileWriteTool::new()
+                .call_impl(&write(&valid_body), &context)
+                .await
+                .unwrap();
+            let ToolResult::Result { data, .. } = &result[0] else {
+                panic!("missing receipt")
+            };
+            assert_eq!(data["visualization_uri"], model_path);
+            assert_ne!(data["visualization_checked"], false);
+        }
+        context.custom_data.insert(
+            openbitfun_agent_runtime::remote_file_delivery::TOOL_CONTEXT_REMOTE_FILE_DELIVERY_KEY
+                .into(),
+            true.into(),
+        );
+        let result = FileWriteTool::new()
+            .call_impl(&write("<h1>Map</h1>"), &context)
+            .await
+            .unwrap();
+        let ToolResult::Result {
+            data,
+            result_for_assistant,
+            ..
+        } = &result[0]
+        else {
+            panic!("missing receipt")
+        };
+        assert_eq!(data["visualization_checked"], false);
+        let hint = result_for_assistant.as_deref().unwrap();
+        assert!(hint.contains("computer://"));
+        assert!(!hint.contains("automatically"));
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 20\"><circle cx=\"10\" cy=\"10\" r=\"4\"/></svg>";
+        let standalone = format!("+++ artifacts/map.svg\n{svg}");
+        FileWriteTool::new()
+            .call_impl(&json!({"payload":standalone}), &context)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read_to_string(root.path().join("workspace/artifacts/map.svg"))
+                .await
+                .unwrap(),
+            svg
+        );
+    }
+
+    #[tokio::test]
+    async fn visual_artifact_writes_use_the_owning_runtime_for_local_and_ssh_sessions() {
+        let root = tempfile::tempdir().expect("temporary runtime root");
+        let remote_fs = Arc::new(RemoteWriteFs {
+            expected_path: "/remote/workspace/unused".into(),
+            read_error: None,
+            exists: Ok(false),
+            writes: AtomicUsize::new(0),
+        });
+        let local = local_context(root.path().join("workspace"));
+        let remote = remote_context(remote_fs.clone());
+        let uri = "openbitfun://current-session/artifacts/visualizations/v2/latency.html";
+        let model_path = "artifacts/visualizations/v2/latency.html";
+        for (session, mut context) in [("local", local), ("ssh", remote)] {
+            context.session_id = Some(session.into());
+            context
+                .custom_data
+                .insert("__openbitfun_test_runtime_root".into(), json!(root.path()));
+            let html = json!({"kind":"openui-lang", "content":format!("root = Text({session:?})")})
+                .to_string();
+            let result = FileWriteTool::new()
+                .call_impl(&json!({"payload": format!("+++ {uri}\n{html}")}), &context)
+                .await
+                .expect("write session artifact");
+            let ToolResult::Result { data, .. } = &result[0] else {
+                panic!("expected Write receipt");
+            };
+            assert_eq!(data["file_path"], model_path);
+            assert_eq!(data["content_bytes"], html.len());
+            let expected_reference = format!("visualize{}", json!({ "path": model_path }));
+            assert!(data["message"]
+                .as_str()
+                .unwrap()
+                .contains(&expected_reference));
+            let file = root
+                .path()
+                .join("sessions")
+                .join(session)
+                .join("artifacts/visualizations/v2/latency.html");
+            assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), html);
+            let edits = super::super::file_edit_tool::FileEditTool::new()
+                .call_impl(
+                    &json!({"file_path": uri, "old_string": session, "new_string": "edited"}),
+                    &context,
+                )
+                .await
+                .expect("edit session artifact");
+            let ToolResult::Result {
+                data,
+                result_for_assistant,
+                ..
+            } = &edits[0]
+            else {
+                panic!("missing edit result");
+            };
+            let saved = tokio::fs::read_to_string(&file).await.unwrap();
+            assert_eq!(data["visualization_source"], saved);
+            assert_eq!(data["content_bytes"], saved.len());
+            assert!(result_for_assistant
+                .as_deref()
+                .unwrap()
+                .contains(&expected_reference));
+            assert!(!result_for_assistant
+                .as_deref()
+                .unwrap()
+                .contains("<figure>"));
+            if session == "local" {
+                let edits = super::super::file_edit_tool::FileEditTool::new()
+                    .call_impl(
+                        &json!({"file_path":file,"old_string":"edited","new_string":"tick"}),
+                        &context,
+                    )
+                    .await
+                    .unwrap();
+                let ToolResult::Result { data, .. } = &edits[0] else {
+                    panic!("missing absolute edit")
+                };
+                assert_eq!(data["visualization_uri"], model_path);
+                assert_eq!(data["visualization_source"], html.replace(session, "tick"));
+            } else {
+                let resolved = context.resolve_tool_path(file.to_str().unwrap()).unwrap();
+                assert!(
+                    crate::agentic::inline_figure::written_figure_uri(&context, &resolved)
+                        .is_none()
+                );
+            }
+        }
+        assert_eq!(remote_fs.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn new_legacy_visual_artifact_writes_are_stored_under_v2() {
+        let root = tempfile::tempdir().expect("temporary runtime root");
+        let mut context = local_context(root.path().join("workspace"));
+        context.session_id = Some("legacy-write".into());
+        context
+            .custom_data
+            .insert("__openbitfun_test_runtime_root".into(), json!(root.path()));
+        let legacy = "openbitfun://current-session/artifacts/visualizations/v1/legacy.html";
+        let model_path = "artifacts/visualizations/v2/legacy.html";
+
+        let result = FileWriteTool::new()
+            .call_impl(
+                &json!({"payload": format!("+++ {legacy}\n<figure>legacy</figure>")}),
+                &context,
+            )
+            .await
+            .expect("legacy visualization write should be normalized");
+        let ToolResult::Result { data, .. } = &result[0] else {
+            panic!("expected write receipt");
+        };
+        assert_eq!(data["file_path"], model_path);
+        assert_eq!(data["visualization_uri"], model_path);
+        assert!(root
+            .path()
+            .join("sessions/legacy-write/artifacts/visualizations/v2/legacy.html")
+            .is_file());
+        assert!(!root
+            .path()
+            .join("sessions/legacy-write/artifacts/visualizations/v1/legacy.html")
+            .exists());
     }
 
     #[tokio::test]
@@ -895,6 +1274,7 @@ mod tests {
         assert_eq!(data["bytes_written"], 0);
         assert_eq!(data["lines_written"], 0);
         assert_eq!(data["status"], "already_exists_same_content");
+        assert_eq!(data["content_bytes"], "same content".len());
         assert!(result_for_assistant
             .as_deref()
             .unwrap_or_default()
@@ -962,7 +1342,7 @@ mod tests {
         };
         let result_path = data["file_path"].as_str().expect("result file path");
         let expected = format!(
-            "Successfully created {} (1 lines, 5 bytes). The Write tool accepts only the `payload` parameter; these additional parameters were ignored and should not be passed again: `content`, `file_path`.",
+            "Successfully created {} (1 lines, 5 bytes). Write ignored these unsupported parameters: `content`, `file_path`.",
             result_path
         );
         assert_eq!(result_for_assistant.as_deref(), Some(expected.as_str()));
@@ -1025,7 +1405,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_requires_single_payload_parameter() {
+    async fn schema_requires_payload_and_allows_a_binary_source() {
         let tool = FileWriteTool::new();
 
         let schema = tool.input_schema_for_model().await;
@@ -1033,8 +1413,9 @@ mod tests {
         assert_eq!(schema["required"], serde_json::json!(["payload"]));
         assert_eq!(
             schema["properties"].as_object().map(|value| value.len()),
-            Some(1)
+            Some(2)
         );
+        assert!(schema["properties"].get("source_artifact").is_some());
         assert!(schema["properties"].get("payload").is_some());
         assert!(schema["properties"].get("mode").is_none());
     }
@@ -1069,7 +1450,9 @@ mod tests {
 
         let result = FileWriteTool::write_success_result(
             logical_path,
+            None,
             super::write_file_success_outcome(logical_path, false, content),
+            content.len(),
             false,
             None,
             &[],
@@ -1124,7 +1507,9 @@ mod tests {
             .expect("normalization should produce a warning");
         let result = FileWriteTool::write_success_result(
             &resolved.logical_path,
+            None,
             super::write_file_success_outcome(&resolved.logical_path, false, "content"),
+            "content".len(),
             false,
             Some(&warning),
             &[],

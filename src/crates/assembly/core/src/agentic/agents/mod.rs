@@ -14,11 +14,12 @@ use async_trait::async_trait;
 pub use definitions::custom::{CustomMode, CustomSubagent, CustomSubagentKind};
 #[cfg(feature = "external-sources")]
 pub(crate) use definitions::external::ExternalProvidedAgent;
-pub use definitions::hidden::{CodeReviewAgent, DeepReviewAgent, OpenBitFunAgent};
+pub use definitions::hidden::{
+    CodeReviewAgent, DeepReviewAgent, OpenBitFunAgent, PersonalWhiteboardAgent,
+};
 use definitions::modes::PaperWritingAgent;
 pub use definitions::modes::{
-    ClawMode, CoworkMode, CreativeHarness, DeepResearchMode, MinimalHarness, StandardHarness,
-    UltimateHarness,
+    ClawMode, CreativeHarness, DeepResearchMode, MinimalHarness, StandardHarness, UltimateHarness,
 };
 pub use definitions::review::{ReviewFixerAgent, ReviewJudgeAgent, ReviewWorkerAgent};
 pub use definitions::shared::ReadonlySubagent;
@@ -49,8 +50,8 @@ pub use registry::catalog::{builtin_agent_specs, BuiltinAgentSpec};
 pub(crate) use registry::external_subagent_runtime_key;
 pub(crate) use registry::initialize_global_agent_registry_for_profile;
 pub use registry::types::{
-    subagent_source_from_custom_kind, AgentCategory, AgentInfo, AgentSource, AgentToolPolicy,
-    CustomSubagentConfig, SubAgentSource, SubagentListScope, SubagentQueryContext,
+    subagent_source_from_custom_kind, AgentCategory, AgentInfo, AgentMutability, AgentSource,
+    AgentToolPolicy, CustomSubagentConfig, SubAgentSource, SubagentListScope, SubagentQueryContext,
     SubagentStateReason,
 };
 pub use registry::visibility::{
@@ -87,6 +88,7 @@ static EMPTY_PERMISSION_CONSTRAINTS: std::sync::LazyLock<PermissionConstraintLay
 pub fn standard_harness_tools() -> Vec<String> {
     vec![
         "AgentSpawn".to_string(),
+        "AgentFork".to_string(),
         "AgentSendInput".to_string(),
         "AgentControl".to_string(),
         "AgentList".to_string(),
@@ -94,8 +96,6 @@ pub fn standard_harness_tools() -> Vec<String> {
         "AgentWait".to_string(),
         "Read".to_string(),
         "view_image".to_string(),
-        "analyze_image".to_string(),
-        "generate_image".to_string(),
         "Write".to_string(),
         "Edit".to_string(),
         "Delete".to_string(),
@@ -114,23 +114,34 @@ pub fn standard_harness_tools() -> Vec<String> {
         "get_goal".to_string(),
         "create_goal".to_string(),
         "update_goal".to_string(),
-        "GenerativeUI".to_string(),
+        "FindSkill".to_string(),
         "Skill".to_string(),
         "AskUserQuestion".to_string(),
         "ReviewPlatform".to_string(),
+        "Worktree".to_string(),
+        "GetFileDiff".to_string(),
+        "ListWorkspaces".to_string(),
+        "SessionControl".to_string(),
+        "SessionMessage".to_string(),
+        "SessionHistory".to_string(),
         "OpenBitFunControl".to_string(),
         "ControlHub".to_string(),
-        // A MiniApp is a Web page this product hosts, so operating one belongs
-        // to the same surface family as ControlHub: the Agent opens the app in
-        // the window the user is watching instead of driving a copy elsewhere.
-        // The tool stays deferred and degrades honestly when no surface exists.
-        "MiniAppBrowser".to_string(),
         // Pairs with ControlHub: its `wait` sends anything repeating, or
         // further out than an hour, to Cron rather than holding the turn open
         // for the interval.
         "Cron".to_string(),
         "PageManage".to_string(),
+        // `NativeUI` stays out until the desktop runner can show its cards:
+        // NSH 0.7.1 draws a second embedded engine in one process in the wrong
+        // place (`src/apps/desktop-nsh/native/src/runner/genui_card.rs`).
     ]
+    .into_iter()
+    .chain(
+        openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS
+            .iter()
+            .map(|name| (*name).to_owned()),
+    )
+    .collect()
 }
 
 /// Agent trait defining the interface for all agents
@@ -288,6 +299,7 @@ mod tests {
 
         for collaboration_tool in [
             "AgentSpawn",
+            "AgentFork",
             "AgentSendInput",
             "AgentControl",
             "AgentList",
@@ -318,8 +330,6 @@ mod tests {
 
         let mut expected = shared_tools;
         expected.push("ComputerUse".to_string());
-        expected.push("DesktopCard".to_string());
-        expected.push("GenOfficeFile".to_string());
         assert_eq!(StandardHarness::new().default_tools(), expected);
     }
 
@@ -336,13 +346,10 @@ mod desktop_tool_tests {
     use super::*;
     #[test]
     fn document_producing_modes_include_office_file_generation() {
-        let modes: Vec<Box<dyn Agent>> = vec![
-            Box::new(StandardHarness::new()),
-            Box::new(UltimateHarness::new()),
-            Box::new(CreativeHarness::new()),
-            Box::new(ClawMode::new()),
-        ];
-        for mode in modes {
+        for mode in [
+            Box::new(CreativeHarness::new()) as Box<dyn Agent>,
+            Box::new(ClawMode::new()) as Box<dyn Agent>,
+        ] {
             assert!(
                 mode.default_tools()
                     .iter()
@@ -351,13 +358,101 @@ mod desktop_tool_tests {
                 mode.id()
             );
         }
+        for coding_only in [
+            Box::new(StandardHarness::new()) as Box<dyn Agent>,
+            Box::new(UltimateHarness::new()) as Box<dyn Agent>,
+            Box::new(MinimalHarness::new()) as Box<dyn Agent>,
+        ] {
+            assert!(
+                !coding_only
+                    .default_tools()
+                    .iter()
+                    .any(|name| name == "GenOfficeFile"),
+                "{} should not clutter coding defaults with GenOfficeFile",
+                coding_only.id()
+            );
+        }
+    }
+
+    #[test]
+    fn primary_modes_expose_control_plane_and_coding_modes_expose_git_tools() {
+        let primary_modes: Vec<Box<dyn Agent>> = vec![
+            Box::new(StandardHarness::new()),
+            Box::new(UltimateHarness::new()),
+            Box::new(CreativeHarness::new()),
+            Box::new(ClawMode::new()),
+        ];
+        for mode in primary_modes {
+            let tools = mode.default_tools();
+            for required in [
+                "AgentFork",
+                "ListWorkspaces",
+                "SessionControl",
+                "SessionMessage",
+                "SessionHistory",
+                "OpenBitFunControl",
+                "ControlHub",
+                "Cron",
+                "view_image",
+            ] {
+                assert!(
+                    tools.iter().any(|name| name == required),
+                    "{} should expose {required} by default",
+                    mode.id()
+                );
+            }
+            for retired in ["Playbook", "TodoWrite", "GetTime", "Task", "analyze_image"] {
+                assert!(
+                    !tools.iter().any(|name| name == retired),
+                    "{} should not expose retired tool {retired}",
+                    mode.id()
+                );
+            }
+        }
+        let coding_modes: Vec<Box<dyn Agent>> = vec![
+            Box::new(StandardHarness::new()),
+            Box::new(UltimateHarness::new()),
+            Box::new(CreativeHarness::new()),
+        ];
+        for mode in coding_modes {
+            let tools = mode.default_tools();
+            for required in ["Worktree", "ReviewPlatform", "GetFileDiff", "PortForward"] {
+                assert!(
+                    tools.iter().any(|name| name == required),
+                    "{} should expose coding tool {required} by default",
+                    mode.id()
+                );
+            }
+        }
+        let claw_tools = ClawMode::new().default_tools();
+        for coding_only in [
+            "Worktree",
+            "ReviewPlatform",
+            "GetFileDiff",
+            "PortForward",
+            "ListModels",
+        ] {
+            assert!(
+                !claw_tools.iter().any(|name| name == coding_only),
+                "Claw should exclude developer/infra tool {coding_only} by default"
+            );
+        }
+        let assistant_tools = OpenBitFunAgent.default_tools();
+        for required in [
+            "OpenBitFunControl",
+            "ListWorkspaces",
+            "ListModels",
+            "Worktree",
+            "Cron",
+        ] {
+            assert!(assistant_tools.iter().any(|name| name == required));
+        }
     }
 
     #[test]
     fn main_desktop_modes_include_computer_use() {
         let modes: Vec<Box<dyn Agent>> = vec![
             Box::new(ClawMode::new()),
-            Box::new(CoworkMode::new()),
             Box::new(StandardHarness::new()),
             Box::new(CreativeHarness::new()),
         ];
@@ -370,6 +465,13 @@ mod desktop_tool_tests {
                 mode.id()
             );
         }
+        assert!(
+            !UltimateHarness::new()
+                .default_tools()
+                .iter()
+                .any(|name| name == "ComputerUse"),
+            "Ultimate planner delegates execution and stays focused on engineering orchestration"
+        );
         let config = crate::service::config::types::AgentProfileConfig {
             removed_tools: vec!["ComputerUse".to_string()],
             ..Default::default()

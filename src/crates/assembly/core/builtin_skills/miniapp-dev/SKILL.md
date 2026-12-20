@@ -53,12 +53,9 @@ description: 'Generate, operate, and refine OpenBitFun MiniApps. Use when the us
 
 - 解决什么问题
 - 谁使用
-- 要读写哪些路径
-- 要不要读工作区文件
-- 要执行哪些命令
-- 要不要执行命令
-- 要访问哪些域名
-- 要不要联网
+- 要读写哪些路径（是否需要读工作区文件）
+- 要执行哪些命令（或无需执行命令）
+- 要访问哪些域名（或无需联网）
 - 要不要持久化状态
 - 要不要多语言
 - 要不要 Tweaks 这类运行时可调变体
@@ -105,8 +102,8 @@ description: 'Generate, operate, and refine OpenBitFun MiniApps. Use when the us
 ### 4. 选择正确的编辑流程
 
 操作已有 MiniApp 的主路径是：`inspect-app` 读源码理解业务函数和参数 →
-`MiniAppBrowser.open` 连接当前实例 → `observe_bridge` 读取当前业务状态 →
-`act_bridge` 调用语义动作 → 用动作返回的状态确认结果，必要时再次观察。
+`MiniAppBrowser`（`action: "open"`）连接当前实例 → `observe_bridge` 读取当前业务状态 →
+`act_bridge`（传入 `sessionId` 与 `bridgeAction`）调用语义动作 → 用动作返回的状态确认结果，必要时再次观察。
 源码说明实现，不能代替当前状态；观察必须包含用户尚未保存的输入和选择。
 
 日常操作不要通过修改源码、`update-app`、`FinalizeMiniApp`、重载或切换呈现来获得控制能力。
@@ -201,7 +198,7 @@ Node.js 或本地目录。更新前先读取应用，使用它的 `appId` 和 `e
 系统控件遵循宿主平台：macOS 保留原生红绿灯，Windows 复用主应用右侧窗口按钮。
 只定制标题、应用按钮和语义配色，不移动或重绘系统控件。
 配置字段与图标列表见 `api-reference.md` 的 MiniApp window chrome。
-不要在应用内容中再复制原生窗口按钮，也不要直接调用 Tauri。
+不要在应用内容中再复制原生窗口按钮，也不要假设或调用宿主私有底层 API。
 
 ### 6. 只使用真实存在的宿主能力
 
@@ -350,7 +347,7 @@ await app.fs.readFile(...)
 
 用户明确要求把 MiniApp 发布/上架到市场时，用 `PublishMiniApp` 工具：
 
-- 传 `app_id` 和 1–5 张截图路径（PNG/JPEG/WebP，单张 ≤ 5 MiB）。
+- 传 `app_id`（或 `app_name`）和 `listing_image_paths`（1–5 张 PNG/JPEG/WebP 截图路径，单张 ≤ 5 MiB）。
   没有截图时先向用户要，或请用户在「市场 → 我的投稿」用「截取当前画面」生成。
 - **截图比例用 16:9，推荐 1920×1080**。市场网页和 OpenBitFun 桌面端都按 16:9
   居中裁剪显示，非 16:9 的图会被切掉边缘。第一张是列表卡片封面，选最能说明

@@ -14,7 +14,11 @@ pub mod types;
 pub mod workspace_state;
 
 #[cfg(feature = "ssh-remote")]
-pub use openbitfun_services_integrations::remote_ssh::dispatch_ssh;
+pub use openbitfun_services_integrations::remote_ssh::{
+    connection, dispatch_ssh, link_supervisor, transfer, wsl,
+};
+#[cfg(feature = "ssh-remote")]
+pub mod host;
 pub use openbitfun_services_integrations::remote_ssh::{
     build_remote_git_command, search_remote_file_names, shell_quote_posix, RemoteFileNameSearch,
 };

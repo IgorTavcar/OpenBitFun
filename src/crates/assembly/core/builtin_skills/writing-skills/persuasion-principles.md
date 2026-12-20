@@ -33,17 +33,17 @@ LLMs respond to the same persuasion principles as humans. Understanding this psy
 **How it works in skills:**
 - Require announcements: "Announce skill usage"
 - Force explicit choices: "Choose A, B, or C"
-- Use tracking: TodoWrite for checklists
+- Use tracking: explicit step checklists (e.g. `create_goal`/`update_goal` or markdown checklists)
 
 **When to use:**
 - Ensuring skills are actually followed
 - Multi-step processes
 - Accountability mechanisms
 
-**Example:**
+**Example (illustrative framing — do not override a mode's anti-narration rule for routine `Skill` calls):**
 ```markdown
-✅ When you find a skill, you MUST announce: "I'm using [Skill Name]"
-❌ Consider letting your partner know which skill you're using.
+✅ Before deploying, state which verification checks ran and their pass/fail status.
+❌ Consider mentioning which checks you ran before deploying.
 ```
 
 ### 3. Scarcity
@@ -80,8 +80,8 @@ LLMs respond to the same persuasion principles as humans. Understanding this psy
 
 **Example:**
 ```markdown
-✅ Checklists without TodoWrite tracking = steps get skipped. Every time.
-❌ Some people find TodoWrite helpful for checklists.
+✅ Multi-step workflows without explicit checklist tracking = steps get skipped. Every time.
+❌ Some people find checklists helpful for multi-step workflows.
 ```
 
 ### 5. Unity

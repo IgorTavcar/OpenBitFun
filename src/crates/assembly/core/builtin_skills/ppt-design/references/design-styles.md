@@ -588,4 +588,4 @@ typography. The data tells a story of dramatic channel shift.
 **版本**：v2.1
 **更新日期**：2026-02-13
 **适用场景**：网页/PPT/PDF/信息图/封面/配图/App等所有视觉设计
-**与 image-to-slides 联动**：PPT场景可直接引用本文件风格，通过 image-to-slides skill 执行生成
+**与 ppt-design 联动**：PPT 场景可直接引用本文件视觉意图，但必须服从 `SKILL.md` 的 1280×720px 可编辑 authoring 契约（纯色、无渐变/阴影依赖）。

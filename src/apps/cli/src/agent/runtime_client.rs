@@ -370,6 +370,7 @@ impl CliWorkspacePaths {
 pub(crate) struct CliAgentRuntimeClient {
     backend: CliAgentRuntimeBackend,
     context_reload: Option<Arc<dyn AgentContextReloadPort>>,
+    session_commands: Option<Arc<openbitfun_core::agentic::coordination::DialogScheduler>>,
     approval_policy: Arc<RwLock<CliApprovalPolicy>>,
     workspace_paths: Arc<RwLock<CliWorkspacePaths>>,
     /// Session ID — uses Mutex for interior mutability
@@ -408,6 +409,7 @@ impl CliAgentRuntimeClient {
         paths.workspace_kind = Some(runtime.workspace().workspace_kind.clone());
         Self {
             backend: CliAgentRuntimeBackend::Embedded(runtime.agent_runtime().clone()),
+            session_commands: Some(runtime.compatibility().dialog_scheduler().clone()),
             context_reload: Some(Arc::new(runtime.compatibility().clone())),
             approval_policy: Arc::new(RwLock::new(runtime.approval_policy())),
             workspace_paths: Arc::new(RwLock::new(paths)),
@@ -444,6 +446,7 @@ impl CliAgentRuntimeClient {
         Self {
             backend: CliAgentRuntimeBackend::Shared(client),
             context_reload: None,
+            session_commands: None,
             approval_policy: Arc::new(RwLock::new(CliApprovalPolicy::Ask)),
             workspace_paths: Arc::new(RwLock::new(paths)),
             session_id,
@@ -470,6 +473,7 @@ impl CliAgentRuntimeClient {
         Self {
             backend: CliAgentRuntimeBackend::Embedded(runtime),
             context_reload: None,
+            session_commands: None,
             approval_policy: Arc::new(RwLock::new(CliApprovalPolicy::Ask)),
             workspace_paths: Arc::new(RwLock::new(paths)),
             session_id: Arc::new(Mutex::new(None)),
@@ -1017,6 +1021,37 @@ impl CliAgentRuntimeClient {
             return Err(anyhow::anyhow!("Session {session_id} is not attached"));
         }
         self.resolve_session_workspace_binding(session_id).await
+    }
+
+    pub(crate) async fn prune_session(
+        &self,
+        session_id: &str,
+        keep: usize,
+    ) -> Result<openbitfun_product_domains::context_prune::ContextPruneResult> {
+        match &self.backend {
+            CliAgentRuntimeBackend::Embedded(_) => self
+                .session_commands
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Session context pruning is unavailable"))?
+                .prune_session(session_id, keep)
+                .await
+                .map_err(Into::into),
+            CliAgentRuntimeBackend::Shared(client) => {
+                if !client.capabilities().context_prune {
+                    anyhow::bail!("The shared runtime does not support /prune");
+                }
+                match client
+                    .request(RuntimeIpcOperation::PruneSession {
+                        session_id: session_id.into(),
+                        keep,
+                    })
+                    .await?
+                {
+                    RuntimeIpcOperationResult::SessionPruned { prune } => Ok(prune),
+                    _ => Err(unexpected_shared_result("prune_session")),
+                }
+            }
+        }
     }
 
     pub(crate) async fn reload_context(&self, request: AgentContextReloadRequest) -> Result<()> {

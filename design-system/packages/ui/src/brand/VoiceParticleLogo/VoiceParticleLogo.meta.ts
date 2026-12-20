@@ -10,6 +10,6 @@ export const voiceParticleLogoMeta = {
     { name: "active", type: "boolean", defaultValue: "true" },
     { name: "formation", type: "number (0 = solid, 1 = particles)", defaultValue: "1" },
   ],
-  states: ["idle", "paused", "reduced-motion"],
+  states: ["idle", "paused"],
   tokens: ["color.content.onDark", "color.content.onLight"],
 } as const satisfies ComponentMeta;

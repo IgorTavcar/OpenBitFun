@@ -22,10 +22,6 @@ const CATALOG_PROMPT_SOURCES: &[(&str, &[u8])] = &[
         include_bytes!("../prompts/agents/computer_use_mode.md"),
     ),
     (
-        "cowork_mode",
-        include_bytes!("../prompts/agents/cowork_mode.md"),
-    ),
-    (
         "creative_mode",
         include_bytes!("../prompts/agents/creative_mode.md"),
     ),
@@ -62,6 +58,10 @@ const CATALOG_PROMPT_SOURCES: &[(&str, &[u8])] = &[
         include_bytes!("../prompts/agents/paper_writing_agent.md"),
     ),
     (
+        "personal_whiteboard",
+        include_bytes!("../prompts/agents/personal_whiteboard.md"),
+    ),
+    (
         "phase1_system",
         include_bytes!("../prompts/memories/phase1_system.md"),
     ),
@@ -84,6 +84,10 @@ const CATALOG_PROMPT_SOURCES: &[(&str, &[u8])] = &[
     (
         "review_worker_agent",
         include_bytes!("../prompts/agents/review_worker_agent.md"),
+    ),
+    (
+        "session_whiteboard",
+        include_bytes!("../prompts/shared/session_whiteboard.md"),
     ),
     (
         "standard_mode",
@@ -271,6 +275,9 @@ fn computer_use_prompt_preserves_background_observation_and_input_contract() {
         "Never enable permissions yourself",
         "Permission denial or user Disconnect is not a technical limitation to work around",
         "Use `app_batch` by default when several inputs are already decided",
+        "`foreground-only-key-chords-v1`",
+        "`background-image-scroll-v1`",
+        "verify focus, then use global `key_chord` separately",
         "Begin a new user GUI task with `start_control` once",
         "`include_image: false`",
         "never replay completed steps or the whole batch",
@@ -341,7 +348,7 @@ fn creative_prompt_fetches_creative_skills_on_demand_and_keeps_product_owners() 
     }
     let normalized = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     for required in [
-        "They are not bundled with OpenBitFun and do not appear in the `Skill` listing",
+        "They are not bundled with OpenBitFun and do not appear in `FindSkill`",
         "https://raw.githubusercontent.com/<owner>/<repo>/HEAD/<path>",
         "git clone --depth 1 --filter=blob:none --sparse",
         "Never check out a whole HyperFrames or onetake repository",
@@ -372,7 +379,12 @@ fn creative_prompt_fetches_creative_skills_on_demand_and_keeps_product_owners() 
 
 #[test]
 fn computer_use_delegation_preserves_user_scope_in_parents_and_child() {
-    for name in ["claw_mode", "standard_mode", "cowork_mode", "creative_mode"] {
+    for name in [
+        "claw_mode",
+        "standard_mode",
+        "ultimate_mode",
+        "creative_mode",
+    ] {
         let prompt = agent_prompt(name).unwrap();
         assert!(prompt.contains("{COMPUTER_USE_GUIDANCE}"), "{name}");
         assert!(
@@ -382,18 +394,12 @@ fn computer_use_delegation_preserves_user_scope_in_parents_and_child() {
     }
     let prompt = agent_prompt("general_purpose_agent").unwrap();
     assert!(
-        prompt.contains("preserve the original user's request"),
-        "general_purpose_agent"
+        !prompt.contains("## Desktop work"),
+        "general_purpose_agent does not have ComputerUse and must not carry phantom desktop instructions"
     );
     assert!(
-        prompt.contains("Default to background app control"),
-        "general_purpose_agent"
-    );
-    assert!(prompt.contains("do not require the user to select or share an app"));
-    assert!(prompt.contains("without an extra approval solely for your wording"));
-    assert!(
-        prompt.contains("unless the original user required background-only/no-disruption"),
-        "general_purpose_agent"
+        !prompt.contains("app_batch"),
+        "general_purpose_agent must not reference unavailable ComputerUse actions"
     );
     let prompt = agent_prompt("computer_use_mode").unwrap();
     assert!(prompt.contains("even when delivered in a user-role message"));
@@ -406,8 +412,8 @@ fn computer_use_delegation_preserves_user_scope_in_parents_and_child() {
 fn main_desktop_prompts_use_direct_visual_batches_without_mandatory_delegation() {
     for name in [
         "claw_mode",
-        "cowork_mode",
         "standard_mode",
+        "ultimate_mode",
         "creative_mode",
         "computer_use_mode",
     ] {
@@ -438,5 +444,23 @@ fn main_desktop_prompts_use_direct_visual_batches_without_mandatory_delegation()
         assert!(!prompt.contains(
             "If delegation is unavailable, explain that the task needs the Computer Use mode"
         ));
+    }
+}
+
+#[test]
+fn primary_mode_prompts_reply_briefly_in_plain_text_before_starting_work() {
+    for name in [
+        "claw_mode",
+        "standard_mode",
+        "ultimate_mode",
+        "creative_mode",
+    ] {
+        let prompt = agent_prompt(name).unwrap();
+        assert!(
+            prompt.contains(
+                "Before starting work on a user request, first reply with one brief plain-text sentence stating what you are about to do, then proceed immediately."
+            ),
+            "{name} should instruct a brief plain-text reply before starting work"
+        );
     }
 }

@@ -208,6 +208,28 @@ impl RemoteFileService {
         manager.sftp_read(connection_id, path).await
     }
 
+    /// Reads at most `limit` bytes starting at `offset` from a remote file without
+    /// buffering the entire file into memory.
+    pub async fn read_file_range(
+        &self,
+        connection_id: &str,
+        path: &str,
+        offset: u64,
+        limit: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut reader = self.open_read(connection_id, path).await?;
+        if offset > 0 {
+            reader.seek(std::io::SeekFrom::Start(offset)).await?;
+        }
+        let mut bytes = Vec::with_capacity(limit.min(4 * 1024 * 1024) as usize);
+        reader.take(limit).read_to_end(&mut bytes).await?;
+        Ok(bytes)
+    }
+
     /// Read a file from the remote server via SFTP with chunked progress
     /// reporting. `on_progress` is called with `(bytes_read, total_size)`
     /// after each chunk.
@@ -603,6 +625,37 @@ impl RemoteFileService {
         } else {
             manager.sftp_rmdir(connection_id, path).await
         }
+    }
+
+    /// SFTP v3 standard RENAME fails if newpath exists. On shell workspaces
+    /// address the parent explicitly, so mv -n never nests into an existing
+    /// destination directory. A skipped move is a collision, not success.
+    pub async fn rename_new(
+        &self,
+        connection_id: &str,
+        from: &str,
+        to: &str,
+    ) -> anyhow::Result<()> {
+        let manager = self.get_manager(connection_id).await?;
+        if !manager.is_shell_workspace(connection_id).await {
+            return manager.sftp_rename(connection_id, from, to).await;
+        }
+        let (parent, name) = to
+            .rsplit_once('/')
+            .ok_or_else(|| anyhow::anyhow!("Expected an absolute destination"))?;
+        if from.rsplit('/').next() != Some(name) {
+            anyhow::bail!("No-replace move requires matching entry names");
+        }
+        let source = crate::remote_ssh::shell::quote_arg(from);
+        let parent =
+            crate::remote_ssh::shell::quote_arg(if parent.is_empty() { "/" } else { parent });
+        let command =
+            format!("mv -n -- {source} {parent} && [ ! -e {source} ] && [ ! -L {source} ]");
+        let (_, stderr, code) = manager.execute_command(connection_id, &command).await?;
+        if code != 0 {
+            anyhow::bail!("Container no-replace move failed: {stderr}");
+        }
+        Ok(())
     }
 
     /// Rename/move a remote file or directory via SFTP

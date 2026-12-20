@@ -276,7 +276,6 @@ async fn remote_workspace_load_publishes_an_empty_project_set_and_keeps_user_age
 fn top_level_modes_default_to_auto() {
     for agent_type in [
         "Standard",
-        "Cowork",
         "Creative",
         "Claw",
         "DeepResearch",
@@ -285,6 +284,25 @@ fn top_level_modes_default_to_auto() {
     ] {
         assert_eq!(default_model_id_for_builtin_agent(agent_type), "primary");
     }
+}
+
+#[tokio::test]
+async fn retired_cowork_mode_is_unlisted_but_resolves_legacy_sessions_to_standard() {
+    let registry = AgentRegistry::new();
+    let modes = registry.get_modes_info().await;
+    assert!(
+        !modes
+            .iter()
+            .any(|mode| mode.id.eq_ignore_ascii_case("cowork")),
+        "Cowork must not be exposed as a selectable built-in mode"
+    );
+    assert!(!registry.check_agent_exists("Cowork"));
+    assert!(registry.get_mode_agent("Cowork").is_none());
+
+    let fallback = registry
+        .get_agent("Cowork", None)
+        .expect("legacy Cowork sessions should still resolve transparently to Standard");
+    assert_eq!(fallback.id(), "Standard");
 }
 
 #[test]
@@ -411,7 +429,7 @@ fn creation_tools_default_only_to_creative_mode() {
 }
 
 #[test]
-fn desktop_cards_default_to_standard_ultimate_creative_and_claw_modes() {
+fn desktop_cards_default_to_creative_and_claw_modes() {
     for spec in builtin_agent_specs()
         .iter()
         .filter(|spec| spec.category == AgentCategory::Mode)
@@ -421,7 +439,7 @@ fn desktop_cards_default_to_standard_ultimate_creative_and_claw_modes() {
             mode.default_tools()
                 .iter()
                 .any(|tool| tool == "DesktopCard"),
-            matches!(mode.id(), "Standard" | "Ultimate" | "Creative" | "Claw"),
+            matches!(mode.id(), "Creative" | "Claw"),
             "DesktopCard has unexpected default exposure in {}",
             mode.id()
         );
@@ -433,8 +451,7 @@ fn every_builtin_mode_with_control_hub_can_also_schedule_with_cron() {
     // ControlHub's `wait` documentation tells the agent to schedule anything
     // repeating — or further out than an hour — with Cron instead of holding
     // the turn open. A mode that offers one without the other sends the agent
-    // after a tool that is not in its list; Cowork answered a "check every 30
-    // minutes" request with "I have no cron tool" for exactly this reason.
+    // after a tool that is not in its list.
     for spec in builtin_agent_specs()
         .iter()
         .filter(|spec| spec.category == AgentCategory::Mode)
@@ -459,24 +476,24 @@ fn builtin_modes_carrying_the_environment_tools_can_forward_a_port_they_opened()
     // Agent then reinvents the feature as hand-written `ssh -L` instructions
     // for the user to run.
     //
-    // Cron is the marker for "carries the environment-control set" rather than
-    // ExecCommand, which even the deliberately narrow modes have: `minimal` is
-    // a fixed six-tool manifest and `Ultra` is a planner whose workers do the
-    // running, and neither carries Git or Cron either.
+    // Worktree is the marker for coding/development modes carrying the full
+    // developer environment set (`Standard`, `Creative`, `Ultimate`), rather
+    // than `ExecCommand` or `Cron`, which personal/research modes (`Claw`,
+    // `DeepResearch`) and narrow modes (`Minimal`) carry without developer
+    // SSH tunnel / git worktree tooling.
     for spec in builtin_agent_specs()
         .into_iter()
         .filter(|spec| spec.category == AgentCategory::Mode)
     {
         let mode = (spec.factory)();
         let default_tools = mode.default_tools();
-        let runs_commands = default_tools.iter().any(|tool| tool == "ExecCommand");
-        let schedules = default_tools.iter().any(|tool| tool == "Cron");
-        if !(runs_commands && schedules) {
+        let carries_dev_env = default_tools.iter().any(|tool| tool == "Worktree");
+        if !carries_dev_env {
             continue;
         }
         assert!(
             default_tools.iter().any(|tool| tool == "PortForward"),
-            "builtin mode {} can run commands but cannot forward a port it opened",
+            "builtin coding mode {} carries developer workspace tools but cannot forward a port it opened",
             mode.id()
         );
     }
@@ -518,10 +535,10 @@ async fn builtin_subagent_model_fallbacks_use_fast_except_memory_phase2() {
         );
         assert_eq!(
             registry
-                .get_model_id_for_agent(agent_type, None)
-                .await
-                .unwrap(),
-            "fast"
+                .model_preference_for_agent(agent_type, None)
+                .unwrap()
+                .as_deref(),
+            Some("fast")
         );
     }
     assert_eq!(
@@ -530,10 +547,10 @@ async fn builtin_subagent_model_fallbacks_use_fast_except_memory_phase2() {
     );
     assert_eq!(
         registry
-            .get_model_id_for_agent("MemoryPhase2", None)
-            .await
-            .unwrap(),
-        "primary"
+            .model_preference_for_agent("MemoryPhase2", None)
+            .unwrap()
+            .as_deref(),
+        Some("primary")
     );
 }
 
@@ -1787,10 +1804,10 @@ async fn external_routes_use_the_same_workspace_id_for_all_operations() {
     assert_eq!(routed_entry.agent.id(), runtime_key);
     assert_eq!(
         registry
-            .get_model_id_for_agent("canonical-profile", Some(&workspace_alias))
-            .await
-            .expect("external logical id should resolve a model fallback"),
-        default_model_id_for_builtin_agent("canonical-profile").to_string()
+            .model_preference_for_agent("canonical-profile", Some(&workspace_alias))
+            .expect("external logical id should resolve a model fallback")
+            .as_deref(),
+        Some(default_model_id_for_builtin_agent("canonical-profile"))
     );
     assert!(registry
         .get_modes_info_for_workspace(Some(&workspace_alias), true)
@@ -2255,6 +2272,34 @@ fn external_primary_route_follows_the_session_execution_worktree() {
         .expect("worktree route should resolve");
 
     assert_eq!(binding.runtime_agent_key, "external::worktree");
+}
+
+#[test]
+fn personal_whiteboard_uses_its_own_hidden_profile_and_prompt() {
+    let registry = AgentRegistry::new();
+    assert!(registry
+        .resolve_primary_agent_for_turn("PersonalWhiteboard", None, false, None)
+        .is_none());
+    let binding = registry
+        .resolve_local_agent_for_subagent_turn("PersonalWhiteboard", None, None)
+        .unwrap();
+    let board = registry
+        .get_agent(&binding.runtime_agent_key, None)
+        .unwrap();
+    assert_eq!(board.id(), "PersonalWhiteboard");
+    assert_eq!(board.prompt_template_name(None), "personal_whiteboard");
+    assert_eq!(
+        board.default_tools(),
+        ["Read", "Grep", "ProposeWhiteboardChanges"]
+    );
+    let standard = registry.get_agent("Standard", None).unwrap();
+    assert_ne!(
+        standard.prompt_template_name(None),
+        board.prompt_template_name(None)
+    );
+    assert!(standard
+        .default_tools()
+        .contains(&"edit_scene_content".to_owned()));
 }
 
 #[test]

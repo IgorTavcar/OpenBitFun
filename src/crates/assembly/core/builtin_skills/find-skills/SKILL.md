@@ -1,8 +1,6 @@
 ---
 name: find-skills
-description: Discover and install reusable agent skills when users ask for capabilities, workflows, or domain-specific help that may already exist as an installable skill.
-description_zh: 当用户询问能力、工作流或领域化需求时，帮助发现并安装可复用的技能，而不是从零实现。
-allowed-tools: ExecCommand(npx -y skills:*), ExecCommand(npx skills:*), ExecCommand(skills:*)
+description: Search and install new skills from the online skills.sh marketplace via the Skills CLI (distinct from the built-in FindSkill tool, which searches already-installed local/builtin skills).
 ---
 
 # Find and Install Skills

@@ -667,7 +667,7 @@ pub(super) enum StyleKind {
 /// Tool icon mapping — Unicode symbols inspired by opencode TUI
 pub(super) fn tool_icon(tool_name: &str) -> &'static str {
     match tool_name {
-        "Bash" | "bash_tool" | "run_terminal_cmd" => "$",
+        "Bash" | "ExecCommand" | "RunCode" | "bash_tool" | "run_terminal_cmd" => "$",
         "Read" | "read_file" | "read_file_tool" => "\u{2192}", // →
         "Write" | "write_file" | "write_file_tool" => "\u{2190}", // ←
         "Edit" | "search_replace" => "\u{2190}",               // ←
@@ -677,21 +677,22 @@ pub(super) fn tool_icon(tool_name: &str) -> &'static str {
         "LS" | "list_dir" | "ls" => "\u{2192}",                // →
         "WebFetch" => "%",
         "WebSearch" => "\u{25c8}", // ◈
-        "Task" | "AgentSpawn" => "#",
+        "Task" | "AgentSpawn" | "AgentFork" => "#",
         "HmosCompilation" => "\u{2692}",
         "TodoWrite" => "\u{2699}", // ⚙
+        "FindSkill" => "\u{2731}", // ✱
         "Skill" => "\u{2192}",     // →
         "Git" => "\u{2387}",       // ⎇
         "AskUserQuestion" => "?",
-        "CreatePlan" => "\u{25b6}",                       // ▶
-        "ReadLints" => "\u{25b3}",                        // △
-        "GetFileDiff" => "\u{00b1}",                      // ±
-        "IdeControl" => "\u{2318}",                       // ⌘
-        "MermaidInteractive" => "\u{25c7}",               // ◇
-        "ContextCompression" => "\u{21af}",               // ↯
-        "AnalyzeImage" => "\u{25a3}",                     // ▣
+        "CreatePlan" => "\u{25b6}",         // ▶
+        "ReadLints" => "\u{25b3}",          // △
+        "GetFileDiff" => "\u{00b1}",        // ±
+        "IdeControl" => "\u{2318}",         // ⌘
+        "MermaidInteractive" => "\u{25c7}", // ◇
+        "ContextCompression" => "\u{21af}", // ↯
+        "view_image" | "analyze_image" | "AnalyzeImage" => "\u{25a3}", // ▣
         _ if tool_name.starts_with("mcp_") => "\u{2261}", // ≡
-        _ => "\u{00b7}",                                  // ·
+        _ => "\u{00b7}",                    // ·
     }
 }
 

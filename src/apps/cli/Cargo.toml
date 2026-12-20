@@ -29,6 +29,7 @@ name = "terminal_process_contracts"
 path = "tests/terminal_process_contracts.rs"
 
 [dependencies]
+semver.workspace = true
 openbitfun-computer-use = { path = "../../crates/services/computer-use" }
 # Internal crates
 openbitfun-core = { path = "../../crates/assembly/core", features = [
@@ -37,13 +38,15 @@ openbitfun-core = { path = "../../crates/assembly/core", features = [
     "workspace-icons",
     "product-search",
     "document-read",
-    "subscription-auth",
     "remote-connect",
     "external-sources",
     "file-watch",
     "plugin-runtime",
+    "ptc-runtime",
     "opencode-plugin-host",
     "ssh-remote",
+    "skill-market",
+    "function-agents",
     "dispatch-store",
     "tools-pages",
     "tools-basic",
@@ -64,9 +67,15 @@ openbitfun-agent-runtime-ipc = { path = "../../crates/adapters/agent-runtime-ipc
 openbitfun-app-server = { path = "../../crates/interfaces/app-server" }
 openbitfun-runtime-ports = { path = "../../crates/contracts/runtime-ports", features = ["agent-api", "git-port", "permission", "plugin-runtime", "workspace-ports"] }
 openbitfun-runtime-services = { path = "../../crates/execution/runtime-services" }
-openbitfun-services-core = { path = "../../crates/services/services-core", features = ["dispatch-workspace", "local-storage", "process-runtime", "runtime-ownership", "tls-provider"] }
+openbitfun-services-integrations = { path = "../../crates/services/services-integrations", features = ["remote-ssh-concrete", "workspace-archives"] }
+openbitfun-services-core = { path = "../../crates/services/services-core", features = ["dispatch-wire", "dispatch-workspace", "file-text-encoding", "local-storage", "process-runtime", "runtime-ownership", "tls-provider", "tls-webpki-roots"] }
 openbitfun-agent-tools = { path = "../../crates/execution/tool-contracts" }
 openbitfun-product-domains = { path = "../../crates/contracts/product-domains", features = ["external-sources"] }
+# Remote control over OpenBitFun Link: the CLI host joins the account's device
+# network and serves the backend protocol (OBP) like a desktop host.
+openbitfun-link = { path = "../../crates/services/link" }
+openbitfun-remote-desktop = { workspace = true, features = ["host"] }
+openbitfun-obp = { path = "../../crates/adapters/obp", features = ["server", "fleet"] }
 
 # CLI framework
 clap = { workspace = true }
@@ -127,6 +136,7 @@ minisign-verify = "0.2"
 reqwest = { workspace = true, features = ["http2", "rustls-no-provider", "stream"] }
 sha2 = { workspace = true }
 tar = { workspace = true }
+zip = { workspace = true }
 tempfile = "3"
 thiserror = { workspace = true }
 url = { workspace = true }
@@ -137,10 +147,12 @@ shlex = { workspace = true }
 [dev-dependencies]
 hex = { workspace = true }
 openbitfun-core = { path = "../../crates/assembly/core", features = ["test-support"] }
+# Loopback stand-ins for Link in the OBP serving-path tests.
+openbitfun-obp = { path = "../../crates/adapters/obp", features = ["server", "fleet", "test-support"] }
 tokio = { workspace = true, features = ["io-util", "net"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }
 winsplit = { workspace = true }
 
 # portable-pty: ohos requires 0.9 (nix 0.25 is incompatible); all other

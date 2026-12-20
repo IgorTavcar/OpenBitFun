@@ -40,7 +40,8 @@ impl PersistenceManager {
         workspace_path: &Path,
         request: &SessionBranchRequest,
     ) -> OpenBitFunResult<SessionBranchResult> {
-        Box::pin(self.branch_session_with_transient_source(workspace_path, request, None)).await
+        Box::pin(self.branch_session_with_transient_source(workspace_path, request, None, None))
+            .await
     }
 
     pub(crate) async fn branch_transient_session(
@@ -51,8 +52,30 @@ impl PersistenceManager {
     ) -> OpenBitFunResult<SessionBranchResult> {
         // Both native and external history forks copy complete persisted state.
         // Do not embed that future into each nested runtime facade.
-        Box::pin(self.branch_session_with_transient_source(workspace_path, request, Some(source)))
-            .await
+        Box::pin(self.branch_session_with_transient_source(
+            workspace_path,
+            request,
+            Some(source),
+            None,
+        ))
+        .await
+    }
+
+    #[cfg(feature = "external-sources")]
+    pub(crate) async fn branch_external_continuation(
+        &self,
+        workspace_path: &Path,
+        request: &SessionBranchRequest,
+        source: TransientSessionBranchSource,
+        submission_id: &str,
+    ) -> OpenBitFunResult<SessionBranchResult> {
+        Box::pin(self.branch_session_with_transient_source(
+            workspace_path,
+            request,
+            Some(source),
+            Some(submission_id),
+        ))
+        .await
     }
 
     async fn branch_session_with_transient_source(
@@ -60,6 +83,7 @@ impl PersistenceManager {
         workspace_path: &Path,
         request: &SessionBranchRequest,
         transient_source: Option<TransientSessionBranchSource>,
+        continuation_id: Option<&str>,
     ) -> OpenBitFunResult<SessionBranchResult> {
         openbitfun_core_types::validate_session_id(&request.source_session_id)
             .map_err(OpenBitFunError::Validation)?;
@@ -102,6 +126,28 @@ impl PersistenceManager {
         let metadata_list = self
             .list_session_metadata_including_internal(workspace_path)
             .await?;
+        let continuation = continuation_id.map(|id| {
+            serde_json::json!({
+                "submissionId": id,
+                "sourceSessionId": request.source_session_id,
+                "sourceTurnId": request.source_turn_id,
+            })
+        });
+        if let Some(marker) = continuation.as_ref() {
+            if let Some(existing) = metadata_list.iter().find(|metadata| {
+                metadata
+                    .custom_metadata
+                    .as_ref()
+                    .and_then(|custom| custom.get("externalContinuation"))
+                    == Some(marker)
+            }) {
+                return Ok(SessionBranchResult {
+                    session_id: existing.session_id.clone(),
+                    session_name: existing.session_name.clone(),
+                    agent_type: existing.agent_type.clone(),
+                });
+            }
+        }
         let branch_lineage = resolve_branch_session_lineage(
             &source_metadata,
             &source_session.session_name,
@@ -137,8 +183,17 @@ impl PersistenceManager {
             })?;
         let copied_turn_count = request.boundary.copied_turn_count(source_turn_index);
 
-        let target_session_name =
-            format_branch_session_name(&branch_lineage.base_session_name, branch_lineage.ordinal);
+        // A whole temporary conversation gets its own title on first save.
+        let target_session_name = if source_session.kind == SessionKind::EphemeralChild
+            && copied_turn_count == source_turns.len()
+            && !metadata_list
+                .iter()
+                .any(|row| row.session_name.trim() == branch_lineage.base_session_name)
+        {
+            branch_lineage.base_session_name.clone()
+        } else {
+            format_branch_session_name(&branch_lineage.base_session_name, branch_lineage.ordinal)
+        };
         let target_agent_type = source_session.agent_type.clone();
 
         let mut target_config = source_session.config.clone();
@@ -168,6 +223,10 @@ impl PersistenceManager {
         self.save_session(workspace_path, &target_session).await?;
 
         let branch_result = async {
+            use crate::agentic::image_analysis::attachments::copy_session_image_reference;
+            let layout = self.session_layout(workspace_path);
+            let source_dir = layout.session_dir(&request.source_session_id);
+            let target_dir = layout.session_dir(&target_session_id);
             let branched_turns = source_turns
                 .iter()
                 .take(copied_turn_count)
@@ -207,7 +266,15 @@ impl PersistenceManager {
                 };
                 if let Some(mut messages) = context_snapshot {
                     for message in &mut messages {
+                        for reference in &message.metadata.tool_image_references {
+                            copy_session_image_reference(reference, &source_dir, &target_dir)
+                                .await?;
+                        }
                         if let MessageContent::ToolResult { result, .. } = &mut message.content {
+                            if let Some(reference) = result["source_image_reference"].as_str() {
+                                copy_session_image_reference(reference, &source_dir, &target_dir)
+                                    .await?;
+                            }
                             clear_inherited_snapshot_capability(result);
                         }
                     }
@@ -245,6 +312,16 @@ impl PersistenceManager {
             }
 
             for turn in &branched_turns {
+                for result in turn
+                    .model_rounds
+                    .iter()
+                    .flat_map(|round| &round.tool_items)
+                    .filter_map(|tool| tool.tool_result.as_ref())
+                {
+                    if let Some(reference) = result.result["source_image_reference"].as_str() {
+                        copy_session_image_reference(reference, &source_dir, &target_dir).await?;
+                    }
+                }
                 self.save_dialog_turn(workspace_path, turn).await?;
             }
 
@@ -341,6 +418,20 @@ impl PersistenceManager {
                 &mut branched_metadata,
             );
 
+            // A later manual fork must not inherit the first-send receipt of its parent.
+            if let Some(custom) = branched_metadata
+                .custom_metadata
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                custom.remove("externalContinuation");
+            }
+            if let Some(continuation) = continuation {
+                branched_metadata
+                    .custom_metadata
+                    .get_or_insert_with(|| serde_json::json!({}))["externalContinuation"] =
+                    continuation;
+            }
             self.save_session_metadata(workspace_path, &branched_metadata)
                 .await?;
 
@@ -674,12 +765,38 @@ mod tests {
             .expect("omitted transcript should create")
             .expect("omitted transcript should exist");
 
+        let runtime = workspace
+            .path_manager()
+            .project_runtime_root(workspace.path());
+        let binding =
+            crate::agentic::workspace::WorkspaceBinding::new(None, workspace.path().into());
+        let mut image_context =
+            crate::agentic::tools::ToolUseContext::for_tool_listing(Some(binding), None);
+        image_context.custom_data.insert(
+            "__openbitfun_test_runtime_root".into(),
+            serde_json::json!(runtime),
+        );
+        image_context.session_id = Some(source_session.session_id.clone());
+        let image = crate::agentic::image_analysis::attachments::test_image();
+        let (image_bytes, _) =
+            crate::agentic::image_analysis::decode_data_url(image.data_url.as_deref().unwrap())
+                .unwrap();
+        let reference =
+            crate::agentic::image_analysis::attachments::save_image(&image_bytes, &image_context)
+                .await
+                .unwrap();
+        let source_image = image_context
+            .resolve_tool_path(&reference)
+            .unwrap()
+            .resolved_path;
+        let mut context_message = Message::user("snapshot-0".to_string());
+        context_message.metadata.tool_image_references = vec![reference.clone()];
         manager
             .save_turn_context_snapshot(
                 workspace.path(),
                 &source_session.session_id,
                 0,
-                &[Message::user("snapshot-0".to_string())],
+                &[context_message],
             )
             .await
             .expect("snapshot 0 should save");
@@ -702,6 +819,7 @@ mod tests {
                 UserContextCacheIdentity::new("workspace_context|workspace_instructions"),
                 "user context",
             )),
+            ..Default::default()
         };
         manager
             .save_prompt_cache(
@@ -818,6 +936,10 @@ mod tests {
             &branched_snapshot[0].content,
             crate::agentic::core::MessageContent::Text(text) if text == "snapshot-0"
         ));
+        assert_eq!(
+            branched_snapshot[0].metadata.tool_image_references,
+            [reference.as_str()]
+        );
 
         let branched_prompt_cache = manager
             .load_prompt_cache(workspace.path(), &result.session_id)
@@ -854,6 +976,17 @@ mod tests {
                 "baseTitle": "Source Title"
             })
         );
+        manager
+            .delete_session(workspace.path(), &source_session.session_id)
+            .await
+            .unwrap();
+        assert!(!Path::new(&source_image).exists());
+        image_context.session_id = Some(result.session_id);
+        let target_image = image_context
+            .resolve_tool_path(&reference)
+            .unwrap()
+            .resolved_path;
+        assert_eq!(tokio::fs::read(target_image).await.unwrap(), image_bytes);
     }
 
     #[tokio::test]

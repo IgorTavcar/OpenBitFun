@@ -100,7 +100,7 @@ pub async fn run_for_session_workspace(
     match try_renumber_research_report(fs, &report_path, &work_dir).await {
         Ok(stats) if stats.citations_renumbered == 0 => {
             debug!(
-                "citation_renumber: no cit_XXX references found in {}; skipping",
+                "citation_renumber: completed citation format review in {}; no internal references to renumber",
                 report_path
             );
         }
@@ -166,6 +166,16 @@ pub async fn try_renumber_research_report(
 
     let output = renumber_research_report(&report, registry_content.as_deref());
 
+    if output.report != report {
+        fs.write_file(report_path, output.report.as_bytes())
+            .await
+            .map_err(|error| DeepResearchReportIoError::WriteReport(workspace_io_error(error)))?;
+        debug!(
+            "citation_renumber: saved reviewed report citation formatting in {}",
+            report_path
+        );
+    }
+
     if output.display_map.is_empty() {
         debug!(
             "citation_renumber: no eligible cit_XXX references in {}",
@@ -176,10 +186,6 @@ pub async fn try_renumber_research_report(
             rejected_refs_in_body: output.stats.rejected_refs_in_body,
         });
     }
-
-    fs.write_file(report_path, output.report.as_bytes())
-        .await
-        .map_err(|error| DeepResearchReportIoError::WriteReport(workspace_io_error(error)))?;
 
     if output.stats.rejected_index_rows_dropped > 0 {
         warn!(
@@ -485,7 +491,7 @@ cit_005 | claim c | url=u3 | authority=medium
         let after = std::fs::read_to_string(&report_path).unwrap();
         assert!(after.contains("mentioning [1] first"));
         assert!(after.contains("claim with [2] here"));
-        assert!(after.contains("A pair: [1, 2]"));
+        assert!(after.contains("A pair: [1],[2]"));
         assert!(after.contains("cit_002 (rejected)"));
         assert!(after.contains("[2] cit_001"));
         assert!(after.contains("[1] cit_005"));
@@ -613,6 +619,47 @@ Para 1 references cit_005 first. Para 2 references cit_001.
                 format!("write:{report_path}"),
                 format!("write:{display_map_path}"),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn numbered_report_review_persists_through_workspace_port_without_replacing_sidecar() {
+        let fs = RecordingWorkspaceFs::default();
+        let work_dir = "/remote/project/research";
+        let report_path = format!("{work_dir}/report.md");
+        let display_map_path = format!("{work_dir}/display_map.json");
+        let report = "Claim [12][5][13][14].\n\n## 引文索引\n\n\
+                      | ID | Source |\n|----|--------|\n\
+                      | [5] | source 5 |\n| [12] | source 12 |\n\
+                      | [13] | source 13 |\n| [14] | source 14 |\n";
+        let sidecar = br#"{"version":1,"citation_count":4,"entries":[{"display":"[5]","internal":"cit_005"}]}"#;
+        fs.insert(&report_path, report.as_bytes().to_vec());
+        fs.insert(&display_map_path, sidecar.to_vec());
+
+        let stats = try_renumber_research_report(&fs, &report_path, work_dir)
+            .await
+            .unwrap();
+
+        assert_eq!(stats.citations_renumbered, 0);
+        assert_eq!(
+            fs.text(&report_path).unwrap(),
+            report.replacen("[12][5][13][14]", "[5],[12]-[14]", 1)
+        );
+        assert_eq!(fs.text(&display_map_path).unwrap().as_bytes(), sidecar);
+        assert!(!fs
+            .observed_operations()
+            .iter()
+            .any(|operation| operation == &format!("write:{display_map_path}")));
+
+        let operations_before = fs.observed_operations().len();
+        try_renumber_research_report(&fs, &report_path, work_dir)
+            .await
+            .unwrap();
+        assert!(
+            fs.observed_operations()[operations_before..]
+                .iter()
+                .all(|operation| !operation.starts_with("write:")),
+            "reviewing an already normalized report must not rewrite any files"
         );
     }
 

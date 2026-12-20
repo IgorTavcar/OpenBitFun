@@ -1,11 +1,10 @@
 use super::flashgrep::{
-    FlashgrepRepoSession, GlobRequest, ManagedClient, OpenRepoParams, PathScope, QuerySpec,
+    EmbeddedClient, FlashgrepRepoSession, GlobRequest, OpenRepoParams, PathScope, QuerySpec,
     RefreshPolicyConfig, RepoConfig, RepoSession, SearchRequest, FLASHGREP_LOG_TARGET,
 };
 use async_trait::async_trait;
 use openbitfun_services_core::filesystem::{ContentMatchPreviewBuilder, FileSearchOutcome};
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -36,9 +35,8 @@ pub struct WorkspaceSearchRepoConfig {
 
 impl Default for WorkspaceSearchRepoConfig {
     fn default() -> Self {
-        let default = RepoConfig::default();
         Self {
-            max_file_size: default.max_file_size,
+            max_file_size: 50 * 1024 * 1024,
         }
     }
 }
@@ -56,6 +54,10 @@ impl From<WorkspaceSearchRepoConfig> for RepoConfig {
 #[async_trait]
 pub trait WorkspaceSearchRuntimeHooks: Send + Sync {
     async fn repo_config(&self) -> WorkspaceSearchRepoConfig;
+
+    async fn index_budget_bytes(&self) -> u64 {
+        index_budget::DEFAULT_INDEX_DISK_BUDGET_BYTES
+    }
 
     async fn ensure_workspace_ready(&self, _repo_root: &Path) -> WorkspaceSearchResult<()> {
         Ok(())
@@ -81,7 +83,9 @@ struct SessionEntry {
 }
 
 pub struct WorkspaceSearchService {
-    client: ManagedClient,
+    client: EmbeddedClient,
+    lifecycle: RwLock<()>,
+    storage_root: fn(&Path) -> PathBuf,
     sessions: RwLock<HashMap<PathBuf, SessionEntry>>,
     open_guards: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     auto_index_queue: Arc<AutoIndexQueue>,
@@ -102,26 +106,10 @@ impl WorkspaceSearchService {
     }
 
     pub fn new_with_hooks(hooks: Arc<dyn WorkspaceSearchRuntimeHooks>) -> Self {
-        let mut client = ManagedClient::new()
-            .with_start_timeout(Duration::from_secs(10))
-            .with_retry_interval(Duration::from_millis(100));
-        let program = resolve_daemon_program();
-        if let Some(program) = program {
-            log::info!(
-                target: FLASHGREP_LOG_TARGET,
-                "WorkspaceSearchService daemon configured: program={}",
-                PathBuf::from(&program).display()
-            );
-            client = client.with_daemon_program(program);
-        } else {
-            log::info!(
-                target: FLASHGREP_LOG_TARGET,
-                "WorkspaceSearchService daemon configured: program=flashgrep"
-            );
-        }
-
         Self {
-            client,
+            client: EmbeddedClient::default(),
+            lifecycle: RwLock::new(()),
+            storage_root: default_storage_root,
             sessions: RwLock::new(HashMap::new()),
             open_guards: Mutex::new(HashMap::new()),
             auto_index_queue: Arc::new(AutoIndexQueue::default()),
@@ -132,23 +120,62 @@ impl WorkspaceSearchService {
         }
     }
 
+    pub(super) fn for_remote_worker(storage_root: fn(&Path) -> PathBuf) -> Self {
+        Self {
+            storage_root,
+            ..Self::new()
+        }
+    }
+
+    pub(super) async fn refresh_remote_snapshot(
+        &self,
+        repo_root: &Path,
+    ) -> WorkspaceSearchResult<()> {
+        self.get_or_open_session(repo_root)
+            .await?
+            .refresh()
+            .await
+            .map_err(map_flashgrep_error(
+                "Failed to refresh the remote workspace index",
+            ))
+    }
+
+    pub(super) async fn finish_index_task(
+        &self,
+        repo_root: &Path,
+        mut handle: IndexTaskHandle,
+    ) -> WorkspaceSearchResult<IndexTaskHandle> {
+        let session = self.get_or_open_session(repo_root).await?;
+        wait_for_index_task(&session, handle.task.task_id.clone()).await?;
+        handle.task = session
+            .task_status(handle.task.task_id)
+            .await
+            .map_err(map_flashgrep_error("Failed to read workspace index task"))?
+            .into();
+        handle.repo_status = session
+            .status()
+            .await
+            .map_err(map_flashgrep_error("Failed to read workspace index status"))?
+            .into();
+        Ok(handle)
+    }
+
     pub async fn open_repo(
         &self,
         repo_root: impl AsRef<Path>,
     ) -> WorkspaceSearchResult<WorkspaceIndexStatus> {
-        let session = self.get_or_open_session(repo_root.as_ref()).await?;
-        let mut status = self.index_status_for_session(session).await?;
-        status.auto_index = Some(self.auto_index_status(repo_root.as_ref()).await);
-        Ok(status)
+        self.get_index_status(repo_root).await
     }
 
     pub async fn get_index_status(
         &self,
         repo_root: impl AsRef<Path>,
     ) -> WorkspaceSearchResult<WorkspaceIndexStatus> {
-        let session = self.get_or_open_session(repo_root.as_ref()).await?;
+        let root = normalize_repo_root(repo_root.as_ref())?;
+        let session = self.get_or_open_session(&root).await?;
         let mut status = self.index_status_for_session(session).await?;
-        status.auto_index = Some(self.auto_index_status(repo_root.as_ref()).await);
+        status.auto_index = Some(self.auto_index_status(&root).await);
+        status.auto_index_queued = self.auto_index_queue.contains(&root).await;
         Ok(status)
     }
 
@@ -161,13 +188,10 @@ impl WorkspaceSearchService {
             indexable_files: None,
             reason: None,
         };
-        let Ok(repo_root) = normalize_repo_root(repo_root) else {
-            return pending;
-        };
         self.auto_index_decisions
             .read()
             .await
-            .get(&repo_root)
+            .get(repo_root)
             .cloned()
             .unwrap_or(pending)
     }
@@ -272,6 +296,7 @@ impl WorkspaceSearchService {
             max_count: None,
             global_max_results: max_results,
             search_mode: request.output_mode.search_mode(),
+            freshness: Default::default(),
         };
 
         let session = self.get_or_open_session(&repo_root).await?;
@@ -476,6 +501,7 @@ impl WorkspaceSearchService {
         let Ok(repo_root) = normalize_repo_root(repo_root.as_ref()) else {
             return;
         };
+        let _lifecycle = self.lifecycle.read().await;
         if self.auto_index_queue.enqueue(repo_root, priority).await {
             let service = Arc::clone(self);
             tokio::spawn(async move {
@@ -506,8 +532,7 @@ impl WorkspaceSearchService {
     /// Re-run budget maintenance against the roots cached by the last
     /// `enforce_index_disk_budget` call.
     ///
-    /// Automatic index builds are the only thing that grows on-disk index size,
-    /// so they are the trigger; a workspace switch on its own changes nothing
+    /// Run after the automatic queue drains. A workspace switch on its own changes nothing
     /// and would only pay for a recursive size walk of every known index.
     async fn enforce_cached_index_disk_budget(&self) {
         let workspace_roots = self.index_budget_roots.read().await.clone();
@@ -525,13 +550,30 @@ impl WorkspaceSearchService {
         workspace_roots: Vec<PathBuf>,
         protected_roots: HashSet<PathBuf>,
     ) {
+        // Size walks can touch many indexes. Only exclude new sessions during eviction.
+        let budget = self.hooks.index_budget_bytes().await;
+        let indexes = match tokio::task::spawn_blocking(move || {
+            index_budget::measure_indexes(workspace_roots)
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|result| result)
+        {
+            Ok(indexes) => indexes,
+            Err(error) => {
+                log::warn!(target: FLASHGREP_LOG_TARGET, "Failed to measure workspace indexes: {error}");
+                return;
+            }
+        };
+        let _lifecycle = self.lifecycle.write().await;
         let mut protected = protected_roots;
         protected.extend(self.sessions.read().await.keys().cloned());
         protected.extend(self.auto_index_queue.protected_roots().await);
 
-        let result =
-            tokio::task::spawn_blocking(move || index_budget::enforce(workspace_roots, protected))
-                .await;
+        let result = tokio::task::spawn_blocking(move || {
+            index_budget::enforce_with_budget(indexes, protected, budget)
+        })
+        .await;
         match result {
             Ok(Ok(report)) => {
                 if report.removed.is_empty() && !report.over_budget {
@@ -559,95 +601,79 @@ impl WorkspaceSearchService {
         }
     }
 
-    pub async fn remove_workspace_index(&self, repo_root: impl AsRef<Path>) {
-        let Ok(repo_root) = normalize_repo_root(repo_root.as_ref()) else {
-            return;
-        };
-        if self
-            .auto_index_queue
-            .protected_roots()
-            .await
-            .into_iter()
-            .any(|path| path == repo_root)
-        {
-            log::warn!(
-                target: FLASHGREP_LOG_TARGET,
-                "Keeping workspace search index because automatic indexing is still active: path={}",
-                repo_root.display()
-            );
-            return;
-        }
+    pub async fn index_usage(
+        &self,
+        repo_root: &Path,
+        roots: Vec<PathBuf>,
+    ) -> WorkspaceSearchResult<super::WorkspaceIndexStorage> {
+        let root = normalize_repo_root(repo_root)?;
+        let (workspace_bytes, total_bytes) =
+            tokio::task::spawn_blocking(move || index_budget::usage(roots, &root))
+                .await
+                .map_err(|error| error.to_string())??;
+        Ok(super::WorkspaceIndexStorage {
+            workspace_bytes,
+            total_bytes,
+            budget_bytes: self.hooks.index_budget_bytes().await,
+        })
+    }
 
-        let session = self.sessions.write().await.remove(&repo_root);
-        self.open_guards.lock().await.remove(&repo_root);
-        if let Some(entry) = session {
-            if let Err(error) = entry.session.close().await {
-                log::warn!(
-                    target: FLASHGREP_LOG_TARGET,
-                    "Failed to close workspace search session before index removal: path={}, error={}",
-                    repo_root.display(),
-                    error
+    pub async fn remove_workspace_index(
+        &self,
+        repo_root: impl AsRef<Path>,
+    ) -> WorkspaceSearchResult<()> {
+        let repo_root = normalize_repo_root(repo_root.as_ref())?;
+        // Exclude new session acquisitions until the closed index has been removed.
+        let _lifecycle = self.lifecycle.write().await;
+        if self.auto_index_queue.contains(&repo_root).await {
+            return Err("Automatic indexing is queued or running".into());
+        }
+        let mut sessions = self.sessions.write().await;
+        if let Some(entry) = sessions.get(&repo_root) {
+            if Arc::strong_count(&entry.session) > 1
+                || entry
+                    .session
+                    .status()
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .active_task_id
+                    .is_some()
+            {
+                return Err(
+                    "Workspace search is busy. Try again after the current task finishes.".into(),
                 );
             }
+            entry
+                .session
+                .close()
+                .await
+                .map_err(|error| error.to_string())?;
+            sessions.remove(&repo_root);
         }
-
+        drop(sessions);
+        self.open_guards.lock().await.remove(&repo_root);
         let removal_root = repo_root.clone();
-        match tokio::task::spawn_blocking(move || index_budget::remove_for_repo(removal_root)).await
-        {
-            Ok(Ok(true)) => log::info!(
-                target: FLASHGREP_LOG_TARGET,
-                "Removed workspace search index: path={}",
-                repo_root.display()
-            ),
-            Ok(Ok(false)) => {}
-            Ok(Err(error)) => log::warn!(
-                target: FLASHGREP_LOG_TARGET,
-                "Failed to remove workspace search index: {}",
-                error
-            ),
-            Err(error) => log::warn!(
-                target: FLASHGREP_LOG_TARGET,
-                "Workspace search index removal worker failed: {}",
-                error
-            ),
-        }
+        tokio::task::spawn_blocking(move || index_budget::remove_for_repo(removal_root))
+            .await
+            .map_err(|error| error.to_string())??;
+        self.auto_index_decisions.write().await.remove(&repo_root);
+        Ok(())
     }
 
-    pub async fn shutdown_all_daemons(&self) {
-        let released_sessions = self.sessions.write().await.drain().count();
-        self.open_guards.lock().await.clear();
-        if released_sessions > 0 {
-            log::info!(
-                target: FLASHGREP_LOG_TARGET,
-                "Workspace search shutdown releasing sessions via daemon shutdown: count={}",
-                released_sessions
-            );
-        }
-        if let Err(error) = self.client.shutdown_daemon().await {
-            log::debug!(
-                target: FLASHGREP_LOG_TARGET,
-                "Workspace search daemon shutdown skipped: {}",
-                error
-            );
-        }
+    pub async fn shutdown(&self) {
+        self.stop_backend(true).await;
     }
 
-    pub async fn stop_all_daemons(&self) {
-        let released_sessions = self.sessions.write().await.drain().count();
+    pub async fn stop(&self) {
+        self.stop_backend(false).await;
+    }
+
+    async fn stop_backend(&self, shut_down: bool) {
+        let _lifecycle = self.lifecycle.write().await;
+        self.sessions.write().await.clear();
         self.open_guards.lock().await.clear();
-        if released_sessions > 0 {
-            log::info!(
-                target: FLASHGREP_LOG_TARGET,
-                "Workspace search stop releasing sessions via daemon stop: count={}",
-                released_sessions
-            );
-        }
-        if let Err(error) = self.client.stop_daemon().await {
-            log::debug!(
-                target: FLASHGREP_LOG_TARGET,
-                "Workspace search daemon stop skipped: {}",
-                error
-            );
+        if let Err(error) = self.client.stop(shut_down).await {
+            log::warn!(target: FLASHGREP_LOG_TARGET, "Workspace search shutdown failed: {error}");
         }
     }
 
@@ -662,7 +688,7 @@ impl WorkspaceSearchService {
                 {
                     Ok(runtime) => {
                         runtime.block_on(async move {
-                            service.shutdown_all_daemons().await;
+                            service.shutdown().await;
                         });
                     }
                     Err(error) => {
@@ -692,10 +718,20 @@ impl WorkspaceSearchService {
         }
     }
 
+    async fn claim_cached_session(&self, repo_root: &Path) -> Option<SessionEntry> {
+        // Idle release checks the epoch under the write lock, so mark the entry
+        // active before releasing the read lock.
+        self.sessions.read().await.get(repo_root).map(|entry| {
+            entry.activity_epoch.fetch_add(1, Ordering::Relaxed);
+            entry.clone()
+        })
+    }
+
     async fn get_or_open_session(
         &self,
         repo_root: &Path,
     ) -> WorkspaceSearchResult<Arc<RepoSession>> {
+        let _lifecycle = self.lifecycle.read().await;
         let repo_root = normalize_repo_root(repo_root)?;
         let repo_guard = {
             let mut guards = self.open_guards.lock().await;
@@ -706,8 +742,8 @@ impl WorkspaceSearchService {
         };
         let _repo_guard = repo_guard.lock().await;
 
-        if let Some(existing) = self.sessions.read().await.get(&repo_root).cloned() {
-            existing.activity_epoch.fetch_add(1, Ordering::Relaxed);
+        // Release the cache lock before checking session health or evicting a stale session.
+        if let Some(existing) = self.claim_cached_session(&repo_root).await {
             if existing.session.status().await.is_ok() {
                 return Ok(existing.session);
             }
@@ -727,19 +763,21 @@ impl WorkspaceSearchService {
             }
         }
 
+        if !auto_index::workspace_search_supports_local_root(&repo_root).await {
+            return Err("flashgrep requires a Git worktree with a HEAD commit".to_string());
+        }
         let repo_config: RepoConfig = self.hooks.repo_config().await.into();
         if let Err(error) = self.hooks.ensure_workspace_ready(&repo_root).await {
             log::warn!(
                 target: FLASHGREP_LOG_TARGET,
-                "Failed to ensure workspace .gitignore ignores {} before search warmup: path={}, error={}",
-                openbitfun_services_core::product_identity::hidden_data_directory(),
+                "Failed to prepare workspace before search warmup: path={}, error={}",
                 repo_root.display(),
                 error
             );
         }
         let params = OpenRepoParams {
             repo_path: repo_root.clone(),
-            storage_root: Some(default_storage_root(&repo_root)),
+            storage_root: Some((self.storage_root)(&repo_root)),
             config: repo_config,
             refresh: RefreshPolicyConfig::default(),
         };
@@ -776,12 +814,21 @@ impl WorkspaceSearchService {
         while let Some(repo_root) = self.auto_index_queue.next().await {
             match self.auto_index_repo(&repo_root).await {
                 Ok(built) => built_any |= built,
-                Err(error) => log::warn!(
-                    target: FLASHGREP_LOG_TARGET,
-                    "Automatic workspace search indexing failed: path={}, error={}",
-                    repo_root.display(),
-                    error
-                ),
+                Err(error) => {
+                    log::warn!(target: FLASHGREP_LOG_TARGET,
+                        "Automatic workspace search indexing failed: path={}, error={}",
+                        repo_root.display(), error);
+                    self.record_auto_index_decision(
+                        &repo_root,
+                        WorkspaceSearchAutoIndexStatus {
+                            decision: WorkspaceSearchAutoIndexDecision::Failed,
+                            threshold: auto_index::DEFAULT_AUTO_INDEX_MIN_FILES,
+                            indexable_files: None,
+                            reason: Some(error),
+                        },
+                    )
+                    .await;
+                }
             }
             // Snapshot the session generation before removing the queue entry. A focused request
             // that races with completion either promotes the in-flight entry or increments the
@@ -795,7 +842,7 @@ impl WorkspaceSearchService {
             let final_priority = self.auto_index_queue.complete(&repo_root).await;
             if final_priority == Some(WorkspaceSearchAutoIndexPriority::Background) {
                 // Restored workspaces are indexed serially in the background. Keeping every
-                // completed repository open makes the single flashgrep daemon retain all of
+                // completed repository open makes Flashgrep retain all of
                 // their watchers, segment readers, and helper processes indefinitely.
                 if let Some(expected_epoch) = release_epoch {
                     let service = Arc::downgrade(&self);
@@ -818,10 +865,11 @@ impl WorkspaceSearchService {
     }
 
     /// Returns whether this call actually produced index data on disk.
-    async fn auto_index_repo(&self, repo_root: &Path) -> WorkspaceSearchResult<bool> {
+    pub(super) async fn auto_index_repo(&self, repo_root: &Path) -> WorkspaceSearchResult<bool> {
         let repo_config = self.hooks.repo_config().await;
         let decision = auto_index::evaluate(
             repo_root.to_path_buf(),
+            (self.storage_root)(repo_root),
             AutoIndexPolicy {
                 min_indexable_files: auto_index::DEFAULT_AUTO_INDEX_MIN_FILES,
                 max_file_size: repo_config.max_file_size,
@@ -873,7 +921,7 @@ impl WorkspaceSearchService {
             } => {
                 log::info!(
                     target: FLASHGREP_LOG_TARGET,
-                    "Starting automatic workspace search indexing: path={}, indexable_files_at_least={}, threshold={}",
+                    "Starting automatic workspace search indexing: path={}, indexable_files_at_least={:?}, threshold={}",
                     repo_root.display(),
                     indexable_files_at_least,
                     auto_index::DEFAULT_AUTO_INDEX_MIN_FILES
@@ -883,7 +931,7 @@ impl WorkspaceSearchService {
                     WorkspaceSearchAutoIndexStatus {
                         decision: WorkspaceSearchAutoIndexDecision::Eligible,
                         threshold: auto_index::DEFAULT_AUTO_INDEX_MIN_FILES,
-                        indexable_files: Some(indexable_files_at_least),
+                        indexable_files: indexable_files_at_least,
                         reason: None,
                     },
                 )
@@ -936,10 +984,13 @@ impl WorkspaceSearchService {
             repo_status: repo_status.into(),
             active_task: active_task.map(Into::into),
             auto_index: None,
+            auto_index_queued: false,
+            storage: None,
         })
     }
 
     async fn release_repo_if_idle(self: &Arc<Self>, repo_root: PathBuf, expected_epoch: u64) {
+        let _lifecycle = self.lifecycle.read().await;
         let active_session = self
             .sessions
             .read()
@@ -1102,158 +1153,6 @@ fn repo_needs_auto_index_build(
 impl Default for WorkspaceSearchService {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-pub fn workspace_search_daemon_binary_names() -> &'static [&'static str] {
-    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        &["flashgrep-x86_64-pc-windows-msvc.exe"]
-    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
-        &["flashgrep-aarch64-pc-windows-msvc.exe"]
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        &["flashgrep-x86_64-apple-darwin"]
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        &["flashgrep-aarch64-apple-darwin"]
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        &[
-            "flashgrep-x86_64-unknown-linux-musl",
-            "flashgrep-x86_64-unknown-linux-gnu",
-        ]
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        &[
-            "flashgrep-aarch64-unknown-linux-musl",
-            "flashgrep-aarch64-unknown-linux-gnu",
-        ]
-    } else if cfg!(windows) {
-        &["flashgrep.exe"]
-    } else {
-        &["flashgrep"]
-    }
-}
-
-pub fn workspace_search_daemon_binary_name() -> &'static str {
-    workspace_search_daemon_binary_names()
-        .first()
-        .copied()
-        .unwrap_or("flashgrep")
-}
-
-pub fn workspace_search_daemon_missing_hint() -> String {
-    let bundled_paths = workspace_search_daemon_binary_names()
-        .iter()
-        .map(|name| format!("flashgrep/{name}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "workspace search daemon binary is missing; expected one of bundled resources [{}] or a valid FLASHGREP_DAEMON_BIN override",
-        bundled_paths
-    )
-}
-
-pub fn workspace_search_daemon_available() -> bool {
-    resolve_workspace_search_daemon_program_path().is_some()
-}
-
-pub fn resolve_workspace_search_daemon_program_path() -> Option<PathBuf> {
-    if let Some(program) = std::env::var_os("FLASHGREP_DAEMON_BIN") {
-        let path = PathBuf::from(program);
-        if path.exists() {
-            return Some(path);
-        }
-    }
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.join("../../../..");
-    let binary_names = workspace_search_daemon_binary_names();
-    let profile = std::env::var("PROFILE").ok();
-
-    for candidate in daemon_binary_candidates(&workspace_root, binary_names, profile.as_deref()) {
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-
-    which::which("flashgrep").ok()
-}
-
-fn resolve_daemon_program() -> Option<OsString> {
-    resolve_workspace_search_daemon_program_path().map(PathBuf::into_os_string)
-}
-
-fn daemon_binary_candidates(
-    workspace_root: &Path,
-    binary_names: &[&str],
-    current_profile: Option<&str>,
-) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    let mut seen = HashSet::new();
-
-    let mut push_candidate = |path: PathBuf| {
-        if seen.insert(path.clone()) {
-            candidates.push(path);
-        }
-    };
-
-    if let Ok(current_exe) = std::env::current_exe() {
-        if let Some(parent) = current_exe.parent() {
-            for binary_name in binary_names {
-                push_candidate(parent.join(binary_name));
-            }
-            push_exe_relative_bundle_candidates(&mut push_candidate, parent, binary_names);
-        }
-    }
-
-    for profile in current_profile
-        .into_iter()
-        .chain(["debug", "release", "release-fast"])
-    {
-        for binary_name in binary_names {
-            push_candidate(
-                workspace_root
-                    .join("target")
-                    .join(profile)
-                    .join(binary_name),
-            );
-        }
-    }
-
-    candidates
-}
-
-fn push_exe_relative_bundle_candidates(
-    push_candidate: &mut impl FnMut(PathBuf),
-    exe_dir: &Path,
-    binary_names: &[&str],
-) {
-    if cfg!(target_os = "macos") {
-        for binary_name in binary_names {
-            push_candidate(exe_dir.join("../Resources/flashgrep").join(binary_name));
-        }
-    }
-
-    for binary_name in binary_names {
-        push_candidate(exe_dir.join("flashgrep").join(binary_name));
-        push_candidate(exe_dir.join("resources/flashgrep").join(binary_name));
-    }
-
-    if cfg!(target_os = "linux") {
-        for binary_name in binary_names {
-            push_candidate(
-                exe_dir
-                    .join("../lib/openbitfun/flashgrep")
-                    .join(binary_name),
-            );
-            push_candidate(
-                exe_dir
-                    .join("../share/openbitfun/flashgrep")
-                    .join(binary_name),
-            );
-            push_candidate(
-                exe_dir
-                    .join("../share/com.openbitfun.desktop/flashgrep")
-                    .join(binary_name),
-            );
-        }
     }
 }
 
@@ -1441,20 +1340,8 @@ fn normalize_scope_path(repo_root: &Path, search_path: &Path) -> WorkspaceSearch
     Ok(normalized)
 }
 
-fn map_flashgrep_error(
-    prefix: &'static str,
-) -> impl Fn(super::flashgrep::error::AppError) -> String {
-    move |error| {
-        let detail = match &error {
-            super::flashgrep::error::AppError::Io(io_error)
-                if io_error.kind() == std::io::ErrorKind::NotFound =>
-            {
-                format!("{error}. {}", workspace_search_daemon_missing_hint())
-            }
-            _ => error.to_string(),
-        };
-        format!("{prefix}: {detail}")
-    }
+fn map_flashgrep_error(prefix: &'static str) -> impl Fn(flashgrep::AppError) -> String {
+    move |error| format!("{prefix}: {error}")
 }
 
 #[cfg(test)]
@@ -1462,6 +1349,85 @@ mod tests {
     use super::*;
     use crate::workspace_search::flashgrep::SearchResults;
     use crate::workspace_search::{ContentSearchOutputMode, WorkspaceSearchRepoStatus};
+
+    fn init_search_test_repo() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        let repo_root = directory.path();
+        for args in [
+            vec!["init", "--quiet"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "fixture",
+            ],
+        ] {
+            let output = openbitfun_services_core::process_manager::create_command("git")
+                .current_dir(repo_root)
+                .args(args)
+                .output()
+                .expect("git should be available");
+            assert!(output.status.success(), "{output:?}");
+        }
+
+        directory
+    }
+
+    #[tokio::test]
+    async fn unhealthy_cached_session_reopens_and_allows_shutdown() {
+        let directory = init_search_test_repo();
+        let repo_root = directory.path();
+        let service = WorkspaceSearchService::new();
+        let original = service.get_or_open_session(repo_root).await.unwrap();
+        // Close only the backend session so the cache retains an unhealthy entry.
+        original.close().await.unwrap();
+
+        let reopened = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.get_or_open_session(repo_root),
+        )
+        .await
+        .expect("an unhealthy cached session must reopen without deadlocking")
+        .expect("the backend session should reopen");
+        reopened.status().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), service.shutdown())
+            .await
+            .expect("shutdown must not be blocked by an unhealthy cached session");
+        assert!(service.sessions.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn claiming_cached_session_prevents_pending_idle_release() {
+        let directory = init_search_test_repo();
+        let repo_root = normalize_repo_root(directory.path()).unwrap();
+        let service = Arc::new(WorkspaceSearchService::new());
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let original = service.get_or_open_session(&repo_root).await.unwrap();
+            let idle_epoch = service.sessions.read().await[&repo_root]
+                .activity_epoch
+                .load(Ordering::Relaxed);
+
+            let claimed = service.claim_cached_session(&repo_root).await.unwrap();
+            // A pending idle release can acquire the write lock as soon as the claim returns.
+            service.release_repo_if_idle(repo_root, idle_epoch).await;
+            let status = claimed.session.status().await;
+            service.shutdown().await;
+
+            assert!(Arc::ptr_eq(&original, &claimed.session));
+            status.expect("a pending idle release must leave the claimed session open");
+        })
+        .await
+        .expect("claiming and releasing a cached session must complete");
+    }
 
     fn empty_search_results() -> SearchResults {
         serde_json::from_value(serde_json::json!({
@@ -1652,7 +1618,7 @@ mod tests {
     fn grouped_line_match_results_decode_with_backend_and_status() {
         // The compact variant is deliberately not implemented: its response
         // omits repo_id/backend/status, which every caller here reports.
-        let response: super::super::flashgrep::Response = serde_json::from_value(
+        let response: flashgrep::daemon::protocol::Response = serde_json::from_value(
             serde_json::json!({
                 "kind": "search_grouped_line_matches_completed",
                 "repo_id": "/repo",
@@ -1683,7 +1649,7 @@ mod tests {
         .expect("grouped response should decode");
 
         match response {
-            super::super::flashgrep::Response::SearchGroupedLineMatchesCompleted {
+            flashgrep::daemon::protocol::Response::SearchGroupedLineMatchesCompleted {
                 results,
                 ..
             } => {

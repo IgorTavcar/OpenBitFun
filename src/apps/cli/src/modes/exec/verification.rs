@@ -132,41 +132,41 @@ fn tail_chars(value: &str, max_chars: usize) -> String {
 pub(super) fn build_retry_message(outcome: &VerifyOutcome) -> String {
     match outcome.status {
         VerifyStatus::TimedOut => format!(
-            "<system-reminder>\n\
+            "<system_reminder>\n\
 The verifier we ran timed out and did not return a pass/fail signal:\n\n\
 $ {command}\n\
 (timed out after {duration_ms}ms)\n\n\
 Do not rerun the same command verbatim. Run a concretely lighter, scoped check, \
 or finalize with a concrete justification if the changes are correct.\n\
-</system-reminder>",
+</system_reminder>",
             command = outcome.command,
             duration_ms = outcome.duration_ms,
         ),
         VerifyStatus::SpawnError => format!(
-            "<system-reminder>\n\
+            "<system_reminder>\n\
 The verifier could not start:\n\n\
 $ {command}\n\
 {output}\n\n\
 Use an available, scoped verification command and finalize.\n\
-</system-reminder>",
+</system_reminder>",
             command = outcome.command,
             output = outcome.output_tail,
         ),
         VerifyStatus::Failed => format!(
-            "<system-reminder>\n\
+            "<system_reminder>\n\
 Your changes did not pass external verification (exit {exit_code:?}):\n\n\
 $ {command}\n\n\
 Last output (truncated to 4000 characters):\n\
 {output}\n\n\
 Diagnose the remaining failure, fix it, and run a relevant scoped check before \
 finalizing. If the failure is unrelated, provide concrete evidence.\n\
-</system-reminder>",
+</system_reminder>",
             exit_code = outcome.exit_code,
             command = outcome.command,
             output = outcome.output_tail,
         ),
         VerifyStatus::Passed => {
-            "<system-reminder>Verification passed; no retry is required.</system-reminder>"
+            "<system_reminder>Verification passed; no retry is required.</system_reminder>"
                 .to_string()
         }
     }
@@ -195,6 +195,68 @@ pub(super) fn detect_verify_command(
     (!commands.is_empty()).then(|| commands.join(" && "))
 }
 
+/// Directory components that represent agent/tooling scratch, cache, or
+/// dependency state and should never be included in automatic final-change
+/// verification (whether tracked or untracked).
+const ALWAYS_IGNORED_VERIFICATION_DIRS: &[&str] = &[
+    ".scratch",
+    ".openbitfun",
+    ".tmp",
+    ".temp",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".cache",
+    ".tox",
+    ".nox",
+    ".venv",
+    "node_modules",
+];
+
+/// Additional directory components treated as temporary/scratch only for newly
+/// created untracked files so tracked project files under e.g. `tmp/` remain
+/// verified.
+const UNTRACKED_ONLY_SCRATCH_DIRS: &[&str] = &["scratch", "tmp", "temp", "venv"];
+
+fn parent_directory_components(path: &str) -> Vec<&str> {
+    let mut parts: Vec<&str> = path
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    // Drop the leaf file name so real source files named e.g. `src/scratch.py`
+    // or `tests/tmp_helper.py` are not mistaken for scratch directories.
+    let _ = parts.pop();
+    parts
+}
+
+pub(super) fn is_always_ignored_verification_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    if normalized.starts_with("/tmp/") || normalized.starts_with("/var/tmp/") {
+        return true;
+    }
+    parent_directory_components(&normalized)
+        .into_iter()
+        .any(|component| {
+            ALWAYS_IGNORED_VERIFICATION_DIRS
+                .iter()
+                .any(|ignored| component.eq_ignore_ascii_case(ignored))
+        })
+}
+
+pub(super) fn is_untracked_scratch_path(path: &str) -> bool {
+    if is_always_ignored_verification_path(path) {
+        return true;
+    }
+    parent_directory_components(path)
+        .into_iter()
+        .any(|component| {
+            UNTRACKED_ONLY_SCRATCH_DIRS
+                .iter()
+                .any(|ignored| component.eq_ignore_ascii_case(ignored))
+        })
+}
+
 pub(super) fn changed_files(
     workspace: &Path,
     diff_base: Option<&str>,
@@ -208,7 +270,11 @@ pub(super) fn changed_files(
             .output()
         {
             if output.status.success() {
-                files.extend(nul_separated_paths(&output.stdout));
+                files.extend(
+                    nul_separated_paths(&output.stdout)
+                        .into_iter()
+                        .filter(|path| !is_always_ignored_verification_path(path)),
+                );
             }
         }
     }
@@ -221,7 +287,9 @@ pub(super) fn changed_files(
             files.extend(
                 nul_separated_paths(&output.stdout)
                     .into_iter()
-                    .filter(|path| !initial_untracked_files.contains(path)),
+                    .filter(|path| {
+                        !initial_untracked_files.contains(path) && !is_untracked_scratch_path(path)
+                    }),
             );
         }
     }

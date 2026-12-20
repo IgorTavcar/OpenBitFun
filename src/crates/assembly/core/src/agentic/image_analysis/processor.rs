@@ -120,12 +120,6 @@ impl ImageAnalyzer {
             &model.provider,
         )?;
 
-        debug!(target: "ai::image_analysis_request",
-            "Complete multimodal message:\n{}",
-            serde_json::to_string_pretty(&messages)
-                .unwrap_or_else(|_| "Serialization failed".to_string())
-        );
-
         debug!(
             "Calling vision model: image_id={}, model={}",
             image_ctx.id, model.model_name
@@ -134,8 +128,6 @@ impl ImageAnalyzer {
             error!("AI call failed: {}", e);
             OpenBitFunError::service(format!("Image analysis AI call failed: {}", e))
         })?;
-
-        debug!("AI response content: {}", ai_response.text);
 
         let mut analysis_result = Self::parse_analysis_response(&ai_response.text, &image_ctx.id);
         analysis_result.analysis_time_ms = elapsed_ms_u64(start);

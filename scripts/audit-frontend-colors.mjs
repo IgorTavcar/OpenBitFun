@@ -178,12 +178,16 @@ export function validateRegistry(registry, { repositoryRoot = REPOSITORY_ROOT } 
       resolveRegistryPath(repositoryRoot, surface.audit.baseline, `${label}.audit.baseline`, failures, { allowDirectory: false });
     }
     for (const [excludeIndex, excludePath] of (surface.audit.excludePaths ?? []).entries()) {
-      resolveRegistryPath(
-        repositoryRoot,
-        path.join(surface.root, excludePath),
-        `${label}.audit.excludePaths[${excludeIndex}]`,
-        failures
-      );
+      const excluded = path.join(surface.root, excludePath);
+      const excludeLabel = `${label}.audit.excludePaths[${excludeIndex}]`;
+      const nshCache = path.basename(excluded) === '.nsh';
+      if (nshCache) {
+        // A clean checkout has the NSH project manifest but no generated cache.
+        const manifest = path.join(path.dirname(excluded), 'nsh.json');
+        resolveRegistryPath(repositoryRoot, manifest, excludeLabel, failures, { allowDirectory: false });
+        if (!fs.existsSync(path.resolve(repositoryRoot, excluded))) continue;
+      }
+      resolveRegistryPath(repositoryRoot, excluded, excludeLabel, failures, { allowFile: !nshCache });
     }
     for (const [excludeIndex, excludeFile] of (surface.audit.excludeFiles ?? []).entries()) {
       resolveRegistryPath(

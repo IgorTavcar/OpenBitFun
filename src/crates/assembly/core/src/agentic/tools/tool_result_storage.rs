@@ -78,23 +78,24 @@ pub(crate) async fn maybe_persist_large_tool_result_for_tool(
 pub(crate) async fn apply_round_tool_result_budget(
     mut results: Vec<ToolResult>,
     context: &ToolUseContext,
+    budget_parts: usize,
 ) -> Vec<ToolResult> {
     let policy = ToolResultStoragePolicy::default();
+    // A journaled serial batch commits each result separately, including its
+    // assistant projection. Share the round budget across these commits.
+    let limit = policy.per_round_limit_chars / budget_parts;
     let candidates = collect_round_budget_candidates(&results);
     let total_visible_chars = candidates
         .iter()
         .map(|candidate| candidate.visible_chars)
         .sum::<usize>();
 
-    if total_visible_chars <= policy.per_round_limit_chars {
+    if total_visible_chars <= limit {
         return results;
     }
 
-    let selected = select_tool_result_indices_for_persistence(
-        &candidates,
-        total_visible_chars,
-        policy.per_round_limit_chars,
-    );
+    let selected =
+        select_tool_result_indices_for_persistence(&candidates, total_visible_chars, limit);
     if selected.is_empty() {
         return results;
     }
@@ -123,7 +124,7 @@ pub(crate) async fn apply_round_tool_result_budget(
     if replaced_count > 0 {
         debug!(
             "Round tool result budget enforced: replaced={}, total_visible_chars={}, limit={}",
-            replaced_count, total_visible_chars, policy.per_round_limit_chars
+            replaced_count, total_visible_chars, limit
         );
     }
 
@@ -522,7 +523,8 @@ mod tests {
         let medium = tool_result("medium_1", "WebFetch", "b".repeat(60_000));
         let small = tool_result("small_1", "OtherTool", "c".repeat(30_000));
 
-        let processed = apply_round_tool_result_budget(vec![read, medium, small], &context).await;
+        let processed =
+            apply_round_tool_result_budget(vec![read, medium, small], &context, 1).await;
 
         assert!(processed[0]
             .result_for_assistant

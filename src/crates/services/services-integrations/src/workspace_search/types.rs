@@ -10,7 +10,8 @@ use super::flashgrep::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ContentSearchOutputMode {
     Content,
     FilesWithMatches,
@@ -27,7 +28,7 @@ impl ContentSearchOutputMode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContentSearchRequest {
     pub repo_root: PathBuf,
     pub search_path: Option<PathBuf>,
@@ -46,7 +47,7 @@ pub struct ContentSearchRequest {
     pub exclude_file_types: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobSearchRequest {
     pub repo_root: PathBuf,
     pub search_path: Option<PathBuf>,
@@ -378,12 +379,14 @@ pub struct WorkspaceSearchHit {
 
 /// Outcome of OpenBitFun's automatic-index policy for a workspace.
 ///
-/// flashgrep reports `needs_index` both while the policy is still evaluating a workspace and
-/// after it has deliberately declined to build one, so the daemon's phase alone cannot explain
+/// Flashgrep reports `needs_index` while the policy is evaluating a workspace and
+/// after it has declined to build one, so the index phase alone cannot explain
 /// to a user why nothing is happening. This carries that OpenBitFun-side decision to the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WorkspaceSearchAutoIndexDecision {
+    /// The automatic task failed before a usable snapshot was published.
+    Failed,
     /// The policy has not evaluated this workspace yet.
     Pending,
     /// The workspace qualifies; an index build was started.
@@ -401,12 +404,21 @@ pub struct WorkspaceSearchAutoIndexStatus {
     /// Indexable-file count the policy requires before it builds an index.
     pub threshold: usize,
     /// Exact for `BelowThreshold`. For `Eligible` the count stops as soon as the threshold is
-    /// reached, so it is a lower bound there. `None` for `Pending` and `Unsupported`.
+    /// reached. Previously indexed workspaces qualify without counting files.
+    /// No count is available for `Pending` or `Unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexable_files: Option<usize>,
-    /// Set for `Unsupported` only.
+    /// Reason for an unsupported workspace or a failed build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceIndexStorage {
+    pub workspace_bytes: u64,
+    pub total_bytes: u64,
+    pub budget_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,6 +429,10 @@ pub struct WorkspaceIndexStatus {
     /// Absent on transports that have no OpenBitFun-side auto-index policy (remote SSH workspaces).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_index: Option<WorkspaceSearchAutoIndexStatus>,
+    #[serde(default)]
+    pub auto_index_queued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<WorkspaceIndexStorage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

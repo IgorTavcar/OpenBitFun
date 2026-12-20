@@ -7,7 +7,8 @@
 use super::util::normalize_path;
 use crate::agentic::coordination::{get_global_coordinator, get_global_scheduler};
 use crate::agentic::tools::framework::{
-    Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext, ValidationResult,
+    PermissionIntent, Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext,
+    ValidationResult,
 };
 use crate::service::workspace::{get_global_workspace_service, WorkspaceService};
 use crate::service_agent_runtime::CoreServiceAgentRuntime;
@@ -425,8 +426,8 @@ Arguments:
 - "workspace": Registered workspace ID or absolute path, required for create and list. Use ListWorkspaces to discover IDs. IDs select any workspace registered on this runtime host. Paths select only the current machine or SSH connection. Ignored for cancel, delete, and rename.
 - "session_name": Used by create (defaults to "New Session") and required as the new title for rename.
 - "agent_type": Only used by create. Defaults to "Standard".
-  - "Standard": Coding-focused agent for implementation, debugging, and code changes.
-  - "Cowork": Collaborative agent for office-style work such as research, documentation, presentations, etc.
+  - "Standard": General-purpose agent for implementation, debugging, documents, and project work.
+  - "Ultimate": Swarm root planner for complex multi-file architecture and coordinated parallel tasks.
   - "DeepResearch": Research agent for systematic investigation and evidence-driven reports.
 - "session_id": Required for cancel, delete, and rename."#
                 .to_string(),
@@ -444,6 +445,7 @@ Arguments:
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": ["action", "workspace", "session_id", "session_name", "agent_type"],
             "properties": {
                 "action": {
                     "type": "string",
@@ -464,7 +466,7 @@ Arguments:
                 },
                 "agent_type": {
                     "type": "string",
-                    "enum": ["Standard", "Cowork", "DeepResearch"],
+                    "enum": ["Standard", "Ultimate", "DeepResearch"],
                     "description": "Optional agent type when creating a session. Defaults to Standard."
                 }
             },
@@ -502,14 +504,16 @@ Arguments:
                     "items": {
                         "type": "object",
                         "properties": {
-                            "session_id": {"type": "string"},
-                            "session_name": {"type": "string"},
-                            "agent_type": {"type": "string"},
-                            "created_at_ms": {"type": "integer"},
-                            "last_active_at_ms": {"type": "integer"}
+                            "sessionId": {"type": "string"},
+                            "sessionName": {"type": "string"},
+                            "agentType": {"type": "string"},
+                            "modelId": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                            "turnCount": {"type": "integer"},
+                            "createdAtMs": {"type": "integer"},
+                            "lastActiveAtMs": {"type": "integer"}
                         },
-                        "required": ["session_id", "session_name", "agent_type"],
-                        "additionalProperties": false
+                        "required": ["sessionId", "sessionName", "agentType"],
+                        "additionalProperties": true
                     }
                 }
             },
@@ -520,6 +524,42 @@ Arguments:
 
     fn is_readonly(&self) -> bool {
         false
+    }
+
+    fn is_concurrency_safe(&self, input: Option<&Value>) -> bool {
+        input
+            .and_then(|value| value.get("action"))
+            .and_then(Value::as_str)
+            == Some("list")
+    }
+
+    fn permission_intents(
+        &self,
+        input: &Value,
+        context: &ToolUseContext,
+    ) -> OpenBitFunResult<Vec<PermissionIntent>> {
+        let action = if input.get("action").and_then(Value::as_str) == Some("list") {
+            "session.read"
+        } else {
+            "session.manage"
+        };
+        let resource = if let Some(id) = input.get("session_id").and_then(Value::as_str) {
+            format!("session:{id}")
+        } else {
+            let workspace = input
+                .get("workspace")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    context
+                        .workspace
+                        .as_ref()
+                        .map(|workspace| workspace.root_path_string())
+                })
+                .unwrap_or_else(|| "<missing-workspace>".into());
+            format!("workspace:{workspace}")
+        };
+        Ok(vec![PermissionIntent::new(action, vec![resource])])
     }
 
     async fn validate_input(
@@ -1447,7 +1487,7 @@ mod tests {
         assert!(!validation.result);
         assert_eq!(
             validation.message.as_deref(),
-            Some("session_name is only allowed for create")
+            Some("session_name is only allowed for create or rename")
         );
     }
 

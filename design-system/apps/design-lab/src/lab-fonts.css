@@ -1,0 +1,32 @@
+/* IBM Plex Mono, latin subset, as served by openbitfun.com. The product site sets both body and
+   display to it, so the homepage follows; CJK still falls back to the platform sans below. */
+@font-face {
+  font-family: "IBM Plex Mono"; /* typography-audit: allow -- @font-face needs the literal bundled family name. */
+  font-style: normal;
+  font-weight: 400; /* typography-audit: allow -- @font-face selects this bundled font file by its literal weight. */
+  font-display: swap;
+  src: url("./assets/fonts/ibm-plex-mono-latin-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "IBM Plex Mono"; /* typography-audit: allow -- @font-face needs the literal bundled family name. */
+  font-style: normal;
+  font-weight: 500; /* typography-audit: allow -- @font-face selects this bundled font file by its literal weight. */
+  font-display: swap;
+  src: url("./assets/fonts/ibm-plex-mono-latin-500.woff2") format("woff2");
+}
+
+/* The reference site ships 400 and 500 only. The Lab needs one real bolder cut for the
+   homepage headline, so 600 (SemiBold, the same OFL 1.1 family) is self-hosted here
+   rather than letting the browser synthesise a fake bold from 400. */
+@font-face {
+  font-family: "IBM Plex Mono"; /* typography-audit: allow -- @font-face needs the literal bundled family name. */
+  font-style: normal;
+  font-weight: 600; /* typography-audit: allow -- @font-face selects this bundled font file by its literal weight. */
+  font-display: swap;
+  src: url("./assets/fonts/ibm-plex-mono-latin-600.woff2") format("woff2");
+}
+
+:root[data-openbitfun-design-system-root] {
+  font-family: var(--openbitfun-type-body-md-font-family);
+}

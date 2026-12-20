@@ -1,0 +1,15 @@
+diff --git a/src/app.rs b/src/app.rs
+index 47ad76b..5288870 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -913,6 +913,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
+     nsh_core::restart::run_at_exit();
+     if RESTART.take() {
+         if dev_host {
++            if std::env::var_os("OPENBITFUN_NSH_DEV_SERVER").is_some() {
++                // The desktop:dev launcher owns the dev server and relaunches the runner.
++                return glib::ExitCode::new(75);
++            }
+             // `nsh run` ends with its host and stops the dev server: a host
+             // started again would be cut off from both, so it only quits.
+             log::warn!("a development host quits on restart; restarting runs in a packaged app");

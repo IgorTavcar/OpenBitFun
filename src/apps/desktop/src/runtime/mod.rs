@@ -1,3 +1,4 @@
+use crate::host::HostHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -40,6 +41,11 @@ impl DesktopRuntimeContext {
         acp_client_service: Option<Arc<openbitfun_acp::AcpClientService>>,
         session_event_journal: Arc<SessionEventJournal>,
     ) -> Result<Self, String> {
+        if let Some(service) = acp_client_service.as_ref() {
+            service.configure_execution_journal(Arc::new(
+                session_host_effects::AcpJournalAdapter(session_event_journal.clone()),
+            ))?;
+        }
         let host_effects = Arc::new(ProductionDesktopSessionHostEffects::new(acp_client_service));
         let session_application = DesktopSessionApplication::build(
             coordinator,
@@ -66,7 +72,7 @@ impl DesktopRuntimeContext {
 
     pub(crate) fn start_permission_event_forwarding(
         &self,
-        app: tauri::AppHandle,
+        app: HostHandle,
     ) -> Result<(), openbitfun_agent_runtime::sdk::RuntimeError> {
         if self.permission_events_started.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -81,57 +87,21 @@ impl DesktopRuntimeContext {
             }
         };
         let runtime = self.agent_runtime().clone();
-        tauri::async_runtime::spawn(async move {
-            use tauri::Emitter;
-
+        tokio::spawn(async move {
             loop {
                 match receiver.recv().await {
                     Ok(event) => {
-                        let fanout = crate::api::peer_host_invoke::track_permission_event(&event);
-                        if fanout {
-                            if let Ok(payload) = serde_json::to_value(&event) {
-                                crate::api::remote_connect_api::maybe_fanout_peer_ui_event(
-                                    "permission://event",
-                                    payload,
-                                );
-                            }
-                        }
                         let _ = app.emit("permission://event", event);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         if let Ok(requests) = runtime.pending_permission_requests() {
                             for request in requests {
                                 let event = PermissionRequestEvent::Asked { request };
-                                let fanout =
-                                    crate::api::peer_host_invoke::track_permission_event(&event);
-                                if fanout {
-                                    if let Ok(payload) = serde_json::to_value(&event) {
-                                        crate::api::remote_connect_api::maybe_fanout_peer_ui_event(
-                                            "permission://event",
-                                            payload,
-                                        );
-                                    }
-                                }
                                 let _ = app.emit("permission://event", event);
                             }
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        let request_ids =
-                            crate::api::peer_host_invoke::take_tracked_permission_requests();
-                        if let Err(error) =
-                            crate::api::peer_host_invoke::fail_closed_permission_requests(
-                                request_ids,
-                                "Peer permission event stream closed",
-                            )
-                            .await
-                        {
-                            log::warn!(
-                                "Peer permission requests were not fully cancelled: {error}"
-                            );
-                        }
-                        break;
-                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -151,14 +121,15 @@ mod tests {
 
         let app_source = include_str!("../lib.rs");
         assert!(app_source.contains("DesktopRuntimeContext::build("));
-        assert!(app_source.contains(".manage(desktop_runtime)"));
+        let host_source = include_str!("../native_host.rs");
+        assert!(host_source.contains(".manage(desktop_runtime)"));
 
         assert!(runtime_source.contains("DesktopSessionApplication::build("));
         let session_commands = include_str!("../api/session_api.rs");
         assert_eq!(
             session_commands.matches("PersistenceManager::new").count(),
             0,
-            "Tauri Session commands must delegate persistence ownership to the application boundary"
+            "Session commands must delegate persistence ownership to the application boundary"
         );
         let session_application = include_str!("session_application.rs");
         assert!(session_application.contains("save_persisted_dialog_turn"));
@@ -246,6 +217,52 @@ mod tests {
                 && create_session.contains("ensure_workspace_runtime_ownership"),
             "Desktop session creation must validate remote facts through the shared application scope resolver"
         );
+        assert!(
+            create_session.contains("crate::fleet::refresh_local_now().await"),
+            "Desktop session creation must refresh the local fleet index immediately so the sidebar reflects new sessions without waiting for coalesce timers"
+        );
+
+        let session_api = include_str!("../api/session_api.rs");
+        for (mutation, end) in [
+            (
+                "pub async fn save_session_metadata",
+                "pub async fn export_session_transcript",
+            ),
+            (
+                "pub async fn delete_persisted_session",
+                "pub async fn touch_session_activity",
+            ),
+            ("pub async fn fork_session", "pub async fn copy_session"),
+            ("pub async fn copy_session", "pub async fn archive_session"),
+            (
+                "pub async fn archive_session",
+                "pub async fn unarchive_session",
+            ),
+            (
+                "pub async fn unarchive_session",
+                "pub async fn archive_all_sessions",
+            ),
+            (
+                "pub async fn archive_all_sessions",
+                "pub async fn list_archived_sessions",
+            ),
+            (
+                "pub async fn delete_all_archived_sessions",
+                "mod catalog_request_tests",
+            ),
+        ] {
+            let body = session_api
+                .split_once(mutation)
+                .unwrap_or_else(|| panic!("missing Desktop session mutation: {mutation}"))
+                .1
+                .split_once(end)
+                .unwrap_or_else(|| panic!("missing Desktop session mutation boundary: {end}"))
+                .0;
+            assert!(
+                body.contains("crate::fleet::refresh_local_now().await"),
+                "Desktop session mutation {mutation} must refresh the local fleet index immediately so the sidebar updates without waiting for coalesce timers"
+            );
+        }
 
         let view = application
             .split_once("pub(crate) async fn restore_session_view")
@@ -291,19 +308,6 @@ mod tests {
                 "retired cloud import {retired_mutation} must not mutate controller sessions"
             );
         }
-        let device_dispatch = remote_connect_api
-            .split_once("async fn execute_local_remote_command(")
-            .expect("device command dispatcher")
-            .1
-            .split_once("#[cfg(test)]")
-            .expect("device command dispatcher boundary")
-            .0;
-        assert!(
-            device_dispatch.contains("crate::api::peer_host_invoke::dispatch(command, args.clone())")
-                && device_dispatch.contains("server.dispatch(other).await"),
-            "device commands must reuse the host and RemoteServer dispatchers that own runtime access"
-        );
-
         for mutation in [
             "pub async fn rollback_session",
             "pub async fn rollback_session_to_turn",
@@ -317,7 +321,7 @@ mod tests {
                 .split_once(mutation)
                 .unwrap_or_else(|| panic!("missing snapshot mutation: {mutation}"))
                 .1
-                .split_once("#[tauri::command]")
+                .split_once("// @backend-command")
                 .unwrap_or_else(|| panic!("missing snapshot mutation boundary: {mutation}"))
                 .0;
             assert!(

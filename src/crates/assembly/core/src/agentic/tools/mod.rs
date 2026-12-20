@@ -17,6 +17,7 @@ pub mod image_context;
 pub mod implementations;
 mod integer_parser;
 pub mod manifest_resolver;
+pub(crate) mod mcp_artifact;
 #[cfg(feature = "tools-miniapp")]
 pub(crate) mod miniapp_context_runtime;
 #[cfg(feature = "tools-miniapp")]
@@ -43,9 +44,27 @@ pub(crate) mod tool_adapter;
 pub(crate) mod tool_context_runtime;
 pub(crate) mod tool_result_storage;
 pub mod user_input_manager;
+#[cfg(feature = "tools-agent-control")]
+pub mod whiteboard_host;
 pub mod workspace_paths;
 pub use integer_parser::{parse_i64_value, parse_u64_value};
 pub use openbitfun_agent_tools::input_validator;
+
+/// Returns the UI resource only for a dynamically registered MCP tool.
+#[cfg(feature = "mcp-runtime")]
+pub async fn get_mcp_tool_ui_uri(tool_name: String) -> Result<Option<String>, String> {
+    let registry = crate::agentic::tools::registry::get_global_tool_registry();
+    let guard = registry.read().await;
+    let is_mcp_tool = guard
+        .get_dynamic_tool_info(&tool_name)
+        .is_some_and(|info| info.mcp.is_some());
+    let tool = guard.get_tool(&tool_name);
+    drop(guard);
+    if !is_mcp_tool {
+        return Ok(None);
+    }
+    Ok(tool.and_then(|t| t.ui_resource_uri()))
+}
 
 pub use framework::{
     PortableToolContextProvider, Tool, ToolContextFacts, ToolResult, ToolUseContext,

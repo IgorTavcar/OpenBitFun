@@ -1,5 +1,7 @@
 //! Snapshot Service API
 
+use crate::host::HostHandle;
+use crate::host::State;
 use log::{info, warn};
 use openbitfun_core::agentic::workspace::WorkspaceBinding;
 use openbitfun_core::product_runtime::{
@@ -15,9 +17,52 @@ use openbitfun_runtime_ports::{AgentSessionWorkspaceLocation, SessionStorePort};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::{path::PathBuf, sync::Arc};
-use tauri::{AppHandle, Emitter, State};
 
 use crate::runtime::{DesktopRuntimeContext, DesktopSessionScopeRequest};
+
+use openbitfun_core::service::snapshot::maintenance::{
+    self, Candidate, CleanupResult, Period, StorageOverview,
+};
+
+#[derive(Deserialize)]
+pub struct InspectSnapshotStorageRequest {
+    period: Period,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanSnapshotStorageRequest {
+    workspace_id: String,
+    period: Period,
+    candidates: Vec<Candidate>,
+}
+
+// @backend-command
+pub async fn inspect_snapshot_storage(
+    request: InspectSnapshotStorageRequest,
+) -> Result<StorageOverview, String> {
+    maintenance::inspect(request.period)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// @backend-command
+pub async fn clean_snapshot_storage(
+    runtime: State<'_, DesktopRuntimeContext>,
+    request: CleanSnapshotStorageRequest,
+) -> Result<CleanupResult, String> {
+    ensure_local_runtime_ownership(
+        runtime.inner(),
+        &SnapshotRemoteScope {
+            workspace_id: Some(request.workspace_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    maintenance::clean(&request.workspace_id, request.period, request.candidates)
+        .await
+        .map_err(|e| e.to_string())
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SnapshotRemoteScope {
@@ -464,9 +509,9 @@ async fn begin_snapshot_history_mutation(
     })
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn rollback_session(
-    app_handle: AppHandle,
+    app_handle: HostHandle,
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: RollbackSessionRequest,
 ) -> Result<Vec<String>, String> {
@@ -506,7 +551,7 @@ pub async fn rollback_session(
     Ok(restored_files_str)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn rollback_session_to_turn(
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: openbitfun_runtime_ports::AgentSessionRollbackToTurnRequest,
@@ -556,9 +601,9 @@ pub async fn rollback_session_to_turn(
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn accept_session(
-    app_handle: AppHandle,
+    app_handle: HostHandle,
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: AcceptSessionRequest,
 ) -> Result<serde_json::Value, String> {
@@ -592,9 +637,9 @@ pub async fn accept_session(
     }))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn accept_file(
-    app_handle: AppHandle,
+    app_handle: HostHandle,
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: AcceptFileRequest,
 ) -> Result<serde_json::Value, String> {
@@ -629,9 +674,9 @@ pub async fn accept_file(
     }))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn reject_file(
-    app_handle: AppHandle,
+    app_handle: HostHandle,
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: AcceptFileRequest,
 ) -> Result<serde_json::Value, String> {
@@ -672,7 +717,7 @@ pub async fn reject_file(
     }))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_session_files(
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: GetSessionFilesRequest,
@@ -699,7 +744,7 @@ pub async fn get_session_files(
         .map_err(|error| format!("Failed to get session files: {error}"))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_session_turns(
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: GetSessionTurnsRequest,
@@ -720,7 +765,7 @@ pub async fn get_session_turns(
         .map_err(|error| format!("Failed to get session turns: {error}"))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_turn_files(
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: GetTurnFilesRequest,
@@ -750,7 +795,7 @@ pub async fn get_turn_files(
         .collect())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_file_diff(
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: GetFileDiffRequest,
@@ -779,7 +824,7 @@ pub async fn get_file_diff(
     Ok(diff)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_operation_diff(
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: GetOperationDiffRequest,
@@ -855,7 +900,7 @@ pub async fn get_operation_diff(
     }))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_session_file_diff_stats(
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: GetSessionFileDiffStatsRequest,
@@ -883,7 +928,7 @@ pub async fn get_session_file_diff_stats(
     serde_json::to_value(&stats).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_operation_summary(
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: GetOperationSummaryRequest,
@@ -922,7 +967,7 @@ pub async fn get_operation_summary(
     }))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_session_operations(
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: GetSessionFilesRequest,
@@ -975,9 +1020,9 @@ pub async fn get_session_operations(
     Ok(serde_json::Value::Array(operations))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn accept_operation(
-    app_handle: AppHandle,
+    app_handle: HostHandle,
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: GetOperationSummaryRequest,
 ) -> Result<serde_json::Value, String> {
@@ -1019,9 +1064,9 @@ pub async fn accept_operation(
     }))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn reject_operation(
-    app_handle: AppHandle,
+    app_handle: HostHandle,
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: GetOperationSummaryRequest,
 ) -> Result<serde_json::Value, String> {
@@ -1069,7 +1114,7 @@ pub async fn reject_operation(
     }))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_session_stats(
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: GetSessionStatsRequest,
@@ -1090,7 +1135,7 @@ pub async fn get_session_stats(
         .map_err(|error| format!("Failed to get session stats: {error}"))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_snapshot_system_stats(
     mut request: SnapshotWorkspaceRequest,
 ) -> Result<serde_json::Value, String> {
@@ -1105,7 +1150,7 @@ pub async fn get_snapshot_system_stats(
     Ok(stats)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_snapshot_sessions(
     mut request: SnapshotWorkspaceRequest,
 ) -> Result<Vec<String>, String> {
@@ -1119,7 +1164,7 @@ pub async fn get_snapshot_sessions(
         .map_err(|e| format!("Failed to list snapshot sessions: {}", e))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn check_git_isolation(
     mut request: SnapshotWorkspaceRequest,
 ) -> Result<serde_json::Value, String> {
@@ -1137,7 +1182,7 @@ pub async fn check_git_isolation(
     }))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_file_change_history(
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: GetFileChangeHistoryRequest,
@@ -1187,7 +1232,7 @@ pub async fn get_file_change_history(
     serde_json::to_value(changes).map_err(|e| format!("Serialization failed: {}", e))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_all_modified_files(
     runtime: State<'_, DesktopRuntimeContext>,
     mut request: GetAllModifiedFilesRequest,
@@ -1224,7 +1269,7 @@ pub async fn get_all_modified_files(
         .collect())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_baseline_snapshot_diff(
     mut request: GetBaselineSnapshotDiffRequest,
 ) -> Result<serde_json::Value, String> {

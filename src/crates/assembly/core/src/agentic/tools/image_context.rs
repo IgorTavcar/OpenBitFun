@@ -3,6 +3,7 @@
 //! Through dependency injection mode, tools can access image context without
 //! directly depending on specific implementations.
 
+pub mod upload;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
@@ -25,6 +26,13 @@ pub struct ImageContextData {
 static IMAGE_STORAGE: LazyLock<DashMap<String, (ImageContextData, u64)>> =
     LazyLock::new(DashMap::new);
 const DEFAULT_IMAGE_MAX_AGE_SECS: u64 = 300;
+const MAX_STORED_IMAGES: usize = 32;
+const MAX_STORED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+fn estimated_image_bytes(image: &ImageContextData) -> usize {
+    let data_url_bytes = image.data_url.as_ref().map_or(0, String::len);
+    data_url_bytes.max(image.file_size) + image.id.len() + image.image_name.len() + 128
+}
 
 /// Image context provider trait
 ///
@@ -46,8 +54,9 @@ pub type ImageContextProviderRef = Arc<dyn ImageContextProvider>;
 pub fn store_image_context(image: ImageContextData) {
     let image_id = image.id.clone();
     let timestamp = current_unix_timestamp();
-    IMAGE_STORAGE.insert(image_id, (image, timestamp));
+    IMAGE_STORAGE.insert(image_id.clone(), (image, timestamp));
     cleanup_expired_images(DEFAULT_IMAGE_MAX_AGE_SECS);
+    enforce_image_storage_budget(&image_id);
 }
 
 pub fn store_image_contexts(images: Vec<ImageContextData>) {
@@ -57,9 +66,22 @@ pub fn store_image_contexts(images: Vec<ImageContextData>) {
 }
 
 pub fn get_image_context(image_id: &str) -> Option<ImageContextData> {
-    IMAGE_STORAGE
-        .get(image_id)
-        .map(|entry| entry.value().0.clone())
+    let now = current_unix_timestamp();
+    let result = IMAGE_STORAGE.get(image_id).map(|entry| {
+        let (image, ts) = entry.value();
+        (
+            image.clone(),
+            now.saturating_sub(*ts) > DEFAULT_IMAGE_MAX_AGE_SECS,
+        )
+    });
+    match result {
+        Some((_, true)) => {
+            IMAGE_STORAGE.remove(image_id);
+            None
+        }
+        Some((image, false)) => Some(image),
+        None => None,
+    }
 }
 
 pub fn remove_image_context(image_id: &str) {
@@ -116,9 +138,67 @@ fn cleanup_expired_images(max_age_secs: u64) {
     }
 }
 
+fn enforce_image_storage_budget(keep_id: &str) {
+    let mut entries: Vec<(String, u64, usize)> = IMAGE_STORAGE
+        .iter()
+        .map(|entry| {
+            let (image, ts) = entry.value();
+            (entry.key().clone(), *ts, estimated_image_bytes(image))
+        })
+        .collect();
+    let mut total_bytes: usize = entries.iter().map(|(_, _, bytes)| *bytes).sum();
+    if entries.len() <= MAX_STORED_IMAGES && total_bytes <= MAX_STORED_IMAGE_BYTES {
+        return;
+    }
+    // Evict oldest images first, preserving the just-inserted entry.
+    entries.sort_unstable_by_key(|(_, ts, _)| *ts);
+    let mut remaining = entries.len();
+    for (key, _, bytes) in entries {
+        if remaining <= MAX_STORED_IMAGES && total_bytes <= MAX_STORED_IMAGE_BYTES {
+            break;
+        }
+        if key == keep_id {
+            continue;
+        }
+        if IMAGE_STORAGE.remove(&key).is_some() {
+            remaining = remaining.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(bytes);
+        }
+    }
+}
+
 fn current_unix_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_storage_enforces_count_budget() {
+        let prefix = format!("memtest-img-{}-", current_unix_timestamp());
+        for idx in 0..(MAX_STORED_IMAGES + 8) {
+            store_image_context(ImageContextData {
+                id: format!("{prefix}{idx}"),
+                image_path: None,
+                data_url: Some("data:image/png;base64,AAAA".to_string()),
+                mime_type: "image/png".to_string(),
+                image_name: format!("img-{idx}.png"),
+                file_size: 4,
+                width: Some(1),
+                height: Some(1),
+                source: "test".to_string(),
+            });
+        }
+        assert!(IMAGE_STORAGE.len() <= MAX_STORED_IMAGES);
+        let newest = format!("{prefix}{}", MAX_STORED_IMAGES + 7);
+        assert!(get_image_context(&newest).is_some());
+        for idx in 0..(MAX_STORED_IMAGES + 8) {
+            remove_image_context(&format!("{prefix}{idx}"));
+        }
+    }
 }

@@ -5,7 +5,7 @@ description: Use this skill to locate a runtime bug. Add targeted instrumentatio
 
 # Evidence-driven debugging
 
-Evidence-driven debugging mode activated. Follow the workflow below:
+Follow this evidence-driven debugging workflow:
 
 1. Generate multiple hypotheses based on the problem described by the user.
 
@@ -17,7 +17,7 @@ Evidence-driven debugging mode activated. Follow the workflow below:
 
 5. Implement fix based on the confirmed root cause.
 
-6. If the user confirms the issue has been resolved, clean up all inserted log 
+6. If the user confirms the issue has been resolved, clean up all inserted log
    statements; otherwise, add more logs or generate new hypotheses
 
 IMPORTANT: Do not implement a fix until it is supported by runtime evidence.
@@ -85,9 +85,9 @@ void fetch('http://127.0.0.1:7469/log', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
-    id: 'A',
-    loc: 'ComponentName.eventName',
-    msg: 'specific observation',
+    hypothesis: 'A',
+    location: 'ComponentName.eventName',
+    message: 'specific observation',
     data: { value },
   }),
 }).catch(() => {});

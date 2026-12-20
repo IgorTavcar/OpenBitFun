@@ -9,5 +9,4 @@
   .description { max-inline-size: 36ch; color: var(--openbitfun-color-content-muted); font-size: var(--openbitfun-type-body-sm-font-size); }
   .action { margin-block-start: var(--openbitfun-space-2); }
   @keyframes openbitfun-mobile-status-spin { to { transform: rotate(360deg); } }
-  @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
 }

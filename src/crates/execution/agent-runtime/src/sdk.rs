@@ -363,9 +363,7 @@ impl AgentRuntime {
         request_id: &str,
         reply: PermissionReply,
     ) -> Result<(), RuntimeError> {
-        self.inner
-            .respond_permission(request_id, reply, PermissionReplySource::User)
-            .await
+        self.inner.respond_permission(request_id, reply).await
     }
 
     pub async fn respond_permission_with_source(
@@ -375,7 +373,7 @@ impl AgentRuntime {
         source: PermissionReplySource,
     ) -> Result<(), RuntimeError> {
         self.inner
-            .respond_permission(request_id, reply, source)
+            .respond_permission_with_source(request_id, reply, source)
             .await
     }
 
@@ -384,9 +382,7 @@ impl AgentRuntime {
         request_id: &str,
         reply: PermissionReply,
     ) -> Result<Vec<String>, RuntimeError> {
-        self.inner
-            .respond_permission_batch(request_id, reply, PermissionReplySource::User)
-            .await
+        self.inner.respond_permission_batch(request_id, reply).await
     }
 
     pub async fn list_project_permission_grants(
@@ -713,6 +709,34 @@ impl AgentRuntime {
         request: AgentDialogSteerRequest,
     ) -> Result<DialogSteerOutcome, RuntimeError> {
         self.inner.steer_dialog_turn(request).await
+    }
+
+    pub fn supports_native_tool_batch_recovery(&self) -> bool {
+        self.inner.supports_native_tool_batch_recovery()
+    }
+
+    /// Whether this execution owner can correct final output without tool execution.
+    pub fn supports_output_corrections(&self) -> bool {
+        self.inner.supports_output_corrections()
+    }
+
+    /// Whether this execution owner can resume a journaled native tool batch with its original output schema.
+    pub fn supports_structured_tool_recovery(&self) -> bool {
+        self.inner.supports_structured_tool_recovery()
+    }
+
+    pub fn supports_extended_native_tool_recovery(&self) -> bool {
+        self.inner.supports_extended_native_tool_recovery()
+    }
+
+    pub async fn native_tool_recovery(
+        &self,
+        session_id: &str,
+        reconciliation: Option<openbitfun_runtime_ports::ToolReconciliation>,
+    ) -> Result<Option<openbitfun_runtime_ports::NativeToolRecovery>, RuntimeError> {
+        self.inner
+            .native_tool_recovery(session_id, reconciliation)
+            .await
     }
 
     pub async fn recover_interrupted_turn(

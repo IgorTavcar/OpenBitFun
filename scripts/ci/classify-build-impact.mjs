@@ -41,12 +41,17 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 // set so a release-contract change cannot merge on compile-only evidence.
 const ALL_PACKAGE_INPUTS = new Set([
   'scripts/ci/classify-build-impact.mjs',
+  'scripts/cli/prepare-release.sh',
+  'scripts/cli/verify-release.sh',
   'scripts/collect-tauri-updater-assets.mjs',
+  'scripts/desktop-package-platforms.json',
+  'scripts/desktop-release-assets.mjs',
+  'scripts/generate-cli-binaries-manifest.mjs',
   'scripts/generate-linux-binaries-manifest.mjs',
+  'scripts/generate-release-downloads.mjs',
   'scripts/generate-tauri-latest-json.mjs',
-  'scripts/generate-version.cjs',
   'scripts/openbitfun-release-sync.sh',
-  'scripts/prepare-windows-installer-asset.mjs',
+  'scripts/release-assets.mjs',
   'scripts/release-channel.mjs',
   'scripts/set-build-version.mjs',
   'scripts/sign-release-assets.sh',
@@ -56,25 +61,29 @@ const ALL_PACKAGE_INPUTS = new Set([
   'scripts/write-minisign-public-key.mjs',
 ]);
 
-// Inputs consumed by the Desktop/Tauri package producer itself. Keep this
-// separate from ALL_PACKAGE_INPUTS: these paths do not affect the standalone
-// Linux CLI/Relay archives, so selecting those producers would add cost
-// without validating the changed input.
+// Inputs consumed by the native Desktop package producers themselves. Keep
+// this separate from ALL_PACKAGE_INPUTS: these paths do not affect the
+// standalone Linux CLI/Relay archives, so selecting those producers would add
+// cost without validating the changed input.
 const DESKTOP_PACKAGE_INPUTS = collectLocalModuleInputs([
-  'scripts/desktop-tauri-build.mjs',
-  // Tauri runs this entrypoint through beforeBuildCommand rather than an
-  // import from desktop-tauri-build.mjs.
-  'scripts/frontend-build-all.mjs',
+  'scripts/desktop-nsh-build.mjs',
+  'scripts/desktop-nsh-package.mjs',
+  'scripts/desktop-nsh-package-common.mjs',
+  'scripts/package-desktop-nsh-macos.mjs',
+  'scripts/package-desktop-nsh-windows.mjs',
+  'scripts/package-desktop-nsh-linux.mjs',
+  'scripts/prepare-plugin-host.mjs',
+  'scripts/ci/desktop-release-env.mjs',
+  'scripts/ci/install-nsh.mjs',
 ]);
 
 const DESKTOP_PACKAGE_PREFIXES = [
-  'products/',
-  'resources/flashgrep/',
-  'src/apps/desktop/capabilities/',
-  'src/apps/desktop/dmg/',
+  'src/apps/desktop-nsh/',
+  'src/apps/desktop/dmg-extras/',
   'src/apps/desktop/icons/',
+  'src/apps/desktop/installer/',
   'src/apps/desktop/resources/',
-  'src/apps/desktop/scripts/',
+  'src/nsh-ui/',
 ];
 
 // These product surfaces are validated by the frontend gate and do not need
@@ -82,13 +91,8 @@ const DESKTOP_PACKAGE_PREFIXES = [
 // as neutral below because it has no supported CI toolchain or producer here.
 const FRONTEND_ONLY_PREFIXES = [
   'design-system/',
-  'src/web-ui/',
-  'src/mobile-web/',
+  'src/nsh-ui/',
 ];
-
-const FRONTEND_ONLY_INPUTS = new Set([
-  'scripts/mobile-web-build.cjs',
-]);
 
 function collectLocalModuleInputs(entryPaths) {
   const inputs = new Set();
@@ -286,7 +290,7 @@ function isFullPackageInput(file) {
   ) {
     return true;
   }
-  if (name === 'Cargo.toml' && !file.startsWith('OpenBitFun-Installer/')) {
+  if (name === 'Cargo.toml') {
     return true;
   }
   if (
@@ -298,22 +302,27 @@ function isFullPackageInput(file) {
   return false;
 }
 
+// The media binary is opt-in. The default workspace check does not compile
+// it, and viewer-only edits must also exercise the staged CLI archive.
+function isSharedMediaInput(file) {
+  return file === 'scripts/remote-desktop-package.mjs'
+    || file.startsWith('third_party/glass/')
+    || file.startsWith('src/crates/services/remote-desktop-stream/');
+}
+
 function isDesktopPackageInput(file) {
-  return DESKTOP_PACKAGE_INPUTS.has(file)
+  return isSharedMediaInput(file)
+    || DESKTOP_PACKAGE_INPUTS.has(file)
     || DESKTOP_PACKAGE_PREFIXES.some((prefix) => file.startsWith(prefix))
-    || file === 'src/apps/desktop/build.rs'
-    || file.startsWith('src/apps/desktop/tauri.')
-    || file === 'src/web-ui/package.json';
+    || file === 'src/apps/desktop/build.rs';
 }
 
 function isFrontendOnlyInput(file) {
-  return FRONTEND_ONLY_INPUTS.has(file)
-    || FRONTEND_ONLY_PREFIXES.some((prefix) => file.startsWith(prefix));
+  return FRONTEND_ONLY_PREFIXES.some((prefix) => file.startsWith(prefix));
 }
 
 function isWindowsPackageInput(file) {
-  return file.startsWith('OpenBitFun-Installer/')
-    || file === 'scripts/cli/package-windows.ps1'
+  return file === 'scripts/cli/package-windows.ps1'
     || file.startsWith('scripts/windows/')
     || file.includes('/windows/')
     || /(?:^|\/)(?:nsis|wix)(?:\/|\.|$)/i.test(file);
@@ -321,6 +330,8 @@ function isWindowsPackageInput(file) {
 
 function isMacPackageInput(file) {
   return file === 'scripts/cli/package-unix.sh'
+    || file === 'scripts/ci/package-native-macos-release.sh'
+    || file === 'scripts/ci/repair-macos-stapling.sh'
     || file.startsWith('scripts/ci/setup-macos-signing.')
     || file.startsWith('scripts/ci/verify-macos-signing.')
     || file.startsWith('scripts/macos/')
@@ -329,14 +340,17 @@ function isMacPackageInput(file) {
 }
 
 function isLinuxDesktopPackageInput(file) {
-  return file === 'scripts/ci/verify-appimage-fcitx.sh'
+  return file === 'scripts/ci/check-glibc-floor.sh'
     || file.startsWith('scripts/linux/')
     || file.includes('/linux/')
     || /(?:appimage|linuxdeploy|\.deb\b|\.rpm\b)/i.test(file);
 }
 
 function isLinuxBinaryPackageInput(file) {
-  return file === 'scripts/ci/check-glibc-floor.sh'
+  return isSharedMediaInput(file)
+    || file === 'scripts/ci/prepare-remote-desktop-linux.sh'
+    || file === 'scripts/cli/stage-remote-desktop.mjs'
+    || file === 'scripts/ci/check-glibc-floor.sh'
     || file.startsWith('scripts/cli/package-unix.')
     || file.startsWith('scripts/relay/package-unix.')
     || file.startsWith('scripts/cli/test-install-unix.');

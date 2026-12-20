@@ -1,5 +1,8 @@
+use super::active_sessions::unregister_active_local_exec_session;
 use super::completion::{exec_command_local_completion, exec_command_remote_completion};
-use crate::agentic::tools::framework::{Tool, ToolResult, ToolUseContext, ValidationResult};
+use crate::agentic::tools::framework::{
+    PermissionIntent, Tool, ToolResult, ToolUseContext, ValidationResult,
+};
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use async_trait::async_trait;
 use openbitfun_runtime_ports::{
@@ -106,6 +109,7 @@ pub async fn control_exec_command_session(
         .await
         .map_err(|error| match error {
             error if error.kind == PortErrorKind::NotFound => {
+                unregister_active_local_exec_session(terminal_port, request.session_id);
                 ExecCommandControlError::SessionNotFound(request.session_id)
             }
             error => ExecCommandControlError::Tool(OpenBitFunError::tool(format!(
@@ -113,6 +117,10 @@ pub async fn control_exec_command_session(
                 error.message
             ))),
         })?;
+
+    if response.session_id.is_none() {
+        unregister_active_local_exec_session(terminal_port, request.session_id);
+    }
 
     Ok(ExecCommandControlResponse {
         chunk_id: response.chunk_id,
@@ -246,13 +254,10 @@ impl Tool for ExecControlTool {
     }
 
     async fn description(&self) -> OpenBitFunResult<String> {
-        Ok(r#"Interrupts or kills a running ExecCommand session.
-
-Pass the session_id returned by ExecCommand.
-Use action="interrupt" when a command should stop gracefully, like pressing Ctrl+C. Use action="kill" when the process must be terminated.
-After the action, yield_time_ms waits for output or exit status.
-Output is only what was produced during this tool call's wait window."#
-            .to_string())
+        Ok(
+            "Interrupt (Ctrl+C / SIGINT) or force-kill a running `ExecCommand` session, then wait up to `yield_time_ms` for output or exit status."
+                .to_string(),
+        )
     }
 
     fn short_description(&self) -> String {
@@ -262,19 +267,21 @@ Output is only what was produced during this tool call's wait window."#
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": ["session_id", "action", "yield_time_ms"],
             "properties": {
                 "session_id": {
-                    "type": "number",
-                    "description": "session_id returned by ExecCommand."
+                    "type": "integer",
+                    "description": "Running `session_id` returned by `ExecCommand`."
                 },
                 "action": {
                     "type": "string",
                     "enum": ["interrupt", "kill"],
-                    "description": "Use interrupt to stop gracefully; use kill to force termination."
+                    "description": "`interrupt` for graceful stop; `kill` for forced termination."
                 },
                 "yield_time_ms": {
-                    "type": "number",
-                    "description": "How long to wait for output after the control action before yielding. Defaults to 10000 ms."
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Wait deadline in ms after the signal (default 10000)."
                 }
             },
             "required": ["session_id", "action"],
@@ -289,9 +296,13 @@ Output is only what was produced during this tool call's wait window."#
                 "wall_time_seconds": {"type": "number"},
                 "output": {"type": "string"},
                 "session_id": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
-                "exit_code": {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+                "exit_code": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                "status": {"type": "string"},
+                "message": {"type": "string"},
+                "requested_session_id": {"type": "integer"},
+                "action": {"type": "string"}
             },
-            "required": ["wall_time_seconds", "output", "session_id", "exit_code"],
+            "required": ["output", "session_id", "exit_code"],
             "additionalProperties": false
         })
     }
@@ -306,6 +317,19 @@ Output is only what was produced during this tool call's wait window."#
 
     fn manages_own_execution_timeout(&self) -> bool {
         true
+    }
+
+    fn permission_intents(
+        &self,
+        input: &Value,
+        _context: &ToolUseContext,
+    ) -> OpenBitFunResult<Vec<PermissionIntent>> {
+        let parsed = exec_command_control_tool_input_from_input(input)
+            .ok_or_else(|| OpenBitFunError::validation("Invalid ExecControl input".to_string()))?;
+        Ok(vec![PermissionIntent::new(
+            "process.control",
+            vec![format!("exec:{}", parsed.session_id)],
+        )])
     }
 
     async fn validate_input(

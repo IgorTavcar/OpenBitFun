@@ -1,6 +1,6 @@
 ---
 name: ppt-design
-description: 使用 HTML 设计与生成高质量演讲幻灯片（PPT/Deck）。当用户希望生成、设计、修改幻灯片、deck、slides、presentation、汇报、提案、pitch、课件时触发。主干：1280×720px 可编辑 HTML 幻灯片 + 唯一 editable HTML→EditableSlideScene→OOXML 管线 + 数据/信息可视化意识 + 5 种设计哲学 + 反 AI slop + 单页自包含 `slide-XX.html`。不生图；缺图用可编辑原语或占位并标注建议补图。
+description: Design and generate editable 1280x720 HTML presentation decks (with HTML -> EditableSlideScene -> OOXML PPTX export) for slides, pitch decks, reports, and courseware. Does not generate raster images; uses editable primitives or placeholders.
 license: MIT
 ---
 
@@ -11,6 +11,8 @@ license: MIT
 > 视频 / 配音 / 多模态生图不在本 skill。按需 `Read` 同目录 `references/*.md`。
 
 ## 项目约定
+
+> **场景分流**：仅在 **PPT Live** 会话或用户要求生成 HTML 演示稿目录时，按下方 `project.json` + `slides/slide-XX.html` 约定写入当前工作区根目录。若在普通聊天中用户要求直接交付单个 `.pptx` 文件（且没有 PPT Live 导出宿主），请直接使用 `GenOfficeFile`（`format: "pptx"`），不要在普通工作区根目录平铺 `project.json` 与 `slides/`。
 
 Agent 启动时的**当前工作区根目录就是当前 deck 根目录**，不是待替换的模板变量，也不是工作区下另建的同名子目录。所有交付路径都相对当前工作区根目录，且**只在此工作区读写**。
 
@@ -254,4 +256,4 @@ DNA 与样例 → `references/design-styles.md`。
 
 ---
 
-**节奏**：先纲 →（大 deck 先 2 页定 grammar）→ 逐页 HTML → 快、稳、像设计过的幻灯片，不要长开场白。
+**节奏**：先纲 → 逐页 HTML（每轮并行写 2 页，不额外打样）→ 同轮把 `project.json` 置为 `complete`，快、稳、像设计过的幻灯片，不要长开场白。

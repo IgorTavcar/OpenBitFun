@@ -87,11 +87,4 @@
       background: Canvas;
     }
   }
-
-  @media (prefers-reduced-motion: reduce) {
-    .track,
-    .thumb {
-      transition: none;
-    }
-  }
 }

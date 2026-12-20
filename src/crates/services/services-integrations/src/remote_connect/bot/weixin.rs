@@ -417,15 +417,63 @@ impl WeixinProviderClient {
         context_token: &str,
         text: &str,
     ) -> Result<()> {
+        self.send_text_with_budget(to_user_id, context_token, text, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// Return the number of replies actually spent. When a final answer would
+    /// exceed the remaining window, deliver it as one UTF-8 file. Only fall
+    /// back to text before submitting the file message, never after an
+    /// ambiguous send failure.
+    pub async fn send_text_with_budget(
+        &self,
+        to_user_id: &str,
+        context_token: &str,
+        text: &str,
+        remaining_replies: Option<usize>,
+    ) -> Result<usize> {
+        let chunks = chunk_text_for_weixin(text);
+        let count = chunks.len();
+        if count > 1
+            && remaining_replies.is_some_and(|remaining| count > remaining)
+            && text.len() as u64 <= MAX_WEIXIN_FILE_BYTES
+        {
+            match self
+                .upload_file_item(to_user_id, "OpenBitFun.txt", text.as_bytes())
+                .await
+            {
+                Ok(item) => {
+                    // Retry only the message, reusing the uploaded file. Keep
+                    // the complete text available to the held-reply queue.
+                    drop(chunks);
+                    super::delivery::send_chunks(
+                        vec![text.to_owned()],
+                        &super::delivery::RetryPolicy::default(),
+                        |_| {
+                            self.send_message_with_items(
+                                to_user_id,
+                                context_token,
+                                vec![item.clone()],
+                            )
+                        },
+                    )
+                    .await?;
+                    return Ok(1);
+                }
+                Err(err) => warn!("Weixin final answer upload failed, sending text instead: {err}"),
+            }
+        }
         super::delivery::send_chunks(
-            chunk_text_for_weixin(text),
+            chunks,
             &super::delivery::RetryPolicy::default(),
             |chunk| async move {
                 self.send_message_raw(to_user_id, context_token, &chunk)
                     .await
             },
         )
-        .await
+        .await?;
+        Ok(count)
     }
 
     pub fn is_context_token_error(err: &anyhow::Error) -> bool {
@@ -627,26 +675,29 @@ impl WeixinProviderClient {
                 }
             })
         } else {
-            let uploaded = self
-                .upload_bytes_to_weixin_cdn(peer_id, &content.bytes, 3)
-                .await?;
-            let aes_key = media_aes_key_b64(&uploaded.aeskey_hex)?;
-            json!({
-                "type": 4,
-                "file_item": {
-                    "media": {
-                        "encrypt_query_param": uploaded.download_encrypted_query_param,
-                        "aes_key": aes_key,
-                        "encrypt_type": 1
-                    },
-                    "file_name": content.name,
-                    "len": format!("{}", uploaded.file_size_plain)
-                }
-            })
+            self.upload_file_item(peer_id, &content.name, &content.bytes)
+                .await?
         };
 
         self.send_message_with_items(peer_id, context_token, vec![item])
             .await
+    }
+
+    async fn upload_file_item(&self, peer_id: &str, name: &str, bytes: &[u8]) -> Result<Value> {
+        let uploaded = self.upload_bytes_to_weixin_cdn(peer_id, bytes, 3).await?;
+        let aes_key = media_aes_key_b64(&uploaded.aeskey_hex)?;
+        Ok(json!({
+            "type": 4,
+            "file_item": {
+                "media": {
+                    "encrypt_query_param": uploaded.download_encrypted_query_param,
+                    "aes_key": aes_key,
+                    "encrypt_type": 1
+                },
+                "file_name": name,
+                "len": uploaded.file_size_plain.to_string()
+            }
+        }))
     }
 
     pub async fn download_inbound_images(
@@ -797,13 +848,12 @@ impl WeixinProviderClient {
             None => return Err(anyhow!("Media download reference is missing")),
         };
         // Signed URLs, response bodies, and encryption keys stay out of errors/logs.
-        let mut response = crate::reqwest_client_builder()
-            .timeout(Duration::from_secs(120))
-            .build()?
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| anyhow!("Media download request failed"))?;
+        let mut response =
+            crate::build_reqwest_client(|builder| builder.timeout(Duration::from_secs(120)))?
+                .get(url)
+                .send()
+                .await
+                .map_err(|_| anyhow!("Media download request failed"))?;
         if !response.status().is_success() {
             return Err(anyhow!("Media download failed: HTTP {}", response.status()));
         }
@@ -966,9 +1016,8 @@ impl WeixinProviderClient {
     }
 
     async fn post_weixin_cdn_upload(&self, cdn_url: &str, ciphertext: &[u8]) -> Result<String> {
-        let client = crate::reqwest_client_builder()
-            .timeout(Duration::from_secs(120))
-            .build()?;
+        let client =
+            crate::build_reqwest_client(|builder| builder.timeout(Duration::from_secs(120)))?;
         let mut last_err: Option<anyhow::Error> = None;
         for attempt in 1..=CDN_UPLOAD_MAX_RETRIES {
             let resp = client
@@ -1791,7 +1840,7 @@ fn context_tokens_path(bot_account_id: &str) -> PathBuf {
         .join(format!("{bot_account_id}_context_tokens.json"))
 }
 
-fn chunk_text_for_weixin(text: &str) -> Vec<String> {
+pub fn chunk_text_for_weixin(text: &str) -> Vec<String> {
     if text.len() <= MAX_TEXT_CHUNK {
         return vec![text.to_string()];
     }
@@ -1823,6 +1872,269 @@ fn chunk_text_for_weixin(text: &str) -> Vec<String> {
 /// what `send_text_chunks` actually sends.
 pub fn weixin_reply_count(text: &str) -> usize {
     chunk_text_for_weixin(text).len()
+}
+
+/// Budget since the last inbound message. Reserve one reply for the
+/// continuation prompt and one for the result, including any split parts.
+pub const WEIXIN_REPLY_WINDOW: usize = 10;
+pub const WEIXIN_LIVE_SEGMENT_MSG_LIMIT: usize = WEIXIN_REPLY_WINDOW - 2;
+
+/// Returns true when an inbound WeChat message is a bare `1` reply to continue
+/// receiving progress messages (accepting ASCII/fullwidth `1` plus common
+/// trailing punctuation).
+pub fn is_weixin_continue_reply(text: &str) -> bool {
+    let normalized: String = text
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '\u{FF10}'..='\u{FF19}' => {
+                char::from_u32(c as u32 - 0xFF10 + u32::from(b'0')).unwrap_or(c)
+            }
+            c => c,
+        })
+        .collect();
+    let token = normalized
+        .trim()
+        .trim_end_matches(|c: char| {
+            matches!(
+                c,
+                '.' | '。' | '、' | ',' | '，' | ':' | '：' | ';' | '；' | ')' | '）' | ']' | '】'
+            )
+        })
+        .trim();
+    token == "1"
+}
+
+/// Outbound messages to emit immediately for a WeChat streaming turn step.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WeixinStreamAction {
+    /// Pre-chunked messages (each `<= MAX_TEXT_CHUNK`) to send in order now.
+    pub send_now: Vec<String>,
+    /// True when the 8-message count was reached while the task is still
+    /// running and the caller should send 1 prompt asking the user to reply
+    /// `1` if they want to keep receiving progress updates.
+    pub send_continue_prompt: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamState {
+    Live,
+    AwaitingContinue,
+    SendFailed,
+    Finished,
+}
+
+/// Counter-based live progress budget for one WeChat turn.
+///
+/// Rules:
+/// - **Any** inbound message received from the user on WeChat clears the
+///   counter (`on_inbound_user_message`).
+/// - While `sent_in_window < 8`, completed plain-text progress segments are
+///   sent live immediately.
+/// - Upon reaching `8`, emit 1 prompt asking the user to reply `1` to keep
+///   receiving progress updates.
+/// - If the user replies `1`, the counter clears (already done on inbound) and
+///   subsequent progress messages naturally keep sending (flushing any
+///   buffered segments first and re-prompting at the next 8).
+/// - Without a reply, `finish` includes buffered progress only when it fits
+///   alongside the answer in the remaining message.
+#[derive(Debug, Clone)]
+pub struct WeixinStreamBudget {
+    max_live_messages: usize,
+    sent_in_window: usize,
+    state: StreamState,
+    /// Plain-text segments (and unsent chunk tails) buffered after live
+    /// streaming paused or failed, kept in chronological order until flushed on
+    /// `finish` (or when live streaming resumes).
+    buffered_segments: Vec<String>,
+    /// True when the last entry in `buffered_segments` is the unsent chunk tail
+    /// of the most recent `on_live_segment` call, so `mark_send_failed` can
+    /// prepend the failed prefix back onto that exact segment without inserting
+    /// a paragraph break.
+    last_buffered_is_live_overflow: bool,
+}
+
+impl Default for WeixinStreamBudget {
+    fn default() -> Self {
+        Self::new(WEIXIN_LIVE_SEGMENT_MSG_LIMIT)
+    }
+}
+
+impl WeixinStreamBudget {
+    pub fn new(max_live_messages: usize) -> Self {
+        Self {
+            max_live_messages: max_live_messages.max(1),
+            sent_in_window: 0,
+            state: StreamState::Live,
+            buffered_segments: Vec::new(),
+            last_buffered_is_live_overflow: false,
+        }
+    }
+
+    pub fn with_initial_sent(max_live_messages: usize, initial_sent: usize) -> Self {
+        let mut budget = Self::new(max_live_messages);
+        budget.sent_in_window = initial_sent;
+        budget
+    }
+
+    /// Other replies to the same chat also spend the current window. Only an
+    /// inbound user message can reset it.
+    pub fn observe_peer_outbound(&mut self, sent: usize) {
+        self.sent_in_window = self.sent_in_window.max(sent);
+    }
+
+    pub fn sent_in_window(&self) -> usize {
+        self.sent_in_window
+    }
+
+    pub fn is_awaiting_continue_reply(&self) -> bool {
+        self.state == StreamState::AwaitingContinue
+    }
+
+    /// Called whenever WeChat receives **any** inbound message from the user:
+    /// resets the outbound counter to 0. Keeps a pending prompt intact
+    /// until message routing decides whether the message was a bare `1` ack or
+    /// a normal command/chat message.
+    pub fn on_inbound_user_message(&mut self) {
+        self.sent_in_window = 0;
+        if self.state == StreamState::SendFailed {
+            self.state = StreamState::Live;
+        }
+    }
+
+    /// Consumes a bare `1` reply when this turn had asked the user whether to
+    /// continue receiving progress messages. Returns `true` if intercepted.
+    pub fn consume_continue_reply(&mut self) -> bool {
+        if !self.is_awaiting_continue_reply() {
+            return false;
+        }
+        self.sent_in_window = 0;
+        self.state = StreamState::Live;
+        true
+    }
+
+    /// Clears the pending continue-reply interception flag after a non-`1`
+    /// message (or higher-priority pending action) has been handled.
+    pub fn clear_awaiting_continue_reply(&mut self) {
+        if self.is_awaiting_continue_reply() {
+            self.state = StreamState::Live;
+        }
+    }
+
+    /// Admit one completed mid-turn plain-text progress segment while the turn
+    /// is still running.
+    pub fn on_live_segment(&mut self, segment: &str) -> WeixinStreamAction {
+        let trimmed = segment.trim();
+        if self.state == StreamState::Finished || trimmed.is_empty() {
+            return WeixinStreamAction::default();
+        }
+        if self.state == StreamState::SendFailed || self.sent_in_window >= self.max_live_messages {
+            self.buffered_segments.push(trimmed.to_string());
+            self.last_buffered_is_live_overflow = false;
+            let send_continue_prompt =
+                self.state == StreamState::Live && self.sent_in_window == self.max_live_messages;
+            if send_continue_prompt {
+                self.state = StreamState::AwaitingContinue;
+            }
+            return WeixinStreamAction {
+                send_now: Vec::new(),
+                send_continue_prompt,
+            };
+        }
+
+        // Sending in a fresh window clears any stale prompt flag.
+        self.state = StreamState::Live;
+        self.last_buffered_is_live_overflow = false;
+        let combined = if self.buffered_segments.is_empty() {
+            trimmed.to_string()
+        } else {
+            let mut parts = std::mem::take(&mut self.buffered_segments);
+            parts.push(trimmed.to_string());
+            parts.join("\n\n")
+        };
+        let chunks = chunk_text_for_weixin(&combined);
+        let remaining = self.max_live_messages.saturating_sub(self.sent_in_window);
+        let take = chunks.len().min(remaining);
+        let mut iter = chunks.into_iter();
+        let mut send_now = Vec::with_capacity(take);
+        for _ in 0..take {
+            if let Some(chunk) = iter.next() {
+                send_now.push(chunk);
+            }
+        }
+        let overflow: Vec<String> = iter.collect();
+        if !overflow.is_empty() {
+            self.buffered_segments.push(overflow.join(""));
+            self.last_buffered_is_live_overflow = true;
+        }
+        self.sent_in_window += send_now.len();
+
+        let send_continue_prompt = if self.sent_in_window >= self.max_live_messages {
+            self.state = StreamState::AwaitingContinue;
+            true
+        } else {
+            false
+        };
+
+        WeixinStreamAction {
+            send_now,
+            send_continue_prompt,
+        }
+    }
+
+    /// Transient notices (e.g. still running after 1h) are only sent while
+    /// there is budget room so they never crowd out the prompt or final reply.
+    pub fn try_consume_system_notice(&mut self) -> bool {
+        if matches!(self.state, StreamState::Finished | StreamState::SendFailed)
+            || self.sent_in_window >= self.max_live_messages - 1
+        {
+            return false;
+        }
+        self.sent_in_window += 1;
+        true
+    }
+
+    /// Pause failed sends until the next inbound message. No continuation
+    /// prompt was delivered, so retain the unsent text for a later attempt.
+    pub fn mark_send_failed(&mut self, failed_text: String) {
+        if !failed_text.trim().is_empty() {
+            if self.last_buffered_is_live_overflow {
+                if let Some(tail) = self.buffered_segments.last_mut() {
+                    *tail = format!("{failed_text}{tail}");
+                } else {
+                    self.buffered_segments.push(failed_text.trim().to_string());
+                }
+            } else {
+                self.buffered_segments.push(failed_text.trim().to_string());
+            }
+            self.last_buffered_is_live_overflow = false;
+        }
+        if self.state != StreamState::Finished {
+            self.state = StreamState::SendFailed;
+        }
+    }
+
+    /// After the prompt only one reply is reserved. If the backlog would push
+    /// the answer into a later chunk, omit the backlog. A turn with no separate
+    /// trailing text may have already streamed its answer into the buffer.
+    pub fn finish(&mut self, final_result: &str) -> String {
+        let paused =
+            self.state != StreamState::SendFailed && self.sent_in_window >= self.max_live_messages;
+        self.state = StreamState::Finished;
+        self.last_buffered_is_live_overflow = false;
+        let mut parts = std::mem::take(&mut self.buffered_segments);
+        let trimmed = final_result.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_string());
+        }
+        if paused && parts.len() > 1 {
+            let bytes = parts.iter().map(String::len).sum::<usize>() + (parts.len() - 1) * 2;
+            if bytes > MAX_TEXT_CHUNK {
+                return parts.pop().unwrap_or_default();
+            }
+        }
+        parts.join("\n\n")
+    }
 }
 
 fn is_weixin_media_item_type(type_id: i64) -> bool {
@@ -1867,19 +2179,29 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    async fn mock_ilink(
-        replies: Vec<(u64, &'static str)>,
-    ) -> (
+    type MockIlink = (
         String,
         tokio::sync::mpsc::UnboundedReceiver<String>,
         tokio::task::JoinHandle<()>,
-    ) {
+    );
+
+    async fn mock_ilink(replies: Vec<(u64, &str)>) -> MockIlink {
+        mock_ilink_responses(
+            replies
+                .into_iter()
+                .map(|(delay, body)| (delay, "200 OK", body.to_owned()))
+                .collect(),
+        )
+        .await
+    }
+
+    async fn mock_ilink_responses(replies: Vec<(u64, &'static str, String)>) -> MockIlink {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/", listener.local_addr().unwrap());
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
-            for (delay_ms, body) in replies {
+            for (delay_ms, status, body) in replies {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut chunk = [0; 4096];
@@ -1908,7 +2230,7 @@ mod tests {
                 tx.send(String::from_utf8(request).unwrap()).unwrap();
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(), body
                 );
                 let _ = stream.write_all(response.as_bytes()).await;
@@ -2120,6 +2442,102 @@ mod tests {
                 .await
                 .is_err());
             task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_answer_in_one_remaining_reply_arrives_as_one_complete_file() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let answer = "完整结果\n".repeat(500);
+        let cdn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url =
+            json!({"upload_full_url": format!("http://{}/upload", cdn.local_addr().unwrap())})
+                .to_string();
+        let (base, mut requests, task) = mock_ilink_responses(vec![
+            (0, "200 OK", url),
+            (0, "429 Too Many Requests", "{}".into()),
+            (0, "200 OK", "{}".into()),
+        ])
+        .await;
+        let size = aes_ecb_ciphertext_len(answer.len());
+        let upload = tokio::spawn(async move {
+            let (stream, _) = cdn.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut headers).await.unwrap(), 0);
+            }
+            let mut encrypted = vec![0; size];
+            reader.read_exact(&mut encrypted).await.unwrap();
+            reader.get_mut().write_all(
+                b"HTTP/1.1 200 OK\r\nx-encrypted-param: uploaded\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ).await.unwrap();
+            encrypted
+        });
+        let sent = test_client(base)
+            .send_text_with_budget("peer", "context", &answer, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(sent, 1);
+        task.await.unwrap();
+        assert!(requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("POST /ilink/bot/getuploadurl "));
+        let first = requests.recv().await.unwrap();
+        assert!(first.starts_with("POST /ilink/bot/sendmessage "));
+        let message = requests.recv().await.unwrap();
+        assert!(message.starts_with("POST /ilink/bot/sendmessage "));
+        let attempted: Value =
+            serde_json::from_str(first.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let body: Value = serde_json::from_str(message.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(attempted["msg"]["item_list"], body["msg"]["item_list"]);
+        assert_eq!(body["msg"]["context_token"], "context");
+        let file = &body["msg"]["item_list"][0]["file_item"];
+        assert_eq!(file["file_name"], "OpenBitFun.txt");
+        assert_eq!(file["media"]["encrypt_query_param"], "uploaded");
+        let key = parse_weixin_cdn_aes_key(file["media"]["aes_key"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            decrypt_aes_128_ecb_pkcs7(&upload.await.unwrap(), &key).unwrap(),
+            answer.as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_part_answers_use_text_when_they_fit_or_upload_is_unavailable() {
+        let answer = "字".repeat(1334);
+        for remaining in [1, 2] {
+            let mut responses = vec![(0, "{}"); 2];
+            if remaining == 1 {
+                responses.insert(0, (0, r#"{"ret":-1,"errmsg":"upload unavailable"}"#));
+            }
+            let (base, mut requests, task) = mock_ilink(responses).await;
+            let sent = test_client(base)
+                .send_text_with_budget("peer", "context", &answer, Some(remaining))
+                .await
+                .unwrap();
+            assert_eq!(sent, 2);
+            task.await.unwrap();
+            if remaining == 1 {
+                assert!(requests
+                    .recv()
+                    .await
+                    .unwrap()
+                    .starts_with("POST /ilink/bot/getuploadurl "));
+            }
+            let mut delivered = String::new();
+            while let Some(request) = requests.recv().await {
+                let body: Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                delivered.push_str(
+                    body["msg"]["item_list"][0]["text_item"]["text"]
+                        .as_str()
+                        .unwrap(),
+                );
+            }
+            assert_eq!(delivered, answer);
         }
     }
 
@@ -2469,5 +2887,188 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    #[test]
+    fn weixin_continue_reply_matches_bare_one_only() {
+        for cont in ["1", " 1 ", "1.", "１", "１。", "1、"] {
+            assert!(
+                is_weixin_continue_reply(cont),
+                "expected continue reply for {cont:?}"
+            );
+        }
+        for nope in ["", "0", "2", "10", "01", "hello", "/menu", "1 2"] {
+            assert!(
+                !is_weixin_continue_reply(nope),
+                "expected false for {nope:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn weixin_stream_budget_uses_counter_resets_on_inbound_and_prompts_every_8() {
+        let mut budget = WeixinStreamBudget::default();
+        for idx in 1..=7 {
+            let action = budget.on_live_segment(&format!("seg-{idx}"));
+            assert_eq!(action.send_now, vec![format!("seg-{idx}")]);
+            assert!(!action.send_continue_prompt);
+            assert!(!budget.is_awaiting_continue_reply());
+        }
+        // 8th message triggers 1 prompt asking to reply `1`.
+        let eighth = budget.on_live_segment("seg-8");
+        assert_eq!(eighth.send_now, vec!["seg-8".to_string()]);
+        assert!(eighth.send_continue_prompt);
+        assert!(budget.is_awaiting_continue_reply());
+
+        // Without user reply, further process segments are buffered silently without re-prompting.
+        assert_eq!(
+            budget.on_live_segment("seg-9"),
+            WeixinStreamAction::default()
+        );
+        assert_eq!(
+            budget.on_live_segment("seg-10"),
+            WeixinStreamAction::default()
+        );
+
+        // User replies `1`: inbound resets counter to 0 and continue reply is consumed.
+        budget.on_inbound_user_message();
+        assert_eq!(budget.sent_in_window(), 0);
+        assert!(budget.consume_continue_reply());
+        assert!(!budget.is_awaiting_continue_reply());
+
+        // Resuming flushes the paused backlog in order together with the next segment,
+        // then continues streaming up to 8 and prompts once more.
+        let resumed = budget.on_live_segment("seg-11");
+        assert_eq!(
+            resumed.send_now,
+            vec!["seg-9\n\nseg-10\n\nseg-11".to_string()]
+        );
+        assert!(!resumed.send_continue_prompt);
+        for idx in 12..=17 {
+            let action = budget.on_live_segment(&format!("seg-{idx}"));
+            assert_eq!(action.send_now, vec![format!("seg-{idx}")]);
+            assert!(!action.send_continue_prompt);
+        }
+        let next_eighth = budget.on_live_segment("seg-18");
+        assert_eq!(next_eighth.send_now, vec!["seg-18".to_string()]);
+        assert!(next_eighth.send_continue_prompt);
+
+        // If user never replies after pausing, every plain-text segment emitted after
+        // the pause plus the final trailing text is returned as one combined message.
+        assert_eq!(
+            budget.on_live_segment("seg-19"),
+            WeixinStreamAction::default()
+        );
+        assert_eq!(
+            budget.on_live_segment("seg-20"),
+            WeixinStreamAction::default()
+        );
+        assert_eq!(
+            budget.finish("final answer"),
+            "seg-19\n\nseg-20\n\nfinal answer"
+        );
+
+        // Universal inbound reset mid-window before reaching 8.
+        let mut mid = WeixinStreamBudget::new(4);
+        for idx in 1..=3 {
+            assert!(!mid.on_live_segment(&format!("m{idx}")).send_continue_prompt);
+        }
+        assert_eq!(mid.sent_in_window(), 3);
+        mid.on_inbound_user_message();
+        assert_eq!(mid.sent_in_window(), 0);
+        for idx in 4..=6 {
+            assert!(!mid.on_live_segment(&format!("m{idx}")).send_continue_prompt);
+        }
+        assert!(mid.on_live_segment("m7").send_continue_prompt);
+
+        // If a turn ends with empty trailing text after multiple paused segments,
+        // all buffered segments are joined into one final message in order.
+        let mut empty_tail = WeixinStreamBudget::new(1);
+        assert!(empty_tail.on_live_segment("p1").send_continue_prompt);
+        assert_eq!(
+            empty_tail.on_live_segment("p2"),
+            WeixinStreamAction::default()
+        );
+        assert_eq!(
+            empty_tail.on_live_segment("p3"),
+            WeixinStreamAction::default()
+        );
+        assert_eq!(empty_tail.finish(""), "p2\n\np3");
+    }
+
+    #[test]
+    fn paused_progress_cannot_push_the_answer_into_another_reply() {
+        let mut budget = WeixinStreamBudget::default();
+        for _ in 0..WEIXIN_LIVE_SEGMENT_MSG_LIMIT {
+            budget.on_live_segment("step");
+        }
+        assert!(budget.is_awaiting_continue_reply());
+        let progress = "进度".repeat(MAX_TEXT_CHUNK / 6);
+        assert_eq!(
+            budget.on_live_segment(&progress),
+            WeixinStreamAction::default()
+        );
+        let reply = budget.finish("任务完成");
+        assert_eq!(weixin_reply_count(&reply), 1);
+        assert!(reply.ends_with("任务完成"));
+    }
+
+    #[test]
+    fn paused_reply_respects_the_exact_byte_boundary_and_an_empty_final_tail() {
+        let mut budget = WeixinStreamBudget::new(1);
+        assert!(budget.on_live_segment("step").send_continue_prompt);
+        let progress = "a".repeat(MAX_TEXT_CHUNK - "\n\n好".len());
+        budget.on_live_segment(&progress);
+        assert_eq!(budget.clone().finish("好"), format!("{progress}\n\n好"));
+        budget.on_live_segment("完成");
+        assert_eq!(budget.finish(""), "完成");
+    }
+
+    #[test]
+    fn weixin_stream_budget_splits_oversized_segment_within_remaining_count() {
+        let mut budget = WeixinStreamBudget::new(2);
+        assert_eq!(
+            budget.on_live_segment("seg-1"),
+            WeixinStreamAction {
+                send_now: vec!["seg-1".to_string()],
+                send_continue_prompt: false,
+            }
+        );
+        let big = format!("{}{}", "a".repeat(MAX_TEXT_CHUNK), "TAIL");
+        let action = budget.on_live_segment(&big);
+        assert_eq!(action.send_now.len(), 1);
+        assert_eq!(action.send_now[0].len(), MAX_TEXT_CHUNK);
+        assert!(action.send_continue_prompt);
+        assert!(budget.is_awaiting_continue_reply());
+        assert_eq!(
+            budget.on_live_segment("seg-3"),
+            WeixinStreamAction::default()
+        );
+        assert_eq!(budget.finish("done"), "TAIL\n\nseg-3\n\ndone");
+    }
+
+    #[test]
+    fn weixin_stream_budget_preserves_failed_send_and_overflow_in_final_reply() {
+        let mut budget = WeixinStreamBudget::new(2);
+        let big = format!(
+            "{}{}{}",
+            "a".repeat(MAX_TEXT_CHUNK),
+            "b".repeat(MAX_TEXT_CHUNK),
+            "TAIL"
+        );
+        let action = budget.on_live_segment(&big);
+        assert_eq!(action.send_now.len(), 2);
+        assert!(action.send_continue_prompt);
+        // Simulate the second live chunk failing to send: it should stitch directly
+        // back in front of the buffered overflow from the same segment.
+        budget.mark_send_failed(action.send_now[1].clone());
+        assert_eq!(
+            budget.on_live_segment("after-fail"),
+            WeixinStreamAction::default()
+        );
+        assert_eq!(
+            budget.finish("final"),
+            format!("{}TAIL\n\nafter-fail\n\nfinal", "b".repeat(MAX_TEXT_CHUNK))
+        );
     }
 }

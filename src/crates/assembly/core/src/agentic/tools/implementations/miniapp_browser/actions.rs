@@ -187,17 +187,18 @@ async fn session_for(
     input: &Value,
     owner_id: Option<&str>,
 ) -> Result<MiniAppWebSessionSnapshot, Vec<ToolResult>> {
+    let action_name = input
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("session");
     let Some(session_id) = read_string(input, "sessionId") else {
-        return Err(missing_param(
-            input.get("action").and_then(Value::as_str).unwrap_or("?"),
-            "sessionId",
-        ));
+        return Err(missing_param(action_name, "sessionId"));
     };
     sessions_snapshot(&session_id, owner_id)
         .await
         .ok_or_else(|| {
             err_response(
-                "session",
+                action_name,
                 MiniAppWebErrorCode::UnknownSession,
                 format!("No MiniApp Web session '{session_id}'."),
                 &["Open the MiniApp first, then reuse the returned sessionId."],
@@ -1163,18 +1164,30 @@ async fn watch_state(session: &MiniAppWebSessionSnapshot, input: &Value) -> Vec<
     if let Some(warning) = &warning {
         body["warning"] = json!(warning);
     }
-    ok_response(
-        action,
-        body,
-        format!(
-            "Sampled {} change(s) over {duration_ms}ms at {poll_ms}ms intervals ({stop_reason}). {}",
-            count,
-            match declared {
-                true => "Samples are the app's declared state.",
-                false => "Samples are automatic observation; the app declared no state.",
-            }
-        ),
-    )
+    let mut summary = format!(
+        "Sampled {} change(s) over {duration_ms}ms at {poll_ms}ms intervals ({stop_reason}). {}",
+        count,
+        match declared {
+            true => "Samples are the app's declared state.",
+            false => "Samples are automatic observation; the app declared no state.",
+        }
+    );
+    if let Some(warning) = &warning {
+        summary.push_str(&format!("\nWarning: {warning}"));
+    }
+    if let Ok(samples_json) = serde_json::to_string(&samples) {
+        let clipped = if samples_json.len() > 8000 {
+            format!(
+                "{}...(truncated, {} bytes total)",
+                samples_json.chars().take(8000).collect::<String>(),
+                samples_json.len()
+            )
+        } else {
+            samples_json
+        };
+        summary.push_str(&format!("\nSamples: {clipped}"));
+    }
+    ok_response(action, body, summary)
 }
 
 /// Keep one sampled observation small enough that a timeline of them still fits

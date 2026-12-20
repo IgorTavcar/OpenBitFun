@@ -91,6 +91,16 @@ pub(crate) async fn initialize(workspace: Option<String>) -> anyhow::Result<Arc<
     let agent_event_queue_owner = CoreProductEventQueueOwner::new(event_queue);
     let token_usage_service = agentic_system.token_usage_service.clone();
 
+    // Function agents
+    let _ = openbitfun_core::function_agents::git_func_agent::GitFunctionAgent::new(
+        ai_client_factory.clone(),
+    );
+    // 4. Services (WorkspaceService must be registered before CronService loads
+    // persisted jobs so pre-ID scheduled job targets upgrade on startup.)
+    let workspace_service = Arc::new(workspace::WorkspaceService::new().await?);
+    workspace::set_global_workspace_service(workspace_service.clone());
+    let filesystem_service = Arc::new(filesystem::FileSystemServiceFactory::create_default());
+
     // Cron service
     let cron_service = openbitfun_core::service::cron::CronService::new(
         path_manager.clone(),
@@ -104,15 +114,6 @@ pub(crate) async fn initialize(workspace: Option<String>) -> anyhow::Result<Arc<
         openbitfun_core::service::cron::CronEventSubscriber::new(cron_service.clone()),
     );
     cron_service.start();
-
-    // Function agents
-    let _ = openbitfun_core::function_agents::git_func_agent::GitFunctionAgent::new(
-        ai_client_factory.clone(),
-    );
-    // 4. Services
-    let workspace_service = Arc::new(workspace::WorkspaceService::new().await?);
-    workspace::set_global_workspace_service(workspace_service.clone());
-    let filesystem_service = Arc::new(filesystem::FileSystemServiceFactory::create_default());
 
     let agent_registry = agents::get_agent_registry();
     let tool_registry = tools::registry::get_global_tool_registry();

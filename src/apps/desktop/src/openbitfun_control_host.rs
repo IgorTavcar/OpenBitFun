@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::host::HostHandle;
 use openbitfun_core::agentic::tools::openbitfun_control_config::{
-    apply_legacy_config_mutation, apply_legacy_config_mutation_with_model_snapshot,
-    config_handler_path, configure_config_backed_option, exact_config_binding,
-    read_config_backed_option, ProductConfigBinding,
+    apply_legacy_config_mutation, apply_legacy_config_mutation_with_snapshot, config_handler_path,
+    configure_config_backed_option, exact_config_binding, read_config_backed_option,
+    ProductConfigBinding,
 };
 use openbitfun_core::agentic::tools::openbitfun_control_host::{
     set_openbitfun_control_port, OpenBitFunControlHostRequest, ProductControlAction,
@@ -29,8 +30,6 @@ use openbitfun_product_domains::product_control::{
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use tauri::{AppHandle, Manager};
-use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 use tokio::sync::oneshot;
 
 use crate::api::app_state::AppState;
@@ -40,7 +39,9 @@ use crate::api::commands::{
 };
 
 const OPENBITFUN_CONTROL_REQUEST_EVENT: &str = "agentic://openbitfun-control-request";
-const OPENBITFUN_CONTROL_APPLIED_EVENT: &str = "agentic://openbitfun-control-applied";
+use openbitfun_product_domains::product_control::{
+    ProductCapabilityKind, PRODUCT_CONTROL_APPLIED_EVENT,
+};
 const OPENBITFUN_CONTROL_EFFECT_EVENT: &str = "agentic://openbitfun-control-effect";
 const OPENBITFUN_CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 const OPENBITFUN_CONTROL_EFFECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -140,35 +141,56 @@ async fn dispatch_surface_event(
 }
 
 async fn dispatch_surface_request(request: OpenBitFunControlHostRequest) -> Result<Value, String> {
+    let mut payload = serde_json::to_value(&request).map_err(|error| error.to_string())?;
+    // The catalog resolves where a request leads, so a presentation surface
+    // only maps a destination onto its own screens instead of carrying a copy
+    // of the catalog. Additive: surfaces that predate it ignore the field.
+    if let (Some(destination), Some(object)) =
+        (presentation_destination(&request), payload.as_object_mut())
+    {
+        object.insert("destination".to_string(), destination);
+    }
     dispatch_surface_event(
         OPENBITFUN_CONTROL_REQUEST_EVENT,
-        serde_json::to_value(request).map_err(|error| error.to_string())?,
+        payload,
         OPENBITFUN_CONTROL_RESPONSE_TIMEOUT,
         "complete the presentation request",
     )
     .await
 }
 
-/// Creation owns its command registry; ProductControl only supplies correlated transport.
-pub(crate) async fn dispatch_creation_runtime(
-    action: &str,
-    command_id: Option<String>,
-    arguments: Option<Value>,
-) -> Result<Value, String> {
-    if CREATION_API_VERSION.load(Ordering::Acquire) != 1 {
-        return Err("The active frontend does not advertise Creation API v1. Restore the installed frontend before using runtime discovery or commands".into());
+/// The catalog destination of an `open` (the item's own destination, else the
+/// capability's) or of an `execute` whose operation is a product action.
+fn presentation_destination(request: &OpenBitFunControlHostRequest) -> Option<Value> {
+    let capability = product_capability(request.capability_id.as_deref()?).ok()?;
+    match request.action {
+        ProductControlAction::Open => {
+            let item_destination = request
+                .item_id
+                .as_deref()
+                .and_then(|item_id| capability.items.iter().find(|item| item.id == item_id))
+                .and_then(|item| item.destination.as_ref());
+            serde_json::to_value(item_destination.unwrap_or(&capability.destination)).ok()
+        }
+        ProductControlAction::Execute => {
+            let operation_id = request.operation_id.as_deref()?;
+            let operation = capability
+                .operations
+                .iter()
+                .find(|operation| operation.id == operation_id)?;
+            match &operation.handler {
+                ProductCapabilityOperationHandler::ProductAction { action_id } => {
+                    Some(json!({ "kind": "action", "actionId": action_id }))
+                }
+                ProductCapabilityOperationHandler::Provider { .. } => None,
+            }
+        }
+        _ => None,
     }
-    dispatch_surface_event(
-        "agentic://creation-runtime-request",
-        json!({ "action": action, "commandId": command_id, "arguments": arguments.unwrap_or_else(|| json!({})) }),
-        OPENBITFUN_CONTROL_RESPONSE_TIMEOUT,
-        "complete the Creation runtime request",
-    )
-    .await
 }
 
 async fn current_option_value(
-    app: &AppHandle,
+    app: &HostHandle,
     state: &AppState,
     option: &ProductCapabilityOption,
 ) -> Result<Value, String> {
@@ -180,11 +202,16 @@ async fn current_option_value(
             provider_id,
             option_id,
         } => match desktop_provider_option(provider_id, option_id) {
+            // The login item belongs to the UI shell.
             Some(DesktopProviderOption::LaunchAtLogin) => app
-                .autolaunch()
-                .is_enabled()
-                .map(Value::Bool)
-                .map_err(|error| error.to_string()),
+                .native()
+                .shell_request(
+                    "loginItem.get",
+                    Value::Null,
+                    crate::host::shell::SHELL_REQUEST_TIMEOUT,
+                )
+                .await
+                .map(|value| Value::Bool(value.as_bool().unwrap_or(false))),
             Some(DesktopProviderOption::PreventSleep) => state
                 .config_service
                 .get_config(Some("app.prevent_sleep"))
@@ -232,14 +259,8 @@ async fn emit_applied(
     changed_paths: &[&str],
     value: Option<&Value>,
 ) -> Value {
-    if !SURFACE_READY.load(Ordering::Acquire) {
-        return json!({
-            "status": "notAttached",
-            "reason": "The persistent product state changed before a presentation surface attached",
-        });
-    }
     match emit_global_event(BackendEvent::Custom {
-        event_name: OPENBITFUN_CONTROL_APPLIED_EVENT.to_string(),
+        event_name: PRODUCT_CONTROL_APPLIED_EVENT.to_string(),
         payload: json!({
             "capabilityId": capability_id,
             "operationId": operation_id,
@@ -288,7 +309,7 @@ fn config_path_invalidates_ai_client(path: &str) -> bool {
 }
 
 async fn apply_backend_config_effects(
-    app: &AppHandle,
+    _app: &HostHandle,
     state: &AppState,
     path: &str,
     value: &Value,
@@ -301,7 +322,7 @@ async fn apply_backend_config_effects(
         let language = value
             .as_str()
             .ok_or_else(|| "The interface language must be a string".to_string())?;
-        crate::api::i18n_api::apply_language_runtime_effects(app, state, language).await?;
+        crate::api::i18n_api::apply_language_runtime_effects(language).await?;
     }
     Ok(())
 }
@@ -335,7 +356,7 @@ async fn synchronize_required_effect(
 }
 
 async fn rollback_config_option(
-    app: &AppHandle,
+    app: &HostHandle,
     state: &AppState,
     capability_id: &str,
     option: &ProductCapabilityOption,
@@ -374,7 +395,7 @@ async fn rollback_config_option(
 }
 
 async fn failed_option_transaction(
-    app: &AppHandle,
+    app: &HostHandle,
     state: &AppState,
     capability_id: &str,
     option: &ProductCapabilityOption,
@@ -390,7 +411,7 @@ async fn failed_option_transaction(
 }
 
 async fn configure_option_transaction(
-    app: &AppHandle,
+    app: &HostHandle,
     capability_id: &str,
     option_id: &str,
     value: &Value,
@@ -406,7 +427,7 @@ async fn configure_option_transaction(
     let state = app.state::<AppState>();
     let previous_value = current_option_value(app, &state, option).await?;
 
-    let (changed_path, effective_value, notify_settings) = if let Some(applied) =
+    let (changed_path, effective_value) = if let Some(applied) =
         configure_config_backed_option(&state.config_service, option, value).await?
     {
         if let Err(error) = apply_backend_config_effects(
@@ -427,7 +448,7 @@ async fn configure_option_transaction(
             )
             .await);
         }
-        (applied.changed_path, applied.effective_value, true)
+        (applied.changed_path, applied.effective_value)
     } else if let ProductCapabilityOptionHandler::Provider {
         provider_id,
         option_id,
@@ -461,11 +482,10 @@ async fn configure_option_transaction(
                 .await);
             }
         };
-        (provider.changed_path().to_string(), effective_value, false)
+        (provider.changed_path().to_string(), effective_value)
     } else {
         return Err("Product-control option has no executable handler".to_string());
     };
-    if notify_settings {}
 
     let presentation_sync = if option_requires_presentation_commit(option) {
         match synchronize_required_effect(
@@ -477,7 +497,17 @@ async fn configure_option_transaction(
         )
         .await
         {
-            Ok(result) => result,
+            Ok(result) => {
+                emit_applied(
+                    capability_id,
+                    None,
+                    Some(option_id),
+                    &[&changed_path],
+                    Some(&effective_value),
+                )
+                .await;
+                result
+            }
             Err(effect_error) => {
                 return Err(failed_option_transaction(
                     app,
@@ -515,7 +545,7 @@ async fn configure_option_transaction(
 }
 
 async fn inspect_desktop(
-    app: &AppHandle,
+    app: &HostHandle,
     request: &OpenBitFunControlHostRequest,
 ) -> Result<Value, String> {
     let capability_id = request
@@ -600,7 +630,7 @@ async fn inspect_desktop(
 }
 
 async fn configure_desktop(
-    app: &AppHandle,
+    app: &HostHandle,
     request: &OpenBitFunControlHostRequest,
 ) -> Result<Value, String> {
     let capability_id = request
@@ -636,7 +666,7 @@ fn binding_contract(
 }
 
 async fn apply_binding_backend_effects(
-    app: &AppHandle,
+    app: &HostHandle,
     state: &AppState,
     bindings: &[ProductConfigBinding],
 ) -> Result<(), String> {
@@ -652,7 +682,7 @@ async fn apply_binding_backend_effects(
 }
 
 async fn synchronize_legacy_bindings(
-    app: &AppHandle,
+    app: &HostHandle,
     state: &AppState,
     bindings: &[ProductConfigBinding],
     phase: &str,
@@ -686,7 +716,7 @@ async fn synchronize_legacy_bindings(
 }
 
 async fn rollback_legacy_config_transaction(
-    app: &AppHandle,
+    app: &HostHandle,
     state: &AppState,
     path: &str,
     previous_value: Value,
@@ -702,7 +732,7 @@ async fn rollback_legacy_config_transaction(
 }
 
 async fn failed_legacy_transaction(
-    app: &AppHandle,
+    app: &HostHandle,
     state: &AppState,
     path: &str,
     previous_value: Option<Value>,
@@ -727,14 +757,11 @@ async fn failed_legacy_transaction(
 /// writes are schema-checked against every affected option, committed once,
 /// and produce the same backend and presentation effects.
 pub(crate) async fn set_config_from_gui(
-    app: &AppHandle,
+    app: &HostHandle,
     path: &str,
     value: Value,
-    expected_models: Option<Value>,
+    expected: Option<Value>,
 ) -> Result<Value, String> {
-    if expected_models.is_some() && path != "ai.models" {
-        return Err("A model snapshot requires the ai.models array path".into());
-    }
     if let Some((capability, option)) = exact_config_binding(path)? {
         return configure_option_transaction(app, &capability.id, &option.id, &value).await;
     }
@@ -742,13 +769,9 @@ pub(crate) async fn set_config_from_gui(
     let _transaction = product_control_transaction().lock().await;
     let state = app.state::<AppState>();
     let previous_value = state.config_service.get_config(Some(path)).await.ok();
-    let applied = apply_legacy_config_mutation_with_model_snapshot(
-        &state.config_service,
-        path,
-        value,
-        expected_models,
-    )
-    .await?;
+    let applied =
+        apply_legacy_config_mutation_with_snapshot(&state.config_service, path, value, expected)
+            .await?;
     if !applied.changed {
         return Ok(json!({
             "catalogDigest": openbitfun_product_domains::product_control::catalog()?.digest.clone(),
@@ -803,8 +826,46 @@ pub(crate) async fn set_config_from_gui(
     }))
 }
 
+/// Typed settings mutation over the GUI config transaction: reads the stored
+/// value at `path`, applies one intent (see `settings_mutations`) and commits
+/// it through [`set_config_from_gui`], so the write gets the same schema
+/// checks, backend effects and presentation sync as any GUI write. Model-list
+/// writes carry the read value as a snapshot; a concurrent change makes the
+/// commit fail and the intent is re-applied to the fresh value. Returns the
+/// value stored at `path` afterwards.
+pub(crate) async fn mutate_config_from_gui(
+    app: &HostHandle,
+    path: &str,
+    mut mutate: impl FnMut(&Value) -> Result<Value, String>,
+) -> Result<Value, String> {
+    const ATTEMPTS: usize = 3;
+    let mut last_conflict = String::new();
+    for _ in 0..ATTEMPTS {
+        let state = app.state::<AppState>();
+        let current = read_config_or_null(&state, path).await?;
+        let next = mutate(&current)?;
+        let snapshot = (path == "ai.models").then(|| current.clone());
+        match set_config_from_gui(app, path, next, snapshot).await {
+            Ok(_) => return read_config_or_null(&state, path).await,
+            Err(error) if error.contains("SUBSCRIPTION_ACCOUNT_POOL_CONFLICT") => {
+                last_conflict = error;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_conflict)
+}
+
+async fn read_config_or_null(state: &AppState, path: &str) -> Result<Value, String> {
+    match state.config_service.get_config::<Value>(Some(path)).await {
+        Ok(value) => Ok(value),
+        Err(openbitfun_core::util::errors::OpenBitFunError::NotFound(_)) => Ok(Value::Null),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub(crate) async fn configure_option_from_gui(
-    app: &AppHandle,
+    app: &HostHandle,
     capability_id: &str,
     option_id: &str,
     value: Value,
@@ -836,7 +897,7 @@ fn desktop_provider_option(provider_id: &str, option_id: &str) -> Option<Desktop
 }
 
 async fn configure_desktop_provider_option(
-    app: &AppHandle,
+    app: &HostHandle,
     option: DesktopProviderOption,
     value: &Value,
 ) -> Result<(), String> {
@@ -844,15 +905,15 @@ async fn configure_desktop_provider_option(
         .as_bool()
         .ok_or_else(|| "Desktop lifecycle options require a boolean value".to_string())?;
     match option {
-        DesktopProviderOption::LaunchAtLogin => {
-            if enabled {
-                app.autolaunch().enable().map_err(|error| error.to_string())
-            } else {
-                app.autolaunch()
-                    .disable()
-                    .map_err(|error| error.to_string())
-            }
-        }
+        DesktopProviderOption::LaunchAtLogin => app
+            .native()
+            .shell_request(
+                "loginItem.set",
+                json!({ "enabled": enabled }),
+                crate::host::shell::SHELL_REQUEST_TIMEOUT,
+            )
+            .await
+            .map(|_| ()),
         DesktopProviderOption::PreventSleep => {
             crate::sleep_prevention::set_prevent_sleep_enabled_from_host(app, enabled).await
         }
@@ -865,6 +926,8 @@ enum DesktopProviderOperation {
     Mcp(openbitfun_core::service::mcp::control::MCPControlOperation),
     RemoteConnect(&'static str),
     DetachedDispatch(&'static str),
+    Fleet(&'static str),
+    SharedCapability(&'static str, &'static str),
     ListCompanionPets,
     UseCompanionPet,
     DeleteCompanionPet,
@@ -874,11 +937,19 @@ fn desktop_provider_operation(
     provider_id: &str,
     operation_id: &str,
 ) -> Option<DesktopProviderOperation> {
+    if let Some((provider, op, _, _, _)) =
+        openbitfun_product_domains::product_capability_ops::CAPABILITY_OP_METADATA
+            .iter()
+            .find(|(p, o, _, _, _)| *p == provider_id && *o == operation_id)
+    {
+        return Some(DesktopProviderOperation::SharedCapability(provider, op));
+    }
     match (provider_id, operation_id) {
         ("remote-connect", id) => [
             "status",
             "start",
             "stop",
+            "unbind",
             "configure-bot",
             "weixin-login-start",
             "weixin-login-poll",
@@ -887,10 +958,16 @@ fn desktop_provider_operation(
         .into_iter()
         .find(|operation| *operation == id)
         .map(DesktopProviderOperation::RemoteConnect),
-        ("detached-dispatch", id) => ["list-targets", "submit", "status", "list-jobs", "cancel"]
-            .into_iter()
+        ("detached-dispatch", id) => openbitfun_product_domains::detached_dispatch_control::DetachedDispatchControlRequest::ALL_OPERATIONS
+            .iter()
+            .copied()
             .find(|operation| *operation == id)
             .map(DesktopProviderOperation::DetachedDispatch),
+        ("fleet", id) => openbitfun_product_domains::fleet_control::FleetControlRequest::ALL_OPERATIONS
+            .iter()
+            .copied()
+            .find(|operation| *operation == id)
+            .map(DesktopProviderOperation::Fleet),
         ("miniapp", id) => miniapps::operation(id).map(DesktopProviderOperation::MiniApp),
         ("mcp", id) => {
             openbitfun_core::service::mcp::control::operation(id).map(DesktopProviderOperation::Mcp)
@@ -922,13 +999,42 @@ async fn select_companion(
     companion_state(state).await
 }
 
+struct DesktopCommandDispatcher {
+    service: crate::backend_protocol::BackendService,
+}
+
+#[async_trait::async_trait]
+impl openbitfun_core::service::product_control_providers::LocalCommandDispatcher
+    for DesktopCommandDispatcher
+{
+    async fn invoke(&self, command: &str, args: Value) -> Result<Value, String> {
+        self.service.dispatch(command, args).await
+    }
+}
+
 async fn execute_desktop_provider_operation(
-    app: &AppHandle,
+    app: &HostHandle,
     operation: DesktopProviderOperation,
     arguments: Option<&Value>,
 ) -> Result<Value, String> {
     let state = app.state::<AppState>();
     match operation {
+        DesktopProviderOperation::SharedCapability(provider_id, operation_id) => {
+            let request =
+                openbitfun_product_domains::product_capability_ops::ProductCapabilityOpRequest::from_provider_operation(
+                    provider_id,
+                    operation_id,
+                    arguments,
+                )?;
+            let dispatcher = DesktopCommandDispatcher {
+                service: crate::backend_protocol::BackendService::new(Arc::clone(app.native())),
+            };
+            openbitfun_core::service::product_control_providers::execute_capability_op(
+                &dispatcher,
+                request,
+            )
+            .await
+        }
         DesktopProviderOperation::RemoteConnect(operation) => {
             let request =
                 openbitfun_product_domains::remote_control::RemoteControlRequest::from_operation(
@@ -948,6 +1054,13 @@ async fn execute_desktop_provider_operation(
                 request,
             )
             .await
+        }
+        DesktopProviderOperation::Fleet(operation) => {
+            let request =
+                openbitfun_product_domains::fleet_control::FleetControlRequest::from_operation(
+                    operation, arguments,
+                )?;
+            crate::fleet::fleet_api::execute_agent_fleet_control(request).await
         }
         DesktopProviderOperation::Mcp(operation) => {
             let mut result = state
@@ -1103,7 +1216,7 @@ async fn execute_desktop_provider_operation(
 }
 
 async fn execute_desktop(
-    app: &AppHandle,
+    app: &HostHandle,
     request: &OpenBitFunControlHostRequest,
 ) -> Result<Value, String> {
     let capability_id = request
@@ -1126,12 +1239,16 @@ async fn execute_desktop(
     // order matches the order in which product state/effects are committed.
     // Dispatch jobs change no product settings, and a submit can spend minutes
     // uploading its baseline; holding the transaction would stall settings.
-    let dispatch_job = matches!(
+    let concurrent_runtime_control = matches!(
         &operation.handler,
         ProductCapabilityOperationHandler::Provider { provider_id, .. }
             if provider_id == openbitfun_product_domains::detached_dispatch_control::DETACHED_DISPATCH_CONTROL_PROVIDER
+                || provider_id == openbitfun_product_domains::fleet_control::FLEET_CONTROL_PROVIDER
+                || openbitfun_product_domains::product_capability_ops::is_capability_op_provider(
+                    provider_id
+                )
     );
-    let _transaction = if operation.risk == ProductControlRisk::Read || dispatch_job {
+    let _transaction = if operation.risk == ProductControlRisk::Read || concurrent_runtime_control {
         None
     } else {
         Some(product_control_transaction().lock().await)
@@ -1153,6 +1270,16 @@ async fn execute_desktop(
         },
     }?;
     if let Some(object) = result.as_object_mut() {
+        if capability.kind == ProductCapabilityKind::Setting
+            && operation.risk != ProductControlRisk::Read
+            && matches!(&operation.handler, ProductCapabilityOperationHandler::Provider { provider_id, .. }
+                if openbitfun_product_domains::product_capability_ops::is_capability_op_provider(provider_id))
+        {
+            object.insert(
+                "presentationSync".into(),
+                emit_applied(capability_id, Some(operation_id), None, &[], None).await,
+            );
+        }
         object.insert(
             "catalogDigest".to_string(),
             Value::String(
@@ -1173,10 +1300,24 @@ async fn execute_desktop(
     Ok(result)
 }
 
+fn targets_remote_device(target: Option<&str>) -> bool {
+    target
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_some_and(|value| {
+            !value.eq_ignore_ascii_case("self") && !value.eq_ignore_ascii_case("local")
+        })
+}
+
 async fn dispatch_request(
-    app: &AppHandle,
+    app: &HostHandle,
     request: OpenBitFunControlHostRequest,
 ) -> Result<Value, String> {
+    if targets_remote_device(request.target.as_deref()) {
+        let target = request.target.clone();
+        return crate::fleet::fleet_api::forward_agent_product_control(target.as_deref(), request)
+            .await;
+    }
     match request.action {
         ProductControlAction::Get => inspect_desktop(app, &request).await,
         ProductControlAction::Open => {
@@ -1196,7 +1337,7 @@ async fn dispatch_request(
 }
 
 struct DesktopProductControlPort {
-    app: AppHandle,
+    app: HostHandle,
 }
 
 impl ProductControlPort for DesktopProductControlPort {
@@ -1208,7 +1349,7 @@ impl ProductControlPort for DesktopProductControlPort {
     }
 }
 
-pub(crate) fn install(app: AppHandle) {
+pub(crate) fn install(app: HostHandle) {
     set_openbitfun_control_port(Arc::new(DesktopProductControlPort { app }));
 }
 
@@ -1220,7 +1361,7 @@ pub(crate) struct ProductControlSurfaceReadyRequest {
     creation_api_version: Option<u64>,
 }
 
-#[tauri::command]
+// @backend-command
 pub(crate) fn mark_openbitfun_control_surface_ready(
     request: Option<ProductControlSurfaceReadyRequest>,
 ) {
@@ -1233,7 +1374,7 @@ pub(crate) fn mark_openbitfun_control_surface_ready(
     SURFACE_READY.store(true, Ordering::Release);
 }
 
-#[tauri::command]
+// @backend-command
 pub(crate) fn mark_openbitfun_control_surface_unready() {
     SURFACE_READY.store(false, Ordering::Release);
     CREATION_API_VERSION.store(0, Ordering::Release);
@@ -1247,9 +1388,9 @@ pub(crate) fn mark_openbitfun_control_surface_unready() {
 
 /// Typed GUI adapter into the same Desktop executor used by OpenBitFunControl.
 /// Caller-provided source metadata is overwritten at the trusted boundary.
-#[tauri::command]
+// @backend-command
 pub(crate) async fn product_control_invoke(
-    app: AppHandle,
+    app: HostHandle,
     mut request: OpenBitFunControlHostRequest,
 ) -> Result<Value, String> {
     request.source = ProductControlSource::Gui;
@@ -1268,7 +1409,7 @@ pub(crate) struct ReportOpenBitFunControlResultRequest {
 }
 
 /// Return a presentation-surface result to the waiting product-control call.
-#[tauri::command]
+// @backend-command
 pub(crate) async fn report_openbitfun_control_result(
     request: ReportOpenBitFunControlResultRequest,
 ) -> Result<(), String> {
@@ -1290,6 +1431,34 @@ pub(crate) async fn report_openbitfun_control_result(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn presentation_requests_carry_the_catalog_destination() {
+        use super::*;
+        let open = |capability: &str, item: Option<&str>| OpenBitFunControlHostRequest {
+            action: ProductControlAction::Open,
+            capability_id: Some(capability.to_string()),
+            item_id: item.map(str::to_string),
+            ..serde_json::from_value(json!({"action": "open"})).unwrap()
+        };
+        assert_eq!(
+            presentation_destination(&open("setting.tools.mcp", None)),
+            Some(json!({"kind": "settings", "pageId": "tools.mcp"}))
+        );
+        assert_eq!(
+            presentation_destination(&open("feature.git", None)),
+            Some(json!({"kind": "scene", "sceneId": "git"}))
+        );
+        // An item with its own destination wins over the capability's.
+        assert_eq!(
+            presentation_destination(&open("setting.tools.execution", Some("deferred-tools"))),
+            Some(json!({"kind": "settings", "pageId": "tools.execution", "viewId": "advanced"}))
+        );
+        assert_eq!(
+            presentation_destination(&open("no.such.capability", None)),
+            None
+        );
+    }
+
     #[test]
     fn legacy_surface_readiness_does_not_claim_creation_support() {
         let legacy: super::ProductControlSurfaceReadyRequest =

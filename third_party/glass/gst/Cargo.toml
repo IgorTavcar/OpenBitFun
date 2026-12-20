@@ -1,0 +1,24 @@
+# Keep native GStreamer development dependencies out of ordinary builds.
+[workspace]
+resolver = "3"
+
+[package]
+name = "glass-gst"
+description = "GStreamer for the Glass host's GPU encoders, loaded at run time"
+edition = "2024"
+version = "0.24.1"
+license = "MIT"
+repository = "https://github.com/Ntarasiuk/glass"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+
+[profile.release]
+strip = "debuginfo"
+opt-level = "s"

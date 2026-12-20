@@ -1,6 +1,22 @@
-use crate::agentic::agents::Agent;
-use crate::agentic::agents::UserContextPolicy;
+use crate::agentic::agents::{Agent, AgentToolPolicyOverrides, UserContextPolicy};
+use crate::agentic::tools::framework::ToolExposure;
 use async_trait::async_trait;
+use std::sync::LazyLock;
+
+static SWARM_PLANNER_OVERRIDES: LazyLock<AgentToolPolicyOverrides> = LazyLock::new(|| {
+    let mut overrides = AgentToolPolicyOverrides::default();
+    overrides.insert("AgentControl".to_string(), ToolExposure::Direct);
+    overrides.insert("AgentList".to_string(), ToolExposure::Direct);
+    overrides.insert("ListModels".to_string(), ToolExposure::Direct);
+    overrides.insert("GetFileDiff".to_string(), ToolExposure::Direct);
+    overrides
+});
+
+static SWARM_REVIEWER_OVERRIDES: LazyLock<AgentToolPolicyOverrides> = LazyLock::new(|| {
+    let mut overrides = AgentToolPolicyOverrides::default();
+    overrides.insert("GetFileDiff".to_string(), ToolExposure::Direct);
+    overrides
+});
 
 pub struct SwarmPlannerAgent;
 
@@ -39,6 +55,8 @@ impl Agent for SwarmPlannerAgent {
             "AgentControl",
             "AgentList",
             "AgentWait",
+            "ListModels",
+            "GetFileDiff",
             "Read",
             "Grep",
             "Glob",
@@ -49,6 +67,9 @@ impl Agent for SwarmPlannerAgent {
         .into_iter()
         .map(str::to_string)
         .collect()
+    }
+    fn tool_exposure_overrides(&self) -> &AgentToolPolicyOverrides {
+        &SWARM_PLANNER_OVERRIDES
     }
     fn user_context_policy(&self) -> crate::agentic::agents::UserContextPolicy {
         crate::agentic::agents::UserContextPolicy::empty()
@@ -72,6 +93,7 @@ impl SwarmReviewerAgent {
         Self {
             default_tools: [
                 "Read",
+                "GetFileDiff",
                 "Grep",
                 "Glob",
                 "ExecCommand",
@@ -111,6 +133,10 @@ impl Agent for SwarmReviewerAgent {
         self.default_tools.clone()
     }
 
+    fn tool_exposure_overrides(&self) -> &AgentToolPolicyOverrides {
+        &SWARM_REVIEWER_OVERRIDES
+    }
+
     fn user_context_policy(&self) -> UserContextPolicy {
         UserContextPolicy::empty()
             .with_workspace_context()
@@ -136,7 +162,6 @@ impl SwarmWorkerAgent {
             default_tools: [
                 "Read",
                 "view_image",
-                "analyze_image",
                 "generate_image",
                 "Glob",
                 "Grep",
@@ -148,6 +173,7 @@ impl SwarmWorkerAgent {
                 "ExecControl",
                 "WebSearch",
                 "WebFetch",
+                "FindSkill",
                 "Skill",
             ]
             .into_iter()

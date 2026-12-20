@@ -19,7 +19,7 @@
   .root[data-active="true"] [data-playing="true"] .track,
   .root[data-active="true"] [data-playing="true"] .nodes { opacity: 0; }
 
-  @media (prefers-reduced-motion: reduce), (forced-colors: active), print {
+  @media print {
     .root[data-active="true"] [data-playing="true"] .track,
     .root[data-active="true"] [data-playing="true"] .nodes { opacity: 1; }
     .signal { display: none; }

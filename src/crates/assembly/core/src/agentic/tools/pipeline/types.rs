@@ -21,7 +21,22 @@ pub use tool_runtime::pipeline::SubagentBatchExecutionPolicy;
 
 /// Tool execution options
 #[derive(Debug, Clone)]
+pub(crate) struct NativeToolCall {
+    pub journal: std::sync::Arc<openbitfun_agent::recovery::BatchJournal>,
+    pub require_fresh_approval: bool,
+    pub batch_len: usize,
+}
+
+// The wait itself is resumable until it consumes a durable child outcome.
+tokio::task_local! {
+    pub(crate) static NATIVE_WAIT_DELIVERY: (NativeToolCall, String, Arc<tokio::sync::OnceCell<()>>);
+}
+
+#[derive(Debug, Clone)]
 pub struct ToolExecutionOptions {
+    pub(crate) native_call: Option<NativeToolCall>,
+    pub(crate) visible_skills:
+        crate::agentic::tools::implementations::skills::core_skills::VisibleSkillContents,
     pub allow_parallel: bool,
     pub subagent_batch_execution_policy: SubagentBatchExecutionPolicy,
     pub max_retries: usize,
@@ -41,6 +56,8 @@ pub struct ToolExecutionOptions {
     /// The latest user-authored message for the current model turn, supplied
     /// to model-based permission approval as decision context.
     pub current_user_message: Option<String>,
+    /// Previous model tool calls, oldest to newest, with no execution results.
+    pub recent_tool_calls: Vec<openbitfun_runtime_ports::PermissionDecisionToolCall>,
     /// Whether this execution host can deliver a permission request to a
     /// human mailbox. Headless and detached hosts set this to false so an
     /// interactive fallback cannot wait forever for a controller.
@@ -53,6 +70,8 @@ pub struct ToolExecutionOptions {
 impl Default for ToolExecutionOptions {
     fn default() -> Self {
         Self {
+            native_call: None,
+            visible_skills: Default::default(),
             allow_parallel: true,
             subagent_batch_execution_policy: SubagentBatchExecutionPolicy::default(),
             max_retries: 0,
@@ -64,6 +83,7 @@ impl Default for ToolExecutionOptions {
             permission_approval_on_ask: PermissionApprovalOnAsk::User,
             permission_approval_on_error: PermissionApprovalOnError::Ask,
             current_user_message: None,
+            recent_tool_calls: Vec::new(),
             permission_user_input_available: true,
             parent_cancellation_token: None,
         }
@@ -134,6 +154,9 @@ pub struct ToolExecutionContext {
     pub remote_exec_port: Option<Arc<dyn RemoteExecPort>>,
 }
 
+#[cfg(feature = "ptc-runtime")]
+pub(super) type PtcToolCounts = Arc<tokio::sync::Mutex<std::collections::BTreeMap<String, u64>>>;
+
 /// Tool execution task
 #[derive(Debug, Clone)]
 pub struct ToolTask {
@@ -141,6 +164,9 @@ pub struct ToolTask {
     /// Position of this call in the model's tool-call array for the current
     /// round. Permission requests inherit this value as their order key.
     pub tool_call_order: u32,
+    /// Shared across attempts of this RunCode invocation, including failed attempts.
+    #[cfg(feature = "ptc-runtime")]
+    pub(super) ptc_tool_counts: Option<PtcToolCounts>,
     pub invocation: ResolvedToolInvocation,
     /// Effective arguments before any Native PreToolUse hook rewrite. This
     /// remains immutable so validation and audit can compare both inputs.
@@ -184,6 +210,10 @@ impl ToolTask {
         Self {
             tool_call,
             tool_call_order: 0,
+            #[cfg(feature = "ptc-runtime")]
+            ptc_tool_counts: (invocation.effective_tool_name
+                == openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME)
+                .then(PtcToolCounts::default),
             invocation,
             original_effective_arguments,
             input_rewrite_rejection: None,

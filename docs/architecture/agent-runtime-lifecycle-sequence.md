@@ -4,11 +4,11 @@
 描述 `openbitfun-agent-runtime` 的 `sdk` / `AgentRuntime` 门面如何把智能体（agent）从构建到销毁的
 全生命周期映射到具体接口与底层 Port。当前接口名称、字段和消费方以代码为准：
 [sdk.rs](../../src/crates/execution/agent-runtime/src/sdk.rs)、
-[runtime.rs](../../src/crates/execution/agent-runtime/src/runtime.rs)、
-[session_state.rs](../../src/crates/execution/agent-runtime/src/session_state.rs)、
-[events.rs](../../src/crates/execution/agent-runtime/src/events.rs)、
-[scheduler.rs](../../src/crates/execution/agent-runtime/src/scheduler.rs)、
-[post_call_hooks.rs](../../src/crates/execution/agent-runtime/src/post_call_hooks.rs)。
+[runtime.rs](../../third_party/agent-sdk/src/crates/runtime/src/engine/runtime.rs)、
+[session_state.rs](../../third_party/agent-sdk/src/crates/runtime/src/engine/session_state.rs)、
+[events.rs](../../third_party/agent-sdk/src/crates/runtime/src/engine/events.rs)、
+[scheduler.rs](../../third_party/agent-sdk/src/crates/runtime/src/engine/scheduler.rs)、
+[post_call_hooks.rs](../../third_party/agent-sdk/src/crates/runtime/src/engine/post_call_hooks.rs)。
 
 > 范围：本文件只描述 `agent-runtime` crate 暴露的稳定 SDK 接口与对应 Port 的调用顺序，不构成
 > 对内部协调器、调度器、持久化或具体工具执行的承诺。`run()` 是 SDK 层对「会话解析 + turn 提交」
@@ -204,7 +204,7 @@
 
 ## 生命周期阶段 ↔ 接口映射表
 
-| 阶段 | 触发的 SDK 接口（[sdk.rs](../../src/crates/execution/agent-runtime/src/sdk.rs)） | 委托的底层 Port（[runtime.rs](../../src/crates/execution/agent-runtime/src/runtime.rs)） | 关键状态/事件 |
+| 阶段 | 触发的 SDK 接口（[sdk.rs](../../src/crates/execution/agent-runtime/src/sdk.rs)） | 委托的底层 Port（[runtime.rs](../../third_party/agent-sdk/src/crates/runtime/src/engine/runtime.rs)） | 关键状态/事件 |
 |---|---|---|---|
 | **① 构建 Build** | `AgentRuntimeBuilder::new()` + `with_*_port()` + `build()` | 注入 `submission`(必填)/`dialog_turn`/`lifecycle_delivery`/`cancellation`/`session_management`/`session_restore`/`turn_settlement`/`session_model`/`session_mode`/`session_fork`/`session_usage`/`local_command_turn`/`session_transcript_reader`/`thread_goal_management`/`interaction_response`/`permission_requests`/`services`/`event_stream`/`event_source` | build 校验：`submission` 必填；`plugin_runtime` 可用性 |
 | **② 会话创建 Create** | `subscribe_events()`、`create_session()`、`create_session_with_id()`、`resolve_session_agent_type()` | `AgentSubmissionPort::create_session()` / `create_session_with_id()` / `resolve_session_agent_type()` | `AgentSessionCreateResult{session_id}` |
@@ -221,13 +221,13 @@
    的稳定门面，仅暴露 ports / registry / 事件源，不暴露 Plugin Runtime Host ABI；客户端消费 `sdk`，
    产品组装消费内部 `runtime`。
 
-2. **`run()` 是生命周期的编排核心（[runtime.rs:1231-1278](../../src/crates/execution/agent-runtime/src/runtime.rs#L1231-L1278)）**：
+2. **`run()` 是生命周期的编排核心（[runtime.rs:1955](../../third_party/agent-sdk/src/crates/runtime/src/engine/runtime.rs#L1955)）**：
    它把「会话解析 → turn 提交」串联：
    - `SessionSelector::Create` → `create_session()`
    - `SessionSelector::Existing` → `resolve_session_agent_type()`（不重复建会话）
    - 最后统一调 `submit_turn()` → `submission.submit_message()`
 
-3. **turn 处理相位流转（[session_state.rs:31-39](../../src/crates/execution/agent-runtime/src/session_state.rs#L31-L39)）**：
+3. **turn 处理相位流转（[session_state.rs:31-39](../../third_party/agent-sdk/src/crates/runtime/src/engine/session_state.rs#L31-L39)）**：
    `ProcessingPhase` = `Starting / Compacting / Thinking / Streaming / ToolCalling / ToolConfirming`，对应模型推理、
    流式输出、工具调用、权限确认等子阶段，通过 `publish_event()` 以 `RuntimeEventType::SessionStateChanged`
    广播。
@@ -237,12 +237,12 @@
    - **用户问答旁路**：`submit_user_answers` → 回答挂起的 user-question 工具
    - **后台回投旁路**：`deliver_background_result` / `deliver_thread_goal` → 注入到当前 / 精确 turn 的下一轮
 
-5. **结算同步点（[runtime.rs:1038-1051](../../src/crates/execution/agent-runtime/src/runtime.rs#L1038-L1051)）**：
+5. **结算同步点（[runtime.rs:1542](../../third_party/agent-sdk/src/crates/runtime/src/engine/runtime.rs#L1542)）**：
    `wait_for_turn_settlement()` 是阻塞调用，调用方用它等 turn 进入
    `TurnOutcome::{Completed, Cancelled, Failed}`，并取得 Runtime 确认的终态、最终回答和结束原因；
    transcript 与 usage 仍按需通过各自的只读接口获取。
 
-6. **post-call hooks（[post_call_hooks.rs:156-172](../../src/crates/execution/agent-runtime/src/post_call_hooks.rs#L156-L172)）**：
+6. **post-call hooks（[post_call_hooks.rs:156-172](../../third_party/agent-sdk/src/crates/runtime/src/engine/post_call_hooks.rs#L156-L172)）**：
    仅在「成功工具调用后」（`SuccessfulToolPostCall`）触发，当前唯一具体钩子是
    `DeepReviewSharedContextToolUse`，由 `hook_registry` 驱动，不影响主线生命周期但附加观测副作用。
 

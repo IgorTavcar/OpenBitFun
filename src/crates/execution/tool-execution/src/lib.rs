@@ -3,7 +3,7 @@ pub mod computer_use;
 pub mod context;
 pub mod exec_command;
 pub mod fs;
-pub mod pipeline;
+pub use obf_agent_runtime::host::tools::pipeline;
 pub mod search;
 pub mod shell;
 #[cfg(feature = "shell-analysis")]

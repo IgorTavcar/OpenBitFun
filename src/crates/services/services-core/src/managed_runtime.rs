@@ -40,7 +40,7 @@ pub struct RuntimeCommandCapability {
 
 /// Initialization-time directory anchors for implicit local Windows terminal PATH.
 ///
-/// `managed_prefix` precedes the inherited custom increment and live OS baseline;
+/// `managed_prefix` precedes the merged parent and live OS entries;
 /// `platform_suffix` follows it. Explicit config/request PATH overrides this policy.
 /// Unlike [`ManagedRuntimeResolver::merged_path_env`], this does not capture the
 /// caller's full PATH. Hosts snapshot these directory sets at initialization:
@@ -456,7 +456,10 @@ mod tests {
 
         // Not a process PATH snapshot: entries are temp-root managed dirs or platform extras.
         assert!(
-            entries.managed_prefix.iter().all(|path| path.starts_with(&root))
+            entries
+                .managed_prefix
+                .iter()
+                .all(|path| path.starts_with(&root))
                 && entries
                     .platform_suffix
                     .iter()

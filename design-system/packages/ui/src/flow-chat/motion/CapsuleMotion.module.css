@@ -29,8 +29,4 @@
     clip-path: polygon(57% 0, 100% 0, 100% 100%, 50% 100%, 57% 55%, 51% 35%);
     transform-origin: right center;
   }
-
-  @media (prefers-reduced-motion: reduce), (forced-colors: active) {
-    .layer { display: none; }
-  }
 }

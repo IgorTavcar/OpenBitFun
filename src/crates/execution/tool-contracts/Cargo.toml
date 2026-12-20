@@ -1,6 +1,7 @@
 [package]
 name = "openbitfun-agent-tools"
 version.workspace = true
+license-file.workspace = true
 authors.workspace = true
 edition.workspace = true
 description = "OpenBitFun agent tool contracts"
@@ -10,19 +11,21 @@ name = "openbitfun_agent_tools"
 crate-type = ["rlib"]
 
 [dependencies]
+obf-agent-runtime = { workspace = true }
 serde = { workspace = true }
+sha2 = { workspace = true }
 serde_json = { workspace = true }
-openbitfun-core-types = { path = "../../contracts/core-types" }
-openbitfun-runtime-ports = { path = "../../contracts/runtime-ports" }
+openbitfun-core-types = { version = "2.0.0", path = "../../contracts/core-types" }
+openbitfun-runtime-ports = { version = "2.0.0", path = "../../contracts/runtime-ports" }
 async-trait = { workspace = true }
 indexmap = { workspace = true }
 
 [features]
 default = []
-acp-bridge = []
-computer-use-contract = []
-element-token = []
-mcp-bridge = []
+acp-bridge = ["obf-agent-runtime/acp-bridge"]
+computer-use-contract = ["obf-agent-runtime/computer-use-contract"]
+element-token = ["obf-agent-runtime/element-token"]
+mcp-bridge = ["obf-agent-runtime/mcp-bridge"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

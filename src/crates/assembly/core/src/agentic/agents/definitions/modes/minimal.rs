@@ -88,9 +88,6 @@ mod tests {
                 "WriteStdin",
                 "ExecControl"
             ]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>()
         );
         assert!(!mode.include_dynamic_mcp_tools());
     }

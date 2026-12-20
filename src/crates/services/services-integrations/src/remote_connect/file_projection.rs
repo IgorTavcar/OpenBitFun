@@ -7,8 +7,8 @@ use openbitfun_runtime_ports::{WorkspaceFileSystem, WorkspaceMetadata, Workspace
 use std::{path::Path, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-/// Explicit controller reads may address any file on the selected provider.
-/// Automatic output delivery and runtime artifact URIs retain their root boundary.
+/// Filesystem reads may address any file on the selected provider.
+/// Runtime artifact URIs (`openbitfun://...`) retain their runtime-root boundary.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FileReadScope {
     Workspace,
@@ -80,6 +80,21 @@ fn posix_path(path: &str) -> Result<String, String> {
 }
 
 impl SessionFileTarget {
+    /// Resolve an existing destination directory inside this workspace.
+    pub async fn checked_workspace_directory(&self) -> Result<String, String> {
+        let path = self.checked_path(FileReadScope::Workspace).await?;
+        if self
+            .fs
+            .path_kind_no_follow(&path)
+            .await
+            .map_err(|e| e.to_string())?
+            != Some(WorkspacePathKind::Directory)
+        {
+            return Err("Paste destination must be an existing workspace directory".into());
+        }
+        Ok(path)
+    }
+
     async fn checked_path(&self, scope: FileReadScope) -> Result<String, String> {
         if !self.remote {
             let path = tokio::fs::canonicalize(&self.path)
@@ -266,7 +281,7 @@ impl SessionFileTarget {
         .await
     }
 
-    async fn read_chunk_with_revision_and_scope(
+    pub async fn read_chunk_with_revision_and_scope(
         &self,
         offset: u64,
         limit: u64,

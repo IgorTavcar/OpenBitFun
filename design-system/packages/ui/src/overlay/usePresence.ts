@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { useReducedMotion } from "../internal/useReducedMotion";
 
 export type PresenceState = "entering" | "entered" | "exiting";
 
@@ -16,14 +15,6 @@ export function usePresence(open: boolean, exitDurationMs: number): PresenceSnap
   stateRef.current = state;
   const previousOpenRef = useRef(false);
   const exitDeadlineRef = useRef<number | null>(null);
-  const reducedMotion = useReducedMotion();
-  // `useReducedMotion` deliberately returns true for SSR. Presence effects only
-  // run in a browser, so collapse timing only when the browser explicitly
-  // exposes and matches the preference. This also keeps non-visual DOM hosts
-  // on the ordinary mount and exit lifecycle.
-  const prefersReducedMotion = typeof window !== "undefined"
-    && typeof window.matchMedia === "function"
-    && reducedMotion;
 
   useEffect(() => {
     const wasOpen = previousOpenRef.current;
@@ -40,8 +31,6 @@ export function usePresence(open: boolean, exitDurationMs: number): PresenceSnap
     };
 
     // Once an exit has committed, keep its original deadline and geometry.
-    // A motion-preference change may settle an entrance, but must not tear down
-    // content that its owner is retaining until `onExitComplete`.
     if (!open && presentRef.current && stateRef.current === "exiting" && exitDeadlineRef.current !== null) {
       const view = typeof window === "undefined" ? null : window;
       if (!view) {
@@ -53,13 +42,6 @@ export function usePresence(open: boolean, exitDurationMs: number): PresenceSnap
       return () => view.clearTimeout(timer);
     }
 
-    if (prefersReducedMotion) {
-      exitDeadlineRef.current = null;
-      presentRef.current = open;
-      setPresent(open);
-      updateState(open ? "entered" : "exiting");
-      return;
-    }
     if (open) {
       exitDeadlineRef.current = null;
       const wasPresent = presentRef.current;
@@ -73,9 +55,7 @@ export function usePresence(open: boolean, exitDurationMs: number): PresenceSnap
         updateState("entered");
         return;
       }
-      // A preference change from reduced to ordinary motion must not replay an
-      // entrance on a surface that is already open. The `entering` branch also
-      // lets React strict effects cancel and restart the two-frame handoff.
+      // React strict effects may cancel and restart the two-frame handoff.
       if (wasOpen && stateRef.current !== "entering") return;
       updateState("entering");
       const view = typeof window === "undefined" ? null : window;
@@ -104,7 +84,7 @@ export function usePresence(open: boolean, exitDurationMs: number): PresenceSnap
     }
     const timer = view.setTimeout(finishExit, exitDurationMs);
     return () => view.clearTimeout(timer);
-  }, [exitDurationMs, open, prefersReducedMotion]);
+  }, [exitDurationMs, open]);
 
   return { present, state };
 }

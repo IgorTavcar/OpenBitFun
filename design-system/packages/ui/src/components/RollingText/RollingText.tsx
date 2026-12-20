@@ -1,6 +1,5 @@
 import { forwardRef, useCallback, useImperativeHandle, useState } from "react";
 import { classNames } from "../../internal/classNames";
-import { useReducedMotion } from "../../internal/useReducedMotion";
 import { OverflowText, type OverflowTextProps } from "../../primitives/OverflowText";
 import styles from "./RollingText.module.css";
 import { useRollingTextMotion } from "./useRollingTextMotion";
@@ -28,7 +27,6 @@ export const RollingText = forwardRef<HTMLSpanElement, RollingTextProps>(
     transitionKey = children,
     ...props
   }, ref) {
-    const reducedMotion = useReducedMotion();
     const [frame, setFrame] = useState<TextFrame>(() => ({
       identity: transitionKey,
       text: children,
@@ -36,10 +34,8 @@ export const RollingText = forwardRef<HTMLSpanElement, RollingTextProps>(
       revision: 0,
     }));
 
-    if (frame.identity !== transitionKey || frame.text !== children
-      || (reducedMotion && frame.outgoing !== null)) {
-      const startsTransition = !reducedMotion
-        && frame.identity !== transitionKey
+    if (frame.identity !== transitionKey || frame.text !== children) {
+      const startsTransition = frame.identity !== transitionKey
         && frame.text !== children
         && frame.outgoing === null;
 
@@ -48,9 +44,7 @@ export const RollingText = forwardRef<HTMLSpanElement, RollingTextProps>(
       setFrame({
         identity: transitionKey,
         text: children,
-        outgoing: reducedMotion
-          ? null
-          : startsTransition ? frame.text : frame.outgoing,
+        outgoing: startsTransition ? frame.text : frame.outgoing,
         revision: frame.revision + (startsTransition ? 1 : 0),
       });
     }

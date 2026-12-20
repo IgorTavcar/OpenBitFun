@@ -15,51 +15,55 @@ impl Default for ClawMode {
 impl ClawMode {
     pub fn new() -> Self {
         Self {
-            default_tools: vec![
-                "AskUserQuestion".to_string(),
-                "AgentSpawn".to_string(),
-                "AgentSendInput".to_string(),
-                "AgentControl".to_string(),
-                "AgentList".to_string(),
-                "ListModels".to_string(),
-                "AgentWait".to_string(),
-                "Read".to_string(),
-                "view_image".to_string(),
-                "analyze_image".to_string(),
-                "generate_image".to_string(),
-                "Write".to_string(),
-                "Edit".to_string(),
-                "Delete".to_string(),
-                "GenOfficeFile".to_string(),
-                "ExecCommand".to_string(),
-                "WriteStdin".to_string(),
-                "ExecControl".to_string(),
-                // The companion to ExecCommand for remote work: a server
-                // started on an SSH host is unreachable from the user's
-                // machine until a forward exists.
-                "PortForward".to_string(),
-                "Grep".to_string(),
-                "Glob".to_string(),
-                "WebSearch".to_string(),
-                "WebFetch".to_string(),
-                "get_goal".to_string(),
-                "create_goal".to_string(),
-                "update_goal".to_string(),
-                "GenerativeUI".to_string(),
-                "Skill".to_string(),
-                "ListWorkspaces".to_string(),
-                "SessionControl".to_string(),
-                "SessionMessage".to_string(),
-                "SessionHistory".to_string(),
-                "Cron".to_string(),
-                "DesktopCard".to_string(),
+            default_tools: [
+                "AskUserQuestion",
+                "AgentSpawn",
+                "AgentFork",
+                "AgentSendInput",
+                "AgentControl",
+                "AgentList",
+                "AgentWait",
+                "Read",
+                "view_image",
+                "generate_image",
+                "Write",
+                "Edit",
+                "Delete",
+                "GenOfficeFile",
+                "ExecCommand",
+                "WriteStdin",
+                "ExecControl",
+                "Grep",
+                "Glob",
+                "WebSearch",
+                "WebFetch",
+                "get_goal",
+                "create_goal",
+                "update_goal",
+                "FindSkill",
+                "Skill",
+                "ListWorkspaces",
+                "SessionControl",
+                "SessionMessage",
+                "SessionHistory",
+                "Cron",
+                "DesktopCard",
                 // Browser, terminal, and routing metadata live under ControlHub.
                 // Desktop control runs directly through its own native tool.
-                "ControlHub".to_string(),
-                "ComputerUse".to_string(),
-                "OpenBitFunControl".to_string(),
-                "PageManage".to_string(),
-            ],
+                "ControlHub",
+                "ComputerUse",
+                "MiniAppBrowser",
+                "OpenBitFunControl",
+                "PageManage",
+            ]
+            .into_iter()
+            .chain(
+                openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS
+                    .iter()
+                    .copied(),
+            )
+            .map(str::to_string)
+            .collect(),
         }
     }
 }
@@ -115,7 +119,10 @@ mod tests {
         assert!(!tools.contains(&"FinalizeMiniApp".to_string()));
         assert!(!tools.contains(&"PublishMiniApp".to_string()));
         assert!(!tools.contains(&"FrontendWorkbench".to_string()));
-        assert!(tools.contains(&"ListModels".to_string()));
+        assert!(!tools.contains(&"ListModels".to_string()));
+        assert!(!tools.contains(&"PortForward".to_string()));
+        assert!(!tools.contains(&"Playbook".to_string()));
+        assert!(tools.contains(&"AgentFork".to_string()));
         assert!(tools.contains(&"ListWorkspaces".to_string()));
         assert!(tools.contains(&"DesktopCard".to_string()));
         assert!(tools.contains(&"AskUserQuestion".to_string()));

@@ -21,22 +21,17 @@ on:
         default: 1
         type: number
       build_desktop_packages:
-        description: "Whether to run Desktop/Installer package producers."
+        description: "Whether to run the native Desktop package producers."
         required: false
         default: true
         type: boolean
       desktop_platforms:
-        description: "JSON array of Desktop/Installer platform names to package."
+        description: "JSON array of native Desktop platform names to package."
         required: false
         default: '["linux-x64","linux-arm64","macos-arm64","macos-x64","windows-x64"]'
         type: string
       build_linux_binaries:
-        description: "Whether to build Linux CLI and Relay archives."
-        required: false
-        default: true
-        type: boolean
-      build_relay_image:
-        description: "Whether to validate the Relay runtime image without publishing it."
+        description: "Whether to build Linux CLI archives."
         required: false
         default: true
         type: boolean
@@ -62,78 +57,28 @@ permissions:
   contents: read
 
 jobs:
-  # ── Patch version for nightly ──────────────────────────────────────
-  package:
-    name: Package (${{ matrix.platform }})
-    if: ${{ inputs.build_desktop_packages }}
-    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-latest","linux-arm64":"ubuntu-24.04-arm","macos-arm64":"macos-15","macos-x64":"macos-15-intel","windows-x64":"windows-latest"}')[matrix.platform] }}
-    env:
-      NODE_OPTIONS: --max-old-space-size=6144
-      OPENBITFUN_RELEASE_CHANNEL: nightly
-      # Nightly does not publish a Tauri latest-v1.json feed yet. Preserve its
-      # existing stable updater endpoints until that publishing path exists.
-      TAURI_UPDATER_ENDPOINT: https://github.com/openBitFun/OpenBitFun/releases/latest/download/latest-v1.json
-      TAURI_UPDATER_FALLBACK_ENDPOINT: https://openbitfun.com/release/latest-v1.json
-      # Nightly relay archives are signed too (linux-binaries.yml receives the
-      # key), so nightly Desktop needs the same trust root to verify them.
-      OPENBITFUN_RELEASE_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
-      PACKAGE_TARGET: ${{ fromJSON('{"linux-x64":"x86_64-unknown-linux-gnu","linux-arm64":"aarch64-unknown-linux-gnu","macos-arm64":"aarch64-apple-darwin","macos-x64":"x86_64-apple-darwin","windows-x64":"x86_64-pc-windows-msvc"}')[matrix.platform] }}
-
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: ${{ fromJSON(inputs.desktop_platforms) }}
-
+  # ── Build platform-independent UI / JS bundles once ───────────────
+  build-ui:
+    name: Build Shared UI
+    if: ${{ inputs.build_desktop_packages || inputs.build_linux_binaries }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.checkout_ref }}
 
-      - name: Install Linux system dependencies (Tauri bundler)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo apt-get update
-
-          if apt-cache show libwebkit2gtk-4.1-dev >/dev/null 2>&1; then
-            WEBKIT_PKG=libwebkit2gtk-4.1-dev
-          else
-            WEBKIT_PKG=libwebkit2gtk-4.0-dev
-          fi
-
-          if apt-cache show libappindicator3-dev >/dev/null 2>&1; then
-            APPINDICATOR_PKG=libappindicator3-dev
-          else
-            APPINDICATOR_PKG=libayatana-appindicator3-dev
-          fi
-
-          # Tauri pins AppImage GTK input methods to its bundled cache, so the
-          # fcitx5 GTK3 bridge must be present before linuxdeploy builds it.
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            xdg-utils \
-            libglib2.0-dev \
-            libgtk-3-dev \
-            libgstreamer1.0-dev \
-            libgstreamer-plugins-base1.0-dev \
-            gstreamer1.0-pipewire \
-            gstreamer1.0-plugins-base \
-            gstreamer1.0-plugins-good \
-            fcitx5-frontend-gtk3 \
-            libxdo-dev \
-            "$WEBKIT_PKG" \
-            "$APPINDICATOR_PKG" \
-            librsvg2-dev \
-            patchelf \
-            fakeroot \
-            rpm \
-            libleptonica-dev \
-            libtesseract-dev \
-            tesseract-ocr \
-            tesseract-ocr-eng
+      - name: Restore NSH web runtime cache
+        id: nsh-web-runtime
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            target/nsh-runtime
+            ~/.nsh
+          key: nsh-web-runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/install-nsh.mjs', 'scripts/nsh-motion-runtime.mjs', 'patches/**') }}
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v5
+        uses: pnpm/action-setup@v6
 
       - name: Setup Node.js
         uses: actions/setup-node@v5
@@ -178,50 +123,238 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.PACKAGE_TARGET }}
 
-      - name: Cache Rust build
-        uses: swatinem/rust-cache@v2
-        with:
-          shared-key: "nightly-v3-${{ github.base_ref || github.ref_name }}-${{ matrix.platform }}"
-          cache-bin: false
-          # A PR merge ref can never become a reusable base cache. Even a
-          # trusted caller cannot override this guard.
-          save-if: ${{ inputs.cache_write && github.event_name != 'pull_request' }}
-          cache-on-failure: ${{ inputs.cache_write && github.event_name != 'pull_request' }}
+      - name: Install NSH CLI
+        run: node scripts/ci/install-nsh.mjs
 
-      - name: Verify committed Cargo metadata
-        run: cargo metadata --locked --no-deps
+      - name: Restore NSH native describe cache
+        id: nsh-desktop-describe
+        if: ${{ inputs.build_desktop_packages }}
+        uses: actions/cache/restore@v5
+        with:
+          path: src/apps/desktop-nsh/.nsh
+          key: nsh-desktop-describe-v2-${{ hashFiles('scripts/ci/install-nsh.mjs', 'src/apps/desktop-nsh/nsh.json', 'src/apps/desktop-nsh/native/Cargo.toml', 'src/apps/desktop-nsh/native/Cargo.lock', 'src/apps/desktop-nsh/native/src/**') }}
+          restore-keys: nsh-desktop-describe-v2-
+
+      - name: Refresh NSH native describe cache timestamps
+        if: ${{ inputs.build_desktop_packages && steps.nsh-desktop-describe.outputs.cache-hit == 'true' }}
+        shell: bash
+        run: |
+          for f in \
+            src/apps/desktop-nsh/.nsh/rust/description.json \
+            src/apps/desktop-nsh/.nsh/rust/target/debug/nsh-app-openbitfun-nsh-native-describe; do
+            if [[ -f "$f" ]]; then
+              touch "$f"
+            fi
+          done
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Verify Installer i18n projection
-        if: runner.os == 'Windows'
-        run: pnpm --dir OpenBitFun-Installer run sync:i18n
-
-      - name: Verify Installer Tauri package alignment
-        if: runner.os == 'Windows'
+      - name: Patch nightly version
         shell: bash
+        env:
+          NIGHTLY_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          info="$(pnpm --dir OpenBitFun-Installer exec tauri info 2>&1)"
-          printf '%s\n' "$info"
-          if grep -Fq 'Error: Found version mismatched Tauri packages.' <<<"$info"; then
-            exit 1
-          fi
+          ASSET_VERSION="${NIGHTLY_VERSION%%+*}"
+          node scripts/set-build-version.mjs --version "$ASSET_VERSION"
 
-      - name: Build plugin Host resources
+      - name: Build shared UI and JS resources
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: node scripts/ci/build-shared-ui.mjs${{ !inputs.build_desktop_packages && ' --web-only' || '' }}
+
+      - name: Save NSH web runtime cache
+        if: >-
+          success() &&
+          inputs.cache_write && github.event_name != 'pull_request' &&
+          github.event_name != 'pull_request_target' &&
+          steps.nsh-web-runtime.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            target/nsh-runtime
+            ~/.nsh
+          key: ${{ steps.nsh-web-runtime.outputs.cache-primary-key }}
+
+      - name: Save NSH native describe cache
+        if: >-
+          success() &&
+          inputs.build_desktop_packages &&
+          inputs.cache_write && github.event_name != 'pull_request' &&
+          github.event_name != 'pull_request_target' &&
+          steps.nsh-desktop-describe.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: src/apps/desktop-nsh/.nsh
+          key: ${{ steps.nsh-desktop-describe.outputs.cache-primary-key }}
+
+      - name: Upload shared UI common bundle
+        uses: actions/upload-artifact@v6
+        with:
+          name: openbitfun-shared-ui-${{ inputs.artifact_prefix }}-common
+          path: target/shared-ui-bundle/common/
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload shared UI Apple bundle
+        if: ${{ inputs.build_desktop_packages }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: openbitfun-shared-ui-${{ inputs.artifact_prefix }}-apple
+          path: target/shared-ui-bundle/apple/
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload shared UI non-Apple bundle
+        if: ${{ inputs.build_desktop_packages }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: openbitfun-shared-ui-${{ inputs.artifact_prefix }}-non-apple
+          path: target/shared-ui-bundle/non-apple/
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+
+  # ── Native desktop packages ────────────────────────────────────────
+  package:
+    name: Package (${{ matrix.platform }})
+    needs: build-ui
+    if: ${{ inputs.build_desktop_packages }}
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-latest","linux-arm64":"ubuntu-24.04-arm","macos-arm64":"macos-15","macos-x64":"macos-15-intel","windows-x64":"windows-latest"}')[matrix.platform] }}
+    env:
+      NODE_OPTIONS: --max-old-space-size=6144
+      OPENBITFUN_RELEASE_CHANNEL: nightly
+      # Nightly does not publish a latest-v1.json feed yet. Preserve its
+      # existing stable updater endpoints until that publishing path exists.
+      TAURI_UPDATER_ENDPOINT: https://github.com/openBitFun/OpenBitFun/releases/latest/download/latest-v1.json
+      TAURI_UPDATER_FALLBACK_ENDPOINT: https://openbitfun.com/release/latest-v1.json
+      OPENBITFUN_RELEASE_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+      PACKAGE_TARGET: ${{ fromJSON('{"linux-x64":"x86_64-unknown-linux-gnu","linux-arm64":"aarch64-unknown-linux-gnu","macos-arm64":"aarch64-apple-darwin","macos-x64":"x86_64-apple-darwin","windows-x64":"x86_64-pc-windows-msvc"}')[matrix.platform] }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.desktop_platforms) }}
+
+    steps:
+      - name: Exclude build paths from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          bun install --cwd src/apps/extension-host --frozen-lockfile
-          bun run --cwd src/apps/extension-host build
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
 
-      - name: Generate web API bindings
-        run: pnpm --dir src/web-ui run gen:types
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.checkout_ref }}
 
-      - name: Type-check web UI
-        run: pnpm run type-check:web
+      # The native runner uses GTK 4 + WebKitGTK 6; the backend needs GStreamer,
+      # xdo, and Tesseract. lld accelerates linking large release binaries.
+      - name: Install Linux system dependencies (native desktop)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            lld \
+            pkg-config \
+            libglib2.0-dev \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libwebkitgtk-6.0-dev \
+            libsoup-3.0-dev \
+            librsvg2-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libasound2-dev \
+            libpipewire-0.3-dev libclang-dev nasm \
+            libxdo-dev \
+            libleptonica-dev \
+            libtesseract-dev \
+            tesseract-ocr \
+            tesseract-ocr-eng
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Download shared UI common bundle
+        uses: actions/download-artifact@v7
+        with:
+          name: openbitfun-shared-ui-${{ inputs.artifact_prefix }}-common
+          path: .
+
+      - name: Download shared UI native bundle
+        uses: actions/download-artifact@v7
+        with:
+          name: openbitfun-shared-ui-${{ inputs.artifact_prefix }}-${{ runner.os == 'macOS' && 'apple' || 'non-apple' }}
+          path: .
+
+      - name: Enable prebuilt UI fast path
+        shell: bash
+        run: |
+          echo "OPENBITFUN_PREBUILT_UI=1" >> "$GITHUB_ENV"
+          echo "OPENBITFUN_CLI_WEB_UI_DIR=${GITHUB_WORKSPACE}/target/desktop-nsh/web-release/OpenBitFun" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.PACKAGE_TARGET }}
+
+      # Uses the same `desktop` cache namespace as desktop-package.yml so
+      # weekday nightly runs on `main` directly warm release tag builds.
+      - name: Resolve Rust release cache keys
+        id: rust-cache-keys
+        shell: bash
+        run: |
+          args=(key --scope desktop --platform "${{ matrix.platform }}" --include-runner)
+          if [[ "${{ runner.os }}" != "macOS" ]]; then
+            args+=(--target "${{ env.PACKAGE_TARGET }}")
+          fi
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            args+=(--rustflags "-C link-arg=-fuse-ld=lld")
+          elif [[ "${{ runner.os }}" == "Windows" ]]; then
+            args+=(--rustflags "-C target-feature=+crt-static")
+          fi
+          node scripts/ci/rust-release-cache.mjs "${args[@]}"
+
+      - name: Restore Cargo registry cache
+        id: cargo-registry
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.rust-cache-keys.outputs.registry_key }}
+          restore-keys: ${{ steps.rust-cache-keys.outputs.registry_restore_key }}
+
+      - name: Restore Rust compiler cache
+        id: rust-target
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.rust-cache-keys.outputs.target_paths }}
+          key: ${{ steps.rust-cache-keys.outputs.target_key }}
+          restore-keys: ${{ steps.rust-cache-keys.outputs.target_restore_key }}
+
+      - name: Restore Rust runner cache
+        id: rust-runner
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.rust-cache-keys.outputs.runner_paths }}
+          key: ${{ steps.rust-cache-keys.outputs.runner_key }}
+          restore-keys: ${{ steps.rust-cache-keys.outputs.runner_restore_key }}
+
+      - name: Verify committed Cargo metadata
+        run: cargo metadata --locked --no-deps
 
       - name: Patch nightly version
         shell: bash
@@ -240,51 +373,90 @@ jobs:
       - name: Verify projected Cargo metadata
         run: cargo metadata --locked --no-deps
 
-      - name: Run Windows CLI terminal contracts
-        if: runner.os == 'Windows'
-        env:
-          CARGO_INCREMENTAL: "0"
-          CARGO_PROFILE_DEV_DEBUG: "0"
-          CARGO_PROFILE_TEST_DEBUG: "0"
-        run: cargo test --locked -p openbitfun-cli --test terminal_process_contracts -- --test-threads=1
+      - name: Resolve release channel build environment
+        run: node scripts/ci/desktop-release-env.mjs
 
-      - name: Select Xcode for macOS Icon Composer assets
-        if: runner.os == 'macOS'
+      - name: Ensure Inno Setup on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          node --input-type=module -e "import { findIscc } from './scripts/windows-installer.mjs'; process.exit(findIscc() ? 0 : 1)"
+          if ($LASTEXITCODE -ne 0) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 6 could not be installed.' }
+          }
+
+      - name: Restore remote desktop sidecar cache
+        id: remote-desktop-cache
+        if: hashFiles('scripts/ci/install-remote-desktop.mjs') != ''
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.openbitfun/remote-desktop
+          key: remote-desktop-v1-${{ matrix.platform }}-${{ hashFiles('scripts/ci/install-remote-desktop.mjs') }}
+
+      - name: Provision remote desktop sidecars
         shell: bash
         run: |
-          test -d /Applications/Xcode_26.2.app/Contents/Developer
-          echo "DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer" >> "$GITHUB_ENV"
+          if [[ -f scripts/ci/install-remote-desktop.mjs ]]; then
+            node scripts/ci/install-remote-desktop.mjs --target "${{ env.PACKAGE_TARGET }}"
+          else
+            echo "::notice::Remote desktop sidecar provisioning is unavailable for this older source revision."
+          fi
 
-      - name: Verify native macOS icon bundling
-        if: runner.os == 'macOS'
-        env:
-          OPENBITFUN_TEST_MACOS_BUNDLE: '1'
-        run: node --test scripts/macos-icon-bundle.test.mjs
+      - name: Save remote desktop sidecar cache
+        if: >-
+          success() &&
+          inputs.cache_write && github.event_name != 'pull_request' &&
+          github.event_name != 'pull_request_target' &&
+          hashFiles('scripts/ci/install-remote-desktop.mjs') != '' &&
+          steps.remote-desktop-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.openbitfun/remote-desktop
+          key: ${{ steps.remote-desktop-cache.outputs.cache-primary-key }}
 
       - name: Build desktop app
         shell: bash
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=lld' || runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+          OPENBITFUN_PARALLEL_CARGO: ${{ runner.os != 'macOS' && '1' || '0' }}
+          OPENBITFUN_REQUIRE_REMOTE_DESKTOP_INSTALL: "1"
         run: |
           case "${{ matrix.platform }}" in
             linux-x64)
-              pnpm run desktop:build:linux -- --target x86_64-unknown-linux-gnu --bundles deb,rpm,appimage
+              pnpm run desktop:package:linux -- --target x86_64-unknown-linux-gnu
               ;;
             linux-arm64)
-              CARGO_PROFILE_RELEASE_LTO=thin pnpm run desktop:build:linux -- --target aarch64-unknown-linux-gnu --bundles deb,rpm,appimage
+              pnpm run desktop:package:linux -- --target aarch64-unknown-linux-gnu
               ;;
-            macos-arm64)
-              pnpm run desktop:build:arm64
-              ;;
-            macos-x64)
-              pnpm run desktop:build:x86_64
+            macos-arm64 | macos-x64)
+              pnpm run desktop:package:mac -- --skip-dmg
               ;;
             windows-x64)
-              pnpm run installer:build
+              pnpm run desktop:package:windows -- --target x86_64-pc-windows-msvc
               ;;
             *)
               echo "Unsupported package platform: ${{ matrix.platform }}" >&2
               exit 1
               ;;
           esac
+
+      # Nightly macOS packages are not Developer ID signed; this lays out the
+      # DMG and the (unsigned) updater archive the release pipeline produces.
+      - name: Archive macOS release outputs
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          NIGHTLY_VERSION: ${{ inputs.version }}
+        run: bash scripts/ci/package-native-macos-release.sh "$PACKAGE_TARGET" "${NIGHTLY_VERSION%%+*}"
+
+      # Launches the packaged app on a scratch profile and drives its loopback
+      # OBP owner connection (version, config, workspaces, sessions, a shell
+      # round trip), then quits it and requires a clean exit.
+      - name: Smoke-test the native app
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        run: node tests/e2e/native/smoke.mjs --app "target/${PACKAGE_TARGET}/release/bundle/macos/OpenBitFun.app"
 
       - name: Package macOS CLI for SSH dispatch
         if: runner.os == 'macOS'
@@ -296,8 +468,24 @@ jobs:
         run: |
           set -euo pipefail
           ASSET_VERSION="${NIGHTLY_VERSION%%+*}"
-          cargo build --release --target "$TARGET" -p openbitfun-cli
-          bash scripts/cli/package-unix.sh "$ASSET_VERSION" "$TARGET"
+          test -f "${OPENBITFUN_CLI_WEB_UI_DIR}/ui-bundle.json"
+          # Build without `--target` so Cargo reuses the host `target/release/`
+          # artifacts just compiled by `Build desktop app` instead of compiling
+          # the entire workspace a second time under `target/$TARGET/release/`.
+          cargo build --release -p openbitfun-cli ${{ hashFiles('src/crates/services/remote-desktop-stream/Cargo.toml') != '' && '-p openbitfun-rd-stream --features openbitfun-rd-stream/media' || '' }}
+          bash scripts/cli/package-unix.sh "$ASSET_VERSION" "$TARGET" target/release
+
+      - name: Package Windows CLI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          NIGHTLY_VERSION: ${{ inputs.version }}
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $version = ($env:NIGHTLY_VERSION -split '\+')[0]
+          cargo build --locked --release --target $env:PACKAGE_TARGET -p openbitfun-cli ${{ hashFiles('src/crates/services/remote-desktop-stream/Cargo.toml') != '' && '-p openbitfun-rd-stream --features openbitfun-rd-stream/media' || '' }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/cli/package-windows.ps1 -Version $version -Target $env:PACKAGE_TARGET
 
       - name: Sign macOS CLI archive and checksum
         if: runner.os == 'macOS'
@@ -312,10 +500,69 @@ jobs:
             "${{ steps.macos-cli.outputs.archive }}" \
             "${{ steps.macos-cli.outputs.checksum }}"
 
-      - name: Verify AppImage fcitx5 GTK module
-        if: runner.os == 'Linux'
+      - name: Save Cargo registry cache
+        if: >-
+          success() &&
+          inputs.cache_write && github.event_name != 'pull_request' &&
+          github.event_name != 'pull_request_target' &&
+          steps.cargo-registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cargo-registry.outputs.cache-primary-key }}
+
+      - name: Clean workspace crates before saving Rust cache
+        if: >-
+          success() &&
+          inputs.cache_write && github.event_name != 'pull_request' &&
+          github.event_name != 'pull_request_target' &&
+          steps.rust-target.outputs.cache-hit != 'true'
         shell: bash
-        run: bash scripts/ci/verify-appimage-fcitx.sh "${{ env.PACKAGE_TARGET }}"
+        run: |
+          args=(clean)
+          if [[ "${{ runner.os }}" != "macOS" ]]; then
+            args+=(--target "${{ env.PACKAGE_TARGET }}")
+          fi
+          node scripts/ci/rust-release-cache.mjs "${args[@]}"
+
+      - name: Save Rust compiler cache
+        if: >-
+          success() &&
+          inputs.cache_write && github.event_name != 'pull_request' &&
+          github.event_name != 'pull_request_target' &&
+          steps.rust-target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.rust-cache-keys.outputs.target_paths }}
+          key: ${{ steps.rust-target.outputs.cache-primary-key }}
+
+      - name: Clean runner crate before saving Rust runner cache
+        if: >-
+          success() &&
+          inputs.cache_write && github.event_name != 'pull_request' &&
+          github.event_name != 'pull_request_target' &&
+          steps.rust-runner.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          args=(clean --runner-only)
+          if [[ "${{ runner.os }}" != "macOS" ]]; then
+            args+=(--target "${{ env.PACKAGE_TARGET }}")
+          fi
+          node scripts/ci/rust-release-cache.mjs "${args[@]}"
+
+      - name: Save Rust runner cache
+        if: >-
+          success() &&
+          inputs.cache_write && github.event_name != 'pull_request' &&
+          github.event_name != 'pull_request_target' &&
+          steps.rust-runner.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.rust-cache-keys.outputs.runner_paths }}
+          key: ${{ steps.rust-runner.outputs.cache-primary-key }}
 
       # Keep output validation independent from artifact upload. PR callers do
       # not upload packages, but still need evidence that every selected
@@ -324,56 +571,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          shopt -s nullglob
 
-          find_bundle_file() {
-            local pattern="$1"
-            local root
-            for root in \
-              "target/${PACKAGE_TARGET}/release/bundle" \
-              "target/release/bundle" \
-              "src/apps/desktop/target/${PACKAGE_TARGET}/release/bundle" \
-              "src/apps/desktop/target/release/bundle"; do
-              if [[ -d "$root" ]] && find "$root" -type f -name "$pattern" -size +0c -print -quit | grep -q .; then
-                return 0
-              fi
-            done
-            echo "Missing non-empty package output matching $pattern for ${{ matrix.platform }}" >&2
-            return 1
-          }
-
-          find_bundle_dir() {
-            local pattern="$1"
-            local root
-            for root in \
-              "target/${PACKAGE_TARGET}/release/bundle" \
-              "target/release/bundle" \
-              "src/apps/desktop/target/${PACKAGE_TARGET}/release/bundle" \
-              "src/apps/desktop/target/release/bundle"; do
-              if [[ -d "$root" ]] && find "$root" -type d -name "$pattern" -print -quit | grep -q .; then
-                return 0
-              fi
-            done
-            echo "Missing package directory matching $pattern for ${{ matrix.platform }}" >&2
-            return 1
+          require_one() {
+            local description="$1"; shift
+            if [[ "$#" -ne 1 || ! -s "$1" ]]; then
+              echo "Missing non-empty ${description} for ${{ matrix.platform }}" >&2
+              return 1
+            fi
           }
 
           case "${{ matrix.platform }}" in
             linux-*)
-              find_bundle_file '*.deb'
-              find_bundle_file '*.rpm'
-              find_bundle_file '*.AppImage'
+              require_one 'native Linux package' target/desktop-nsh/OpenBitFun-Desktop-*-${{ matrix.platform }}.tar.gz
               ;;
             macos-*)
-              find_bundle_dir '*.app'
-              find_bundle_file '*.dmg'
-              shopt -s nullglob
-              cli_archives=(openbitfun-cli-*-"${PACKAGE_TARGET}".tar.gz)
-              [[ ${#cli_archives[@]} -eq 1 ]]
-              test -s "${cli_archives[0]}"
-              test -s "${cli_archives[0]}.sha256"
+              bundle="target/${PACKAGE_TARGET}/release/bundle"
+              test -x "$bundle/macos/OpenBitFun.app/Contents/MacOS/OpenBitFun"
+              require_one 'macOS DMG' "$bundle"/dmg/OpenBitFun-Desktop-*-${{ matrix.platform }}.dmg
+              require_one 'macOS updater archive' "$bundle"/macos/OpenBitFun-Desktop-*-${{ matrix.platform }}.app.tar.gz
+              require_one 'macOS CLI' OpenBitFun-CLI-*-${{ matrix.platform }}.tar.gz
+              require_one 'macOS CLI checksum' OpenBitFun-CLI-*-${{ matrix.platform }}.tar.gz.sha256
               ;;
             windows-x64)
-              test -s OpenBitFun-Installer/src-tauri/target/release/openbitfun-installer.exe
+              require_one 'Windows CLI' OpenBitFun-CLI-*-windows-x64.zip
+              require_one 'Windows CLI checksum' OpenBitFun-CLI-*-windows-x64.zip.sha256
+              require_one 'Windows Installer' target/desktop-nsh/OpenBitFun-Desktop-*-windows-x64.exe
               ;;
             *)
               echo "Unsupported package platform: ${{ matrix.platform }}" >&2
@@ -389,18 +612,22 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ inputs.artifact_retention_days }}
           path: |
-            target/*/release/bundle
-            target/release/bundle
-            src/apps/desktop/target/release/bundle
-            OpenBitFun-Installer/src-tauri/target/release/openbitfun-installer.exe
-            openbitfun-cli-*-apple-darwin.tar.gz
-            openbitfun-cli-*-apple-darwin.tar.gz.sha256
-            openbitfun-cli-*-apple-darwin.tar.gz.sig
-            openbitfun-cli-*-apple-darwin.tar.gz.sha256.sig
+            target/*/release/bundle/dmg
+            target/*/release/bundle/macos/OpenBitFun-Desktop-*-macos-*.app.tar.gz
+            target/*/release/bundle/macos/OpenBitFun-Desktop-*-macos-*.app.tar.gz.sig
+            target/desktop-nsh/OpenBitFun-Desktop-*-windows-x64.exe
+            target/desktop-nsh/OpenBitFun-Desktop-*-linux-*.tar.gz
+            OpenBitFun-CLI-*.tar.gz
+            OpenBitFun-CLI-*.tar.gz.sha256
+            OpenBitFun-CLI-*.tar.gz.sig
+            OpenBitFun-CLI-*.tar.gz.sha256.sig
+            OpenBitFun-CLI-*.zip
+            OpenBitFun-CLI-*.zip.sha256
 
   linux-binaries:
-    name: Linux CLI and Relay Server
-    if: ${{ inputs.build_linux_binaries || inputs.build_relay_image }}
+    name: Linux CLI
+    needs: build-ui
+    if: ${{ inputs.build_linux_binaries }}
     uses: ./.github/workflows/linux-binaries.yml
     secrets:
       release_signing_key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -413,4 +640,4 @@ jobs:
       artifact_retention_days: ${{ inputs.artifact_retention_days }}
       upload_artifacts: ${{ inputs.upload_artifacts }}
       cache_write: ${{ inputs.cache_write }}
-      validate_relay_image: ${{ inputs.build_relay_image }}
+      prebuilt_web_ui_artifact: openbitfun-shared-ui-${{ inputs.artifact_prefix }}-common

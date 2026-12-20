@@ -159,6 +159,21 @@ impl CliTestEnvironment {
 
     pub(crate) fn configure_product_control_mock_model(&self, server_base_url: &str) {
         self.configure_tool_loop_mock_model(server_base_url);
+        let mut config = self.app_config();
+        // The mock issues native structured tool calls and inspects their advertised schemas.
+        config["ai"]["tool_presentation_mode"] = json!("native");
+        config["ai"]["enable_deferred_tool_loading"] = json!(false);
+        let models = config["ai"]["models"].as_array_mut().unwrap();
+        let mut second = models[0].clone();
+        second["id"] = json!("device-glm");
+        second["name"] = json!("GLM fixture");
+        second["model_name"] = json!("glm-5.4");
+        models.push(second);
+        std::fs::write(
+            self.user_root.join("config/app.json"),
+            serde_json::to_vec_pretty(&config).unwrap(),
+        )
+        .expect("write isolated model catalog");
     }
 
     pub(crate) fn configure_tool_loop_mock_model(&self, server_base_url: &str) {
@@ -336,6 +351,8 @@ pub(crate) struct MockOpenAiServer {
     thread: Option<JoinHandle<()>>,
 }
 
+const PRODUCT_CONTROL_TOOL_CALLS: usize = 7;
+
 enum MockModelResponse {
     Immediate,
     Gated,
@@ -484,7 +501,7 @@ impl MockOpenAiServer {
                                 MockModelResponse::ContextOverflowThenImmediate
                             ) && attempt < 3)
                             || (matches!(response, MockModelResponse::ProductControlLoop)
-                                && attempt < 5)
+                                && attempt <= PRODUCT_CONTROL_TOOL_CALLS)
                             || matches!(&response, MockModelResponse::ToolSequence(calls) if attempt <= calls.len())
                             || is_permission_approval;
                         if accepts_more_requests {
@@ -573,7 +590,7 @@ fn serve_model_response(
                     "index": 0,
                     "delta": {
                         "role": "assistant",
-                        "content": "DECISION=ALLOW;RISK=LOW;REASON=READ_ONLY"
+                        "content": "DECISION=ALLOW"
                     },
                     "finish_reason": "stop"
                 }]
@@ -739,7 +756,7 @@ fn is_permission_approval_request(request: &[u8]) -> bool {
         messages.iter().any(|message| {
             message["content"]
                 .as_str()
-                .is_some_and(|content| content.contains("You are a permission classifier."))
+                .is_some_and(|content| content.starts_with("# Permission review\n\n"))
         })
     })
 }
@@ -762,7 +779,7 @@ fn serve_product_control_response(stream: &mut TcpStream, attempt: usize) {
     )
     .expect("write product-control role chunk");
 
-    if attempt < 4 {
+    if attempt < PRODUCT_CONTROL_TOOL_CALLS {
         let (call_id, arguments) = match attempt {
             0 => (
                 "call_product_control_search",
@@ -784,6 +801,19 @@ fn serve_product_control_response(stream: &mut TcpStream, attempt: usize) {
             3 => (
                 "call_product_control_get_after",
                 json!({"action": "get", "capability_id": "setting.tools.execution"}),
+            ),
+            4 => (
+                "call_get_model_settings",
+                json!({"action":"get","capability_id":"setting.ai.models"}),
+            ),
+            5 => (
+                "call_set_primary",
+                json!({"action":"execute","capability_id":"setting.ai.models",
+                "operation_id":"set-default-models","arguments":{"primary":"glm-5.4"}}),
+            ),
+            6 => (
+                "call_read_catalog",
+                json!({"action":"execute","capability_id":"setting.ai.models","operation_id":"list-catalog"}),
             ),
             _ => unreachable!(),
         };

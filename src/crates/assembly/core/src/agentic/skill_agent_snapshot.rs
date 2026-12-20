@@ -2,6 +2,7 @@ use crate::agentic::agents::{
     get_agent_registry, render_direct_tool_listing_body, PromptBuilder, SubagentListScope,
     SubagentQueryContext, ToolListingSections, UserContextPolicy,
 };
+use crate::agentic::tools::implementations::skill_tool::SkillTool;
 use crate::agentic::tools::implementations::skills::{get_skill_registry, SkillInfo};
 use crate::agentic::tools::manifest_resolver::{resolve_tool_manifest, ResolvedToolManifest};
 use crate::agentic::tools::product_runtime::GetToolSpecTool;
@@ -30,6 +31,25 @@ pub async fn resolve_skill_agent_snapshot(
     context_vars: &std::collections::HashMap<String, String>,
     runtime_tool_restrictions: &ToolRuntimeRestrictions,
 ) -> SkillAgentSnapshotResolution {
+    let tool_description_context = tool_context_runtime::build_tool_description_context(
+        agent_type,
+        workspace,
+        workspace_services,
+        None,
+        None,
+        None,
+        None,
+        context_vars,
+        runtime_tool_restrictions,
+    );
+    resolve_skill_agent_snapshot_for_turn(agent_type, enable_tools, &tool_description_context).await
+}
+
+pub(crate) async fn resolve_skill_agent_snapshot_for_turn(
+    agent_type: &str,
+    enable_tools: bool,
+    context: &tool_context_runtime::ToolUseContext,
+) -> SkillAgentSnapshotResolution {
     if !enable_tools {
         return SkillAgentSnapshotResolution {
             snapshot: TurnSkillAgentSnapshot {
@@ -40,6 +60,7 @@ pub async fn resolve_skill_agent_snapshot(
         };
     }
 
+    let workspace = context.workspace.as_ref();
     let agent_registry = get_agent_registry();
     agent_registry
         .load_custom_agents(
@@ -56,30 +77,19 @@ pub async fn resolve_skill_agent_snapshot(
         )
         .await;
 
-    let tool_description_context = tool_context_runtime::build_tool_description_context(
-        agent_type,
-        workspace,
-        workspace_services,
-        None,
-        None,
-        None,
-        None,
-        context_vars,
-        runtime_tool_restrictions,
-    );
     let manifest = resolve_tool_manifest(
         &tool_policy.allowed_tools,
         &tool_policy.exposure_overrides,
-        &tool_description_context,
+        context,
     )
     .await;
 
     let snapshot = build_skill_agent_snapshot(
         workspace,
-        workspace_services,
+        context.workspace_services(),
         agent_type,
         &manifest,
-        runtime_tool_restrictions,
+        &context.runtime_tool_restrictions,
     )
     .await;
     let tool_listing_sections = build_tool_listing_sections(&manifest, &snapshot);
@@ -97,40 +107,51 @@ async fn build_skill_agent_snapshot(
     manifest: &ResolvedToolManifest,
     runtime_tool_restrictions: &ToolRuntimeRestrictions,
 ) -> TurnSkillAgentSnapshot {
-    let has_tool = |tool_name: &str| {
-        manifest
-            .tool_definitions
-            .iter()
-            .any(|definition| definition.name == tool_name)
-    };
-
     let mut snapshot = TurnSkillAgentSnapshot::default();
 
-    if has_tool("Skill") {
+    // The request head is rebuilt from this snapshot, including after compaction.
+    // Keep the bundled inline capability discoverable without scanning installed skills.
+    if manifest.exposes_direct_tool("Skill") && manifest.exposes_direct_tool("FindSkill") {
+        if let Some(entry) = SkillTool::visualize_entry(agent_type).await {
+            snapshot.skills.push(entry);
+        }
+    }
+
+    // When FindSkill is available, skills are discovered on demand instead of
+    // pre-packing every installed skill description into the first message.
+    if manifest.exposes_direct_tool("Skill") && !manifest.exposes_direct_tool("FindSkill") {
         snapshot.skills = load_skill_entries(
             workspace,
             workspace_services,
             Some(agent_type),
-            has_tool("generate_image"),
+            manifest.exposes_direct_tool("generate_image")
+                || manifest
+                    .deferred_tool_names
+                    .iter()
+                    .any(|name| name == "generate_image"),
         )
         .await;
     }
 
-    if has_tool("Task") || has_tool("AgentSpawn") {
+    if manifest.exposes_direct_tool("Task") || manifest.exposes_direct_tool("AgentSpawn") {
         snapshot.subagents =
             load_subagent_entries(workspace, Some(agent_type), runtime_tool_restrictions).await;
     }
 
+    snapshot
+        .skills
+        .extend(manifest.whiteboard_skill.iter().cloned());
     snapshot.deferred_tools = Some(deferred_tool_entries(manifest));
 
     snapshot
 }
 
 fn deferred_tool_entries(manifest: &ResolvedToolManifest) -> Vec<DeferredToolSnapshotEntry> {
-    if !manifest
-        .tool_definitions
-        .iter()
-        .any(|definition| definition.name == "GetToolSpec")
+    if manifest.is_ptc_mode()
+        || !manifest
+            .tool_definitions
+            .iter()
+            .any(|definition| definition.name == "GetToolSpec")
     {
         return Vec::new();
     }
@@ -145,29 +166,34 @@ fn build_tool_listing_sections(
     manifest: &ResolvedToolManifest,
     snapshot: &TurnSkillAgentSnapshot,
 ) -> ToolListingSections {
-    let has_tool = |tool_name: &str| {
-        manifest
-            .tool_definitions
-            .iter()
-            .any(|definition| definition.name == tool_name)
-    };
-
     ToolListingSections {
-        skill_listing: has_tool("Skill")
-            .then(|| render_full_skill_listing_body(&snapshot.skills))
-            .filter(|body| !body.is_empty()),
-        agent_listing: (has_tool("Task") || has_tool("AgentSpawn"))
-            .then(|| render_full_agent_listing_body(&snapshot.subagents))
-            .filter(|body| !body.is_empty()),
-        direct_tool_listing: (!manifest.deferred_tool_names.is_empty()).then(|| {
-            render_direct_tool_listing_body(
-                manifest
-                    .tool_definitions
-                    .iter()
-                    .map(|definition| definition.name.as_str()),
-            )
-        }),
-        deferred_tool_listing: if has_tool("GetToolSpec") {
+        skill_listing: if !manifest.exposes_direct_tool("Skill") {
+            None
+        } else if manifest.exposes_direct_tool("FindSkill") && snapshot.skills.is_empty() {
+            Some(SkillTool::core_capability_context_section())
+        } else {
+            let body = render_full_skill_listing_body(&snapshot.skills);
+            (!body.is_empty()).then_some(body)
+        },
+        agent_listing: (manifest.exposes_direct_tool("Task")
+            || manifest.exposes_direct_tool("AgentSpawn"))
+        .then(|| render_full_agent_listing_body(&snapshot.subagents))
+        .filter(|body| !body.is_empty()),
+        direct_tool_listing: (!manifest.is_ptc_mode() && !manifest.deferred_tool_names.is_empty())
+            .then(|| {
+                render_direct_tool_listing_body(
+                    manifest
+                        .tool_definitions
+                        .iter()
+                        .map(|definition| definition.name.as_str()),
+                )
+            }),
+        deferred_tool_listing: if !manifest.is_ptc_mode()
+            && manifest
+                .tool_definitions
+                .iter()
+                .any(|definition| definition.name == "GetToolSpec")
+        {
             GetToolSpecTool::build_deferred_tools_context_section(&manifest.deferred_tool_summaries)
         } else {
             None
@@ -250,7 +276,8 @@ async fn load_subagent_entries(
             workspace_id,
             list_scope: SubagentListScope::TaskVisible,
             include_disabled: false,
-            external_sources_supported: false,
+            external_sources_supported: workspace.is_none_or(|binding| !binding.is_remote())
+                && !matches!(agent_type, Some("Ultimate" | "SwarmPlanner")),
         })
         .await;
 
@@ -307,6 +334,7 @@ mod tests {
     #[test]
     fn direct_tool_listing_uses_prompt_visible_manifest_definitions() {
         let manifest = ResolvedToolManifest {
+            whiteboard_skill: None,
             allowed_tool_names: vec!["AllowedButNotVisible".to_string()],
             tool_definitions: ["Read", "GetToolSpec", "CallDeferredTool"]
                 .into_iter()
@@ -323,6 +351,8 @@ mod tests {
             }],
             #[cfg(feature = "ptc-runtime")]
             ptc_tool_calling_guide: None,
+            #[cfg(feature = "ptc-runtime")]
+            ptc_direct_tool_names: Vec::new(),
             catalog_generation: 7,
         };
 

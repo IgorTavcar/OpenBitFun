@@ -39,8 +39,7 @@ export function useThinkingHandoff(rootRef: RefObject<HTMLDivElement>, side: boo
     const position = side ? 'side' : 'block';
     // History/remounts have no running transitions. Hidden groups and reduced
     // motion also settle directly rather than queueing an invisible handoff.
-    if ((virtualized && !motionReady) || !header?.getAnimations || !view || root?.closest('[hidden], [inert]')
-      || view.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+    if ((virtualized && !motionReady) || !header?.getAnimations || !view || root?.closest('[hidden], [inert]')) {
       setHandoff({ target: side, phase: position, origin: position, label: previousLabel.current });
       return;
     }

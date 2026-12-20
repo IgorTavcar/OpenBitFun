@@ -10,7 +10,6 @@ use crate::agentic::core::{
 use crate::service::session::TranscriptLineRange;
 use crate::util::errors::OpenBitFunResult;
 use log::{debug, trace};
-use std::borrow::Cow;
 
 struct CompressionSummaryArtifact {
     summary_text: String,
@@ -25,6 +24,9 @@ pub struct CompressionResult {
 #[derive(Debug, Clone)]
 pub struct CompressionPlan {
     pub summary_request_messages: Vec<Message>,
+    /// The first pending observation in the summary prefix, located using the
+    /// complete conversation (the consuming response can be in the retained tail).
+    pub(crate) summary_pending_image_start: usize,
     pub summary_messages: Vec<Message>,
     pub retained_user_messages: Vec<Message>,
     pub recent_tail_messages: Vec<Message>,
@@ -105,26 +107,6 @@ impl ContextCompressor {
         context_window: usize,
         recent_target_tokens: usize,
     ) -> OpenBitFunResult<Option<CompressionPlan>> {
-        let runtime_messages = if runtime_messages.iter().any(|message| {
-            message
-                .internal_reminder_kind()
-                .is_some_and(InternalReminderKind::should_drop_during_compaction)
-        }) {
-            Cow::Owned(
-                runtime_messages
-                    .iter()
-                    .filter(|message| {
-                        !message
-                            .internal_reminder_kind()
-                            .is_some_and(InternalReminderKind::should_drop_during_compaction)
-                    })
-                    .cloned()
-                    .collect(),
-            )
-        } else {
-            Cow::Borrowed(runtime_messages)
-        };
-        let runtime_messages = runtime_messages.as_ref();
         let system_message_count = runtime_messages
             .iter()
             .take_while(|message| message.role == MessageRole::System)
@@ -138,6 +120,7 @@ impl ContextCompressor {
             return Ok(None);
         }
 
+        let pending_start = Message::fresh_image_start(runtime_messages, 0);
         let units = Self::atomic_message_units(conversation);
         if units.is_empty() {
             return Ok(None);
@@ -165,7 +148,17 @@ impl ContextCompressor {
             accumulated_tokens = next_tokens;
         }
 
-        let summary_messages = conversation[..cutoff].to_vec();
+        let is_kept_after_compaction = |message: &&Message| {
+            !message
+                .internal_reminder_kind()
+                .is_some_and(InternalReminderKind::should_drop_during_compaction)
+        };
+        let raw_summary_slice = &conversation[..cutoff];
+        let summary_messages: Vec<Message> = raw_summary_slice
+            .iter()
+            .filter(is_kept_after_compaction)
+            .cloned()
+            .collect();
         if summary_messages.is_empty() {
             debug!(
                 "Automatic compression plan has no summary prefix: session_id={}, recent_target_tokens={}",
@@ -174,11 +167,12 @@ impl ContextCompressor {
             return Ok(None);
         }
 
-        let recent_tail_messages = conversation[cutoff..].to_vec();
-        let recent_tail_tokens = recent_tail_messages
+        let recent_tail_messages: Vec<Message> = conversation[cutoff..]
             .iter()
-            .map(|message| message.estimate_tokens_with_reasoning(true))
-            .sum();
+            .filter(is_kept_after_compaction)
+            .cloned()
+            .collect();
+        let recent_tail_tokens = accumulated_tokens;
         let current_turn_todo_checkpoint = current_turn_id.and_then(|turn_id| {
             Self::latest_successful_todo_snapshot_for_turn(conversation, turn_id).and_then(
                 |(source_message_index, snapshot)| {
@@ -189,10 +183,15 @@ impl ContextCompressor {
                 },
             )
         });
+        // Preserve transient reminders (`ConditionalInstructions`, `LoopRecovery`, etc.)
+        // inside `summary_request_messages` so the summary LLM call keeps a 100% identical
+        // prefix with the active conversation and hits KV cache. They are still dropped from
+        // `summary_messages` and `recent_tail_messages` in the compacted session history.
         let mut summary_request_messages = runtime_messages[..system_message_count].to_vec();
-        summary_request_messages.extend(summary_messages.clone());
+        summary_request_messages.extend_from_slice(raw_summary_slice);
+        let summary_pending_image_start = pending_start.min(summary_request_messages.len());
 
-        let retained_user_token_budget = (context_window / 10).min(Self::MAX_RETAINED_USER_TOKENS);
+        let retained_user_token_budget = Self::retained_user_budget(context_window);
         let (retained_user_messages, retained_user_tokens) =
             Self::retain_historical_user_messages(&summary_messages, retained_user_token_budget);
         debug!(
@@ -211,6 +210,7 @@ impl ContextCompressor {
 
         Ok(Some(CompressionPlan {
             summary_request_messages,
+            summary_pending_image_start,
             summary_messages,
             retained_user_messages,
             recent_tail_messages,
@@ -224,7 +224,7 @@ impl ContextCompressor {
         }))
     }
 
-    fn latest_successful_todo_snapshot_for_turn(
+    pub(crate) fn latest_successful_todo_snapshot_for_turn(
         messages: &[Message],
         current_turn_id: &str,
     ) -> Option<(usize, CompressedTodoSnapshot)> {
@@ -314,24 +314,36 @@ impl ContextCompressor {
         units
     }
 
+    pub(super) fn retained_user_budget(context_window: usize) -> usize {
+        (context_window / 10).min(Self::MAX_RETAINED_USER_TOKENS)
+    }
+
     fn retain_historical_user_messages(
         summary_messages: &[Message],
         token_budget: usize,
     ) -> (Vec<Message>, usize) {
-        let mut retained = Vec::new();
-        let mut retained_tokens = 0usize;
-
-        for message in summary_messages
+        let users = summary_messages
             .iter()
             .rev()
-            .filter(|message| message.is_actual_user_message())
-        {
-            let message_tokens = message.estimate_tokens_with_reasoning(true);
+            .filter(|m| m.is_actual_user_message());
+        let (retained, tokens) = Self::retain_user_suffix(users, token_budget, |m| *m);
+        (retained.into_iter().cloned().collect(), tokens)
+    }
+
+    pub(super) fn retain_user_suffix<T>(
+        newest_first: impl Iterator<Item = T>,
+        token_budget: usize,
+        message_of: impl Fn(&T) -> &Message,
+    ) -> (Vec<T>, usize) {
+        let mut retained = Vec::new();
+        let mut retained_tokens = 0usize;
+        for message in newest_first {
+            let message_tokens = message_of(&message).estimate_tokens_with_reasoning(true);
             if retained_tokens.saturating_add(message_tokens) > token_budget {
                 break;
             }
             retained_tokens += message_tokens;
-            retained.push(message.clone());
+            retained.push(message);
         }
 
         retained.reverse();
@@ -349,24 +361,22 @@ impl ContextCompressor {
         let conversation = Self::canonical_conversation(runtime_messages)
             .cloned()
             .collect::<Vec<_>>();
+        let units = Self::atomic_message_units(&conversation);
         let cutoff = plan.summary_messages.len();
         if !Self::has_message_id_prefix(
             &conversation,
             plan.summary_messages
                 .iter()
                 .map(|message| message.id.as_str()),
-        ) || (cutoff < conversation.len()
-            && !Self::atomic_message_units(&conversation)
-                .iter()
-                .any(|unit| unit.start == cutoff))
+        ) || (cutoff < conversation.len() && !units.iter().any(|unit| unit.start == cutoff))
         {
             return Ok(None);
         }
         plan.recent_tail_messages = conversation[cutoff..].to_vec();
-        plan.recent_tail_tokens = plan
-            .recent_tail_messages
+        plan.recent_tail_tokens = units
             .iter()
-            .map(|message| message.estimate_tokens_with_reasoning(true))
+            .filter(|unit| unit.start >= cutoff)
+            .map(|unit| unit.tokens)
             .sum();
         plan.current_turn_todo_checkpoint =
             Self::latest_successful_todo_snapshot_for_turn(&conversation, current_turn_id)
@@ -416,25 +426,53 @@ impl ContextCompressor {
                 "Context compression requires a non-empty model summary".to_string(),
             )
         })?;
+        trace!("Rendering compression result for session {}", session_id);
+        Ok(self.replacement(
+            plan.retained_user_messages,
+            plan.recent_tail_messages,
+            plan.current_turn_todo_checkpoint,
+            contract,
+            summary,
+        ))
+    }
+
+    // Render the smallest possible replacement, including required checkpoint
+    // text and the continuation reminder. Transcript references can only add cost.
+    pub(crate) fn minimum_replacement(
+        &self,
+        plan: &CompressionPlan,
+        contract: Option<CompressionContract>,
+    ) -> CompressionResult {
+        self.replacement(
+            plan.retained_user_messages.clone(),
+            plan.recent_tail_messages.clone(),
+            plan.current_turn_todo_checkpoint.clone(),
+            contract,
+            String::new(),
+        )
+    }
+
+    fn replacement(
+        &self,
+        mut messages: Vec<Message>,
+        tail: Vec<Message>,
+        checkpoint: Option<CurrentTurnTodoCheckpoint>,
+        contract: Option<CompressionContract>,
+        summary: String,
+    ) -> CompressionResult {
         let mut summary_artifact = self.build_model_summary_artifact(summary, contract);
-        if let Some(checkpoint) = plan.current_turn_todo_checkpoint {
+        if let Some(checkpoint) = checkpoint {
             Self::append_current_turn_todo_checkpoint(&mut summary_artifact, checkpoint);
         }
         let summary_message = self.create_summary_message(summary_artifact);
-        let mut messages = plan.retained_user_messages;
         messages.push(summary_message);
-        messages.extend(plan.recent_tail_messages);
+        messages.extend(tail);
         messages.push(Message::internal_reminder(
             InternalReminderKind::CompressionContinuation,
             Self::COMPRESSION_CONTINUATION_REMINDER,
         ));
 
-        debug!(
-            "Compression completed: session_id={}, compressed_messages={}",
-            session_id,
-            messages.len()
-        );
-        Ok(CompressionResult { messages })
+        CompressionResult { messages }
     }
 
     fn append_current_turn_todo_checkpoint(
@@ -1328,8 +1366,10 @@ mod tests {
             .expect("planning succeeds")
             .expect("plan exists");
 
+        // `summary_request_messages` preserves the live pre-cutoff prefix for KV-cache hits,
+        // while `summary_messages` and `recent_tail_messages` drop the old continuation reminder.
         assert!(!plan
-            .summary_request_messages
+            .summary_messages
             .iter()
             .any(|message| message.id == old_reminder.id));
         assert!(!plan
@@ -1380,11 +1420,18 @@ mod tests {
             .expect("planning succeeds")
             .expect("plan exists");
 
+        // `summary_request_messages` preserves the pre-cutoff conditional reminder so the
+        // summarizer LLM hits the active conversation's KV cache, while compacted context
+        // (`summary_messages` and `recent_tail_messages`) excludes all conditional reminders.
+        assert!(plan
+            .summary_request_messages
+            .iter()
+            .any(|message| message.id == summarized_reminder.id));
+        assert!(!plan
+            .summary_request_messages
+            .iter()
+            .any(|message| message.id == recent_reminder.id));
         for reminder in [summarized_reminder, recent_reminder] {
-            assert!(!plan
-                .summary_request_messages
-                .iter()
-                .any(|message| message.id == reminder.id));
             assert!(!plan
                 .summary_messages
                 .iter()

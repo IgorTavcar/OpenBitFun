@@ -1,19 +1,27 @@
-//! Desktop cards: small persistent windows outside the main OpenBitFun window.
+//! Desktop cards: small live cards an agent leaves on a device.
 //!
-//! Core owns the DesktopCard tool contract. This host owns the card store,
-//! one native window per visible card, data-source refresh, countdown
-//! notifications, and the `app.ai_experience.enable_desktop_cards` gate.
+//! Core owns the DesktopCard tool contract. This host owns the card store
+//! (definitions behind `store::CardDefinitionStore`, local display state
+//! apart), data-source refresh, countdown notifications, and the
+//! `app.ai_experience.enable_desktop_cards` gate.
+//!
+//! The host draws no window. A card is a fact of the device that created it:
+//! every client lists it (`desktop_card_list`) and follows
+//! `desktop-card://changed`; the native NSH desktop shell of this device opens
+//! one floating window per visible card and reports its geometry back with
+//! `desktop_card_set_bounds`. Phones, browsers and other desktops render the
+//! same card inline and act on it through the same commands, proxied here.
 
-pub mod commands;
-#[cfg(windows)]
-mod desktop_layer;
+pub mod desktop_card_api;
 mod fetch_gate;
 mod refresh;
+// wave24-replica: card definitions on the account replica.
+pub(crate) mod replica;
 mod store;
-mod windows;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -29,12 +37,11 @@ use openbitfun_core::infrastructure::try_get_path_manager_arc;
 use openbitfun_core::service::config::{subscribe_config_updates, ConfigUpdateEvent};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use tauri::async_runtime::JoinHandle;
-use tauri::{AppHandle, Emitter, Manager};
+use tokio::task::JoinHandle;
 
+use crate::host::HostHandle;
 use fetch_gate::FetchGate;
 use store::CardStore;
-pub use windows::DESKTOP_CARD_WINDOW_PREFIX;
 
 pub const DESKTOP_CARD_CHANGED_EVENT: &str = "desktop-card://changed";
 pub const DESKTOP_CARD_STATE_EVENT: &str = "desktop-card://state";
@@ -43,24 +50,14 @@ const GEOMETRY_SAVE_DELAY: Duration = Duration::from_millis(600);
 /// How long create/update wait for the first fetch so the tool result can
 /// report real data; slower sources keep loading in the background.
 const FIRST_FETCH_WAIT: Duration = Duration::from_secs(30);
-/// Pinned-card recovery backoff (about 31 s in total). Covers startup before
-/// Explorer has created its desktop and an Explorer restart.
-const PIN_RETRY_DELAYS: [Duration; 7] = [
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-    Duration::from_secs(8),
-    Duration::from_secs(8),
-    Duration::from_secs(8),
-];
 /// Extension-map keys owned by this host (additive; older hosts keep them).
-const DESKTOP_PINNED_KEY: &str = "desktopPinned";
+/// They are device-local display state (`store::LOCAL_EXTRA_KEYS`).
+pub(crate) const DESKTOP_PINNED_KEY: &str = "desktopPinned";
 /// Always-on-top mode in effect before pinning, restored on unpin.
-const PIN_RESTORE_ON_TOP_KEY: &str = "desktopPinRestoreAlwaysOnTop";
-/// Set when the host had to unpin a card it could not reattach; cleared by the
-/// next explicit stacking change.
-const PIN_FAILURE_KEY: &str = "desktopPinFailure";
+pub(crate) const PIN_RESTORE_ON_TOP_KEY: &str = "desktopPinRestoreAlwaysOnTop";
+/// Set when the shell could not keep a card on the desktop layer; cleared by
+/// the next explicit stacking change.
+pub(crate) const PIN_FAILURE_KEY: &str = "desktopPinFailure";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,12 +65,52 @@ struct DesktopCardChangedPayload {
     card_id: String,
     card: Option<DesktopCardRecord>,
     deleted: bool,
+    /// The card asks to come to the front (a countdown finished). Additive.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    attention: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DesktopCardStatePayload {
     enabled: bool,
+}
+
+/// Where the service sends its events and notifications: the running host,
+/// or nothing (tests, and a backend started without a host).
+trait CardSink: Send + Sync {
+    fn emit(&self, event: &str, payload: Value);
+    fn notify(&self, title: String, body: String);
+}
+
+struct HostSink(HostHandle);
+
+impl CardSink for HostSink {
+    fn emit(&self, event: &str, payload: Value) {
+        if let Err(error) = self.0.emit(event, payload) {
+            log::warn!(
+                "Failed to emit desktop card event: event={}, error={}",
+                event,
+                error
+            );
+        }
+    }
+
+    fn notify(&self, title: String, body: String) {
+        let host = Arc::clone(self.0.native());
+        tokio::spawn(async move {
+            if let Err(error) = host
+                .shell_request(
+                    "notification.show",
+                    json!({ "title": title, "body": body }),
+                    crate::host::shell::SHELL_REQUEST_TIMEOUT,
+                )
+                .await
+            {
+                log::warn!("Failed to send desktop card notification: error={}", error);
+            }
+        });
+    }
 }
 
 #[derive(Default)]
@@ -94,14 +131,12 @@ impl CardTimers {
 }
 
 pub struct DesktopCards {
-    app: AppHandle,
+    sink: Box<dyn CardSink>,
     store: tokio::sync::Mutex<CardStore>,
     enabled: AtomicBool,
     timers: Mutex<HashMap<String, CardTimers>>,
     fetch_gate: FetchGate,
     geometry_save_pending: AtomicBool,
-    /// Cards with a pinned-window recovery loop in flight.
-    pin_recovery: Mutex<HashSet<String>>,
     self_ref: Weak<DesktopCards>,
 }
 
@@ -134,6 +169,31 @@ fn pending_countdown(card: &DesktopCardRecord) -> Option<i64> {
     }
 }
 
+/// The card's window size: its own, else its template's default.
+pub(crate) fn card_size(card: &DesktopCardRecord) -> DesktopCardSize {
+    let size = card.size.unwrap_or_else(|| {
+        card.template
+            .known()
+            .map(|template| template.default_size())
+            .unwrap_or(DesktopCardSize {
+                width: 280.0,
+                height: 180.0,
+            })
+    });
+    clamp_size(size)
+}
+
+/// Desktop-only presentation metadata lives in the record's forward-compatible
+/// extension map, not in the portable Agent tool's configuration contract.
+pub(crate) fn desktop_pinned(card: &DesktopCardRecord) -> bool {
+    !card.always_on_top
+        && card
+            .extra
+            .get(DESKTOP_PINNED_KEY)
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
 async fn due_notification_body(message: Option<&str>) -> String {
     if let Some(message) = message.filter(|message| !message.trim().is_empty()) {
         return message.to_string();
@@ -154,15 +214,14 @@ async fn due_notification_body(message: Option<&str>) -> String {
 }
 
 impl DesktopCards {
-    fn new(app: AppHandle, store: CardStore) -> Arc<Self> {
+    fn new(sink: Box<dyn CardSink>, store: CardStore) -> Arc<Self> {
         Arc::new_cyclic(|self_ref| Self {
-            app,
+            sink,
             store: tokio::sync::Mutex::new(store),
             enabled: AtomicBool::new(false),
             timers: Mutex::new(HashMap::new()),
             fetch_gate: FetchGate::default(),
             geometry_save_pending: AtomicBool::new(false),
-            pin_recovery: Mutex::new(HashSet::new()),
             self_ref: self_ref.clone(),
         })
     }
@@ -175,18 +234,26 @@ impl DesktopCards {
         self.enabled.load(Ordering::SeqCst)
     }
 
-    fn emit_changed(&self, card_id: &str, card: Option<&DesktopCardRecord>, deleted: bool) {
+    fn emit_changed(
+        &self,
+        card_id: &str,
+        card: Option<&DesktopCardRecord>,
+        deleted: bool,
+        attention: bool,
+    ) {
         let payload = DesktopCardChangedPayload {
             card_id: card_id.to_string(),
             card: card.cloned(),
             deleted,
+            attention,
         };
-        if let Err(error) = self.app.emit(DESKTOP_CARD_CHANGED_EVENT, payload) {
-            log::warn!(
-                "Failed to emit desktop card change: card_id={}, error={}",
+        match serde_json::to_value(payload) {
+            Ok(payload) => self.sink.emit(DESKTOP_CARD_CHANGED_EVENT, payload),
+            Err(error) => log::warn!(
+                "Failed to serialize desktop card change: card_id={}, error={}",
                 card_id,
                 error
-            );
+            ),
         }
     }
 
@@ -210,7 +277,6 @@ impl DesktopCards {
             .lock()
             .await
             .get(card_id)
-            .cloned()
             .ok_or_else(|| not_found(card_id))
     }
 
@@ -220,6 +286,20 @@ impl DesktopCards {
         } else {
             Err("Desktop cards are turned off in OpenBitFun settings.".to_string())
         }
+    }
+
+    /// Reads, changes and stores one card under the store lock.
+    async fn modify<R>(
+        &self,
+        card_id: &str,
+        change: impl FnOnce(&mut DesktopCardRecord) -> Result<R, String>,
+    ) -> Result<(DesktopCardRecord, R), String> {
+        let mut store = self.store.lock().await;
+        let mut card = store.get(card_id).ok_or_else(|| not_found(card_id))?;
+        let result = change(&mut card)?;
+        store.put(card.clone());
+        Self::save_locked(&mut store)?;
+        Ok((card, result))
     }
 
     pub async fn create(
@@ -256,7 +336,7 @@ impl DesktopCards {
                 last_data: None,
                 extra: Map::new(),
             };
-            store.insert(card.clone());
+            store.put(card.clone());
             Self::save_locked(&mut store)?;
             card
         };
@@ -265,8 +345,8 @@ impl DesktopCards {
             card.id,
             card.template.kind()
         );
-        let card = self.sync_card_runtime(card).await;
-        self.emit_changed(&card.id, Some(&card), false);
+        self.sync_card_runtime(&card);
+        self.emit_changed(&card.id, Some(&card), false, false);
         Ok(self.await_first_fetch(card).await)
     }
 
@@ -292,9 +372,8 @@ impl DesktopCards {
         // Spawned so that giving up on the wait never kills the approved
         // command. Any stored data for the current source is a valid first
         // result, because changing the source clears the snapshot.
-        let fetch = tauri::async_runtime::spawn(async move {
-            service.run_fetch(&card_id, &source, Some(i64::MIN)).await
-        });
+        let fetch =
+            tokio::spawn(async move { service.run_fetch(&card_id, &source, Some(i64::MIN)).await });
         match tokio::time::timeout(FIRST_FETCH_WAIT, fetch).await {
             Ok(Ok(Some(fetched))) => fetched,
             Ok(_) => self.get(&card.id).await.unwrap_or(card),
@@ -316,23 +395,18 @@ impl DesktopCards {
         if let Some(always_on_top) = patch.always_on_top {
             self.set_stacking(card_id, always_on_top, None).await?;
         }
-        let card = {
-            let mut store = self.store.lock().await;
-            let card = store.get_mut(card_id).ok_or_else(|| not_found(card_id))?;
-            patch.apply_to(card);
-            if let Some(size) = card.size {
-                card.size = Some(clamp_size(size));
-            }
-            card.updated_at_ms = now_ms();
-            let card = card.clone();
-            Self::save_locked(&mut store)?;
-            card
-        };
-        if let Some(size) = patch.size {
-            windows::apply_window_size(&self.app, card_id, clamp_size(size));
-        }
-        let card = self.sync_card_runtime(card).await;
-        self.emit_changed(card_id, Some(&card), false);
+        let (card, ()) = self
+            .modify(card_id, |card| {
+                patch.apply_to(card);
+                if let Some(size) = card.size {
+                    card.size = Some(clamp_size(size));
+                }
+                card.updated_at_ms = now_ms();
+                Ok(())
+            })
+            .await?;
+        self.sync_card_runtime(&card);
+        self.emit_changed(card_id, Some(&card), false, false);
         Ok(self.await_first_fetch(card).await)
     }
 
@@ -341,24 +415,14 @@ impl DesktopCards {
         card_id: &str,
         visible: bool,
     ) -> Result<DesktopCardRecord, String> {
-        let card = {
-            let mut store = self.store.lock().await;
-            let card = store.get_mut(card_id).ok_or_else(|| not_found(card_id))?;
-            if visible && self.is_enabled() && windows::desktop_pinned(card) {
-                let position = windows::resolve_position(
-                    &self.app,
-                    card,
-                    windows::open_card_labels(&self.app).len(),
-                );
-                windows::open_window(&self.app, card, position).await?;
-            }
-            card.visible = visible;
-            let card = card.clone();
-            Self::save_locked(&mut store)?;
-            card
-        };
-        let card = self.sync_card_runtime(card).await;
-        self.emit_changed(card_id, Some(&card), false);
+        let (card, ()) = self
+            .modify(card_id, |card| {
+                card.visible = visible;
+                Ok(())
+            })
+            .await?;
+        self.sync_card_runtime(&card);
+        self.emit_changed(card_id, Some(&card), false, false);
         Ok(card)
     }
 
@@ -369,9 +433,8 @@ impl DesktopCards {
             Self::save_locked(&mut store)?;
         }
         self.stop_card_runtime(card_id);
-        windows::close_window(&self.app, card_id);
         log::info!("Desktop card deleted: card_id={}", card_id);
-        self.emit_changed(card_id, None, true);
+        self.emit_changed(card_id, None, true, false);
         Ok(())
     }
 
@@ -399,25 +462,23 @@ impl DesktopCards {
         item_id: &str,
         done: bool,
     ) -> Result<DesktopCardRecord, String> {
-        let card = {
-            let mut store = self.store.lock().await;
-            let card = store.get_mut(card_id).ok_or_else(|| not_found(card_id))?;
-            let DesktopCardTemplate::Known(DesktopCardTemplateKind::Checklist { items }) =
-                &mut card.template
-            else {
-                return Err(format!("Desktop card {card_id} is not a checklist"));
-            };
-            let item = items
-                .iter_mut()
-                .find(|item| item.id == item_id)
-                .ok_or_else(|| format!("Checklist item not found: {item_id}"))?;
-            item.done = done;
-            card.updated_at_ms = now_ms();
-            let card = card.clone();
-            Self::save_locked(&mut store)?;
-            card
-        };
-        self.emit_changed(card_id, Some(&card), false);
+        let (card, ()) = self
+            .modify(card_id, |card| {
+                let DesktopCardTemplate::Known(DesktopCardTemplateKind::Checklist { items }) =
+                    &mut card.template
+                else {
+                    return Err(format!("Desktop card {card_id} is not a checklist"));
+                };
+                let item = items
+                    .iter_mut()
+                    .find(|item| item.id == item_id)
+                    .ok_or_else(|| format!("Checklist item not found: {item_id}"))?;
+                item.done = done;
+                card.updated_at_ms = now_ms();
+                Ok(())
+            })
+            .await?;
+        self.emit_changed(card_id, Some(&card), false, false);
         Ok(card)
     }
 
@@ -427,56 +488,63 @@ impl DesktopCards {
         always_on_top: bool,
         desktop_pinned: Option<bool>,
     ) -> Result<DesktopCardRecord, String> {
-        if desktop_pinned == Some(true) && !cfg!(windows) {
-            return Err("Pinning cards to the desktop is supported only on Windows.".to_string());
+        if desktop_pinned == Some(true) && !desktop_card_api::desktop_pinning_supported() {
+            return Err(
+                "Pinning cards to the desktop is not supported on this device.".to_string(),
+            );
         }
         if desktop_pinned == Some(true) && always_on_top {
             return Err(
                 "Desktop pinning and global always-on-top are mutually exclusive.".to_string(),
             );
         }
-        // Serialize presentation changes with persistence. Do not announce or
-        // persist success when Windows refuses to attach/detach the window.
-        let mut store = self.store.lock().await;
-        let previous = store
-            .get(card_id)
-            .ok_or_else(|| not_found(card_id))?
-            .clone();
-        let mut card = previous.clone();
-        apply_stacking_record(&mut card, always_on_top, desktop_pinned);
-        let always_on_top = card.always_on_top;
-        let apply = windows::apply_stacking(
-            &self.app,
-            card_id,
-            always_on_top,
-            windows::desktop_pinned(&card),
-        )
-        .await;
-        if let Err(error) = apply {
-            let rollback = windows::apply_stacking(
-                &self.app,
-                card_id,
-                previous.always_on_top,
-                windows::desktop_pinned(&previous),
-            )
-            .await;
-            return Err(format!("{error}; rollback: {rollback:?}"));
-        }
-        *store.get_mut(card_id).ok_or_else(|| not_found(card_id))? = card.clone();
-        if let Err(error) = Self::save_locked(&mut store) {
-            *store.get_mut(card_id).ok_or_else(|| not_found(card_id))? = previous.clone();
-            let rollback = windows::apply_stacking(
-                &self.app,
-                card_id,
-                previous.always_on_top,
-                windows::desktop_pinned(&previous),
-            )
-            .await;
-            return Err(format!("{error}; rollback: {rollback:?}"));
-        }
-        drop(store);
-        self.emit_changed(card_id, Some(&card), false);
+        let (card, ()) = self
+            .modify(card_id, |card| {
+                apply_stacking_record(card, always_on_top, desktop_pinned);
+                Ok(())
+            })
+            .await?;
+        self.emit_changed(card_id, Some(&card), false, false);
         Ok(card)
+    }
+
+    /// Stores the geometry the shell's card window settled at. Saved after a
+    /// short delay so a drag does not rewrite the file on every step; no event
+    /// is sent, since the window that moved is the source.
+    pub async fn set_bounds(
+        &self,
+        card_id: &str,
+        position: Option<DesktopCardPosition>,
+        size: Option<DesktopCardSize>,
+    ) -> Result<(), String> {
+        let changed = {
+            let mut store = self.store.lock().await;
+            let mut card = store.get(card_id).ok_or_else(|| not_found(card_id))?;
+            if !apply_geometry(&mut card, position, size) {
+                return Ok(());
+            }
+            store.put(card);
+            true
+        };
+        if changed {
+            self.schedule_geometry_save();
+        }
+        Ok(())
+    }
+
+    fn schedule_geometry_save(&self) {
+        let Some(service) = self.arc() else {
+            return;
+        };
+        if service.geometry_save_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(GEOMETRY_SAVE_DELAY).await;
+            service.geometry_save_pending.store(false, Ordering::SeqCst);
+            let mut store = service.store.lock().await;
+            let _ = Self::save_locked(&mut store);
+        });
     }
 
     pub async fn set_enabled(&self, enabled: bool) {
@@ -486,69 +554,29 @@ impl DesktopCards {
         }
         log::info!("Desktop cards availability applied: enabled={}", enabled);
         let cards = self.store.lock().await.snapshot();
-        for card in cards {
-            self.sync_card_runtime(card).await;
+        for card in &cards {
+            self.sync_card_runtime(card);
         }
-        if !enabled {
-            for label in windows::open_card_labels(&self.app) {
-                if let Some(card_id) = windows::card_id_from_label(&label) {
-                    windows::close_window(&self.app, card_id);
-                }
-            }
-        }
-        if let Err(error) = self.app.emit(
-            DESKTOP_CARD_STATE_EVENT,
-            DesktopCardStatePayload { enabled },
-        ) {
-            log::warn!("Failed to emit desktop card state: error={}", error);
+        match serde_json::to_value(DesktopCardStatePayload { enabled }) {
+            Ok(payload) => self.sink.emit(DESKTOP_CARD_STATE_EVENT, payload),
+            Err(error) => log::warn!("Failed to serialize desktop card state: error={}", error),
         }
     }
 
-    /// Reconciles the window and timers of one card with the enable gate and
-    /// its visibility. Returns the record including any placement it assigned.
-    async fn sync_card_runtime(&self, mut card: DesktopCardRecord) -> DesktopCardRecord {
+    /// Reconciles the timers of one card with the enable gate and its
+    /// visibility. Windows are the shell's: it follows the change events.
+    fn sync_card_runtime(&self, card: &DesktopCardRecord) {
         let enabled = self.is_enabled();
         let active = enabled && card.visible;
-
-        if active {
-            let cascade_index = windows::open_card_labels(&self.app).len();
-            let position = windows::resolve_position(&self.app, &card, cascade_index);
-            match windows::open_window(&self.app, &card, position).await {
-                Ok(()) => {
-                    if position.is_some() && position != card.position {
-                        card.position = position;
-                        let mut store = self.store.lock().await;
-                        if let Some(stored) = store.get_mut(&card.id) {
-                            stored.position = position;
-                            let _ = Self::save_locked(&mut store);
-                        }
-                    }
-                }
-                Err(error) => {
-                    log::warn!(
-                        "Failed to open desktop card window: card_id={}, error={}",
-                        card.id,
-                        error
-                    );
-                    if windows::desktop_pinned(&card) {
-                        // Typically startup before Explorer's desktop exists.
-                        self.schedule_pin_recovery(&card.id, "open_failed");
-                    }
-                }
-            }
-        } else {
-            windows::close_window(&self.app, &card.id);
-        }
-
         let source = card
             .data_source
             .as_ref()
             .and_then(DesktopCardDataSource::known)
             .filter(|_| active)
             .cloned();
-        let countdown = pending_countdown(&card).filter(|_| enabled);
+        let countdown = pending_countdown(card).filter(|_| enabled);
         let Some(service) = self.arc() else {
-            return card;
+            return;
         };
         let mut timers = match self.timers.lock() {
             Ok(timers) => timers,
@@ -560,14 +588,14 @@ impl DesktopCards {
             Some(source) => {
                 let fingerprint = source_fingerprint(&source);
                 let current = entry.refresh.as_ref().is_some_and(|(existing, handle)| {
-                    *existing == fingerprint && !handle.inner().is_finished()
+                    *existing == fingerprint && !handle.is_finished()
                 });
                 if !current {
                     if let Some((_, handle)) = entry.refresh.take() {
                         handle.abort();
                     }
-                    let initial_delay = initial_refresh_delay(&card, &source);
-                    let handle = tauri::async_runtime::spawn(refresh_loop(
+                    let initial_delay = initial_refresh_delay(card, &source);
+                    let handle = tokio::spawn(refresh_loop(
                         Arc::downgrade(&service),
                         card.id.clone(),
                         source,
@@ -587,13 +615,13 @@ impl DesktopCards {
         match countdown {
             Some(target_at_ms) => {
                 let current = entry.countdown.as_ref().is_some_and(|(existing, handle)| {
-                    *existing == target_at_ms && !handle.inner().is_finished()
+                    *existing == target_at_ms && !handle.is_finished()
                 });
                 if !current {
                     if let Some((_, handle)) = entry.countdown.take() {
                         handle.abort();
                     }
-                    let handle = tauri::async_runtime::spawn(countdown_task(
+                    let handle = tokio::spawn(countdown_task(
                         Arc::downgrade(&service),
                         card.id.clone(),
                         target_at_ms,
@@ -607,145 +635,6 @@ impl DesktopCards {
                 }
             }
         }
-        card
-    }
-
-    /// Recreates or reattaches a visible pinned card whose window could not be
-    /// placed on the desktop or was destroyed with Explorer's desktop window.
-    /// Retries with bounded backoff, then unpins the card and records an
-    /// explicit failure instead of leaving a "shown" card with no window.
-    fn schedule_pin_recovery(&self, card_id: &str, reason: &'static str) {
-        {
-            let mut recovering = match self.pin_recovery.lock() {
-                Ok(recovering) => recovering,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            if !recovering.insert(card_id.to_string()) {
-                return;
-            }
-        }
-        let Some(service) = self.arc() else {
-            return;
-        };
-        let card_id = card_id.to_string();
-        tauri::async_runtime::spawn(async move {
-            service.recover_pin(&card_id, reason).await;
-            let mut recovering = match service.pin_recovery.lock() {
-                Ok(recovering) => recovering,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            recovering.remove(&card_id);
-        });
-    }
-
-    /// Reattaches every visible pinned card, e.g. after Explorer restarted.
-    /// Cards that are still attached to the current desktop are left as is.
-    #[cfg(windows)]
-    fn reconcile_pinned_cards(&self, reason: &'static str) {
-        let Some(service) = self.arc() else {
-            return;
-        };
-        tauri::async_runtime::spawn(async move {
-            if !service.is_enabled() {
-                return;
-            }
-            let cards = service.store.lock().await.snapshot();
-            for card in cards {
-                if card.visible && windows::desktop_pinned(&card) {
-                    service.schedule_pin_recovery(&card.id, reason);
-                }
-            }
-        });
-    }
-
-    async fn recover_pin(&self, card_id: &str, reason: &'static str) {
-        let mut last_error = String::from("Windows desktop is unavailable.");
-        for delay in PIN_RETRY_DELAYS {
-            tokio::time::sleep(delay).await;
-            if crate::desktop_exit_in_progress() {
-                return;
-            }
-            let store = self.store.lock().await;
-            // Re-read each attempt: the user may hide, unpin, or delete the
-            // card, or turn cards off, while recovery waits.
-            let Some(card) = store.get(card_id).cloned() else {
-                return;
-            };
-            if !self.is_enabled() || !card.visible || !windows::desktop_pinned(&card) {
-                return;
-            }
-            if let Err(error) = windows::desktop_available() {
-                last_error = error;
-                continue;
-            }
-            let position = windows::resolve_position(
-                &self.app,
-                &card,
-                windows::open_card_labels(&self.app).len(),
-            );
-            match windows::open_window(&self.app, &card, position).await {
-                Ok(()) => {
-                    drop(store);
-                    log::info!(
-                        "Desktop card pinned window restored: card_id={}, reason={}",
-                        card_id,
-                        reason
-                    );
-                    return;
-                }
-                Err(error) => last_error = error,
-            }
-        }
-        log::warn!(
-            "Desktop card pin recovery exhausted retries: card_id={}, reason={}",
-            card_id,
-            reason
-        );
-        self.fall_back_from_pin(card_id, &last_error).await;
-    }
-
-    /// Unpins a card the desktop could not take back and shows it as a normal
-    /// window, recording the failure so every surface can report it.
-    async fn fall_back_from_pin(&self, card_id: &str, error: &str) {
-        log::warn!(
-            "Desktop card pin recovery failed, unpinning: card_id={}, error={}",
-            card_id,
-            error
-        );
-        let card = {
-            let mut store = self.store.lock().await;
-            let Some(card) = store.get_mut(card_id) else {
-                return;
-            };
-            if !card.visible || !windows::desktop_pinned(card) {
-                return;
-            }
-            apply_stacking_record(card, false, Some(false));
-            card.extra.insert(PIN_FAILURE_KEY.to_string(), json!(error));
-            let mut snapshot = card.clone();
-            if self.is_enabled() {
-                let position = windows::resolve_position(
-                    &self.app,
-                    &snapshot,
-                    windows::open_card_labels(&self.app).len(),
-                );
-                if let Err(open_error) = windows::open_window(&self.app, &snapshot, position).await
-                {
-                    log::warn!(
-                        "Failed to reopen unpinned desktop card, hiding it: card_id={}, error={}",
-                        card_id,
-                        open_error
-                    );
-                    snapshot.visible = false;
-                }
-            }
-            if let Some(stored) = store.get_mut(card_id) {
-                *stored = snapshot.clone();
-            }
-            let _ = Self::save_locked(&mut store);
-            snapshot
-        };
-        self.emit_changed(card_id, Some(&card), false);
     }
 
     fn stop_card_runtime(&self, card_id: &str) {
@@ -779,21 +668,21 @@ impl DesktopCards {
             };
             let started_since_request =
                 not_before_ms.is_some_and(|not_before| turn.started_since(not_before));
-            if can_reuse_fetch(card, source, started_since_request) {
-                return Some(card.clone());
+            if can_reuse_fetch(&card, source, started_since_request) {
+                return Some(card);
             }
         }
         let started_at_ms = now_ms();
         let result = refresh::fetch(source).await;
         let card = {
             let mut store = self.store.lock().await;
-            let Some(card) = store.get_mut(card_id) else {
+            let Some(mut card) = store.get(card_id) else {
                 drop(store);
                 self.fetch_gate.forget(card_id);
                 return None;
             };
-            if !fetches_source(card, source) {
-                return Some(card.clone());
+            if !fetches_source(&card, source) {
+                return Some(card);
             }
             let previous = card
                 .last_data
@@ -821,39 +710,39 @@ impl DesktopCards {
                     }
                 }
             });
-            let card = card.clone();
+            store.put(card.clone());
             let _ = Self::save_locked(&mut store);
             card
         };
         turn.record_stored_fetch(started_at_ms);
         drop(turn);
-        self.emit_changed(card_id, Some(&card), false);
+        self.emit_changed(card_id, Some(&card), false, false);
         Some(card)
     }
 
     async fn fire_countdown(&self, card_id: &str, target_at_ms: i64) {
-        let card = {
-            let mut store = self.store.lock().await;
-            let Some(card) = store.get_mut(card_id) else {
-                return;
-            };
-            let DesktopCardTemplate::Known(DesktopCardTemplateKind::Countdown {
-                target_at_ms: current_target,
-                notified_at_ms,
-                notify: true,
-                ..
-            }) = &mut card.template
-            else {
-                return;
-            };
-            if *current_target != target_at_ms || notified_at_ms.is_some() {
-                return;
-            }
-            *notified_at_ms = Some(now_ms());
-            card.visible = true;
-            let card = card.clone();
-            let _ = Self::save_locked(&mut store);
-            card
+        let fired = self
+            .modify(card_id, |card| {
+                let DesktopCardTemplate::Known(DesktopCardTemplateKind::Countdown {
+                    target_at_ms: current_target,
+                    notified_at_ms,
+                    notify: true,
+                    ..
+                }) = &mut card.template
+                else {
+                    return Ok(false);
+                };
+                if *current_target != target_at_ms || notified_at_ms.is_some() {
+                    return Ok(false);
+                }
+                *notified_at_ms = Some(now_ms());
+                card.visible = true;
+                Ok(true)
+            })
+            .await;
+        let card = match fired {
+            Ok((card, true)) => card,
+            _ => return,
         };
         log::info!("Desktop card countdown finished: card_id={}", card_id);
         let message = match card.template.known() {
@@ -861,76 +750,9 @@ impl DesktopCards {
             _ => None,
         };
         let body = due_notification_body(message.as_deref()).await;
-        if let Err(error) = crate::api::system_api::send_system_notification(
-            self.app.clone(),
-            crate::api::system_api::SendNotificationRequest {
-                title: card.title.clone(),
-                body: Some(body),
-            },
-        )
-        .await
-        {
-            log::warn!(
-                "Failed to send desktop card notification: card_id={}, error={}",
-                card_id,
-                error
-            );
-        }
-        let card = self.sync_card_runtime(card).await;
-        if self.is_enabled() && !windows::desktop_pinned(&card) {
-            windows::bring_to_front(&self.app, card_id);
-        }
-        self.emit_changed(card_id, Some(&card), false);
-    }
-
-    fn record_geometry(
-        &self,
-        card_id: String,
-        position: Option<DesktopCardPosition>,
-        size: Option<DesktopCardSize>,
-    ) {
-        let Some(service) = self.arc() else {
-            return;
-        };
-        tauri::async_runtime::spawn(async move {
-            {
-                let mut store = service.store.lock().await;
-                let Some(card) = store.get_mut(&card_id) else {
-                    return;
-                };
-                let mut changed = false;
-                if let Some(position) = position {
-                    let differs = card.position.is_none_or(|current| {
-                        (current.x - position.x).abs() >= 0.5
-                            || (current.y - position.y).abs() >= 0.5
-                    });
-                    if differs {
-                        card.position = Some(position);
-                        changed = true;
-                    }
-                }
-                if let Some(size) = size {
-                    let size = clamp_size(size);
-                    let current = windows::card_size(card);
-                    if (current.width - size.width).abs() >= 0.5
-                        || (current.height - size.height).abs() >= 0.5
-                    {
-                        card.size = Some(size);
-                        changed = true;
-                    }
-                }
-                if !changed {
-                    return;
-                }
-            }
-            if service.geometry_save_pending.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            tokio::time::sleep(GEOMETRY_SAVE_DELAY).await;
-            service.geometry_save_pending.store(false, Ordering::SeqCst);
-            let mut store = service.store.lock().await;
-            let _ = Self::save_locked(&mut store);
-        });
+        self.sink.notify(card.title.clone(), body);
+        self.sync_card_runtime(&card);
+        self.emit_changed(card_id, Some(&card), false, true);
     }
 
     async fn handle_tool_request(&self, request: DesktopCardHostRequest) -> Result<Value, String> {
@@ -969,6 +791,34 @@ impl DesktopCards {
     }
 }
 
+/// Applies settled window geometry; returns whether anything changed.
+fn apply_geometry(
+    card: &mut DesktopCardRecord,
+    position: Option<DesktopCardPosition>,
+    size: Option<DesktopCardSize>,
+) -> bool {
+    let mut changed = false;
+    if let Some(position) = position.filter(|point| point.x.is_finite() && point.y.is_finite()) {
+        let differs = card.position.is_none_or(|current| {
+            (current.x - position.x).abs() >= 0.5 || (current.y - position.y).abs() >= 0.5
+        });
+        if differs {
+            card.position = Some(position);
+            changed = true;
+        }
+    }
+    if let Some(size) = size.filter(|size| size.width > 0.0 && size.height > 0.0) {
+        let size = clamp_size(size);
+        let current = card_size(card);
+        if (current.width - size.width).abs() >= 0.5 || (current.height - size.height).abs() >= 0.5
+        {
+            card.size = Some(size);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Applies a stacking request to the record. Pinning remembers the card's
 /// always-on-top mode, and an explicit unpin (`desktop_pinned == Some(false)`,
 /// which clients send with `always_on_top: false`) restores it. Any explicit
@@ -978,7 +828,7 @@ fn apply_stacking_record(
     always_on_top: bool,
     desktop_pinned: Option<bool>,
 ) {
-    let was_pinned = windows::desktop_pinned(card);
+    let was_pinned = self::desktop_pinned(card);
     let previous_on_top = card.always_on_top;
     let pinned = desktop_pinned.unwrap_or(false);
     let restore_on_top = card
@@ -1092,7 +942,7 @@ async fn configured_enabled() -> bool {
 }
 
 fn spawn_config_listener(service: Arc<DesktopCards>) {
-    tauri::async_runtime::spawn(async move {
+    tokio::spawn(async move {
         let receiver = subscribe_config_updates();
         service.set_enabled(configured_enabled().await).await;
         let Some(mut receiver) = receiver else {
@@ -1124,129 +974,64 @@ fn spawn_config_listener(service: Arc<DesktopCards>) {
     });
 }
 
-/// Loads the card store, registers the DesktopCard tool host, and restores
-/// visible cards once the enable gate has been read.
-pub fn install(app: &AppHandle) -> Result<(), String> {
-    let path = try_get_path_manager_arc()
-        .map_err(|error| format!("Path manager unavailable for desktop cards: {error}"))?
-        .user_data_dir()
-        .join("desktop-cards")
-        .join("cards.json");
-    let service = DesktopCards::new(app.clone(), CardStore::load(path));
-    app.manage(Arc::clone(&service));
-
-    let handler_service = Arc::clone(&service);
+/// Registers `service` as the DesktopCard tool's host, which makes the tool
+/// visible to agents (it hides itself while no host is registered).
+fn register_tool_host(service: &Arc<DesktopCards>) {
+    let handler_service = Arc::clone(service);
     set_desktop_card_handler(Arc::new(move |request| {
         let service = Arc::clone(&handler_service);
         Box::pin(async move { service.handle_tool_request(request).await })
     }));
-
-    #[cfg(windows)]
-    {
-        let restart_service = Arc::downgrade(&service);
-        if let Err(error) = windows::watch_shell_restarts(
-            app,
-            Box::new(move || {
-                if let Some(service) = restart_service.upgrade() {
-                    log::info!("Windows Explorer restarted, reattaching pinned desktop cards");
-                    service.reconcile_pinned_cards("shell_restarted");
-                }
-            }),
-        ) {
-            // Destroyed-window recovery still covers pinned cards.
-            log::warn!(
-                "Failed to watch for Windows Explorer restarts: error={}",
-                error
-            );
-        }
-    }
-
-    spawn_config_listener(service);
-    Ok(())
 }
 
-/// Tracks card geometry and turns a native close into "hide" so the card is kept.
-pub fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
-    let Some(card_id) = windows::card_id_from_label(window.label()) else {
-        return;
-    };
-    let Some(service) = window.app_handle().try_state::<Arc<DesktopCards>>() else {
-        return;
-    };
-    let service = Arc::clone(service.inner());
-    match event {
-        tauri::WindowEvent::Moved(position) => {
-            // WM_MOVE reports parent-client coordinates for attached windows.
-            // Persist screen coordinates so detach and multi-monitor restore do
-            // not jump by Explorer's desktop origin or non-client offset.
-            #[cfg(windows)]
-            let position = match window
-                .hwnd()
-                .ok()
-                .and_then(|hwnd| desktop_layer::screen_position(hwnd).ok())
-            {
-                Some(point) => tauri::PhysicalPosition::new(point.x, point.y),
-                None => *position,
-            };
-            let scale = window.scale_factor().unwrap_or(1.0);
-            let position = position.to_logical::<f64>(scale);
-            service.record_geometry(
-                card_id.to_string(),
-                Some(DesktopCardPosition {
-                    x: position.x,
-                    y: position.y,
-                }),
-                None,
-            );
-        }
-        tauri::WindowEvent::Resized(size) => {
-            if size.width == 0 || size.height == 0 {
-                return;
-            }
-            if window.is_minimized().unwrap_or(false) {
-                return;
-            }
-            let scale = window.scale_factor().unwrap_or(1.0);
-            let size = size.to_logical::<f64>(scale);
-            service.record_geometry(
-                card_id.to_string(),
-                None,
-                Some(DesktopCardSize {
-                    width: size.width,
-                    height: size.height,
-                }),
-            );
-        }
-        // A pinned card is a child of Explorer's desktop window, so it is
-        // destroyed when Explorer exits. Hide/delete/disable update the record
-        // before closing, so recovery only proceeds for a card that is still
-        // meant to be shown and pinned.
-        #[cfg(windows)]
-        tauri::WindowEvent::Destroyed => {
-            if !crate::desktop_exit_in_progress() {
-                service.schedule_pin_recovery(card_id, "window_destroyed");
-            }
-        }
-        tauri::WindowEvent::CloseRequested { api, .. } => {
-            api.prevent_close();
-            let card_id = card_id.to_string();
-            tauri::async_runtime::spawn(async move {
-                if let Err(error) = service.set_visible(&card_id, false).await {
-                    log::warn!(
-                        "Failed to hide desktop card after close request: card_id={}, error={}",
-                        card_id,
-                        error
-                    );
-                }
-            });
-        }
-        _ => {}
-    }
+fn open_service(sink: Box<dyn CardSink>, dir: &Path) -> Arc<DesktopCards> {
+    DesktopCards::new(sink, CardStore::load_dir(dir))
+}
+
+/// Loads the card store, registers the DesktopCard tool host, and starts the
+/// timers of visible cards once the enable gate has been read.
+pub fn install(handle: &HostHandle) -> Result<(), String> {
+    let dir = try_get_path_manager_arc()
+        .map_err(|error| format!("Path manager unavailable for desktop cards: {error}"))?
+        .user_data_dir()
+        .join("desktop-cards");
+    let service = open_service(Box::new(HostSink(handle.clone())), &dir);
+    handle.native().manage(Arc::clone(&service));
+    register_tool_host(&service);
+    spawn_config_listener(service);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openbitfun_core::agentic::tools::desktop_card_host::{
+        desktop_card_host_available, invoke_desktop_card_host,
+    };
+
+    #[derive(Default)]
+    struct RecordingSink {
+        events: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl CardSink for Arc<RecordingSink> {
+        fn emit(&self, event: &str, payload: Value) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((event.to_string(), payload));
+        }
+
+        fn notify(&self, _title: String, _body: String) {}
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "openbitfun-desktop-cards-svc-{}-{}",
+            name,
+            uuid::Uuid::new_v4().simple()
+        ))
+    }
 
     fn command_card(command: &str, last_data: Value) -> DesktopCardRecord {
         serde_json::from_value(json!({
@@ -1274,18 +1059,35 @@ mod tests {
         .unwrap()
     }
 
+    fn checklist_store(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("cards.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "cards": [{
+                    "id": "card-list", "title": "Release",
+                    "template": { "kind": "checklist", "items": [
+                        { "id": "i1", "text": "Tag" }, { "id": "i2", "text": "Notes" }
+                    ]}
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn unpinning_restores_the_always_on_top_mode_from_before_pinning() {
         for before in [true, false] {
             let mut card = stacking_card(before);
             apply_stacking_record(&mut card, false, Some(true));
-            assert!(windows::desktop_pinned(&card));
+            assert!(desktop_pinned(&card));
             assert_eq!(card.extra[PIN_RESTORE_ON_TOP_KEY], json!(before));
-            // Re-pinning an already pinned card keeps the original mode.
             apply_stacking_record(&mut card, false, Some(true));
             assert_eq!(card.extra[PIN_RESTORE_ON_TOP_KEY], json!(before));
             apply_stacking_record(&mut card, false, Some(false));
-            assert!(!windows::desktop_pinned(&card));
+            assert!(!desktop_pinned(&card));
             assert_eq!(card.always_on_top, before);
             assert!(!card.extra.contains_key(PIN_RESTORE_ON_TOP_KEY));
         }
@@ -1293,20 +1095,16 @@ mod tests {
 
     #[test]
     fn legacy_stacking_requests_and_old_pinned_records_stay_compatible() {
-        // A pinned record written before the restore key existed unpins to
-        // the previous behavior (always-on-top off).
         let mut card = stacking_card(false);
         card.extra
             .insert(DESKTOP_PINNED_KEY.to_string(), json!(true));
         apply_stacking_record(&mut card, false, Some(false));
         assert!(!card.always_on_top);
-        // A legacy always-on-top request (no desktopPinned) is applied as is
-        // and clears pinning.
         let mut card = stacking_card(false);
         apply_stacking_record(&mut card, false, Some(true));
         apply_stacking_record(&mut card, true, None);
         assert!(card.always_on_top);
-        assert!(!windows::desktop_pinned(&card));
+        assert!(!desktop_pinned(&card));
         assert!(!card.extra.contains_key(PIN_RESTORE_ON_TOP_KEY));
     }
 
@@ -1315,22 +1113,10 @@ mod tests {
         let mut card = stacking_card(false);
         card.extra.insert(
             PIN_FAILURE_KEY.to_string(),
-            json!("Windows desktop is unavailable."),
-        );
-        let restored: DesktopCardRecord =
-            serde_json::from_value(serde_json::to_value(&card).unwrap()).unwrap();
-        assert_eq!(
-            restored.extra[PIN_FAILURE_KEY],
-            json!("Windows desktop is unavailable.")
+            json!("The desktop layer is unavailable."),
         );
         apply_stacking_record(&mut card, false, Some(true));
         assert!(!card.extra.contains_key(PIN_FAILURE_KEY));
-    }
-
-    #[test]
-    fn pin_recovery_backoff_is_bounded() {
-        let total: Duration = PIN_RETRY_DELAYS.iter().sum();
-        assert!(total >= Duration::from_secs(25) && total <= Duration::from_secs(40));
     }
 
     #[test]
@@ -1356,5 +1142,128 @@ mod tests {
         assert_eq!(initial_refresh_delay(&failed, &source), Duration::ZERO);
         let fresh = command_card("gh api", json!({"fetchedAtMs": now_ms(), "value": 1}));
         assert!(initial_refresh_delay(&fresh, &source) > Duration::from_secs(290));
+    }
+
+    #[test]
+    fn geometry_ignores_jitter_and_clamps_sizes() {
+        let mut card = stacking_card(true);
+        assert!(apply_geometry(
+            &mut card,
+            Some(DesktopCardPosition { x: 10.0, y: 20.0 }),
+            None
+        ));
+        assert!(!apply_geometry(
+            &mut card,
+            Some(DesktopCardPosition { x: 10.2, y: 20.3 }),
+            None
+        ));
+        assert!(apply_geometry(
+            &mut card,
+            None,
+            Some(DesktopCardSize {
+                width: 5_000.0,
+                height: 10.0
+            })
+        ));
+        assert_eq!(card.size, Some(clamp_size(card.size.unwrap())));
+        assert!(!apply_geometry(
+            &mut card,
+            Some(DesktopCardPosition {
+                x: f64::NAN,
+                y: 0.0
+            }),
+            None
+        ));
+    }
+
+    #[tokio::test]
+    async fn checklist_toggles_persist_and_announce_the_card() {
+        let dir = temp_dir("checklist");
+        checklist_store(&dir);
+        let sink = Arc::new(RecordingSink::default());
+        let service = open_service(Box::new(Arc::clone(&sink)), &dir);
+        let card = service
+            .set_checklist_item("card-list", "i2", true)
+            .await
+            .unwrap();
+        let DesktopCardTemplate::Known(DesktopCardTemplateKind::Checklist { items }) =
+            &card.template
+        else {
+            panic!("checklist expected");
+        };
+        assert!(items[1].done && !items[0].done);
+        assert!(service
+            .set_checklist_item("card-list", "missing", true)
+            .await
+            .unwrap_err()
+            .contains("not found"));
+        let events = sink.events.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, DESKTOP_CARD_CHANGED_EVENT);
+        assert_eq!(events[0].1["cardId"], json!("card-list"));
+        // The definition (shared) holds the tick; reloading keeps it.
+        let reloaded = open_service(Box::new(Arc::new(RecordingSink::default())), &dir);
+        let card = reloaded.get("card-list").await.unwrap();
+        assert!(matches!(
+            card.template.known(),
+            Some(DesktopCardTemplateKind::Checklist { items }) if items[1].done
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn bounds_are_local_state_and_saved_without_an_event() {
+        let dir = temp_dir("bounds");
+        checklist_store(&dir);
+        let sink = Arc::new(RecordingSink::default());
+        let service = open_service(Box::new(Arc::clone(&sink)), &dir);
+        service
+            .set_bounds(
+                "card-list",
+                Some(DesktopCardPosition { x: 900.0, y: 40.0 }),
+                Some(DesktopCardSize {
+                    width: 300.0,
+                    height: 260.0,
+                }),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(GEOMETRY_SAVE_DELAY + Duration::from_millis(200)).await;
+        assert!(sink.events.lock().unwrap().is_empty());
+        let local: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("local-state.json")).unwrap()).unwrap();
+        assert_eq!(
+            local["cards"]["card-list"]["position"],
+            json!({ "x": 900.0, "y": 40.0 })
+        );
+        let definitions: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("cards.json")).unwrap()).unwrap();
+        assert!(definitions["cards"][0].get("position").is_none());
+        assert!(service
+            .set_bounds("nope", None, None)
+            .await
+            .unwrap_err()
+            .contains("not found"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_tool_becomes_available_once_the_host_is_registered() {
+        let dir = temp_dir("tool");
+        checklist_store(&dir);
+        let service = open_service(Box::new(Arc::new(RecordingSink::default())), &dir);
+        service.set_enabled(true).await;
+        register_tool_host(&service);
+        assert!(desktop_card_host_available());
+        let listed = invoke_desktop_card_host(DesktopCardHostRequest::List)
+            .await
+            .unwrap();
+        assert_eq!(listed["enabled"], json!(true));
+        assert!(listed["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|card| card["id"] == json!("card-list")));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

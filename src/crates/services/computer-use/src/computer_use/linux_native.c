@@ -307,14 +307,20 @@ ObfOcr *obf_tess_read(const unsigned char *image, size_t length, int words, char
   BOXA *boxes = NULL;
   ObfOcr *result = NULL;
   // Preserve TESSDATA_PREFIX and the existing system-path fallback.
+  // Prefer CJK+English (`chi_sim+eng`) when installed so Chinese/mixed UIs work
+  // out of the box, falling back seamlessly to `eng`.
   const char *paths[] = {NULL, "/usr/share/tesseract-ocr/5/tessdata/",
                          "/usr/share/tesseract-ocr/tessdata/", "/usr/share/tessdata/"};
+  const char *langs[] = {"chi_sim+eng", "eng"};
   int initialized = 0;
-  for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i)
-    if (tess.TessBaseAPIInit3(api, paths[i], "eng") == 0) {
-      initialized = 1;
-      break;
+  for (size_t l = 0; l < sizeof(langs) / sizeof(langs[0]) && !initialized; ++l) {
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+      if (tess.TessBaseAPIInit3(api, paths[i], langs[l]) == 0) {
+        initialized = 1;
+        break;
+      }
     }
+  }
   if (!initialized) {
     snprintf(
         error, size,

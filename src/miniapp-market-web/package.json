@@ -1,27 +1,21 @@
 {
   "name": "openbitfun-miniapp-market-web",
-  "version": "1.0.11",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "type-check": "tsc --noEmit",
-    "test": "vitest run",
-    "build": "vite build",
+    "dev": "node scripts/build.mjs && vite",
+    "type-check": "tsc --noEmit && node scripts/build.mjs --check",
+    "test": "vitest run src && node scripts/build.mjs --test",
+    "build": "node scripts/build.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
-    "@openbitfun/theme-openbitfun": "workspace:^",
-    "@phosphor-icons/react": "^2.1.10",
-    "lucide-react": "^0.560.0",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "@openbitfun/ui": "workspace:^"
+    "@openbitfun/design-tokens": "workspace:^",
+    "@openbitfun/nsh-ui": "workspace:^",
+    "@openbitfun/theme-openbitfun": "workspace:^"
   },
   "devDependencies": {
-    "@types/react": "^18.3.0",
-    "@types/react-dom": "^18.3.0",
-    "@vitejs/plugin-react": "^4.6.0",
     "typescript": "~5.8.3",
     "vite": "^7.0.4",
     "vitest": "^4.1.0"

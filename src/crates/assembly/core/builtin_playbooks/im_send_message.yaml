@@ -30,104 +30,62 @@ parameters:
     description: "Message body. Any text — CJK, emoji, multi-line all supported."
     required: true
   - name: search_chord
-    description: "Keyboard shortcut to focus the in-app search box. Default ['command','f'] (macOS)."
+    description: "Keyboard shortcut to focus the in-app search box. Default '[\"command\",\"f\"]' (macOS)."
     required: false
-    default: ["command", "f"]
+    default: '["command", "f"]'
   - name: send_keys
     description: |
-      Chord that submits the message in this app. Default ['return'] works for
-      WeChat/iMessage/Telegram. Use ['command','return'] for Slack/Lark where
+      Chord that submits the message in this app. Default '["return"]' works for
+      WeChat/iMessage/Telegram. Use '["command","return"]' for Slack/Lark where
       Return inserts a newline.
     required: false
-    default: ["return"]
+    default: '["return"]'
 
 steps:
-  - domain: system
+  - domain: computer_use
+    action: start_control
+    params:
+      mode: background
+    description: "Start a ComputerUse session (switch to foreground only if background delivery is ineffective)"
+
+  - domain: computer_use
     action: open_app
     params:
       app_name: "{{app_name}}"
-    description: "Activate the IM app (foreground if already running)"
+    description: "Ensure the IM app is running"
 
-  - domain: desktop
-    action: wait
+  - domain: computer_use
+    action: get_app_state
     params:
-      ms: 600
-    description: "Brief wait for the window to come to front"
+      app: "{{app_name}}"
+    description: "Observe the IM app window and AX tree"
 
-  # State reset: if the app is already in a chat, an in-chat find overlay,
-  # a popup, or any modal — Escape closes it so the next `cmd+f` is guaranteed
-  # to hit the global contact search rather than "find in conversation".
-  - domain: desktop
-    action: key_chord
+  - domain: computer_use
+    action: app_batch
     params:
-      keys: ["escape"]
-    description: "Close any in-chat find / popup / modal so search is fresh"
-
-  - domain: desktop
-    action: wait
-    params:
-      ms: 150
-    description: "Let the modal-close animation settle"
-
-  - domain: desktop
-    action: key_chord
-    params:
-      keys: "{{search_chord}}"
-    description: "Open in-app contact search (cmd+f on macOS by default)"
-
-  - domain: desktop
-    action: wait
-    params:
-      ms: 200
-    description: "Wait for the search panel to render before pasting"
-
-  - domain: desktop
-    action: paste
-    params:
-      text: "{{contact}}"
-      submit: true
+      app: "{{app_name}}"
+      steps:
+        - action: app_key_chord
+          keys: ["escape"]
+        - action: app_key_chord
+          keys: "{{search_chord}}"
+        - action: app_type_text
+          text: "{{contact}}"
+        - action: app_key_chord
+          keys: ["return"]
     description: |
-      Paste the contact name into the search box and press Return — opens
-      the chat with the top match. clipboard avoids IME corruption of CJK
-      contact names like '尉怡青'.
+      Dismiss any popup/find overlay, open contact search, enter '{{contact}}', and open the matching conversation.
+      VERIFY the returned after-action observation shows '{{contact}}' as the active chat header BEFORE sending the message!
 
-  - domain: desktop
-    action: wait
+  - domain: computer_use
+    action: app_batch
     params:
-      ms: 600
-    description: "Wait for the chat to render and the input field to focus"
-
-  # MID-FLOW VERIFY: capture the focused window so the model can confirm
-  # the conversation header / contact name matches `{{contact}}` BEFORE
-  # pasting the message body. If the wrong chat is open, abort here — do
-  # NOT proceed to the next paste. This single screenshot is the
-  # difference between "send to right person" and "send to last person
-  # plus contact name as garbage prefix".
-  - domain: desktop
-    action: screenshot
-    params:
-      screenshot_window: true
+      app: "{{app_name}}"
+      steps:
+        - action: app_type_text
+          text: "{{message}}"
+        - action: app_key_chord
+          keys: "{{send_keys}}"
     description: |
-      VERIFY the chat header shows '{{contact}}'. If it does NOT — STOP.
-      The next paste would send the message to the wrong contact. Re-run
-      the playbook with a more specific contact string, or fall back to
-      manual click_element / move_to_text on the contact in the search
-      result list before pasting the message.
-
-  - domain: desktop
-    action: paste
-    params:
-      text: "{{message}}"
-      submit: true
-      submit_keys: "{{send_keys}}"
-    description: |
-      Paste the message body and submit. Single tool call sends ANY text
-      (CJK, emoji, multi-line). For Slack/Lark pass send_keys=['command','return'].
-
-  - domain: desktop
-    action: screenshot
-    params:
-      screenshot_window: true
-    description: |
-      Final verification — capture the FULL chat window so the model can
-      confirm the new message bubble appeared in the right conversation.
+      Only AFTER verifying the chat header matches '{{contact}}', enter '{{message}}' and submit with '{{send_keys}}'.
+      Verify the message appears in the returned final observation.

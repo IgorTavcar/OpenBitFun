@@ -20,7 +20,6 @@ const PRODUCT_TOOL_REGISTRATION_ORDER: &[&str] = &[
     "LS",
     "Read",
     "view_image",
-    "analyze_image",
     "generate_image",
     "Glob",
     "Grep",
@@ -31,18 +30,17 @@ const PRODUCT_TOOL_REGISTRATION_ORDER: &[&str] = &[
     "ExecCommand",
     "WriteStdin",
     "ExecControl",
-    "GetTime",
     "ListModels",
-    "Task",
     "AgentSpawn",
+    "AgentFork",
     "AgentSendInput",
     "AgentControl",
     "AgentList",
     "AgentWait",
     "LaunchReviewAgent",
+    "FindSkill",
     "Skill",
     "AskUserQuestion",
-    "TodoWrite",
     "get_goal",
     "create_goal",
     "update_goal",
@@ -58,26 +56,24 @@ const PRODUCT_TOOL_REGISTRATION_ORDER: &[&str] = &[
     "Cron",
     "PortForward",
     "DesktopCard",
+    "NativeUI",
     "WebSearch",
     "WebFetch",
     "ListMCPResources",
     "ReadMCPResource",
     "ListMCPPrompts",
     "GetMCPPrompt",
-    "GenerativeUI",
     "Worktree",
     "ReviewPlatform",
     "InitMiniApp",
     "FinalizeMiniApp",
     "PublishMiniApp",
     "MiniAppBrowser",
+    "ProposeWhiteboardChanges",
     "FrontendWorkbench",
     "PageManage",
-    "PageDeploy",
-    "PagePublish",
     "ControlHub",
     "ComputerUse",
-    "Playbook",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -108,8 +104,6 @@ impl StaticToolProviderFactory<dyn Tool> for ProductConcreteToolFactory {
             "Read" => Some(Arc::new(FileReadTool::new())),
             #[cfg(feature = "tools-image-analysis")]
             "view_image" => Some(Arc::new(ViewImageTool::new())),
-            #[cfg(feature = "tools-image-analysis")]
-            "analyze_image" => Some(Arc::new(AnalyzeImageTool::new())),
             #[cfg(feature = "tools-image-generation")]
             "generate_image" => Some(Arc::new(GenerateImageTool::new())),
             "Glob" => Some(Arc::new(GlobTool::new())),
@@ -122,19 +116,18 @@ impl StaticToolProviderFactory<dyn Tool> for ProductConcreteToolFactory {
             "ExecCommand" => Some(Arc::new(ExecCommandTool::new())),
             "WriteStdin" => Some(Arc::new(WriteStdinTool::new())),
             "ExecControl" => Some(Arc::new(ExecControlTool::new())),
-            "GetTime" => Some(Arc::new(GetTimeTool::new())),
             "ListModels" => Some(Arc::new(ListModelsTool::new())),
             "OpenBitFunControl" => Some(Arc::new(OpenBitFunControlTool::new())),
-            "Task" => Some(Arc::new(TaskTool::new())),
             "AgentSpawn" => Some(Arc::new(AgentSpawnTool::new())),
+            "AgentFork" => Some(Arc::new(AgentForkTool::new())),
             "AgentSendInput" => Some(Arc::new(AgentSendInputTool::new())),
             "AgentControl" => Some(Arc::new(AgentControlTool::new())),
             "AgentList" => Some(Arc::new(AgentListTool::new())),
             "AgentWait" => Some(Arc::new(AgentWaitTool::new())),
             "LaunchReviewAgent" => Some(Arc::new(LaunchReviewAgentTool::new())),
+            "FindSkill" => Some(Arc::new(FindSkillTool::new())),
             "Skill" => Some(Arc::new(SkillTool::new())),
             "AskUserQuestion" => Some(Arc::new(AskUserQuestionTool::new())),
-            "TodoWrite" => Some(Arc::new(TodoWriteTool::new())),
             "get_goal" => Some(Arc::new(GetGoalTool::new())),
             "create_goal" => Some(Arc::new(CreateGoalTool::new())),
             "update_goal" => Some(Arc::new(UpdateGoalTool::new())),
@@ -153,6 +146,8 @@ impl StaticToolProviderFactory<dyn Tool> for ProductConcreteToolFactory {
             "PortForward" => Some(Arc::new(PortForwardTool::new())),
             #[cfg(feature = "tools-agent-control")]
             "DesktopCard" => Some(Arc::new(DesktopCardTool::new())),
+            #[cfg(feature = "tools-agent-control")]
+            "NativeUI" => Some(Arc::new(NativeUiTool::new())),
             #[cfg(feature = "tools-browser-web")]
             "WebSearch" => Some(Arc::new(WebSearchTool::new())),
             #[cfg(feature = "tools-browser-web")]
@@ -165,8 +160,6 @@ impl StaticToolProviderFactory<dyn Tool> for ProductConcreteToolFactory {
             "ListMCPPrompts" => Some(Arc::new(ListMCPPromptsTool::new())),
             #[cfg(feature = "tools-mcp")]
             "GetMCPPrompt" => Some(Arc::new(GetMCPPromptTool::new())),
-            #[cfg(feature = "tools-miniapp")]
-            "GenerativeUI" => Some(Arc::new(GenerativeUITool::new())),
             #[cfg(feature = "tools-git")]
             "Worktree" => Some(Arc::new(WorktreeTool::new())),
             #[cfg(feature = "tools-git")]
@@ -179,20 +172,22 @@ impl StaticToolProviderFactory<dyn Tool> for ProductConcreteToolFactory {
             "PublishMiniApp" => Some(Arc::new(PublishMiniAppTool::new())),
             #[cfg(feature = "tools-miniapp")]
             "MiniAppBrowser" => Some(Arc::new(MiniAppBrowserTool::new())),
+            #[cfg(feature = "tools-agent-control")]
+            name if openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS.contains(&name) => {
+                openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS
+                    .iter()
+                    .find(|&&tool| tool == name)
+                    .map(|&tool| Arc::new(WhiteboardSceneTool(tool)) as Arc<dyn Tool>)
+            }
+            "ProposeWhiteboardChanges" => Some(Arc::new(WhiteboardProposalTool)),
             #[cfg(feature = "tools-creation")]
             "FrontendWorkbench" => Some(Arc::new(FrontendWorkbenchTool::new())),
             #[cfg(feature = "tools-pages")]
             "PageManage" => Some(Arc::new(PageManageTool::new())),
-            #[cfg(feature = "tools-pages")]
-            "PageDeploy" => Some(Arc::new(PageDeployTool::new())),
-            #[cfg(feature = "tools-pages")]
-            "PagePublish" => Some(Arc::new(PagePublishTool::new())),
             #[cfg(feature = "tools-browser-web")]
             "ControlHub" => Some(Arc::new(ControlHubTool::new())),
             #[cfg(feature = "tools-computer-use")]
             "ComputerUse" => Some(Arc::new(ComputerUseTool::new())),
-            #[cfg(feature = "tools-miniapp")]
-            "Playbook" => Some(Arc::new(PlaybookTool::new())),
             _ => None,
         }
     }
@@ -234,7 +229,10 @@ pub(in crate::agentic::tools) fn create_product_tool_registry_from_plan(
     }
 
     let mut entries = Vec::new();
-    for tool_name in PRODUCT_TOOL_REGISTRATION_ORDER {
+    for tool_name in PRODUCT_TOOL_REGISTRATION_ORDER
+        .iter()
+        .chain(openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS)
+    {
         if let Some(provider_id) = selected_tools.remove(tool_name) {
             entries.push((provider_id, vec![*tool_name]));
         }
@@ -266,7 +264,7 @@ mod tests {
             ),
             (
                 ToolPackFeatureGroup::ImageAnalysis,
-                &["view_image", "analyze_image"][..],
+                &["view_image"][..],
                 cfg!(feature = "tools-image-analysis"),
             ),
             (

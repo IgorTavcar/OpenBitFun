@@ -32,7 +32,6 @@ export function useThinkingSuccessor(rootRef: RefObject<HTMLDivElement>, options
       options.onReadyChange?.(false, false, false);
       return;
     }
-    const media = view.matchMedia?.('(prefers-reduced-motion: reduce)');
     let alive = true;
     let armed = false;
     let first = true;
@@ -77,7 +76,7 @@ export function useThinkingSuccessor(rootRef: RefObject<HTMLDivElement>, options
       report();
       // Layout is committed at its final position before the opacity-only
       // reveal. No measured reservation, translation, or mount CSS animation.
-      if (!fade || !element?.animate || media?.matches || root.ownerDocument.hidden) return;
+      if (!fade || !element?.animate || root.ownerDocument.hidden) return;
       const style = view.getComputedStyle(root);
       const token = style.getPropertyValue('--openbitfun-motion-duration-fast').trim();
       const duration = parseFloat(token) * (token.endsWith('ms') ? 1 : 1000);
@@ -93,7 +92,7 @@ export function useThinkingSuccessor(rootRef: RefObject<HTMLDivElement>, options
       reveal = undefined;
       if (held) { bypass = true; report(true, true); release(false, !root.closest('[hidden], [inert]')); }
     };
-    const unavailable = () => media?.matches || root.ownerDocument.hidden
+    const unavailable = () => root.ownerDocument.hidden
       || Boolean(root.closest('[hidden], [inert]'));
     const sync = () => {
       if (!alive) return;
@@ -193,7 +192,6 @@ export function useThinkingSuccessor(rootRef: RefObject<HTMLDivElement>, options
     sync();
     const onVisibility = () => { if (unavailable()) settle(); };
     const onFocus = () => { if (target?.contains(root.ownerDocument.activeElement)) settle(); };
-    media?.addEventListener?.('change', onVisibility);
     root.ownerDocument.addEventListener('visibilitychange', onVisibility);
     parent.addEventListener('focusin', onFocus);
     return () => {
@@ -201,7 +199,6 @@ export function useThinkingSuccessor(rootRef: RefObject<HTMLDivElement>, options
       generation++;
       observer.disconnect();
       if (frame !== undefined) view.cancelAnimationFrame(frame);
-      media?.removeEventListener?.('change', onVisibility);
       root.ownerDocument.removeEventListener('visibilitychange', onVisibility);
       parent.removeEventListener('focusin', onFocus);
       reveal?.cancel();

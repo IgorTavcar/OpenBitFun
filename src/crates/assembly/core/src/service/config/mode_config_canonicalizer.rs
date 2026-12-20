@@ -54,6 +54,30 @@ fn dedupe_preserving_order(items: Vec<String>) -> Vec<String> {
     normalized
 }
 
+fn expand_legacy_tool_aliases(tools: Vec<String>, valid_tools: &HashSet<String>) -> Vec<String> {
+    let mut expanded = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let trimmed = tool.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if valid_tools.contains(trimmed) {
+            expanded.push(trimmed.to_string());
+            continue;
+        }
+        match trimmed {
+            "Task" => {
+                expanded.push("AgentSpawn".to_string());
+                expanded.push("AgentWait".to_string());
+            }
+            "PagePublish" | "PageDeploy" => expanded.push("PageManage".to_string()),
+            "analyze_image" => expanded.push("view_image".to_string()),
+            other => expanded.push(other.to_string()),
+        }
+    }
+    expanded
+}
+
 fn normalize_tools(tools: Vec<String>, valid_tools: &HashSet<String>) -> Vec<String> {
     dedupe_preserving_order(tools)
         .into_iter()
@@ -65,7 +89,7 @@ fn normalize_added_tool_overrides(
     tools: Vec<String>,
     valid_tools: &HashSet<String>,
 ) -> Vec<String> {
-    dedupe_preserving_order(tools)
+    dedupe_preserving_order(expand_legacy_tool_aliases(tools, valid_tools))
         .into_iter()
         .filter(|tool| valid_tools.contains(tool) || tool.starts_with(DYNAMIC_MCP_TOOL_PREFIX))
         .collect()
@@ -105,7 +129,12 @@ pub fn resolve_effective_tools(
         .map(|config| config.removed_tools.iter().cloned().collect())
         .unwrap_or_default();
     let added = mode_config
-        .map(|config| normalize_tools(config.added_tools.clone(), valid_tools))
+        .map(|config| {
+            normalize_tools(
+                expand_legacy_tool_aliases(config.added_tools.clone(), valid_tools),
+                valid_tools,
+            )
+        })
         .unwrap_or_default();
 
     let mut effective = Vec::new();
@@ -704,6 +733,55 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn legacy_analyze_image_overrides_migrate_to_view_image() {
+        let defaults = vec!["Read".into(), "view_image".into()];
+        let valid = HashSet::from(["Read".into(), "view_image".into()]);
+
+        // Legacy explicit opt-in of analyze_image on a mode without view_image migrates to view_image.
+        let minimal_defaults = vec!["Read".into()];
+        let raw_added =
+            serde_json::json!({"profile_id": "Minimal", "added_tools": ["analyze_image"]});
+        let config =
+            canonicalize_agent_profile("Minimal", Some(&raw_added), &minimal_defaults, &valid)
+                .unwrap()
+                .unwrap();
+        assert_eq!(config.added_tools, vec!["view_image"]);
+        assert_eq!(
+            super::resolve_effective_tools(&minimal_defaults, Some(&config), &valid),
+            vec!["Read", "view_image"]
+        );
+
+        // Removing both legacy tools keeps view_image removed.
+        let raw_removed_both = serde_json::json!({
+            "profile_id": "Standard",
+            "removed_tools": ["view_image", "analyze_image"]
+        });
+        let config =
+            canonicalize_agent_profile("Standard", Some(&raw_removed_both), &defaults, &valid)
+                .unwrap()
+                .unwrap();
+        assert_eq!(config.removed_tools, vec!["view_image"]);
+        assert_eq!(
+            super::resolve_effective_tools(&defaults, Some(&config), &valid),
+            vec!["Read"]
+        );
+
+        // Removing only the retired analyze_image name drops cleanly while keeping view_image enabled.
+        let raw_removed_legacy = serde_json::json!({
+            "profile_id": "Standard",
+            "removed_tools": ["analyze_image"]
+        });
+        let config =
+            canonicalize_agent_profile("Standard", Some(&raw_removed_legacy), &defaults, &valid)
+                .unwrap();
+        assert!(config.is_none());
+        assert_eq!(
+            super::resolve_effective_tools(&defaults, config.as_ref(), &valid),
+            defaults
+        );
+    }
+
+    #[test]
     fn page_manage_default_preserves_legacy_tool_overrides_and_round_trip() {
         let defaults = vec!["PageManage".into()];
         let valid = HashSet::from([
@@ -960,8 +1038,8 @@ mod tests {
             vec!["Standard".to_string()]
         );
         assert_eq!(
-            agent_profile_member_mode_ids_for("Cowork"),
-            vec!["Cowork".to_string()]
+            agent_profile_member_mode_ids_for("Claw"),
+            vec!["Claw".to_string()]
         );
     }
 }

@@ -75,12 +75,6 @@
     overflow: hidden;
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .root {
-      transition: none;
-    }
-  }
-
   @media (forced-colors: active) {
     .root {
       border: var(--openbitfun-border-width-default) solid ButtonText;

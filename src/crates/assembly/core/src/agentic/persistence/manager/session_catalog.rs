@@ -35,7 +35,12 @@ impl CatalogRevision {
         })
     }
 
-    fn cursor_revision(&self, root: &Path, query: &SessionCatalogQuery) -> String {
+    fn cursor_revision(
+        &self,
+        root: &Path,
+        query: &SessionCatalogQuery,
+        enabled_sources: Option<&[String]>,
+    ) -> String {
         let mut sources = query.sources.iter().collect::<Vec<_>>();
         sources.sort_unstable();
         let mut sort_timestamps = query.sort_timestamps.iter().collect::<Vec<_>>();
@@ -49,6 +54,7 @@ impl CatalogRevision {
                 &query.source,
                 sources,
                 sort_timestamps,
+                enabled_sources,
             ))
             .expect("catalog query is serializable"),
         );
@@ -59,6 +65,7 @@ impl CatalogRevision {
 struct CachedCatalog {
     root: PathBuf,
     query: SessionCatalogQuery,
+    enabled_sources: Option<Vec<String>>,
     revision: CatalogRevision,
     prepared: PreparedSessionCatalog,
     native_ids: HashSet<String>,
@@ -87,6 +94,7 @@ impl PersistenceManager {
         cursor: Option<&str>,
         limit: usize,
         query: &SessionCatalogQuery,
+        enabled_sources: Option<&[String]>,
     ) -> OpenBitFunResult<SessionMetadataPage> {
         let root = self.project_sessions_dir(workspace);
         // Serialize builds so simultaneous startup/expansion requests do not
@@ -98,16 +106,22 @@ impl PersistenceManager {
                 // Withdraw the query acknowledgement so clients restart their
                 // legacy traversal instead of mixing an unversioned page in.
                 return self
-                    .list_uncached_session_metadata_page(workspace, cursor, limit, None)
+                    .list_uncached_session_metadata_page(
+                        workspace,
+                        cursor,
+                        limit,
+                        None,
+                        enabled_sources,
+                    )
                     .await;
             }
         };
         let mut rebuild = false;
-        if let Some(index) = cache
-            .entries
-            .iter()
-            .position(|entry| entry.root == root && entry.query == *query)
-        {
+        if let Some(index) = cache.entries.iter().position(|entry| {
+            entry.root == root
+                && entry.query == *query
+                && entry.enabled_sources.as_deref() == enabled_sources
+        }) {
             let entry = cache.entries.remove(index).expect("located catalog");
             if entry.revision == before {
                 let page = entry.prepared.page(cursor, limit);
@@ -140,7 +154,9 @@ impl PersistenceManager {
             .collect();
         #[cfg(feature = "external-sources")]
         let metadata = {
-            match crate::external_session_import::deferred::has_references(&root).await {
+            let mut metadata = match crate::external_session_import::deferred::has_references(&root)
+                .await
+            {
                 Ok(true) => {
                     crate::external_session_import::deferred::merge_metadata(&root, native).await?
                 }
@@ -149,10 +165,21 @@ impl PersistenceManager {
                 // native rows instead of caching an incomplete merged catalog.
                 Err(_) => {
                     return self
-                        .list_uncached_session_metadata_page(workspace, cursor, limit, None)
+                        .list_uncached_session_metadata_page(
+                            workspace,
+                            cursor,
+                            limit,
+                            None,
+                            enabled_sources,
+                        )
                         .await
                 }
-            }
+            };
+            crate::external_session_import::deferred::tracking::retain_enabled_sources(
+                &mut metadata,
+                enabled_sources,
+            );
+            metadata
         };
         #[cfg(not(feature = "external-sources"))]
         let metadata = native;
@@ -165,7 +192,7 @@ impl PersistenceManager {
                 (metadata.len() * (std::mem::size_of::<SessionMetadata>() + 128)) as u64,
             );
         let prepared = PreparedSessionCatalog::new(metadata, Some(query))
-            .with_revision(before.cursor_revision(&root, query));
+            .with_revision(before.cursor_revision(&root, query, enabled_sources));
         #[cfg(test)]
         {
             cache.builds += 1;
@@ -173,6 +200,7 @@ impl PersistenceManager {
         let entry = CachedCatalog {
             root,
             query: query.clone(),
+            enabled_sources: enabled_sources.map(<[String]>::to_vec),
             revision: before,
             prepared,
             native_ids,
@@ -187,7 +215,13 @@ impl PersistenceManager {
                 .await
                 .map_err(Self::session_metadata_store_error)?;
             let mut repaired = self
-                .list_uncached_session_metadata_page(workspace, None, limit, Some(query))
+                .list_uncached_session_metadata_page(
+                    workspace,
+                    None,
+                    limit,
+                    Some(query),
+                    enabled_sources,
+                )
                 .await?;
             repaired.catalog_reset = cursor.is_some();
             return Ok(repaired);

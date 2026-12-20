@@ -11,6 +11,8 @@ pub mod assistant_naming;
 pub mod catalog_publication;
 #[cfg(feature = "workspace-runtime")]
 pub mod factory;
+#[cfg(feature = "workspace-runtime")]
+pub mod identity_document;
 #[cfg(feature = "workspace-watch")]
 pub mod identity_watch;
 #[cfg(feature = "workspace-runtime")]
@@ -19,11 +21,14 @@ pub(crate) mod legacy_compat;
 pub use legacy_compat::remote_io_for_legacy_or_id;
 #[cfg(feature = "workspace-runtime")]
 pub mod manager;
+pub mod navigator;
 pub(crate) mod persistence;
 #[cfg(feature = "workspace-runtime")]
 pub mod provider;
 #[cfg(feature = "workspace-runtime")]
 pub mod service;
+#[cfg(feature = "workspace-runtime")]
+pub mod terminal_target;
 pub(crate) mod types;
 #[cfg(feature = "git")]
 pub mod worktree_topology;
@@ -60,7 +65,7 @@ pub use service::{
     get_global_workspace_service, set_global_workspace_service, BatchImportResult,
     BatchRemoveResult, WorkspaceActivityMode, WorkspaceCreateOptions, WorkspaceExport,
     WorkspaceHealthStatus, WorkspaceIdentityChangedEvent, WorkspaceImportResult,
-    WorkspaceInfoUpdates, WorkspaceQuickSummary, WorkspaceService,
+    WorkspaceInfoUpdates, WorkspaceQuickSummary, WorkspaceService, WorkspaceServiceSource,
 };
 #[cfg(feature = "git")]
 pub use worktree_topology::{global_worktree_topology_service, WorktreeTopologyService};

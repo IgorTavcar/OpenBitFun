@@ -22,6 +22,7 @@ pub async fn read_dispatch_output_chunk(
     if request.offset > 0 && request.expected_revision.is_none() {
         return Err("A file revision is required to resume this download".into());
     }
+    let scope = openbitfun_services_integrations::remote_connect::file_projection::controller_file_read_scope(reference)?;
     let target = CoreServiceAgentRuntime::file_target_for_binding(
         reference,
         Some(session_id),
@@ -29,10 +30,11 @@ pub async fn read_dispatch_output_chunk(
     )
     .await?;
     let (chunk, revision) = target
-        .read_chunk_with_revision(
+        .read_chunk_with_revision_and_scope(
             request.offset,
             request.limit,
             request.expected_revision.as_deref(),
+            scope,
         )
         .await?;
     if revision.is_empty() {
@@ -101,19 +103,21 @@ mod tests {
                 .unwrap_err()
                 .contains("changed")
         );
-        std::fs::write(tmp.path().join("private.png"), bytes).unwrap();
-        assert!(read_dispatch_output_chunk(
+        std::fs::write(tmp.path().join("external.png"), bytes).unwrap();
+        let external = read_dispatch_output_chunk(
             &workspace,
             "session",
-            "../private.png",
+            "../external.png",
             &DispatchFileChunkRequest {
                 offset: 0,
                 limit: 3,
-                expected_revision: None
-            }
+                expected_revision: None,
+            },
         )
         .await
-        .is_err());
+        .unwrap();
+        assert_eq!(external.name, "external.png");
+        assert_eq!(external.total_size, 8);
         assert!(read_dispatch_output_chunk(
             &workspace,
             "session",

@@ -128,11 +128,6 @@
     .footer { padding-inline: var(--openbitfun-space-2); }
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .overlay,
-    .root { animation-duration: 1ms; }
-  }
-
   @media (forced-colors: active) {
     .root { border-color: CanvasText; }
   }

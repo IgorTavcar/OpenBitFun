@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["DOM", "DOM.Iterable", "ES2023"],
+    "strict": true,
+    "skipLibCheck": true,
+    "jsx": "react-jsx",
+    "resolveJsonModule": true,
+    "noEmit": true,
+    // 0.29.1 ships declarations but omits them from its package exports.
+    "paths": { "browser-fs-access": ["./node_modules/browser-fs-access/index.d.ts"] }
+  },
+  "include": ["src"]
+}

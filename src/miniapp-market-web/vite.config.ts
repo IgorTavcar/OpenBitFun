@@ -1,9 +1,26 @@
-import { defineConfig } from 'vite';
-import react from '@vitejs/plugin-react';
+import { defineConfig, type Connect } from 'vite';
+
+const marketPage = /^\/miniapp(?:\/(?:submit|submissions|admin|auth\/[^/]+|apps\/[^/]+))?\/?$/;
+const routePage: Connect.NextHandleFunction = (request, _response, next) => {
+  const path = request.url?.split('?')[0] ?? '';
+  if (marketPage.test(path) || path === '/sign-in' || path === '/complete') {
+    request.url = '/miniapp/index.html';
+  }
+  next();
+};
 
 export default defineConfig({
   base: '/miniapp/',
-  plugins: [react()],
+  publicDir: 'dist',
+  plugins: [{
+    name: 'openbitfun-market-entries',
+    configureServer(server) {
+      server.middlewares.use(routePage);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(routePage);
+    },
+  }],
   server: {
     port: 1431,
     proxy: {
@@ -13,8 +30,5 @@ export default defineConfig({
       },
     },
   },
-  build: {
-    outDir: 'dist',
-    sourcemap: true,
-  },
+  appType: 'mpa',
 });

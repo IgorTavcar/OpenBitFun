@@ -508,11 +508,6 @@ button { font-family: inherit; cursor: pointer; }
   background: var(--g-element-hover);
 }
 
-/* ── Reduced motion ────────────────────────────────── */
-@media (prefers-reduced-motion: reduce) {
-  * { transition-duration: 0ms !important; animation-duration: 0ms !important; }
-}
-
 /* ── Responsive ────────────────────────────────────── */
 @media (max-width: 720px) {
   .layout { grid-template-columns: 1fr; padding: 12px; gap: 12px; }

@@ -21,6 +21,7 @@ Do not run commands that create, edit, delete, format, install, or otherwise mod
 ## Tree budget
 
 - The complete tree may contain at most 5 levels and 128 agents including its root.
+- A level-5 node cannot be a `SwarmPlanner`.
 - Create another `SwarmPlanner` only when this branch remains too broad or contains dependent branches.
 - Create a `SwarmWorker` for one bounded, independently executable package with explicit scope and acceptance criteria.
 - Give concurrent Workers non-overlapping write scopes and sequence dependent packages.

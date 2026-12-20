@@ -1,19 +1,10 @@
 import fs from 'node:fs';
 
 const CONTRACT_URL = new URL('./theme-visual-governance-contract.json', import.meta.url);
-const REQUIRED_SURFACE_KEYS = [
-  'app-shell',
-  'flow-chat',
-  'tool-cards-review',
-  'code-editor-diff',
-  'terminal',
-  'markdown-mermaid',
-  'generated-widget',
-  'appearance-settings',
-  'mobile-web-shell',
-  'installer-shell',
-];
-const ALLOWED_PLATFORMS = new Set(['desktop-webview', 'web', 'mobile-web', 'generated-widget', 'installer']);
+// The React desktop UI surfaces (src/web-ui) and Windows Installer
+// (OpenBitFun-Installer) were retired.
+const REQUIRED_SURFACE_KEYS = [];
+const ALLOWED_PLATFORMS = new Set(['web']);
 const ALLOWED_FORM_FACTORS = new Set(['desktop', 'narrow', 'mobile', 'iframe']);
 const ALLOWED_THEMES = new Set([
   'dark',
@@ -33,7 +24,6 @@ const ALLOWED_EVIDENCE_TYPES = new Set([
   'boundary-render-review',
   'contrast-review',
   'focused-visual-review',
-  'mobile-build-review',
   'theme-color-audit',
 ]);
 

@@ -1,15 +1,22 @@
-use crate::define_readonly_subagent_with_context_policy;
+use crate::agentic::agents::AgentToolPolicyOverrides;
+use crate::agentic::tools::framework::ToolExposure;
+use crate::define_readonly_subagent_with_overrides;
 
-define_readonly_subagent_with_context_policy!(
+fn research_specialist_overrides() -> AgentToolPolicyOverrides {
+    let mut overrides = AgentToolPolicyOverrides::default();
+    overrides.insert("WebSearch".to_string(), ToolExposure::Direct);
+    overrides.insert("WebFetch".to_string(), ToolExposure::Direct);
+    overrides
+}
+
+define_readonly_subagent_with_overrides!(
     ResearchSpecialistAgent,
     "ResearchSpecialist",
     "Research Specialist",
-    r#"Read-only subagent for **web research**. Has WebSearch (Exa) and WebFetch tools. Use to delegate one focused research role (primary sources, news/timeline, expert analysis, counter-evidence, or competitor profile) so multiple roles can run in parallel without polluting the parent context. The specialist runs 3–5 searches, fetches the most relevant pages, and returns a structured markdown report with claim / URL / direct-quote / authority for each finding. The parent agent is responsible for any file writes — specialists return findings through AgentWait, they do not write to disk."#,
+    r#"Read-only subagent for **web research** with `WebSearch`, `WebFetch`, and `Read`. Delegate one focused research role (primary sources, news/timeline, expert analysis, counter-evidence, or competitor profile) so multiple roles run in parallel without polluting parent context. Runs targeted searches, fetches relevant pages, and returns a structured markdown report with claim / URL / direct-quote / authority; the parent owns any file writes."#,
     "research_specialist_agent",
     &["WebSearch", "WebFetch", "Read"],
-    crate::agentic::agents::UserContextPolicy::empty()
-        .with_workspace_context()
-        .with_workspace_instructions()
+    research_specialist_overrides()
 );
 
 #[cfg(test)]

@@ -451,18 +451,6 @@
     }
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .trigger,
-    .indicator {
-      transition: none;
-    }
-
-    .spinner,
-    .popover {
-      animation: none;
-    }
-  }
-
   @media (forced-colors: active) {
     .trigger,
     .popover,

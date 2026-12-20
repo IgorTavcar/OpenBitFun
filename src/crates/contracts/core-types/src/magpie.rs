@@ -45,6 +45,8 @@ pub struct MagpieModel {
     pub tool_call: Option<bool>,
     #[serde(default)]
     pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_levels: Vec<String>,
     #[serde(default)]
     pub modalities: Option<MagpieModalities>,
 }

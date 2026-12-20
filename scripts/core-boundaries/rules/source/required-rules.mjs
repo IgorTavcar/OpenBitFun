@@ -2,18 +2,16 @@
 
 import { agentRuntimeRootPublicModules } from './public-api-rules.mjs';
 
-const agentRuntimeDefinitionContractModules = new Set(['custom_agent', 'prompt', 'skills']);
-
 export const requiredContentRules = [
   {
-    path: 'src/web-ui/src/infrastructure/api/service-api/ExternalSourcesAPI.ts',
+    path: 'src/nsh-ui/src/externalImportStore.ts',
     reason:
-      'the Web API must continue invoking the stable Desktop command without making Web source a Rust compilation input',
+      'the desktop UI must continue invoking the stable Desktop command without making UI source a Rust compilation input',
     patterns: [
       {
         regex:
-          /\binvokeSurfaceSnapshot\(\s*['"]get_external_source_control_snapshot['"]/,
-        message: 'missing stable external-source control snapshot invocation',
+          /\binvokeCommand(?:<[^>]*>)?\(\s*['"]get_external_source_discovery_snapshot['"]/,
+        message: 'missing stable external-source discovery snapshot invocation',
       },
     ],
   },
@@ -60,7 +58,7 @@ export const requiredContentRules = [
         message: 'missing local diff capability source gate',
       },
       {
-        regex: /#\[cfg\(any\(\s*feature = "local-storage",\s*feature = "runtime-ownership",\s*feature = "resource-capacity",?\s*\)\)\]\s*mod file_lock;/,
+        regex: /#\[cfg\(any\(\s*feature = "runtime-ownership",\s*all\(not\(feature = "local-storage"\), feature = "resource-capacity"\),?\s*\)\)\]\s*pub\(crate\) mod file_lock;/,
         message: 'missing shared file lock owner source gate',
       },
       {
@@ -68,7 +66,7 @@ export const requiredContentRules = [
         message: 'missing filesystem capability source gate',
       },
       {
-        regex: /#\[cfg\(any\(feature = "json-io", feature = "local-storage"\)\)\]\s*pub mod json_store;/,
+        regex: /#\[cfg\(feature = "local-storage"\)\]\s*pub use obf_agent_runtime::host::storage::json_store;/,
         message: 'missing json-io/local-storage JSON owner source gate',
       },
       {
@@ -80,23 +78,23 @@ export const requiredContentRules = [
         message: 'missing cooperative resource capacity owner source gate',
       },
       {
-        regex: /#\[cfg\(feature = "local-storage"\)\]\s*pub mod persistence;/,
+        regex: /#\[cfg\(feature = "local-storage"\)\]\s*pub use obf_agent_runtime::host::storage::persistence;/,
         message: 'missing local-storage persistence owner source gate',
       },
       {
-        regex: /#\[cfg\(feature = "local-storage"\)\]\s*pub mod session;/,
+        regex: /#\[cfg\(feature = "local-storage"\)\]\s*pub use obf_agent_runtime::host::storage::session;/,
         message: 'missing local-storage session owner source gate',
       },
       {
-        regex: /#\[cfg\(feature = "local-storage"\)\]\s*pub mod session_usage;/,
+        regex: /#\[cfg\(feature = "local-storage"\)\]\s*pub use obf_agent_runtime::host::storage::session_usage;/,
         message: 'missing local-storage session usage owner source gate',
       },
       {
-        regex: /#\[cfg\(feature = "local-storage"\)\]\s*pub mod storage_cleanup;/,
+        regex: /#\[cfg\(feature = "local-storage"\)\]\s*pub use obf_agent_runtime::host::storage::storage_cleanup;/,
         message: 'missing local-storage cleanup owner source gate',
       },
       {
-        regex: /#\[cfg\(feature = "local-storage"\)\]\s*pub mod token_usage;/,
+        regex: /#\[cfg\(feature = "local-storage"\)\]\s*pub use obf_agent_runtime::host::storage::token_usage;/,
         message: 'missing local-storage token usage owner source gate',
       },
       {
@@ -141,7 +139,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/services/services-core/src/persistence.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/local/persistence.rs',
     reason:
       'services-core must own generic JSON persistence storage while core keeps only PathManager compatibility adapters',
     patterns: [
@@ -160,7 +158,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/services/services-core/src/storage_cleanup.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/local/storage_cleanup.rs',
     reason:
       'services-core must own reusable storage cleanup traversal and cleanup policy execution',
     patterns: [
@@ -179,7 +177,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/services/services-core/src/token_usage/service.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/local/token_usage/service.rs',
     reason:
       'services-core must own token usage persistence and query aggregation while core keeps compatibility construction',
     patterns: [
@@ -353,22 +351,22 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/adapters/transport/src/adapters/tauri.rs',
+    path: 'src/crates/adapters/transport/src/adapters/sink.rs',
     reason:
-      'Tauri transport adapter must only deliver projected events and must not own agentic event field mapping',
+      'the sink transport adapter must only deliver projected events and must not own agentic event field mapping',
     patterns: [
       {
         regex: /\bproject_agentic_frontend_event\b/,
-        message: 'missing shared frontend projection usage in Tauri transport',
+        message: 'missing shared frontend projection usage in the sink transport',
       },
       {
-        regex: /\.emit\(projected\.event_name\.as_str\(\), projected\.payload\)/,
-        message: 'Tauri transport must emit projected event name and payload',
+        regex: /\(self\.sink\)\(projected\.event_name\.as_str\(\), projected\.payload\)/,
+        message: 'the sink transport must deliver the projected event name and payload',
       },
     ],
   },
   {
-    path: 'src/crates/execution/runtime-services/src/lib.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/services/mod.rs',
     reason:
       'runtime-services must own typed runtime service assembly and capability validation contracts',
     patterns: [
@@ -420,8 +418,8 @@ export const requiredContentRules = [
     reason: 'runtime-services test support must require an explicit dev-only feature',
     patterns: [
       {
-        regex: /^test-support\s*=\s*\[\]\s*$/m,
-        message: 'missing empty runtime-services test-support feature',
+        regex: /^test-support\s*=\s*\["obf-agent-runtime\/test-support"\]\s*$/m,
+        message: 'missing SDK test-support forwarding',
       },
       {
         regex: /^default\s*=\s*\[\]\s*$/m,
@@ -430,7 +428,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/runtime-services/src/backend_events.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/services/backend_events.rs',
     reason:
       'runtime-services must own backend event delivery while core keeps only a compatibility facade',
     patterns: [
@@ -461,7 +459,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/runtime-services/src/runtime_services_contracts.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/services/runtime_services_contracts.rs',
     reason:
       'runtime-services must keep behavior-equivalence contracts for required services, optional capabilities, registry assembly, and remote port exposure',
     patterns: [
@@ -499,16 +497,16 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/runtime.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/runtime.rs',
     reason:
       'agent-runtime must expose a narrow port-backed SDK facade without depending on core, apps, or concrete service managers',
     patterns: [
       {
-        regex: /\bpub struct AgentRuntime\b/,
+        regex: /\bpub\(crate\) struct AgentRuntime\b/,
         message: 'missing agent runtime facade type',
       },
       {
-        regex: /\bpub struct AgentRuntimeBuilder\b/,
+        regex: /\bpub\(crate\) struct AgentRuntimeBuilder\b/,
         message: 'missing agent runtime builder',
       },
       {
@@ -588,7 +586,7 @@ export const requiredContentRules = [
         message: 'missing agent runtime event stream contract',
       },
       {
-        regex: /\bpub fn with_event_stream\b/,
+        regex: /\bpub\(crate\) fn with_event_stream\b/,
         message: 'missing agent runtime event stream builder hook',
       },
       {
@@ -596,11 +594,11 @@ export const requiredContentRules = [
         message: 'missing SDK tool registry abstraction',
       },
       {
-        regex: /\bpub fn with_tool_registry\b/,
+        regex: /\bpub\(crate\) fn with_tool_registry\b/,
         message: 'missing SDK tool registry builder hook',
       },
       {
-        regex: /\bpub fn with_hook_registry\b/,
+        regex: /\bpub\(crate\) fn with_hook_registry\b/,
         message: 'missing SDK hook registry builder hook',
       },
       {
@@ -616,11 +614,11 @@ export const requiredContentRules = [
         message: 'missing agent run handle contract',
       },
       {
-        regex: /\bpub async fn run\b/,
+        regex: /\bpub\(crate\) async fn run\b/,
         message: 'missing agent runtime run entrypoint',
       },
       {
-        regex: /\bpub async fn publish_event\b/,
+        regex: /\bpub\(crate\) async fn publish_event\b/,
         message: 'missing explicit runtime event publish entrypoint',
       },
       {
@@ -731,7 +729,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/session_state.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/session_state.rs',
     reason:
       'agent-runtime must own provider-neutral session state facts and event-label projection',
     patterns: [
@@ -758,7 +756,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/session.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/session.rs',
     reason:
       'agent-runtime must own provider-neutral session config, summary, and persisted state facts',
     patterns: [
@@ -775,7 +773,7 @@ export const requiredContentRules = [
         message: 'missing session summary fact',
       },
       {
-        regex: /\bpub use openbitfun_core_types::SessionKind\b/,
+        regex: /\bpub use obf_agent_core::types::SessionKind\b/,
         message: 'missing session kind compatibility export',
       },
       {
@@ -793,7 +791,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/dialog_turn.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/dialog_turn.rs',
     reason:
       'agent-runtime must own provider-neutral dialog-turn id and statistics facts',
     patterns: [
@@ -808,7 +806,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/side_question.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/side_question.rs',
     reason:
       'agent-runtime must own runtime-only side-question cancellation and active-turn tracking',
     patterns: [
@@ -858,7 +856,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/prompt.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/prompt.rs',
     reason:
       'agent-runtime must own prompt-loop facts that do not require concrete workspace or product IO',
     patterns: [
@@ -889,7 +887,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/prompt_cache.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/prompt_cache.rs',
     reason:
       'agent-runtime must own prompt-cache policy, identities, DTOs, scope keys, and in-memory runtime store',
     patterns: [
@@ -916,7 +914,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/skill_agent_snapshot.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/skill_agent_snapshot.rs',
     reason:
       'agent-runtime must own turn skill/agent snapshot DTOs, diff rendering, listing sections, and in-memory runtime store',
     patterns: [
@@ -959,7 +957,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/review_read_receipt.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/review_read_receipt.rs',
     reason:
       'agent-runtime must own provider-neutral code-review read receipts and their session-scoped in-memory store',
     patterns: [
@@ -986,7 +984,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/evidence_ledger.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/evidence_ledger.rs',
     reason:
       'agent-runtime must own provider-neutral session evidence ledger state and compression contract projection',
     patterns: [
@@ -1033,7 +1031,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/turn_cancellation.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/turn_cancellation.rs',
     reason:
       'agent-runtime must own provider-neutral dialog-turn cancellation token lifecycle state',
     patterns: [
@@ -1060,7 +1058,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/subagent_task.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/subagent_task.rs',
     reason:
       'agent-runtime must own provider-neutral subagent Task completion presentation shared by ordinary Task and product command delegation',
     patterns: [
@@ -1075,7 +1073,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/deep_review/mod.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/deep_review/mod.rs',
     reason:
       'agent-runtime must own provider-neutral DeepReview policy, manifest, budget, queue, report, and shared-context runtime state',
     patterns: [
@@ -1106,7 +1104,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/deep_review/task_execution.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/deep_review/task_execution.rs',
     reason:
       'agent-runtime DeepReview task execution owner must keep provider-neutral packet matching, retry validation, capacity timing, and capacity-skipped presentation out of core',
     patterns: [
@@ -1163,7 +1161,7 @@ export const requiredContentRules = [
         message: 'missing DeepReview task completion result compatibility wrapper',
       },
       {
-        regex: /crate::subagent_task::subagent_task_completion_result/,
+        regex: /crate::engine::subagent_task::subagent_task_completion_result/,
         message: 'missing DeepReview delegation to the provider-neutral Task formatter',
       },
       {
@@ -1197,7 +1195,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/deep_review/diagnostics.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/deep_review/diagnostics.rs',
     reason:
       'agent-runtime DeepReview diagnostics owner must keep provider-neutral runtime diagnostics log shaping out of core',
     patterns: [
@@ -1208,7 +1206,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/deep_review/report.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/deep_review/report.rs',
     reason:
       'agent-runtime DeepReview report owner must keep provider-neutral packet metadata, reliability signals, and cache update logic out of core',
     patterns: [
@@ -1454,13 +1452,18 @@ export const requiredContentRules = [
   },
   {
     path: 'src/apps/sdk-host/src/runtime.rs',
+    reason: 'the stdio Host must use the production embedded assembly',
+    patterns: [{ regex: /EmbeddedAgentRuntime::open\(/, message: 'SDK Host must share the embedded Rust executor' }],
+  },
+  {
+    path: 'src/crates/assembly/core/src/product_runtime/embedded.rs',
     reason:
       'the standalone SDK Host must inject its selected delivery profile into the Core tool owner before agentic system construction',
     patterns: [
       {
-        regex: /\binit_agentic_system_for_profile_with_runtime_ownership\b/,
+        regex: /\binit_agentic_system_with_workspaces\s*\(\s*parts\.plan\(\)\.profile\(\),\s*Arc::new\(runtime_ownership\),/,
         message:
-          'SDK Host runtime must initialize Core with its selected delivery profile and Runtime ownership owner',
+          'SDK Host runtime must pass its selected delivery profile, Runtime ownership and workspace registration to Core',
       },
       {
         regex: /\bselect_agentic_system_profile\b/,
@@ -1485,7 +1488,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/agents.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/agents.rs',
     reason:
       'agent-runtime must own shared mode config profile facts that are runtime-visible and product-neutral',
     patterns: [
@@ -1592,7 +1595,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/custom_agent.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/custom_agent.rs',
     reason:
       'agent-runtime must own custom agent portable schema defaults, discovery, validation, and markdown front-matter IO',
     patterns: [
@@ -1663,7 +1666,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/custom_subagent.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/custom_subagent.rs',
     reason:
       'agent-runtime custom_subagent module must stay a legacy compatibility wrapper over custom_agent owner decisions',
     patterns: [
@@ -1746,7 +1749,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/native_hooks/kind.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/native_hooks/kind.rs',
     reason: 'agent-runtime must own portable hook kind contracts',
     patterns: [
       { regex: /\bpub enum RuntimeHookKind\b/, message: 'missing runtime hook kind contract' },
@@ -1754,7 +1757,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/native_hooks/registry.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/native_hooks/registry.rs',
     reason: 'agent-runtime must own portable hook registry and validation contracts',
     patterns: [
       { regex: /\bpub enum RuntimeHookErrorPolicy\b/, message: 'missing runtime hook error policy contract' },
@@ -1801,7 +1804,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/checkpoint.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/checkpoint.rs',
     reason:
       'agent-runtime must own provider-neutral light-checkpoint summary policy while core keeps concrete Git/session IO',
     patterns: [
@@ -1824,7 +1827,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/scheduler.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/scheduler.rs',
     reason:
       'agent-runtime scheduler owner must keep portable queue, background delivery, steering, reply, and round injection decisions outside concrete core session IO',
     patterns: [
@@ -2020,7 +2023,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/thread_goal.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/thread_goal.rs',
     reason:
       'agent-runtime must own persisted thread-goal runtime decisions, set/update planning, continuation decisions, and tool response shaping',
     patterns: [
@@ -2102,7 +2105,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/events.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/events.rs',
     reason:
       'agent-runtime must own runtime event facts that do not require concrete scheduler or session IO',
     patterns: [
@@ -2140,7 +2143,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/event_queue.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/event_queue.rs',
     reason:
       'agent-runtime must own provider-neutral runtime event queue delivery without core queue implementation',
     patterns: [
@@ -2159,7 +2162,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/event_router.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/event_router.rs',
     reason:
       'agent-runtime must own provider-neutral event subscriber routing without core router implementation',
     patterns: [
@@ -2178,7 +2181,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/prompt_markup.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/prompt_markup.rs',
     reason:
       'agent-runtime must own provider-neutral prompt markup contracts used by core compatibility paths',
     patterns: [
@@ -2201,7 +2204,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/remote_file_delivery.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/remote_file_delivery.rs',
     reason:
       'agent-runtime must own provider-neutral remote file delivery prompt facts without core implementation',
     patterns: [
@@ -2220,7 +2223,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/scheduled_job.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/scheduled_job.rs',
     reason:
       'agent-runtime must own scheduled-job portable lifecycle state and transition decisions without concrete cron storage, schedule parsing, or session dispatch',
     patterns: [
@@ -2273,7 +2276,7 @@ export const requiredContentRules = [
   {
     path: 'src/crates/execution/agent-runtime/tests/agent_session_contracts/scheduled_job_contracts.rs',
     reason:
-      'agent-runtime scheduled-job owner must keep behavior-equivalence contracts for wire shape, retry, coalescing, one-shot, missing-session, and restart recovery semantics',
+      'agent-runtime scheduled-job owner must keep contracts for wire shape, pending wakeups, failed-trigger consumption, coalescing, one-shot, missing-session, and restart recovery semantics',
     patterns: [
       {
         regex: /\bmanual_trigger_coalesces_existing_pending_run\b/,
@@ -2296,8 +2299,16 @@ export const requiredContentRules = [
         message: 'missing enqueue success one-shot regression',
       },
       {
-        regex: /\benqueue_failure_preserves_retry_and_missing_session_disable_semantics\b/,
+        regex: /\benqueue_failure_consumes_trigger_and_preserves_missing_session_disable_semantics\b/,
         message: 'missing enqueue failure regression',
+      },
+      {
+        regex: /\bfailed_trigger_waits_for_the_next_schedule_instead_of_retrying\b/,
+        message: 'missing failed trigger scheduling regression',
+      },
+      {
+        regex: /\bfailed_one_shot_trigger_stops_until_an_explicit_manual_run\b/,
+        message: 'missing failed one-shot manual run regression',
       },
       {
         regex: /\brestart_recovery_marks_active_turn_error\b/,
@@ -2489,7 +2500,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/assembly/core/src/agentic/tools/implementations/task/deep_review.rs',
+    path: 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/deep_review.rs',
     reason:
       'TaskTool must keep DeepReview retry/result presentation as a facade call instead of re-owning provider-neutral policy text or data shaping',
     patterns: [
@@ -2512,7 +2523,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/assembly/core/src/agentic/tools/implementations/task/execution.rs',
+    path: 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/execution.rs',
     reason:
       'TaskTool execution must keep DeepReview retry/result presentation as facade calls instead of re-owning provider-neutral policy text or data shaping',
     patterns: [
@@ -2679,13 +2690,22 @@ export const requiredContentRules = [
         message: 'missing tool cancellation token owner delegation',
       },
       {
-        regex: /\bshould_retry_tool_attempt\b/,
-        message: 'missing tool-runtime retry decision delegation',
+        regex: /\brun_tool_attempts\s*\(/,
+        message: 'missing tool-runtime retry execution delegation',
       },
       {
-        regex: /\bretry_delay_ms\b/,
-        message: 'missing tool-runtime retry backoff delegation',
+        regex: /\bexecute_segments\s*\(/,
+        message: 'missing tool-runtime batch execution delegation',
       },
+    ],
+  },
+  {
+    path: 'third_party/agent-sdk/src/crates/runtime/src/pipeline/execution.rs',
+    reason: 'portable tool execution must apply the existing retry and batch policies',
+    patterns: [
+      { regex: /\bshould_retry_tool_attempt\s*\(/, message: 'missing tool retry policy' },
+      { regex: /\bretry_delay_ms\s*\(/, message: 'missing tool retry backoff' },
+      { regex: /\bpartition_tool_batches\s*\(/, message: 'missing ordered batch planning' },
     ],
   },
   {
@@ -2711,7 +2731,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/session_state_manager.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/session_state_manager.rs',
     reason:
       'agent-runtime owns provider-neutral session state storage, transition helpers, and SessionStateChanged event projection',
     patterns: [
@@ -2802,7 +2822,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/user_questions.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/user_questions.rs',
     reason:
       'agent-runtime must own user-question contracts and user-input wait-channel lifecycle state',
     patterns: [
@@ -2875,7 +2895,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/services/services-core/src/session/mod.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/local/session/mod.rs',
     reason:
       'services-core session owner must expose lineage, branch, metadata mutation, and metadata store rules through the session boundary',
     patterns: [
@@ -2922,7 +2942,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/services/services-core/src/session/metadata.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/local/session/metadata.rs',
     reason:
       'services-core session metadata owner must own construction and field mutation rules while metadata_store owns file/index IO',
     patterns: [
@@ -2965,7 +2985,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/services/services-core/src/session/metadata_store.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/local/session/metadata_store.rs',
     reason:
       'services-core session metadata store must own provider-neutral metadata file and index IO under a resolved sessions root',
     patterns: [
@@ -3032,7 +3052,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/services/services-core/src/session/lineage.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/local/session/lineage.rs',
     reason:
       'services-core must own provider-neutral session lineage, subagent cascade, and branch metadata shaping rules without core IO',
     patterns: [
@@ -3272,13 +3292,25 @@ export const requiredContentRules = [
         regex: /\bpub async fn start_dialog_turn_with_existing_context\b/,
         message: 'missing existing-context dialog turn entry point',
       },
-      {
-        regex: /\bstart_dialog_turn_with_existing_context_persists_turn_and_snapshot\b/,
-        message: 'missing existing-context dialog turn persistence regression',
-      },
+    ],
+  },
+  {
+    path: 'src/crates/assembly/core/src/agentic/session/session_manager/tests/prompt_cache.rs',
+    reason: 'core prompt cache tests must cover cloning both runtime and persisted entries',
+    patterns: [
       {
         regex: /\bclone_prompt_cache_copies_runtime_and_persisted_entries\b/,
         message: 'missing prompt cache clone runtime/disk regression',
+      },
+    ],
+  },
+  {
+    path: 'src/crates/assembly/core/src/agentic/session/session_manager/tests/turn_admission.rs',
+    reason: 'core session turn admission must cover persistence with existing context',
+    patterns: [
+      {
+        regex: /\bstart_dialog_turn_with_existing_context_persists_turn_and_snapshot\b/,
+        message: 'missing existing-context dialog turn persistence regression',
       },
     ],
   },
@@ -3418,7 +3450,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/contracts/runtime-ports/src/web_search.rs',
+    path: 'third_party/agent-sdk/src/crates/core/src/ports/web_search.rs',
     reason:
       'runtime-ports must own the provider-neutral WebSearch contract while concrete provider translation stays below assembly',
     patterns: [
@@ -3471,7 +3503,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/tool-execution/src/pipeline.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/pipeline.rs',
     reason:
       'tool-runtime must own provider-neutral tool batching, retry, state counting, and cancellation policy while core keeps concrete execution wiring',
     patterns: [
@@ -3683,10 +3715,6 @@ export const requiredContentRules = [
         message: 'core ai-adapter-runtime feature must explicitly enable the optional dependency',
       },
       {
-        regex: /subscription-auth = \["openbitfun-ai-adapters\?\/subscription-auth"\]/,
-        message: 'core subscription-auth modifier must not activate the optional AI adapter runtime by itself',
-      },
-      {
         regex: /document-read = \["tool-runtime\?\/document-read"\]/,
         message: 'core document-read modifier must not activate the optional tool runtime by itself',
       },
@@ -3813,10 +3841,6 @@ export const requiredContentRules = [
       {
         regex: /#\[cfg\(feature = "ai-adapter-runtime"\)\]\s*pub mod ai\b/s,
         message: 'AI client runtime must stay behind ai-adapter-runtime',
-      },
-      {
-        regex: /#\[cfg\(all\(feature = "ai-adapter-runtime", feature = "subscription-auth"\)\)\]\s*pub mod subscription_auth\b/s,
-        message: 'AI subscription auth runtime must require both the adapter and credential owners',
       },
     ],
   },
@@ -4500,6 +4524,12 @@ export const requiredContentRules = [
         regex: /\bSftpSession\b/,
         message: 'missing SFTP session owner path',
       },
+    ],
+  },
+  {
+    path: 'src/crates/services/services-integrations/src/remote_ssh/manager/tests/saved_profiles.rs',
+    reason: 'SSH saved profile tests must cover missing vault credentials',
+    patterns: [
       {
         regex: /\bretains_password_connection_and_workspace_without_vault_entry\b/,
         message: 'missing saved credential retention regression',
@@ -4564,7 +4594,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/contracts/runtime-ports/src/plugin.rs',
+    path: 'third_party/agent-sdk/src/crates/core/src/ports/plugin.rs',
     reason:
       'runtime-ports plugin module must own typed Plugin Runtime Contract DTOs and client boundary traits',
     patterns: [
@@ -4767,7 +4797,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/contracts/runtime-ports/src/agent_api.rs',
+    path: 'third_party/agent-sdk/src/crates/core/src/ports/agent_api.rs',
     reason:
       'runtime-ports must keep remote and subagent runtime boundary contracts DTO/trait-only',
     patterns: [
@@ -4780,7 +4810,7 @@ export const requiredContentRules = [
         message: 'missing remote control state port contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/runtime_event_port.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/runtime_event_port.rs',
         regex: /\bpub trait RuntimeEventSink\b/,
         message: 'missing runtime event sink contract',
       },
@@ -4789,52 +4819,52 @@ export const requiredContentRules = [
         message: 'agent session create result must return the persisted session name',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/remote_workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/remote_workspace_ports.rs',
         regex: /\bpub struct RemoteWorkspaceFacts\b/,
         message: 'missing remote workspace facts contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/remote_workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/remote_workspace_ports.rs',
         regex: /\bpub trait RemoteWorkspaceRuntimeHost\b/,
         message: 'missing remote workspace runtime host contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/remote_workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/remote_workspace_ports.rs',
         regex: /\bpub trait RemoteWorkspacePort\b/,
         message: 'missing remote workspace service port contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/remote_workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/remote_workspace_ports.rs',
         regex: /\bpub trait RemoteWorkspaceFileRuntimeHost\b/,
         message: 'missing remote workspace file runtime host contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/remote_workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/remote_workspace_ports.rs',
         regex: /\bpub trait RemoteProjectionPort\b/,
         message: 'missing remote projection service port contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/remote_workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/remote_workspace_ports.rs',
         regex: /\bpub trait RemoteInitialSyncRuntimeHost\b/,
         message: 'missing remote initial sync runtime host contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/remote_workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/remote_workspace_ports.rs',
         regex: /\bremote_workspace_contracts_preserve_workspace_and_session_facts\b/,
         message: 'missing remote workspace contract regression',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/remote_workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/remote_workspace_ports.rs',
         regex: /\bremote_projection_contract_preserves_file_chunk_identity\b/,
         message: 'missing remote projection contract regression',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/workspace_ports.rs',
         regex: /\bpub trait WorkspaceFileSystem\b/,
         message: 'missing workspace file-system port contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/workspace_ports.rs',
         regex: /\bfn join_path\(&self, root: &str, components: &\[&str\]\) -> String\b/,
         message: 'workspace filesystem providers must own their path joining syntax',
       },
@@ -4844,32 +4874,32 @@ export const requiredContentRules = [
         message: 'remote workspace filesystem must keep POSIX path joining independent of the host',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/workspace_ports.rs',
         regex: /\bpub trait WorkspaceShell\b/,
         message: 'missing workspace shell port contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/workspace_ports.rs',
         regex: /\bpub struct WorkspaceServices\b/,
         message: 'missing workspace services bundle contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/workspace_ports.rs',
         regex: /\bpub struct WorkspaceCommandOptions\b/,
         message: 'missing workspace command options contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/workspace_ports.rs',
         regex: /\bpub struct WorkspaceCommandResult\b/,
         message: 'missing workspace command result contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/workspace_ports.rs',
         regex: /\bpub struct WorkspaceDirEntry\b/,
         message: 'missing workspace dir-entry contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/workspace_ports.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/workspace_ports.rs',
         regex: /\bworkspace_services_contract_is_runtime_port_owned\b/,
         message: 'missing workspace service ownership regression',
       },
@@ -4946,12 +4976,12 @@ export const requiredContentRules = [
         message: 'missing thread-goal lifecycle request regression',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/lib.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/mod.rs',
         regex: /\bpub type DialogTriggerSource = AgentSubmissionSource\b/,
         message: 'missing dialog trigger source compatibility contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/lib.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/mod.rs',
         regex: /\bdialog_trigger_source_reuses_agent_submission_source_contract\b/,
         message: 'missing dialog trigger source alias regression',
       },
@@ -5092,32 +5122,32 @@ export const requiredContentRules = [
         message: 'missing compression contract rendering regression',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/lib.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/mod.rs',
         regex: /\bpub struct RelatedPath\b/,
         message: 'missing related path request-context contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/lib.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/mod.rs',
         regex: /\brelated_path_serializes_as_request_context_fact\b/,
         message: 'missing related path serialization regression',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/lib.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/mod.rs',
         regex: /\bpub struct DelegationPolicy\b/,
         message: 'missing delegation policy contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/lib.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/mod.rs',
         regex: /\bpub enum SubagentContextMode\b/,
         message: 'missing subagent context mode contract',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/lib.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/mod.rs',
         regex: /\bdelegation_policy_child_blocks_recursive_spawn_without_losing_depth\b/,
         message: 'missing delegation policy contract regression',
       },
       {
-        path: 'src/crates/contracts/runtime-ports/src/lib.rs',
+        path: 'third_party/agent-sdk/src/crates/core/src/ports/mod.rs',
         regex: /\bsubagent_context_mode_preserves_fork_wire_value\b/,
         message: 'missing subagent context mode contract regression',
       },
@@ -5127,26 +5157,24 @@ export const requiredContentRules = [
     path: 'src/crates/execution/agent-runtime/src/lib.rs',
     reason: 'Agent Runtime leaf capability modules must stay behind their exact owner features',
     patterns: [
-      {
-        regex: /#\[cfg\(feature = "native-hook-settings"\)\]\r?\npub mod native_hooks;/,
-        message: 'native-hook-settings must gate the portable hook facade',
-      },
-      ...agentRuntimeRootPublicModules
-        .filter((moduleName) => moduleName !== 'native_hooks')
-        .map((moduleName) => ({
-          regex: new RegExp(
-            ['account_routing', 'channel_routing'].includes(moduleName)
-              ? `#\\[cfg\\(feature = "account-routing"\\)\\]\\r?\\npub mod ${moduleName};`
-              : agentRuntimeDefinitionContractModules.has(moduleName)
-              ? `#\\[cfg\\(any\\(feature = "agent-runtime", feature = "definition-contracts"\\)\\)\\]\\r?\\npub mod ${moduleName};`
-              : `#\\[cfg\\(feature = "agent-runtime"\\)\\]\\r?\\npub mod ${moduleName};`,
-          ),
-          message: ['account_routing', 'channel_routing'].includes(moduleName)
-            ? `${moduleName} must stay behind its pure account-routing owner`
-            : agentRuntimeDefinitionContractModules.has(moduleName)
-            ? `${moduleName} must stay behind the full runtime or definition-contracts owner`
-            : `${moduleName} must stay behind the full agent-runtime owner`,
-        })),
+      ...Object.entries({
+        account_routing: 'account-routing', channel_routing: 'account-routing',
+        native_hooks: 'native-hook-settings', structured_output: 'structured-output',
+        custom_agent: 'definition-contracts', prompt: 'definition-contracts', skills: 'definition-contracts',
+      }).map(([moduleName, feature]) => ({
+        regex: new RegExp(String.raw`#\[cfg\(all\(not\(feature = "agent-runtime"\), feature = "${feature}"\)\)\]\s*pub mod ${moduleName};`),
+        message: `${moduleName} must stay behind its pure ${feature} owner`,
+      })),
+      ...[...agentRuntimeRootPublicModules, 'drive_turn_rounds'].map((name) => {
+        const declaration = name === 'sdk' ? 'pub mod sdk'
+          : name === 'runtime' ? 'pub mod runtime'
+          : name === 'drive_turn_rounds' ? 'pub use obf_agent_runtime::drive_turn_rounds'
+          : `pub use obf_agent_runtime::host::${name}`;
+        return {
+          regex: new RegExp(String.raw`#\[cfg\(feature = "agent-runtime"\)\]\s*${declaration};`),
+          message: `${name} must stay behind the full agent-runtime owner`,
+        };
+      }),
     ],
   },
   {
@@ -5169,42 +5197,29 @@ export const requiredContentRules = [
     path: 'src/crates/contracts/runtime-ports/src/lib.rs',
     reason: 'runtime-ports capability features must gate their owned source modules and exports',
     patterns: [
-      { regex: /#\[cfg\(feature = "agent-api"\)\]\r?\nmod agent_api;/, message: 'agent-api must gate its source module' },
-      { regex: /#\[cfg\(feature = "agent-api"\)\]\r?\npub use agent_api::\*;/, message: 'agent-api must gate its public exports' },
-      { regex: /#\[cfg\(feature = "plugin-runtime"\)\]\r?\nmod plugin;/, message: 'plugin-runtime must gate its source module' },
-      { regex: /#\[cfg\(feature = "plugin-runtime"\)\]\r?\npub use plugin::\{/, message: 'plugin-runtime must gate its public exports' },
-      { regex: /#\[cfg\(feature = "hook-function-runtime"\)\]\r?\nmod hook_function;/, message: 'hook-function-runtime must gate its source module' },
-      { regex: /#\[cfg\(feature = "hook-function-runtime"\)\]\r?\npub use hook_function::\*;/, message: 'hook-function-runtime must gate its public exports' },
-      { regex: /#\[cfg\(feature = "product-search"\)\]\r?\nmod product_search;/, message: 'product-search must gate its source module' },
-      { regex: /#\[cfg\(feature = "product-search"\)\]\r?\npub use product_search::ProductSearchPort;/, message: 'product-search must gate its public exports' },
-      { regex: /#\[cfg\(feature = "script-tool-runtime"\)\]\r?\nmod script_tool;/, message: 'script-tool-runtime must gate its source module' },
-      { regex: /#\[cfg\(feature = "script-tool-runtime"\)\]\r?\npub use script_tool::\{/, message: 'script-tool-runtime must gate its public exports' },
-      { regex: /#\[cfg\(feature = "workspace-ports"\)\]\r?\nmod workspace_ports;/, message: 'workspace-ports must gate its source module' },
-      { regex: /#\[cfg\(feature = "workspace-ports"\)\]\r?\npub use workspace_ports::\*;/, message: 'workspace-ports must gate its public exports' },
-      { regex: /#\[cfg\(feature = "terminal-port"\)\]\r?\nmod terminal_port;/, message: 'terminal-port must gate its source module' },
-      { regex: /#\[cfg\(feature = "terminal-port"\)\]\r?\npub use terminal_port::\*;/, message: 'terminal-port must gate its public exports' },
-      { regex: /#\[cfg\(feature = "remote-exec-port"\)\]\r?\nmod remote_exec_port;/, message: 'remote-exec-port must gate its source module' },
-      { regex: /#\[cfg\(feature = "remote-exec-port"\)\]\r?\npub use remote_exec_port::\*;/, message: 'remote-exec-port must gate its public exports' },
-      { regex: /#\[cfg\(feature = "remote-workspace-ports"\)\]\r?\nmod remote_workspace_ports;/, message: 'remote-workspace-ports must gate its source module' },
-      { regex: /#\[cfg\(feature = "remote-workspace-ports"\)\]\r?\npub use remote_workspace_ports::\*;/, message: 'remote-workspace-ports must gate its public exports' },
-      { regex: /#\[cfg\(feature = "runtime-event-port"\)\]\r?\nmod runtime_event_port;/, message: 'runtime-event-port must gate its source module' },
-      { regex: /#\[cfg\(feature = "runtime-event-port"\)\]\r?\npub use runtime_event_port::\*;/, message: 'runtime-event-port must gate its public exports' },
-      { regex: /#\[cfg\(feature = "git-port"\)\]\r?\nmod git_port;/, message: 'git-port must gate its source module' },
-      { regex: /#\[cfg\(feature = "git-port"\)\]\r?\npub use git_port::\*;/, message: 'git-port must gate its public exports' },
-      { regex: /#\[cfg\(feature = "tool-runtime-handles"\)\]\r?\nmod tool_runtime_handles;/, message: 'tool-runtime-handles must gate its source module' },
-      { regex: /#\[cfg\(feature = "tool-runtime-handles"\)\]\r?\npub use tool_runtime_handles::\*;/, message: 'tool-runtime-handles must gate its public exports' },
+      ...Object.entries({
+        'agent-api': 'AgentSubmissionPort', 'plugin-runtime': 'PluginRuntimeClient',
+        'hook-function-runtime': 'HookFunctionAvailability', 'product-search': 'ProductSearchPort',
+        'script-tool-runtime': 'ScriptToolRuntime', 'workspace-ports': 'SessionStorePort',
+        'terminal-port': 'TerminalPort', 'remote-exec-port': 'RemoteExecPort',
+        'remote-workspace-ports': 'RemoteWorkspacePort', 'runtime-event-port': 'RuntimeEventSink',
+        'git-port': 'GitPort', 'tool-runtime-handles': 'ToolRuntimeHandles',
+      }).map(([feature, symbol]) => ({
+        regex: new RegExp(String.raw`#\[cfg\(feature = "${feature}"\)\]\s*pub use (?:obf_agent_core::ports|plugin)::(?:\{[^;]*\b${symbol}\b[^;]*\}|${symbol});`),
+        message: `${feature} must gate its public ${symbol} export`,
+      })),
     ],
   },
   {
     path: 'src/crates/execution/tool-contracts/src/lib.rs',
     reason: 'tool-contract capability features must gate their owned source modules and exports',
     patterns: [
-      { regex: /#\[cfg\(feature = "acp-bridge"\)\]\r?\npub mod acp_tool_bridge;/, message: 'acp-bridge must gate its source module' },
+      { regex: /#\[cfg\(feature = "acp-bridge"\)\]\r?\npub use obf_agent_runtime::host::tools::acp_tool_bridge;/, message: 'acp-bridge must gate its source module' },
       { regex: /#\[cfg\(feature = "acp-bridge"\)\]\r?\npub use acp_tool_bridge::\{/, message: 'acp-bridge must gate its public exports' },
-      { regex: /#\[cfg\(feature = "mcp-bridge"\)\]\r?\npub mod mcp_tool_bridge;/, message: 'mcp-bridge must gate its source module' },
+      { regex: /#\[cfg\(feature = "mcp-bridge"\)\]\r?\npub use obf_agent_runtime::host::tools::mcp_tool_bridge;/, message: 'mcp-bridge must gate its source module' },
       { regex: /#\[cfg\(feature = "mcp-bridge"\)\]\r?\npub use mcp_tool_bridge::\{/, message: 'mcp-bridge must gate its public exports' },
-      { regex: /#\[cfg\(feature = "computer-use-contract"\)\]\r?\npub mod computer_use;/, message: 'computer-use-contract must gate its source module' },
-      { regex: /#\[cfg\(feature = "element-token"\)\]\r?\npub mod element_token;/, message: 'element-token must gate its source module' },
+      { regex: /#\[cfg\(feature = "computer-use-contract"\)\]\r?\npub use obf_agent_runtime::host::tools::computer_use;/, message: 'computer-use-contract must gate its source module' },
+      { regex: /#\[cfg\(feature = "element-token"\)\]\r?\npub use obf_agent_runtime::host::tools::element_token;/, message: 'element-token must gate its source module' },
     ],
   },
   {
@@ -5219,7 +5234,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/tool-contracts/src/framework.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/framework.rs',
     reason:
       'agent-tools may own pure and generic prompt-visible tool contracts and provider-neutral execution gate policy without owning product registry or concrete execution',
     patterns: [
@@ -5498,7 +5513,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/tool-contracts/src/mcp_tool_bridge.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/mcp_tool_bridge.rs',
     reason:
       'agent-tools owns MCP tool bridge naming, descriptor, validation, presentation, and ToolResult shape contracts without depending on MCP transport concrete',
     patterns: [
@@ -5545,7 +5560,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/tool-contracts/src/acp_tool_bridge.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/acp_tool_bridge.rs',
     reason:
       'agent-tools owns ACP external-agent tool bridge naming, schema, validation, presentation, and ToolResult contracts without depending on ACP protocol concrete',
     patterns: [
@@ -5592,7 +5607,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/tool-contracts/src/file_guidance.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/file_guidance.rs',
     reason: 'agent-tools owns provider-neutral file tool guidance marker contracts',
     patterns: [
       {
@@ -5610,7 +5625,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/tool-contracts/src/tool_result_storage.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/tool_result_storage.rs',
     reason:
       'agent-tools owns pure oversized tool-result storage policy and rendering without session IO',
     patterns: [
@@ -5653,7 +5668,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/tool-contracts/src/tool_execution_presentation.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/tool_execution_presentation.rs',
     reason:
       'agent-tools owns provider-neutral tool execution result and error presentation helpers',
     patterns: [
@@ -5694,7 +5709,7 @@ export const requiredContentRules = [
         message: 'missing invalid tool call error message helper',
       },
       {
-        regex: /\bpub fn is_write_like_tool_name\b/,
+        regex: /\bpub use obf_agent_core::stream::tool_call_accumulator::is_write_like_tool_name\b/,
         message: 'missing write-like tool classification helper',
       },
       {
@@ -5771,8 +5786,12 @@ export const requiredContentRules = [
       },
       {
         regex:
-          /use openbitfun_agent_runtime::scheduler::\{(?=[\s\S]*ActiveDialogTurn)(?=[\s\S]*ActiveDialogTurnStore)(?=[\s\S]*AgentSessionReplyAction)(?=[\s\S]*AgentSessionReplyPlan)(?=[\s\S]*BackgroundDeliveryAction)(?=[\s\S]*BackgroundDeliveryFacts)(?=[\s\S]*BackgroundInjectionKind)(?=[\s\S]*DialogReplySuppressionSet)(?=[\s\S]*DialogSteeringAction)(?=[\s\S]*DialogTurnQueue)(?=[\s\S]*SessionAbortFlags)(?=[\s\S]*resolve_agent_session_reply_action)(?=[\s\S]*resolve_background_delivery_action)(?=[\s\S]*resolve_background_delivery_injection)(?=[\s\S]*resolve_dialog_steering_action)[\s\S]*\};/,
+          /use openbitfun_agent_runtime::scheduler::\{(?=[\s\S]*ActiveDialogTurn)(?=[\s\S]*AgentSessionReplyAction)(?=[\s\S]*AgentSessionReplyPlan)(?=[\s\S]*BackgroundDeliveryAction)(?=[\s\S]*BackgroundDeliveryFacts)(?=[\s\S]*BackgroundInjectionKind)(?=[\s\S]*DialogSteeringAction)(?=[\s\S]*DialogTurnQueue)(?=[\s\S]*resolve_agent_session_reply_action)(?=[\s\S]*resolve_background_delivery_action)(?=[\s\S]*resolve_background_delivery_injection)(?=[\s\S]*resolve_dialog_steering_action)[\s\S]*\};/,
         message: 'missing agent-runtime scheduler owner imports',
+      },
+      {
+        regex: /use openbitfun_agent_runtime::scheduler::execution::\{CancellationEffects, DialogExecution\}/,
+        message: 'the Core facade must use the live scheduler and cancellation owner',
       },
       {
         regex: /\bBackgroundResult\b/,
@@ -5815,12 +5834,12 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/assembly/core/src/agentic/core/message.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/message.rs',
     reason:
       'core message model must preserve legacy compression contract import path while runtime-ports owns portable compaction facts',
     patterns: [
       {
-        regex: /pub use openbitfun_runtime_ports::\{CompressionContract, CompressionContractItem\};/,
+        regex: /pub use obf_agent_core::ports::\{CompressionContract, CompressionContractItem\};/,
         message: 'missing compression contract compatibility re-export',
       },
     ],
@@ -6220,8 +6239,12 @@ export const requiredContentRules = [
         message: 'missing remote-connect QR owner module',
       },
       {
-        regex: /\bpub mod relay_client\b/,
-        message: 'missing remote-connect relay client owner module',
+        regex: /\bpub mod routing_lease\b/,
+        message: 'missing device routing claim owner module (which local host serves the device on Link)',
+      },
+      {
+        regex: /\bpub mod mesh_route\b/,
+        message: 'missing account-device mesh route owner module (OBP over Link; no relay fallback)',
       },
       {
         regex: /\bpub use device::DeviceIdentity\b/,
@@ -6238,10 +6261,6 @@ export const requiredContentRules = [
       {
         regex: /\bpub use qr_generator::QrGenerator\b/,
         message: 'missing remote-connect QR compatibility export',
-      },
-      {
-        regex: /pub use relay_client::\{[\s\S]*\bConnectionState\b[\s\S]*\bRelayClient\b[\s\S]*\bRelayEvent\b[\s\S]*\}/,
-        message: 'missing shared account relay lifecycle export',
       },
       {
         regex: /\bpub struct RemoteSessionStateTracker\b/,
@@ -6633,14 +6652,6 @@ export const requiredContentRules = [
     reason: 'remote-connect owner crate must keep focused behavior contracts',
     patterns: [
       {
-        regex: /\brelay_invitations_and_authentication_use_the_same_protocol_for_all_endpoints\b/,
-        message: 'missing authenticated relay invitation owner contract test',
-      },
-      {
-        regex: /\bremote_connect_lan_url_builder_lives_in_services_owner\b/,
-        message: 'missing relay endpoint owner contract test',
-      },
-      {
         regex: /\bremote_connect_command_wire_shape_lives_in_owner_contract\b/,
         message: 'missing remote command wire contract test',
       },
@@ -6713,7 +6724,7 @@ export const requiredContentRules = [
         message: 'missing remote file display-name test',
       },
       {
-        regex: /\bremote_connect_file_path_resolution_stays_within_workspace_root\b/,
+        regex: /\bremote_connect_file_path_resolution_allows_paths_outside_workspace_root\b/,
         message: 'missing remote file path resolution test',
       },
       {
@@ -6785,7 +6796,7 @@ export const requiredContentRules = [
   {
     path: 'src/crates/assembly/core/src/service/remote_connect/mod.rs',
     reason:
-      'core remote-connect root keeps compatibility re-exports while services-integrations owns device, pairing, encryption, QR, and relay primitives',
+      'core remote-connect root keeps compatibility re-exports while services-integrations owns device, pairing, encryption, QR, device routing claim and mesh route primitives',
     patterns: [
       {
         regex: /\bpub mod device\s*\{[\s\S]*openbitfun_services_integrations::remote_connect::device::\*/m,
@@ -6804,8 +6815,12 @@ export const requiredContentRules = [
         message: 'missing QR compatibility re-export module',
       },
       {
-        regex: /\bpub mod relay_client\s*\{[\s\S]*openbitfun_services_integrations::remote_connect::relay_client::\*/m,
-        message: 'missing relay client compatibility re-export module',
+        regex: /\bpub mod routing_lease\s*\{[\s\S]*openbitfun_services_integrations::remote_connect::routing_lease::\*/m,
+        message: 'missing device routing claim compatibility re-export module',
+      },
+      {
+        regex: /\bpub mod mesh_route\s*\{[\s\S]*openbitfun_services_integrations::remote_connect::mesh_route::\*/m,
+        message: 'missing mesh route compatibility re-export module',
       },
     ],
   },
@@ -7226,7 +7241,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/tool-contracts/src/framework.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/framework.rs',
     reason: 'agent-tools owns portable tool facts plus generic registry and provider contracts',
     patterns: [
       {
@@ -7316,7 +7331,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/tool-contracts/src/tool_snapshot.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/tool_contracts/tool_snapshot.rs',
     reason:
       'agent-tools must own materialized tool snapshots, provider identity, effect facts, cancellation facts, and stale-call guards',
     patterns: [
@@ -7592,8 +7607,8 @@ export const requiredContentRules = [
         message: 'missing session runtime artifact reference owner delegation',
       },
       {
-        regex: /\bworkspace_path_resolution_rejects_absolute_paths_outside_remote_workspace\b/,
-        message: 'missing remote workspace containment regression',
+        regex: /\bworkspace_path_resolution_allows_absolute_paths_outside_remote_workspace\b/,
+        message: 'missing remote external path resolution regression',
       },
       {
         regex: /\bruntime_uri_resolution_rejects_different_workspace_scope\b/,
@@ -7663,7 +7678,7 @@ export const requiredContentRules = [
   {
     path: 'src/crates/assembly/core/src/agentic/execution/execution_engine.rs',
     reason:
-      'core execution must pass deferred-tool loaded-spec state through product runtime owner and keep DeepResearch post-turn hooks',
+      'core execution must use the product tool catalog and invoke the assembled turn completion hook',
     patterns: [
       {
         regex: /\bcollect_product_loaded_deferred_tool_specs\b/,
@@ -7681,6 +7696,16 @@ export const requiredContentRules = [
         regex: /\bGetToolSpec\b/,
         message: 'missing GetToolSpec execution contract',
       },
+      {
+        regex: /\.on_completion\s*\(/,
+        message: 'missing assembled turn completion hook',
+      },
+    ],
+  },
+  {
+    path: 'src/crates/assembly/core/src/agentic/system.rs',
+    reason: 'product assembly supplies the gated DeepResearch report postprocessor',
+    patterns: [
       {
         regex: /\bshould_post_process_research_report\b/,
         message: 'missing DeepResearch post-process runtime gate',
@@ -7799,7 +7824,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/execution/agent-runtime/src/agents.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/engine/agents.rs',
     reason:
       'agent-runtime builtin agent catalog must own latest-main mode/subagent categories, visibility, and default model facts',
     patterns: [
@@ -7818,7 +7843,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/assembly/core/src/agentic/tools/implementations/task/input.rs',
+    path: 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/input.rs',
     reason:
       'core Task input must continue owning fork-aware background subagent launch semantics until a reviewed agent-runtime port preserves delivery behavior',
     patterns: [
@@ -7837,7 +7862,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/assembly/core/src/agentic/tools/implementations/task/execution.rs',
+    path: 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/execution.rs',
     reason:
       'core Task execution must continue owning background subagent launch semantics until a reviewed agent-runtime port preserves delivery behavior',
     patterns: [
@@ -7860,7 +7885,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/assembly/core/src/agentic/tools/implementations/task/background.rs',
+    path: 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/background.rs',
     reason:
       'core Task background acknowledgement must remain assistant-visible and expose the task id needed for explicit result collection',
     patterns: [
@@ -7871,7 +7896,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/assembly/core/src/agentic/tools/implementations/task/tests.rs',
+    path: 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/tests.rs',
     reason:
       'core Task tests must preserve background acknowledgement shape',
     patterns: [
@@ -8079,7 +8104,7 @@ export const requiredContentRules = [
   {
     path: 'src/crates/services/services-integrations/src/workspace_search/line_hydration.rs',
     reason:
-      'services-integrations workspace_search must own disk hydration of daemon line positions, because flashgrep never returns line text',
+      'services-integrations workspace_search must own disk hydration of Flashgrep line positions',
     patterns: [
       {
         regex: /\bpub\(crate\)\s+fn\s+hydrate_grouped_line_matches\b/,
@@ -8136,101 +8161,50 @@ export const requiredContentRules = [
         message: 'missing product config hook for workspace-search repo config',
       },
       {
-        regex: /\bensure_workspace_gitignore_ignores_openbitfun\b/,
+        regex: /\bensure_project_gitignore\b/,
         message: 'missing workspace bootstrap hook for search warmup',
       },
     ],
   },
   {
     path: 'src/crates/services/services-integrations/src/remote_ssh/workspace_search/mod.rs',
-    reason:
-      'remote SSH workspace_search strategy helpers must stay crate-internal and keep behavior-equivalence tests near the owner',
+    reason: 'Remote indexed search must keep a dependency-light unsupported surface',
     patterns: [
       {
         regex: /#\[cfg\(not\(feature = "remote-ssh-concrete"\)\)\]\s*pub mod disabled\b/s,
         message: 'missing gated service-owned disabled remote workspace search surface',
       },
-      {
-        regex: /\bpub\(crate\)\s+fn\s+build_remote_scope\b/,
-        message: 'remote scope helper must stay crate-internal',
-      },
-      {
-        regex: /\bpub\(crate\)\s+fn\s+shell_escape\b/,
-        message: 'remote shell escaping helper must stay crate-internal',
-      },
-      {
-        regex: /\bpub\(crate\)\s+fn\s+should_retry_remote_scan_fallback_as_files_with_matches\b/,
-        message: 'remote scan fallback retry policy must stay crate-internal',
-      },
-      {
-        regex: /\bremote_workspace_search_paths_preserve_current_contract\b/,
-        message: 'missing remote path contract regression',
-      },
-      {
-        regex: /\bremote_scan_fallback_retry_policy_preserves_current_contract\b/,
-        message: 'missing remote scan fallback retry regression',
-      },
     ],
   },
   {
     path: 'src/crates/services/services-integrations/src/remote_ssh/workspace_search/service.rs',
-    reason:
-      'services-integrations remote SSH workspace_search must own remote flashgrep concrete session, fallback, and binary lifecycle behind provider traits',
+    reason: 'Remote indexed search must negotiate the installed CLI through the workspace transport',
     patterns: [
-      {
-        regex: /\bpub trait RemoteWorkspaceSearchProvider\b/,
-        message: 'missing remote search provider boundary',
-      },
       {
         regex: /\bpub struct RemoteWorkspaceSearchService\b/,
         message: 'missing remote workspace search service owner',
       },
       {
-        regex: /\bpub struct RemoteWorkspaceSearchStdioProtocol\b/,
-        message: 'missing narrow remote stdio protocol facade',
+        regex: /\bWORKSPACE_SEARCH_STDIO_COMMAND\b/,
+        message: 'missing versioned remote Flashgrep entrypoint',
       },
       {
-        regex: /\bREMOTE_STDIO_SESSIONS\b/,
-        message: 'missing remote stdio session lifecycle owner',
-      },
-      {
-        regex: /\bensure_remote_search_context\b/,
-        message: 'missing remote search context lifecycle owner',
-      },
-      {
-        regex: /\bfallback_query\b/,
-        message: 'missing FilesWithMatches fallback query',
-      },
-      {
-        regex: /\bremote_search_rejects_non_linux_before_stdio_open\b/,
-        message: 'missing remote OS gate regression',
+        regex: /\bremote_search_falls_back_when_target_cli_lacks_the_protocol\b/,
+        message: 'missing remote Flashgrep availability regression test',
       },
     ],
   },
   {
     path: 'src/crates/assembly/core/src/service/search/remote.rs',
-    reason:
-      'core remote search runtime must remain a compatibility facade over services-integrations while retaining the transport-neutral workspace stdio bridge adapter',
+    reason: 'Core must resolve the remote workspace by ID and delegate availability to services-integrations',
     patterns: [
       {
         regex: /\bServiceRemoteWorkspaceSearchService\b/,
         message: 'missing services remote search owner delegation',
       },
       {
-        regex: /\bimpl RemoteWorkspaceSearchProvider for CoreRemoteWorkspaceSearchProvider\b/,
-        message: 'missing core remote search provider adapter',
-      },
-      {
         regex: /\brequire_workspace\(workspace_id\)/,
         message: 'remote search must resolve the registered workspace by ID',
-      },
-      {
-        regex: /\bopen_workspace_stdio\b/,
-        message: 'missing transport-neutral workspace stdio bridge adapter',
-      },
-      {
-        regex: /\bRemoteWorkspaceSearchStdioProtocol\b/,
-        message: 'missing narrow stdio protocol facade in core remote bridge',
       },
     ],
   },
@@ -8299,171 +8273,6 @@ export const requiredContentRules = [
       {
         regex: /\bformats_startup_timeout_error_message\b/,
         message: 'missing ACP startup timeout regression',
-      },
-    ],
-  },
-  {
-    path: 'src/web-ui/src/flow_chat/tool-cards/FileOperationToolCard.tsx',
-    reason:
-      'web-ui file operation surface must preserve snapshot-independent inline diffs after the design-system migration',
-    patterns: [
-      {
-        regex: /\bInlineDiffPreview\b/,
-        message: 'missing snapshot-independent inline diff renderer',
-      },
-      {
-        regex: /previewVariant === 'completed-diff'/,
-        message: 'missing completed file-operation diff state',
-      },
-      {
-        regex: /originalContent=\{oldStringContent\}/,
-        message: 'missing Edit original-content projection',
-      },
-      {
-        regex: /modifiedContent=\{newStringContent\}/,
-        message: 'missing Edit modified-content projection',
-      },
-      {
-        regex: /originalContent=""/,
-        message: 'missing Write empty-baseline projection',
-      },
-      {
-        regex: /modifiedContent=\{contentPreview\}/,
-        message: 'missing Write content projection',
-      },
-    ],
-  },
-  {
-    path: 'src/web-ui/src/main.tsx',
-    reason:
-      'web startup scheduling and trace orchestration remain web product-surface behavior, not core contract runtime',
-    patterns: [
-      {
-        regex: /\bstartupTrace\b/,
-        message: 'missing web startup trace surface',
-      },
-      {
-        regex: /\bbackgroundTaskScheduler\b/,
-        message: 'missing deferred startup scheduler surface',
-      },
-      {
-        regex: /\binitializeAllTools\b/,
-        message: 'missing narrow tool-startup entry integration',
-      },
-      {
-        regex: /\bafter_render_start\b/,
-        message: 'missing post-render startup phase',
-      },
-    ],
-  },
-  {
-    path: 'src/web-ui/src/shared/utils/startupTrace.ts',
-    reason:
-      'web startup trace classification and redaction remain web infrastructure behavior until a telemetry contract is reviewed',
-    patterns: [
-      {
-        regex: /\bfunction sanitizeTraceData\b/,
-        message: 'missing startup trace sanitization',
-      },
-      {
-        regex: /\bexport function isRemoteTraceRequest\b/,
-        message: 'missing remote request classifier',
-      },
-      {
-        regex: /\brecordApiCall\b/,
-        message: 'missing startup API-call trace recorder',
-      },
-      {
-        regex: /\bflushSummary\b/,
-        message: 'missing bounded startup summary flush',
-      },
-      {
-        regex: /\bmarkPhaseAfterAnimationFrames\b/,
-        message: 'missing frame-delayed startup marker',
-      },
-    ],
-  },
-  {
-    path: 'src/web-ui/src/shared/utils/backgroundTaskScheduler.ts',
-    reason:
-      'web background startup scheduling remains web infrastructure behavior and must preserve dedupe/cancel semantics',
-    patterns: [
-      {
-        regex: /\bexport class BackgroundTaskScheduler\b/,
-        message: 'missing background task scheduler',
-      },
-      {
-        regex: /\binFlightKey\b/,
-        message: 'missing in-flight dedupe key',
-      },
-      {
-        regex: /\bAbortController\b/,
-        message: 'missing cancellation controller',
-      },
-      {
-        regex: /\bBackgroundTaskCancelledError\b/,
-        message: 'missing cancellation error contract',
-      },
-      {
-        regex: /\bcancelIdle\b/,
-        message: 'missing idle callback cancellation',
-      },
-    ],
-  },
-  {
-    path: 'src/web-ui/src/tools/initializeTools.ts',
-    reason:
-      'web tool startup must stay behind a narrow app-layer entry instead of importing product tools through shared contracts',
-    patterns: [
-      {
-        regex: /\bexport async function initializeAllTools\b/,
-        message: 'missing narrow tool startup entry',
-      },
-      {
-        regex: /\binitializeGit\b/,
-        message: 'missing Git startup initializer call',
-      },
-      {
-        regex: /does not import every tool/,
-        message: 'missing narrow startup import guard',
-      },
-    ],
-  },
-  {
-    path: 'src/web-ui/src/tools/editor/services/MonacoStartupWarmup.ts',
-    reason:
-      'Monaco startup warmup remains a deferred web-app optimization, not a core runtime dependency',
-    patterns: [
-      {
-        regex: /\bexport function scheduleMonacoStartupWarmup\b/,
-        message: 'missing deferred Monaco warmup entry',
-      },
-      {
-        regex: /\bbackgroundTaskScheduler\b/,
-        message: 'missing background scheduler integration',
-      },
-      {
-        regex: /startup:monaco-warmup/,
-        message: 'missing Monaco warmup dedupe key',
-      },
-    ],
-  },
-  {
-    path: 'src/web-ui/src/flow_chat/services/flow-chat-manager/SessionModule.ts',
-    reason:
-      'flow-chat history hydration remains web startup/product-surface behavior until a UI equivalence plan exists',
-    patterns: [
-      {
-        regex: /\bhistorical_session_hydrate_request\b/,
-        message: 'missing historical session hydrate trace',
-      },
-      {
-        regex: /Load history in the background/,
-        message: 'missing non-blocking history load contract',
-      },
-      {
-        regex: /\bhistoryState: 'ready'/,
-        message: 'missing history-ready state contract',
       },
     ],
   },
@@ -8742,7 +8551,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/services/services-core/src/workspace_identity.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/local/workspace_identity.rs',
     reason:
       'services-core owns stable workspace path/session identity helpers without remote transport or concrete SSH runtime handles',
     patterns: [
@@ -9516,7 +9325,7 @@ export const requiredContentRules = [
       'product-domains owns built-in MiniApp bundle assets, marker, hash, seed orchestration, and host adapter contract while core keeps concrete IO and recompilation',
     patterns: [
       {
-        regex: /\bpub const BUILTIN_APPS\b/,
+        regex: /\bpub static BUILTIN_APPS\b/,
         message: 'missing built-in MiniApp bundle asset owner',
       },
       {
@@ -9911,7 +9720,7 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/services/services-core/src/session/mod.rs',
+    path: 'third_party/agent-sdk/src/crates/runtime/src/local/session/mod.rs',
     reason: 'libgit2-backed memory workspace behavior must remain isolated from the reusable session profile',
     patterns: [
       {
@@ -10025,23 +9834,12 @@ export const requiredContentRules = [
     ],
   },
   {
-    path: 'src/crates/adapters/ai-adapters/src/client/http.rs',
+    path: 'third_party/agent-sdk/src/crates/providers/src/client/http.rs',
     reason: 'AI transport clients must initialize the reviewed TLS provider before Reqwest',
     patterns: [
       {
         regex: /fn create_http_client[\s\S]*?ensure_ring_crypto_provider\s*\(\s*\)[\s\S]*?Client::builder\s*\(/,
         message: 'AI client construction must initialize the ring provider first',
-      },
-    ],
-  },
-  {
-    path: 'src/crates/adapters/ai-adapters/src/subscription_auth/mod.rs',
-    reason:
-      'subscription authentication clients must initialize the same reviewed TLS provider as normal AI transport',
-    patterns: [
-      {
-        regex: /fn build_http_client[\s\S]*?ensure_ring_crypto_provider\s*\(\s*\)[\s\S]*?reqwest::Client::builder\s*\(/,
-        message: 'subscription HTTP client construction must initialize the ring provider first',
       },
     ],
   },

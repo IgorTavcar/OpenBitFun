@@ -1,17 +1,15 @@
 ---
 name: agent-browser
-description: Browser automation CLI for AI agents. Use when the user needs to interact with websites, including navigating pages, filling forms, clicking buttons, taking screenshots, extracting data, testing web apps, or automating any browser task. Triggers include requests to "open a website", "fill out a form", "click a button", "take a screenshot", "scrape data from a page", "test this web app", "login to a site", "automate browser actions", or any task requiring programmatic web interaction. Also use for exploratory testing, dogfooding, QA, bug hunts, or reviewing app quality. Also use for automating Electron desktop apps (VS Code, Slack, Discord, Notion, Spotify), checking Slack unreads, sending Slack messages, searching Slack conversations, running browser automation in Vercel Sandbox microVMs, or using AWS Bedrock AgentCore cloud browsers. Prefer OpenBitFun's ControlHub browser domain for web automation when it is available; use agent-browser only when ControlHub is unavailable or for supported Electron automation, and use OpenBitFun ComputerUse for native desktop UI that agent-browser cannot reach.
-allowed-tools: ExecCommand(agent-browser:*), ExecCommand(npx agent-browser:*)
-hidden: true
+description: Browser automation CLI for AI agents (Chrome/Chromium via CDP, Electron apps, Slack workspaces, cloud browsers). Prefer OpenBitFun ControlHub for ordinary web pages and ComputerUse for native desktop UI; use agent-browser when explicitly requested, for Electron/cloud browsers, or when ControlHub is unavailable.
 ---
 
 # agent-browser
 
 Fast browser automation CLI for AI agents. Chrome/Chromium via CDP with accessibility-tree snapshots and compact `@eN` element refs.
 
-`ControlHub`'s browser domain is OpenBitFun's default path for ordinary web pages, so this skill is opt-in and you are reading it because it was invoked explicitly — proceed with agent-browser for this task. It is the right tool for Electron desktop apps, Slack workspace automation, and cloud browsers, which `ControlHub` does not cover. The two stacks use separate browser instances, element refs, and login state, so do not mix them within one task.
+Use `ControlHub`'s browser domain when available for ordinary web pages. Use `agent-browser` when `ControlHub` is unavailable (for example in `SwarmWorker`), when explicitly requested, or for Electron desktop apps, Slack workspace automation, and cloud browsers. The two stacks use separate browser instances, element refs, and login state, so do not mix them within one task.
 
-Install only after user approval: `npm i -g agent-browser@0.32.3 && agent-browser install`
+Install only after user approval (if running as a delegated worker without user interaction, report the missing prerequisite to the parent instead of installing): `npm i -g agent-browser@0.32.3 && agent-browser install`
 
 If the CLI is unavailable and the user declines installation, explain the missing prerequisite and offer a non-browser fallback; do not silently switch tools.
 

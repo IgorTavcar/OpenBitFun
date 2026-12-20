@@ -21,11 +21,13 @@
  * DeepSeek session, and that is the wrong place to find out. Set
  * `OPENBITFUN_SKIP_DSH_PROFILE=1` to opt out deliberately.
  *
- * Official `desktop:build` compiles this via `frontend:build-all`. desktop:dev
- * and cargo check do not: the profile is not a compile-time Tauri resource.
+ * The native desktop packaging scripts run it and copy the profile to
+ * `resources/dsh-profile` (`scripts/desktop-nsh-package-common.mjs`).
+ * desktop:dev and cargo check do not compile it: the profile is not a
+ * compile-time resource.
  * Local DeepSeek sessions run this script explicitly. A stamped profile whose
- * inputs have not changed is left alone — the same mtime short-circuit
- * mobile-web uses. Escape hatches: `--force` /
+ * inputs have not changed is left alone (an mtime short-circuit).
+ * Escape hatches: `--force` /
  * `OPENBITFUN_DSH_PROFILE_FORCE_BUILD=1`.
  */
 
@@ -219,6 +221,23 @@ function main() {
     process.stdout.write('[dsh-profile] skipped (this build ships no DeepSeek bridge)\n');
     mkdirSync(OUT_DIR, { recursive: true });
     writeFileSync(path.join(OUT_DIR, 'NOT-BUILT.md'), PLACEHOLDER);
+    return;
+  }
+
+  if (process.env.OPENBITFUN_PREBUILT_UI === '1') {
+    const stampPath = path.join(OUT_DIR, STAMP_FILENAME);
+    if (!existsSync(stampPath)) {
+      fail(`OPENBITFUN_PREBUILT_UI=1 requires a prebuilt dsh-profile stamp at ${stampPath}`, 1);
+    }
+    try {
+      const stamp = JSON.parse(readFileSync(stampPath, 'utf8'));
+      if (typeof stamp.profile !== 'string' || stamp.profile === '' || typeof stamp.content !== 'string' || stamp.content === '') {
+        fail(`Prebuilt dsh-profile stamp at ${stampPath} is incomplete`, 1);
+      }
+    } catch {
+      fail(`Prebuilt dsh-profile stamp at ${stampPath} is unreadable`, 1);
+    }
+    process.stdout.write('[dsh-profile] prebuilt (OPENBITFUN_PREBUILT_UI=1)\n');
     return;
   }
 

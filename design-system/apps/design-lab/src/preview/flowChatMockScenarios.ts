@@ -1,11 +1,10 @@
-import { execScenarios, type ExecScenario } from '@openbitfun/flow-chat-presentation/scenarios';
-import type { ExecToolSnapshot } from '@openbitfun/flow-chat-presentation/exec';
+import { execScenarios, type ExecScenario, type ExecScenarioStep } from '@openbitfun/flow-chat-presentation/scenarios';
 
 export type FlowChatMockPhase = 'thinking' | 'exploring' | 'question' | 'editing' | 'command' | 'result';
 export interface FlowChatMockStep {
   phase: FlowChatMockPhase;
   at: number;
-  command?: ExecToolSnapshot;
+  command?: ExecScenarioStep['item'];
 }
 export interface FlowChatMockScenario {
   id: 'completed' | 'running' | 'question' | 'error' | 'cancelled';

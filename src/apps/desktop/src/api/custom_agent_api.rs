@@ -1,5 +1,6 @@
-use super::subagent_api::local_workspace_from_request;
+use super::subagent_api::optional_local_workspace_from_request;
 use crate::api::app_state::AppState;
+use crate::host::State;
 use log::{debug, warn};
 use openbitfun_core::agentic::agents::{
     custom_agent_model_or_default, custom_agent_review_writable_tools, default_custom_agent_tools,
@@ -8,8 +9,6 @@ use openbitfun_core::agentic::agents::{
 };
 use serde::Deserialize;
 use std::collections::HashSet;
-use tauri::State;
-
 const AGENT_ID_REGEX: &str = "^[a-zA-Z][a-zA-Z0-9_-]*$";
 
 fn reject_external_agent_mutation(
@@ -112,12 +111,12 @@ pub struct GetCustomAgentDetailRequest {
     pub workspace_path: Option<String>,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_custom_agent_detail(
     state: State<'_, AppState>,
     request: GetCustomAgentDetailRequest,
 ) -> Result<CustomAgentDetail, String> {
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
@@ -151,7 +150,7 @@ pub struct CreateCustomAgentRequest {
     pub workspace_path: Option<String>,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn create_custom_agent(
     state: State<'_, AppState>,
     request: CreateCustomAgentRequest,
@@ -166,7 +165,7 @@ pub async fn create_custom_agent(
         return Err("Prompt cannot be empty".to_string());
     }
 
-    let workspace = local_workspace_from_request(
+    let (workspace, is_local_workspace) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
@@ -177,8 +176,15 @@ pub async fn create_custom_agent(
     if request.kind == CustomAgentKind::Mode && level == CustomAgentLevel::Project {
         return Err("Custom modes do not support project level".to_string());
     }
-    if level == CustomAgentLevel::Project && workspace.is_none() {
-        return Err("Project-level Agent requires opening a workspace first".to_string());
+    if level == CustomAgentLevel::Project {
+        if !is_local_workspace {
+            return Err(
+                "Project-level custom agents are not supported for remote workspaces yet".into(),
+            );
+        }
+        if workspace.is_none() {
+            return Err("Project-level Agent requires opening a workspace first".to_string());
+        }
     }
 
     state
@@ -318,7 +324,7 @@ pub struct UpdateCustomAgentRequest {
     pub workspace_path: Option<String>,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn update_custom_agent(
     state: State<'_, AppState>,
     request: UpdateCustomAgentRequest,
@@ -331,7 +337,7 @@ pub async fn update_custom_agent(
         return Err("Prompt cannot be empty".to_string());
     }
 
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
@@ -393,13 +399,13 @@ pub struct DeleteCustomAgentRequest {
     pub workspace_path: Option<String>,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn delete_custom_agent(
     state: State<'_, AppState>,
     request: DeleteCustomAgentRequest,
 ) -> Result<(), String> {
     let agent_id = request.agent_id;
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
@@ -459,12 +465,12 @@ pub struct ReloadCustomAgentsRequest {
     pub workspace_path: Option<String>,
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn reload_custom_agents(
     state: State<'_, AppState>,
     request: ReloadCustomAgentsRequest,
 ) -> Result<(), String> {
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),

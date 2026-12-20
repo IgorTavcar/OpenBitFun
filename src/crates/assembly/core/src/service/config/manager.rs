@@ -810,6 +810,10 @@ impl ConfigManager {
         }
         let mut candidate = self.config_with_value(path, json_value)?;
         let config = &mut candidate.config;
+        if path == "ai.btw" || path.starts_with("ai.btw.") {
+            openbitfun_config_contracts::btw::validate_model_selection(&config.ai)
+                .map_err(OpenBitFunError::validation)?;
+        }
         // Whole-document/AI replacements are ingestion boundaries, like import.
         // Ordinary field updates must not perform legacy migration.
         if path.is_empty() || path == "ai" {
@@ -879,17 +883,11 @@ impl ConfigManager {
 
     async fn commit_candidate(
         &mut self,
-        mut candidate: ConfigCandidate,
+        candidate: ConfigCandidate,
         path: Option<&str>,
     ) -> OpenBitFunResult<()> {
         openbitfun_config_contracts::channel_routing::validate_channel_routes(
             &candidate.config.ai.models,
-        )
-        .map_err(OpenBitFunError::config)?;
-        openbitfun_config_contracts::account_pool::reconcile_account_pool_revisions(
-            &self.config.ai.models,
-            &mut candidate.config.ai.models,
-            path.is_some(),
         )
         .map_err(OpenBitFunError::config)?;
         let previous_sources =
@@ -899,7 +897,7 @@ impl ConfigManager {
             return Err(error);
         }
         self.load_diagnostics
-            .retain(|diagnostic| diagnostic.code != "SUBSCRIPTION_ACCOUNT_BINDING_UNSUPPORTED");
+            .retain(|diagnostic| diagnostic.code != "MODEL_CHANNEL_BINDING_UNSUPPORTED");
         for diagnostic in candidate.diagnostics {
             if !self.load_diagnostics.contains(&diagnostic) {
                 self.load_diagnostics.push(diagnostic);
@@ -1066,7 +1064,8 @@ impl ConfigManager {
         config: &GlobalConfig,
         path: &str,
     ) -> OpenBitFunResult<serde_json::Value> {
-        let config_value = serde_json::to_value(config)
+        let config_value = config
+            .settings_value()
             .map_err(|e| OpenBitFunError::config(format!("Failed to serialize config: {}", e)))?;
 
         if path.is_empty() {
@@ -1095,7 +1094,9 @@ impl ConfigManager {
             return self.parse_candidate(value);
         }
 
-        let mut config_value = serde_json::to_value(&self.config)
+        let mut config_value = self
+            .config
+            .settings_value()
             .map_err(|e| OpenBitFunError::config(format!("Failed to serialize config: {}", e)))?;
 
         let keys: Vec<&str> = path.split('.').filter(|k| !k.is_empty()).collect();
@@ -1356,210 +1357,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn account_pool_edits_advance_on_disk_and_reject_stale_writes() {
-        use openbitfun_config_contracts::{
-            AIModelConfig, AuthConfig, ModelCapability, SubscriptionProvider,
-        };
-        let temp = tempfile::tempdir().unwrap();
-        let paths = Arc::new(PathManager::with_user_root_for_tests(
-            temp.path().join("pool"),
-        ));
-        let mut manager = ConfigManager::new(manager_settings(paths.clone()))
-            .await
-            .unwrap();
-        let pool = AIModelConfig {
-            id: "pool-model".into(),
-            name: "Codex pool".into(),
-            provider: "responses".into(),
-            model_name: "fixture-model".into(),
-            base_url: "https://chatgpt.com/backend-api/codex".into(),
-            enabled: true,
-            capabilities: vec![ModelCapability::TextChat],
-            auth: AuthConfig::SubscriptionPool {
-                provider: SubscriptionProvider::Codex,
-                accounts: vec!["codex".into(), "backup".into()],
-                revision: 0,
-            },
-            ..Default::default()
-        };
-        manager.set("ai.models", vec![pool.clone()]).await.unwrap();
-        let original_export = manager.export_config().unwrap();
-        let mut edited = pool.clone();
-        if let AuthConfig::SubscriptionPool { accounts, .. } = &mut edited.auth {
-            accounts.reverse();
-        }
-        manager
-            .set("ai.models", vec![edited.clone()])
-            .await
-            .unwrap();
-        assert!(matches!(
-            manager.get_config().ai.models[0].auth,
-            AuthConfig::SubscriptionPool { revision: 1, .. }
-        ));
-        let mut restored = ConfigManager::new(manager_settings(paths)).await.unwrap();
-        assert!(matches!(
-            restored.get_config().ai.models[0].auth,
-            AuthConfig::SubscriptionPool { revision: 1, .. }
-        ));
-        let before = tokio::fs::read(&restored.config_file).await.unwrap();
-        assert!(restored
-            .set("ai.models", vec![pool])
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("SUBSCRIPTION_ACCOUNT_POOL_CONFLICT"));
-        assert_eq!(
-            tokio::fs::read(&restored.config_file).await.unwrap(),
-            before
-        );
-        if let AuthConfig::SubscriptionPool { revision, .. } = &mut edited.auth {
-            *revision = 1;
-        }
-        if let AuthConfig::SubscriptionPool { accounts, .. } = &mut edited.auth {
-            accounts.push("third".into());
-        }
-        restored.set("ai.models", vec![edited]).await.unwrap();
-        assert!(matches!(
-            restored.get_config().ai.models[0].auth,
-            AuthConfig::SubscriptionPool { revision: 2, .. }
-        ));
-        restored.import_config(original_export).await.unwrap();
-        assert!(
-            matches!(&restored.get_config().ai.models[0].auth, AuthConfig::SubscriptionPool { accounts, revision: 3, .. } if accounts == &vec!["codex".to_string(), "backup".to_string()])
-        );
-        let backup = restored.create_backup().await.unwrap();
-        let serialized: serde_json::Value =
-            serde_json::from_slice(&tokio::fs::read(backup).await.unwrap()).unwrap();
-        assert_eq!(
-            serialized["ai"]["models"][0]["metadata"]["openbitfun_subscription_account_binding"]
-                ["model"]["auth"]["revision"],
-            3
-        );
-    }
-
-    #[tokio::test]
-    async fn account_guard_survives_restart_export_import_and_legacy_settings_writes() {
-        use openbitfun_config_contracts::protected_account_models::{
-            ACCOUNT_MODEL_GUARD_KEY, ACCOUNT_MODEL_GUARD_URL,
-        };
-        use openbitfun_config_contracts::{
-            AIModelConfig, AuthConfig, ModelCapability, SubscriptionProvider,
-        };
-        let temp = tempfile::tempdir().unwrap();
-        let path_manager = Arc::new(PathManager::with_user_root_for_tests(
-            temp.path().join("guard"),
-        ));
-        let mut manager = ConfigManager::new(manager_settings(path_manager.clone()))
-            .await
-            .unwrap();
-        let named = AIModelConfig {
-            id: "protected-model".into(),
-            name: "Protected model".into(),
-            provider: "responses".into(),
-            model_name: "fixture-model".into(),
-            base_url: "https://chatgpt.com/backend-api/codex".into(),
-            enabled: true,
-            capabilities: vec![ModelCapability::TextChat],
-            auth: AuthConfig::Subscription {
-                provider: SubscriptionProvider::Codex,
-                plan: None,
-                account_id: Some("codex-account-58134808-15a6-45db-ae33-2ad7d85cc570".into()),
-            },
-            ..AIModelConfig::default()
-        };
-        let mut config = manager.config.clone();
-        config.ai.models = vec![named.clone()];
-        config.ai.default_models.primary = Some(named.id.clone());
-        manager
-            .commit_config(config, Some("ai.models"))
-            .await
-            .unwrap();
-        let file = path_manager.app_config_file();
-        let persisted: serde_json::Value =
-            serde_json::from_slice(&tokio::fs::read(&file).await.unwrap()).unwrap();
-        assert_eq!(
-            persisted["ai"]["models"][0]["base_url"],
-            ACCOUNT_MODEL_GUARD_URL
-        );
-        let legacy: GlobalConfig = serde_json::from_value(persisted).unwrap();
-        assert!(matches!(legacy.ai.models[0].auth, AuthConfig::ApiKey));
-        assert!(legacy.ai.models[0].enabled);
-        // The legacy struct's opaque metadata preserves the nested source, even
-        // while an unrelated settings write reserializes the entire document.
-        let mut legacy_value = serde_json::to_value(legacy).unwrap();
-        legacy_value["app"]["auto_update"] = serde_json::json!(false);
-        let guard = &mut legacy_value["ai"]["models"][0]["metadata"][ACCOUNT_MODEL_GUARD_KEY];
-        guard["future_envelope_field"] = serde_json::json!({"keep":true});
-        guard["model"]["future_model_option"] = serde_json::json!({"keep":42});
-        guard["model"]["auth"]["plan"] = serde_json::Value::Null;
-        guard["model"]["auth"]["future_auth_hint"] = serde_json::json!("keep");
-        tokio::fs::write(&file, serde_json::to_vec(&legacy_value).unwrap())
-            .await
-            .unwrap();
-        let before_read = tokio::fs::read(&file).await.unwrap();
-        let mut loaded = ConfigManager::new(manager_settings(path_manager.clone()))
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(&loaded.config.ai.models[0]).unwrap(),
-            serde_json::to_value(&named).unwrap()
-        );
-        assert_eq!(
-            loaded.config.ai.default_models.primary.as_deref(),
-            Some(named.id.as_str())
-        );
-        assert!(!loaded.config.app.auto_update);
-        assert_eq!(tokio::fs::read(&file).await.unwrap(), before_read);
-        loaded.set("app.auto_update", true).await.unwrap();
-        let exported = loaded.export_config().unwrap();
-        let guard = &exported["ai"]["models"][0]["metadata"][ACCOUNT_MODEL_GUARD_KEY];
-        assert_eq!(
-            guard["future_envelope_field"],
-            serde_json::json!({"keep":true})
-        );
-        assert_eq!(
-            guard["model"]["future_model_option"],
-            serde_json::json!({"keep":42})
-        );
-        assert_eq!(guard["model"]["auth"]["future_auth_hint"], "keep");
-        loaded
-            .set("ai.models", exported["ai"]["models"].clone())
-            .await
-            .unwrap();
-        assert_eq!(loaded.config.ai.models[0].auth, named.auth);
-        loaded.import_config(exported).await.unwrap();
-        assert_eq!(loaded.config.ai.models[0].auth, named.auth);
-        let backup = loaded.create_backup().await.unwrap();
-        let backed_up: serde_json::Value =
-            serde_json::from_slice(&tokio::fs::read(backup).await.unwrap()).unwrap();
-        assert_eq!(
-            backed_up["ai"]["models"][0]["metadata"][ACCOUNT_MODEL_GUARD_KEY]
-                ["future_envelope_field"],
-            serde_json::json!({"keep":true})
-        );
-        // A failed candidate must not leak either its account selection or its
-        // opaque source fields into a later, otherwise unrelated save.
-        let mut rejected = loaded.export_config().unwrap()["ai"]["models"].clone();
-        let source = &mut rejected[0]["metadata"][ACCOUNT_MODEL_GUARD_KEY];
-        source["model"]["auth"]["account_id"] =
-            serde_json::json!("codex-account-28134808-15a6-45db-ae33-2ad7d85cc570");
-        source["future_envelope_field"] = serde_json::json!({"keep":false});
-        let blocked_path = temp.path().join("blocked-config");
-        tokio::fs::create_dir(&blocked_path).await.unwrap();
-        loaded.config_file = blocked_path;
-        assert!(loaded.set("ai.models", rejected).await.is_err());
-        loaded.config_file = file.clone();
-        assert_eq!(loaded.config.ai.models[0].auth, named.auth);
-        loaded.set("editor.font_size", 18).await.unwrap();
-        let saved: serde_json::Value =
-            serde_json::from_slice(&tokio::fs::read(file).await.unwrap()).unwrap();
-        assert_eq!(
-            saved["ai"]["models"][0]["metadata"][ACCOUNT_MODEL_GUARD_KEY]["future_envelope_field"],
-            serde_json::json!({"keep":true})
-        );
-    }
-
-    #[tokio::test]
     async fn existing_config_recovers_semantics_without_rewriting_source() {
         let temp = tempfile::tempdir().unwrap();
         let path_manager = Arc::new(PathManager::with_user_root_for_tests(
@@ -1726,6 +1523,51 @@ mod tests {
                 .unwrap();
         assert!(disk.ai.agent_model_selections.is_none());
         assert!(disk.ai.effective_model_selections().is_err());
+    }
+
+    #[tokio::test]
+    async fn btw_defaults_preserve_unavailable_choices_and_allow_explicit_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Arc::new(PathManager::with_user_root_for_tests(
+            temp.path().join("btw-defaults"),
+        ));
+        paths.initialize_user_directories().await.unwrap();
+        let mut document = serde_json::to_value(GlobalConfig::default()).unwrap();
+        let saved = serde_json::json!({"model_selection":{"kind":"future","target":"new"},"extension":true});
+        document["ai"]["btw"] = saved.clone();
+        tokio::fs::write(
+            paths.app_config_file(),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut manager = ConfigManager::new(manager_settings(paths.clone()))
+            .await
+            .unwrap();
+        manager.set("app.language", "en-US").await.unwrap();
+        let exported: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(paths.app_config_file()).await.unwrap())
+                .unwrap();
+        assert_eq!(exported["ai"]["btw"], saved);
+        let missing = serde_json::json!({"kind":"model","model_ref":"missing"});
+        assert!(manager
+            .set("ai.btw.model_selection", missing)
+            .await
+            .is_err());
+        assert_eq!(manager.get::<serde_json::Value>("ai.btw").unwrap(), saved);
+        manager
+            .set(
+                "ai.btw.model_selection",
+                serde_json::json!({"kind":"inherit"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .get::<serde_json::Value>("ai.btw.extension")
+                .unwrap(),
+            true
+        );
     }
 
     #[tokio::test]

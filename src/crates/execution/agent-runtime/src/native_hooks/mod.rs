@@ -16,18 +16,25 @@
 //! - the external hook catalog (`openbitfun-product-domains`): read-only
 //!   inspection of other AI applications' hook configuration.
 
+#[path = "../../../../../../third_party/agent-sdk/src/crates/runtime/src/engine/native_hooks/call.rs"]
 #[cfg(feature = "native-hook-runtime")]
 mod call;
+#[path = "../../../../../../third_party/agent-sdk/src/crates/runtime/src/engine/native_hooks/engine.rs"]
 #[cfg(feature = "native-hook-runtime")]
 mod engine;
+#[path = "../../../../../../third_party/agent-sdk/src/crates/runtime/src/engine/native_hooks/handler.rs"]
 #[cfg(feature = "native-hook-runtime")]
 mod handler;
+#[path = "../../../../../../third_party/agent-sdk/src/crates/runtime/src/engine/native_hooks/kind.rs"]
 #[cfg(feature = "native-hook-runtime")]
 mod kind;
+#[path = "../../../../../../third_party/agent-sdk/src/crates/runtime/src/engine/native_hooks/output.rs"]
 #[cfg(feature = "native-hook-runtime")]
 mod output;
+#[path = "../../../../../../third_party/agent-sdk/src/crates/runtime/src/engine/native_hooks/payload.rs"]
 #[cfg(feature = "native-hook-runtime")]
 mod payload;
+#[path = "../../../../../../third_party/agent-sdk/src/crates/runtime/src/engine/native_hooks/registry.rs"]
 #[cfg(feature = "native-hook-runtime")]
 mod registry;
 mod settings;

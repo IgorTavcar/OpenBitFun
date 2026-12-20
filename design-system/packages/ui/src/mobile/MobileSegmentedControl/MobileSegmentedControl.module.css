@@ -11,5 +11,4 @@
   .root[data-openbitfun-preview-state="focus-visible"] .option[data-selected="true"] { outline: var(--openbitfun-focus-width) solid var(--openbitfun-color-focus-ring); outline-offset: calc(var(--openbitfun-focus-offset) * -1); }
   .option:focus-visible { outline: var(--openbitfun-focus-width) solid var(--openbitfun-color-focus-ring); outline-offset: calc(var(--openbitfun-focus-offset) * -1); }
   .option:disabled { color: var(--openbitfun-color-content-disabled); cursor: not-allowed; }
-  @media (prefers-reduced-motion: reduce) { .option { transition: none; } }
 }

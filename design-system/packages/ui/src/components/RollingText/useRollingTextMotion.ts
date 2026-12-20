@@ -76,7 +76,7 @@ export function useRollingTextMotion({ active, returning, revision, text, onComp
     void Promise.all(animations.map(animation => animation.finished)).then(() => {
       if (running.current === animations) onComplete();
     }, () => {
-      // Replacement, reduced motion, and unmount cancel obsolete completions.
+      // Replacement and unmount cancel obsolete completions.
     });
   }, [active, returning, revision, text, onComplete]);
 

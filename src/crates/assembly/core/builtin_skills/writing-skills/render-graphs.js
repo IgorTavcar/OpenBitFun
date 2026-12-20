@@ -15,7 +15,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync, execSync } = require('child_process');
 
 function extractDotBlocks(markdown) {
   const blocks = [];
@@ -108,9 +108,9 @@ function main() {
     process.exit(1);
   }
 
-  // Check if dot is available
+  // Check if dot is available (cross-platform, no console flash on Windows)
   try {
-    execSync('which dot', { encoding: 'utf-8' });
+    execFileSync('dot', ['-V'], { stdio: 'ignore', windowsHide: true });
   } catch {
     console.error('Error: graphviz (dot) not found. Install with:');
     console.error('  brew install graphviz    # macOS');

@@ -3,7 +3,7 @@ use super::readable::{
     RequestedFormat,
 };
 use crate::agentic::tools::framework::{
-    PermissionIntent, Tool, ToolResult, ToolUseContext, ValidationResult,
+    PermissionIntent, Tool, ToolExposure, ToolResult, ToolUseContext, ValidationResult,
 };
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use async_trait::async_trait;
@@ -32,25 +32,9 @@ impl Tool for WebFetchTool {
     }
 
     async fn description(&self) -> OpenBitFunResult<String> {
-        Ok(r#"Fetch content from a URL.
-
-Use this tool to:
-- Read documentation from websites
-- Fetch API responses
-- Download readable content from web pages
-- Access online resources
-
-Best for public HTTP content that needs no login session. For JavaScript-rendered pages, use ControlHub domain="browser": navigate { url, observe: "article" } (or observe: "snapshot" for interaction); the built-in page opens automatically. For account/login-dependent work, prefer target="external" only when ControlHub reports the user's selected, authorized browser connection; connect to an existing page without navigating it. If unavailable, the user must connect their chosen browser in Settings > Browser Control; do not enable permissions or change profiles yourself. browser.fetch is a follow-up request inside a selected page, with its credentials and CORS policy (same-origin requests work; cross-origin access needs server permission). Rendering limitations may call for a browser; explicit permission or content-access denial must not be bypassed.
-
-Supports different output formats:
-- raw: Raw response content (original HTML or text)
-- markdown: Readable content mode. For HTML pages, OpenBitFun extracts the main content and returns markdown when possible, automatically falling back to plain text when markdown conversion is not reliable.
-- json: Parse JSON responses
-
-Example usage:
-- Fetch raw HTML: {"url": "https://example.com", "format": "raw"}
-- Fetch readable content: {"url": "https://example.com/article", "format": "markdown"}
-- Get API data: {"url": "https://api.example.com/data", "format": "json"}"#
+        Ok(r#"Fetch public HTTP content from a URL (no login session or JS execution).
+- For JavaScript-rendered, interactive, or login-gated pages, use `ControlHub` (`domain="browser"`) instead. Never bypass explicit permission or access denials.
+- `format`: `markdown` (default; main HTML content as Markdown with plain-text fallback), `raw` (original response), or `json` (parsed JSON)."#
             .to_string())
     }
 
@@ -58,22 +42,27 @@ Example usage:
         "Fetch content from a URL in raw, markdown, or JSON format.".to_string()
     }
 
+    fn default_exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
+    }
+
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": ["url", "format"],
             "properties": {
                 "url": {
                     "type": "string",
-                    "description": "The URL to fetch"
+                    "description": "HTTP(S) URL to fetch."
                 },
                 "format": {
                     "type": "string",
                     "enum": ["raw", "markdown", "json"],
-                    "description": "Output format. Use 'raw' for the original response, 'markdown' for readable content with automatic plain-text fallback, or 'json' for parsed JSON.",
-                    "default": "markdown"
+                    "description": "Output format (default `markdown`)."
                 }
             },
-            "required": ["url"]
+            "required": ["url"],
+            "additionalProperties": false
         })
     }
 
@@ -81,10 +70,15 @@ Example usage:
         json!({
             "type": "object",
             "properties": {
-                "content": {"type": "string"}
+                "url": {"type": "string"},
+                "title": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "format": {"type": "string"},
+                "content": {"type": "string"},
+                "content_length": {"type": "integer"},
+                "diagnostics": {"type": "object", "additionalProperties": true}
             },
             "required": ["content"],
-            "additionalProperties": false
+            "additionalProperties": true
         })
     }
 
@@ -143,6 +137,20 @@ Example usage:
                 error_code: Some(400),
                 meta: None,
             };
+        }
+
+        if let Some(format) = input.get("format") {
+            let valid = format
+                .as_str()
+                .is_some_and(|v| matches!(v, "raw" | "markdown" | "json"));
+            if !valid {
+                return ValidationResult {
+                    result: false,
+                    message: Some("format must be one of: raw, markdown, json".to_string()),
+                    error_code: Some(400),
+                    meta: None,
+                };
+            }
         }
 
         ValidationResult {

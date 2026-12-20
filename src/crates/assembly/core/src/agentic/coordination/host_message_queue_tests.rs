@@ -28,7 +28,7 @@ async fn fixture() -> (
 ) {
     let (scheduler, sessions, _, root) = test_scheduler();
     mark_session_processing(&sessions, &root, "host-queue-session", "active-turn").await;
-    scheduler.active_turns.insert(
+    scheduler.execution.active_turns.insert(
         "host-queue-session".into(),
         desktop_active_turn("active-turn"),
     );
@@ -151,6 +151,7 @@ async fn host_queue_mutation_restores_an_idle_session_released_from_memory() {
 
     // Keep the accepted message parked so the test does not execute a model.
     scheduler
+        .execution
         .active_turns
         .insert(session_id.into(), desktop_active_turn("parking-turn"));
     let accepted = scheduler
@@ -205,7 +206,7 @@ async fn host_queue_subagent_conversation_admission_precedes_receipts_and_queue_
             )
             .await
             .unwrap();
-        scheduler.active_turns.insert(
+        scheduler.execution.active_turns.insert(
             "host-queue-session".into(),
             desktop_active_turn("active-turn"),
         );
@@ -257,6 +258,7 @@ async fn host_queue_subagent_conversation_admission_precedes_receipts_and_queue_
             assert_eq!(scheduler.queue_depth("host-queue-session"), 1);
         }
         assert!(scheduler
+            .execution
             .active_turns
             .matches_turn("host-queue-session", "active-turn"));
     }
@@ -320,6 +322,7 @@ async fn host_queue_cancel_is_idempotent_and_never_cancels_active_turn() {
         );
     }
     assert!(scheduler
+        .execution
         .active_turns
         .matches_turn("host-queue-session", "active-turn"));
     assert_eq!(scheduler.queue_depth("host-queue-session"), 0);
@@ -335,10 +338,14 @@ async fn host_queue_steering_retains_payload_until_formal_turn_handoff_and_rejec
         "composerPresentation".into(),
         serde_json::json!({"version":1}),
     );
-    scheduler
+    let admitted = scheduler
         .manage_host_queue(request(Some(&epoch), Action::Submit { message: input }))
         .await
         .unwrap();
+    assert_eq!(
+        admitted.receipt.unwrap().composer_presentation,
+        Some(serde_json::json!({"version":1}))
+    );
     let promote = request(
         Some(&epoch),
         Action::Promote {
@@ -401,7 +408,7 @@ async fn host_queue_steering_retains_payload_until_formal_turn_handoff_and_rejec
     assert_eq!(receipt.status, Status::Queued);
     assert_eq!(receipt.steering_display.unwrap(), display);
     assert_eq!(result.used, 1);
-    assert_eq!(scheduler.queues.depth("host-queue-session"), 1);
+    assert_eq!(scheduler.execution.queues.depth("host-queue-session"), 1);
     assert_eq!(
         scheduler
             .dequeue_next("host-queue-session")
@@ -582,6 +589,7 @@ async fn host_queue_request_survives_disconnected_caller() {
     .await
     .unwrap();
     assert!(scheduler
+        .execution
         .active_turns
         .matches_turn("host-queue-session", "active-turn"));
 }
@@ -639,7 +647,7 @@ async fn host_queue_host_outcomes_start_followups_without_any_client() {
                     }],
                     ..Default::default()
                 },
-                owner.run_outcome_handler(rx),
+                DialogScheduler::run_outcome_handler(Arc::downgrade(&owner), rx),
             )
             .await;
     });
@@ -661,7 +669,7 @@ async fn host_queue_host_outcomes_start_followups_without_any_client() {
         .unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if scheduler.active_turns.matches_turn(id, started) {
+                if scheduler.execution.active_turns.matches_turn(id, started) {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -678,7 +686,7 @@ async fn host_queue_host_outcomes_start_followups_without_any_client() {
 #[tokio::test]
 async fn host_queue_capacity_counts_unconsumed_steering() {
     let (scheduler, _, _root, epoch) = fixture().await;
-    for index in 0..scheduler.queues.max_depth() {
+    for index in 0..scheduler.execution.queues.max_depth() {
         scheduler
             .manage_host_queue(request(
                 Some(&epoch),
@@ -713,7 +721,7 @@ async fn host_queue_capacity_counts_unconsumed_steering() {
         .contains("queue is full"));
     assert_eq!(
         scheduler.queue_depth("host-queue-session"),
-        scheduler.queues.max_depth()
+        scheduler.execution.queues.max_depth()
     );
 }
 
@@ -748,6 +756,7 @@ async fn host_queue_concurrent_cancel_and_promote_has_one_winner() {
     );
     assert_ne!(cancel.is_ok(), promote.is_ok());
     assert!(scheduler
+        .execution
         .active_turns
         .matches_turn("host-queue-session", "active-turn"));
 }
@@ -781,6 +790,7 @@ async fn host_queue_cancel_during_terminal_transition_does_not_replace_active_ow
         .await
         .unwrap();
     assert!(scheduler
+        .execution
         .active_turns
         .matches_turn("host-queue-session", "active-turn"));
     assert_eq!(scheduler.queue_depth("host-queue-session"), 1);
@@ -1112,6 +1122,7 @@ async fn stopped_host_queue_fixture(
         .unwrap();
     if retiring {
         scheduler
+            .execution
             .active_turns
             .insert(id.into(), desktop_active_turn("stopped-turn"));
     } else {
@@ -1134,7 +1145,7 @@ async fn process_host_queue_outcome(scheduler: &Arc<DialogScheduler>, outcome: T
     TEST_MODEL_RESOLUTION_AI_CONFIG
         .scope(
             host_queue_lifecycle_model(),
-            scheduler.run_outcome_handler(rx),
+            DialogScheduler::run_outcome_handler(Arc::downgrade(scheduler), rx),
         )
         .await;
 }
@@ -1147,6 +1158,7 @@ fn host_queue_prompt_during_stop_retirement_is_not_parked_by_old_outcome() {
         let mut background = standard_queued_turn("background-result");
         background.policy = DialogSubmissionPolicy::for_source(DialogTriggerSource::AgentSession);
         scheduler
+            .execution
             .queues
             .enqueue(id, background, DialogQueuePriority::Low)
             .unwrap();
@@ -1218,7 +1230,7 @@ fn host_queue_prompt_during_stop_retirement_is_not_parked_by_old_outcome() {
         .await;
         assert_eq!(sessions.get_turn_count(id), 3);
         assert_eq!(
-            scheduler.queues.depth(id),
+            scheduler.execution.queues.depth(id),
             1,
             "background work must remain parked behind held messages"
         );
@@ -1290,6 +1302,7 @@ fn host_queue_cancel_after_stop_does_not_resume_interrupted_or_background_work()
         let mut background = standard_queued_turn("background-result");
         background.policy = DialogSubmissionPolicy::for_source(DialogTriggerSource::AgentSession);
         scheduler
+            .execution
             .queues
             .enqueue(id, background, DialogQueuePriority::Low)
             .unwrap();
@@ -1311,7 +1324,7 @@ fn host_queue_cancel_after_stop_does_not_resume_interrupted_or_background_work()
             .await
             .unwrap());
         assert!(scheduler.try_start_next_queued(id).await.unwrap().is_none());
-        assert_eq!(scheduler.queues.depth(id), 1);
+        assert_eq!(scheduler.execution.queues.depth(id), 1);
         assert_eq!(sessions.get_turn_count(id), 1);
     });
 }
@@ -1375,6 +1388,7 @@ async fn thread_goal_host_queue_promote_preserves_one_unmodified_user_turn() {
     let (scheduler, sessions, _, root) = test_scheduler_with_persistence(true);
     mark_session_processing(&sessions, &root, "host-queue-session", "active-turn").await;
     scheduler
+        .execution
         .active_turns
         .insert("host-queue-session", desktop_active_turn("active-turn"));
     let epoch = scheduler
@@ -1451,6 +1465,7 @@ fn steering_creates_persisted_user_turns_in_order_without_a_connected_caller() {
             .await
             .unwrap();
         scheduler
+            .execution
             .active_turns
             .insert(id, desktop_active_turn("original-turn"));
         TEST_MODEL_RESOLUTION_AI_CONFIG
@@ -1465,7 +1480,7 @@ fn steering_creates_persisted_user_turns_in_order_without_a_connected_caller() {
             .await
             .unwrap()
             .queue_epoch;
-        for turn_id in ["waiting", "steer-a", "steer-b"] {
+        for turn_id in ["waiting", "steer-a"] {
             let mut input = message(turn_id);
             input.content = format!("content {turn_id}");
             input.metadata.insert(
@@ -1477,7 +1492,8 @@ fn steering_creates_persisted_user_turns_in_order_without_a_connected_caller() {
                 .await
                 .unwrap();
         }
-        for turn_id in ["steer-a", "steer-b"] {
+        {
+            let turn_id = "steer-a";
             let promote = request(
                 Some(&epoch),
                 Action::Promote {
@@ -1488,6 +1504,27 @@ fn steering_creates_persisted_user_turns_in_order_without_a_connected_caller() {
             );
             scheduler.manage_host_queue(promote.clone()).await.unwrap();
             scheduler.manage_host_queue(promote).await.unwrap();
+        }
+        // An immediate composer submission joins the same handoff in arrival
+        // order. A replay returns its existing receipt without publishing twice.
+        let target = SchedulerUserMessageTarget(scheduler.clone());
+        let mut input = user_message("steer-b", DialogTriggerSource::DesktopUi);
+        input.message = "content steer-b".into();
+        input.metadata.insert(
+            "context".into(),
+            serde_json::json!({"path":"/workspace/source.rs"}),
+        );
+        for _ in 0..2 {
+            let outcome = submit_user_message(
+                &target,
+                openbitfun_config_contracts::ChatInputSendDuringTurn::Immediate,
+                input.clone(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(outcome, UserMessageSubmitOutcome::Steered { ref queue_item_id, .. } if queue_item_id == "steer-b")
+            );
         }
         assert!(scheduler
             .round_injection_source
@@ -1537,7 +1574,7 @@ fn steering_creates_persisted_user_turns_in_order_without_a_connected_caller() {
                 },
             )
             .await;
-            assert!(scheduler.active_turns.matches_turn(id, next));
+            assert!(scheduler.execution.active_turns.matches_turn(id, next));
             let goal = scheduler
                 .coordinator
                 .get_thread_goal(id, &storage)
@@ -1586,7 +1623,7 @@ fn steering_creates_persisted_user_turns_in_order_without_a_connected_caller() {
                 },
             )
             .await;
-            assert!(scheduler.active_turns.matches_turn(id, next));
+            assert!(scheduler.execution.active_turns.matches_turn(id, next));
             assert_eq!(sessions.get_turn_count(id), index + 1);
         }
         assert_eq!(
@@ -1657,7 +1694,7 @@ async fn host_queue_handoff_preserves_turn_scoped_sdk_steering() {
             .as_deref(),
         Some("queued-user")
     );
-    assert!(!scheduler.queues.has_items("host-queue-session"));
+    assert!(!scheduler.execution.queues.has_items("host-queue-session"));
 }
 
 #[tokio::test]
@@ -1718,6 +1755,7 @@ async fn host_queue_reorder_changes_dispatch_order_and_retries_exactly_once() {
     for expected in ["third", "first", "second"] {
         assert_eq!(
             scheduler
+                .execution
                 .queues
                 .dequeue_next("host-queue-session")
                 .unwrap()
@@ -1757,6 +1795,7 @@ async fn host_queue_reorder_rejects_invalid_targets_without_losing_work() {
     }
     assert_eq!(
         scheduler
+            .execution
             .queues
             .dequeue_next("host-queue-session")
             .unwrap()
@@ -1764,4 +1803,173 @@ async fn host_queue_reorder_rejects_invalid_targets_without_losing_work() {
             .as_deref(),
         Some("only")
     );
+}
+
+/// The real scheduler as a `submit_user_message` target, without an Agent
+/// Runtime: steering and fresh turns go straight to its dialog port.
+struct SchedulerUserMessageTarget(Arc<DialogScheduler>);
+
+#[async_trait::async_trait]
+impl UserMessageSubmissionTarget for SchedulerUserMessageTarget {
+    fn active_turn_id(&self, session_id: &str) -> Option<String> {
+        self.0.active_dialog_turn_id(session_id)
+    }
+    fn is_busy(&self, session_id: &str) -> bool {
+        self.0.is_session_busy_or_queued(session_id)
+    }
+    async fn submit(&self, request: AgentDialogTurnRequest) -> PortResult<DialogSubmitOutcome> {
+        AgentDialogTurnPort::submit_dialog_turn(self.0.as_ref(), request).await
+    }
+    async fn enqueue(
+        &self,
+        request: AgentDialogTurnRequest,
+        steer_target: Option<&str>,
+    ) -> PortResult<openbitfun_runtime_ports::DialogQueueSnapshot> {
+        self.0.admit_user_message(request, steer_target).await
+    }
+}
+
+fn user_message(turn_id: &str, source: DialogTriggerSource) -> AgentDialogTurnRequest {
+    AgentDialogTurnRequest {
+        session_id: "host-queue-session".into(),
+        message: "written during the turn".into(),
+        output_schema: None,
+        original_message: None,
+        turn_id: Some(turn_id.into()),
+        execution: Default::default(),
+        agent_type: "Standard".into(),
+        workspace_path: None,
+        workspace_id: None,
+        remote_connection_id: None,
+        remote_ssh_host: None,
+        policy: DialogSubmissionPolicy::for_source(source),
+        reply_route: None,
+        prepended_reminders: Vec::new(),
+        attachments: Vec::new(),
+        metadata: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn user_message_queue_policy_lands_in_the_host_queue_for_every_source() {
+    let (scheduler, _, _root, epoch) = fixture().await;
+    let target = SchedulerUserMessageTarget(scheduler.clone());
+    for (turn_id, source) in [
+        ("desktop-queued", DialogTriggerSource::DesktopUi),
+        ("relay-queued", DialogTriggerSource::RemoteRelay),
+        ("bot-queued", DialogTriggerSource::Bot),
+    ] {
+        let outcome = submit_user_message(
+            &target,
+            openbitfun_config_contracts::ChatInputSendDuringTurn::Queue,
+            user_message(turn_id, source),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            UserMessageSubmitOutcome::Queued {
+                session_id: "host-queue-session".into(),
+                turn_id: turn_id.into(),
+            }
+        );
+    }
+    // Every client's queue panel sees the same rows, and they stay cancellable.
+    let listed = scheduler
+        .manage_host_queue(request(None, Action::List))
+        .await
+        .unwrap();
+    let ids: Vec<_> = listed
+        .items
+        .iter()
+        .map(|item| item.turn_id.as_str())
+        .collect();
+    assert_eq!(ids, ["desktop-queued", "relay-queued", "bot-queued"]);
+    assert!(scheduler
+        .execution
+        .active_turns
+        .matches_turn("host-queue-session", "active-turn"));
+    let cancelled = scheduler
+        .manage_host_queue(request(
+            Some(&epoch),
+            Action::Cancel {
+                turn_id: "bot-queued".into(),
+                operation_id: "cancel-bot".into(),
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cancelled.receipt.unwrap().status, Status::Cancelled);
+
+    // A retried admission is idempotent; a changed payload is refused.
+    let retried = scheduler
+        .admit_user_message(
+            user_message("desktop-queued", DialogTriggerSource::DesktopUi),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retried.receipt.unwrap().status, Status::Queued);
+    let mut changed = user_message("desktop-queued", DialogTriggerSource::DesktopUi);
+    changed.message = "different".into();
+    assert!(scheduler
+        .admit_user_message(changed, None)
+        .await
+        .unwrap_err()
+        .message
+        .contains("idempotency_conflict"));
+}
+
+#[tokio::test]
+async fn user_message_immediate_policy_steers_the_running_turn() {
+    let (scheduler, _, _root, _) = fixture().await;
+    let target = SchedulerUserMessageTarget(scheduler.clone());
+    let outcome = submit_user_message(
+        &target,
+        openbitfun_config_contracts::ChatInputSendDuringTurn::Immediate,
+        user_message("steer-me", DialogTriggerSource::Bot),
+    )
+    .await
+    .unwrap();
+    let UserMessageSubmitOutcome::Steered { turn_id, .. } = outcome else {
+        panic!("expected steering, got {outcome:?}");
+    };
+    assert_eq!(turn_id, "active-turn");
+    // The host owns the next turn with the submitted ID.
+    let listed = scheduler
+        .manage_host_queue(request(None, Action::List))
+        .await
+        .unwrap();
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0].turn_id, "steer-me");
+    assert_eq!(listed.items[0].status, Status::SteeringPending);
+    assert!(scheduler
+        .round_injection_source
+        .take_pending("host-queue-session", "active-turn")
+        .is_empty());
+    assert!(scheduler.release_steering_turns("host-queue-session", "active-turn"));
+    assert_eq!(
+        scheduler
+            .dequeue_next("host-queue-session")
+            .unwrap()
+            .turn_id
+            .as_deref(),
+        Some("steer-me")
+    );
+}
+
+#[tokio::test]
+async fn host_queue_direct_steering_cannot_interrupt_a_replacement_turn() {
+    let (scheduler, _, _root, _) = fixture().await;
+    let snapshot = scheduler
+        .admit_user_message(
+            user_message("follow-up", DialogTriggerSource::RemoteRelay),
+            Some("already-finished"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snapshot.receipt.unwrap().status, Status::Queued);
+    assert!(!scheduler
+        .round_injection_source
+        .should_yield_to_user_turn("host-queue-session", "active-turn"));
 }

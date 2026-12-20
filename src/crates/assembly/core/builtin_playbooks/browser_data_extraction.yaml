@@ -19,9 +19,10 @@ steps:
     description: "Navigate to the target URL"
 
   - domain: browser
-    action: get_text
+    action: get
     params:
       selector: "{{selector}}"
+      kind: text
     description: "Extract text content from target area"
     condition: "selector is provided"
     output_var: extracted_text

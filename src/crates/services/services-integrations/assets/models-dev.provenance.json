@@ -2,19 +2,19 @@
   "schema_version": 1,
   "artifact": {
     "path": "src/crates/services/services-integrations/assets/models-dev.json",
-    "sha256": "18431df8895150d1544cb556f14ca555c34f6ec8c9a51b5daa633305b9668ebb",
-    "bytes": 716891
+    "sha256": "df271201276492815614a862e81d2a55da638ded49c2ff01f340be8694f2c12e",
+    "bytes": 712233
   },
   "source": {
     "project": "models.dev",
     "api_url": "https://models.dev/api.json",
-    "api_sha256": "2d33771631c0d3876b370d559399455cc8597db26a9f8283f77f72c204f63234",
-    "api_bytes": 4619527,
-    "api_etag": "W/\"2d33771631c0d3876b370d559399455c\"",
-    "retrieved_at": "2026-09-12T09:38:27.103Z",
+    "api_sha256": "5a86f483dfb3682b8ab388760681bec7e1466fb9676e2052e1dc4a0d0b2b176e",
+    "api_bytes": 6713922,
+    "api_etag": "\"5a86f483dfb3682b8ab388760681bec7\"",
+    "retrieved_at": "2026-12-03T07:30:40.006Z",
     "repository": "https://github.com/anomalyco/models.dev",
     "repository_branch": "dev",
-    "repository_revision": "35d26af2a0df90146c1535a6b51caa8dc291543b",
+    "repository_revision": "cc51c03d402a0c1eede92e45ac743328b2f0993f",
     "revision_role": "Upstream dev revision observed when the API document was retrieved; api_sha256 is authoritative for the retrieved source bytes."
   },
   "license": {
@@ -69,7 +69,7 @@
       "anthropic",
       "deepseek",
       "google",
-      "kimi-for-coding",
+      "kimi-code-plan-cn",
       "minimax",
       "minimax-cn",
       "minimax-cn-coding-plan",
@@ -84,23 +84,23 @@
       "zhipuai"
     ],
     "included_provider_model_counts": {
-      "alibaba": 55,
-      "anthropic": 14,
+      "alibaba": 47,
+      "anthropic": 16,
       "deepseek": 4,
-      "google": 39,
-      "kimi-for-coding": 4,
-      "minimax": 7,
-      "minimax-cn": 7,
-      "minimax-cn-coding-plan": 7,
-      "minimax-coding-plan": 7,
-      "moonshotai": 4,
-      "moonshotai-cn": 4,
-      "nvidia": 103,
-      "openai": 48,
-      "opencode-go": 36,
-      "openrouter": 367,
-      "siliconflow": 49,
-      "zhipuai": 15
+      "google": 36,
+      "kimi-code-plan-cn": 6,
+      "minimax": 8,
+      "minimax-cn": 8,
+      "minimax-cn-coding-plan": 9,
+      "minimax-coding-plan": 9,
+      "moonshotai": 6,
+      "moonshotai-cn": 6,
+      "nvidia": 30,
+      "openai": 43,
+      "opencode-go": 45,
+      "openrouter": 368,
+      "siliconflow": 57,
+      "zhipuai": 19
     }
   },
   "maintenance": {

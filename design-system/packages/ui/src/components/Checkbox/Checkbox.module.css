@@ -95,8 +95,6 @@
   .content { display: inline-flex; min-inline-size: 0; flex-direction: column; gap: var(--openbitfun-space-1); }
   .label { color: inherit; }
   .description { color: var(--openbitfun-color-content-muted); font-family: var(--openbitfun-type-support-font-family); font-size: var(--openbitfun-type-support-font-size); font-weight: var(--openbitfun-type-support-font-weight); line-height: var(--openbitfun-type-support-line-height); letter-spacing: var(--openbitfun-type-support-letter-spacing); }
-
-  @media (prefers-reduced-motion: reduce) { .box { transition: none; } }
   @media (forced-colors: active) {
     .box { border-color: ButtonText; }
     .input:is(:checked, :indeterminate) + .box { border-color: Highlight; color: HighlightText; background: Highlight; }

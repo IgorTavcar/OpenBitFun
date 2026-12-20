@@ -34,11 +34,9 @@ export function useCapsuleMotion(rootRef: RefObject<HTMLElement>) {
     const bodyStyle = body && running.current ? view.getComputedStyle(body) : null;
     const fromBody = bodyStyle ? { transform: bodyStyle.transform, opacity: bodyStyle.opacity } : null;
     cancel();
-    const reduced = view.matchMedia?.('(prefers-reduced-motion: reduce)');
-    const forcedColors = view.matchMedia?.('(forced-colors: active)');
     const bounds = root.getBoundingClientRect();
     if (!skin || !root.isConnected || typeof skin.animate !== 'function'
-      || reduced?.matches || forcedColors?.matches || root.ownerDocument.hidden
+      || root.ownerDocument.hidden
       || bounds.width <= 0 || bounds.height <= 0
       || bounds.bottom <= 0 || bounds.top >= view.innerHeight) return;
 
@@ -58,8 +56,6 @@ export function useCapsuleMotion(rootRef: RefObject<HTMLElement>) {
         running.current = null;
         root.removeAttribute('data-capsule-motion');
       }
-      reduced?.removeEventListener('change', current.cancel);
-      forcedColors?.removeEventListener('change', current.cancel);
       root.ownerDocument.removeEventListener('visibilitychange', onVisibilityChange);
       root.removeEventListener('wheel', current.cancel, true);
       view.removeEventListener('resize', current.cancel);
@@ -67,8 +63,6 @@ export function useCapsuleMotion(rootRef: RefObject<HTMLElement>) {
     const onVisibilityChange = () => { if (root.ownerDocument.hidden) current.cancel(); };
     running.current = current;
     root.setAttribute('data-capsule-motion', kind);
-    reduced?.addEventListener('change', current.cancel);
-    forcedColors?.addEventListener('change', current.cancel);
     root.ownerDocument.addEventListener('visibilitychange', onVisibilityChange);
     root.addEventListener('wheel', current.cancel, { capture: true, passive: true });
     view.addEventListener('resize', current.cancel);

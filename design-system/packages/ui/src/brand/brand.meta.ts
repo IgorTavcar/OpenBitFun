@@ -12,7 +12,7 @@ export const subagentHatchMeta = {
     { name: "children", type: "ReactNode" },
     { name: "label", type: "string" },
   ],
-  states: ["incubating", "ready", "stopped", "reduced-motion"],
+  states: ["incubating", "ready", "stopped"],
   tokens: ["space.8"],
 } as const satisfies ComponentMeta;
 
@@ -68,6 +68,6 @@ export const openBitFunBrandMotionMeta = {
     { name: "variant", type: "'flow' | 'counter-rotate' | 'construction'", defaultValue: "flow" },
     { name: "active", type: "boolean", defaultValue: "true" },
   ],
-  states: ["construction", "playing", "counter-rotate", "paused", "reduced-motion"],
+  states: ["construction", "playing", "counter-rotate", "paused"],
   tokens: ["color.content.primary"],
 } as const satisfies ComponentMeta;

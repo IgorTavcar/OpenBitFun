@@ -13,7 +13,8 @@ mod actions;
 mod result;
 
 use crate::agentic::tools::framework::{
-    Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext, ValidationResult,
+    PermissionIntent, Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext,
+    ValidationResult,
 };
 use crate::agentic::tools::miniapp_surface::miniapp_web_host_available;
 use crate::util::errors::OpenBitFunResult;
@@ -101,8 +102,33 @@ This tool has no host-path access or arbitrary JavaScript `evaluate` action. Sou
             "type": "object",
             "additionalProperties": false,
             "required": ["action"],
+            "x-property-order": [
+                "action",
+                "appId",
+                "name",
+                "sessionId",
+                "targetId",
+                "locator",
+                "bridgeAction",
+                "position",
+                "text",
+                "clear",
+                "attribute",
+                "key",
+                "modifiers",
+                "holdMs",
+                "deltaX",
+                "deltaY",
+                "durationMs",
+                "pollMs",
+                "maxEdge"
+            ],
             "properties": {
-                "action": { "type": "string", "enum": ACTIONS },
+                "action": {
+                    "type": "string",
+                    "enum": ACTIONS,
+                    "description": "MiniAppBrowser action to perform (sessions/apps/open/inspect/find/click/type/read/key/scroll/wait/screenshot/observe_bridge/watch_state/act_bridge/close)."
+                },
                 "appId": { "type": "string", "description": "open: installed MiniApp id. Call apps when the id is unknown." },
                 "name": { "type": "string", "description": "open: installed MiniApp display name, used when the id is unknown. An exact name wins; a partial name must match exactly one app." },
                 "sessionId": { "type": "string", "description": "Session returned by open. Required by every action except open, sessions, and apps." },
@@ -139,12 +165,12 @@ This tool has no host-path access or arbitrary JavaScript `evaluate` action. Sou
                     "items": { "type": "string", "enum": ["Alt", "Control", "Meta", "Shift"] },
                     "description": "key: modifiers held while the key is sent."
                 },
-                "holdMs": { "type": "number", "description": "key: keep the key down this long (0-2000ms) before releasing it. Game loops read held input, so a movement key usually needs a hold." },
-                "maxEdge": { "type": "number", "description": "screenshot: longest side of the returned image in pixels (320-1024, default 900)." },
+                "holdMs": { "type": "integer", "minimum": 0, "maximum": 2000, "description": "key: keep the key down this long (0-2000ms) before releasing it. Game loops read held input, so a movement key usually needs a hold." },
+                "maxEdge": { "type": "integer", "minimum": 320, "maximum": 1024, "description": "screenshot: longest side of the returned image in pixels (320-1024, default 900)." },
                 "deltaX": { "type": "number", "description": "scroll: horizontal delta in pixels." },
                 "deltaY": { "type": "number", "description": "scroll: vertical delta in pixels." },
-                "durationMs": { "type": "number", "description": "wait: observation interval in milliseconds. watch_state: length of the sampling window (250-120000ms, default 20000)." },
-                "pollMs": { "type": "number", "description": "watch_state: sampling interval inside the window (250ms-120000ms, default 1000). Samples are deduplicated by state, so a quiet app returns few." },
+                "durationMs": { "type": "integer", "minimum": 0, "maximum": 120000, "description": "wait: observation interval in milliseconds. watch_state: length of the sampling window (250-120000ms, default 20000)." },
+                "pollMs": { "type": "integer", "minimum": 250, "maximum": 120000, "description": "watch_state: sampling interval inside the window (250ms-120000ms, default 1000). Samples are deduplicated by state, so a quiet app returns few." },
                 "bridgeAction": {
                     "type": "object",
                     "description": "act_bridge: MiniApp-declared semantic action, for example {\"type\":\"restart\"}.",
@@ -206,6 +232,50 @@ This tool has no host-path access or arbitrary JavaScript `evaluate` action. Sou
             );
         }
         Ok(description)
+    }
+
+    fn permission_intents(
+        &self,
+        input: &Value,
+        _context: &ToolUseContext,
+    ) -> OpenBitFunResult<Vec<PermissionIntent>> {
+        let readonly = matches!(
+            action_from_input(input),
+            Some(
+                Action::Sessions
+                    | Action::Apps
+                    | Action::Inspect
+                    | Action::Find
+                    | Action::Read
+                    | Action::Wait
+                    | Action::Screenshot
+                    | Action::ObserveBridge
+                    | Action::WatchState
+            )
+        );
+        let target = input
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(|id| format!("session:{id}"))
+            .or_else(|| {
+                input
+                    .get("appId")
+                    .and_then(Value::as_str)
+                    .map(|id| format!("app:{id}"))
+            })
+            .unwrap_or_else(|| "current-app".into());
+        let mut intent = PermissionIntent::new(
+            if readonly {
+                "miniapp.read"
+            } else {
+                "miniapp.interact"
+            },
+            vec![target],
+        );
+        if input.get("sessionId").is_none() && input.get("appId").is_none() {
+            intent.save_resources.clear();
+        }
+        Ok(vec![intent])
     }
 
     async fn validate_input(

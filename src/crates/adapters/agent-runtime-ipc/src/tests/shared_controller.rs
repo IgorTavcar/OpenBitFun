@@ -258,6 +258,14 @@ impl RuntimeIpcRequestHandler for FakeHandler {
                     turn_id: request.turn_id,
                 })
             }
+            RuntimeIpcOperation::PruneSession { keep, .. } => {
+                Ok(RuntimeIpcOperationResult::SessionPruned {
+                    prune: openbitfun_product_domains::context_prune::ContextPruneResult {
+                        recent_turns: keep,
+                        ..Default::default()
+                    },
+                })
+            }
             RuntimeIpcOperation::CompactSession { request } => {
                 Ok(RuntimeIpcOperationResult::TurnAccepted {
                     session_id: request.session_id,
@@ -1193,6 +1201,42 @@ async fn steering_rejects_an_invalid_runtime_result_and_closes_the_connection() 
         })
     })
     .await;
+    drop(client);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn prune_requires_idle_current_controller_and_returns_owner_stats() {
+    let server = TestServer::start(server_config(), Arc::new(FakeHandler::default())).await;
+    let mut client = server.connect("prune-controller").await;
+    let prune = || RuntimeIpcOperation::PruneSession {
+        session_id: "session-a".into(),
+        keep: 2,
+    };
+    expect_error(
+        &mut client,
+        2,
+        prune(),
+        RuntimeIpcErrorCode::ControllerRequired,
+    )
+    .await;
+    expect_response(
+        &mut client,
+        3,
+        restore_operation(server.workspace.path(), "session-a"),
+    )
+    .await;
+    assert!(
+        matches!(request(&mut client, 4, prune()).await, RuntimeIpcFrame::Response {
+        result: RuntimeIpcOperationResult::SessionPruned { prune }, .. } if prune.recent_turns == 2)
+    );
+    expect_response(
+        &mut client,
+        5,
+        submit_operation(server.workspace.path(), "session-a", "turn-a"),
+    )
+    .await;
+    expect_error(&mut client, 6, prune(), RuntimeIpcErrorCode::SessionInUse).await;
     drop(client);
     server.finish().await;
 }

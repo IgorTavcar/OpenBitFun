@@ -257,26 +257,6 @@ impl PathManager {
         self.user_data_dir().join("models")
     }
 
-    /// User-level speech recognition model resources shared across workspaces.
-    pub fn speech_models_dir(&self) -> PathBuf {
-        self.user_models_dir().join("speech")
-    }
-
-    /// Versioned speech model resource directory.
-    pub fn speech_model_dir(&self, model_id: &str, version: &str) -> PathBuf {
-        self.speech_models_dir().join(model_id).join(version)
-    }
-
-    /// Temporary download workspace for managed speech model resources.
-    pub fn speech_model_downloads_dir(&self) -> PathBuf {
-        self.cache_root().join("model-downloads").join("speech")
-    }
-
-    /// Temporary audio chunks for local voice input sessions.
-    pub fn speech_input_temp_dir(&self) -> PathBuf {
-        self.temp_dir().join("speech-input")
-    }
-
     /// Get user memory database file: ~/.config/openbitfun/data/memories/memories.sqlite
     pub fn memories_database_file(&self) -> PathBuf {
         self.user_data_dir()
@@ -351,6 +331,18 @@ impl PathManager {
         self.miniapps_dir().join(app_id)
     }
 
+    /// Get runtime working/data directory for a specific miniapp under the default assistant
+    /// workspace: ~/.openbitfun/personal_assistant/workspace/miniapp/{app_id}/
+    pub fn miniapp_data_dir(&self, app_id: &str) -> PathBuf {
+        self.miniapp_data_dir_in(&self.default_assistant_workspace_dir(None), app_id)
+    }
+
+    /// Get runtime working/data directory for a specific miniapp under a given assistant
+    /// workspace root: {assistant_workspace_root}/miniapp/{app_id}/
+    pub fn miniapp_data_dir_in(&self, assistant_workspace_root: &Path, app_id: &str) -> PathBuf {
+        assistant_workspace_root.join("miniapp").join(app_id)
+    }
+
     /// Get user-level rules directory: ~/.config/openbitfun/data/rules/
     pub fn user_rules_dir(&self) -> PathBuf {
         self.user_data_dir().join("rules")
@@ -388,10 +380,16 @@ impl PathManager {
 
     /// Get the runtime root for a workspace: ~/.openbitfun/projects/<24-hex-key>/
     pub fn project_runtime_root(&self, workspace_path: &Path) -> PathBuf {
-        let runtime_root = self
-            .projects_root()
-            .join(self.project_runtime_key(workspace_path));
-        self.migrate_legacy_project_runtime(workspace_path, &runtime_root)
+        self.migrate_legacy_project_runtime(
+            workspace_path,
+            &self.project_runtime_location(workspace_path),
+        )
+    }
+
+    /// Compute the current layout location without migrating any persisted data.
+    pub(crate) fn project_runtime_location(&self, workspace_path: &Path) -> PathBuf {
+        self.projects_root()
+            .join(self.project_runtime_key(workspace_path))
     }
 
     /// Get the legacy runtime root for a local workspace.
@@ -417,8 +415,10 @@ impl PathManager {
             return key;
         }
 
-        let canonical_path =
-            dunce::canonicalize(workspace_path).unwrap_or_else(|_| requested_path.clone());
+        // A removed Windows workspace can still be supplied as a verbatim
+        // path. Use the same prefix normalization as a successful lookup.
+        let canonical_path = dunce::canonicalize(workspace_path)
+            .unwrap_or_else(|_| dunce::simplified(workspace_path).to_path_buf());
         if canonical_path != requested_path {
             if let Some(key) = self.cached_project_runtime_key(&canonical_path) {
                 self.store_project_runtime_key(&requested_path, &key);
@@ -694,14 +694,11 @@ impl PathManager {
             self.cache_root(),
             self.user_data_dir(),
             self.user_models_dir(),
-            self.speech_models_dir(),
-            self.speech_model_downloads_dir(),
             self.user_cron_dir(),
             self.user_rules_dir(),
             self.miniapps_dir(),
             self.logs_dir(),
             self.temp_dir(),
-            self.speech_input_temp_dir(),
         ];
 
         for dir in dirs {
@@ -734,7 +731,7 @@ impl Default for PathManager {
 
 #[cfg(any(test, feature = "test-support"))]
 impl PathManager {
-    pub(crate) fn with_user_root_for_tests(user_root: PathBuf) -> Self {
+    pub fn with_user_root_for_tests(user_root: PathBuf) -> Self {
         let base = user_root
             .parent()
             .map(Path::to_path_buf)
@@ -939,6 +936,19 @@ mod tests {
         assert_eq!(slug.len(), 24);
         assert!(slug.chars().all(|ch| ch.is_ascii_hexdigit()));
         assert_eq!(runtime_root.parent(), Some(pm.projects_root().as_path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_workspace_retains_its_runtime_key_across_windows_path_prefixes() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap().join("missing");
+        let pm = PathManager::with_user_root_for_tests(base.path().join("user"));
+        assert!(!root.exists());
+        assert_eq!(
+            pm.project_runtime_key(&root),
+            pm.project_runtime_key(dunce::simplified(&root))
+        );
     }
 
     #[cfg(windows)]

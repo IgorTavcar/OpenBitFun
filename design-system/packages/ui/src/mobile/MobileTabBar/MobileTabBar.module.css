@@ -25,7 +25,5 @@
   .icon > :where(svg, img) { inline-size: 20px; block-size: 20px; }
   .badge { position: absolute; inset-block-start: 0; inset-inline-start: 50%; margin-inline-start: 4px; }
   .label { display: block; max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--openbitfun-type-label-sm-font-size); font-weight: var(--openbitfun-type-label-md-font-weight); }
-
-  @media (prefers-reduced-motion: reduce) { .item, .icon { transition: none; } }
   @media (forced-colors: active) { .item:focus-visible { outline-color: Highlight; } .item[data-selected="true"] .icon { border: var(--openbitfun-border-width-default) solid Highlight; } }
 }

@@ -5,6 +5,7 @@ export const crateLayoutRules = [
   { crateName: 'config-contracts', layer: 'contracts', path: 'src/crates/contracts/config-contracts' },
   { crateName: 'core-types', layer: 'contracts', path: 'src/crates/contracts/core-types' },
   { crateName: 'events', layer: 'contracts', path: 'src/crates/contracts/events' },
+  { crateName: 'permission-contracts', layer: 'contracts', path: 'src/crates/contracts/permission-contracts' },
   { crateName: 'product-domains', layer: 'contracts', path: 'src/crates/contracts/product-domains' },
   { crateName: 'runtime-ports', layer: 'contracts', path: 'src/crates/contracts/runtime-ports' },
 
@@ -17,7 +18,9 @@ export const crateLayoutRules = [
   { crateName: 'tool-packs', layer: 'execution', path: 'src/crates/execution/tool-provider-groups' },
   { crateName: 'tool-runtime', layer: 'execution', path: 'src/crates/execution/tool-execution' },
   { crateName: 'office-documents', layer: 'execution', path: 'src/crates/execution/office-documents' },
+  { crateName: 'native-ui', layer: 'execution', path: 'src/crates/execution/native-ui' },
 
+  { crateName: 'agent', layer: 'assembly', path: 'src/crates/assembly/agent' },
   { crateName: 'agent-content', layer: 'assembly', path: 'src/crates/assembly/agent-content' },
   { crateName: 'product-capabilities', layer: 'assembly', path: 'src/crates/assembly/product-capabilities' },
   { crateName: 'external-sources', layer: 'assembly', path: 'src/crates/assembly/external-sources' },
@@ -31,6 +34,9 @@ export const crateLayoutRules = [
   { crateName: 'relay-service', layer: 'services', path: 'src/crates/services/relay-service' },
   { crateName: 'page-function-runtime', layer: 'services', path: 'src/crates/services/page-function-runtime' },
   { crateName: 'terminal', layer: 'services', path: 'src/crates/services/terminal' },
+  { crateName: 'link', layer: 'services', path: 'src/crates/services/link' },
+  { crateName: 'remote-desktop', layer: 'services', path: 'src/crates/services/remote-desktop' },
+  { crateName: 'remote-desktop-stream', layer: 'services', path: 'src/crates/services/remote-desktop-stream' },
 
   { crateName: 'acp', layer: 'interfaces', path: 'src/crates/interfaces/acp' },
   { crateName: 'app-server', layer: 'interfaces', path: 'src/crates/interfaces/app-server' },
@@ -50,6 +56,7 @@ export const crateLayoutRules = [
   { crateName: 'opencode-plugin-host', layer: 'adapters', path: 'src/crates/adapters/opencode-plugin-host' },
   { crateName: 'static-hook-support', layer: 'adapters', path: 'src/crates/adapters/static-hook-support' },
   { crateName: 'transport', layer: 'adapters', path: 'src/crates/adapters/transport' },
+  { crateName: 'obp', layer: 'adapters', path: 'src/crates/adapters/obp' },
   { crateName: 'webdriver', layer: 'adapters', path: 'src/crates/adapters/webdriver' },
 
   { crateName: 'core', layer: 'assembly', path: 'src/crates/assembly/core' },

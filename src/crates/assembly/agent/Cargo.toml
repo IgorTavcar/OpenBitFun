@@ -1,0 +1,18 @@
+[package]
+name = "openbitfun-agent"
+version.workspace = true
+license-file.workspace = true
+edition.workspace = true
+description = "In-process OpenBitFun agent assembly for native Rust applications"
+
+[dependencies]
+obf-agent-runtime.workspace = true
+
+[features]
+default = []
+permissions = []
+recovery-records = []
+in-process = ["obf-agent-runtime/providers", "permissions", "recovery-records"]
+
+[lints]
+workspace = true

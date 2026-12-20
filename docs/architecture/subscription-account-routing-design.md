@@ -1,6 +1,6 @@
 # 多服务商、多渠道与多账号路由：最小集成方案
 
-当前实现：模型设置提供按服务商分组的独立账号管理与额度展示；模型连接可固定账号或声明顺序账号池，也可显式声明备用渠道。Peer 与 Detached Dispatch 按能力协商这些配置，缺失能力时保留记录并明确拒绝操作。冷却状态展示与手动解除、完整物理远程验收和跨版本应用并存仍不在已验证范围。
+**已撤销的原型设计。** 订阅账号调用模型的方案在 2.0 发布前移除。本文只记录原型设计。当前模型设置使用供应商 API 连接，支持独立的 API 渠道和模型池。
 
 ## 1. 目标与边界
 
@@ -12,7 +12,7 @@
 |---|---|
 | 多服务商 | 已接入的 OpenAI Chat/Responses、Anthropic、Gemini 及订阅渠道可被用户明确选为主备；不同模型名称也可显式选入，不推测模型等价 |
 | 多渠道、多 key | 引用现有模型配置 ID，每个连接使用自己的端点、协议、模型及凭据；同一服务商的多把 API key 可配置为多个独立连接 |
-| 多账号 | Codex、Antigravity、OpenCode Zen、Grok、Hermes 和 ZCode 均使用独立账号槽位、固定账号和顺序账号池；登录、可信路由与额度查询分别按 adapter 能力处理 |
+| 多账号 | Codex、OpenCode Zen、Grok、Hermes 和 ZCode 使用独立账号槽位、固定账号和顺序账号池；登录、可信路由与额度查询分别按 adapter 能力处理；历史 Antigravity 槽位保留读取但已失效 |
 
 首版仅支持明确的顺序主备和手动固定选择。复用现有 Rust 模型链路、认证存储、客户端工厂与 Agent 回合，不引入网关、sidecar、daemon 或另一套工具执行循环。
 
@@ -23,7 +23,7 @@
 | 订阅渠道 | 授权与身份 | 多账号请求路由 | 额度查询 |
 |---|---|---|---|
 | Codex | 浏览器 / 设备码；ChatGPT 席位身份 | 每槽位凭据与刷新租约，沿用账号绑定的 Responses 路由 | 现有服务商快照 |
-| Antigravity | 执行主机浏览器回调；Google 用户 ID / ID token subject | 每槽位 Code Assist 凭据，沿用可信项目发现与请求链路 | 暂不支持，显示未知，由请求验证 |
+| Antigravity（已下线） | 历史执行主机浏览器回调凭据仅保留读取 | 不支持，所有历史订阅配置拒绝请求 | 不支持，显示下线状态 |
 | OpenCode Zen | 设备码；Console 用户身份与各账号目录 | 按所选账号解析协议、模型、组织请求头及可信 Console 端点；不向公开 Zen/Go key 路由发送 OAuth token | 暂不支持，显示未知，由请求验证 |
 | Grok | 设备码；服务商 JWT subject | 每槽位刷新，使用 Grok Build 的可信 Responses 与模型目录端点 | 暂不支持，显示未知，由请求验证 |
 | Hermes | 设备码；推理 scope 与 JWT subject | 每槽位轮换刷新，沿用可信 Nous 推理端点及 Chat 协议 | 暂不支持，显示未知，由请求验证 |
@@ -58,12 +58,19 @@
 | 配置 | [AuthConfig](../../src/crates/contracts/config-contracts/src/types.rs)、[渠道配置](../../src/crates/contracts/config-contracts/src/channel_routing.rs)、[旧账号配置保护](../../src/crates/contracts/config-contracts/src/protected_account_models.rs) | 保留现有形状，先统一运行流程，不借本次收敛做数据迁移 |
 | 路由 | [账号 source](../../src/crates/assembly/core/src/infrastructure/ai/account_client_source.rs)与[渠道 source](../../src/crates/assembly/core/src/infrastructure/ai/channel_client_source.rs)继续分别拥有账号/渠道事实与已有偏好，共同失败决策已接线 | 工厂与回合回归覆盖同渠道账号和跨渠道顺序；完整原生 runner 仍需重新对齐当前界面，不另建通用调度框架 |
 | 请求执行 | [客户端工厂](../../src/crates/assembly/core/src/infrastructure/ai/client_factory.rs)、[RoundExecutor](../../src/crates/assembly/core/src/agentic/execution/round_executor.rs)已接入账号与渠道路径，初始准备结果向回合传递，HTTP/流失败共用候选恢复入口 | 保持唯一回合预算；历史要求原来源时重新解析，实时授权检查仍在发送前进行 |
-| 额度 | [adapter](../../src/crates/adapters/ai-adapters/src/subscription_auth/quota.rs)提供快照并解释模型级资格，[Runtime](../../src/crates/execution/agent-runtime/src/account_routing.rs)校验资格的身份、模型及有效期 | 计费组合解释及对应回归已移至 adapter；保留旧快照，不扩大拒绝范围。服务商真实额度语义仍未验收 |
-| 状态与统计 | [路由偏好](../../src/crates/services/services-core/src/routing_state.rs)、[逐尝试账本](../../src/crates/services/services-core/src/token_usage/service.rs)及页面已有接线 | 后端尝试归属、未知用量与不重计能力保留；统计继续消费逐尝试账本。渠道绑定与账号回放来源分别记录，不把同渠道换账号拆成不同渠道 |
+| 额度 | [adapter](../../src/crates/adapters/ai-adapters/src/subscription_auth/quota.rs)提供快照并解释模型级资格，[Runtime](../../third_party/agent-sdk/src/crates/runtime/src/engine/account_routing.rs)校验资格的身份、模型及有效期 | 计费组合解释及对应回归已移至 adapter；保留旧快照，不扩大拒绝范围。服务商真实额度语义仍未验收 |
+| 状态与统计 | [路由偏好](../../src/crates/services/services-core/src/routing_state.rs)、[逐尝试账本](../../third_party/agent-sdk/src/crates/runtime/src/local/token_usage/service.rs)及页面已有接线 | 后端尝试归属、未知用量与不重计能力保留；统计继续消费逐尝试账本。渠道绑定与账号回放来源分别记录，不把同渠道换账号拆成不同渠道 |
 | 产品入口 | 模型设置按服务商管理账号，并展示账号或已保存模型的额度；连接编辑保留固定账号、账号池及主备渠道配置 | DOM、API 与设备作用域契约分别验证；完整原生 runner 需与当前界面重新对齐，不将历史结果视为本版验收 |
 | 跨进程容量 | 独立服务原语保留，产品路径已撤出 | 不作为本方案依赖；普通请求不读写容量文件，旧文件原样保留 |
 
 账号与渠道的分层配置有用途，但不要求执行器长期协调两套相似的调度流程。收敛发生在现有 owner 内，不新增通用调度框架或迁移 Runtime 所有权。
+
+账号槽位与身份的唯一性约束：
+
+- 一个上游身份在每个服务商内最多占用一个槽位。授权或刷新提交时，若当前槽位尚未持有身份而另一槽位已持有同一身份，提交被拒绝并保留原账号，避免同一订阅出现"已登录 + 未登录"两条槽位。
+- 已持有身份的槽位继续提交：重新授权、令牌刷新，以及旧版本写下的重复槽位都不受影响，升级不能让既有账号失效。
+- 展示层必须让槽位可区分：产品名之外还要给出区域、槽位标记与连接状态。两个 ZCode 区域（`zcode`/`zcode_cn`）是同一个产品，服务数量按产品去重计数。
+- 已退出槽位再次退出即被移除：凭据已不存在时无可保留，这是清理遗留行的唯一入口。凭据库不可用不算"凭据已丢失"，此时仍保留标识，避免把可能仍存在的凭据当成已删除。
 
 ## 3. 最小实现方案
 
@@ -307,6 +314,6 @@ Magpie 仅作为候选、故障切换和回归案例的参考，不照搬其网�
 - 工厂、回合、工具和跨协议 mock：[Core 指南](../../src/crates/assembly/core/AGENTS.md)、[执行指南](../../src/crates/assembly/core/src/agentic/execution/AGENTS.md)。
 - 配置与旧格式：[配置契约指南](../../src/crates/contracts/config-contracts/AGENTS.md)。
 - 路由状态与用量：[Services Core 指南](../../src/crates/services/services-core/AGENTS.md)。
-- 设置与产品入口：[设置指南](../../src/web-ui/src/app/scenes/settings/AGENTS.md)、[Desktop 指南](../../src/apps/desktop/AGENTS.md)；Peer 另遵循[设备作用域约束](../../src/web-ui/src/infrastructure/peer-device/README.md)。
+- 设置与产品入口：原生桌面界面 [NSH UI 指南](../../src/nsh-ui/AGENTS.md)、[Desktop 指南](../../src/apps/desktop/AGENTS.md)；Peer 另遵循[Peer Device 设计](peer-device-mode.md)中的设备作用域约束。
 
 完成判据是多账号、多渠道、多服务商的完整应用 mock 闭环及上述必要回归，不是新增模块数量或测试总数。实现后的报告必须单列尚未覆盖的真实服务商、物理远程和旧应用环境；实现进度不替代对应环境的验收证据。

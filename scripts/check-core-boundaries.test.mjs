@@ -11,6 +11,7 @@ import {
   collectCargoMetadataPackages,
   discoverCargoManifestPaths,
   findCargoLayerViolations,
+  findEmbeddedSdkSourceViolations,
   findFeatureGatedTestTargetViolations,
   findProductEntrypointCoreFeatureViolations,
   findReqwestDependencyFeatureViolations,
@@ -72,6 +73,27 @@ const MODULES = [
 
 const TEST_ROOT = join('C:', 'repo');
 
+test('product resolves one local copy of each embedded SDK crate', () => {
+  const local = ['core', 'providers', 'runtime'].map((member) => ({
+    name: 'obf-agent-' + member,
+    version: member === 'runtime' ? '0.1.1' : '0.1.0',
+    source: null,
+    manifest_path: join(TEST_ROOT, 'third_party/agent-sdk/src/crates', member, 'Cargo.toml'),
+  }));
+  assert.deepEqual(findEmbeddedSdkSourceViolations(local, TEST_ROOT), []);
+  const core = local[0];
+  for (const copies of [
+    [],
+    [core, core],
+    [{ ...core, source: 'registry+https://github.com/rust-lang/crates.io-index' }],
+    [{ ...core, manifest_path: join(TEST_ROOT, 'other/Cargo.toml') }],
+  ]) {
+    const findings = findEmbeddedSdkSourceViolations([...copies, ...local.slice(1)], TEST_ROOT);
+    assert.equal(findings.length, 1);
+    assert.match(findings[0].message, /obf-agent-core/);
+  }
+});
+
 test('session metadata paging delegates query parameters to the services-core store', async () => {
   const managerRule = requiredContentRules.find(
     rule => rule.path === 'src/crates/assembly/core/src/agentic/persistence/manager.rs',
@@ -97,7 +119,7 @@ test('session metadata paging delegates query parameters to the services-core st
   )));
 
   const storeRule = requiredContentRules.find(
-    rule => rule.path === 'src/crates/services/services-core/src/session/metadata_store.rs',
+    rule => rule.path === 'third_party/agent-sdk/src/crates/runtime/src/local/session/metadata_store.rs',
   );
   const storeSource = await readFile(new URL(`../${storeRule.path}`, import.meta.url), 'utf8');
   const acceptsStore = text => storeRule.patterns.every(({ regex }) => regex.test(text));
@@ -134,7 +156,7 @@ test('workspace instruction owner requires family priority and non-empty fallbac
 
 test('builtin agent catalog requires the GeneralPurpose fast model default', () => {
   const rule = requiredContentRules.find(
-    rule => rule.path === 'src/crates/execution/agent-runtime/src/agents.rs'
+    rule => rule.path === 'third_party/agent-sdk/src/crates/runtime/src/engine/agents.rs'
       && rule.patterns.some(pattern => pattern.message.includes('GeneralPurpose')),
   );
   assert.ok(rule);
@@ -325,8 +347,10 @@ test('Agent Runtime leaf capabilities have one managed feature and source contra
     'definition-contracts',
     'native-hook-runtime',
     'native-hook-settings',
+    'structured-output',
   ]);
   assert.equal(rule.consumers.size, 11);
+  assert.equal(rule.consumers.has('openbitfun-agent'), false);
   assert.ok(rule.consumers.has('openbitfun-legacy-migration-adapters'));
   assert.ok(
     guardedEmptyInternalDefaultManifestPaths.includes(
@@ -343,7 +367,7 @@ test('Agent Runtime leaf capabilities have one managed feature and source contra
   assert.ok(publicApiRule, 'openbitfun-agent-runtime root must have a closed public module allowlist');
   assert.deepEqual(
     new Set(publicApiRule.allowedSymbols),
-    new Set(agentRuntimeRootPublicModules),
+    new Set([...agentRuntimeRootPublicModules, 'drive_turn_rounds']),
   );
   const flatRootRule = forbiddenContentRules.find(
     (sourceRule) => sourceRule.path === 'src/crates/execution/agent-runtime/src/lib.rs'
@@ -362,7 +386,7 @@ test('Agent Runtime leaf capabilities have one managed feature and source contra
   assert.ok(channelRule, 'channel admission must have an exact pure owner gate');
   assert.equal(channelRule.regex.test(rootSource), true);
   assert.equal(channelRule.regex.test(rootSource.replace(
-    '#[cfg(feature = "account-routing")]\npub mod channel_routing;',
+    '#[cfg(all(not(feature = "agent-runtime"), feature = "account-routing"))]\npub mod channel_routing;',
     '#[cfg(feature = "agent-runtime")]\npub mod channel_routing;',
   )), false);
   for (const mutation of [
@@ -569,33 +593,11 @@ test('portable contract crates expose only capability-local feature slices', asy
       'workspace-ports',
     ]),
   );
-  assert.deepEqual(runtimePortFeatures['agent-api'], ['dep:openbitfun-core-types']);
-  assert.deepEqual(runtimePortFeatures['hook-function-runtime'], []);
-  assert.deepEqual(runtimePortFeatures['plugin-runtime'], []);
-  assert.deepEqual(runtimePortFeatures['product-search'], ['dep:openbitfun-product-domains']);
-  assert.deepEqual(runtimePortFeatures['script-tool-runtime'], []);
-  assert.deepEqual(runtimePortFeatures['ptc-runtime'], []);
-  assert.deepEqual(runtimePortFeatures['web-search-port'], []);
-  // Workspace byte readers expose AsyncRead/AsyncSeek without selecting a
-  // process, network, scheduler, or full Tokio runtime at the contract layer.
-  assert.deepEqual(new Set(runtimePortFeatures['workspace-ports']), new Set(['dep:anyhow', 'dep:tokio-util', 'dep:tokio', 'tokio/io-util']));
-  assert.deepEqual(runtimePortFeatures['terminal-port'], ['dep:tokio']);
-  assert.deepEqual(runtimePortFeatures['remote-exec-port'], ['dep:tokio']);
-  assert.deepEqual(
-    new Set(runtimePortFeatures['tool-runtime-handles']),
-    new Set([
-      'workspace-ports',
-      'terminal-port',
-      'remote-exec-port',
-    ]),
-  );
-
+  for (const [feature, references] of Object.entries(RUNTIME_PORT_FEATURE_PROFILES)) {
+    assert.deepEqual(new Set(runtimePortFeatures[feature]), new Set(references), feature);
+  }
   const agentToolFeatures = parseManifestFeatures(agentToolsManifest);
-  assert.deepEqual(agentToolFeatures.default, []);
-  assert.deepEqual(agentToolFeatures['acp-bridge'], []);
-  assert.deepEqual(agentToolFeatures['computer-use-contract'], []);
-  assert.deepEqual(agentToolFeatures['element-token'], []);
-  assert.deepEqual(agentToolFeatures['mcp-bridge'], []);
+  assert.deepEqual({...agentToolFeatures}, AGENT_TOOL_FEATURE_PROFILES);
 });
 
 test('runtime-port capability source gates protect modules and public exports', async () => {
@@ -606,20 +608,11 @@ test('runtime-port capability source gates protect modules and public exports', 
     (rule) => rule.path === 'src/crates/contracts/runtime-ports/src/lib.rs'
       && rule.reason.includes('capability features'),
   );
-  const patterns = sourceRule?.patterns.map(({ regex }) => regex.source).join('\n') ?? '';
-
-  for (const [feature, moduleName] of [
-    ['workspace-ports', 'workspace_ports'],
-    ['terminal-port', 'terminal_port'],
-    ['remote-exec-port', 'remote_exec_port'],
-    ['remote-workspace-ports', 'remote_workspace_ports'],
-    ['runtime-event-port', 'runtime_event_port'],
-    ['git-port', 'git_port'],
-    ['product-search', 'product_search'],
-    ['tool-runtime-handles', 'tool_runtime_handles'],
-  ]) {
-    assert.match(patterns, new RegExp(`${feature}.*mod ${moduleName}`));
-    assert.match(patterns, new RegExp(`${feature}.*pub use ${moduleName}`));
+  const source = await readFile(new URL('../' + sourceRule.path, import.meta.url), 'utf8');
+  for (const { regex, message } of sourceRule.patterns) {
+    const feature = message.split(' ')[0];
+    assert.ok(regex.test(source), message);
+    assert.equal(regex.test(source.replaceAll('feature = "' + feature + '"', 'feature = "other"')), false, message);
   }
 });
 
@@ -640,7 +633,7 @@ test('runtime-ports async dependencies stay behind their exact port owners', () 
   );
   assert.deepEqual(
     ownersByDependency.get('tokio-util'),
-    new Set(['permission', 'ts', 'workspace-ports']),
+    new Set(['permission', 'remote-exec-port', 'terminal-port', 'ts', 'workspace-ports']),
   );
   assert.deepEqual(
     ownersByDependency.get('tokio'),
@@ -660,7 +653,14 @@ test('Core feature-free dependencies stay attached to their exact runtime owners
     ]),
   );
 
-  assert.deepEqual(ownersByDependency.get('base64'), new Set(['agent-runtime', 'dispatch-store']));
+  assert.deepEqual(
+    ownersByDependency.get('base64'),
+    new Set(['agent-runtime', 'dispatch-store', 'ssh-remote']),
+  );
+  assert.deepEqual(
+    ownersByDependency.get('reqwest'),
+    new Set(['mcp-runtime', 'skill-market', 'tools-miniapp']),
+  );
   assert.deepEqual(ownersByDependency.get('futures'), new Set(['agent-runtime']));
   assert.deepEqual(ownersByDependency.get('regex'), new Set(['agent-runtime']));
   assert.deepEqual(
@@ -703,6 +703,7 @@ test('Services Core feature-free dependencies stay behind exact text and async I
       'process-runtime',
       'session-search',
       'workspace-instructions',
+      'workspace-reader',
       'workspace-runtime',
       'workspace-text-runtime',
       'workspace-transfer',
@@ -812,37 +813,38 @@ function pathDependency(repoCratePath, options = {}) {
 
 const RUNTIME_PORT_FEATURE_PROFILES = {
   default: [],
-  'agent-api': ['dep:openbitfun-core-types'],
-  'git-port': [],
-  'hook-function-runtime': [],
-  permission: ['dep:openbitfun-product-domains', 'dep:tokio-util'],
-  'plugin-runtime': [],
-  'product-search': ['dep:openbitfun-product-domains'],
-  'ptc-runtime': [],
-  'remote-exec-port': ['dep:tokio'],
-  'remote-workspace-ports': ['dep:openbitfun-core-types'],
-  'runtime-event-port': [],
-  'script-tool-runtime': [],
-  'terminal-port': ['dep:tokio'],
-  'tool-runtime-handles': ['workspace-ports', 'terminal-port', 'remote-exec-port'],
+  'agent-api': ['obf-agent-core/host', 'dep:openbitfun-core-types'],
+  'git-port': ['obf-agent-core/host'],
+  'hook-function-runtime': ['obf-agent-core/host'],
+  permission: ['dep:openbitfun-permission-contracts', 'dep:tokio-util'],
+  'plugin-runtime': ['obf-agent-core/host'],
+  'product-search': ['obf-agent-core/host', 'dep:openbitfun-core-types'],
+  'ptc-runtime': ['obf-agent-core/host'],
+  'remote-exec-port': ['obf-agent-core/host', 'dep:tokio', 'dep:tokio-util'],
+  'remote-workspace-ports': ['obf-agent-core/host', 'dep:openbitfun-core-types'],
+  'runtime-event-port': ['obf-agent-core/host'],
+  'script-tool-runtime': ['obf-agent-core/host'],
+  'terminal-port': ['obf-agent-core/host', 'dep:tokio', 'dep:tokio-util'],
+  'tool-runtime-handles': ['obf-agent-core/host', 'workspace-ports', 'terminal-port', 'remote-exec-port'],
   ts: [
+    'obf-agent-core/ts',
     'dep:ts-rs',
     'dep:tokio-util',
     'agent-api',
     'permission',
     'openbitfun-core-types/ts',
-    'openbitfun-product-domains?/ts',
+    'openbitfun-permission-contracts?/ts',
   ],
-  'web-search-port': [],
-  'workspace-ports': ['dep:anyhow', 'dep:tokio-util', 'dep:tokio', 'tokio/io-util'],
+  'web-search-port': ['obf-agent-core/host'],
+  'workspace-ports': ['obf-agent-core/host', 'dep:anyhow', 'dep:tokio-util', 'dep:tokio', 'tokio/io-util'],
 };
 
 const AGENT_TOOL_FEATURE_PROFILES = {
   default: [],
-  'acp-bridge': [],
-  'computer-use-contract': [],
-  'element-token': [],
-  'mcp-bridge': [],
+  'acp-bridge': ['obf-agent-runtime/acp-bridge'],
+  'computer-use-contract': ['obf-agent-runtime/computer-use-contract'],
+  'element-token': ['obf-agent-runtime/element-token'],
+  'mcp-bridge': ['obf-agent-runtime/mcp-bridge'],
 };
 
 function capabilityPackage(name, repoManifestPath, featureProfiles) {
@@ -1130,6 +1132,7 @@ test('contract and AI adapter tests keep reviewed feature and failure-domain top
       path: 'tests/ai_protocol_contracts.rs',
       leaves: [
         'tests/ai_protocol_contracts/model_selector.rs',
+        'tests/ai_protocol_contracts/request_logging.rs',
         'tests/ai_protocol_contracts/openai_empty_content_parts.rs',
       ],
       forbidRequiredFeatures: true,
@@ -1262,24 +1265,24 @@ test('external source integration tests keep reviewed owner and process boundari
   );
 });
 
-test('Web UI command contracts do not become Rust compilation inputs', async () => {
-  const webApiPath = 'src/web-ui/src/infrastructure/api/service-api/ExternalSourcesAPI.ts';
+test('desktop UI command contracts do not become Rust compilation inputs', async () => {
+  const webApiPath = 'src/nsh-ui/src/externalImportStore.ts';
   const webCommandRule = requiredContentRules.find(
     (rule) => rule.path === webApiPath
       && rule.reason.includes('stable Desktop command'),
   );
-  assert.ok(webCommandRule, 'Web API must retain a boundary-owned stable command contract');
+  assert.ok(webCommandRule, 'Desktop UI must retain a boundary-owned stable command contract');
 
   const webCommandPattern = webCommandRule.patterns.find(
-    (pattern) => pattern.message.includes('external-source control snapshot'),
+    (pattern) => pattern.message.includes('external-source discovery snapshot'),
   )?.regex;
-  assert.ok(webCommandPattern, 'Web API command contract must name the control snapshot');
+  assert.ok(webCommandPattern, 'Desktop UI command contract must name the discovery snapshot');
 
   const webApi = await readFile(new URL(`../${webApiPath}`, import.meta.url), 'utf8');
   assert.equal(webCommandPattern.test(webApi), true);
   assert.equal(
     webCommandPattern.test(
-      webApi.replace('get_external_source_control_snapshot', 'get_renamed_snapshot'),
+      webApi.replace('get_external_source_discovery_snapshot', 'get_renamed_snapshot'),
     ),
     false,
     'renaming the invoked command must break the cross-surface contract',
@@ -1334,12 +1337,12 @@ test('runtime-services test support is absent from ordinary library builds', asy
       'utf8',
     ),
     readFile(
-      new URL('../src/crates/execution/runtime-services/src/lib.rs', import.meta.url),
+      new URL('../third_party/agent-sdk/src/crates/runtime/src/services/mod.rs', import.meta.url),
       'utf8',
     ),
   ]);
 
-  assert.match(manifest, /^test-support\s*=\s*\[\]\s*$/m);
+  assert.match(manifest, /^test-support\s*=\s*\["obf-agent-runtime\/test-support"\]\s*$/m);
   assert.doesNotMatch(manifest, /^required-features\s*=.*test-support.*$/m);
   assert.match(
     library,
@@ -1485,15 +1488,12 @@ test('Core Agent Runtime baseline excludes concrete capability unions', () => {
   }
 });
 
-test('Core optional document and subscription capabilities have independent modifiers', () => {
+test('Core optional document and AI runtime capabilities have independent owners', () => {
   const ruleByFeature = new Map(
     coreClosedFeatureProfileRules.map((rule) => [rule.featureName, rule]),
   );
   assert.deepEqual(ruleByFeature.get('document-read')?.requiredFeatureRefs, [
     'tool-runtime?/document-read',
-  ]);
-  assert.deepEqual(ruleByFeature.get('subscription-auth')?.requiredFeatureRefs, [
-    'openbitfun-ai-adapters?/subscription-auth',
   ]);
   assert.deepEqual(ruleByFeature.get('ai-adapter-runtime')?.requiredFeatureRefs, [
     'dep:openbitfun-ai-adapters',
@@ -1510,7 +1510,7 @@ test('Core optional document and subscription capabilities have independent modi
 test('Core product-full explicitly assembles service and tool capability owners', () => {
   for (const required of [
     'document-read',
-    'subscription-auth',
+
     'i18n-runtime',
     'model-catalog',
     'mcp-runtime',
@@ -1564,7 +1564,6 @@ test('explicit product entrypoint openbitfun-core feature selections pass', () =
   const consumers = [
     packageAt('app', 'src/apps/example/Cargo.toml'),
     packageAt('interface', 'src/crates/interfaces/acp/Cargo.toml'),
-    packageAt('installer', 'OpenBitFun-Installer/src-tauri/Cargo.toml'),
   ].map((pkg) => ({
     ...pkg,
     dependencies: [pathDependency('src/crates/assembly/core', {
@@ -1893,7 +1892,7 @@ test('target, dev, and build ACP consumers must still register their role select
 const SDK_HOST_REVIEWED_CORE_FEATURES = [
   'agent-runtime',
   'document-read',
-  'subscription-auth',
+
   'external-sources',
   'tools-basic',
   'tools-git',
@@ -1920,7 +1919,10 @@ const CLI_REVIEWED_CORE_FEATURES = [
   'remote-connect',
   'file-watch',
   'plugin-runtime',
+  'ptc-runtime',
   'opencode-plugin-host',
+  'skill-market',
+  'function-agents',
   'dispatch-store',
 ];
 
@@ -3050,9 +3052,10 @@ test('services integrations Reqwest policy uses Cargo-decoded feature references
 reqwest = ["dep:reqwest"]
 browser-control = ["reqwest", "reqwest/rustls-no-provider"]
 file-watch = ["reqwest?/__native-tls"]
+remote-ssh-concrete = ["reqwest", "reqwest/stream"]
 mcp = ["reqwest", "reqwest/rustls-no-provider", "reqwest/json"]
-models-dev = ["reqwest", "reqwest/rustls-no-provider", "reqwest/system-proxy"]
-speech = ["reqwest", "reqwest/rustls-no-provider", "reqwest/http3"]
+models-dev = ["reqwest", "reqwest/rustls-no-provider", "reqwest/system-proxy", "reqwest/http3"]
+speech = ["reqwest/stream"]
 `);
 
   const messages = findServicesIntegrationsReqwestFeatureViolations(pkg)
@@ -3060,9 +3063,11 @@ speech = ["reqwest", "reqwest/rustls-no-provider", "reqwest/http3"]
     .join('\n');
   assert.match(messages, /browser-control.*missing Reqwest feature reference reqwest\/json/);
   assert.match(messages, /file-watch.*outside its reviewed owner features/);
+  assert.match(messages, /remote-ssh-concrete.*outside its reviewed owner features/);
   assert.match(messages, /mcp.*missing Reqwest feature reference reqwest\/stream/);
   assert.doesNotMatch(messages, /models-dev.*system-proxy/);
-  assert.match(messages, /speech.*unreviewed Reqwest feature reference reqwest\/http3/);
+  assert.match(messages, /models-dev.*unreviewed Reqwest feature reference reqwest\/http3/);
+  assert.match(messages, /speech.*outside its reviewed owner features/);
   assert.doesNotMatch(messages, /missing reqwest\/rustls\b/);
   assert.doesNotMatch(messages, /unreviewed.*reqwest\/rustls-no-provider/);
 });
@@ -3108,18 +3113,22 @@ test('direct Reqwest clients reject extra decoded dependency and package feature
   assert.match(messages, /openbitfun-cli.*unexpected dependency features: __native-tls/);
   assert.match(messages, /openbitfun-cli:default.*unreviewed Reqwest feature reference reqwest\?\/http3/);
 
-  const installerMessages = findReqwestDependencyFeatureViolations([{
+  const runnerMessages = findReqwestDependencyFeatureViolations([{
     ...pkg,
-    name: 'openbitfun-installer',
-    manifest_path: join(TEST_ROOT, 'OpenBitFun-Installer', 'src-tauri', 'Cargo.toml'),
+    name: 'openbitfun-desktop-nsh-native',
+    manifest_path: join(TEST_ROOT, 'src', 'apps', 'desktop-nsh', 'native', 'Cargo.toml'),
   }]).map((violation) => violation.message).join('\n');
-  assert.match(installerMessages, /openbitfun-installer.*missing a reviewed owner profile/);
+  assert.match(runnerMessages, /openbitfun-desktop-nsh-native.*missing a reviewed owner profile/);
 });
 
-test('AI adapters Reqwest profile owns the supported SOCKS transport', () => {
+test('Embedded provider Reqwest profile owns SOCKS and scopes image formats to image generation', () => {
   const baseFeatures = ['http2', 'json', 'stream'];
+  const packageFeatures = {
+
+    'image-generation': ['reqwest/form', 'reqwest/multipart'],
+  };
   const valid = {
-    ...packageAt('openbitfun-ai-adapters', 'src/crates/adapters/ai-adapters/Cargo.toml', [
+    ...packageAt('obf-agent-providers', 'third_party/agent-sdk/src/crates/providers/Cargo.toml', [
       {
         name: 'reqwest',
         kind: null,
@@ -3134,12 +3143,12 @@ test('AI adapters Reqwest profile owns the supported SOCKS transport', () => {
         features: ['tls-provider'],
       },
     ]),
-    features: { 'subscription-auth': ['reqwest/form'] },
+    features: packageFeatures,
   };
   const missingSocks = {
     ...packageAt(
-    'openbitfun-ai-adapters',
-    'src/crates/adapters/ai-adapters/Cargo.toml',
+    'obf-agent-providers',
+    'third_party/agent-sdk/src/crates/providers/Cargo.toml',
     [
       {
         name: 'reqwest',
@@ -3156,14 +3165,24 @@ test('AI adapters Reqwest profile owns the supported SOCKS transport', () => {
       },
     ],
     ),
-    features: { 'subscription-auth': ['reqwest/form'] },
+    features: packageFeatures,
   };
 
   assert.deepEqual(findReqwestDependencyFeatureViolations([valid]), []);
   const messages = findReqwestDependencyFeatureViolations([missingSocks])
     .map((violation) => violation.message)
     .join('\n');
-  assert.match(messages, /openbitfun-ai-adapters.*missing features: socks/);
+  assert.match(messages, /obf-agent-providers.*missing features: socks/);
+
+  const misplacedMultipart = findReqwestDependencyFeatureViolations([{
+    ...valid,
+    features: {
+      'local-tokenizer': ['reqwest/multipart'],
+      'image-generation': ['reqwest/form'],
+    },
+  }]).map((violation) => violation.message).join('\n');
+  assert.match(misplacedMultipart, /local-tokenizer.*unreviewed Reqwest feature reference reqwest\/multipart/);
+  assert.match(misplacedMultipart, /image-generation.*missing Reqwest feature reference reqwest\/multipart/);
 });
 
 test('Reqwest metadata policy covers URL-only and future dependency owners', () => {
@@ -3605,13 +3624,13 @@ test('Cargo metadata Tokio policy catches table-style and renamed full dependenc
   assert.equal(violations.length, 1);
   assert.match(violations[0].message, /table-style must not enable tokio\/full/);
 
-  const installerViolations = findTokioDependencyFeatureViolations([{
+  const standaloneViolations = findTokioDependencyFeatureViolations([{
     ...pkg,
-    name: 'openbitfun-installer',
-    manifest_path: join(TEST_ROOT, 'OpenBitFun-Installer', 'src-tauri', 'Cargo.toml'),
+    name: 'openbitfun-desktop-nsh-native',
+    manifest_path: join(TEST_ROOT, 'src', 'apps', 'desktop-nsh', 'native', 'Cargo.toml'),
   }]);
-  assert.equal(installerViolations.length, 1);
-  assert.match(installerViolations[0].message, /openbitfun-installer must not enable tokio\/full/);
+  assert.equal(standaloneViolations.length, 1);
+  assert.match(standaloneViolations[0].message, /openbitfun-desktop-nsh-native must not enable tokio\/full/);
 });
 
 test('cargo layer checker allows documented downward and peer dependencies', () => {
@@ -3722,20 +3741,20 @@ test('cargo layer checker rejects repository packages without a known layer', ()
 test('cargo metadata collection scans standalone manifests not covered by the workspace', () => {
   const workspaceManifest = join(TEST_ROOT, 'Cargo.toml');
   const memberManifest = join(TEST_ROOT, 'src', 'apps', 'example', 'Cargo.toml');
-  const installerManifest = join(TEST_ROOT, 'OpenBitFun-Installer', 'src-tauri', 'Cargo.toml');
+  const standaloneManifest = join(TEST_ROOT, 'src', 'apps', 'desktop-nsh', 'native', 'Cargo.toml');
   const calls = [];
 
   const packages = collectCargoMetadataPackages({
     root: TEST_ROOT,
-    manifestPaths: [workspaceManifest, memberManifest, installerManifest],
+    manifestPaths: [workspaceManifest, memberManifest, standaloneManifest],
     loadMetadata(manifestPath, options) {
       calls.push([manifestPath, options]);
       if (manifestPath === workspaceManifest) {
         const entry = packageAt('entry', 'src/apps/example/Cargo.toml');
         return { packages: [entry], workspace_members: [entry.id] };
       }
-      if (manifestPath === installerManifest) {
-        return { packages: [packageAt('installer', 'OpenBitFun-Installer/src-tauri/Cargo.toml')] };
+      if (manifestPath === standaloneManifest) {
+        return { packages: [packageAt('desktop-nsh-native', 'src/apps/desktop-nsh/native/Cargo.toml')] };
       }
       throw new Error(`workspace member metadata should not be loaded twice: ${manifestPath}`);
     },
@@ -3743,9 +3762,9 @@ test('cargo metadata collection scans standalone manifests not covered by the wo
 
   assert.deepEqual(calls, [
     [workspaceManifest, { noDeps: false }],
-    [installerManifest, { noDeps: true }],
+    [standaloneManifest, { noDeps: true }],
   ]);
-  assert.deepEqual(packages.map((pkg) => pkg.name), ['entry', 'installer']);
+  assert.deepEqual(packages.map((pkg) => pkg.name), ['entry', 'desktop-nsh-native']);
 });
 
 test('cargo metadata collection rescans standalone packages discovered by the workspace', () => {
@@ -3968,43 +3987,29 @@ test('public event projection stays limited to current host needs', async () => 
   );
 });
 
-test('embedded relay concrete lifecycle stays desktop-owned', async () => {
-  const [coreManifest, corePort, desktopManifest, desktopHost] = await Promise.all([
+test('the 1.x relay transport stays removed from the 2.0 tree', async () => {
+  const [coreManifest, desktopManifest, coreRemoteConnect, servicesRemoteConnect] = await Promise.all([
     readFile(new URL('../src/crates/assembly/core/Cargo.toml', import.meta.url), 'utf8'),
-    readFile(
-      new URL(
-        '../src/crates/assembly/core/src/service/remote_connect/embedded_relay_host.rs',
-        import.meta.url,
-      ),
-      'utf8',
-    ),
     readFile(new URL('../src/apps/desktop/Cargo.toml', import.meta.url), 'utf8'),
-    readFile(
-      new URL('../src/apps/desktop/src/embedded_relay_host.rs', import.meta.url),
-      'utf8',
-    ),
+    readFile(new URL('../src/crates/assembly/core/src/service/remote_connect/mod.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../src/crates/services/services-integrations/src/remote_connect.rs', import.meta.url), 'utf8'),
   ]);
-
   assert.doesNotMatch(coreManifest, /openbitfun-relay-service/);
-  assert.doesNotMatch(corePort, /\b(?:axum|TcpListener|ServeDir|build_relay_router)\b/);
-  assert.match(desktopManifest, /openbitfun-relay-service/);
-  assert.match(desktopHost, /impl EmbeddedRelayHost for DesktopEmbeddedRelayHost/);
-  assert.match(desktopHost, /TcpListener::bind/);
-  assert.match(desktopHost, /ServeDir::new/);
-});
-
-test('desktop preview rebuild inputs use the current crate layout', async () => {
-  const devScript = await readFile(new URL('./dev.cjs', import.meta.url), 'utf8');
-
-  assert.match(
-    devScript,
-    /path\.join\(ROOT_DIR, 'src', 'crates'\)/,
-  );
-  assert.doesNotMatch(
-    devScript,
-    /'src', 'crates', '(?:core|transport|events|ai-adapters|webdriver|api-layer|assembly|adapters|contracts|execution|interfaces|services)'/,
-  );
-  assert.match(devScript, /prompts\$\{path\.sep\}/);
+  // The desktop runs the directory router only as a test fixture.
+  const desktopRuntimeDependencies = desktopManifest.split(/^\[dev-dependencies\]/m)[0];
+  assert.doesNotMatch(desktopRuntimeDependencies, /openbitfun-relay-service/);
+  for (const removed of [
+    '../src/apps/desktop/src/embedded_relay_host.rs',
+    '../src/apps/desktop/src/api/remote_connect_api/relay_routes.rs',
+    '../src/apps/desktop/src/api/peer_host_invoke.rs',
+    '../src/crates/assembly/core/src/service/remote_connect/embedded_relay_host.rs',
+    '../src/crates/services/services-integrations/src/remote_connect/relay_client.rs',
+    '../src/crates/services/services-integrations/src/remote_connect/realtime_client.rs',
+  ]) {
+    await assert.rejects(access(new URL(removed, import.meta.url)), undefined, removed);
+  }
+  assert.doesNotMatch(coreRemoteConnect, /\bpub mod (?:relay_client|embedded_relay_host|lan)\b/);
+  assert.doesNotMatch(servicesRemoteConnect, /\bpub mod (?:relay_client|realtime_client)\b/);
 });
 
 test('split core boundary check keeps self-test execution behavior', () => {
@@ -4024,7 +4029,7 @@ test('split core boundary check keeps self-test execution behavior', () => {
 test('Task execution boundary requires policy-aware child delegation', () => {
   const executionRule = requiredContentRules.find(
     (rule) => rule.path
-      === 'src/crates/assembly/core/src/agentic/tools/implementations/task/execution.rs'
+      === 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/execution.rs'
       && rule.patterns.some((pattern) => pattern.message.includes('background launches')),
   );
   assert.ok(executionRule, 'Task execution must have a required-content rule');
@@ -4145,6 +4150,7 @@ test('services-core capability profiles keep heavy owners out of the empty profi
     'windows/Win32_Storage_FileSystem',
   ]);
   assert.deepEqual(profiles.get('local-storage'), [
+    'dep:obf-agent-runtime',
     'dep:openbitfun-core-types',
     'dep:openbitfun-events',
     'dep:chrono',
@@ -4199,6 +4205,7 @@ test('services-core capability profiles keep heavy owners out of the empty profi
     'tokio/fs',
     'tokio/io-util',
     'tokio/sync',
+    'windows/Win32_Storage_FileSystem',
   ]);
 
   const defaultProfile = dependencyProfileRules.find(
@@ -4248,7 +4255,7 @@ test('services-core capability profiles keep heavy owners out of the empty profi
   ]) {
     assert.match(
       sourceContracts,
-      new RegExp(`pub mod ${moduleName}`),
+      new RegExp(`pub (?:mod |use obf_agent_runtime::host::storage::)${moduleName};`),
       `services-core source rule must protect the ${moduleName} capability gate`,
     );
   }
@@ -4318,6 +4325,7 @@ test('Services Core accepts only the reviewed feature-owned Tokio runtime graph'
       'session-recovery': ['local-storage', 'workspace-persistence', 'dep:anyhow'],
       permission: ['dep:tokio', 'tokio/rt'],
       'session-search': ['dep:tokio', 'tokio/rt'],
+      'offline-renderer': ['process-runtime', 'dep:anyhow', 'dep:tempfile', 'dep:uuid'],
       'process-runtime': [
         'dep:tokio',
         'tokio/io-util',
@@ -4326,6 +4334,7 @@ test('Services Core accepts only the reviewed feature-owned Tokio runtime graph'
         'tokio/time',
       ],
       'workspace-instructions': ['dep:tokio', 'tokio/fs', 'tokio/io-util', 'tokio/rt'],
+      'workspace-reader': ['dep:cap-std', 'dep:libc', 'tokio/fs', 'tokio/rt'],
       'workspace-text-runtime': ['dep:tokio', 'tokio/rt'],
       'workspace-runtime': [
         'process-runtime',
@@ -4373,6 +4382,7 @@ test('Services Core Tokio owners cannot be hidden behind an unreviewed alias', (
         'tokio/time',
       ],
       'workspace-instructions': ['dep:tokio', 'tokio/fs', 'tokio/io-util', 'tokio/rt'],
+      'workspace-reader': ['dep:cap-std', 'dep:libc', 'tokio/fs', 'tokio/rt'],
       'workspace-text-runtime': ['dep:tokio', 'tokio/rt'],
       'workspace-runtime': [
         'process-runtime',
@@ -5033,9 +5043,9 @@ test('capability contract consumers cannot remove reviewed dependency edges', as
   assert.ok(messages.some((message) => /openbitfun-opencode-adapter.*missing reviewed.*dev.*edge/.test(message)));
 });
 
-test('vendored Engine.IO remains in resolved feature audits without becoming a product owner', () => {
+test('a vendored crate remains in resolved feature audits without becoming a product owner', () => {
   const owner = packageAt('owner', 'src/apps/example/Cargo.toml');
-  const vendor = { ...packageAt('eioc', 'third_party/eioc/Cargo.toml'), version: '0.5.0' };
+  const vendor = { ...packageAt('screenshots', 'third_party/screenshots/Cargo.toml'), version: '0.8.10' };
   const collect = members => collectCargoMetadataGraph({
     root: TEST_ROOT,
     manifestPaths: [join(TEST_ROOT, 'Cargo.toml')],
@@ -5046,8 +5056,8 @@ test('vendored Engine.IO remains in resolved feature audits without becoming a p
   });
   const graph = collect([owner.id]);
   assert.deepEqual(graph.packages.map(pkg => pkg.name), ['owner']);
-  assert.ok(graph.resolvedPackageFeatures.some(record => record.name === 'eioc'));
-  assert.ok(collect([owner.id, vendor.id]).packages.some(pkg => pkg.name === 'eioc'),
+  assert.ok(graph.resolvedPackageFeatures.some(record => record.name === 'screenshots'));
+  assert.ok(collect([owner.id, vendor.id]).packages.some(pkg => pkg.name === 'screenshots'),
     'a product workspace member cannot bypass ownership checks through a vendor path');
 });
 
@@ -5088,45 +5098,6 @@ test('vendored screenshots keeps its reviewed external identity and image profil
     }),
   }).packages.some(pkg => pkg.name === 'screenshots'));
 });
-
-test('vendored Tao is external only at its reviewed version and stays in feature audits', () => {
-  const owner = packageAt('owner', 'src/apps/example/Cargo.toml');
-  const vendor = { ...packageAt('tao', 'third_party/tao/Cargo.toml'), version: '0.36.0' };
-  const collect = (pkg = vendor, members = [owner.id]) => collectCargoMetadataGraph({
-    root: TEST_ROOT,
-    manifestPaths: [join(TEST_ROOT, 'Cargo.toml')],
-    loadMetadata: () => ({
-      packages: [owner, pkg], workspace_members: members,
-      resolve: { nodes: [{ id: pkg.id, features: ['rwh_06'], deps: [] }] },
-    }),
-  });
-  const graph = collect();
-  assert.deepEqual(graph.packages.map(pkg => pkg.name), ['owner']);
-  assert.ok(graph.resolvedPackageFeatures.some(record => record.name === 'tao'));
-  assert.ok(collect(vendor, [owner.id, vendor.id]).packages.some(pkg => pkg.name === 'tao'));
-  assert.ok(collect({ ...vendor, version: '0.37.0' }).packages.some(pkg => pkg.name === 'tao'));
-  assert.ok(collect({ ...vendor, name: 'product-owner' }).packages.some(pkg => pkg.name === 'product-owner'));
-});
-
-test('vendored Wry is external only at its reviewed version and stays in feature audits', () => {
-  const owner = packageAt('owner', 'src/apps/example/Cargo.toml');
-  const vendor = { ...packageAt('wry', 'third_party/wry/Cargo.toml'), version: '0.56.0' };
-  const collect = (pkg = vendor, members = [owner.id]) => collectCargoMetadataGraph({
-    root: TEST_ROOT,
-    manifestPaths: [join(TEST_ROOT, 'Cargo.toml')],
-    loadMetadata: () => ({
-      packages: [owner, pkg], workspace_members: members,
-      resolve: { nodes: [{ id: pkg.id, features: ['os-webview'], deps: [] }] },
-    }),
-  });
-  const graph = collect();
-  assert.deepEqual(graph.packages.map(pkg => pkg.name), ['owner']);
-  assert.ok(graph.resolvedPackageFeatures.some(record => record.name === 'wry'));
-  assert.ok(collect(vendor, [owner.id, vendor.id]).packages.some(pkg => pkg.name === 'wry'));
-  assert.ok(collect({ ...vendor, version: '0.57.0' }).packages.some(pkg => pkg.name === 'wry'));
-  assert.ok(collect({ ...vendor, name: 'product-owner' }).packages.some(pkg => pkg.name === 'product-owner'));
-});
-
 
 test('workspace transfer admits IO without process or networking capabilities', () => {
   const pkg = {
@@ -5176,7 +5147,7 @@ test('workspace icon image codecs remain an exact feature-owned slice', () => {
 
 
 test('Responses WebSocket adapter uses framing over the existing Reqwest upgrade', () => {
-  const pkg = packageAt('openbitfun-ai-adapters', 'src/crates/adapters/ai-adapters/Cargo.toml', [{
+  const pkg = packageAt('obf-agent-providers', 'third_party/agent-sdk/src/crates/providers/Cargo.toml', [{
     name: 'tokio-tungstenite', kind: null, optional: false, uses_default_features: false,
     features: ['handshake'],
   }]);

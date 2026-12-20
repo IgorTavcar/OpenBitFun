@@ -327,16 +327,6 @@
     }
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .trigger,
-    .indicator,
-    .popover,
-    .popoverHeader {
-      transition: none;
-      animation: none;
-    }
-  }
-
   @media (forced-colors: active) {
     .trigger,
     .root[data-variant="pill"] > .trigger,

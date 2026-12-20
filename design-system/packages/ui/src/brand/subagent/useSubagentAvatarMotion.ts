@@ -23,8 +23,6 @@ export function useSubagentAvatarMotion(ref: RefObject<HTMLElement>, status: str
     if (!attach || !host || !view || typeof host.animate !== 'function') return;
     previousStatus.current = statusRef.current;
     const document = host.ownerDocument;
-    const reduced = view.matchMedia?.('(prefers-reduced-motion: reduce)');
-    const forced = view.matchMedia?.('(forced-colors: active)');
     let visible = typeof IntersectionObserver === 'undefined';
     let pressing = false;
     let hovering = false;
@@ -42,7 +40,7 @@ export function useSubagentAvatarMotion(ref: RefObject<HTMLElement>, status: str
       }
       player?.play(subagentMotionClips.settle, { notify: false });
     };
-    const active = () => enabledRef.current && visible && !document.hidden && !reduced?.matches && !forced?.matches;
+    const active = () => enabledRef.current && visible && !document.hidden;
     const sync = () => {
       // Offscreen avatars release their animation handles instead of accumulating paused loops.
       if (!active()) { player?.setReduced(true); return; }
@@ -67,8 +65,6 @@ export function useSubagentAvatarMotion(ref: RefObject<HTMLElement>, status: str
     });
     observer?.observe(host);
     document.addEventListener('visibilitychange', sync);
-    reduced?.addEventListener('change', sync);
-    forced?.addEventListener('change', sync);
     const trigger = host.closest<HTMLElement>('[data-agent-capsule-trigger]');
     const hover = () => {
       hovering = true;
@@ -101,8 +97,6 @@ export function useSubagentAvatarMotion(ref: RefObject<HTMLElement>, status: str
     return () => {
       observer?.disconnect();
       document.removeEventListener('visibilitychange', sync);
-      reduced?.removeEventListener('change', sync);
-      forced?.removeEventListener('change', sync);
       trigger?.removeEventListener('pointerenter', hover);
       trigger?.removeEventListener('focus', hover);
       trigger?.removeEventListener('pointerdown', press);

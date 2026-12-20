@@ -40,6 +40,71 @@ pub enum AgentSource {
     External,
 }
 
+impl AgentSource {
+    /// A user- or project-level definition this product owns.
+    pub fn is_custom(self) -> bool {
+        matches!(self, Self::Project | Self::User)
+    }
+
+    /// What a client may do with a definition from this source. Built-in and
+    /// external agents are configured, never edited or deleted; user-level
+    /// custom agents always live on this host and stay editable regardless of
+    /// the active workspace, while project-level custom agents are editable
+    /// only when the workspace's files live on this host.
+    pub fn mutability(self, local_workspace: bool) -> AgentMutability {
+        let mutable =
+            matches!(self, Self::User) || (matches!(self, Self::Project) && local_workspace);
+        AgentMutability {
+            can_edit: mutable,
+            can_delete: mutable,
+        }
+    }
+}
+
+/// Capability flags carried in agent list DTOs (logic batch 4), so clients do
+/// not derive them from `source` and the workspace kind themselves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMutability {
+    #[serde(default)]
+    pub can_edit: bool,
+    #[serde(default)]
+    pub can_delete: bool,
+}
+
+#[cfg(test)]
+mod agent_mutability_tests {
+    use super::*;
+
+    #[test]
+    fn user_custom_agents_stay_mutable_for_remote_workspaces() {
+        let mutable = AgentMutability {
+            can_edit: true,
+            can_delete: true,
+        };
+        assert_eq!(AgentSource::User.mutability(true), mutable);
+        assert_eq!(AgentSource::User.mutability(false), mutable);
+        assert_eq!(AgentSource::Project.mutability(true), mutable);
+        assert_eq!(
+            AgentSource::Project.mutability(false),
+            AgentMutability::default()
+        );
+        for source in [AgentSource::Builtin, AgentSource::External] {
+            assert_eq!(source.mutability(true), AgentMutability::default());
+            assert_eq!(source.mutability(false), AgentMutability::default());
+        }
+        let json = serde_json::to_value(AgentSource::User.mutability(true)).expect("serialize");
+        assert_eq!(
+            json,
+            serde_json::json!({ "canEdit": true, "canDelete": true })
+        );
+        // An older host's row without the flags reads as not mutable.
+        let legacy: AgentMutability =
+            serde_json::from_value(serde_json::json!({})).expect("legacy");
+        assert_eq!(legacy, AgentMutability::default());
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentToolPolicy {
     pub allowed_tools: Vec<String>,

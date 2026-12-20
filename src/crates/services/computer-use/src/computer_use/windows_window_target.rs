@@ -84,12 +84,11 @@ impl WindowCandidate {
         }
     }
 
-    /// A bound stream outlives occlusion and resizing, but a window that was
-    /// minimized, hidden or cloaked after binding has no live surface; that
-    /// state is reported precisely so a foreground restore can recover it.
+    /// Occlusion and resizing do not end a stream. A lost surface or a new
+    /// display-affinity restriction invalidates even a retained static frame.
     pub(super) fn bound_surface_error(&self) -> Option<String> {
         self.capture_unavailable_reason()
-            .filter(|reason| reason.code() == "TARGET_SURFACE_UNAVAILABLE")
+            .filter(|reason| *reason != CaptureUnavailable::NoBounds)
             .map(|reason| reason.error(self.pid, self.handle))
     }
 
@@ -294,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn bound_windows_report_only_a_lost_live_surface() {
+    fn bound_windows_reject_a_lost_surface_or_new_capture_restriction() {
         let mut minimized = window(1);
         minimized.minimized = true;
         minimized.visible = false;
@@ -307,7 +306,14 @@ mod tests {
             .is_some_and(|error| error.contains("is cloaked by DWM")));
         assert_eq!(window(3).bound_surface_error(), None);
         let mut affinity = window(4);
-        affinity.display_affinity = Some(1);
+        for value in [1, 0x11] {
+            affinity.display_affinity = Some(value);
+            assert!(affinity.bound_surface_error().is_some_and(|error| {
+                error.starts_with("[CAPTURE_TARGET_UNAVAILABLE]")
+                    && error.contains("display affinity")
+            }));
+        }
+        affinity.display_affinity = None;
         assert_eq!(affinity.bound_surface_error(), None);
         let mut no_bounds = window(5);
         no_bounds.bounds = None;

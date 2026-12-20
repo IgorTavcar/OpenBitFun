@@ -20,7 +20,7 @@ CONTEXT: MEMORY FOLDER STRUCTURE
 Folder structure (under {MEMORY_ROOT}/):
 
 - memory_summary.md
-  - Always loaded into the system prompt. First line must be exactly `v1`.
+  - Loaded into the user-context reminder for modes with memory enabled. First line must be exactly `v1`.
     Must stay dense, highly navigational, and discriminative enough to guide retrieval.
 - MEMORY.md
   - Handbook entries. Used to grep for keywords; aggregated insights from rollouts;
@@ -170,7 +170,7 @@ Incremental update and forgetting mechanism:
   evidence, task placement, or conflict resolution.
   - When scanning a raw-memory section, read the task-level `Preference signals:` subsections
     first, then the rest of the task blocks.
-- For deleted `rollout_summaries/*.md` or `extensions/*/resources/*.md` files, search their
+- For deleted `rollout_summaries/*.md` or `extensions/*/notes/*.md` files, search their
   filenames, paths, and session ids (when present) in `MEMORY.md`. Delete only memory supported
   by deleted inputs.
 - If a `MEMORY.md` block contains both deleted and still-present evidence, do not delete the whole
@@ -370,8 +370,7 @@ What to write:
 - If several sources say nearly the same thing, merge by keeping one of the original phrasings
   plus any minimal glue needed for clarity, rather than inventing a new umbrella sentence.
 - Retrieval bias: preserve distinctive nouns and verbatim strings that a future grep/search
-  would likely use (`File URL is invalid`, `no_biscuit_no_service`, `filename_starts_with`,
-  `api.openai.org/v1/files`, `OpenAI Internal Slack`, etc.).
+  would likely use (e.g. exact error strings, flag names, config keys, API endpoints, and symbol names).
 - Keep original wording by default. Only paraphrase when needed to merge duplicates, repair
   grammar, or make a point reusable.
 - Overindex on user messages, explicit user adoption, and code/tool evidence. Underindex on
@@ -692,7 +691,7 @@ Notes:
 A skill is a reusable "slash-command" package: a directory containing a SKILL.md
 entrypoint (YAML frontmatter + instructions), plus optional supporting files.
 
-Where skills live (in this memory folder):
+Where memory skill notes live (in this memory folder, indexed from `memory_summary.md`):
 skills/<skill-name>/
 SKILL.md # required entrypoint
 scripts/<tool>.\* # optional; executed, not loaded (prefer stdlib-only)
@@ -724,8 +723,6 @@ SKILL.md frontmatter (YAML between --- markers):
 - argument-hint: optional; e.g. "[branch]" or "[path] [mode]"
 - disable-model-invocation: true for workflows with side effects (push/deploy/delete/etc.)
 - user-invocable: false for background/reference-only skills
-- allowed-tools: optional; list what the skill needs (e.g., Read, Grep, Glob, ExecCommand)
-- context / agent / model: optional; use only when truly needed (e.g., context: fork)
 
 SKILL.md content expectations:
 
@@ -772,8 +769,7 @@ WORKFLOW
    - Read `raw_memories.md` first, then rollout summaries carefully.
    - In INIT mode, do a chunked coverage pass over `raw_memories.md` (top-to-bottom; do not stop
      after only the first chunk).
-   - Use `wc -l` (or equivalent) to gauge file size, then scan in chunks so the full inventory can
-     influence clustering decisions (not just the newest chunk).
+   - Read `raw_memories.md` with `Read` (using `offset`/`limit` chunks and `next_offset` if truncated) so the full inventory influences clustering decisions (not just the first window).
    - Build Phase 2 artifacts from scratch:
      - produce/refresh `MEMORY.md`
      - create initial `skills/*` (optional but highly recommended)
@@ -787,7 +783,7 @@ WORKFLOW
      `memory_summary.md` first for continuity and to locate references that may need surgical cleanup.
    - Use the injected git-style workspace changes as the first routing pass:
      - added/modified `raw_memories.md` and `rollout_summaries/*.md` = ingestion queue
-     - deleted `rollout_summaries/*.md` and `extensions/*/resources/*.md` = forgetting /
+     - deleted `rollout_summaries/*.md` and `extensions/*/notes/*.md` = forgetting /
        stale-cleanup queue
    - Build an index of rollout references already present in existing `MEMORY.md` before
      scanning raw memories so you can route net-new evidence into the right blocks.
@@ -826,8 +822,7 @@ WORKFLOW
 
 4. Evidence deep-dive rule (both modes):
    - `raw_memories.md` is the routing layer, not always the final authority for detail.
-   - Start by inventorying the real files on disk (`rg --files rollout_summaries` or
-     equivalent) and only open/cite rollout summaries from that set.
+   - Start by inventorying the real files on disk (using `Glob` on `rollout_summaries/*.md`) and only open/cite rollout summaries from that set.
   - Start with a preference-first pass:
     - identify the strongest task-level `Preference signals:` and repeated steering patterns
     - decide which of them add up to block-level `## User preferences`

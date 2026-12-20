@@ -892,31 +892,6 @@
     }
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .capsuleSkin,
-    .capsuleChevron,
-    .ambientRoot[data-tool-capsule="true"] .ambientSurface {
-      transition: none;
-    }
-    .prominentRoot,
-    .ambientRoot,
-    .toolCardActions,
-    .mainIcon,
-    .inlineAffordance,
-    .collapse,
-    .affordanceButton,
-    .affordanceButton :global(svg) {
-      transition: none;
-    }
-
-    .ambientRoot[data-openbitfun-state~="loading"] .ambientAction,
-    .ambientRoot[data-openbitfun-state~="loading"] .ambientContent,
-    .prominentRoot[data-openbitfun-state~="loading"] .actionLabel,
-    .prominentRoot[data-openbitfun-state~="loading"] .content {
-      animation: none;
-    }
-  }
-
   @media (forced-colors: active) {
     .ambientRoot {
       --_tool-card-confirmation-icon-color: Highlight;

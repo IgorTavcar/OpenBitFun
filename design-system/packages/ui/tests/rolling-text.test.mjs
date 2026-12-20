@@ -28,9 +28,9 @@ test("TabGroup opts plain labels into replacement without nesting overflow conta
   assert.match(markup, /<strong>Rich label<\/strong>/);
 });
 
-test("replacement uses shared spatial-motion tokens and reduced-motion styling", async () => {
+test("replacement uses shared spatial-motion tokens across system motion preferences", async () => {
   const styles = await readFile(new URL("../src/components/RollingText/RollingText.module.css", import.meta.url), "utf8");
   assert.match(styles, /--openbitfun-motion-duration-content-swap/);
   assert.match(styles, /--openbitfun-motion-easing-smooth/);
-  assert.match(styles, /prefers-reduced-motion: reduce/);
+  assert.doesNotMatch(styles, /prefers-reduced-motion: reduce/);
 });

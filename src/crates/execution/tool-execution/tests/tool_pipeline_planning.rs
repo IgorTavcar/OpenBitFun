@@ -47,31 +47,31 @@ fn partitions_serial_tools_as_individual_batches() {
 #[test]
 fn subagent_batch_policy_preserves_task_concurrency_contract() {
     assert!(!tool_call_concurrency_safe_for_batch(
-        "Task",
+        "AgentSpawn",
         false,
         2,
         SubagentBatchExecutionPolicy::SafeOnly,
     ));
     assert!(tool_call_concurrency_safe_for_batch(
-        "Task",
+        "AgentSpawn",
         true,
         1,
         SubagentBatchExecutionPolicy::SafeOnly,
     ));
     assert!(tool_call_concurrency_safe_for_batch(
-        "Task",
+        "AgentSpawn",
         false,
         2,
         SubagentBatchExecutionPolicy::ForceParallel,
     ));
     assert!(!tool_call_concurrency_safe_for_batch(
-        "Task",
+        "AgentSpawn",
         false,
         1,
         SubagentBatchExecutionPolicy::ForceParallel,
     ));
     assert!(!tool_call_concurrency_safe_for_batch(
-        "Task",
+        "AgentSpawn",
         true,
         2,
         SubagentBatchExecutionPolicy::Serial,
@@ -109,6 +109,28 @@ fn retry_policy_preserves_attempt_limit_and_error_class_contract() {
         error_class: ToolExecutionErrorClass::Terminal,
     }));
     assert_eq!(retry_delay_ms(2), 200);
+}
+
+#[test]
+fn agent_fork_respects_subagent_batch_policy() {
+    assert!(!tool_call_concurrency_safe_for_batch(
+        "AgentFork",
+        false,
+        2,
+        SubagentBatchExecutionPolicy::SafeOnly
+    ));
+    assert!(!tool_call_concurrency_safe_for_batch(
+        "AgentFork",
+        false,
+        2,
+        SubagentBatchExecutionPolicy::Serial
+    ));
+    assert!(tool_call_concurrency_safe_for_batch(
+        "AgentFork",
+        false,
+        2,
+        SubagentBatchExecutionPolicy::ForceParallel
+    ));
 }
 
 #[test]

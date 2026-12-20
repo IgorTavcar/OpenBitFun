@@ -157,7 +157,7 @@ impl<'a> ModelPoolStore<'a> {
     }
 
     pub async fn read(&self) -> OpenBitFunResult<ModelPoolDocument> {
-        let document: ModelPoolDocument = self.service.get_config(Some("ai.model_pools")).await?;
+        let document = self.service.api_model_pools().await;
         if document.version != 1 {
             return Err(OpenBitFunError::config(format!(
                 "Unsupported model pool document version: {}",
@@ -188,7 +188,12 @@ impl<'a> ModelPoolStore<'a> {
         let creating = pool.id.is_empty();
         self.service
             .update_config::<AIConfig, _>("ai", |ai| {
-                let ids: HashSet<_> = ai.models.iter().map(|model| model.id.as_str()).collect();
+                let ids: HashSet<_> = ai
+                    .models
+                    .iter()
+                    .filter(|model| !model.uses_retired_subscription())
+                    .map(|model| model.id.as_str())
+                    .collect();
                 let document = &mut ai.model_pools;
                 Self::check_version(document)?;
                 if creating {
@@ -247,19 +252,20 @@ impl<'a> ModelPoolStore<'a> {
                 } else {
                     document.pools.push(value);
                 }
-                Ok(document.clone())
+                Ok(ai.api_model_pools())
             })
             .await
     }
 
     pub async fn delete(&self, id: &str) -> OpenBitFunResult<ModelPoolDocument> {
         self.service
-            .update_config::<ModelPoolDocument, _>("ai.model_pools", |document| {
+            .update_config::<AIConfig, _>("ai", |ai| {
+                let document = &mut ai.model_pools;
                 Self::check_version(document)?;
                 document.pools.retain(|value| {
                     value.get("id").and_then(serde_json::Value::as_str) != Some(id)
                 });
-                Ok(document.clone())
+                Ok(ai.api_model_pools())
             })
             .await
     }

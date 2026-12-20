@@ -185,6 +185,22 @@ impl FileSystemService {
         root_path: &str,
         preferred_remote_connection_id: Option<&str>,
     ) -> OpenBitFunResult<Vec<FileTreeNode>> {
+        self.build_file_tree_with_limits_on_connection(
+            root_path,
+            preferred_remote_connection_id,
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn build_file_tree_with_limits_on_connection(
+        &self,
+        root_path: &str,
+        preferred_remote_connection_id: Option<&str>,
+        max_depth: Option<u32>,
+        max_nodes: Option<usize>,
+    ) -> OpenBitFunResult<Vec<FileTreeNode>> {
         let started_at = std::time::Instant::now();
         // An explicit remote connection id is exact target identity, never a
         // hint the local scanner may ignore: route it through the remote
@@ -198,7 +214,12 @@ impl FileSystemService {
                 .await?
         } else {
             self.inner
-                .build_file_tree_with_remote_hint(root_path, preferred_remote_connection_id)
+                .build_file_tree_with_limits(
+                    root_path,
+                    preferred_remote_connection_id,
+                    max_depth,
+                    max_nodes,
+                )
                 .await
                 .map_err(map_filesystem_error)?
         };

@@ -1,12 +1,12 @@
 //! I18n API
 
 use crate::api::app_state::AppState;
+use crate::host::HostHandle;
+use crate::host::State;
 use log::{error, info, warn};
 use openbitfun_core::service::i18n::{sync_global_i18n_service_locale, LocaleId, LocaleMetadata};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::State;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocaleMetadataResponse {
     pub id: String,
@@ -29,11 +29,7 @@ pub struct TranslateRequest {
     pub args: Option<Value>,
 }
 
-pub(crate) async fn apply_language_runtime_effects(
-    app: &tauri::AppHandle,
-    _state: &AppState,
-    language: &str,
-) -> Result<(), String> {
+pub(crate) async fn apply_language_runtime_effects(language: &str) -> Result<(), String> {
     let Some(locale_id) = LocaleId::from_str(language) else {
         return Err(format!("Unsupported language: {language}"));
     };
@@ -52,24 +48,11 @@ pub(crate) async fn apply_language_runtime_effects(
         }
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        let has_workspace = _state.workspace_id.read().await.is_some();
-        let mode = if has_workspace {
-            crate::macos_menubar::MenubarMode::Workspace
-        } else {
-            crate::macos_menubar::MenubarMode::Startup
-        };
-        let edit_mode = *_state.macos_edit_menu_mode.read().await;
-        crate::macos_menubar::set_macos_menubar_with_mode(app, language, mode, edit_mode)
-            .map_err(|error| format!("Failed to rebuild the localized menu: {error}"))?;
-    }
-
-    crate::tray::rebuild_tray_menu_public(app).await;
+    // Menus and the tray belong to the UI shell, which localizes them itself.
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn i18n_get_current_language(state: State<'_, AppState>) -> Result<String, String> {
     let config_service = &state.config_service;
 
@@ -85,10 +68,10 @@ pub async fn i18n_get_current_language(state: State<'_, AppState>) -> Result<Str
     }
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn i18n_set_language(
     _state: State<'_, AppState>,
-    app: tauri::AppHandle,
+    app: HostHandle,
     request: SetLanguageRequest,
 ) -> Result<String, String> {
     let Some(locale_id) = LocaleId::from_str(&request.language) else {
@@ -110,7 +93,7 @@ pub async fn i18n_set_language(
     Ok(format!("Language switched to: {language}"))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn i18n_get_supported_languages() -> Result<Vec<LocaleMetadataResponse>, String> {
     Ok(LocaleMetadata::all()
         .into_iter()
@@ -124,7 +107,7 @@ pub async fn i18n_get_supported_languages() -> Result<Vec<LocaleMetadataResponse
         .collect())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn i18n_get_config(state: State<'_, AppState>) -> Result<Value, String> {
     let config_service = &state.config_service;
 
@@ -146,10 +129,10 @@ pub async fn i18n_get_config(state: State<'_, AppState>) -> Result<Value, String
     }))
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn i18n_set_config(
     _state: State<'_, AppState>,
-    app: tauri::AppHandle,
+    app: HostHandle,
     config: Value,
 ) -> Result<String, String> {
     if let Some(language) = config.get("currentLanguage").and_then(|v| v.as_str()) {

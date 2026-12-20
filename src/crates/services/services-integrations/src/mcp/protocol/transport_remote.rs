@@ -21,7 +21,7 @@ use reqwest::header::{
 use rmcp::model::{
     CallToolRequestParams, ClientInfo, GetPromptRequestParams, JsonObject, LoggingLevel,
     LoggingMessageNotificationParam, PaginatedRequestParams, ReadResourceRequestParams,
-    RequestNoParam,
+    RequestNoParam, ServerJsonRpcMessage,
 };
 use rmcp::service::RunningService;
 use rmcp::transport::auth::AuthorizationManager;
@@ -37,6 +37,7 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::ClientHandler;
 use rmcp::RoleClient;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
@@ -141,11 +142,69 @@ impl OpenBitFunStreamableHttpClient {
 fn apply_custom_headers(
     mut request_builder: reqwest::RequestBuilder,
     custom_headers: HashMap<HeaderName, HeaderValue>,
-) -> reqwest::RequestBuilder {
+) -> Result<reqwest::RequestBuilder, StreamableHttpError<reqwest::Error>> {
     for (name, value) in custom_headers {
+        if matches!(
+            name.as_str().to_ascii_lowercase().as_str(),
+            "accept" | "mcp-session-id" | "last-event-id"
+        ) {
+            return Err(StreamableHttpError::ReservedHeaderConflict(
+                name.to_string(),
+            ));
+        }
         request_builder = request_builder.header(name, value);
     }
-    request_builder
+    Ok(request_builder)
+}
+
+fn extract_scope_from_www_authenticate(header: &str) -> Option<String> {
+    let header_lower = header.to_ascii_lowercase();
+    let start = header_lower.find("scope=")? + "scope=".len();
+    let value = &header[start..];
+    if let Some(value) = value.strip_prefix('"') {
+        return value.find('"').map(|end| value[..end].to_string());
+    }
+    let end = value
+        .find(|character: char| character == ',' || character == ';' || character.is_whitespace())
+        .unwrap_or(value.len());
+    (end > 0).then(|| value[..end].to_string())
+}
+
+fn auth_error_from_response(
+    response: &reqwest::Response,
+) -> Result<Option<StreamableHttpError<reqwest::Error>>, StreamableHttpError<reqwest::Error>> {
+    let status = response.status();
+    let Some(header) = response.headers().get(WWW_AUTHENTICATE) else {
+        return Ok(None);
+    };
+    let header = header.to_str().map_err(|_| {
+        StreamableHttpError::UnexpectedServerResponse(Cow::from(
+            "invalid www-authenticate header value",
+        ))
+    })?;
+
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::BAD_REQUEST
+    ) {
+        return Ok(Some(StreamableHttpError::AuthRequired(
+            AuthRequiredError::new(header.to_string()),
+        )));
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return Ok(Some(StreamableHttpError::InsufficientScope(
+            rmcp::transport::streamable_http_client::InsufficientScopeError::new(
+                header.to_string(),
+                extract_scope_from_www_authenticate(header),
+            ),
+        )));
+    }
+    Ok(None)
+}
+
+fn parse_json_rpc_error(body: &str) -> Option<ServerJsonRpcMessage> {
+    let message = serde_json::from_str(body).ok()?;
+    matches!(message, ServerJsonRpcMessage::Error(_)).then_some(message)
 }
 
 impl StreamableHttpClient for OpenBitFunStreamableHttpClient {
@@ -174,12 +233,15 @@ impl StreamableHttpClient for OpenBitFunStreamableHttpClient {
         if let Some(auth_header) = auth_token {
             request_builder = request_builder.bearer_auth(auth_header);
         }
-        request_builder = apply_custom_headers(request_builder, custom_headers);
+        request_builder = apply_custom_headers(request_builder, custom_headers)?;
 
         let response = request_builder
             .send()
             .await
             .map_err(StreamableHttpError::Client)?;
+        if let Some(error) = auth_error_from_response(&response)? {
+            return Err(error);
+        }
         if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
         }
@@ -218,12 +280,15 @@ impl StreamableHttpClient for OpenBitFunStreamableHttpClient {
         if let Some(auth_header) = auth_token {
             request_builder = request_builder.bearer_auth(auth_header);
         }
-        request_builder = apply_custom_headers(request_builder, custom_headers);
+        request_builder = apply_custom_headers(request_builder, custom_headers)?;
         let response = request_builder
             .header(HEADER_SESSION_ID, session.as_ref())
             .send()
             .await
             .map_err(StreamableHttpError::Client)?;
+        if let Some(error) = auth_error_from_response(&response)? {
+            return Err(error);
+        }
 
         if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Ok(());
@@ -243,6 +308,7 @@ impl StreamableHttpClient for OpenBitFunStreamableHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
         let auth_token = self.resolve_auth_token(auth_token).await?;
+        let session_was_attached = session_id.is_some();
         let mut request = self
             .client
             .post(uri.as_ref())
@@ -253,7 +319,7 @@ impl StreamableHttpClient for OpenBitFunStreamableHttpClient {
         if let Some(session_id) = session_id {
             request = request.header(HEADER_SESSION_ID, session_id.as_ref());
         }
-        request = apply_custom_headers(request, custom_headers);
+        request = apply_custom_headers(request, custom_headers)?;
 
         let response = request
             .json(&message)
@@ -261,26 +327,11 @@ impl StreamableHttpClient for OpenBitFunStreamableHttpClient {
             .await
             .map_err(StreamableHttpError::Client)?;
 
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            if let Some(header) = response.headers().get(WWW_AUTHENTICATE) {
-                let header = header
-                    .to_str()
-                    .map_err(|_| {
-                        StreamableHttpError::UnexpectedServerResponse(std::borrow::Cow::from(
-                            "invalid www-authenticate header value",
-                        ))
-                    })?
-                    .to_string();
-                return Err(StreamableHttpError::AuthRequired(AuthRequiredError::new(
-                    header,
-                )));
-            }
+        if let Some(error) = auth_error_from_response(&response)? {
+            return Err(error);
         }
 
         let status = response.status();
-        let response = response
-            .error_for_status()
-            .map_err(StreamableHttpError::Client)?;
 
         if matches!(
             status,
@@ -289,7 +340,11 @@ impl StreamableHttpClient for OpenBitFunStreamableHttpClient {
             return Ok(StreamableHttpPostResponse::Accepted);
         }
 
-        let session_id = response
+        if status == reqwest::StatusCode::NOT_FOUND && session_was_attached {
+            return Err(StreamableHttpError::SessionExpired);
+        }
+
+        let response_session_id = response
             .headers()
             .get(HEADER_SESSION_ID)
             .and_then(|v| v.to_str().ok())
@@ -301,15 +356,59 @@ impl StreamableHttpClient for OpenBitFunStreamableHttpClient {
             .and_then(|ct| ct.to_str().ok())
             .map(|s| s.to_string());
 
+        let content_length = response.content_length();
+        if !status.is_success() {
+            let body = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "<failed to read response body>".to_string());
+            if content_type
+                .as_deref()
+                .is_some_and(|value| value.starts_with(JSON_MIME_TYPE))
+            {
+                if let Some(message) = parse_json_rpc_error(&body) {
+                    return Ok(StreamableHttpPostResponse::Json(
+                        message,
+                        response_session_id,
+                    ));
+                }
+            }
+            return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                format!("HTTP {status}: {body}"),
+            )));
+        }
+
+        if status.is_success()
+            && content_length == Some(0)
+            && matches!(
+                message,
+                rmcp::model::ClientJsonRpcMessage::Notification(_)
+                    | rmcp::model::ClientJsonRpcMessage::Response(_)
+                    | rmcp::model::ClientJsonRpcMessage::Error(_)
+            )
+        {
+            return Ok(StreamableHttpPostResponse::Accepted);
+        }
+
         match content_type.as_deref() {
             Some(ct) if ct.as_bytes().starts_with(EVENT_STREAM_MIME_TYPE.as_bytes()) => {
                 let event_stream = SseStream::from_bytes_stream(response.bytes_stream()).boxed();
-                Ok(StreamableHttpPostResponse::Sse(event_stream, session_id))
+                Ok(StreamableHttpPostResponse::Sse(
+                    event_stream,
+                    response_session_id,
+                ))
             }
             Some(ct) if ct.as_bytes().starts_with(JSON_MIME_TYPE.as_bytes()) => {
-                let message: rmcp::model::ServerJsonRpcMessage =
-                    response.json().await.map_err(StreamableHttpError::Client)?;
-                Ok(StreamableHttpPostResponse::Json(message, session_id))
+                match response.json::<ServerJsonRpcMessage>().await {
+                    Ok(message) => Ok(StreamableHttpPostResponse::Json(
+                        message,
+                        response_session_id,
+                    )),
+                    Err(error) => {
+                        warn!("Could not parse JSON response as MCP message, treating as accepted: {error}");
+                        Ok(StreamableHttpPostResponse::Accepted)
+                    }
+                }
             }
             _ => {
                 // Compatibility: some servers return 200 with an empty body but omit Content-Type.
@@ -324,14 +423,15 @@ impl StreamableHttpClient for OpenBitFunStreamableHttpClient {
                     .skip_while(|b| b.is_ascii_whitespace())
                     .collect::<Vec<_>>();
 
-                if status.is_success() && trimmed.is_empty() {
+                if trimmed.is_empty() {
                     return Ok(StreamableHttpPostResponse::Accepted);
                 }
 
-                if let Ok(message) =
-                    serde_json::from_slice::<rmcp::model::ServerJsonRpcMessage>(&bytes)
-                {
-                    return Ok(StreamableHttpPostResponse::Json(message, session_id));
+                if let Ok(message) = serde_json::from_slice::<ServerJsonRpcMessage>(&bytes) {
+                    return Ok(StreamableHttpPostResponse::Json(
+                        message,
+                        response_session_id,
+                    ));
                 }
 
                 Err(StreamableHttpError::UnexpectedContentType(content_type))
@@ -420,16 +520,17 @@ impl RemoteMCPTransport {
             None
         };
 
-        let http_client = crate::reqwest_client_builder()
-            .connect_timeout(Duration::from_secs(10))
-            .danger_accept_invalid_certs(false)
-            .tls_backend_rustls()
-            .default_headers(default_headers.clone())
-            .build()
-            .unwrap_or_else(|e| {
-                warn!("Failed to create HTTP client, using default config: {}", e);
-                crate::reqwest_client()
-            });
+        let http_client = crate::build_reqwest_client(|builder| {
+            builder
+                .connect_timeout(Duration::from_secs(10))
+                .danger_accept_invalid_certs(false)
+                .tls_backend_rustls()
+                .default_headers(default_headers.clone())
+        })
+        .unwrap_or_else(|e| {
+            warn!("Failed to create HTTP client, using default config: {}", e);
+            crate::reqwest_client()
+        });
 
         let transport = StreamableHttpClientTransport::with_client(
             OpenBitFunStreamableHttpClient {

@@ -1,6 +1,8 @@
 //! Creative-mode tool for safely editing the running packaged frontend.
 
-use crate::agentic::tools::framework::{PermissionIntent, Tool, ToolResult, ToolUseContext};
+use crate::agentic::tools::framework::{
+    PermissionIntent, Tool, ToolExposure, ToolResult, ToolUseContext,
+};
 use crate::agentic::tools::frontend_workbench_host::{
     frontend_workbench_host_available, invoke_frontend_workbench, FrontendWorkbenchHostRequest,
 };
@@ -69,22 +71,32 @@ This tool is unavailable for remote workspaces, remote-control turns, and non-de
             .to_string()
     }
 
+    fn default_exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
+    }
+
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
             "additionalProperties": false,
             "required": ["action"],
+            "x-property-order": ["action", "draft_id", "command_id", "arguments"],
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["prepare", "status", "inspect", "invoke", "apply", "rollback"]
+                    "enum": ["prepare", "status", "inspect", "invoke", "apply", "rollback"],
+                    "description": "Workbench lifecycle action: prepare a draft, inspect live capabilities/state, invoke a registered command, apply or rollback a draft, or check status."
                 },
                 "draft_id": {
                     "type": "string",
                     "description": "Exact draft id returned by prepare. Required for apply."
                 },
                 "command_id": { "type": "string", "description": "Exact runtime command id from inspect. Required for invoke." },
-                "arguments": { "type": "object", "description": "Arguments matching the discovered command input schema." }
+                "arguments": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "Arguments matching the discovered command input schema."
+                }
             }
         })
     }
@@ -112,6 +124,13 @@ This tool is unavailable for remote workspaces, remote-control turns, and non-de
 
     fn is_readonly(&self) -> bool {
         false
+    }
+
+    fn is_concurrency_safe(&self, input: Option<&Value>) -> bool {
+        matches!(
+            input.and_then(|v| v.get("action")).and_then(Value::as_str),
+            Some("status" | "inspect")
+        )
     }
 
     async fn is_available_in_context(&self, context: Option<&ToolUseContext>) -> bool {
@@ -226,9 +245,14 @@ This tool is unavailable for remote workspaces, remote-control turns, and non-de
             _ => "Frontend workbench status returned.",
         };
 
+        let assistant_payload = match serde_json::to_string(&result) {
+            Ok(encoded) => format!("{assistant}\n{encoded}"),
+            Err(_) => assistant.to_string(),
+        };
+
         Ok(vec![ToolResult::Result {
             data: result,
-            result_for_assistant: Some(assistant.to_string()),
+            result_for_assistant: Some(assistant_payload),
             image_attachments: None,
         }])
     }

@@ -172,12 +172,7 @@ function CollapsibleRegion({
       return;
     }
 
-    const prefersReducedMotion =
-      typeof window !== "undefined" &&
-      (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false);
-    const shouldAnimate = !disableAnimation && !prefersReducedMotion;
-
-    if (!shouldAnimate) {
+    if (disableAnimation) {
       setPhase(open ? "open" : "closed");
       setVisuallyOpen(open);
       return;

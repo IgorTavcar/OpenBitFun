@@ -15,15 +15,23 @@ mod tests {
             Some(false)
         );
         assert_eq!(
-            resolve_builtin_default_enabled("ppt-design", "Cowork"),
+            resolve_builtin_default_enabled("ppt-design", "Claw"),
             Some(true)
+        );
+        assert_eq!(
+            resolve_builtin_default_enabled("ppt-design", "Ultimate"),
+            Some(false)
         );
         assert_eq!(
             resolve_builtin_default_enabled("agent-browser", "Standard"),
             Some(false)
         );
         assert_eq!(
-            resolve_builtin_default_enabled("agent-browser", "Cowork"),
+            resolve_builtin_default_enabled("agent-browser", "Claw"),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_builtin_default_enabled("agent-browser", "Ultimate"),
             Some(false)
         );
         assert_eq!(
@@ -35,28 +43,16 @@ mod tests {
             Some(false)
         );
         assert_eq!(
-            resolve_builtin_default_enabled("agent-browser", "Claw"),
+            resolve_builtin_default_enabled("commit-push-pr", "Claw"),
             Some(false)
         );
         assert_eq!(
-            resolve_builtin_default_enabled("ppt-design", "Claw"),
-            Some(false)
-        );
-        assert_eq!(
-            resolve_builtin_default_enabled("agent-browser", "Standard"),
-            Some(false)
-        );
-        assert_eq!(
-            resolve_builtin_default_enabled("ppt-design", "Standard"),
-            Some(false)
+            resolve_builtin_default_enabled("commit-push-pr", "Ultimate"),
+            Some(true)
         );
         assert_eq!(
             resolve_builtin_default_enabled("ppt-design", "Other"),
             Some(false)
-        );
-        assert_eq!(
-            resolve_builtin_default_enabled("agent-browser", "Ultimate"),
-            Some(true)
         );
         assert_eq!(
             resolve_builtin_default_enabled("plan", "Ultimate"),
@@ -64,7 +60,7 @@ mod tests {
         );
         assert_eq!(
             resolve_builtin_default_enabled("find-skills", "Ultimate"),
-            Some(false)
+            Some(true)
         );
         assert_eq!(
             resolve_builtin_default_enabled("agent-browser", "SwarmWorker"),

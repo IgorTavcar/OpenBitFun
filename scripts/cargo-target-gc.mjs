@@ -3,16 +3,19 @@
  * Prune Cargo target caches after desktop:dev exits and desktop:build ends.
  *
  * Safe policy:
- * - incremental: keep latest crate root (+ latest session)
- * - .fingerprint: keep the latest generation per Cargo unit identity, plus a
- *   short grace window for recently-built feature variants
+ * - incremental: keep active crate roots and the latest session in each
+ * - .fingerprint: protect the successful Cargo build, plus recent variants and
+ *   the newest generation of other Cargo units
  * - deps / build: delete hashes with no remaining fingerprint directory
+ * - macOS desktop-dev: prune expired loose objects from superseded generations
  *
  * Env:
  *   OPENBITFUN_TARGET_GC=0          disable
  *   OPENBITFUN_TARGET_GC_DRY_RUN=1  report only
  *   OPENBITFUN_TARGET_GC_MIN_AGE_HOURS=24
  */
+import { splitDebugObjectName, planSplitDebugObjectPrune } from './cargo-split-debug-gc.mjs';
+import { readCargoInventory } from './cargo-build-inventory.mjs';
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
@@ -22,7 +25,7 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -68,10 +71,8 @@ function safeStatMtimeMs(path) {
 }
 
 function fingerprintActivityMtimeMs(fingerprintPath) {
-  // Cargo refreshes invoked.timestamp even when a fingerprint is reused, while
-  // the directory mtime can remain unchanged for days. The stamp is therefore
-  // the authoritative activity signal; the directory time covers incomplete
-  // fingerprints that do not have a stamp yet.
+  // Both timestamps can remain old on a fresh Cargo hit. Use them only as a
+  // grace period for artifacts outside the successful build's inventory.
   return Math.max(
     safeStatMtimeMs(join(fingerprintPath, 'invoked.timestamp')),
     safeStatMtimeMs(fingerprintPath)
@@ -117,7 +118,7 @@ export function selectStaleByMtime(entries, keep) {
   return sorted.slice(keep).map((entry) => entry.path);
 }
 
-export function planIncrementalPrune(incrementalDir, { keepSessions = 1 } = {}) {
+export function planIncrementalPrune(incrementalDir, { keepSessions = 1, activeCrates = new Set() } = {}) {
   const toDelete = [];
   const groups = new Map();
 
@@ -132,7 +133,8 @@ export function planIncrementalPrune(incrementalDir, { keepSessions = 1 } = {}) 
     groups.set(split.crate, list);
   }
 
-  for (const entries of groups.values()) {
+  for (const [crate, entries] of groups) {
+    if (activeCrates.has(crate)) continue;
     toDelete.push(...selectStaleByMtime(entries, 1));
   }
 
@@ -149,7 +151,7 @@ export function planIncrementalPrune(incrementalDir, { keepSessions = 1 } = {}) 
       }));
     toDelete.push(...selectStaleByMtime(sessions, keepSessions));
 
-    // Drop abandoned working dirs older than a few seconds if unlocked leftovers remain.
+    // Drop abandoned working directories after the compiler busy check.
     for (const name of listDirs(root)) {
       if (!name.endsWith('-working')) {
         continue;
@@ -176,10 +178,8 @@ function readFingerprintUnitIdentity(fingerprintPath, stem) {
   for (const name of jsonNames) {
     try {
       const metadata = JSON.parse(readFileSync(join(fingerprintPath, name), 'utf8'));
-      // These fields identify the Cargo unit itself. Intentionally exclude
-      // features, dependency hashes, rustflags and config: changes to those
-      // fields create a new generation of the same unit, which is precisely
-      // the history this GC needs to bound.
+      // Group historical variants for retention. The successful build's
+      // inventory separately protects every live hash in such a group.
       units.push([
         name,
         metadata.target ?? null,
@@ -197,21 +197,12 @@ function readFingerprintUnitIdentity(fingerprintPath, stem) {
   return JSON.stringify([stem, units]);
 }
 
-/**
- * Keep the latest generation of each distinct Cargo unit.
- *
- * A package stem alone is unsafe because Cargo can concurrently own lib,
- * test-lib, bin and build-script units. Cargo's fingerprint JSON supplies a
- * stable unit identity; feature/dependency changes are treated as generations
- * of that unit. Recently-created generations stay inside a grace window so a
- * just-finished multi-command workflow remains warm.
- */
 export function planFingerprintPrune(
   fingerprintDir,
-  { now = Date.now(), minAgeMs = DEFAULT_FINGERPRINT_MIN_AGE_MS } = {}
+  { now = Date.now(), minAgeMs = DEFAULT_FINGERPRINT_MIN_AGE_MS, inventory = readCargoInventory(dirname(fingerprintDir)) } = {}
 ) {
   const toDelete = [];
-  const keptHashes = new Set();
+  const keptHashes = new Set(inventory.hashes);
   const groups = new Map();
 
   for (const name of listDirs(fingerprintDir)) {
@@ -221,12 +212,17 @@ export function planFingerprintPrune(
     }
 
     const path = join(fingerprintDir, name);
+    if (split.stem === inventory.rootPackage) {
+      keptHashes.add(split.hash);
+      continue;
+    }
+    const active = inventory.hashes.has(split.hash);
     const mtimeMs = fingerprintActivityMtimeMs(path);
     const unitIdentity = readFingerprintUnitIdentity(path, split.stem);
     if (!unitIdentity) {
       // Incomplete fingerprints are safe to remove once old; unreadable recent
       // entries may still be in flight and remain protected by the grace period.
-      if (now - mtimeMs >= minAgeMs) {
+      if (!active && now - mtimeMs >= minAgeMs) {
         toDelete.push(path);
       } else {
         keptHashes.add(split.hash);
@@ -235,16 +231,17 @@ export function planFingerprintPrune(
     }
 
     const entries = groups.get(unitIdentity) || [];
-    entries.push({ path, hash: split.hash, mtimeMs });
+    entries.push({ path, hash: split.hash, mtimeMs, active });
     groups.set(unitIdentity, entries);
   }
 
   for (const entries of groups.values()) {
     entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const hasActiveUnit = entries.some(entry => entry.active);
     entries.forEach((entry, index) => {
-      const isLatest = index === 0;
+      const keepLatest = !hasActiveUnit && index === 0;
       const isRecent = now - entry.mtimeMs < minAgeMs;
-      if (isLatest || isRecent) {
+      if (entry.active || keepLatest || isRecent) {
         keptHashes.add(entry.hash);
       } else {
         toDelete.push(entry.path);
@@ -255,34 +252,34 @@ export function planFingerprintPrune(
   return { toDelete, keptHashes };
 }
 
-export function planDepsOrphanPrune(depsDir, keptHashes) {
+export function planDepsOrphanPrune(depsDir, keptHashes, cutoffMs = Infinity, inspectDebugObjects = false) {
   const toDelete = [];
+  const objects = [];
   for (const name of listFiles(depsDir)) {
     const hash = extractDepsArtifactHash(name);
-    if (!hash) {
-      continue;
-    }
-    if (!keptHashes.has(hash)) {
-      toDelete.push(join(depsDir, name));
+    const orphan = Boolean(hash && !keptHashes.has(hash));
+    const path = join(depsDir, name);
+    const match = inspectDebugObjects && splitDebugObjectName.exec(name);
+    if (match) {
+      objects.push({ path, crate: match[1], generation: match[2], orphan });
+    } else if (orphan && safeStatMtimeMs(path) <= cutoffMs) {
+      toDelete.push(path);
     }
   }
-  // Also remove empty-looking unit directories if any exist under deps.
   for (const name of listDirs(depsDir)) {
     const hash = extractDepsArtifactHash(name);
-    if (hash && !keptHashes.has(hash)) {
-      toDelete.push(join(depsDir, name));
-    }
+    const path = join(depsDir, name);
+    if (hash && !keptHashes.has(hash) && safeStatMtimeMs(path) <= cutoffMs) toDelete.push(path);
   }
-  return toDelete;
+  return toDelete.concat(planSplitDebugObjectPrune(dirname(depsDir), objects, cutoffMs));
 }
 
-export function planBuildOrphanPrune(buildDir, keptHashes) {
+export function planBuildOrphanPrune(buildDir, keptHashes, cutoffMs = Infinity) {
   const toDelete = [];
   for (const name of listDirs(buildDir)) {
     const split = splitFingerprintDir(name);
-    if (split && !keptHashes.has(split.hash)) {
-      toDelete.push(join(buildDir, name));
-    }
+    const path = join(buildDir, name);
+    if (split && !keptHashes.has(split.hash) && safeStatMtimeMs(path) <= cutoffMs) toDelete.push(path);
   }
   return toDelete;
 }
@@ -374,20 +371,29 @@ export function isTargetProfileBusy({
 
 export function collectGcPlan(
   profileDir,
-  { now = Date.now(), fingerprintMinAgeMs = DEFAULT_FINGERPRINT_MIN_AGE_MS } = {}
+  {
+    now = Date.now(),
+    fingerprintMinAgeMs = DEFAULT_FINGERPRINT_MIN_AGE_MS,
+    inventory = readCargoInventory(profileDir),
+    triple = null,
+  } = {}
 ) {
   const incrementalDir = join(profileDir, 'incremental');
   const fingerprintDir = join(profileDir, '.fingerprint');
   const depsDir = join(profileDir, 'deps');
   const buildDir = join(profileDir, 'build');
 
-  const incremental = planIncrementalPrune(incrementalDir);
+  const incremental = planIncrementalPrune(incrementalDir, { activeCrates: inventory.crates });
   const fingerprintPlan = planFingerprintPrune(fingerprintDir, {
     now,
     minAgeMs: fingerprintMinAgeMs,
+    inventory,
   });
-  const deps = planDepsOrphanPrune(depsDir, fingerprintPlan.keptHashes);
-  const build = planBuildOrphanPrune(buildDir, fingerprintPlan.keptHashes);
+  const cutoffMs = now - fingerprintMinAgeMs;
+  const macTarget = process.platform === 'darwin' && (!triple || triple.endsWith('-apple-darwin'));
+  const inspectDebugObjects = macTarget && basename(profileDir) === 'desktop-dev';
+  const deps = planDepsOrphanPrune(depsDir, fingerprintPlan.keptHashes, cutoffMs, inspectDebugObjects);
+  const build = planBuildOrphanPrune(buildDir, fingerprintPlan.keptHashes, cutoffMs);
 
   return {
     incremental,
@@ -458,7 +464,21 @@ export function runCargoTargetGc(options = {}) {
     }
   }
 
-  const plan = collectGcPlan(profileDir, { fingerprintMinAgeMs });
+  let inventory;
+  try {
+    inventory = readCargoInventory(profileDir);
+  } catch {
+    logger.info?.(`[target-gc] Skipping: no valid Cargo build inventory under ${profileDir}`);
+    return { skipped: true, reason: 'missing-inventory', removed: [], profileDir };
+  }
+  const plan = collectGcPlan(profileDir, { fingerprintMinAgeMs, inventory, triple });
+  // Another build may have started or published a new inventory during the scan.
+  if (plan.all.length && skipIfBusy) {
+    if (isTargetProfileBusy({ profileDir }) || readCargoInventory(profileDir).source !== inventory.source) {
+      logger.info?.(`[target-gc] Skipping: build activity during scan of ${profileDir}`);
+      return { skipped: true, reason: 'build-during-scan', removed: [], profileDir };
+    }
+  }
   const removed = [];
   for (const path of plan.all) {
     try {
@@ -524,7 +544,7 @@ export function parseGcArgs(argv) {
 function printHelp() {
   console.log(`Usage: node scripts/cargo-target-gc.mjs [--profile debug] [--target TRIPLE] [--dry-run]
 
-Prune stale Cargo incremental / fingerprint / deps caches for one profile.
+Prune stale Cargo caches for one profile with a successful desktop build inventory.
 
 Environment:
   OPENBITFUN_TARGET_GC=0           disable

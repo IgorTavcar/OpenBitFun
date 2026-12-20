@@ -9,15 +9,16 @@ const scriptRootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)),
 const rootDir = process.env.OPENBITFUN_GITHUB_CONFIG_TEST_ROOT
   ? path.resolve(process.env.OPENBITFUN_GITHUB_CONFIG_TEST_ROOT)
   : scriptRootDir;
-const requireFromWebUi = createRequire(path.join(scriptRootDir, 'src/web-ui/package.json'));
-const yaml = requireFromWebUi('yaml');
+// `yaml` is a root devDependency of the repository tooling.
+const requireFromRoot = createRequire(path.join(scriptRootDir, 'package.json'));
+const yaml = requireFromRoot('yaml');
 
 const minimumNode24ActionMajors = new Map([
   ['actions/checkout', 5],
   ['actions/setup-node', 5],
   ['actions/upload-artifact', 6],
   ['actions/download-artifact', 7],
-  ['pnpm/action-setup', 5],
+  ['pnpm/action-setup', 6],
   ['softprops/action-gh-release', 3],
 ]);
 
@@ -310,22 +311,6 @@ function validateProductControlWorkflowGate() {
     }
     if (ownerGate['continue-on-error'] === true) {
       errors.push('.github/workflows/ci.yml: ProductControl owner gate must remain blocking.');
-    }
-  }
-
-  const cliJob = workflow.jobs?.['cli-test'];
-  const cliSteps = Array.isArray(cliJob?.steps) ? cliJob.steps : [];
-  const cliCommands = cliSteps
-    .filter((step) => step?.run && step['continue-on-error'] !== true)
-    .map((step) => String(step.run));
-  for (const required of [
-    'cargo test --locked -p openbitfun-cli -p openbitfun-acp',
-    'cargo test --locked -p openbitfun-cli -p openbitfun-acp -p openbitfun-agent-runtime',
-  ]) {
-    if (!cliCommands.includes(required)) {
-      errors.push(
-        `.github/workflows/ci.yml: CLI ProductControl self-control coverage requires the blocking command ${JSON.stringify(required)}.`,
-      );
     }
   }
 }

@@ -1008,7 +1008,11 @@ mod tests {
     #[cfg(windows)]
     fn absolute_windows_cmd() -> String {
         std::env::var_os("SystemRoot")
-            .map(|root| std::path::PathBuf::from(root).join("System32").join("cmd.exe"))
+            .map(|root| {
+                std::path::PathBuf::from(root)
+                    .join("System32")
+                    .join("cmd.exe")
+            })
             .filter(|path| path.is_file())
             .or_else(|| {
                 std::env::var_os("COMSPEC")

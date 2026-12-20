@@ -227,7 +227,7 @@ impl ApplyContext<'_> {
             None => self.images.get(src).cloned().ok_or_else(|| {
                 OfficeError::new(
                     OfficeErrorKind::InvalidImage,
-                    format!("{path}: image `{src}` was not loaded; use an absolute local file path or a data URL"),
+                    format!("{path}: image `{src}` was not loaded; use a workspace file path (absolute or relative), an openbitfun:// URI, or a data URL"),
                 )
             })?,
         };

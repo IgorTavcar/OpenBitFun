@@ -1,6 +1,10 @@
 //! Document path recognition and optional provider-neutral Markdown conversion.
 
+#[cfg(feature = "document-read")]
+pub mod archive;
 mod selection;
+#[cfg(feature = "document-read")]
+pub mod table_preview;
 pub use selection::DocumentPageSelection;
 #[cfg(feature = "document-read")]
 mod office;

@@ -3,7 +3,7 @@
 //! and every new AX observation invalidates the preceding node address space.
 
 use openbitfun_agent_tools::computer_use_control::ObservationScope;
-use std::collections::{hash_map::RandomState, VecDeque};
+use std::collections::{hash_map::RandomState, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 
 // Geometry only (no pixels). A bounded history permits interleaved screenshot
@@ -16,6 +16,9 @@ pub(super) struct ObservationCache<G> {
     namespace: u64,
     revision: u64,
     application: Option<(i32, String)>,
+    /// Optional `display_stable_id -> native_dense_idx` map active when the
+    /// latest observation applied incremental AX diffing (`tree_diff_applied`).
+    node_idx_map: Option<(i32, HashMap<u32, u32>)>,
     images: VecDeque<(String, G)>,
     latest: Option<G>,
     last_frame: Option<(i32, u64, String)>,
@@ -28,6 +31,7 @@ impl<G> Default for ObservationCache<G> {
             namespace: RandomState::new().build_hasher().finish(),
             revision: 0,
             application: None,
+            node_idx_map: None,
             images: VecDeque::new(),
             latest: None,
             last_frame: None,
@@ -48,6 +52,7 @@ impl<G: Copy> ObservationCache<G> {
     pub(super) fn clear(&mut self) {
         self.scope = None;
         self.application = None;
+        self.node_idx_map = None;
         self.last_frame = None;
         self.clear_images();
     }
@@ -96,6 +101,7 @@ impl<G: Copy> ObservationCache<G> {
 
     pub(super) fn record_application(&mut self, pid: i32) -> Result<String, String> {
         self.application = None;
+        self.node_idx_map = None;
         self.revision = self
             .revision
             .checked_add(1)
@@ -103,6 +109,28 @@ impl<G: Copy> ObservationCache<G> {
         let id = format!("obs_{:016x}_{:x}", self.namespace, self.revision);
         self.application = Some((pid, id.clone()));
         Ok(id)
+    }
+
+    pub(super) fn set_node_idx_map(&mut self, pid: i32, map: Option<HashMap<u32, u32>>) {
+        self.node_idx_map = map.map(|m| (pid, m));
+    }
+
+    /// Translate a model-facing `node_idx` (possibly a preserved diff ID) into
+    /// the native backend's dense cache index for `pid`. Rejects removed IDs
+    /// with `[AX_IDX_STALE]` instead of indexing the wrong control.
+    pub(super) fn resolve_native_node_idx(
+        &self,
+        pid: i32,
+        display_idx: u32,
+    ) -> Result<u32, String> {
+        match &self.node_idx_map {
+            Some((mapped_pid, map)) if *mapped_pid == pid => map.get(&display_idx).copied().ok_or_else(|| {
+                format!(
+                    "[AX_IDX_STALE] node_idx={display_idx} is no longer present in the current observation for pid={pid}; read get_app_state again"
+                )
+            }),
+            _ => Ok(display_idx),
+        }
     }
 
     pub(super) fn validate_application(&self, pid: i32, id: &str) -> Result<(), String> {
@@ -182,5 +210,25 @@ mod tests {
         cache.clear();
         cache.synchronize(&scope(3));
         assert_ne!(replacement, cache.record_application(12).unwrap());
+    }
+
+    #[test]
+    fn node_idx_remapping_translates_surviving_ids_and_rejects_removed_ids() {
+        let mut cache = ObservationCache::<u8>::default();
+        cache.synchronize(&scope(1));
+        cache.record_application(12).unwrap();
+        assert_eq!(cache.resolve_native_node_idx(12, 5).unwrap(), 5);
+
+        let mut map = HashMap::new();
+        map.insert(4, 5);
+        cache.set_node_idx_map(12, Some(map));
+        assert_eq!(cache.resolve_native_node_idx(12, 4).unwrap(), 5);
+        assert!(cache
+            .resolve_native_node_idx(12, 3)
+            .unwrap_err()
+            .contains("[AX_IDX_STALE]"));
+        // New observation resets the map cleanly.
+        cache.record_application(12).unwrap();
+        assert_eq!(cache.resolve_native_node_idx(12, 3).unwrap(), 3);
     }
 }

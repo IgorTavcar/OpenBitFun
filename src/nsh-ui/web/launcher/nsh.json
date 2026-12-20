@@ -1,0 +1,7 @@
+{
+  "name": "OpenBitFun",
+  "id": "com.openbitfun.launcher",
+  "entry": "App.tsx",
+  "capabilities": { "host": ["launcher.*"] },
+  "web": { "host": "./.nsh/host.js" }
+}

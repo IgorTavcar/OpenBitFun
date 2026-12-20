@@ -13,7 +13,7 @@
     padding: var(--openbitfun-control-segmented-control-padding);
     border: 0;
     border-radius: var(--openbitfun-control-segmented-control-radius);
-    background: var(--openbitfun-color-action-neutral-surface-hover);
+    background: var(--openbitfun-color-control-segmented-track);
   }
 
   .root[data-distribution="fill"] {
@@ -53,7 +53,7 @@
 
   .segment:is([aria-checked="true"], [aria-pressed="true"]) {
     color: var(--openbitfun-color-content-primary);
-    background: var(--openbitfun-color-surface-raised);
+    background: var(--openbitfun-color-control-segmented-thumb);
     font-weight: var(--openbitfun-type-label-selected-font-weight);
   }
 
@@ -145,12 +145,6 @@
     min-inline-size: 0;
     line-height: var(--openbitfun-type-body-sm-line-height);
     overflow: hidden;
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .segment {
-      transition: none;
-    }
   }
 
   @media (forced-colors: active) {

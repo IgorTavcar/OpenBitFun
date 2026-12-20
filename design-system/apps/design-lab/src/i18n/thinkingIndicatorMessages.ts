@@ -8,7 +8,7 @@ export const thinkingIndicatorEn = {
   "thinkingIndicator.stop": "Show static icon",
   "thinkingIndicator.play": "Play loop",
   "thinkingIndicator.label": "Thinking",
-  "thinkingIndicator.note": "Lines stop at node boundaries. Reduced motion keeps the complete static mark.",
+  "thinkingIndicator.note": "Lines stop at node boundaries.",
 } as const;
 
 export const thinkingIndicatorZhCN = {
@@ -21,7 +21,7 @@ export const thinkingIndicatorZhCN = {
   "thinkingIndicator.stop": "切换为静态",
   "thinkingIndicator.play": "播放循环",
   "thinkingIndicator.label": "正在思考",
-  "thinkingIndicator.note": "连线止于节点边缘；开启减少动态效果后，保留完整的静态图标。",
+  "thinkingIndicator.note": "连线止于节点边缘。",
 } satisfies Record<keyof typeof thinkingIndicatorEn, string>;
 
 export const thinkingIndicatorZhTW = {
@@ -34,5 +34,5 @@ export const thinkingIndicatorZhTW = {
   "thinkingIndicator.stop": "切換為靜態",
   "thinkingIndicator.play": "播放循環",
   "thinkingIndicator.label": "正在思考",
-  "thinkingIndicator.note": "連線止於節點邊緣；開啟減少動態效果後，保留完整的靜態圖示。",
+  "thinkingIndicator.note": "連線止於節點邊緣。",
 } satisfies Record<keyof typeof thinkingIndicatorEn, string>;

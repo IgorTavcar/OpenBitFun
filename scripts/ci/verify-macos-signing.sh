@@ -82,6 +82,10 @@ notarize_dmg() {
 
 for app in "${apps[@]}"; do
   codesign --verify --deep --strict --verbose=2 "${app}"
+  while IFS= read -r nested; do
+    [[ -z "${nested}" ]] && continue
+    codesign --verify --deep --strict --verbose=2 "${nested}"
+  done < <(find "${app}/Contents" -mindepth 1 \( -name '*.app' -o -name '*.framework' \) -type d | sort)
   bash "$(dirname "$0")/verify-macos-microphone.sh" "${app}"
   while IFS= read -r -d '' candidate; do
     if ! file -b "${candidate}" | grep -q 'Mach-O'; then

@@ -372,6 +372,130 @@ impl<K: Eq + Hash + Clone> HeldReplies<K> {
     }
 }
 
+/// Output of finalizing a turn after any completed mid-turn plain-text segments
+/// have already been delivered live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalizedTurnText {
+    /// Full plain-text output across the entire turn (used for file-link
+    /// detection and fallback reporting).
+    pub full_text: String,
+    /// Only the trailing plain-text output that was NOT already sent live
+    /// during the turn. Empty when every segment was already delivered live.
+    pub unsent_tail: String,
+    /// How many complete plain-text segments were already flushed live during
+    /// the turn.
+    pub sent_live_count: usize,
+}
+
+/// Accumulates streamed plain-text chunks across model rounds of one turn,
+/// flushing each complete plain-text segment as soon as its round finishes
+/// (or a tool call / next round begins), and deduplicating the remaining tail
+/// at turn completion.
+#[derive(Debug, Default)]
+pub struct TurnSegmentAccumulator {
+    current_segment: String,
+    sent_segments: Vec<String>,
+    all_segments: Vec<String>,
+}
+
+impl TurnSegmentAccumulator {
+    pub fn push_chunk(&mut self, chunk: &str) {
+        self.current_segment.push_str(chunk);
+    }
+
+    pub fn has_pending_text(&self) -> bool {
+        !self.current_segment.trim().is_empty()
+    }
+
+    /// Discard an incomplete attempt superseded by an automatic retry so
+    /// half-streamed text is never delivered.
+    pub fn discard_current_attempt(&mut self) {
+        self.current_segment.clear();
+    }
+
+    /// Flush the current plain-text buffer as one complete in-progress segment
+    /// when a round completes with tool calls (or a tool / new round begins).
+    pub fn finish_in_progress_segment(&mut self) -> Option<String> {
+        let raw = std::mem::take(&mut self.current_segment);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let segment = trimmed.to_string();
+        self.sent_segments.push(segment.clone());
+        self.all_segments.push(segment.clone());
+        Some(segment)
+    }
+
+    pub fn sent_count(&self) -> usize {
+        self.sent_segments.len()
+    }
+
+    /// Reconcile live-streamed segments with the authoritative turn projection
+    /// read at settlement, returning the full text plus only the unsent tail.
+    pub fn finalize(
+        &mut self,
+        authoritative_segments: Option<&[String]>,
+        authoritative_full_text: Option<&str>,
+    ) -> FinalizedTurnText {
+        let trailing_raw = std::mem::take(&mut self.current_segment);
+        let trailing_trimmed = trailing_raw.trim();
+        if !trailing_trimmed.is_empty() {
+            self.all_segments.push(trailing_trimmed.to_string());
+        }
+
+        let streamed_full = self.all_segments.join("\n\n");
+        let full_text = authoritative_full_text
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .unwrap_or(streamed_full);
+
+        let sent_live_count = self.sent_segments.len();
+        let unsent_tail = if sent_live_count == 0 {
+            full_text.clone()
+        } else if let Some(auth_segments) = authoritative_segments.filter(|segs| !segs.is_empty()) {
+            let trimmed_auth: Vec<&str> = auth_segments
+                .iter()
+                .map(|seg| seg.trim())
+                .filter(|seg| !seg.is_empty())
+                .collect();
+            if trimmed_auth.len() >= sent_live_count
+                && trimmed_auth
+                    .iter()
+                    .take(sent_live_count)
+                    .zip(self.sent_segments.iter())
+                    .all(|(a, b)| *a == b.as_str())
+            {
+                trimmed_auth[sent_live_count..].join("\n\n")
+            } else if let Some(stripped) = strip_sent_prefix(&full_text, &self.sent_segments) {
+                stripped
+            } else {
+                self.all_segments[sent_live_count..].join("\n\n")
+            }
+        } else if let Some(stripped) = strip_sent_prefix(&full_text, &self.sent_segments) {
+            stripped
+        } else {
+            self.all_segments[sent_live_count..].join("\n\n")
+        };
+
+        FinalizedTurnText {
+            full_text,
+            unsent_tail,
+            sent_live_count,
+        }
+    }
+}
+
+fn strip_sent_prefix(full_text: &str, sent_segments: &[String]) -> Option<String> {
+    let mut rest = full_text.trim_start();
+    for segment in sent_segments {
+        rest = rest.strip_prefix(segment.as_str())?;
+        rest = rest.trim_start();
+    }
+    Some(rest.trim_end().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,5 +697,54 @@ mod tests {
         assert!(
             kept.iter().map(|reply| reply.text.len()).sum::<usize>() <= MAX_HELD_BYTES_PER_CHAT
         );
+    }
+
+    #[test]
+    fn segment_accumulator_flushes_complete_segments_and_dedups_final_tail() {
+        let mut acc = TurnSegmentAccumulator::default();
+        acc.push_chunk("Step 1: ");
+        acc.push_chunk("inspect files.");
+        assert_eq!(
+            acc.finish_in_progress_segment().as_deref(),
+            Some("Step 1: inspect files.")
+        );
+        // Empty flush produces nothing.
+        assert!(acc.finish_in_progress_segment().is_none());
+
+        // Retried attempt is discarded before flushing.
+        acc.push_chunk("corrupted partial");
+        acc.discard_current_attempt();
+        acc.push_chunk("Step 2: applying fix.");
+        assert_eq!(
+            acc.finish_in_progress_segment().as_deref(),
+            Some("Step 2: applying fix.")
+        );
+
+        // Final round stays buffered for end-of-turn delivery.
+        acc.push_chunk("All tests pass.");
+        let auth_segments = vec![
+            "Step 1: inspect files.".to_string(),
+            "Step 2: applying fix.".to_string(),
+            "All tests pass.".to_string(),
+        ];
+        let auth_full = auth_segments.join("\n\n");
+        let finalized = acc.finalize(Some(&auth_segments), Some(&auth_full));
+        assert_eq!(finalized.sent_live_count, 2);
+        assert_eq!(finalized.unsent_tail, "All tests pass.");
+        assert_eq!(finalized.full_text, auth_full);
+    }
+
+    #[test]
+    fn segment_accumulator_returns_empty_tail_when_all_text_was_streamed_live() {
+        let mut acc = TurnSegmentAccumulator::default();
+        acc.push_chunk("Done cleaning up.");
+        assert_eq!(
+            acc.finish_in_progress_segment().as_deref(),
+            Some("Done cleaning up.")
+        );
+        let finalized = acc.finalize(None, Some("Done cleaning up."));
+        assert_eq!(finalized.sent_live_count, 1);
+        assert_eq!(finalized.unsent_tail, "");
+        assert_eq!(finalized.full_text, "Done cleaning up.");
     }
 }

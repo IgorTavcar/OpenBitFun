@@ -7,11 +7,11 @@ import type {
   SessionResumeParams,
 } from "./internal/wire/index.js";
 import type { JsonRpcConnection } from "./internal/json-rpc.js";
-import { normalizeInput } from "./internal/input.js";
+import { normalizeInput, outputOptions } from "./internal/input.js";
 import { withTimeout } from "./internal/deadline.js";
 import { isConnectionUnusableError, SdkError } from "./errors.js";
 import { Query } from "./query.js";
-import type { SessionCreateInput, SessionLifetime, TurnInput } from "./types.js";
+import type { NativeToolRecovery, InterruptedToolCall, SessionCreateInput, SessionLifetime, TurnInput } from "./types.js";
 
 export class Sessions {
   readonly #connection: JsonRpcConnection;
@@ -128,13 +128,38 @@ export class Session {
     this.#closeTimeoutMs = closeTimeoutMs;
   }
 
+  async toolRecovery(): Promise<NativeToolRecovery | null> {
+    this.#ensureOpen();
+    return this.#connection.request("session/toolRecovery", { sessionId: this.id });
+  }
+
+  async reconcileToolResult(call: InterruptedToolCall, result: unknown, isError: boolean): Promise<NativeToolRecovery | null> {
+    this.#ensureOpen();
+    return this.#connection.request("session/toolRecovery", {
+      sessionId: this.id, reconciliation: { call, result, isError },
+    });
+  }
+
+  async recoverToolTurn(status: NativeToolRecovery): Promise<Query> {
+    this.#ensureOpen();
+    if (this.id !== status.sessionId) throw new Error("Recovery belongs to another Session");
+    const started = await this.#connection.request<QueryStartResult>("query/recover", {
+      sessionId: this.id, turnId: status.turnId, roundId: status.roundId,
+      executionGeneration: status.executionGeneration,
+    });
+    if (!started.accepted || started.sessionId !== this.id || started.turnId !== status.turnId) {
+      throw new Error("SDK Host did not resume the interrupted Turn");
+    }
+    return this.#onQuery(Query.create(this.#connection, started));
+  }
+
   async startTurn(input: TurnInput): Promise<Query> {
     this.#ensureOpen();
     const normalized = normalizeInput(input.prompt);
     const params: QueryStartParams = {
       prompt: normalized.prompt,
       images: normalized.images,
-      outputSchema: input.outputSchema,
+      ...await outputOptions(this.#connection, input),
       sessionId: this.id,
     };
     const started = await this.#connection.request<QueryStartResult>(

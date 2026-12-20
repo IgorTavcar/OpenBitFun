@@ -660,7 +660,7 @@ impl Element {
                 check_geometry(e.x, e.y, e.w, e.h, false, path)?;
                 if e.src.is_none() && e.asset.is_none() {
                     return Err(OfficeError::invalid(format!(
-                        "{path}: image needs `src` (an absolute file path or data URL) or the `asset` of an embedded picture"
+                        "{path}: image needs `src` (a workspace file path, openbitfun:// URI, or data URL) or the `asset` of an embedded picture"
                     )));
                 }
                 Ok(())

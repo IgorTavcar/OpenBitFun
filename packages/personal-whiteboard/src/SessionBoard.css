@@ -1,0 +1,126 @@
+/* Paper, ink, photos and picker swatches all use the colors stored in the scene. */
+html[data-whiteboard-chrome] .excalidraw {
+  --theme-filter: none;
+  --board-toolbar-height: calc(var(--lg-button-size) + 2 * var(--space-factor));
+  --board-menu-gap: calc(2 * var(--space-factor));
+}
+
+.excalidraw .layer-ui__wrapper__footer-right .help-icon {
+  display: none;
+}
+
+.excalidraw .App-menu_top {
+  container: board-header / inline-size;
+  grid-template-columns: minmax(0, 1fr) max-content minmax(0, 1fr);
+  column-gap: var(--board-menu-gap);
+}
+
+.excalidraw .App-menu_top :is(.main-menu-trigger, .default-sidebar-trigger) {
+  height: var(--board-toolbar-height);
+  box-sizing: border-box;
+  border-radius: var(--border-radius-lg);
+  box-shadow: var(--shadow-island);
+}
+
+.excalidraw .App-menu_top .main-menu-trigger {
+  width: var(--board-toolbar-height);
+  position: relative;
+  isolation: isolate;
+  background: transparent;
+  box-shadow: none;
+  color: var(--color-gray-80);
+}
+
+/* Keep the full toolbar-height hit target, with a smaller face against the paper. */
+.excalidraw .App-menu_top .main-menu-trigger::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: calc(var(--space-factor) * 1.5);
+  border-radius: var(--border-radius-md);
+  background: var(--color-gray-10);
+  opacity: .88;
+}
+
+.excalidraw .App-menu_top .main-menu-trigger:is(:hover, :focus-visible, .active)::before {
+  background: var(--color-gray-20);
+  opacity: 1;
+}
+
+.excalidraw .App-menu_top .main-menu-trigger svg {
+  color: var(--color-gray-80);
+}
+
+.excalidraw .App-menu_top__left {
+  align-items: flex-start;
+}
+
+.excalidraw .App-menu_top__left .dropdown-menu,
+.excalidraw .App-toolbar__extra-tools-dropdown {
+  margin-top: var(--board-menu-gap);
+}
+
+@container board-header (max-width: 46rem) {
+  .excalidraw .default-sidebar-trigger .sidebar-trigger__label {
+    display: none;
+  }
+  .excalidraw .default-sidebar-trigger {
+    width: var(--board-toolbar-height);
+    justify-content: center;
+  }
+}
+
+/* Leave the drawing tools accessible while a floating library or search is open. */
+.excalidraw .sidebar:not(.sidebar--docked) {
+  top: calc(var(--editor-container-padding) + var(--board-toolbar-height) + var(--board-menu-gap));
+  right: var(--editor-container-padding);
+  bottom: var(--editor-container-padding);
+  max-width: calc(100% - 2 * var(--editor-container-padding));
+  border: 1px solid var(--sidebar-border-color);
+  border-radius: var(--border-radius-lg);
+}
+
+.excalidraw .layer-ui__wrapper:has(.dropdown-menu, .sidebar) .HintViewer {
+  visibility: hidden;
+}
+
+.excalidraw.excalidraw--mobile .sidebar:not(.sidebar--docked) {
+  /* Keep the side rail and the bottom action bar reachable in compact layouts. */
+  right: calc(var(--lg-button-size) + var(--board-menu-gap));
+  max-width: calc(100% - var(--lg-button-size) - 2 * var(--board-menu-gap));
+  bottom: calc(var(--editor-container-padding) + var(--lg-button-size) + 1rem);
+}
+
+.excalidraw.excalidraw--mobile .App-toolbar__extra-tools-dropdown {
+  left: auto;
+  right: calc(var(--lg-button-size) + var(--board-menu-gap));
+  width: max-content;
+  max-width: calc(100vw - var(--lg-button-size) - 2 * var(--editor-container-padding));
+}
+
+.excalidraw .App-toolbar-content .dropdown-menu--mobile {
+  width: min(18rem, calc(100% - var(--lg-button-size)));
+}
+
+@media (max-width: 22rem) {
+  .excalidraw .App-toolbar--mobile > .Stack_horizontal {
+    column-gap: calc(var(--space-factor) / 2);
+  }
+}
+
+/* A tall color picker cannot float beside its swatch in a short split pane. */
+@media (max-height: 32rem) {
+  .excalidraw--mobile [data-radix-popper-content-wrapper]:has(.color-picker-content) {
+    inset: calc(var(--editor-container-padding) + var(--board-toolbar-height) + var(--board-menu-gap))
+      auto auto var(--editor-container-padding) !important;
+    transform: none !important;
+  }
+  .excalidraw--mobile .focus-visible-none:has(.color-picker-content) > .Island {
+    max-height: calc(100vh - 2 * var(--editor-container-padding) - 2 * var(--board-toolbar-height) - 2 * var(--board-menu-gap));
+    overflow-y: auto;
+    box-sizing: border-box;
+  }
+  .excalidraw--mobile .focus-visible-none:has(.color-picker-content) > span {
+    display: none; /* The compact panel has no arrow pointing at a swatch. */
+  }
+}

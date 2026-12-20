@@ -56,9 +56,13 @@ const playbackModule = ts.transpileModule(playbackSource, {
 }).outputText;
 const { startBrandPlayback } = await import(`data:text/javascript;base64,${Buffer.from(playbackModule).toString("base64")}`);
 
-test("brand playback cancels for reduced motion, pauses when hidden and cleans up", () => {
+test("brand playback ignores system motion preferences, pauses when hidden and cleans up", () => {
   const motion = Object.assign(new EventTarget(), { matches: true });
-  const document = Object.assign(new EventTarget(), { hidden: false, defaultView: { matchMedia: () => motion } });
+  const queries = [];
+  const document = Object.assign(new EventTarget(), {
+    hidden: false,
+    defaultView: { matchMedia(query) { queries.push(query); return motion; } }
+  });
   const calls = [];
   const animation = { effect: null, cancel: () => calls.push("cancel"), pause: () => calls.push("pause"), play: () => calls.push("play") };
   const stop = startBrandPlayback({ ownerDocument: document, animate() {} }, () => {
@@ -66,7 +70,7 @@ test("brand playback cancels for reduced motion, pauses when hidden and cleans u
     animation.effect = { target: {} };
     return [animation];
   });
-  assert.deepEqual(calls, [], "reduced motion must not start decorative animation");
+  assert.deepEqual(calls, ["create"]);
   motion.matches = false;
   motion.dispatchEvent(new Event("change"));
   document.hidden = true;
@@ -75,11 +79,10 @@ test("brand playback cancels for reduced motion, pauses when hidden and cleans u
   document.dispatchEvent(new Event("visibilitychange"));
   motion.matches = true;
   motion.dispatchEvent(new Event("change"));
-  assert.equal(animation.effect, null, "reduced motion releases the effect target");
-  motion.matches = false;
-  motion.dispatchEvent(new Event("change"));
+  assert.deepEqual(calls, ["create", "pause", "play"]);
   stop();
   assert.equal(animation.effect, null, "unmount releases keyframes and target ownership");
   document.dispatchEvent(new Event("visibilitychange"));
-  assert.deepEqual(calls, ["create", "pause", "play", "cancel", "create", "cancel"]);
+  assert.deepEqual(calls, ["create", "pause", "play", "cancel"]);
+  assert.deepEqual(queries, []);
 });

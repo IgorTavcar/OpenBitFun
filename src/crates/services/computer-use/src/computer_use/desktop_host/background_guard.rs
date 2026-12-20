@@ -110,14 +110,14 @@ fn native_witness() -> Result<Witness, String> {
 fn native_witness() -> Result<Witness, String> {
     use windows::Win32::{
         Foundation::POINT,
-        UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow},
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetPhysicalCursorPos},
     };
     let foreground = unsafe { GetForegroundWindow() };
     if foreground.0.is_null() {
         return Err("No foreground window in this desktop session".into());
     }
     let mut pointer = POINT::default();
-    unsafe { GetCursorPos(&mut pointer) }.map_err(|error| error.to_string())?;
+    unsafe { GetPhysicalCursorPos(&mut pointer) }.map_err(|error| error.to_string())?;
     Ok(Witness {
         foreground: vec![(foreground.0 as usize).to_string()],
         pointer: Some((pointer.x as f64, pointer.y as f64)),

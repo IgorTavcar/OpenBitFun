@@ -116,6 +116,17 @@ impl SnapshotCore {
     }
 
     pub async fn initialize(&mut self) -> SnapshotResult<()> {
+        self.initialize_inner(false).await
+    }
+
+    /// Initializes persisted snapshot history for read-only views, dropping
+    /// large write-only `tool_input` JSON blobs after deserialization so
+    /// browsing historical transcripts does not pin full file contents in RAM.
+    pub(crate) async fn initialize_for_view(&mut self) -> SnapshotResult<()> {
+        self.initialize_inner(true).await
+    }
+
+    async fn initialize_inner(&mut self, strip_write_only_inputs: bool) -> SnapshotResult<()> {
         let total_started_at = Instant::now();
         info!("Initializing operation history system");
 
@@ -127,7 +138,7 @@ impl SnapshotCore {
         );
 
         let sessions_started_at = Instant::now();
-        self.load_all_sessions().await?;
+        self.load_all_sessions(strip_write_only_inputs).await?;
         debug!(
             "Operation history initialize step completed: step=load_sessions duration_ms={}",
             sessions_started_at.elapsed().as_millis()
@@ -546,20 +557,9 @@ impl SnapshotCore {
                 "Found baseline snapshot: file_path={:?} baseline_id={}",
                 file_path, baseline_id
             );
-            match self
-                .snapshot_system
+            self.snapshot_system
                 .get_snapshot_content(&baseline_id)
-                .await
-            {
-                Ok(content) => content,
-                Err(e) => {
-                    warn!(
-                        "Failed to read baseline snapshot: baseline_id={} error={}",
-                        baseline_id, e
-                    );
-                    String::new()
-                }
-            }
+                .await?
         } else {
             debug!(
                 "No baseline snapshot found, file may not have been modified: file_path={:?}",
@@ -600,13 +600,13 @@ impl SnapshotCore {
         };
 
         let before = self
-            .load_snapshot_text(boundary.before_snapshot_id.as_deref())
-            .await;
+            .read_recorded_snapshot_text(boundary.before_snapshot_id.as_deref())
+            .await?;
         let after = if boundary.file_deleted_in_session {
             String::new()
         } else {
-            self.load_snapshot_text(boundary.after_snapshot_id.as_deref())
-                .await
+            self.read_recorded_snapshot_text(boundary.after_snapshot_id.as_deref())
+                .await?
         };
 
         debug!(
@@ -672,6 +672,22 @@ impl SnapshotCore {
             None => Ok(String::new()),
             Some(id) if id.starts_with("empty_snapshot_") => Ok(String::new()),
             Some(id) => self.snapshot_system.get_snapshot_content(id).await,
+        }
+    }
+
+    async fn read_recorded_snapshot_text_if_within_size(
+        &self,
+        snapshot_id: Option<&str>,
+        max_bytes: u64,
+    ) -> SnapshotResult<Option<String>> {
+        match snapshot_id {
+            None => Ok(Some(String::new())),
+            Some(id) if id.starts_with("empty_snapshot_") => Ok(Some(String::new())),
+            Some(id) => {
+                self.snapshot_system
+                    .get_snapshot_content_if_within_size(id, max_bytes)
+                    .await
+            }
         }
     }
 
@@ -807,6 +823,211 @@ impl SnapshotCore {
             approximate: false,
             change_kind: change_kind.to_string(),
         })
+    }
+
+    /// Computes net per-turn file change summaries from recorded before/after
+    /// snapshots, grouped by `turn_index`. Files whose snapshot content before
+    /// and after the turn is identical (no-op edits) are omitted.
+    pub async fn get_turn_file_change_summaries_before(
+        &self,
+        session_id: &str,
+        max_turn_exclusive: Option<usize>,
+    ) -> SnapshotResult<
+        std::collections::BTreeMap<
+            usize,
+            Vec<crate::service::snapshot::types::TurnFileChangeSummary>,
+        >,
+    > {
+        let Some(session) = self.sessions.get(session_id) else {
+            return Ok(std::collections::BTreeMap::new());
+        };
+
+        let mut ops_by_turn: std::collections::BTreeMap<usize, Vec<&FileOperation>> =
+            std::collections::BTreeMap::new();
+        for op in session.all_operations_iter() {
+            if operation_is_before(op, max_turn_exclusive)
+                && operation_is_completed_for_session_file(op)
+            {
+                ops_by_turn.entry(op.turn_index).or_default().push(op);
+            }
+        }
+
+        self.compute_turn_file_change_summaries(ops_by_turn).await
+    }
+
+    /// Computes net per-turn file change summaries only for the specified
+    /// `turn_indices`, avoiding disk reads and diffing for turns outside the
+    /// loaded transcript page.
+    pub async fn get_turn_file_change_summaries_for_turns(
+        &self,
+        session_id: &str,
+        turn_indices: &std::collections::BTreeSet<usize>,
+    ) -> SnapshotResult<
+        std::collections::BTreeMap<
+            usize,
+            Vec<crate::service::snapshot::types::TurnFileChangeSummary>,
+        >,
+    > {
+        if turn_indices.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let Some(session) = self.sessions.get(session_id) else {
+            return Ok(std::collections::BTreeMap::new());
+        };
+
+        let mut ops_by_turn: std::collections::BTreeMap<usize, Vec<&FileOperation>> =
+            std::collections::BTreeMap::new();
+        for op in session.all_operations_iter() {
+            if turn_indices.contains(&op.turn_index) && operation_is_completed_for_session_file(op)
+            {
+                ops_by_turn.entry(op.turn_index).or_default().push(op);
+            }
+        }
+
+        self.compute_turn_file_change_summaries(ops_by_turn).await
+    }
+
+    async fn compute_turn_file_change_summaries(
+        &self,
+        ops_by_turn: std::collections::BTreeMap<usize, Vec<&FileOperation>>,
+    ) -> SnapshotResult<
+        std::collections::BTreeMap<
+            usize,
+            Vec<crate::service::snapshot::types::TurnFileChangeSummary>,
+        >,
+    > {
+        let mut out = std::collections::BTreeMap::new();
+        for (turn_index, mut ops) in ops_by_turn {
+            ops.sort_by_key(|op| op.seq_in_turn);
+            let mut file_order: Vec<PathBuf> = Vec::new();
+            let mut grouped: HashMap<PathBuf, Vec<&FileOperation>> = HashMap::new();
+            for op in ops {
+                if !grouped.contains_key(&op.file_path) {
+                    file_order.push(op.file_path.clone());
+                }
+                grouped.entry(op.file_path.clone()).or_default().push(op);
+            }
+
+            let mut changes = Vec::new();
+            for file_path in file_order {
+                let Some(file_ops) = grouped.get(&file_path) else {
+                    continue;
+                };
+                let Some(first) = file_ops.first() else {
+                    continue;
+                };
+                let Some(last) = file_ops.last() else {
+                    continue;
+                };
+
+                let created_in_turn = first.before_snapshot_id.is_none();
+                let deleted_in_turn = last.operation_type == OperationType::Delete
+                    && last.after_snapshot_id.is_none();
+                let renamed_in_turn = last.operation_type == OperationType::Rename;
+                if created_in_turn && deleted_in_turn {
+                    // Created and deleted within the same turn: zero net file change.
+                    continue;
+                }
+
+                let (lines_added, lines_removed) = if file_ops.len() == 1
+                    && (first.diff_summary.lines_added > 0 || first.diff_summary.lines_removed > 0)
+                {
+                    // Single completed operation in this turn already recorded its
+                    // exact line diff summary at completion time: avoid reading
+                    // snapshot metadata/blobs and re-diffing on every transcript read.
+                    (
+                        first.diff_summary.lines_added,
+                        first.diff_summary.lines_removed,
+                    )
+                } else if !created_in_turn
+                    && !deleted_in_turn
+                    && !renamed_in_turn
+                    && first.before_snapshot_id.is_some()
+                    && first.before_snapshot_id == last.after_snapshot_id
+                {
+                    continue;
+                } else {
+                    let before = match self
+                        .read_recorded_snapshot_text_if_within_size(
+                            first.before_snapshot_id.as_deref(),
+                            SESSION_FILE_DIFF_STATS_MAX_SOURCE_BYTES,
+                        )
+                        .await
+                    {
+                        Ok(Some(text)) => Some(text),
+                        Ok(None) => None,
+                        Err(_) => continue,
+                    };
+                    let after = if before.is_none() {
+                        None
+                    } else if deleted_in_turn {
+                        Some(String::new())
+                    } else {
+                        match self
+                            .read_recorded_snapshot_text_if_within_size(
+                                last.after_snapshot_id.as_deref(),
+                                SESSION_FILE_DIFF_STATS_MAX_SOURCE_BYTES,
+                            )
+                            .await
+                        {
+                            Ok(Some(text)) => Some(text),
+                            Ok(None) => None,
+                            Err(_) => continue,
+                        }
+                    };
+                    match (before, after) {
+                        (Some(before), Some(after)) => {
+                            if !created_in_turn
+                                && !deleted_in_turn
+                                && !renamed_in_turn
+                                && before == after
+                            {
+                                continue;
+                            }
+                            let summary = compute_diff_summary(&before, &after);
+                            (summary.lines_added, summary.lines_removed)
+                        }
+                        _ => {
+                            let mut added = 0usize;
+                            let mut removed = 0usize;
+                            for op in file_ops {
+                                added += op.diff_summary.lines_added;
+                                removed += op.diff_summary.lines_removed;
+                            }
+                            (added, removed)
+                        }
+                    }
+                };
+
+                let change_kind = if created_in_turn {
+                    "create"
+                } else if deleted_in_turn {
+                    "delete"
+                } else if renamed_in_turn {
+                    "rename"
+                } else {
+                    "modify"
+                };
+
+                if change_kind == "modify" && lines_added == 0 && lines_removed == 0 {
+                    continue;
+                }
+
+                changes.push(crate::service::snapshot::types::TurnFileChangeSummary {
+                    file_path: file_path.to_string_lossy().to_string(),
+                    lines_added,
+                    lines_removed,
+                    change_kind: change_kind.to_string(),
+                    operation_id: last.operation_id.clone(),
+                });
+            }
+
+            if !changes.is_empty() {
+                out.insert(turn_index, changes);
+            }
+        }
+
+        Ok(out)
     }
 
     async fn session_snapshot_recorded_size(&self, snapshot_id: Option<&str>) -> u64 {
@@ -1248,7 +1469,7 @@ impl SnapshotCore {
         self.snapshot_system.read_workspace_text(path).await
     }
 
-    async fn load_all_sessions(&mut self) -> SnapshotResult<()> {
+    async fn load_all_sessions(&mut self, strip_write_only_inputs: bool) -> SnapshotResult<()> {
         let started_at = Instant::now();
         if !self.sessions_dir.exists() {
             return Ok(());
@@ -1264,7 +1485,12 @@ impl SnapshotCore {
             }
             match tokio::fs::read_to_string(&path).await {
                 Ok(content) => match serde_json::from_str::<SessionHistory>(&content) {
-                    Ok(session) => {
+                    Ok(mut session) => {
+                        if strip_write_only_inputs {
+                            for op in session.all_operations_iter_mut() {
+                                op.tool_context.tool_input = serde_json::Value::Null;
+                            }
+                        }
                         self.sessions.insert(session.session_id.clone(), session);
                         loaded += 1;
                     }
@@ -1320,6 +1546,12 @@ impl SnapshotCore {
     fn session_file_path(&self, session_id: &str) -> PathBuf {
         let safe = sanitize_id(session_id);
         self.sessions_dir.join(format!("{}.json", safe))
+    }
+
+    pub(super) fn forget_cleaned_history(&mut self, removed: &super::maintenance::Removed) {
+        self.sessions.retain(|id, _| !removed.sessions.contains(id));
+        self.snapshot_system.forget_cleaned_files(removed);
+        self.rebuild_operation_index();
     }
 
     fn rebuild_operation_index(&mut self) {
@@ -1423,7 +1655,7 @@ fn change_kind_from_session_boundary(boundary: &SessionFileBoundary) -> &'static
     }
 }
 
-fn sanitize_id(id: &str) -> String {
+pub(super) fn sanitize_id(id: &str) -> String {
     id.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -1951,5 +2183,313 @@ mod tests {
             tokio::fs::read_to_string(&file_path).await.unwrap(),
             "base\n"
         );
+    }
+
+    #[tokio::test]
+    async fn get_turn_file_change_summaries_before_computes_net_diffs_and_skips_noops() {
+        let mut runtime = make_test_runtime("turn-file-change-summaries").await;
+        let lib_path = runtime.workspace.join("src/lib.rs");
+        let reverted_path = runtime.workspace.join("src/reverted.rs");
+        let created_path = runtime.workspace.join("src/created.rs");
+        let temp_path = runtime.workspace.join("src/temp.rs");
+        tokio::fs::create_dir_all(lib_path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&lib_path, "line1\nline2\n").await.unwrap();
+        tokio::fs::write(&reverted_path, "keep\n").await.unwrap();
+
+        // Turn 0: edit lib.rs twice (net +2 -1), edit & revert reverted.rs (no-op),
+        // create created.rs (+2), create & delete temp.rs (no-op).
+        let op1 = runtime
+            .core
+            .start_file_operation(
+                "session-turn-diff",
+                0,
+                lib_path.clone(),
+                OperationType::Modify,
+                "Edit".to_string(),
+                json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::fs::write(&lib_path, "line1\ntemp\n").await.unwrap();
+        runtime
+            .core
+            .complete_file_operation("session-turn-diff", &op1, 1)
+            .await
+            .unwrap();
+
+        let op2 = runtime
+            .core
+            .start_file_operation(
+                "session-turn-diff",
+                0,
+                lib_path.clone(),
+                OperationType::Modify,
+                "Edit".to_string(),
+                json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::fs::write(&lib_path, "line1\nline2_new\nline3\n")
+            .await
+            .unwrap();
+        runtime
+            .core
+            .complete_file_operation("session-turn-diff", &op2, 1)
+            .await
+            .unwrap();
+
+        let op_rev1 = runtime
+            .core
+            .start_file_operation(
+                "session-turn-diff",
+                0,
+                reverted_path.clone(),
+                OperationType::Modify,
+                "Edit".to_string(),
+                json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::fs::write(&reverted_path, "changed\n").await.unwrap();
+        runtime
+            .core
+            .complete_file_operation("session-turn-diff", &op_rev1, 1)
+            .await
+            .unwrap();
+
+        let op_rev2 = runtime
+            .core
+            .start_file_operation(
+                "session-turn-diff",
+                0,
+                reverted_path.clone(),
+                OperationType::Modify,
+                "Edit".to_string(),
+                json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::fs::write(&reverted_path, "keep\n").await.unwrap();
+        runtime
+            .core
+            .complete_file_operation("session-turn-diff", &op_rev2, 1)
+            .await
+            .unwrap();
+
+        let op_create = runtime
+            .core
+            .start_file_operation(
+                "session-turn-diff",
+                0,
+                created_path.clone(),
+                OperationType::Create,
+                "Write".to_string(),
+                json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::fs::write(&created_path, "a\nb\n").await.unwrap();
+        runtime
+            .core
+            .complete_file_operation("session-turn-diff", &op_create, 1)
+            .await
+            .unwrap();
+
+        let op_tmp_create = runtime
+            .core
+            .start_file_operation(
+                "session-turn-diff",
+                0,
+                temp_path.clone(),
+                OperationType::Create,
+                "Write".to_string(),
+                json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::fs::write(&temp_path, "ephemeral\n").await.unwrap();
+        runtime
+            .core
+            .complete_file_operation("session-turn-diff", &op_tmp_create, 1)
+            .await
+            .unwrap();
+
+        let op_tmp_del = runtime
+            .core
+            .start_file_operation(
+                "session-turn-diff",
+                0,
+                temp_path.clone(),
+                OperationType::Delete,
+                "Delete".to_string(),
+                json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::fs::remove_file(&temp_path).await.unwrap();
+        runtime
+            .core
+            .complete_file_operation("session-turn-diff", &op_tmp_del, 1)
+            .await
+            .unwrap();
+
+        // Turn 1: delete created.rs (-2)
+        let op_del = runtime
+            .core
+            .start_file_operation(
+                "session-turn-diff",
+                1,
+                created_path.clone(),
+                OperationType::Delete,
+                "Delete".to_string(),
+                json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::fs::remove_file(&created_path).await.unwrap();
+        runtime
+            .core
+            .complete_file_operation("session-turn-diff", &op_del, 1)
+            .await
+            .unwrap();
+
+        let all_turns = runtime
+            .core
+            .get_turn_file_change_summaries_before("session-turn-diff", None)
+            .await
+            .unwrap();
+        assert_eq!(all_turns.len(), 2);
+
+        let turn0 = all_turns.get(&0).expect("turn 0 changes");
+        assert_eq!(turn0.len(), 2);
+        let created_entry = turn0
+            .iter()
+            .find(|c| c.file_path == created_path)
+            .expect("created.rs present");
+        assert_eq!(created_entry.change_kind, "create");
+        assert_eq!(created_entry.lines_added, 2);
+        assert_eq!(created_entry.lines_removed, 0);
+
+        let lib_entry = turn0
+            .iter()
+            .find(|c| c.file_path == lib_path)
+            .expect("lib.rs present");
+        assert_eq!(lib_entry.change_kind, "modify");
+        assert_eq!(lib_entry.lines_added, 2);
+        assert_eq!(lib_entry.lines_removed, 1);
+        assert_eq!(lib_entry.operation_id, op2);
+
+        let turn1 = all_turns.get(&1).expect("turn 1 changes");
+        assert_eq!(turn1.len(), 1);
+        assert_eq!(turn1[0].file_path, created_path);
+        assert_eq!(turn1[0].change_kind, "delete");
+        assert_eq!(turn1[0].lines_added, 0);
+        assert_eq!(turn1[0].lines_removed, 2);
+
+        // Respect max_turn_exclusive rollback boundary.
+        let rolled_back = runtime
+            .core
+            .get_turn_file_change_summaries_before("session-turn-diff", Some(1))
+            .await
+            .unwrap();
+        assert_eq!(rolled_back.len(), 1);
+        assert!(rolled_back.contains_key(&0));
+        assert!(!rolled_back.contains_key(&1));
+
+        // Scoped turn query computes diffs only for the requested turn indices.
+        let only_turn1 = runtime
+            .core
+            .get_turn_file_change_summaries_for_turns(
+                "session-turn-diff",
+                &std::collections::BTreeSet::from([1usize]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(only_turn1.len(), 1);
+        assert!(!only_turn1.contains_key(&0));
+        assert_eq!(only_turn1.get(&1).unwrap()[0].change_kind, "delete");
+
+        let empty_scope = runtime
+            .core
+            .get_turn_file_change_summaries_for_turns(
+                "session-turn-diff",
+                &std::collections::BTreeSet::new(),
+            )
+            .await
+            .unwrap();
+        assert!(empty_scope.is_empty());
+    }
+
+    #[tokio::test]
+    async fn single_op_turn_summary_reuses_recorded_diff_summary_without_reading_snapshots() {
+        let mut runtime = make_test_runtime("single-op-summary-fastpath").await;
+        let file_path = runtime.workspace.join("src/fast.rs");
+        tokio::fs::create_dir_all(file_path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&file_path, "one\ntwo\n").await.unwrap();
+
+        let op_id = runtime
+            .core
+            .start_file_operation(
+                "session-fast",
+                0,
+                file_path.clone(),
+                OperationType::Modify,
+                "Edit".to_string(),
+                json!({}),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::fs::write(&file_path, "one\ntwo_updated\nthree\n")
+            .await
+            .unwrap();
+        runtime
+            .core
+            .complete_file_operation("session-fast", &op_id, 1)
+            .await
+            .unwrap();
+
+        // Remove the stored snapshot blobs from disk: single-op turn summary
+        // must still succeed from the precomputed `diff_summary` with zero blob reads.
+        let op = runtime
+            .core
+            .get_operation("session-fast", &op_id)
+            .expect("recorded operation");
+        for sid in [
+            op.before_snapshot_id.as_deref(),
+            op.after_snapshot_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let _ = runtime.core.snapshot_system.delete_snapshot(sid).await;
+        }
+
+        let summaries = runtime
+            .core
+            .get_turn_file_change_summaries_for_turns(
+                "session-fast",
+                &std::collections::BTreeSet::from([0usize]),
+            )
+            .await
+            .unwrap();
+        let entries = summaries.get(&0).expect("turn 0 entry");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].change_kind, "modify");
+        assert_eq!(entries[0].lines_added, 2);
+        assert_eq!(entries[0].lines_removed, 1);
+        assert_eq!(entries[0].operation_id, op_id);
     }
 }

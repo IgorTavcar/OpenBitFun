@@ -508,7 +508,15 @@ void *obf_capture_start(int32_t pid, uint32_t requestedWindow, uint64_t generati
                 config.showsCursor = NO;
                 config.pixelFormat = kCVPixelFormatType_32BGRA;
                 if (obf_os_at_least(13, 0)) config.capturesAudio = NO;
-                if (obf_os_at_least(14, 0)) config.ignoreShadowsSingleWindow = YES;
+                if (obf_os_at_least(14, 0)) {
+                    config.ignoreShadowsSingleWindow = YES;
+                    if ([config respondsToSelector:@selector(setIgnoreGlobalClipSingleWindow:)]) {
+                        [config setValue:@YES forKey:@"ignoreGlobalClipSingleWindow"];
+                    }
+                }
+                if (obf_os_at_least(14, 2) && [config respondsToSelector:@selector(setIncludeChildWindows:)]) {
+                    [config setValue:@NO forKey:@"includeChildWindows"];
+                }
                 SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:session];
                 session.stream = stream;
                 session.configuration = config;
@@ -809,6 +817,12 @@ static int obf_window_screenshot(int32_t pid, uint32_t windowID, BOOL detail, ui
                 config.width = (size_t)MIN((CGFloat)OBF_SNAPSHOT_MAX_EDGE, MAX(1.0, ceil(target.frame.size.width * scale)));
                 config.height = (size_t)MIN((CGFloat)OBF_SNAPSHOT_MAX_EDGE, MAX(1.0, ceil(target.frame.size.height * scale)));
                 config.ignoreShadowsSingleWindow = YES;
+                if (obf_os_at_least(14, 0) && [config respondsToSelector:@selector(setIgnoreGlobalClipSingleWindow:)]) {
+                    [config setValue:@YES forKey:@"ignoreGlobalClipSingleWindow"];
+                }
+                if (obf_os_at_least(14, 2) && [config respondsToSelector:@selector(setIncludeChildWindows:)]) {
+                    [config setValue:@NO forKey:@"includeChildWindows"];
+                }
             } else {
                 // A desktop-independent filter on an AppKit child window renders its
                 // whole window group from the root, so the popup is captured through
@@ -984,11 +998,7 @@ static NSArray *obfPointerWindows;
 static CGRect obfPointerTargetBounds;
 
 static void obf_pointer_advance(NSTimeInterval now) {
-    if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
-        obf_pointer_motion_snap(&obfPointerMotion, obfPointerOffset.x, obfPointerOffset.y);
-    } else {
-        obf_pointer_motion_advance(&obfPointerMotion, now - obfPointerMotionTime);
-    }
+    obf_pointer_motion_advance(&obfPointerMotion, now - obfPointerMotionTime);
     obfPointerMotionTime = now;
 }
 
@@ -1103,8 +1113,7 @@ void obf_pointer_show(uint32_t targetWindow, double x, double y, bool click) {
         }
         if (CGRectIsEmpty(target)) { obf_pointer_reset(); return; }
         NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-        BOOL animate = sameTarget && obfPointerPanel.visible &&
-            !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+        BOOL animate = sameTarget && obfPointerPanel.visible;
         if (animate) obf_pointer_advance(now);
         obfPointerTarget = targetWindow;
         CGPoint offset = CGPointMake(x - target.origin.x, y - target.origin.y);

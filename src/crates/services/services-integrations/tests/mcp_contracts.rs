@@ -2150,6 +2150,16 @@ fn mcp_config_authorization_helpers_use_only_canonical_headers() {
         normalize_mcp_authorization_value("Bearer existing").as_deref(),
         Some("Bearer existing")
     );
+    assert_eq!(normalize_mcp_authorization_value("YOUR_GITHUB_PAT"), None);
+    assert_eq!(
+        normalize_mcp_authorization_value("Bearer YOUR_GITHUB_PAT"),
+        None
+    );
+    config.headers.insert(
+        "Authorization".to_string(),
+        "Bearer YOUR_GITHUB_PAT".to_string(),
+    );
+    assert!(!has_mcp_remote_authorization(&config));
     assert_eq!(normalize_mcp_authorization_value("   "), None);
 
     remove_mcp_authorization_keys(&mut config.headers);
@@ -2325,6 +2335,12 @@ fn mcp_runtime_auth_error_classifier_preserves_process_status_contract() {
     ));
     assert!(is_mcp_auth_error_message(
         "remote server returned status code: 403"
+    ));
+    assert!(is_mcp_auth_error_message(
+        "remote server returned invalid_token in WWW-Authenticate"
+    ));
+    assert!(is_mcp_auth_error_message(
+        "remote server returned insufficient_scope"
     ));
     assert!(!is_mcp_auth_error_message(
         "Handshake failed: connection reset"

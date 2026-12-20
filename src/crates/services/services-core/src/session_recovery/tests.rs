@@ -11,7 +11,9 @@ pub(super) struct Fixture {
 }
 impl Fixture {
     pub(super) fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        // Recovery rejects symlink ancestors, including the /var alias on macOS.
+        let temp_root = dunce::canonicalize(std::env::temp_dir()).unwrap();
+        let temp = tempfile::tempdir_in(temp_root).unwrap();
         let home = temp.path().join(".openbitfun");
         let user = temp.path().join("config");
         let workspace = temp.path().join("project");

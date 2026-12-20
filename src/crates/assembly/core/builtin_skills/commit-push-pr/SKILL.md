@@ -29,7 +29,7 @@ Unless the user explicitly opts out, use the PR footer below exactly once. Commi
   Generated with [OpenBitFun](https://github.com/bitfun-ai)
   ```
 
-These are different mechanisms. A Markdown link in the PR body does not make an account a Git contributor. Do not replace the trailer with a URL, invent another email, or add `ultra mode` to either form.
+These are different mechanisms. A Markdown link in the PR body does not make an account a Git contributor. Do not replace the trailer with a URL, invent another email, or append extra mode labels to either form.
 
 Do not duplicate either attribution. Preserve an equivalent existing trailer/footer. Do not rewrite or amend existing commits solely to add the trailer; when all requested changes are already committed, keep history intact and use the PR footer. If the user specifically requires retroactive commit attribution, explain that it requires history rewriting and ask before amending or rebasing.
 
@@ -53,7 +53,7 @@ Before any write:
 
 1. Read the repository-level and nearest applicable `AGENTS.md` or equivalent instructions.
 2. Read `CONTRIBUTING.md` and the applicable pull-request template when present.
-3. Use the Git tool for local Git operations when available; otherwise use `git` commands.
+3. Use `ExecCommand` with `git` commands for local Git operations (and `ReviewPlatform` for hosted PR inspection/creation when available).
 4. Inspect:
    - `git status --short --branch`
    - staged and unstaged diffs, including `git diff --cached`

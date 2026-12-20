@@ -103,10 +103,6 @@
     font-size: var(--openbitfun-type-body-xs-font-size);
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .root { transition: none; }
-  }
-
   @media (forced-colors: active) {
     .root[data-appearance="surface"],
     .root[data-selected="true"] { border-color: ButtonText; }

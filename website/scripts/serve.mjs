@@ -21,12 +21,15 @@ const contentTypes = new Map([
   ['.png', 'image/png'],
   ['.txt', 'text/plain; charset=utf-8'],
   ['.xml', 'application/xml; charset=utf-8'],
+  ['.wasm', 'application/wasm'],
+  ['.webmanifest', 'application/manifest+json'],
 ]);
 
 function build() {
   const result = spawnSync(process.execPath, ['scripts/build.mjs'], {
     cwd: websiteRoot,
     stdio: 'inherit',
+    windowsHide: true,
   });
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
@@ -49,7 +52,10 @@ if (watchMode) {
     clearTimeout(timer);
     timer = setTimeout(build, 120);
   };
-  watch(path.join(websiteRoot, 'src'), { recursive: true }, rebuild);
+  watch(path.join(websiteRoot, 'src'), { recursive: true }, (_, filename) => {
+    if (!filename?.split(/[/\\]/u).includes('.nsh')) rebuild();
+  });
+  watch(path.join(repositoryRoot, 'design-system/packages/nsh-ui/src'), { recursive: true }, rebuild);
   watch(path.join(repositoryRoot, 'docs/interactive-capabilities'), { recursive: true }, rebuild);
 }
 

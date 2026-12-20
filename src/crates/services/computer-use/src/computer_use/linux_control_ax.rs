@@ -4,7 +4,10 @@ use atspi::{
     ObjectRefOwned, State,
 };
 use openbitfun_agent_tools::computer_use_host::error::{OpenBitFunError, OpenBitFunResult};
-use openbitfun_agent_tools::computer_use_host::{AppInfo, AppSelector, AppStateSnapshot, AxNode};
+use openbitfun_agent_tools::computer_use_host::{
+    find_char_text_selection, AppInfo, AppSelector, AppStateReadOptions, AppStateSnapshot, AxNode,
+    TextSelectionMode,
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Mutex, OnceLock},
@@ -146,12 +149,27 @@ async fn resolve(
     Ok(candidates.into_iter().next().unwrap())
 }
 
+const DEFAULT_ATSPI_MAX_ELEMENTS: u32 = 2_000;
+const MAX_ATSPI_ELEMENTS_CEILING: u32 = 10_000;
+
 pub(super) async fn snapshot(
     selector: AppSelector,
     max_depth: u32,
     focus_only: bool,
 ) -> OpenBitFunResult<AppStateSnapshot> {
-    snapshot_impl(selector, max_depth, focus_only, true).await
+    let opts = AppStateReadOptions {
+        max_depth,
+        focus_window_only: focus_only,
+        ..Default::default()
+    };
+    snapshot_impl(selector, &opts, true).await
+}
+
+pub(super) async fn snapshot_with_options(
+    selector: AppSelector,
+    options: &AppStateReadOptions,
+) -> OpenBitFunResult<AppStateSnapshot> {
+    snapshot_impl(selector, options, true).await
 }
 
 /// The human's semantic preview must not replace indices held by the Agent's
@@ -160,15 +178,49 @@ pub(super) async fn preview_snapshot(
     selector: AppSelector,
     max_depth: u32,
 ) -> OpenBitFunResult<AppStateSnapshot> {
-    snapshot_impl(selector, max_depth, false, false).await
+    let opts = AppStateReadOptions {
+        max_depth,
+        focus_window_only: false,
+        ..Default::default()
+    };
+    snapshot_impl(selector, &opts, false).await
+}
+
+fn is_transparent_atspi_wrapper(
+    role: &str,
+    title: &str,
+    description: Option<&str>,
+    identifier: Option<&str>,
+    value: Option<&str>,
+    actions: &[String],
+    focused: bool,
+) -> bool {
+    if focused
+        || !title.trim().is_empty()
+        || description.is_some()
+        || identifier.is_some()
+        || value.is_some()
+        || !actions.is_empty()
+    {
+        return false;
+    }
+    matches!(
+        role.to_ascii_lowercase().as_str(),
+        "panel" | "filler" | "layered pane" | "scroll pane" | "viewport" | "unknown"
+    )
 }
 
 async fn snapshot_impl(
     selector: AppSelector,
-    max_depth: u32,
-    focus_only: bool,
+    options: &AppStateReadOptions,
     publish_nodes: bool,
 ) -> OpenBitFunResult<AppStateSnapshot> {
+    let max_depth = options.max_depth.clamp(1, 200);
+    let max_elements = options
+        .max_elements
+        .unwrap_or(DEFAULT_ATSPI_MAX_ELEMENTS)
+        .clamp(50, MAX_ATSPI_ELEMENTS_CEILING) as usize;
+    let focus_only = options.focus_window_only;
     let selector = if selector.is_empty() {
         bound_app_selector()?
     } else {
@@ -189,15 +241,13 @@ async fn snapshot_impl(
         let children = accessible.get_children().await.map_err(error)?;
         let mut active = Vec::new();
         for child in &children {
-            let window = connection
-                .object_as_accessible(child)
-                .await
-                .map_err(error)?;
+            let Ok(window) = connection.object_as_accessible(child).await else {
+                continue;
+            };
             if window
                 .get_state()
                 .await
-                .map_err(error)?
-                .contains(State::Active)
+                .is_ok_and(|s| s.contains(State::Active))
             {
                 active.push(child.clone());
             }
@@ -212,25 +262,39 @@ async fn snapshot_impl(
     } else {
         None
     };
-    let mut queue = VecDeque::from([(root.clone(), None, 0u32)]);
+    // Queue holds `(object, parent_emitted_idx, walk_depth, render_depth)`.
+    let mut queue = VecDeque::from([(root.clone(), None, 0u32, 0u32)]);
     let mut seen = HashSet::new();
     let mut nodes = Vec::new();
     let mut cached = Vec::new();
+    let mut truncated = false;
+    let mut has_unreadable_elements = false;
     let mut tree = String::from("AT-SPI semantic tree. Pixel capture is separate: portal selection does not prove application identity.\n");
-    while let Some((object, parent, depth)) = queue.pop_front() {
-        if depth > max_depth.min(200) || !seen.insert(object.clone()) {
+    while let Some((object, parent, depth, render_depth)) = queue.pop_front() {
+        if !seen.insert(object.clone()) {
             continue;
         }
-        if nodes.len() >= 12_000 {
-            return Err(error("[OBSERVATION_TOO_LARGE] Narrow the application or reduce max_depth; no partial actionable tree was published."));
+        if depth > max_depth {
+            truncated = true;
+            continue;
         }
-        let accessible = connection
-            .object_as_accessible(&object)
-            .await
-            .map_err(error)?;
-        let role = accessible.get_role_name().await.map_err(error)?;
-        let title = accessible.name().await.map_err(error)?;
-        let states = accessible.get_state().await.map_err(error)?;
+        if nodes.len() >= max_elements {
+            truncated = true;
+            break;
+        }
+        let Ok(accessible) = connection.object_as_accessible(&object).await else {
+            has_unreadable_elements = true;
+            continue;
+        };
+        let Ok(role) = accessible.get_role_name().await else {
+            has_unreadable_elements = true;
+            continue;
+        };
+        let title = accessible.name().await.unwrap_or_default();
+        let Ok(states) = accessible.get_state().await else {
+            has_unreadable_elements = true;
+            continue;
+        };
         if states.contains(State::Defunct) {
             continue;
         }
@@ -242,7 +306,13 @@ async fn snapshot_impl(
         {
             continue;
         }
-        let proxies = accessible.proxies().await.map_err(error)?;
+        let proxies = match accessible.proxies().await {
+            Ok(p) => p,
+            Err(_) => {
+                has_unreadable_elements = true;
+                continue;
+            }
+        };
         let frame = match proxies.component().await {
             Ok(component) => component
                 .get_extents(CoordType::Screen)
@@ -264,9 +334,8 @@ async fn snapshot_impl(
                 }
             }
         }
-        let value = if states.contains(State::Editable)
-            && !role.to_ascii_lowercase().contains("password")
-        {
+        let is_password = role.to_ascii_lowercase().contains("password");
+        let value = if states.contains(State::Editable) && !is_password {
             match proxies.text().await {
                 Ok(text) => text.get_text(0, -1).await.ok(),
                 Err(_) => None,
@@ -274,54 +343,102 @@ async fn snapshot_impl(
         } else {
             None
         };
-        let idx = nodes.len() as u32;
-        tree.push_str(&format!(
-            "{}[{}] {} {:?} enabled={} focused={} actions={:?}\n",
-            "  ".repeat(depth as usize),
-            idx,
-            role,
-            title,
-            states.contains(State::Enabled),
-            states.contains(State::Focused),
-            actions
-        ));
-        cached.push(CachedNode {
-            scope: scope.clone(),
-            pid,
-            object: object.clone(),
-            role: role.clone(),
-            title: title.clone(),
-        });
-        nodes.push(AxNode {
-            idx,
-            parent_idx: parent,
-            role,
-            title: Some(title),
-            value,
-            description: accessible
-                .description()
-                .await
-                .ok()
-                .filter(|s| !s.is_empty()),
-            identifier: accessible
-                .accessible_id()
-                .await
-                .ok()
-                .filter(|s| !s.is_empty()),
-            enabled: states.contains(State::Enabled),
-            focused: states.contains(State::Focused),
-            selected: Some(states.contains(State::Selected)),
-            frame_global: frame,
-            actions,
-            role_description: None,
-            subrole: None,
-            help: None,
-            url: None,
-            expanded: Some(states.contains(State::Expanded)),
-        });
-        for child in accessible.get_children().await.map_err(error)? {
-            queue.push_back((child, Some(idx), depth + 1));
+        let description = accessible
+            .description()
+            .await
+            .ok()
+            .filter(|s| !s.is_empty());
+        let identifier = accessible
+            .accessible_id()
+            .await
+            .ok()
+            .filter(|s| !s.is_empty());
+        let focused = states.contains(State::Focused);
+
+        let transparent = depth > 1
+            && is_transparent_atspi_wrapper(
+                &role,
+                &title,
+                description.as_deref(),
+                identifier.as_deref(),
+                value.as_deref(),
+                &actions,
+                focused,
+            );
+
+        let (child_parent, child_render_depth) = if transparent {
+            (parent, render_depth)
+        } else {
+            let idx = nodes.len() as u32;
+            let mut extra = String::new();
+            if let Some(val) = value.as_deref() {
+                if !val.is_empty() {
+                    extra.push_str(&format!(" value={val:?}"));
+                }
+            }
+            if options.details {
+                if let Some((fx, fy, fw, fh)) = frame {
+                    extra.push_str(&format!(" @({:.0},{:.0},{:.0}x{:.0})", fx, fy, fw, fh));
+                }
+            }
+            tree.push_str(&format!(
+                "{}[{}] {} {:?}{} enabled={} focused={} actions={:?}\n",
+                "  ".repeat(render_depth as usize),
+                idx,
+                role,
+                title,
+                extra,
+                states.contains(State::Enabled),
+                focused,
+                actions
+            ));
+            cached.push(CachedNode {
+                scope: scope.clone(),
+                pid,
+                object: object.clone(),
+                role: role.clone(),
+                title: title.clone(),
+            });
+            nodes.push(AxNode {
+                idx,
+                parent_idx: parent,
+                role,
+                title: Some(title),
+                value,
+                description,
+                identifier,
+                enabled: states.contains(State::Enabled),
+                focused,
+                selected: Some(states.contains(State::Selected)),
+                frame_global: frame,
+                actions,
+                role_description: None,
+                subrole: None,
+                help: None,
+                url: None,
+                expanded: Some(states.contains(State::Expanded)),
+            });
+            (Some(idx), render_depth + 1)
+        };
+
+        match accessible.get_children().await {
+            Ok(children) => {
+                for child in children {
+                    queue.push_back((child, child_parent, depth + 1, child_render_depth));
+                }
+            }
+            Err(_) => {
+                has_unreadable_elements = true;
+            }
         }
+    }
+    if truncated {
+        tree.push_str(&format!(
+            "\n[note] AT-SPI tree truncated (max_elements={max_elements}, max_depth={max_depth}); narrow focus or pass a higher max_elements/max_depth if needed.\n"
+        ));
+    }
+    if has_unreadable_elements {
+        tree.push_str("\n[note] Some AT-SPI child elements could not be read and were skipped.\n");
     }
     let digest = super::ax_snapshot_digest::compute_digest(&nodes);
     let window_title = nodes
@@ -350,6 +467,11 @@ async fn snapshot_impl(
             .as_millis() as u64,
         screenshot: None,
         loop_warning: None,
+        truncated,
+        has_unreadable_elements,
+        tree_diff_applied: false,
+        previous_observation_id: None,
+        external_activity_notice: None,
     })
 }
 
@@ -498,6 +620,135 @@ pub(super) async fn insert_text(
     super::control_session::input_allowed().map_err(error)?;
     if !readable.set_caret_offset(next_caret).await.map_err(error)? {
         return Err(error("[ACTION_REJECTED] Text was inserted but AT-SPI caret placement was rejected; observe before further input."));
+    }
+    Ok(())
+}
+
+/// Replace an EditableText node's entire text value via AT-SPI `SetTextContents`.
+pub(super) async fn set_value(
+    selector: &AppSelector,
+    index: u32,
+    value: &str,
+) -> OpenBitFunResult<()> {
+    let (connection, target) = cached_target(selector, index).await?;
+    let accessible = connection
+        .object_as_accessible(&target.object)
+        .await
+        .map_err(error)?;
+    let proxies = accessible.proxies().await.map_err(error)?;
+    let editor = proxies.editable_text().await.map_err(|_| {
+        error("[BACKGROUND_TEXT_UNAVAILABLE] Target exposes no EditableText interface.")
+    })?;
+    super::control_session::input_allowed().map_err(error)?;
+    super::control_session::bind_target(format!("atspi:{}", target.pid)).map_err(error)?;
+    if !editor.set_text_contents(value).await.map_err(error)? {
+        return Err(error(
+            "[ACTION_REJECTED] AT-SPI SetTextContents was rejected.",
+        ));
+    }
+    Ok(())
+}
+
+/// Select a literal substring (or position the caret before/after it) on an
+/// AT-SPI Text node without moving focus or the pointer.
+pub(super) async fn select_text(
+    selector: &AppSelector,
+    index: u32,
+    text: &str,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    mode: TextSelectionMode,
+) -> OpenBitFunResult<()> {
+    let (connection, target) = cached_target(selector, index).await?;
+    if target.role.to_ascii_lowercase().contains("password") {
+        return Err(error(
+            "[PASSWORD_REDACTED] Cannot read or select text inside a password field.",
+        ));
+    }
+    let accessible = connection
+        .object_as_accessible(&target.object)
+        .await
+        .map_err(error)?;
+    let proxies = accessible.proxies().await.map_err(error)?;
+    let readable = proxies.text().await.map_err(|_| {
+        error("[BACKGROUND_TEXT_UNAVAILABLE] Target exposes no AT-SPI Text interface.")
+    })?;
+    let full = readable.get_text(0, -1).await.map_err(error)?;
+    let (start_ch, len_ch) = find_char_text_selection(&full, text, prefix, suffix, mode)
+        .map_err(OpenBitFunError::tool)?;
+    let start = i32::try_from(start_ch).map_err(error)?;
+    let end = i32::try_from(start_ch.saturating_add(len_ch)).map_err(error)?;
+
+    super::control_session::input_allowed().map_err(error)?;
+    super::control_session::bind_target(format!("atspi:{}", target.pid)).map_err(error)?;
+    // Clear any prior selections before applying the new range/caret.
+    let existing: i32 = readable
+        .inner()
+        .call("GetNSelections", &())
+        .await
+        .unwrap_or(0);
+    for _ in 0..existing.max(0) {
+        let _ = readable.remove_selection(0).await;
+    }
+    if end > start {
+        if !readable.add_selection(start, end).await.map_err(error)? {
+            return Err(error(
+                "[ACTION_REJECTED] AT-SPI Text::AddSelection was rejected.",
+            ));
+        }
+    } else if !readable.set_caret_offset(start).await.map_err(error)? {
+        return Err(error(
+            "[ACTION_REJECTED] AT-SPI Text::SetCaretOffset was rejected.",
+        ));
+    }
+    Ok(())
+}
+
+/// Perform a named AT-SPI action (e.g. `"click"`, `"press"`, `"toggle"`, `"activate"`).
+pub(super) async fn perform_named_action(
+    selector: &AppSelector,
+    index: u32,
+    ax_action: &str,
+) -> OpenBitFunResult<()> {
+    let (connection, target) = cached_target(selector, index).await?;
+    let accessible = connection
+        .object_as_accessible(&target.object)
+        .await
+        .map_err(error)?;
+    let proxies = accessible.proxies().await.map_err(error)?;
+    let action = proxies.action().await.map_err(|_| {
+        error("[BACKGROUND_ACTION_UNAVAILABLE] Target exposes no AT-SPI Action interface.")
+    })?;
+    let count = action
+        .inner()
+        .get_property::<i32>("NActions")
+        .await
+        .map_err(error)?;
+    let wanted = ax_action.trim().to_ascii_lowercase();
+    let mut matched_idx = None;
+    let mut available = Vec::new();
+    for i in 0..count {
+        if let Ok(name) = action.get_name(i).await {
+            if name.trim().to_ascii_lowercase() == wanted {
+                matched_idx = Some(i);
+                break;
+            }
+            available.push(name);
+        }
+    }
+    let Some(action_idx) = matched_idx else {
+        return Err(error(format!(
+            "[ACTION_UNSUPPORTED] Action {:?} not supported by AT-SPI node (available: {:?})",
+            ax_action, available
+        )));
+    };
+    super::control_session::input_allowed().map_err(error)?;
+    super::control_session::bind_target(format!("atspi:{}", target.pid)).map_err(error)?;
+    if !action.do_action(action_idx).await.map_err(error)? {
+        return Err(error(format!(
+            "[ACTION_REJECTED] AT-SPI action {:?} was rejected.",
+            ax_action
+        )));
     }
     Ok(())
 }

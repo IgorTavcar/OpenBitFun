@@ -213,6 +213,8 @@ impl WgcCaptureSession {
         self.ensure_live()?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
+            crate::computer_use::control_session::capture_allowed()
+                .map_err(OpenBitFunError::service)?;
             self.ensure_live()?;
             if let Some(mut frame) = self.next_frame()? {
                 // A long-lived pool may still contain observations queued
@@ -364,13 +366,18 @@ impl WgcCaptureSession {
     /// One frame of another window of the target process (an open popup),
     /// read with this stream's device. It registers no Closed handler: a
     /// popup closing is not the bound target stopping.
-    fn snapshot_window(&self, hwnd: HWND) -> OpenBitFunResult<(Vec<u8>, u32, u32)> {
+    fn snapshot_window(
+        &self,
+        bound: HWND,
+        popup: PopupSnapshot,
+    ) -> OpenBitFunResult<(Vec<u8>, u32, u32)> {
         self.ensure_live()?;
         let failed = |e: windows::core::Error| {
             OpenBitFunError::service(format!("AUXILIARY_CAPTURE_FAILED: {e}"))
         };
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(failed)?;
+        let hwnd = popup.validate(bound)?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }.map_err(failed)?;
         let size = item.Size().map_err(failed)?;
         if size.Width <= 0 || size.Height <= 0 {
@@ -396,6 +403,8 @@ impl WgcCaptureSession {
         let result = session.StartCapture().map_err(failed).and_then(|()| {
             let deadline = Instant::now() + Duration::from_millis(500);
             loop {
+                crate::computer_use::control_session::capture_allowed()
+                    .map_err(OpenBitFunError::service)?;
                 let mut raw = std::ptr::null_mut();
                 let status = unsafe {
                     (Interface::vtable(&pool).TryGetNextFrame)(Interface::as_raw(&pool), &mut raw)
@@ -417,7 +426,12 @@ impl WgcCaptureSession {
         });
         let _ = session.Close();
         let _ = pool.Close();
-        result
+        let pixels = result?;
+        // The popup can disappear, be reparented, move or become protected
+        // while WGC waits for a frame. Never attach those pixels to an older
+        // location or a window that no longer belongs to the authorized set.
+        popup.validate(bound)?;
+        Ok(pixels)
     }
 
     /// Keep a consumed frame as the stream's latest observation. A resized
@@ -531,6 +545,40 @@ type CaptureResult = OpenBitFunResult<(
     u32,
     openbitfun_agent_tools::computer_use_host::CaptureFrameInfo,
 )>;
+
+struct PopupSnapshot {
+    handle: usize,
+    bounds: [f64; 4],
+    bound_bounds: [f64; 4],
+}
+
+impl PopupSnapshot {
+    fn validate(&self, bound: HWND) -> OpenBitFunResult<HWND> {
+        let pid = super::windows_capture::validate_bound_window(bound)?;
+        let hwnd = HWND(self.handle as *mut _);
+        if super::windows_capture::window_bounds(bound)? != self.bound_bounds
+            || !super::windows_overlay::popup_at_bounds(
+                bound,
+                self.bound_bounds,
+                hwnd,
+                self.bounds,
+                pid,
+            )
+        {
+            return Err(OpenBitFunError::service(
+                "AUXILIARY_CAPTURE_FAILED: Popup identity, stacking or geometry changed",
+            ));
+        }
+        let target = super::windows_window_target::inspect_window(hwnd);
+        if target.pid != pid || target.capture_unavailable_reason().is_some() {
+            return Err(OpenBitFunError::service(
+                "AUXILIARY_CAPTURE_FAILED: Popup is unavailable or restricts capture",
+            ));
+        }
+        Ok(hwnd)
+    }
+}
+
 enum CaptureCommand {
     Ensure(
         usize,
@@ -550,7 +598,7 @@ enum CaptureCommand {
     ),
     Snapshot(
         usize,
-        usize,
+        PopupSnapshot,
         crate::computer_use::control_session::ControlToken,
         std::sync::mpsc::SyncSender<OpenBitFunResult<(Vec<u8>, u32, u32)>>,
     ),
@@ -567,24 +615,9 @@ fn ensure_stream(
     )>,
     handle: usize,
 ) -> OpenBitFunResult<&mut WgcCaptureSession> {
-    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
     crate::computer_use::control_session::capture_allowed().map_err(OpenBitFunError::service)?;
     let hwnd = HWND(handle as *mut _);
-    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-        return Err(OpenBitFunError::tool(format!(
-            "[TARGET_WINDOW_UNAVAILABLE] Window {handle} was closed. No other window or desktop pixels were captured."
-        )));
-    }
-    let target = super::windows_window_target::inspect_window(hwnd);
-    if let Some(error) = target.bound_surface_error() {
-        return Err(OpenBitFunError::tool(error));
-    }
-    let pid = target.pid;
-    crate::computer_use::control_session::target_allowed(&format!(
-        "pid:{pid}/window:{}",
-        handle as isize
-    ))
-    .map_err(OpenBitFunError::service)?;
+    super::windows_capture::validate_bound_window(hwnd)?;
     let scope = crate::computer_use::control_session::observation_scope()
         .map_err(OpenBitFunError::service)?;
     if active.as_ref().map(|(id, owner, _)| (*id, owner)) != Some((handle, &scope)) {
@@ -630,7 +663,9 @@ fn capture_worker() -> &'static std::sync::mpsc::Sender<CaptureCommand> {
                     CaptureCommand::Capture(handle, token, reply) => {
                         let result =
                             crate::computer_use::control_session::with_token(token, || {
-                                ensure_stream(&mut active, handle)?.capture()
+                                let frame = ensure_stream(&mut active, handle)?.capture()?;
+                                super::windows_capture::validate_bound_window(HWND(handle as *mut _))?;
+                                Ok(frame)
                             });
                         if result.is_err() {
                             active = None;
@@ -643,7 +678,7 @@ fn capture_worker() -> &'static std::sync::mpsc::Sender<CaptureCommand> {
                         let result = if bound {
                             crate::computer_use::control_session::with_token(token, || {
                                 ensure_stream(&mut active, handle)?
-                                    .snapshot_window(HWND(popup as *mut _))
+                                    .snapshot_window(HWND(handle as *mut _), popup)
                             })
                         } else {
                             Err(OpenBitFunError::service(
@@ -721,13 +756,22 @@ pub(super) fn capture_window_bgra(hwnd: HWND) -> CaptureResult {
 }
 
 /// One frame of `popup`, an open popup of the bound window `hwnd`.
-pub(super) fn snapshot_popup(hwnd: HWND, popup: HWND) -> OpenBitFunResult<(Vec<u8>, u32, u32)> {
+pub(super) fn snapshot_popup(
+    hwnd: HWND,
+    bound_bounds: [f64; 4],
+    popup: HWND,
+    bounds: [f64; 4],
+) -> OpenBitFunResult<(Vec<u8>, u32, u32)> {
     crate::computer_use::control_session::capture_allowed().map_err(OpenBitFunError::service)?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     capture_worker()
         .send(CaptureCommand::Snapshot(
             hwnd.0 as usize,
-            popup.0 as usize,
+            PopupSnapshot {
+                handle: popup.0 as usize,
+                bounds,
+                bound_bounds,
+            },
             crate::computer_use::control_session::capture_token()
                 .map_err(OpenBitFunError::service)?,
             tx,

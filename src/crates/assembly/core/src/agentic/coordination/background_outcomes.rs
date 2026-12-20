@@ -110,6 +110,20 @@ impl BackgroundSubagentOutcomeStore {
         }
     }
 
+    pub(super) async fn stale_children(
+        &self,
+        parent: &str,
+    ) -> OpenBitFunResult<Vec<BackgroundTaskRecord>> {
+        self.coordination_store.stale_running_tasks(parent).await
+    }
+
+    pub(super) async fn take_stale_child(
+        &self,
+        record: &BackgroundTaskRecord,
+    ) -> OpenBitFunResult<bool> {
+        self.coordination_store.take_stale_task(record).await
+    }
+
     pub(crate) async fn register(
         &self,
         registration: BackgroundTaskRegistration,
@@ -224,8 +238,15 @@ impl BackgroundSubagentOutcomeStore {
         cancellation_token: Option<&CancellationToken>,
         round_injection_preemption_token: Option<&CancellationToken>,
     ) -> OpenBitFunResult<BackgroundSubagentWaitResult> {
-        self.reconcile_stale_running_tasks(parent_session_id)
-            .await?;
+        self.reconcile_stale_running_tasks(
+            parent_session_id,
+            Some((
+                delivered_parent_dialog_turn_id,
+                requested_bg_task_ids,
+                select_all_when_empty,
+            )),
+        )
+        .await?;
         let selection = self
             .coordination_store
             .wait_candidates(
@@ -398,6 +419,19 @@ impl BackgroundSubagentOutcomeStore {
             .iter()
             .map(|outcome| outcome.task_pk)
             .collect::<Vec<_>>();
+        use crate::agentic::tools::pipeline::NATIVE_WAIT_DELIVERY;
+        if !task_pks.is_empty() {
+            if let Ok((call, id, marked)) = NATIVE_WAIT_DELIVERY.try_with(Clone::clone) {
+                marked
+                    .get_or_try_init(|| async {
+                        call.journal
+                            .dispatch(&id)
+                            .await
+                            .map_err(|e| OpenBitFunError::OutcomeUnknown(e.to_string()))
+                    })
+                    .await?;
+            }
+        }
         let claimed = self
             .coordination_store
             .claim_terminal_tasks(
@@ -479,7 +513,11 @@ impl BackgroundSubagentOutcomeStore {
             .map(|item| item.content.clone()))
     }
 
-    async fn reconcile_stale_running_tasks(&self, parent_session_id: &str) -> OpenBitFunResult<()> {
+    async fn reconcile_stale_running_tasks(
+        &self,
+        parent_session_id: &str,
+        wait: Option<(&str, &[String], bool)>,
+    ) -> OpenBitFunResult<()> {
         let stale = self
             .coordination_store
             .stale_running_tasks(parent_session_id)
@@ -493,6 +531,23 @@ impl BackgroundSubagentOutcomeStore {
                     &record.child_dialog_turn_id,
                 )
                 .await?;
+            if turn
+                .as_ref()
+                .is_some_and(super::coordinator::native_subagent_recovery::is_pending_child)
+            {
+                // Listing or waiting for another branch must preserve its checkpoint.
+                let Some((parent_turn, ids, all)) = wait else {
+                    continue;
+                };
+                if !(ids.contains(&record.bg_task_id) || (ids.is_empty() && all))
+                    || (parent_turn == record.parent_dialog_turn_id
+                        && crate::agentic::tools::pipeline::NATIVE_WAIT_DELIVERY
+                            .try_with(|_| ())
+                            .is_ok())
+                {
+                    continue;
+                }
+            }
             let (status, error_code, error_message) = match turn.map(|turn| turn.status) {
                 Some(TurnStatus::Completed) => (BackgroundTaskStatus::Completed, None, None),
                 Some(TurnStatus::Error) => (
@@ -513,7 +568,13 @@ impl BackgroundSubagentOutcomeStore {
             };
             let _ = self
                 .coordination_store
-                .update_task_status(record.task_pk, status, error_code, error_message)
+                .update_task_status_for_owner(
+                    record.task_pk,
+                    status,
+                    error_code,
+                    error_message,
+                    record.execution_owner_token,
+                )
                 .await?;
         }
         if !parent_session_id.is_empty() {
@@ -561,7 +622,7 @@ impl BackgroundSubagentOutcomeStore {
         &self,
         parent_session_id: &str,
     ) -> OpenBitFunResult<Vec<DirectChildAgentRecord>> {
-        self.reconcile_stale_running_tasks(parent_session_id)
+        self.reconcile_stale_running_tasks(parent_session_id, None)
             .await?;
         let mut agents = self
             .coordination_store

@@ -42,40 +42,63 @@ pub fn operation_schema() -> Value {
                     }, "required": ["categories", "values"], "additionalProperties": true
                 }}
             }, "required": ["type", "anchor", "series"], "additionalProperties": true});
-    let slide = json!({"type":"object", "description":"Complete slide {title?, background?, notes?, elements:[...]}. replace_slide requires both index and slide.", "properties":{"elements":{"type":"array", "items":element_schema()}}, "additionalProperties":true});
-    let mut patch = element_schema();
-    patch["required"] = json!(["index"]);
+    let slide = json!({
+        "type": "object",
+        "description": "Complete slide {title?, background?, notes?, elements:[...]}. Call action=\"guide\" (format=\"pptx\") for full element fields.",
+        "additionalProperties": true
+    });
+    let patch = json!({
+        "type": "object",
+        "description": "Element patch {index, ...changed fields}; no nested op. Null clears a font override.",
+        "required": ["index"],
+        "properties": {
+            "index": {"type": "integer", "minimum": 0}
+        },
+        "additionalProperties": true
+    });
     json!({
         "type": "object",
+        "x-property-order": [
+            "op", "index", "count", "to", "slide", "slides", "elements",
+            "update_elements", "remove_elements", "append_elements",
+            "markdown", "blocks", "find", "replace", "include_headers_footers",
+            "sheet", "name", "start", "rows", "row", "column", "range",
+            "style", "widths", "heights", "reset_font", "chart",
+            "font", "east_asia_font", "complex_script_font", "heading_font", "lang"
+        ],
         "properties": {
             "op": {"type": "string", "enum": names},
-            "index": {"type": "integer", "minimum": 0, "description": "Current 0-based block/slide/chart index. Required for replace/update/delete/move operations that use an index. Optional insertion position for insert_blocks, insert_slides, or add_sheet. Earlier operations in this batch shift indexes."},
-            "count": {"type": "integer", "minimum": 1, "description": "Number of items; omit for the operation's default."},
-            "to": {"type": "integer", "minimum": 0, "description": "Move destination after removing the source items; required for move operations."},
+            "index": {"type": "integer", "minimum": 0, "description": "0-based block/slide/chart index (shifts after earlier insert/delete in this batch)."},
+            "count": {"type": "integer", "minimum": 1, "description": "Item count; omit for default."},
+            "to": {"type": "integer", "minimum": 0, "description": "Destination index after removing source items."},
             "slide": slide,
-            "slides": {"type":"array", "minItems":1, "description":"insert_slides: complete slides. Omit index to append.", "items":slide},
-            "elements": {"type":"array", "description":"update_slide: replaces all elements. Do not combine with update/remove/append_elements.", "items":element_schema()},
-            "update_elements": {"type":"array", "description":"update_slide: patches {index, ...changed fields}; no nested op. Null removes a font override; omitted fields keep existing values.", "items":patch},
+            "slides": {"type": "array", "minItems": 1, "description": "insert_slides: complete slides. Omit index to append.", "items": slide},
+            "elements": {"type": "array", "description": "update_slide: replace all elements (do not combine with update/remove/append_elements).", "items": element_schema()},
+            "update_elements": {"type": "array", "description": "update_slide: element patches {index, ...changed fields}; no nested op.", "items": patch},
             "remove_elements": {"type": "array", "items": {"type": "integer", "minimum": 0}},
-            "append_elements": {"type": "array", "items": element_schema()},
-            "markdown": {"type": "string", "description": "Word insert_blocks/replace_blocks content; use this or blocks."},
+            "append_elements": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
+            "markdown": {"type": "string", "description": "DOCX insert_blocks/replace_blocks content (or use blocks)."},
             "blocks": {"type": "array", "items": block_schema()},
-            "sheet": {"description": "Excel sheet name (preferred) or 0-based index; omit only for a one-sheet workbook."},
+            "find": {"type": "string", "description": "DOCX replace_text: text to find."},
+            "replace": {"type": "string", "description": "DOCX replace_text: replacement text."},
+            "sheet": {"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0}], "description": "XLSX sheet name (preferred) or 0-based index."},
             "name": {"type": "string", "description": "add_sheet/rename_sheet: sheet name."},
-            "start": {"type": "string", "description": "Excel starting cell, e.g. A1."},
-            "rows": {"description": "Excel: 2-D array of scalar values or cell objects; for freeze_panes only, a non-negative row count.", "items":{"type":"array", "items":{"properties":{"value":{}, "formula":{"type":"string"}, "style":cell_style_schema()}, "additionalProperties":true}}},
+            "start": {"type": "string", "description": "XLSX starting cell, e.g. A1."},
+            "rows": {"anyOf": [{"type": "array", "items": {"type": "array", "items": {}}}, {"type": "integer", "minimum": 0}], "description": "XLSX: 2-D array of values or {value, formula?, style?} cells; for freeze_panes, row count."},
             "row": {"type": "integer", "minimum": 1},
-            "column": {"type": "string", "description": "Excel column letters, e.g. A."},
-            "range": {"description": "Excel A1 range; set_autofilter also accepts null to clear it."},
+            "column": {"type": "string", "description": "XLSX column letters, e.g. A."},
+            "range": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "XLSX A1 range; set_autofilter also accepts null to clear."},
             "style": cell_style_schema(),
-            "reset_font": {"type":"boolean", "description":"XLSX format_range only: clear the existing font name before applying style. Keeps values, formulas and all other formatting. Use style:{} for default-font recovery."},
+            "widths": {"type": "object", "additionalProperties": {"type": "number"}, "description": "XLSX set_column_widths: map of column letter (e.g. A) to character width."},
+            "heights": {"type": "object", "additionalProperties": {"type": "number"}, "description": "XLSX set_row_heights: map of 1-based row index string to point height."},
+            "reset_font": {"type": "boolean", "description": "XLSX format_range: clear existing font override before applying style."},
             "chart": chart_schema,
             "include_headers_footers": {"type": "boolean", "description": "DOCX replace_text: also replace header/footer text (default false)."},
-            "font": family_schema("DOCX: default Latin/complex-script font. PPTX: default Latin font. Null clears the override."),
-            "east_asia_font": family_schema("DOCX set_styles / PPTX set_theme: default East Asian font. Null restores fallback."),
-            "complex_script_font": family_schema("DOCX set_styles / PPTX set_theme: complex-script override. Null restores inheritance."),
-            "heading_font": family_schema("DOCX: Latin/complex-script heading font. Null restores inheritance."),
-            "lang": {"type": "string", "description": "DOCX set_styles / PPTX set_theme: optional BCP 47 language, e.g. zh-CN or zh-TW. Omit for text-based selection."}
+            "font": family_schema("DOCX/PPTX default Latin font."),
+            "east_asia_font": family_schema("DOCX/PPTX default East Asian font."),
+            "complex_script_font": family_schema("DOCX/PPTX complex-script font."),
+            "heading_font": family_schema("DOCX heading font."),
+            "lang": {"type": "string", "description": "DOCX/PPTX optional BCP 47 language, e.g. zh-CN."}
         },
         "required": ["op"],
         "additionalProperties": true

@@ -21,12 +21,16 @@ use super::ax_snapshot_digest::compute_digest;
 use super::macos_ax_dispatch::{
     copy_action_names as AXUIElementCopyActionNames,
     copy_attribute_value as AXUIElementCopyAttributeValue,
+    copy_attribute_values as AXUIElementCopyAttributeValues,
     copy_element_at_position as AXUIElementCopyElementAtPosition,
+    copy_multiple_attribute_values as AXUIElementCopyMultipleAttributeValues,
+    get_attribute_value_count as AXUIElementGetAttributeValueCount,
     set_attribute_value as AXUIElementSetAttributeValue,
 };
 use core_foundation::array::{CFArray, CFArrayRef};
-use core_foundation::base::{CFGetTypeID, CFTypeRef, TCFType};
+use core_foundation::base::{CFGetTypeID, CFRange, CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::{CFBoolean, CFBooleanGetTypeID, CFBooleanRef};
+use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::geometry::{CGPoint, CGSize};
 use openbitfun_agent_tools::computer_use_host::error::{OpenBitFunError, OpenBitFunResult};
@@ -51,6 +55,7 @@ unsafe extern "C" {
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> i32;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout: f32) -> i32;
     fn AXValueGetType(value: AXValueRef) -> u32;
+    fn AXValueGetTypeID() -> CFTypeID;
     fn AXValueGetValue(value: AXValueRef, the_type: u32, ptr: *mut c_void) -> bool;
     fn AXUIElementGetTypeID() -> CFTypeID;
 }
@@ -68,6 +73,7 @@ unsafe extern "C" {
 
 const K_AX_VALUE_CGPOINT: u32 = 1;
 const K_AX_VALUE_CGSIZE: u32 = 2;
+pub(super) const K_AX_VALUE_CF_RANGE: u32 = 4;
 
 // ── Wrappers around raw pointers so we can stash them in `Send`-able caches ─
 
@@ -173,6 +179,31 @@ impl RetainedCachedTarget {
         (unsafe { read_cf_bool_attr(self.0 .0, "AXFocused") }) == Some(true)
     }
 
+    /// Read the native range in UTF-16 units without retrieving the field value.
+    pub(super) fn text_selection(&self) -> Option<(isize, CFRange)> {
+        unsafe {
+            let count =
+                CFType::wrap_under_create_rule(ax_copy_attr(self.0 .0, "AXNumberOfCharacters")?);
+            let count = isize::try_from(count.downcast::<CFNumber>()?.to_i64()?).ok()?;
+            let value =
+                CFType::wrap_under_create_rule(ax_copy_attr(self.0 .0, "AXSelectedTextRange")?);
+            let raw = value.as_CFTypeRef();
+            let mut range = CFRange::init(0, 0);
+            if count < 0
+                || CFGetTypeID(raw) != AXValueGetTypeID()
+                || AXValueGetType(raw) != K_AX_VALUE_CF_RANGE
+                || !AXValueGetValue(
+                    raw,
+                    K_AX_VALUE_CF_RANGE,
+                    std::ptr::addr_of_mut!(range).cast(),
+                )
+            {
+                return None;
+            }
+            Some((count, range))
+        }
+    }
+
     pub(crate) fn is_text_input(&self) -> bool {
         matches!(
             self.role().as_deref(),
@@ -232,11 +263,7 @@ pub(crate) fn validate_bound_target(pid: i32, target: AxRef) -> OpenBitFunResult
     // An open menu or popup of the bound window is a separate window of the
     // same process; physical input there reaches it, so its elements qualify.
     let allowed = match element_window_id(target) {
-        Some(actual) => {
-            actual == bound
-                || super::macos_capture::overlays(pid, bound)
-                    .is_ok_and(|overlays| overlays.iter().any(|o| o.window_id == actual as u64))
-        }
+        Some(actual) => window_belongs_to_capture(pid, bound, actual),
         None => is_application_menu_item(target),
     };
     if !allowed {
@@ -246,6 +273,148 @@ pub(crate) fn validate_bound_target(pid: i32, target: AxRef) -> OpenBitFunResult
     }
     super::control_session::target_allowed(&format!("pid:{pid}/window:{bound}"))
         .map_err(OpenBitFunError::tool)
+}
+
+/// Live window identity, shared by semantic, pointer-focus and foreground
+/// checks. Same-process sibling windows do not inherit the capture's scope.
+pub(super) fn window_belongs_to_capture(pid: i32, bound: u32, actual: u32) -> bool {
+    actual == bound
+        || super::macos_capture::overlays(pid, bound)
+            .is_ok_and(|overlays| overlays.iter().any(|o| o.window_id == actual as u64))
+}
+
+#[cfg(test)]
+mod file_panel_tests {
+    use super::*;
+
+    fn find_target(
+        roots: &[RetainedCachedTarget],
+        attribute: &str,
+        value: &str,
+    ) -> Option<RetainedCachedTarget> {
+        // Reading each display attribute from the remote panel is slow.
+        // For this fixture, keep its real AX tree and read only the lookup key.
+        let mut queue: VecDeque<_> = roots
+            .iter()
+            .map(|root| RetainedCachedTarget(AxRef(unsafe { CFRetain(root.reference().0) })))
+            .collect();
+        for _ in 0..512 {
+            let target = queue.pop_front()?;
+            let element = target.reference().0;
+            unsafe {
+                if read_cf_string_attr(element, attribute).as_deref() == Some(value) {
+                    return Some(target);
+                }
+                let Some(children) = ax_copy_attr(element, "AXChildren") else {
+                    continue;
+                };
+                if CFGetTypeID(children) != core_foundation::array::CFArrayGetTypeID() {
+                    ax_release(children);
+                    continue;
+                }
+                let children =
+                    CFArray::<AXUIElementRef>::wrap_under_create_rule(children as CFArrayRef);
+                for child in children
+                    .iter()
+                    .map(|child| *child)
+                    .filter(|child| !child.is_null())
+                {
+                    queue.push_back(RetainedCachedTarget(AxRef(CFRetain(child))));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    #[ignore = "requires the disposable native file-panel fixture and Accessibility permission"]
+    fn native_file_panel_target_fixture() {
+        let state: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(std::env::var("OPENBITFUN_FILE_PANEL_STATE").unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let pid = state["pid"].as_i64().unwrap() as i32;
+        let window = state["window_id"].as_u64().unwrap() as u32;
+        let panel = state["panel_window_id"].as_u64().unwrap() as u32;
+        let sibling = state["sibling_window_id"].as_u64().unwrap() as u32;
+        let owner = "native-file-panel-fixture";
+        super::super::control_session::start(
+            owner,
+            openbitfun_agent_tools::computer_use_control::ControlMode::Background,
+        )
+        .unwrap();
+        let lease = super::super::control_session::acquire(owner, "app_click").unwrap();
+        let frame = super::super::macos_capture::capture_frame(pid, Some(window)).unwrap();
+        assert!(frame
+            .auxiliary
+            .iter()
+            .any(|overlay| overlay.window.window_id == panel as u64));
+        let app = RetainedCachedTarget(AxRef(unsafe { AXUIElementCreateApplication(pid) }));
+        let bound_root = unsafe {
+            super::super::macos_ax_ui::try_window_element_by_id(app.reference().0, window)
+        }
+        .expect("bound window must have an AX root");
+        let roots: Vec<_> = std::iter::once(bound_root)
+            .chain(unsafe { popup_ax_roots(app.reference().0, pid, window) })
+            .map(|root| RetainedCachedTarget(AxRef(root)))
+            .collect();
+        // Search is present in each file-list layout and served by the same proxy.
+        let search = find_target(&roots, "AXIdentifier", "Search")
+            .expect("fixture search field must be in the observed panel");
+        let proxy = unsafe { super::super::macos_ax_ui::ax_window_id(search.reference().0) };
+        assert_ne!(
+            proxy,
+            Some(panel),
+            "exercise a real file-panel proxy identity"
+        );
+        assert_eq!(element_window_id(search.reference()), Some(panel));
+        validate_bound_target(pid, search.reference()).unwrap();
+        assert!(window_belongs_to_capture(pid, window, panel));
+        assert!(!window_belongs_to_capture(pid, window, sibling));
+
+        let cancel = find_target(&roots, "AXIdentifier", "CancelButton")
+            .expect("native file panel cancel button");
+        let sibling_root = unsafe {
+            super::super::macos_ax_ui::try_window_element_by_id(app.reference().0, sibling)
+        }
+        .map(|root| RetainedCachedTarget(AxRef(root)))
+        .expect("unbound sibling window");
+        let foreign = find_target(&[sibling_root], "AXTitle", "Unbound semantic action")
+            .expect("unbound sibling button");
+        assert!(validate_bound_target(pid, foreign.reference()).is_err());
+        assert!(matches!(
+            super::super::macos_ax_write::try_ax_press(foreign.reference()),
+            super::super::macos_ax_write::AxWriteOutcome::Unavailable(_)
+        ));
+        assert!(
+            matches!(
+                super::super::macos_ax_write::try_ax_press(cancel.reference()),
+                super::super::macos_ax_write::AxWriteOutcome::Ok
+            ),
+            "semantic input must accept the same panel as observation"
+        );
+        for _ in 0..20 {
+            if !window_belongs_to_capture(pid, window, panel) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !window_belongs_to_capture(pid, window, panel),
+            "closed panel loses input scope"
+        );
+        assert!(validate_bound_target(pid, search.reference()).is_err());
+        let bound_target = roots[0].reference();
+        validate_bound_target(pid, bound_target)
+            .expect("closing the panel leaves the bound window active");
+        drop(lease);
+        super::super::control_session::stop(Some(owner), "fixture_done").unwrap();
+        assert!(
+            validate_bound_target(pid, bound_target).is_err(),
+            "Stop must still revoke retained targets"
+        );
+    }
 }
 
 const WEB_AREA_ANCESTOR_LIMIT: usize = 64;
@@ -276,7 +445,45 @@ unsafe fn has_web_area_ancestor(element: AXUIElementRef) -> bool {
 }
 
 pub(crate) fn element_window_id(target: AxRef) -> Option<u32> {
+    if target.0.is_null() {
+        return None;
+    }
     unsafe {
+        // Remote AppKit file-panel descendants report an off-screen proxy's
+        // window ID. Resolve their enclosing AXSheet/AXWindow first: its ID is
+        // the visible WindowServer surface. Never infer ownership from bounds
+        // or walk past the first native surface into another window.
+        let mut current = CFRetain(target.0) as AXUIElementRef;
+        for depth in 0..64 {
+            let role = read_cf_string_attr(current, "AXRole");
+            if matches!(role.as_deref(), Some("AXWindow" | "AXSheet" | "AXDrawer")) {
+                let id = super::macos_ax_ui::ax_window_id(current).filter(|id| *id != 0);
+                ax_release(current);
+                return id;
+            }
+            if role.as_deref() == Some("AXApplication") {
+                ax_release(current);
+                break;
+            }
+            if depth == 63 {
+                ax_release(current);
+                return None;
+            }
+            let parent = ax_copy_attr(current, "AXParent");
+            let same = parent.is_some_and(|p| CFEqual(p, current) != 0);
+            ax_release(current);
+            match parent {
+                Some(parent) if !same && CFGetTypeID(parent) == AXUIElementGetTypeID() => {
+                    current = parent as AXUIElementRef;
+                }
+                Some(parent) => {
+                    ax_release(parent);
+                    break;
+                }
+                None => break,
+            }
+        }
+        // Providers without a parent hierarchy retain the exact-ID path.
         super::macos_ax_ui::ax_window_id(target.0)
             .filter(|id| *id != 0)
             .or_else(|| {
@@ -359,7 +566,7 @@ pub(crate) fn retained_target_at_point(
             return Ok(None);
         }
         let owning_window = element_window_id(target.reference());
-        if owning_window != Some(window_id) {
+        if !owning_window.is_some_and(|actual| window_belongs_to_capture(pid, window_id, actual)) {
             return Ok(None);
         }
         let Some((left, top, width, height)) = target.frame_global() else {
@@ -378,15 +585,13 @@ pub(crate) fn retained_target_at_point(
     }
 }
 
-/// Evidence check after a visual focus attempt. `false` means no proven
-/// mismatch, not verified delivery: custom canvases may expose no AX focus.
-pub(crate) fn focused_text_target_mismatch(pid: i32, x: f64, y: f64) -> OpenBitFunResult<bool> {
+/// Caller must check window ownership before using this destination.
+pub(super) fn focused_text_target(pid: i32) -> OpenBitFunResult<Option<RetainedCachedTarget>> {
     super::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
-    let bound = super::macos_capture::bound_window_id(pid).map_err(OpenBitFunError::tool)?;
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
-            return Ok(false);
+            return Ok(None);
         }
         let attr = CFString::new("AXFocusedUIElement");
         let mut value: CFTypeRef = std::ptr::null();
@@ -395,28 +600,38 @@ pub(crate) fn focused_text_target_mismatch(pid: i32, x: f64, y: f64) -> OpenBitF
         if status != 0 {
             ax_release(value);
             return if matches!(status, -25205 | -25208 | -25212) {
-                Ok(false)
+                Ok(None)
             } else {
                 Err(OpenBitFunError::tool(format!("AX_FOCUS_CHECK_FAILED: Cannot inspect the current text destination (status={status})")))
             };
         }
-        if value.is_null() {
-            return Ok(false);
+        if value.is_null() || CFGetTypeID(value) != AXUIElementGetTypeID() {
+            ax_release(value);
+            return Ok(None);
         }
         let target = RetainedCachedTarget(AxRef(value as AXUIElementRef));
-        if !target.is_text_input() {
-            return Ok(false);
-        }
-        if element_window_id(target.reference()).is_some_and(|window| window != bound) {
-            return Ok(true);
-        }
-        if let Some((left, top, width, height)) = target.frame_global() {
-            if width > 0.0 && height > 0.0 {
-                return Ok(x < left || y < top || x >= left + width || y >= top + height);
-            }
-        }
-        Ok(false)
+        Ok(target.is_text_input().then_some(target))
     }
+}
+
+/// Evidence check after a visual focus attempt. `false` means no proven
+/// mismatch, not verified delivery: custom canvases may expose no AX focus.
+pub(crate) fn focused_text_target_mismatch(pid: i32, x: f64, y: f64) -> OpenBitFunResult<bool> {
+    let bound = super::macos_capture::bound_window_id(pid).map_err(OpenBitFunError::tool)?;
+    let Some(target) = focused_text_target(pid)? else {
+        return Ok(false);
+    };
+    if element_window_id(target.reference())
+        .is_some_and(|window| !window_belongs_to_capture(pid, bound, window))
+    {
+        return Ok(true);
+    }
+    if let Some((left, top, width, height)) = target.frame_global() {
+        if width > 0.0 && height > 0.0 {
+            return Ok(x < left || y < top || x >= left + width || y >= top + height);
+        }
+    }
+    Ok(false)
 }
 
 // ── Low-level CF / AX helpers (intentionally separate from macos_ax_ui.rs
@@ -552,14 +767,294 @@ unsafe fn read_cf_value_attr(elem: AXUIElementRef, key: &str) -> Option<String> 
     }
 }
 
+unsafe fn cf_to_bool(v: CFTypeRef) -> Option<bool> {
+    unsafe {
+        if v.is_null() {
+            return None;
+        }
+        let tid = CFGetTypeID(v);
+        if tid == CFBooleanGetTypeID() {
+            return Some(CFBooleanGetValue(v as CFBooleanRef) != 0);
+        }
+        // Apple Maps and some AppKit/WebKit controls encode boolean AX
+        // attributes as CFNumber(0/1) rather than CFBoolean.
+        if tid == CFNumberGetTypeID() {
+            let mut i: i64 = 0;
+            if CFNumberGetValue(
+                v as CFNumberRef,
+                K_CF_NUMBER_LONG_LONG_TYPE,
+                &mut i as *mut _ as *mut c_void,
+            ) != 0
+            {
+                return Some(i != 0);
+            }
+        }
+        None
+    }
+}
+
 unsafe fn read_cf_bool_attr(elem: AXUIElementRef, key: &str) -> Option<bool> {
     unsafe {
         let v = ax_copy_attr(elem, key)?;
-        let mut out = None;
-        if CFGetTypeID(v) == CFBooleanGetTypeID() {
-            out = Some(CFBooleanGetValue(v as CFBooleanRef) != 0);
-        }
+        let out = cf_to_bool(v);
         ax_release(v);
+        out
+    }
+}
+
+/// Bulk-fetched per-node AX attributes (16 attributes in 1 Mach IPC call via
+/// `AXUIElementCopyMultipleAttributeValues`, with transparent per-attribute
+/// fallback on `-25205` / `-25212` or legacy providers).
+struct BulkNodeAttrs {
+    role: Option<String>,
+    role_description: Option<String>,
+    subrole: Option<String>,
+    title: Option<String>,
+    value: Option<String>,
+    description: Option<String>,
+    help: Option<String>,
+    identifier: Option<String>,
+    url: Option<String>,
+    enabled: Option<bool>,
+    focused: Option<bool>,
+    selected: Option<bool>,
+    expanded: Option<bool>,
+    frame: Option<(f64, f64, f64, f64)>,
+}
+
+/// True when a slot returned by `AXUIElementCopyMultipleAttributeValues` is an
+/// `AXValue` sentinel carrying an `AXError` (`kAXValueAXErrorType == 5`).
+unsafe fn is_ax_error_sentinel(v: CFTypeRef) -> bool {
+    unsafe {
+        !v.is_null() && CFGetTypeID(v) == AXValueGetTypeID() && AXValueGetType(v as AXValueRef) == 5
+    }
+}
+
+unsafe fn read_node_attrs_bulk(elem: AXUIElementRef) -> BulkNodeAttrs {
+    const ATTR_NAMES: [&str; 16] = [
+        "AXRole",
+        "AXRoleDescription",
+        "AXSubrole",
+        "AXTitle",
+        "AXValue",
+        "AXPlaceholderValue",
+        "AXDescription",
+        "AXHelp",
+        "AXIdentifier",
+        "AXURL",
+        "AXEnabled",
+        "AXFocused",
+        "AXSelected",
+        "AXExpanded",
+        "AXPosition",
+        "AXSize",
+    ];
+    unsafe {
+        let keys: Vec<CFString> = ATTR_NAMES.iter().map(|s| CFString::new(s)).collect();
+        let arr = CFArray::from_CFTypes(&keys);
+        let mut out_arr: CFArrayRef = std::ptr::null();
+        let st = AXUIElementCopyMultipleAttributeValues(
+            elem,
+            arr.as_concrete_TypeRef(),
+            0, // do not stop on error: missing attributes come back as AXError sentinels
+            &mut out_arr,
+        );
+        if st == 0 && !out_arr.is_null() {
+            let vals = CFArray::<*const c_void>::wrap_under_create_rule(out_arr);
+            if vals.len() as usize == ATTR_NAMES.len() {
+                let slot = |idx: isize| -> Option<CFTypeRef> {
+                    let raw = *vals.get(idx)?;
+                    if raw.is_null() || is_ax_error_sentinel(raw) {
+                        None
+                    } else {
+                        Some(raw)
+                    }
+                };
+                let role = slot(0).and_then(|v| cfstring_to_string(v));
+                let role_description = slot(1).and_then(|v| cfstring_to_string(v));
+                let subrole = slot(2).and_then(|v| cfstring_to_string(v));
+                let title = slot(3).and_then(|v| cfstring_to_string(v));
+                // Never read/expose password field values.
+                let is_password = subrole.as_deref() == Some("AXSecureTextField");
+                let value = if is_password {
+                    None
+                } else {
+                    slot(4)
+                        .and_then(|v| cf_to_display_string(v))
+                        .or_else(|| slot(5).and_then(|v| cfstring_to_string(v)))
+                };
+                let description = slot(6).and_then(|v| cfstring_to_string(v));
+                let help = slot(7).and_then(|v| cfstring_to_string(v));
+                let identifier = slot(8).and_then(|v| cfstring_to_string(v));
+                let url = slot(9).and_then(|v| cfstring_to_string(v));
+                let enabled = slot(10).and_then(|v| cf_to_bool(v));
+                let focused = slot(11).and_then(|v| cf_to_bool(v));
+                let selected = slot(12).and_then(|v| cf_to_bool(v));
+                let expanded = slot(13).and_then(|v| cf_to_bool(v));
+                let pos = slot(14).and_then(|v| ax_value_to_point(v));
+                let size = slot(15).and_then(|v| ax_value_to_size(v));
+                let frame = match (pos, size) {
+                    (Some(p), Some(s)) if s.width >= 0.0 && s.height >= 0.0 => {
+                        Some((p.x, p.y, s.width, s.height))
+                    }
+                    _ => None,
+                };
+                return BulkNodeAttrs {
+                    role,
+                    role_description,
+                    subrole,
+                    title,
+                    value,
+                    description,
+                    help,
+                    identifier,
+                    url,
+                    enabled,
+                    focused,
+                    selected,
+                    expanded,
+                    frame,
+                };
+            }
+        } else if !out_arr.is_null() {
+            ax_release(out_arr as CFTypeRef);
+        }
+
+        // Fallback to single-attribute reads for providers that reject bulk queries.
+        let role = read_cf_string_attr(elem, "AXRole");
+        let role_description = read_cf_string_attr(elem, "AXRoleDescription");
+        let subrole = read_cf_string_attr(elem, "AXSubrole");
+        let title = read_cf_string_attr(elem, "AXTitle");
+        let is_password = subrole.as_deref() == Some("AXSecureTextField");
+        let value = if is_password {
+            None
+        } else {
+            read_cf_value_attr(elem, "AXValue")
+                .or_else(|| read_cf_string_attr(elem, "AXPlaceholderValue"))
+        };
+        let description = read_cf_string_attr(elem, "AXDescription");
+        let help = read_cf_string_attr(elem, "AXHelp");
+        let identifier = read_cf_string_attr(elem, "AXIdentifier");
+        let url = read_cf_string_attr(elem, "AXURL");
+        let enabled = read_cf_bool_attr(elem, "AXEnabled");
+        let focused = read_cf_bool_attr(elem, "AXFocused");
+        let selected = read_cf_bool_attr(elem, "AXSelected");
+        let expanded = read_cf_bool_attr(elem, "AXExpanded");
+        let frame = read_global_frame(elem);
+        BulkNodeAttrs {
+            role,
+            role_description,
+            subrole,
+            title,
+            value,
+            description,
+            help,
+            identifier,
+            url,
+            enabled,
+            focused,
+            selected,
+            expanded,
+            frame,
+        }
+    }
+}
+
+/// Read `AXChildren` (or `AXWindows`) with `-25200` (`kAXErrorFailure`)
+/// binary-split range recovery (ported from `dsh-cua-macos`): when one broken
+/// child invalidates the whole `AXChildren` array call, bisect ranges via
+/// `AXUIElementCopyAttributeValues` (splitting ranges `<= 5` to singletons)
+/// under a bounded probe budget so the remaining healthy subtree still loads.
+unsafe fn read_children_attr_with_recovery(
+    elem: AXUIElementRef,
+    attr_name: &str,
+    has_unreadable_elements: &mut bool,
+) -> Vec<AXUIElementRef> {
+    unsafe {
+        let mut out = Vec::new();
+        let k = CFString::new(attr_name);
+        let mut val: CFTypeRef = std::ptr::null();
+        let st = AXUIElementCopyAttributeValue(elem, k.as_concrete_TypeRef(), &mut val);
+        if st == 0 && !val.is_null() {
+            if CFGetTypeID(val) == core_foundation::array::CFArrayGetTypeID() {
+                let arr = CFArray::<*const c_void>::wrap_under_create_rule(val as CFArrayRef);
+                for i in 0..arr.len() {
+                    if let Some(slot) = arr.get(i) {
+                        let child = *slot;
+                        if !child.is_null() {
+                            let retained = CFRetain(child as CFTypeRef) as AXUIElementRef;
+                            if !retained.is_null() {
+                                out.push(retained);
+                            }
+                        }
+                    }
+                }
+            } else {
+                ax_release(val);
+            }
+            return out;
+        }
+        if !val.is_null() {
+            ax_release(val);
+        }
+        // Only perform binary-split range recovery on kAXErrorFailure (-25200) for AXChildren.
+        if st != -25200 || attr_name != "AXChildren" {
+            return out;
+        }
+        *has_unreadable_elements = true;
+        let mut count: isize = 0;
+        if AXUIElementGetAttributeValueCount(elem, k.as_concrete_TypeRef(), &mut count) != 0
+            || count <= 0
+        {
+            return out;
+        }
+        let mut stack: Vec<(isize, isize)> = vec![(0, count.min(4_096))];
+        let mut probes: usize = 0;
+        const MAX_RECOVERY_PROBES: usize = 64;
+        while let Some((start, len)) = stack.pop() {
+            if len <= 0 || probes >= MAX_RECOVERY_PROBES {
+                continue;
+            }
+            probes += 1;
+            let mut slice_ref: CFArrayRef = std::ptr::null();
+            let rst = AXUIElementCopyAttributeValues(
+                elem,
+                k.as_concrete_TypeRef(),
+                start,
+                len,
+                &mut slice_ref,
+            );
+            if rst == 0 && !slice_ref.is_null() {
+                let arr = CFArray::<*const c_void>::wrap_under_create_rule(slice_ref);
+                for i in 0..arr.len() {
+                    if let Some(slot) = arr.get(i) {
+                        let child = *slot;
+                        if !child.is_null() {
+                            let retained = CFRetain(child as CFTypeRef) as AXUIElementRef;
+                            if !retained.is_null() {
+                                out.push(retained);
+                            }
+                        }
+                    }
+                }
+            } else {
+                if !slice_ref.is_null() {
+                    ax_release(slice_ref as CFTypeRef);
+                }
+                if len == 1 {
+                    continue;
+                }
+                if len <= 5 {
+                    for offset in (0..len).rev() {
+                        stack.push((start + offset, 1));
+                    }
+                } else {
+                    let mid = len / 2;
+                    stack.push((start + mid, len - mid));
+                    stack.push((start, mid));
+                }
+            }
+        }
         out
     }
 }
@@ -710,7 +1205,7 @@ struct Queued {
 }
 
 /// Configurable knobs for the dump. Defaults mirror what the dispatch layer
-/// will call with: depth 32, focus_window_only false, capped at 4000 nodes.
+/// will call with: depth 32, focus_window_only false, capped at 5000 nodes.
 pub(super) struct DumpOpts {
     pub max_depth: u32,
     pub max_nodes: usize,
@@ -724,15 +1219,18 @@ pub(super) struct DumpOpts {
     /// closed menu items. `get_app_shortcuts` is the supported way to read menu
     /// structure (and walks menus itself), so `get_app_state` stops at the menu.
     pub include_closed_menus: bool,
+    /// Include extra per-node geometry details when rendering `tree_text`.
+    pub details: bool,
 }
 
 impl Default for DumpOpts {
     fn default() -> Self {
         Self {
             max_depth: 32,
-            max_nodes: 4_000,
+            max_nodes: 5_000,
             focus_window_only: false,
             include_closed_menus: false,
+            details: false,
         }
     }
 }
@@ -847,56 +1345,44 @@ pub(super) fn dump_app_ax(pid: i32, opts: DumpOpts) -> OpenBitFunResult<AppState
     }
     let mut visited: usize = 0;
     let mut pruned_menu_subtrees: usize = 0;
+    let mut truncated = false;
+    let mut has_unreadable_elements = false;
+    let max_depth = opts.max_depth.clamp(1, 512);
+    let max_nodes = opts.max_nodes.clamp(50, 100_000);
 
     while let Some(cur) = queue.pop_front() {
-        if cur.depth > opts.max_depth || visited >= opts.max_nodes {
+        if cur.depth > max_depth || visited >= max_nodes {
+            truncated = true;
             unsafe { ax_release(cur.elem as CFTypeRef) };
             continue;
         }
         visited += 1;
 
         let idx = nodes.len() as u32;
-        let role = unsafe { read_cf_string_attr(cur.elem, "AXRole") };
-        let role_description = unsafe { read_cf_string_attr(cur.elem, "AXRoleDescription") };
-        let subrole = unsafe { read_cf_string_attr(cur.elem, "AXSubrole") };
-        let title = unsafe { read_cf_string_attr(cur.elem, "AXTitle") };
-        // AXValue is the canonical foot-gun: on a slider it's a CFNumber, on
-        // a toggle it's a CFBoolean, on a tab group it's an AXUIElementRef
-        // pointing at the selected child. Use the type-tolerant reader.
-        let value = unsafe { read_cf_value_attr(cur.elem, "AXValue") }
-            .or_else(|| unsafe { read_cf_string_attr(cur.elem, "AXPlaceholderValue") });
-        let description = unsafe { read_cf_string_attr(cur.elem, "AXDescription") };
-        let help = unsafe { read_cf_string_attr(cur.elem, "AXHelp") };
-        let identifier = unsafe { read_cf_string_attr(cur.elem, "AXIdentifier") };
-        let url = unsafe { read_cf_string_attr(cur.elem, "AXURL") };
-        let enabled = unsafe { read_cf_bool_attr(cur.elem, "AXEnabled") };
-        let focused = unsafe { read_cf_bool_attr(cur.elem, "AXFocused") };
-        let selected = unsafe { read_cf_bool_attr(cur.elem, "AXSelected") };
-        let expanded = unsafe { read_cf_bool_attr(cur.elem, "AXExpanded") };
-        let frame = unsafe { read_global_frame(cur.elem) };
+        let attrs = unsafe { read_node_attrs_bulk(cur.elem) };
         let actions = unsafe { read_action_names(cur.elem) };
 
-        let role = role.unwrap_or_default();
-        let is_closed_menu = is_closed_menu_container(&role, frame);
+        let role = attrs.role.unwrap_or_default();
+        let is_closed_menu = is_closed_menu_container(&role, attrs.frame);
 
         nodes.push(AxNode {
             idx,
             parent_idx: cur.parent_idx,
             role,
-            title,
-            value,
-            description,
-            identifier,
-            enabled: enabled.unwrap_or(true),
-            focused: focused.unwrap_or(false),
-            selected,
-            frame_global: frame,
+            title: attrs.title,
+            value: attrs.value,
+            description: attrs.description,
+            identifier: attrs.identifier,
+            enabled: attrs.enabled.unwrap_or(true),
+            focused: attrs.focused.unwrap_or(false),
+            selected: attrs.selected,
+            frame_global: attrs.frame,
             actions,
-            role_description,
-            subrole,
-            help,
-            url,
-            expanded,
+            role_description: attrs.role_description,
+            subrole: attrs.subrole,
+            help: attrs.help,
+            url: attrs.url,
+            expanded: attrs.expanded,
         });
         // Cache the retained ref so future actions can look it up.
         refs.push(AxRef(cur.elem));
@@ -916,51 +1402,52 @@ pub(super) fn dump_app_ax(pid: i32, opts: DumpOpts) -> OpenBitFunResult<AppState
         // focus state. Without this union, backgrounded apps return an empty
         // tree. (Ported from cua-driver-rs `ax/tree.rs:156-171`.)
         let next_depth = cur.depth + 1;
-        let attrs: &[&str] = if cur.parent_idx.is_none() {
+        let child_attrs: &[&str] = if cur.parent_idx.is_none() {
             &["AXChildren", "AXWindows"]
         } else {
             &["AXChildren"]
         };
         let mut seen_refs: Vec<AXUIElementRef> = Vec::new();
-        for attr_name in attrs {
-            let children_ref = unsafe { ax_copy_attr(cur.elem, attr_name) };
-            let Some(ch) = children_ref else { continue };
-            unsafe {
-                if CFGetTypeID(ch) != core_foundation::array::CFArrayGetTypeID() {
-                    ax_release(ch);
+        for attr_name in child_attrs {
+            let children = unsafe {
+                read_children_attr_with_recovery(cur.elem, attr_name, &mut has_unreadable_elements)
+            };
+            for child in children {
+                let duplicate = unsafe {
+                    seen_refs
+                        .iter()
+                        .any(|known| CFEqual(*known as CFTypeRef, child as CFTypeRef) != 0)
+                };
+                if duplicate {
+                    unsafe { ax_release(child as CFTypeRef) };
                     continue;
                 }
-                let arr = CFArray::<*const c_void>::wrap_under_create_rule(ch as CFArrayRef);
-                for i in 0..arr.len() {
-                    let Some(slot) = arr.get(i) else { continue };
-                    let child = *slot;
-                    if child.is_null() {
-                        continue;
-                    }
-                    // AXChildren and AXWindows return distinct proxy pointers for
-                    // the same remote element. CFEqual compares AX identity.
-                    if seen_refs.iter().any(|known| CFEqual(*known, child) != 0) {
-                        continue;
-                    }
-                    seen_refs.push(child);
-                    let retained = CFRetain(child as CFTypeRef) as AXUIElementRef;
-                    if !retained.is_null() {
-                        queue.push_back(Queued {
-                            elem: retained,
-                            parent_idx: Some(idx),
-                            depth: next_depth,
-                        });
-                    }
-                }
+                seen_refs.push(child);
+                queue.push_back(Queued {
+                    elem: child,
+                    parent_idx: Some(idx),
+                    depth: next_depth,
+                });
             }
         }
     }
     // Drain anything we didn't walk (depth-cap or node-cap overflow).
     while let Some(q) = queue.pop_front() {
+        truncated = true;
         unsafe { ax_release(q.elem as CFTypeRef) };
     }
 
     let mut tree_text = render_tree_text(&nodes);
+    if truncated {
+        tree_text.push_str(&format!(
+            "\n[note] AX tree truncated (max_elements={max_nodes}, max_depth={max_depth}); narrow scope or increase max_elements/max_depth if needed.\n"
+        ));
+    }
+    if has_unreadable_elements {
+        tree_text.push_str(
+            "\n[note] Some child AX elements could not be read (-25200) and were recovered via range bisection; unreadable entries were skipped.\n",
+        );
+    }
     if window_tree_has_only_chrome(&nodes) {
         tree_text.push_str("\n[note] AX_WINDOW_CONTENT_UNAVAILABLE: The application exposes window chrome but no accessible content controls. This tree cannot identify content or prove its absence. Use the same target window screenshot/OCR; repeated AX searches cannot reveal controls the app does not expose.\n");
     }
@@ -1021,6 +1508,11 @@ equivalents, or AXPress the menu first.\n",
         captured_at_ms,
         screenshot: None,
         loop_warning: None,
+        truncated,
+        has_unreadable_elements,
+        tree_diff_applied: false,
+        previous_observation_id: None,
+        external_activity_notice: None,
     })
 }
 
@@ -1189,12 +1681,15 @@ fn render_tree_text(nodes: &[AxNode]) -> String {
             }
         }
         if let Some(d) = &n.description {
-            if !d.is_empty() {
+            if !d.is_empty() && n.title.as_deref() != Some(d.as_str()) {
                 out.push_str(&format!(" desc={}", quote_clip(d, 120)));
             }
         }
         if let Some(h) = &n.help {
-            if !h.is_empty() {
+            if !h.is_empty()
+                && n.title.as_deref() != Some(h.as_str())
+                && n.description.as_deref() != Some(h.as_str())
+            {
                 out.push_str(&format!(" help={}", quote_clip(h, 120)));
             }
         }

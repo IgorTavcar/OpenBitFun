@@ -42,6 +42,6 @@ RESPOND WITH ONLY A VALID JSON OBJECT matching this schema:
   "friction_detail": "One sentence describing friction or empty",
   "primary_success": "fast_accurate_search|correct_code_edits|good_explanations|proactive_help|multi_file_changes|good_debugging",
   "brief_summary": "One sentence: what user wanted and whether they got it",
-  "languages_used": ["programing_language1", "programing_language2"],
+  "languages_used": ["programming_language1", "programming_language2"],
   "user_instructions": ["Any explicit instructions user gave to AI about how to behave"]
 }

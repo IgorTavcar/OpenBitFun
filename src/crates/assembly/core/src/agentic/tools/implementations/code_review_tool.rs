@@ -48,35 +48,35 @@ impl CodeReviewTool {
         require_deep_fields: bool,
     ) -> Value {
         let copy = code_review_copy_for_language(lang_code);
-        let (
-            scope_desc,
-            reviewer_summary_desc,
-            source_reviewer_desc,
-            validation_note_desc,
-            plan_desc,
-        ) = match lang_code {
-            "en-US" => (
-                "Human-readable review scope (optional, in English)",
-                "Reviewer summary (in English)",
-                "Reviewer source / role (optional, in English)",
-                "Validation or triage note (optional, in English)",
-                "Concrete remediation / follow-up plan items (in English)",
-            ),
-            "zh-TW" => (
-                "Human-readable review scope (optional, in Traditional Chinese)",
-                "Reviewer summary (in Traditional Chinese)",
-                "Reviewer source / role (optional, in Traditional Chinese)",
-                "Validation or triage note (optional, in Traditional Chinese)",
-                "Concrete remediation / follow-up plan items (in Traditional Chinese)",
-            ),
-            _ => (
-                "Human-readable review scope (optional, in Simplified Chinese)",
-                "Reviewer summary (in Simplified Chinese)",
-                "Reviewer source / role (optional, in Simplified Chinese)",
-                "Validation or triage note (optional, in Simplified Chinese)",
-                "Concrete remediation / follow-up plan items (in Simplified Chinese)",
-            ),
+        let scope_desc = match (lang_code, require_deep_fields) {
+            ("en-US", true) => "Human-readable review scope (in English)",
+            ("en-US", false) => "Human-readable review scope (optional, in English)",
+            ("zh-TW", true) => "Human-readable review scope (in Traditional Chinese)",
+            ("zh-TW", false) => "Human-readable review scope (optional, in Traditional Chinese)",
+            (_, true) => "Human-readable review scope (in Simplified Chinese)",
+            (_, false) => "Human-readable review scope (optional, in Simplified Chinese)",
         };
+        let (reviewer_summary_desc, source_reviewer_desc, validation_note_desc, plan_desc) =
+            match lang_code {
+                "en-US" => (
+                    "Reviewer summary (in English)",
+                    "Reviewer source / role (optional, in English)",
+                    "Validation or triage note (optional, in English)",
+                    "Concrete remediation / follow-up plan items (in English)",
+                ),
+                "zh-TW" => (
+                    "Reviewer summary (in Traditional Chinese)",
+                    "Reviewer source / role (optional, in Traditional Chinese)",
+                    "Validation or triage note (optional, in Traditional Chinese)",
+                    "Concrete remediation / follow-up plan items (in Traditional Chinese)",
+                ),
+                _ => (
+                    "Reviewer summary (in Simplified Chinese)",
+                    "Reviewer source / role (optional, in Simplified Chinese)",
+                    "Validation or triage note (optional, in Simplified Chinese)",
+                    "Concrete remediation / follow-up plan items (in Simplified Chinese)",
+                ),
+            };
         let mut required = vec!["summary", "issues", "positive_points"];
         if require_deep_fields {
             required.extend([
@@ -89,14 +89,21 @@ impl CodeReviewTool {
 
         json!({
             "type": "object",
+            "x-property-order": [
+                "summary",
+                "issues",
+                "positive_points",
+                "review_mode",
+                "review_scope",
+                "reviewers",
+                "remediation_plan",
+                "report_sections",
+                "reliability_signals"
+            ],
             "properties": {
-                "schema_version": {
-                    "type": "integer",
-                    "description": "Schema version for forward compatibility",
-                    "default": 1
-                },
                 "summary": {
                     "type": "object",
+                    "x-property-order": ["overall_assessment", "risk_level", "recommended_action", "confidence_note"],
                     "description": "Review summary",
                     "properties": {
                         "overall_assessment": {
@@ -125,6 +132,18 @@ impl CodeReviewTool {
                     "description": "List of issues found",
                     "items": {
                         "type": "object",
+                        "x-property-order": [
+                            "severity",
+                            "certainty",
+                            "category",
+                            "file",
+                            "line",
+                            "title",
+                            "description",
+                            "suggestion",
+                            "source_reviewer",
+                            "validation_note"
+                        ],
                         "properties": {
                             "severity": {
                                 "type": "string",
@@ -223,6 +242,20 @@ impl CodeReviewTool {
                                 "enum": ["reported", "inferred", "missing"],
                                 "description": "Whether packet_id/status was reported by the reviewer, inferred from scheduling metadata, or missing"
                             },
+                            "covered_files": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Exact packet paths the worker reported as covered. Omit when coverage is unknown."
+                            },
+                            "retry_scope_files": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Exact unresolved paths reported within this packet, when available."
+                            },
+                            "capacity_reason": {
+                                "type": "string",
+                                "description": "Runtime capacity reason for a capacity_skipped packet, when supplied."
+                            },
                             "issue_count": {
                                 "type": "integer",
                                 "description": "Validated issue count for this reviewer"
@@ -264,7 +297,7 @@ impl CodeReviewTool {
                                 },
                                 "needs_decision": {
                                     "type": "array",
-                                    "description": "Items needing user/product judgment. Each item should be an object with a 'question' and 'plan'.",
+                                    "description": "Items needing user/product judgment. Prefer an object with 'question' and 'plan' (a short string is accepted for compatibility).",
                                     "items": {
                                         "oneOf": [
                                             {
@@ -512,6 +545,7 @@ impl CodeReviewTool {
         if input.get("issues").is_none() {
             warn!("CodeReview tool missing issues field, using default values");
             input["issues"] = json!([]);
+            input["finding_count_available"] = json!(false);
         }
 
         // Fill positive_points default values
@@ -647,6 +681,11 @@ impl Tool for CodeReviewTool {
         context: &ToolUseContext,
     ) -> OpenBitFunResult<Vec<ToolResult>> {
         let mut filled_input = input.clone();
+        if let Some(report) = filled_input.as_object_mut() {
+            report.remove("evidence_coverage");
+            report.remove("target_changed_during_review");
+            report.remove("finding_count_available");
+        }
         let deep_review = Self::is_deep_review_context(Some(context));
         let compression_contract = deep_review
             .then(|| Self::compression_contract_for_context(context))
@@ -887,6 +926,15 @@ mod tests {
         let reviewer_properties = &schema["properties"]["reviewers"]["items"]["properties"];
 
         assert_eq!(reviewer_properties["packet_id"]["type"], "string");
+        assert_eq!(
+            reviewer_properties["covered_files"]["items"]["type"],
+            "string"
+        );
+        assert_eq!(
+            reviewer_properties["retry_scope_files"]["items"]["type"],
+            "string"
+        );
+        assert_eq!(reviewer_properties["capacity_reason"]["type"], "string");
         assert_eq!(
             reviewer_properties["packet_status_source"]["enum"],
             json!(["reported", "inferred", "missing"])

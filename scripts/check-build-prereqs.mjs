@@ -12,12 +12,8 @@
  *   without content, and nested tools fail with a confusing "Cannot find
  *   module .../bin/<tool>" error, for example
  *   ".../design-system/packages/ui/node_modules/typescript/bin/tsc"
- * - src/mobile-web/dist missing → cargo check -p openbitfun-desktop and
- *   cargo check --workspace fail with "resource path '../../mobile-web/dist'
- *   doesn't exist" in the openbitfun-desktop build script
  * - OpenCode extension Host dist missing → Desktop, CLI, and app-server
  *   builds cannot bundle or launch the Bun plugin Host resources
- * - sherpa-onnx prebuilt libs missing → sherpa-onnx-sys build script attempts
  *   a network download from GitHub that fails on poor connectivity
  *
  * Usage:
@@ -25,13 +21,18 @@
  *   node scripts/check-build-prereqs.mjs --fix    # attempt to fix missing prereqs
  *
  * When cargo check or pnpm build fails with a confusing error about missing
- * resources or sherpa-onnx download failures, run this check first.
  */
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { join, dirname, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  findMatchingNsh,
+  NSH_VERSION,
+  parseNshVersion,
+  readNshVersion,
+} from './ci/install-nsh.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SCRIPT_DIR = __dirname;
@@ -104,6 +105,26 @@ function findBrokenVirtualStorePackages(rootDir) {
   return broken;
 }
 
+function hasMatchingLocalNshShim(rootDir) {
+  const binDir = join(rootDir, 'node_modules', '.bin');
+  if (process.platform === 'win32') {
+    const cmdShim = join(binDir, 'nsh.cmd');
+    if (!existsSync(cmdShim)) return false;
+    try {
+      const raw = execFileSync(
+        process.env.ComSpec || 'cmd.exe',
+        ['/d', '/s', '/c', `"${cmdShim}" --version`],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true },
+      ).trim();
+      return parseNshVersion(raw) === NSH_VERSION;
+    } catch {
+      return false;
+    }
+  }
+  const unixShim = join(binDir, 'nsh');
+  return readNshVersion(unixShim)?.version === NSH_VERSION;
+}
+
 function runChecks(rootDir) {
   const errors = [];
   const warnings = [];
@@ -140,17 +161,7 @@ function runChecks(rootDir) {
     });
   }
 
-  // --- Check 3: mobile-web dist (required by openbitfun-desktop build script) ---
-  if (!existsSync(join(rootDir, 'src', 'mobile-web', 'dist', 'index.html'))) {
-    errors.push({
-      name: 'mobile-web dist',
-      message:
-        "src/mobile-web/dist is missing. The openbitfun-desktop Tauri build script references '../../mobile-web/dist' as a resource, so 'cargo check -p openbitfun-desktop' and 'cargo check --workspace' will fail with \"resource path doesn't exist\".",
-      fix: ['pnpm', 'run', 'prepare:mobile-web'],
-    });
-  }
-
-  // --- Check 4: OpenCode extension Host dist (product runtime resource) ---
+  // --- Check 3: OpenCode extension Host dist (product runtime resource) ---
   const pluginHostDist = join(
     rootDir,
     'src',
@@ -168,28 +179,17 @@ function runChecks(rootDir) {
     });
   }
 
-  // --- Check 5: sherpa-onnx prebuilt libs ---
-  // sherpa-onnx-sys build.rs auto-detects target/sherpa-onnx-prebuilt/<version>/lib/
-  // and returns immediately without downloading. Only warn for the first-build
-  // scenario where no prebuilt cache exists yet.
-  const sherpaLibDirEnv = process.env.SHERPA_ONNX_LIB_DIR;
-  const sherpaPrebuiltDir = join(rootDir, 'target', 'sherpa-onnx-prebuilt');
-
-  if (sherpaLibDirEnv) {
-    if (!existsSync(sherpaLibDirEnv)) {
-      warnings.push({
-        name: 'sherpa-onnx env var',
-        message: `SHERPA_ONNX_LIB_DIR is set to "${sherpaLibDirEnv}" but the path does not exist.`,
-      });
-    }
-  } else if (!existsSync(sherpaPrebuiltDir)) {
-    warnings.push({
-      name: 'sherpa-onnx',
+  // --- Check 4: Pinned NSH CLI ---
+  const hasNsh = hasMatchingLocalNshShim(rootDir) || Boolean(findMatchingNsh({ repoRoot: rootDir }));
+  if (!hasNsh) {
+    errors.push({
+      name: 'NSH CLI',
       message:
-        'No prebuilt sherpa-onnx cache found. The first build will download from GitHub. If connectivity is poor and the download fails, you can set SHERPA_ONNX_ARCHIVE_DIR to a directory containing the pre-downloaded archive.',
+        `Pinned NSH CLI (${NSH_VERSION}) is missing or mismatched. Native desktop and UI builds require nsh ${NSH_VERSION}.`,
+      fix: ['pnpm', 'run', 'nsh:install'],
     });
   }
-  // If prebuilt dir exists, build.rs auto-detects it — no warning needed.
+
 
   return { errors, warnings };
 }

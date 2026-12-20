@@ -114,6 +114,57 @@ pub enum ShellIntegrationEvent {
     PlainOutput { data: String },
 }
 
+/// Maximum bytes retained in `output_buffer` for a single running command.
+/// Prevents long-lived noisy processes (dev servers, test runners) from growing
+/// memory unboundedly while preserving the recent command tail for agent tools.
+const MAX_OUTPUT_BUFFER_BYTES: usize = 512 * 1024;
+
+/// Maximum bytes retained in `recent_plain_output` outside command execution.
+const MAX_RECENT_PLAIN_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Maximum bytes accepted for a single OSC escape sequence before treating it
+/// as malformed/unterminated and discarding it.
+const MAX_OSC_BUFFER_BYTES: usize = 8 * 1024;
+
+/// Capacity threshold above which cleared integration buffers shrink back down.
+const RETAINED_BUFFER_CAP_BYTES: usize = 16 * 1024;
+
+fn append_bounded_tail(buf: &mut String, data: &str, max_bytes: usize) {
+    if data.is_empty() || max_bytes == 0 {
+        return;
+    }
+    if data.len() >= max_bytes {
+        let mut start = data.len() - max_bytes;
+        while !data.is_char_boundary(start) {
+            start += 1;
+        }
+        buf.clear();
+        buf.push_str(&data[start..]);
+        if buf.capacity() > max_bytes.saturating_mul(2) {
+            buf.shrink_to(max_bytes);
+        }
+        return;
+    }
+    buf.push_str(data);
+    if buf.len() > max_bytes {
+        let mut cut = buf.len() - max_bytes;
+        while !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+        if buf.capacity() > max_bytes.saturating_mul(2) {
+            buf.shrink_to(max_bytes);
+        }
+    }
+}
+
+fn clear_and_shrink(buf: &mut String, retain_cap: usize) {
+    buf.clear();
+    if buf.capacity() > retain_cap {
+        buf.shrink_to(retain_cap);
+    }
+}
+
 /// Shell integration parser and state tracker
 pub struct ShellIntegration {
     /// Current command state
@@ -231,7 +282,7 @@ impl ShellIntegration {
 
     /// Clear the output buffer
     pub fn clear_output(&mut self) {
-        self.output_buffer.clear();
+        clear_and_shrink(&mut self.output_buffer, RETAINED_BUFFER_CAP_BYTES);
     }
 
     /// Get recent plain text that was NOT collected by shell integration.
@@ -269,7 +320,11 @@ impl ShellIntegration {
                         );
                         if should_flush && !plain_output.is_empty() {
                             if let Some(command_id) = self.output_command_id().map(str::to_owned) {
-                                self.output_buffer.push_str(&plain_output);
+                                append_bounded_tail(
+                                    &mut self.output_buffer,
+                                    &plain_output,
+                                    MAX_OUTPUT_BUFFER_BYTES,
+                                );
                                 events.push(ShellIntegrationEvent::OutputData {
                                     command_id,
                                     data: std::mem::take(&mut plain_output),
@@ -278,7 +333,11 @@ impl ShellIntegration {
                                 // Not collecting output (e.g., shell is showing prompt
                                 // or in continuation mode). Capture this text so the
                                 // AI agent can see the full terminal state.
-                                self.recent_plain_output.push_str(&plain_output);
+                                append_bounded_tail(
+                                    &mut self.recent_plain_output,
+                                    &plain_output,
+                                    MAX_RECENT_PLAIN_OUTPUT_BYTES,
+                                );
                                 plain_output.clear();
                             }
                         }
@@ -307,7 +366,11 @@ impl ShellIntegration {
                         }
                     }
 
-                    self.osc_buffer.clear();
+                    clear_and_shrink(&mut self.osc_buffer, 1024);
+                    self.in_osc = false;
+                } else if self.osc_buffer.len() + ch.len_utf8() > MAX_OSC_BUFFER_BYTES {
+                    // Abort malformed / unterminated OSC sequence so it cannot grow unboundedly.
+                    clear_and_shrink(&mut self.osc_buffer, 1024);
                     self.in_osc = false;
                 } else {
                     self.osc_buffer.push(ch);
@@ -333,14 +396,22 @@ impl ShellIntegration {
         // ConPTY late output after the parser has already transitioned to Prompt/Input.
         if !plain_output.is_empty() {
             if let Some(command_id) = self.output_command_id().map(str::to_owned) {
-                self.output_buffer.push_str(&plain_output);
+                append_bounded_tail(
+                    &mut self.output_buffer,
+                    &plain_output,
+                    MAX_OUTPUT_BUFFER_BYTES,
+                );
                 events.push(ShellIntegrationEvent::OutputData {
                     command_id,
                     data: plain_output,
                 });
             } else {
                 // Not collecting output — capture as recent terminal state
-                self.recent_plain_output.push_str(&plain_output);
+                append_bounded_tail(
+                    &mut self.recent_plain_output,
+                    &plain_output,
+                    MAX_RECENT_PLAIN_OUTPUT_BYTES,
+                );
             }
         }
 
@@ -458,8 +529,8 @@ impl ShellIntegration {
             }
             OscSequence::CommandExecutionStart => {
                 self.state = CommandState::Executing;
-                self.output_buffer.clear();
-                self.recent_plain_output.clear();
+                clear_and_shrink(&mut self.output_buffer, RETAINED_BUFFER_CAP_BYTES);
+                clear_and_shrink(&mut self.recent_plain_output, RETAINED_BUFFER_CAP_BYTES);
                 // Clear previous command's exit code when new command starts
                 self.last_exit_code = None;
                 self.command_just_finished = false;
@@ -937,5 +1008,27 @@ mod tests {
 
         assert_eq!(integration.get_output(), "");
         assert_eq!(integration.get_recent_plain_output(), "$ dquote> ");
+    }
+
+    #[test]
+    fn integration_buffers_are_bounded_and_shrink_on_new_command() {
+        let mut integration = ShellIntegration::new();
+        integration.process_data("\x1b]633;E;noisy;nonce\x07\x1b]633;C\x07");
+        let chunk = "x".repeat(128 * 1024);
+        for _ in 0..8 {
+            integration.process_data(&chunk);
+        }
+        assert!(integration.get_output().len() <= MAX_OUTPUT_BUFFER_BYTES);
+
+        // Next command clears and shrinks retained peak capacity.
+        integration.process_data("\x1b]633;E;next;nonce\x07\x1b]633;C\x07");
+        assert!(integration.get_output().is_empty());
+        assert!(integration.output_buffer.capacity() <= RETAINED_BUFFER_CAP_BYTES * 2);
+
+        // Malformed unterminated OSC sequence does not grow osc_buffer unboundedly.
+        integration.process_data("\x1b]633;P;");
+        integration.process_data(&"y".repeat(MAX_OSC_BUFFER_BYTES + 1024));
+        assert!(!integration.in_osc);
+        assert!(integration.osc_buffer.len() <= MAX_OSC_BUFFER_BYTES);
     }
 }

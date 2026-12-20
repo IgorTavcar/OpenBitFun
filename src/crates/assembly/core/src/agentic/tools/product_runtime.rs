@@ -26,11 +26,14 @@ use snapshot::ProductSnapshotToolWrapper;
 use std::sync::Arc;
 
 pub use call_deferred_tool::CallDeferredTool;
+#[cfg(feature = "ptc-runtime")]
+pub(crate) use catalog::resolve_product_deferred_tool_detail;
 pub use catalog::{build_all_tools_info, build_tool_info, ToolInfoDto};
 pub(crate) use catalog::{
     product_get_tool_spec_runtime, resolve_product_get_tool_spec_results,
     resolve_product_readonly_enabled_tools, resolve_product_resolved_tool_manifest,
-    resolve_product_resolved_visible_tools, ProductGetToolSpecRuntime, ProductToolCatalogProvider,
+    resolve_product_resolved_visible_tools, resolved_manifest_from_registry, strip_activity_label,
+    ProductGetToolSpecRuntime, ProductToolCatalogProvider,
 };
 pub use catalog::{ResolvedToolManifest, ResolvedVisibleTools};
 pub use get_tool_spec_tool::GetToolSpecTool;
@@ -238,16 +241,16 @@ mod tests {
             .create_registry()
             .expect("CLI runtime plan must materialize in the product-full test build");
 
-        for tool in ["PageManage", "PagePublish", "PageDeploy"] {
-            assert!(cli.get_tool(tool).is_some(), "CLI must materialize {tool}");
-            assert!(sdk.get_tool(tool).is_none(), "SDK must not inherit {tool}");
+        assert!(cli.get_tool("PageManage").is_some());
+        assert!(sdk.get_tool("PageManage").is_none());
+        for retired in ["PagePublish", "PageDeploy"] {
+            assert!(cli.get_tool(retired).is_none());
+            assert!(sdk.get_tool(retired).is_none());
         }
         let without_pages = |names: Vec<String>| {
             names
                 .into_iter()
-                .filter(|name| {
-                    !matches!(name.as_str(), "PageManage" | "PagePublish" | "PageDeploy")
-                })
+                .filter(|name| name != "PageManage")
                 .collect::<Vec<_>>()
         };
         assert_eq!(sdk.get_tool_names(), without_pages(cli.get_tool_names()));
@@ -297,8 +300,8 @@ mod baseline_tests {
         for required in [
             "LS",
             "Read",
-            "Task",
             "AgentSpawn",
+            "AgentFork",
             "ListWorkspaces",
             "SessionControl",
             "Cron",

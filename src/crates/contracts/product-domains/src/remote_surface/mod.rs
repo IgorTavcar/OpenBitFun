@@ -18,13 +18,20 @@
 
 mod baseline;
 mod capabilities;
+mod events;
+pub mod fleet_routing;
 mod table;
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-pub use capabilities::{advertised_by, advertises, capability_map, PeerHostCapability};
+pub use capabilities::{advertised_by, advertises, PeerHostCapability};
+pub use events::{event_stance, EventStance, OWNER_ONLY_EVENT_PREFIXES};
+pub use fleet_routing::{
+    fleet_entry_commands, fleet_route, fleet_routes, is_fleet_verb, owner_key_value, FleetEntity,
+    FleetRoute, FleetRouting,
+};
 
 /// Wire schema version of the exported registry artifact.
 pub const REMOTE_SURFACE_SCHEMA_VERSION: u32 = 1;
@@ -59,11 +66,19 @@ pub enum RemoteWorkspaceStance {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationSurface {
-    /// Registered in the desktop `generate_handler!` block.
+    /// Registered in the desktop `backend_commands!` list (the historic
+    /// name and wire value `tauri_command` are kept for compatibility).
     TauriCommand,
     /// A CLI peer host alias kept for older controllers, or a detached
     /// dispatch target verb routed before the peer bridge.
     HostInvokeOnly,
+    /// Served only by the account's cloud node (`hostKind: "cloud"`, the
+    /// OpenBitFun superagent). No desktop or CLI host registers it; frontends
+    /// reach it with `fleet_call {target: "cloud-…"}`, and desktop and CLI
+    /// hosts answer it unsupported.
+    CloudNode,
+    /// Inventory record for an operation removed from command registration.
+    Retired,
 }
 
 /// How Peer Device Mode treats the operation.
@@ -83,8 +98,10 @@ pub enum PeerStance {
     /// Answered by the host before the deny check: peer control attach/detach,
     /// `peer_mode_ping`, and the detached dispatch target verbs.
     HostControlPlane,
-    /// A protocol tombstone kept after its runtime owner was removed.
-    Retired { reason: &'static str },
+    /// A fleet verb (`fleet_*`): answered by the fleet layer of the runtime
+    /// host the client is connected through, for the owner and account-device
+    /// scopes; never forwarded to another device, refused for paired clients.
+    FleetEntry,
 }
 
 /// The kinds of peer host that answer HostInvoke.
@@ -93,6 +110,9 @@ pub enum PeerStance {
 pub enum PeerHostKind {
     Desktop,
     Cli,
+    /// The account's cloud node (the OpenBitFun superagent). It answers only
+    /// the rows whose `cloud_peer` is handled.
+    Cloud,
 }
 
 impl PeerHostKind {
@@ -101,6 +121,7 @@ impl PeerHostKind {
         match self {
             Self::Desktop => "desktop",
             Self::Cli => "cli",
+            Self::Cloud => "cloud",
         }
     }
 
@@ -109,6 +130,7 @@ impl PeerHostKind {
         match self {
             Self::Desktop => "desktop",
             Self::Cli => "CLI",
+            Self::Cloud => "cloud",
         }
     }
 }
@@ -150,7 +172,20 @@ pub struct OperationDefinition {
     pub remote_workspace: RemoteWorkspaceStance,
     pub peer: PeerStance,
     pub cli_peer: HostSupport,
+    /// Support on the account's cloud node. Exported only where it is
+    /// handled (the `superagent_*` rows), so the artifact of every other row
+    /// is unchanged.
+    #[serde(skip_serializing_if = "cloud_unserved")]
+    pub cloud_peer: HostSupport,
 }
+
+fn cloud_unserved(support: &HostSupport) -> bool {
+    !support.is_handled()
+}
+
+/// The reason a desktop or CLI host gives for a cloud-node row.
+pub const CLOUD_NODE_ONLY_REASON: &str =
+    "the account's cloud node (OpenBitFun) serves this command; send it with fleet_call to the cloud target";
 
 impl OperationDefinition {
     /// Support on a peer host of the given kind.
@@ -161,7 +196,13 @@ impl OperationDefinition {
     pub fn host_support(&self, host: PeerHostKind) -> HostSupport {
         match host {
             PeerHostKind::Cli => self.cli_peer,
+            PeerHostKind::Cloud => self.cloud_peer,
             PeerHostKind::Desktop => match (self.surface, self.peer) {
+                (OperationSurface::Retired, _) => self.cli_peer,
+                (OperationSurface::CloudNode, _) => HostSupport::Unsupported {
+                    reason: CLOUD_NODE_ONLY_REASON,
+                },
+                (_, PeerStance::FleetEntry) => self.cli_peer,
                 (OperationSurface::TauriCommand, _) => HostSupport::Handled,
                 (OperationSurface::HostInvokeOnly, PeerStance::HostControlPlane) => {
                     HostSupport::Handled
@@ -191,12 +232,6 @@ impl OperationDefinition {
     }
 }
 
-/// Command-name prefixes retired together with their runtime owner. They are
-/// refused with a stable message so an older controller learns the owner is
-/// gone instead of receiving an unknown-command error.
-pub const RETIRED_COMMAND_PREFIXES: &[(&str, &str)] =
-    &[("lsp_", "the OpenBitFun LSP runtime has been retired")];
-
 /// Every operation, sorted by id.
 pub fn operations() -> &'static [OperationDefinition] {
     table::OPERATIONS
@@ -209,26 +244,12 @@ pub fn operation(id: &str) -> Option<&'static OperationDefinition> {
         .binary_search_by(|definition| definition.id.cmp(id))
         .ok()
         .map(|index| &table[index])
+        .filter(|op| op.surface != OperationSurface::Retired)
 }
 
-/// The reason a command is retired, if its name matches a retired prefix or
-/// an explicit `Retired` row.
-pub fn retired_reason(command: &str) -> Option<&'static str> {
-    if let Some(PeerStance::Retired { reason }) = operation(command).map(|op| op.peer) {
-        return Some(reason);
-    }
-    RETIRED_COMMAND_PREFIXES
-        .iter()
-        .find(|(prefix, _)| command.starts_with(prefix))
-        .map(|(_, reason)| *reason)
-}
-
-/// The Peer Device stance for a command name, including prefix-retired names.
+/// The Peer Device stance for a command name.
 pub fn peer_stance(command: &str) -> Option<PeerStance> {
-    if let Some(definition) = operation(command) {
-        return Some(definition.peer);
-    }
-    retired_reason(command).map(|reason| PeerStance::Retired { reason })
+    operation(command).map(|definition| definition.peer)
 }
 
 /// Registered Tauri commands the controller keeps local instead of forwarding
@@ -245,9 +266,6 @@ pub fn controller_local_commands() -> impl Iterator<Item = &'static str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerRefusal {
     EmptyCommand,
-    Retired {
-        reason: &'static str,
-    },
     /// `ControllerLocal` and `OperatorOnly` share this refusal: the peer host
     /// never runs the command on a controller's behalf.
     ControllerLocal,
@@ -270,9 +288,6 @@ impl PeerRefusal {
     pub fn message(&self, command: &str) -> String {
         match self {
             Self::EmptyCommand => "HostInvoke command is empty".to_string(),
-            Self::Retired { reason } => {
-                format!("command '{command}' is unsupported because {reason}")
-            }
             Self::ControllerLocal => {
                 format!("command '{command}' is local-only and cannot run on peer")
             }
@@ -291,24 +306,18 @@ impl PeerRefusal {
 /// The routing decision a peer host makes for one HostInvoke command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerHostVerdict {
-    /// Answer through the host control plane (attach/detach/ping/dispatch
-    /// target verbs) before any product dispatch.
+    /// Answer through the host control plane (detached dispatch target verbs)
+    /// before any product dispatch.
     HostControlPlane,
     /// Run the product handler (or the declared soft-empty answer).
     Execute,
     Refuse(PeerRefusal),
 }
 
-/// Decide how a peer host of the given kind handles a HostInvoke command.
-///
-/// The order matches the historical host behavior: empty, retired, control
-/// plane, controller-owned, host-unsupported, execute, unknown.
+/// Decide how a peer host of the given kind handles a command.
 pub fn peer_host_verdict(command: &str, host: PeerHostKind) -> PeerHostVerdict {
     if command.is_empty() {
         return PeerHostVerdict::Refuse(PeerRefusal::EmptyCommand);
-    }
-    if let Some(reason) = retired_reason(command) {
-        return PeerHostVerdict::Refuse(PeerRefusal::Retired { reason });
     }
     let Some(definition) = operation(command) else {
         return PeerHostVerdict::Refuse(PeerRefusal::UnknownToHost { host });
@@ -318,7 +327,14 @@ pub fn peer_host_verdict(command: &str, host: PeerHostKind) -> PeerHostVerdict {
         PeerStance::ControllerLocal | PeerStance::OperatorOnly => {
             PeerHostVerdict::Refuse(PeerRefusal::ControllerLocal)
         }
-        PeerStance::Retired { reason } => PeerHostVerdict::Refuse(PeerRefusal::Retired { reason }),
+        // Fleet entry verbs are answered by the OBP listener before this verdict.
+        PeerStance::FleetEntry => PeerHostVerdict::Refuse(PeerRefusal::HostUnsupported {
+            host,
+            reason: match definition.host_support(host) {
+                HostSupport::Unsupported { reason } | HostSupport::SoftEmpty { reason } => reason,
+                HostSupport::Handled => "fleet commands are answered over OBP",
+            },
+        }),
         PeerStance::Proxied => match definition.host_support(host) {
             HostSupport::Handled | HostSupport::SoftEmpty { .. } => PeerHostVerdict::Execute,
             HostSupport::Unsupported { reason } => {
@@ -334,16 +350,15 @@ pub fn peer_host_verdict(command: &str, host: PeerHostKind) -> PeerHostVerdict {
 pub struct RemoteSurfaceRegistryExport {
     pub schema_version: u32,
     pub digest: String,
-    pub retired_command_prefixes: Vec<RetiredPrefixExport>,
     pub capabilities: CapabilitiesExport,
     pub operations: Vec<OperationDefinition>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RetiredPrefixExport {
-    pub prefix: &'static str,
-    pub reason: &'static str,
+    /// How `fleet_call` reaches each registered command (`fleet_routing`).
+    pub fleet_routing: Vec<FleetRouting>,
+    /// The event stance (`events::OWNER_ONLY_EVENT_PREFIXES`) for generated
+    /// client routing. Filled only in [`export`], after the digest, so the
+    /// stance stays outside the registry digest as `events` documents.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub owner_only_event_prefixes: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -358,10 +373,6 @@ fn export_without_digest() -> RemoteSurfaceRegistryExport {
     RemoteSurfaceRegistryExport {
         schema_version: REMOTE_SURFACE_SCHEMA_VERSION,
         digest: String::new(),
-        retired_command_prefixes: RETIRED_COMMAND_PREFIXES
-            .iter()
-            .map(|(prefix, reason)| RetiredPrefixExport { prefix, reason })
-            .collect(),
         capabilities: CapabilitiesExport {
             ids: PeerHostCapability::ALL.iter().map(|c| c.key()).collect(),
             desktop: advertised_by(PeerHostKind::Desktop)
@@ -374,6 +385,8 @@ fn export_without_digest() -> RemoteSurfaceRegistryExport {
                 .collect(),
         },
         operations: operations().to_vec(),
+        fleet_routing: fleet_routes().to_vec(),
+        owner_only_event_prefixes: Vec::new(),
     }
 }
 
@@ -399,6 +412,10 @@ pub fn digest() -> String {
 pub fn export() -> RemoteSurfaceRegistryExport {
     let mut export = export_without_digest();
     export.digest = digest();
+    export.owner_only_event_prefixes = OWNER_ONLY_EVENT_PREFIXES
+        .iter()
+        .map(|(prefix, _)| *prefix)
+        .collect();
     export
 }
 
@@ -497,7 +514,10 @@ mod tests {
     #[test]
     fn lookup_matches_linear_scan() {
         for op in operations() {
-            assert_eq!(operation(op.id).map(|found| found.id), Some(op.id));
+            assert_eq!(
+                operation(op.id).map(|found| found.id),
+                (op.surface != OperationSurface::Retired).then_some(op.id)
+            );
         }
         assert!(operation("definitely_not_a_command").is_none());
         assert!(operation("").is_none());
@@ -600,15 +620,13 @@ mod tests {
     #[test]
     fn host_control_plane_rows_execute_on_both_hosts() {
         let control_plane = ops_with(|op| op.peer == PeerStance::HostControlPlane);
-        assert!(control_plane.contains(&"peer_control_attach"));
-        assert!(control_plane.contains(&"peer_control_detach"));
-        assert!(control_plane.contains(&"peer_mode_ping"));
         assert_eq!(
             control_plane
                 .iter()
                 .filter(|id| id.starts_with("dispatch_target_"))
                 .count(),
-            15
+            // + `dispatch_target_workspace_publish` (`workspace_publish_v1`).
+            17
         );
         for id in control_plane {
             let op = operation(id).unwrap();
@@ -641,12 +659,15 @@ mod tests {
         let local: BTreeSet<&str> = controller_local_commands().collect();
         for anchor in [
             "show_main_window",
+            "open_file_in_external_app",
+            "reveal_session_storage_directory",
             "account_login",
             "account_github_start",
             "account_github_poll",
-            "account_github_info",
+            "account_email_start",
+            "account_email_verify",
+            "account_identity",
             "account_logout",
-            "peer_mode_ping",
             "dispatch_submit",
             "mark_openbitfun_control_surface_ready",
         ] {
@@ -677,17 +698,10 @@ mod tests {
     }
 
     #[test]
-    fn refusal_messages_keep_legacy_wire_strings() {
+    fn refusal_messages_keep_wire_prefixes() {
         assert_eq!(
             PeerRefusal::ControllerLocal.message("account_login"),
             "command 'account_login' is local-only and cannot run on peer"
-        );
-        assert_eq!(
-            PeerRefusal::Retired {
-                reason: retired_reason("lsp_open").unwrap()
-            }
-            .message("lsp_open"),
-            "command 'lsp_open' is unsupported because the OpenBitFun LSP runtime has been retired"
         );
         let cli = PeerRefusal::HostUnsupported {
             host: PeerHostKind::Cli,
@@ -695,7 +709,6 @@ mod tests {
         }
         .message("terminal_list");
         assert!(cli.starts_with("command 'terminal_list' is not supported on CLI peer host"));
-        // The Web UI asks for a host update when it sees this reason.
         assert_eq!(
             table::CLI_NOT_IMPLEMENTED,
             HostSupport::Unsupported {
@@ -719,11 +732,6 @@ mod tests {
             peer_host_verdict("", PeerHostKind::Cli),
             PeerHostVerdict::Refuse(PeerRefusal::EmptyCommand)
         );
-        assert!(matches!(
-            peer_host_verdict("lsp_anything", PeerHostKind::Desktop),
-            PeerHostVerdict::Refuse(PeerRefusal::Retired { .. })
-        ));
-        assert!(retired_reason("custom_lsp_wrapper").is_none());
         assert_eq!(
             peer_host_verdict("account_login", PeerHostKind::Cli),
             PeerHostVerdict::Refuse(PeerRefusal::ControllerLocal)
@@ -749,8 +757,16 @@ mod tests {
             peer_host_verdict("terminal_list", PeerHostKind::Cli),
             PeerHostVerdict::Execute
         );
-        assert!(matches!(
+        assert_eq!(
             peer_host_verdict("worktree_list", PeerHostKind::Cli),
+            PeerHostVerdict::Execute
+        );
+        assert_eq!(
+            peer_host_verdict("get_acp_clients", PeerHostKind::Cli),
+            PeerHostVerdict::Execute
+        );
+        assert!(matches!(
+            peer_host_verdict("create_miniapp", PeerHostKind::Cli),
             PeerHostVerdict::Refuse(PeerRefusal::HostUnsupported {
                 host: PeerHostKind::Cli,
                 ..
@@ -764,18 +780,6 @@ mod tests {
             peer_host_verdict("browser_control_launch", PeerHostKind::Desktop),
             PeerHostVerdict::Execute
         );
-        assert_eq!(
-            peer_host_verdict("get_workspace_info", PeerHostKind::Cli),
-            PeerHostVerdict::Execute,
-            "CLI alias stays handled for older controllers"
-        );
-        assert!(matches!(
-            peer_host_verdict("get_workspace_info", PeerHostKind::Desktop),
-            PeerHostVerdict::Refuse(PeerRefusal::HostUnsupported {
-                host: PeerHostKind::Desktop,
-                ..
-            })
-        ));
         assert_eq!(
             peer_host_verdict("not_a_real_command", PeerHostKind::Cli),
             PeerHostVerdict::Refuse(PeerRefusal::UnknownToHost {
@@ -792,29 +796,153 @@ mod tests {
             {
                 assert!(!reason.trim().is_empty(), "{} has an empty reason", op.id);
             }
-            if let PeerStance::Retired { reason } = op.peer {
-                assert!(
-                    !reason.trim().is_empty(),
-                    "{} has an empty retired reason",
-                    op.id
-                );
-            }
         }
     }
 
     #[test]
-    fn whole_session_copy_runs_on_desktop_and_is_explicitly_unsupported_on_cli() {
-        let copy = operation("copy_session").unwrap();
-        assert_eq!(copy.remote_workspace, RemoteWorkspaceStance::Routed);
-        assert_eq!(copy.peer, PeerStance::Proxied);
+    fn fleet_verbs_are_answered_by_the_fleet_layer_not_the_relay_bridge() {
+        let entry: Vec<&str> = fleet_entry_commands().collect();
+        assert_eq!(entry.len(), 18, "{entry:?}");
+        for id in entry {
+            let op = operation(id).unwrap();
+            // Registered backend commands of the desktop host.
+            assert_eq!(op.surface, OperationSurface::TauriCommand, "{id}");
+            assert_ne!(
+                op.remote_workspace,
+                RemoteWorkspaceStance::Unaudited,
+                "{id}"
+            );
+            assert!(!op.is_controller_local(), "{id}");
+            assert!(!op.is_refused_by_peer_hosts(), "{id}");
+            for host in [PeerHostKind::Desktop, PeerHostKind::Cli] {
+                assert!(
+                    matches!(
+                        peer_host_verdict(id, host),
+                        PeerHostVerdict::Refuse(PeerRefusal::HostUnsupported { .. })
+                    ),
+                    "{id} must be refused over the relay bridge on {host:?}"
+                );
+                assert!(op.host_support(host).is_unsupported(), "{id}");
+            }
+            assert!(!cli_handled_commands().contains(id), "{id}");
+        }
+        assert!(!controller_local_commands().any(|id| id.starts_with("fleet_")));
+        for owner_verb in [
+            "fleet_apply_update",
+            "fleet_check_update",
+            "fleet_digest",
+            "fleet_replay",
+            "fleet_blob_get",
+            "fleet_blob_holders",
+            "fleet_replica_digest",
+            "fleet_replica_list",
+            "fleet_replica_pull",
+            "fleet_replica_push",
+        ] {
+            let op = operation(owner_verb).unwrap();
+            assert_eq!(op.surface, OperationSurface::HostInvokeOnly);
+            assert_eq!(
+                op.peer,
+                PeerStance::OperatorOnly,
+                "{owner_verb} is an account-device host verb like obp_remote_command"
+            );
+            assert_eq!(op.remote_workspace, RemoteWorkspaceStance::Agnostic);
+        }
+        let parsed: Value = serde_json::from_str(&export_json()).unwrap();
         assert_eq!(
-            peer_host_verdict("copy_session", PeerHostKind::Desktop),
-            PeerHostVerdict::Execute
+            parsed["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|op| op["id"] == "fleet_call")
+                .unwrap()["peer"],
+            serde_json::json!({"kind": "fleet_entry"})
         );
-        assert!(matches!(
-            peer_host_verdict("copy_session", PeerHostKind::Cli),
-            PeerHostVerdict::Refuse(PeerRefusal::HostUnsupported { .. })
-        ));
+        assert_eq!(
+            parsed["fleetRouting"].as_array().unwrap().len(),
+            fleet_routes().len()
+        );
+    }
+
+    #[test]
+    fn superagent_rows_are_served_by_the_cloud_node_only() {
+        let cloud = ops_with(|op| op.surface == OperationSurface::CloudNode);
+        assert_eq!(
+            cloud,
+            [
+                "superagent_cancel_turn",
+                "superagent_delete_conversation",
+                "superagent_delete_data",
+                "superagent_disable",
+                "superagent_enable",
+                "superagent_get_conversation",
+                "superagent_job_action",
+                "superagent_list_conversations",
+                "superagent_rename_conversation",
+                "superagent_send",
+                "superagent_set_model",
+                "superagent_status",
+            ]
+        );
+        for id in &cloud {
+            let op = operation(id).unwrap();
+            assert_eq!(op.remote_workspace, RemoteWorkspaceStance::Agnostic, "{id}");
+            assert_eq!(op.peer, PeerStance::Proxied, "{id}");
+            assert!(op.host_support(PeerHostKind::Cloud).is_handled(), "{id}");
+            assert_eq!(
+                peer_host_verdict(id, PeerHostKind::Cloud),
+                PeerHostVerdict::Execute
+            );
+            for host in [PeerHostKind::Desktop, PeerHostKind::Cli] {
+                assert_eq!(
+                    peer_host_verdict(id, host),
+                    PeerHostVerdict::Refuse(PeerRefusal::HostUnsupported {
+                        host,
+                        reason: CLOUD_NODE_ONLY_REASON,
+                    }),
+                    "{id} on {host:?}"
+                );
+            }
+            assert_eq!(
+                fleet_route(id),
+                FleetRoute::ByTarget { reason: None },
+                "{id}"
+            );
+            assert!(!cli_handled_commands().contains(id));
+            assert!(!controller_local_commands().any(|local| local == *id));
+        }
+        // Every other row stays off the cloud node.
+        for op in operations() {
+            if op.surface != OperationSurface::CloudNode {
+                assert!(
+                    !op.host_support(PeerHostKind::Cloud).is_handled(),
+                    "{}",
+                    op.id
+                );
+            }
+        }
+        let parsed: Value = serde_json::from_str(&export_json()).unwrap();
+        let rows = parsed["operations"].as_array().unwrap();
+        let row = |id: &str| rows.iter().find(|op| op["id"] == id).unwrap().clone();
+        assert_eq!(row("superagent_send")["surface"], "cloud_node");
+        assert_eq!(row("superagent_send")["cloudPeer"]["kind"], "handled");
+        assert!(row("start_dialog_turn").get("cloudPeer").is_none());
+    }
+
+    #[test]
+    fn session_fork_and_whole_session_copy_run_on_both_peer_hosts() {
+        for command in ["copy_session", "fork_session"] {
+            let operation = operation(command).unwrap();
+            assert_eq!(operation.remote_workspace, RemoteWorkspaceStance::Routed);
+            assert_eq!(operation.peer, PeerStance::Proxied);
+            for host in [PeerHostKind::Desktop, PeerHostKind::Cli] {
+                assert_eq!(
+                    peer_host_verdict(command, host),
+                    PeerHostVerdict::Execute,
+                    "{command} must run on {host:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -844,10 +972,6 @@ mod tests {
             RemoteWorkspaceStance::Agnostic
         );
         assert_eq!(
-            stance("confirm_frontend_update"),
-            RemoteWorkspaceStance::LocalOnly
-        );
-        assert_eq!(
             stance("apply_external_mcp_import_command"),
             RemoteWorkspaceStance::Unsupported
         );
@@ -855,25 +979,5 @@ mod tests {
             stance("get_directory_children"),
             RemoteWorkspaceStance::Routed
         );
-        assert_eq!(
-            operation("get_workspace_info").unwrap().surface,
-            OperationSurface::HostInvokeOnly
-        );
-        assert_eq!(
-            operation("list_files").unwrap().remote_workspace,
-            stance("get_directory_children"),
-            "the CLI alias inherits the canonical command's stance"
-        );
-        for alias in [
-            "get_workspace_info",
-            "list_persisted_sessions_count",
-            "rename_session",
-        ] {
-            assert_eq!(
-                operation(alias).unwrap().remote_workspace,
-                RemoteWorkspaceStance::Agnostic,
-                "{alias} is a CLI metadata alias and carries an explicit stance"
-            );
-        }
     }
 }

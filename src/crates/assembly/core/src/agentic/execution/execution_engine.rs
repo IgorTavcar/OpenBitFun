@@ -3,8 +3,11 @@
 //! Executes complete dialog turns, managing loops of multiple model rounds
 
 mod context_estimate;
+mod image_history;
 
-use super::context_budget::CompressionTriggerBudget;
+pub(super) use image_history::ImageHistory;
+
+use super::context_budget::{request_budget_with_override, CompressionTriggerBudget};
 use super::model_exchange_trace::{
     prepare_model_exchange_trace_for_workspace, ModelExchangeTraceOperation,
 };
@@ -19,11 +22,10 @@ use crate::agentic::agents::{
     render_direct_tool_listing_body, PrependedPromptReminders, PromptBuilder, PromptBuilderContext,
     RuntimeContextNeeds, ToolListingSections, UserContextPolicy, UserContextSection,
 };
-use crate::agentic::context_normalization::normalize_incomplete_tool_calls;
 use crate::agentic::coordination::scheduler::agent_dialog_turn_image_contexts;
 use crate::agentic::core::{
-    render_system_reminder, InternalReminderKind, Message, MessageContent, MessageHelper,
-    MessageRole, MessageSemanticKind, RequestReasoningTokenPolicy, Session,
+    render_system_reminder, InternalReminderKind, Message, MessageContent, MessageRole,
+    MessageSemanticKind, Session,
 };
 use crate::agentic::events::{AgenticEvent, EventPriority, EventQueue};
 #[cfg(feature = "agent-runtime")]
@@ -32,14 +34,16 @@ use crate::agentic::execution::conditional_instructions::{
 };
 use crate::agentic::execution::types::FinishReason;
 use crate::agentic::image_analysis::image_processing::{
-    process_image_contexts_in_workspace, ImageInputRequirement,
+    process_image_contexts_in_workspace, resolve_vision_model_from_global_config,
+    ImageInputRequirement,
 };
 use crate::agentic::image_analysis::{
     build_multimodal_message_with_images, ImageContextData, ImageLimits,
 };
 use crate::agentic::round_preempt::RoundInjectionKind;
 use crate::agentic::session::{
-    ContextCompressor, SessionManager, SystemPromptCacheIdentity, TokenAnchor, TokenAnchorInput,
+    ContextCompressor, PtcToolCallingGuideCacheIdentity, RuntimeContextCacheIdentity,
+    SessionManager, SystemPromptCacheIdentity, TokenAnchor, TokenAnchorInput,
     UserContextCacheIdentity, DEFAULT_COMPRESSION_CONTRACT_LIMIT,
     INTERRUPTED_TURN_MODEL_BINDING_FINGERPRINT_METADATA_KEY,
     INTERRUPTED_TURN_PERMISSION_MODE_METADATA_KEY,
@@ -54,11 +58,8 @@ use crate::agentic::tools::implementations::{AgentExecutionTool, SkillTool};
 use crate::agentic::tools::product_runtime::{
     collect_product_loaded_deferred_tool_specs, GetToolSpecTool,
 };
-use crate::agentic::tools::{
-    resolve_tool_manifest, tool_context_runtime, ResolvedToolManifest, ToolRuntimeRestrictions,
-};
+use crate::agentic::tools::{tool_context_runtime, ResolvedToolManifest, ToolRuntimeRestrictions};
 use crate::agentic::WorkspaceBinding;
-use crate::infrastructure::ai::get_global_ai_client_factory;
 use crate::infrastructure::ai::reasoning_catalog::reasoning_preset_runtime_fingerprint;
 use crate::native_hooks::{self, NativeHookSessionFacts};
 use crate::service::config::get_global_config_service;
@@ -70,11 +71,11 @@ use crate::service::instruction_context::{
     build_workspace_instruction_files_context_detailed,
     build_workspace_instruction_files_context_with_fs, InstructionContextBuild,
 };
+use crate::util::elapsed_ms_u64;
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use crate::util::token_counter::TokenCounter;
 use crate::util::types::Message as AIMessage;
 use crate::util::types::ToolDefinition;
-use crate::util::{elapsed_ms_u64, truncate_at_char_boundary};
 use dashmap::DashMap;
 use log::{debug, error, info, trace, warn};
 use openbitfun_agent_runtime::permission::PERMISSION_MODE_CONTEXT_KEY;
@@ -91,8 +92,7 @@ use openbitfun_agent_tools::{
 use openbitfun_ai_adapters::ModelExchangeTraceConfig;
 use openbitfun_core_types::{ModelRequestContext, SessionModelBindingPolicy};
 use openbitfun_runtime_ports::{resolve_permission_mode, PermissionMode, PermissionModeLayers};
-use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -119,36 +119,31 @@ fn skill_agent_listing_reminders(
 }
 
 /// The deferred catalog comes from the listing baseline so catalog changes
-/// (for example MCP servers connecting later) arrive as diff reminders instead
-/// of rewriting the request head. Baselines that list no deferred tools,
-/// including those persisted before deferred tools were tracked, keep
-/// rendering the current catalog.
+/// (for example MCP servers connecting or disconnecting later) arrive as tail
+/// diff reminders instead of rewriting or dropping the request head.
 fn deferred_tool_listing_reminder(
     current_tool_sections: &ToolListingSections,
     baseline_tool_sections: Option<&ToolListingSections>,
 ) -> Option<String> {
-    current_tool_sections.deferred_tool_listing.as_ref()?;
-    match baseline_tool_sections.and_then(|sections| sections.deferred_tool_listing.clone()) {
-        Some(baseline_listing) => ToolListingSections {
-            deferred_tool_listing: Some(baseline_listing),
-            ..current_tool_sections.clone()
-        }
-        .render_deferred_tool_listing_reminder(),
-        None => current_tool_sections.render_deferred_tool_listing_reminder(),
+    let current_deferred = current_tool_sections.deferred_tool_listing.as_deref()?;
+    let deferred_tool_listing = baseline_tool_sections
+        .and_then(|sections| sections.deferred_tool_listing.as_deref())
+        .unwrap_or(current_deferred);
+    ToolListingSections {
+        deferred_tool_listing: Some(deferred_tool_listing.to_string()),
+        ..Default::default()
     }
+    .render_deferred_tool_listing_reminder()
 }
 
-fn reached_fixed_model_round_limit(max_rounds: usize, completed_rounds: usize) -> bool {
-    max_rounds > 0 && completed_rounds >= max_rounds
-}
+#[cfg(test)]
+use openbitfun_agent_runtime::turn_execution::reached_fixed_model_round_limit;
+use openbitfun_agent_runtime::turn_execution::{RoundOutput, ToolFailureRecovery, TurnExecution};
 
 fn runtime_context_needs_for_manifest(manifest: &ResolvedToolManifest) -> RuntimeContextNeeds {
-    RuntimeContextNeeds::from_tool_names(
-        manifest
-            .tool_definitions
-            .iter()
-            .map(|definition| definition.name.as_str()),
-    )
+    let mut needs = RuntimeContextNeeds::from_tool_names(manifest.all_visible_tool_names());
+    needs.whiteboard &= manifest.whiteboard_skill.is_none();
+    needs
 }
 
 fn resolve_round_permission_mode(
@@ -196,7 +191,7 @@ impl Default for ExecutionEngineConfig {
     fn default() -> Self {
         Self {
             max_rounds: crate::service::config::types::DEFAULT_MAX_ROUNDS,
-            max_consecutive_same_tool: 3,
+            max_consecutive_same_tool: TurnExecution::DEFAULT_FAILURE_THRESHOLD,
         }
     }
 }
@@ -417,7 +412,7 @@ impl ContextHealthSnapshot {
     }
 
     fn log(&self, session_id: &str, turn_id: &str, round_index: usize, stage: &str) {
-        debug!(
+        trace!(
             "Context health snapshot: session_id={}, turn_id={}, round_index={}, stage={}, token_usage={:.3}, full_compression_count={}, compression_failure_count={}, repeated_tool_signature_count={}, consecutive_failed_commands={}",
             session_id,
             turn_id,
@@ -480,23 +475,7 @@ impl ContextHealthSnapshot {
             return None;
         }
 
-        Some(Self::tool_result_failed(result, *is_error))
-    }
-
-    fn tool_result_failed(result: &serde_json::Value, is_error: bool) -> bool {
-        is_error
-            || Self::bool_field(result, "timed_out") == Some(true)
-            || Self::bool_field(result, "interrupted") == Some(true)
-            || Self::bool_field(result, "success") == Some(false)
-            || Self::numeric_field(result, "exit_code").is_some_and(|code| code != 0)
-    }
-
-    fn bool_field(value: &serde_json::Value, key: &str) -> Option<bool> {
-        value.get(key).and_then(|field| field.as_bool())
-    }
-
-    fn numeric_field(value: &serde_json::Value, key: &str) -> Option<i64> {
-        value.get(key).and_then(|field| field.as_i64())
+        Some(TurnExecution::tool_result_failed(result, *is_error))
     }
 }
 
@@ -520,6 +499,7 @@ struct TokenAnchorPressureDetails {
 
 #[derive(Debug, Clone, Copy)]
 struct TokenPressureSnapshot {
+    image_history: ImageHistory,
     total_tokens: usize,
     system_tokens: usize,
     tool_tokens: usize,
@@ -530,6 +510,78 @@ struct TokenPressureSnapshot {
     output_reserve_tokens: usize,
     safety_reserve_tokens: usize,
     usage_ratio: f32,
+}
+
+impl TokenPressureSnapshot {
+    fn fixed_tokens(&self) -> [usize; 3] {
+        [
+            self.system_tokens,
+            self.tool_tokens,
+            self.prepended_reminder_tokens,
+        ]
+    }
+
+    fn check_fixed_input_fits(&self) -> OpenBitFunResult<()> {
+        let available = self
+            .context_window
+            .saturating_sub(self.output_reserve_tokens);
+        if self
+            .system_tokens
+            .saturating_add(self.tool_tokens)
+            .saturating_add(self.prepended_reminder_tokens)
+            > available
+        {
+            return Err(OpenBitFunError::AIClient(format!(
+                "Fixed context exceeds the available input budget: system_tokens={}, tool_tokens={}, prepended_reminder_tokens={}, available_input_tokens={}, output_reserve={}",
+                self.system_tokens, self.tool_tokens, self.prepended_reminder_tokens, available, self.output_reserve_tokens
+            )));
+        }
+        Ok(())
+    }
+
+    fn trigger_budget(&self) -> CompressionTriggerBudget {
+        CompressionTriggerBudget {
+            context_window: self.context_window,
+            input_limit: self.input_limit,
+            output_reserve_tokens: self.output_reserve_tokens,
+            safety_reserve_tokens: self.safety_reserve_tokens,
+        }
+    }
+}
+
+/// A rejected summary is only evidence about the history and budget it saw.
+struct NoGainHistory {
+    conversation_ids: Vec<String>,
+    model_id: String,
+    budget: CompressionTriggerBudget,
+    fixed_tokens: [usize; 3],
+}
+
+impl NoGainHistory {
+    fn new(messages: &[Message], model_id: &str, pressure: TokenPressureSnapshot) -> Self {
+        Self {
+            conversation_ids: ContextCompressor::canonical_conversation(messages)
+                .map(|m| m.id.clone())
+                .collect(),
+            model_id: model_id.to_owned(),
+            budget: pressure.trigger_budget(),
+            fixed_tokens: pressure.fixed_tokens(),
+        }
+    }
+
+    fn matches(
+        &self,
+        messages: &[Message],
+        model_id: &str,
+        pressure: TokenPressureSnapshot,
+    ) -> bool {
+        self.model_id == model_id
+            && self.budget == pressure.trigger_budget()
+            && self.fixed_tokens == pressure.fixed_tokens()
+            && ContextCompressor::canonical_conversation(messages)
+                .map(|m| &m.id)
+                .eq(self.conversation_ids.iter())
+    }
 }
 
 // Fields are declared in reverse parameter order so dropping an unconsumed
@@ -548,6 +600,7 @@ struct TurnPromptScaffoldInput<'a> {
 struct FinalizeRoundInput<'a> {
     permission_constraints: openbitfun_runtime_ports::PermissionConstraintLayer,
     context_window: usize,
+    omit_replayed_uploads: bool,
     tool_definitions: Option<Vec<ToolDefinition>>,
     reminder_text: &'a str,
     messages: &'a [Message],
@@ -572,6 +625,7 @@ mod compression_job;
 mod compression_lifecycle;
 
 use compression_job::{CompressionJob, PrefetchedCompression};
+use compression_lifecycle::AutoCompressionOutcome;
 
 struct CompressionModelSummaryInput<'a> {
     trace_config: Option<ModelExchangeTraceConfig>,
@@ -641,8 +695,14 @@ struct RoundExecutionModel {
     routing: Option<openbitfun_events::agentic::ModelRoutingDecision>,
 }
 
+#[async_trait::async_trait]
+pub(crate) trait TurnPostprocessor: Send + Sync {
+    async fn on_completion(&self, agent_type: &str, context: &ExecutionContext, completed: bool);
+}
+
 /// Execution engine
 pub struct ExecutionEngine {
+    turn_postprocessor: Option<Arc<dyn TurnPostprocessor>>,
     round_executor: Arc<RoundExecutor>,
     event_queue: Arc<EventQueue>,
     session_manager: Arc<SessionManager>,
@@ -674,6 +734,7 @@ impl ExecutionEngine {
             output_schema: context
                 .get(openbitfun_runtime_ports::OUTPUT_SCHEMA_CONTEXT_KEY)
                 .and_then(|schema| serde_json::from_str(schema).ok()),
+            ..Default::default()
         }
     }
 
@@ -725,16 +786,35 @@ impl ExecutionEngine {
         context_compressor: Arc<ContextCompressor>,
         config: ExecutionEngineConfig,
     ) -> Self {
-        Self {
+        Self::with_turn_postprocessor(
             round_executor,
             event_queue,
+            session_manager,
+            context_compressor,
+            config,
+            crate::agentic::system::product_turn_postprocessor(),
+        )
+    }
+
+    pub(crate) fn with_turn_postprocessor(
+        round_executor: Arc<RoundExecutor>,
+        event_queue: Arc<EventQueue>,
+        session_manager: Arc<SessionManager>,
+        context_compressor: Arc<ContextCompressor>,
+        config: ExecutionEngineConfig,
+        turn_postprocessor: Option<Arc<dyn TurnPostprocessor>>,
+    ) -> Self {
+        Self {
+            turn_postprocessor,
+            round_executor,
+            event_queue,
+            model_pools: session_manager.model_pools.clone(),
             session_manager,
             context_compressor,
             config,
             round_model_router: None,
             generation_messages: DashMap::new(),
             prompt_suggestions: PromptSuggestionRuntime::new(),
-            model_pools: Arc::new(super::model_pool::ModelPoolRuntime::default()),
         }
     }
 
@@ -766,23 +846,23 @@ impl ExecutionEngine {
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
     ) -> usize {
-        MessageHelper::estimate_request_tokens(
-            messages,
-            tools,
-            RequestReasoningTokenPolicy::LatestTurnOnly,
-        )
+        // Reasoned text is replayed verbatim on the wire, so every historical
+        // turn's reasoning_content is real input pressure. Counting only the
+        // live turn under-reported requests by the whole replayed reasoning
+        // history, which let sessions reach provider limits before any
+        // compression layer noticed.
+        // Count message bodies with the same projection as a calibrated tail.
+        // TokenCounter supplies the request framing and tool definitions.
+        Self::estimate_tail_tokens(messages) + TokenCounter::estimate_request_tokens(&[], tools)
     }
 
     /// Estimate request pressure for compression decisions.
     ///
-    /// `total_tokens` tracks the whole provider request input. The snapshot also
-    /// keeps the mutable conversation portion and fixed scaffold overhead
-    /// available for diagnostics, while the trigger decision reserves output and
-    /// safety budget from the full context window.
+    /// Count replayed text, reasoning and image dimensions before reserving room
+    /// for output. The transport can further reduce the outgoing byte payload.
     fn estimate_auto_compression_pressure(
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
-        context_window: usize,
         trigger_budget: CompressionTriggerBudget,
         prepended_reminder_tokens: usize,
     ) -> TokenPressureSnapshot {
@@ -792,7 +872,6 @@ impl ExecutionEngine {
             total_tokens,
             messages,
             tools,
-            context_window,
             trigger_budget,
             prepended_reminder_tokens,
         )
@@ -801,16 +880,14 @@ impl ExecutionEngine {
     fn estimate_auto_compression_pressure_with_anchor(
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
-        context_window: usize,
         trigger_budget: CompressionTriggerBudget,
         anchor: Option<&TokenAnchor>,
         prepended_reminder_tokens: usize,
     ) -> (TokenPressureSnapshot, Option<TokenAnchorPressureDetails>) {
-        let Some(anchor) = anchor else {
+        let Some(anchor) = anchor.filter(|anchor| anchor.prefix_is_text_only(messages)) else {
             let snapshot = Self::estimate_auto_compression_pressure(
                 messages,
                 tools,
-                context_window,
                 trigger_budget,
                 prepended_reminder_tokens,
             );
@@ -843,7 +920,6 @@ impl ExecutionEngine {
             total_tokens,
             messages,
             tools,
-            context_window,
             trigger_budget,
             prepended_reminder_tokens,
         );
@@ -865,19 +941,24 @@ impl ExecutionEngine {
                 current_prepended_reminder_tokens: prepended_reminder_tokens,
                 prepended_reminder_delta: prepended_reminder_tokens as isize
                     - anchor.prepended_reminder_tokens_at_anchor as isize,
-                tail_tokens,
+                tail_tokens: snapshot.total_tokens.saturating_sub(adjusted_anchor_tokens),
             }),
         )
     }
 
     fn token_pressure_snapshot_from_total(
-        total_tokens: usize,
+        mut total_tokens: usize,
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
-        context_window: usize,
         trigger_budget: CompressionTriggerBudget,
         prepended_reminder_tokens: usize,
     ) -> TokenPressureSnapshot {
+        let mut image_history = ImageHistory::new(messages);
+        // Reclaim optional pixels before deciding whether to summarize the conversation.
+        // This also applies when the session has disabled automatic compression.
+        if total_tokens >= trigger_budget.input_limit {
+            total_tokens = total_tokens.saturating_sub(image_history.omit_past_uploads(messages));
+        }
         let system_tokens = messages
             .first()
             .filter(|message| message.role == MessageRole::System)
@@ -890,8 +971,10 @@ impl ExecutionEngine {
             .saturating_add(tool_tokens)
             .saturating_add(prepended_reminder_tokens);
         let conversation_tokens = total_tokens.saturating_sub(reserved_overhead);
+        let context_window = trigger_budget.context_window;
         let usage_ratio = ContextHealthSnapshot::token_usage_ratio(total_tokens, context_window);
         TokenPressureSnapshot {
+            image_history,
             total_tokens,
             system_tokens,
             tool_tokens,
@@ -903,13 +986,6 @@ impl ExecutionEngine {
             safety_reserve_tokens: trigger_budget.safety_reserve_tokens,
             usage_ratio,
         }
-    }
-
-    fn compression_trigger_budget(
-        context_window: usize,
-        configured_max_tokens: Option<u32>,
-    ) -> CompressionTriggerBudget {
-        CompressionTriggerBudget::for_model(context_window, configured_max_tokens)
     }
 
     fn prepended_reminder_tokens_for_pressure(prepended_reminders: &[&str]) -> usize {
@@ -933,9 +1009,13 @@ impl ExecutionEngine {
     }
 
     fn estimate_tail_tokens(messages: &[Message]) -> usize {
+        // A calibration anchor covers a text-only prefix. The tail therefore
+        // contains every image and any assistant reply that consumed it.
+        let history = ImageHistory::new(messages);
         messages
             .iter()
-            .map(|message| message.estimate_tokens_with_reasoning(true))
+            .enumerate()
+            .map(|(index, message)| history.estimate_tokens(index, message))
             .sum()
     }
 
@@ -945,100 +1025,6 @@ impl ExecutionEngine {
         } else {
             base.saturating_sub(old - new)
         }
-    }
-
-    fn tool_signature_args_summary(args_str: &str) -> String {
-        if args_str.len() <= 128 {
-            return args_str.to_string();
-        }
-
-        let args_hash = hex::encode(Sha256::digest(args_str.as_bytes()));
-        format!(
-            "{}..#{}:sha256={}",
-            truncate_at_char_boundary(args_str, 64),
-            args_str.len(),
-            args_hash
-        )
-    }
-
-    fn tool_call_signature(tool_calls: &[crate::agentic::core::ToolCall]) -> Option<String> {
-        if tool_calls.is_empty() {
-            return None;
-        }
-
-        let mut signatures: Vec<String> = tool_calls
-            .iter()
-            .map(|tool_call| {
-                let arguments = tool_call.arguments.to_string();
-                let arguments_summary = Self::tool_signature_args_summary(&arguments);
-                format!("{}:{}", tool_call.tool_name, arguments_summary)
-            })
-            .collect();
-        signatures.sort();
-        Some(signatures.join("|"))
-    }
-
-    fn failed_tool_round_signature(
-        tool_calls: &[crate::agentic::core::ToolCall],
-        tool_result_messages: &[Message],
-    ) -> Option<String> {
-        if tool_result_messages.is_empty()
-            || !tool_result_messages.iter().all(|message| {
-                let MessageContent::ToolResult {
-                    result, is_error, ..
-                } = &message.content
-                else {
-                    return false;
-                };
-                ContextHealthSnapshot::tool_result_failed(result, *is_error)
-            })
-        {
-            return None;
-        }
-
-        Self::tool_call_signature(tool_calls)
-    }
-
-    /// Whether a partial stream recovery should trigger a continuation round
-    /// instead of treating truncated assistant text as the final answer.
-    ///
-    /// User-initiated cancellation is excluded; all other partial recoveries
-    /// (idle timeout, watchdog timeout, mid-stream errors) may continue.
-    fn should_continue_after_partial_response(reason: &str) -> bool {
-        let lower = reason.to_ascii_lowercase();
-        !lower.contains("cancelled")
-    }
-
-    /// Detect periodic tool-signature loops in the trailing window.
-    ///
-    /// Returns `true` when the last `2 * threshold` rounds contain at most
-    /// `threshold` distinct signatures AND every signature in that window
-    /// appeared at least twice. Such windows have no new exploration and
-    /// represent the model toggling between a small fixed set of calls
-    /// (e.g. `A-B-A-B-A-B`, `A-B-C-A-B-C`).
-    ///
-    /// The window length is `2 * threshold` (rather than `threshold`) so the
-    /// strict consecutive check (`windows(2).all(eq)`) keeps owning the
-    /// `A-A-A` case at threshold rounds, and this detector only fires once
-    /// the alternating pattern has had room to repeat.
-    fn is_periodic_tool_signature_loop(recent_signatures: &[String], threshold: usize) -> bool {
-        let threshold = threshold.max(1);
-        let window_size = threshold.saturating_mul(2);
-        if window_size == 0 || recent_signatures.len() < window_size {
-            return false;
-        }
-
-        let tail = &recent_signatures[recent_signatures.len() - window_size..];
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for sig in tail {
-            *counts.entry(sig.as_str()).or_insert(0) += 1;
-        }
-
-        if counts.len() > threshold {
-            return false;
-        }
-
-        counts.values().all(|&count| count >= 2)
     }
 
     fn assistant_has_tool_calls(message: &Message) -> bool {
@@ -1071,25 +1057,6 @@ impl ExecutionEngine {
         restrictions
     }
 
-    fn build_local_final_response_message(reason: &str) -> String {
-        match reason {
-            "repeated_tool_failures" => {
-                "I'm stopping here because repeated tool failures prevented further progress in this turn.".to_string()
-            }
-            "max_rounds" => {
-                "I'm stopping here because this turn reached its round limit before I could complete a final response.".to_string()
-            }
-            _ => "I'm stopping here because this turn could not be completed successfully.".to_string(),
-        }
-    }
-
-    fn should_mark_has_final_response(
-        has_assistant_message: bool,
-        used_local_final_response_synthesis: bool,
-    ) -> bool {
-        has_assistant_message && !used_local_final_response_synthesis
-    }
-
     fn build_finalize_cache_anchor_messages(turn_id: &str, reminder_text: &str) -> Vec<Message> {
         vec![
             Message::internal_reminder(
@@ -1116,90 +1083,22 @@ impl ExecutionEngine {
     ) -> Vec<Message> {
         use crate::agentic::core::MessageRole;
 
-        // Separate preserved head (system + first user) from droppable body.
-        let mut preserved: Vec<Message> = Vec::new();
-        let mut droppable: Vec<Message> = Vec::new();
-        let mut seen_first_user = false;
-
-        for msg in messages {
-            if !seen_first_user {
-                let is_user = msg.role == MessageRole::User;
-                preserved.push(msg);
-                if is_user {
-                    seen_first_user = true;
-                }
-            } else {
-                droppable.push(msg);
-            }
-        }
-
-        if droppable.is_empty() {
-            return preserved;
-        }
-
-        // Group droppable messages into API rounds.
-        // An API round starts with an Assistant message and includes all
-        // following Tool messages until the next Assistant or User message.
-        let mut rounds: Vec<Vec<Message>> = Vec::new();
-        for msg in droppable {
-            match msg.role {
-                MessageRole::Assistant => {
-                    rounds.push(vec![msg]);
-                }
-                MessageRole::Tool => {
-                    if let Some(last_round) = rounds.last_mut() {
-                        last_round.push(msg);
-                    } else {
-                        rounds.push(vec![msg]);
-                    }
-                }
-                _ => {
-                    rounds.push(vec![msg]);
-                }
-            }
-        }
-
-        // Drop rounds from the front until we fit.
-        let tool_tokens = tools
-            .map(TokenCounter::estimate_tool_definitions_tokens)
-            .unwrap_or(0);
-        let preserved_tokens: usize = preserved
-            .iter()
-            .map(|m| m.estimate_tokens_with_reasoning(true))
-            .sum::<usize>()
-            + tool_tokens
-            + prepended_reminder_tokens
-            + 3;
-
-        let mut kept_start = 0;
-        let mut total_tokens = preserved_tokens
-            + rounds
-                .iter()
-                .flat_map(|r| r.iter())
-                .map(|m| m.estimate_tokens_with_reasoning(true))
-                .sum::<usize>();
-
-        while total_tokens > context_window && kept_start < rounds.len() {
-            let round_tokens: usize = rounds[kept_start]
-                .iter()
-                .map(|m| m.estimate_tokens_with_reasoning(true))
-                .sum();
-            total_tokens -= round_tokens;
-            kept_start += 1;
-        }
-
-        if kept_start > 0 {
-            warn!(
-                "Emergency truncation dropped {} API round(s) from context head",
-                kept_start
-            );
-        }
-
-        let mut result = preserved;
-        for round in rounds.into_iter().skip(kept_start) {
-            result.extend(round);
-        }
-        result
+        openbitfun_agent_runtime::turn_execution::context::trim_history(
+            messages,
+            context_window,
+            |message| message.role == MessageRole::User,
+            |message| message.role == MessageRole::Tool,
+            // This fallback removes entire rounds. Let the transport bound image bytes
+            // without losing the accompanying user instruction or tool result.
+            |message| message.estimate_non_image_tokens_with_reasoning(true),
+            || {
+                tools
+                    .map(TokenCounter::estimate_tool_definitions_tokens)
+                    .unwrap_or(0)
+                    + prepended_reminder_tokens
+                    + 3
+            },
+        )
     }
 
     fn is_redacted_image_context(image: &ImageContextData) -> bool {
@@ -1256,56 +1155,6 @@ impl ExecutionEngine {
         }
 
         Self::is_recoverable_historical_image_error(err)
-    }
-
-    fn resolve_configured_model_id(
-        ai_config: &crate::service::config::types::AIConfig,
-        model_id: &str,
-    ) -> String {
-        let trimmed = model_id.trim();
-        let selector = if trimmed.is_empty() || trimmed == "default" {
-            "primary"
-        } else {
-            trimmed
-        };
-        ai_config
-            .resolve_model_selection(selector)
-            .or_else(|| ai_config.resolve_model_selection("primary"))
-            .unwrap_or_else(|| selector.to_string())
-    }
-
-    fn resolve_model_id_for_turn_selection(
-        ai_config: &crate::service::config::types::AIConfig,
-        configured_model_id: &str,
-        frozen_model_id: Option<&str>,
-    ) -> OpenBitFunResult<String> {
-        if let Some(frozen_model_id) = frozen_model_id
-            .map(str::trim)
-            .filter(|model_id| !model_id.is_empty())
-        {
-            return ai_config
-                .resolve_model_reference(frozen_model_id)
-                .ok_or_else(|| {
-                    OpenBitFunError::Validation(format!(
-                        "Frozen dialog turn model contract is unavailable: {frozen_model_id}"
-                    ))
-                });
-        }
-
-        let configured_model_id = configured_model_id.trim();
-        let selector = if configured_model_id.is_empty() || configured_model_id == "default" {
-            "primary"
-        } else {
-            configured_model_id
-        };
-        ai_config
-            .resolve_model_selection(selector)
-            .or_else(|| ai_config.resolve_model_selection("primary"))
-            .ok_or_else(|| {
-                OpenBitFunError::AIClient(
-                    "Dialog turn model could not resolve a concrete primary model".to_string(),
-                )
-            })
     }
 
     fn validate_frozen_reasoning_contract(
@@ -1430,65 +1279,71 @@ impl ExecutionEngine {
 
     async fn resolve_primary_model_context(
         model_id: &str,
-        model_binding_policy: SessionModelBindingPolicy,
         ai_client_model: &str,
         ai_client_api_format: &str,
         unavailable_log_message: &str,
     ) -> PrimaryModelFacts {
-        let config_service = get_global_config_service().await.ok();
-        if let Some(service) = config_service {
-            let ai_config: crate::service::config::types::AIConfig =
-                service.get_config(Some("ai")).await.unwrap_or_default();
-
-            let resolved_id = if matches!(
-                model_binding_policy,
-                SessionModelBindingPolicy::ApprovedImmutable
-            ) {
-                ai_config
-                    .resolve_model_reference(model_id)
-                    .unwrap_or_else(|| model_id.to_string())
-            } else {
-                Self::resolve_configured_model_id(&ai_config, model_id)
-            };
-            let model_cfg = ai_config.models.iter().find(|m| m.id == resolved_id);
-
-            let supports = model_cfg.is_some_and(|m| {
-                m.capabilities
-                    .iter()
-                    .any(|cap| matches!(cap, ModelCapability::ImageUnderstanding))
-                    || matches!(m.category, ModelCategory::Multimodal)
-            });
-
-            PrimaryModelFacts::new(resolved_id, ai_client_model, ai_client_api_format, supports)
-        } else {
-            warn!("{}", unavailable_log_message);
-            PrimaryModelFacts::new(model_id, ai_client_model, ai_client_api_format, false)
-        }
+        // The client is already bound to a concrete model. Its capabilities
+        // must come from that entry, including models installed by the fleet.
+        let supports_images = match SessionManager::load_ai_config_for_model_resolution().await {
+            Some(config) => config.models.iter().any(|model| {
+                model.id == model_id
+                    && model.enabled
+                    && (model
+                        .capabilities
+                        .contains(&ModelCapability::ImageUnderstanding)
+                        || matches!(model.category, ModelCategory::Multimodal))
+            }),
+            None => {
+                warn!("{}", unavailable_log_message);
+                false
+            }
+        };
+        PrimaryModelFacts::new(
+            model_id,
+            ai_client_model,
+            ai_client_api_format,
+            supports_images,
+        )
     }
 
     async fn build_tool_listing_sections(
         manifest: &ResolvedToolManifest,
         tool_context: &crate::agentic::tools::framework::ToolUseContext,
     ) -> ToolListingSections {
-        let has_tool_definition = |tool_name: &str| {
-            manifest
+        let has_native_get_tool_spec = !manifest.is_ptc_mode()
+            && manifest
                 .tool_definitions
                 .iter()
-                .any(|definition| definition.name == tool_name)
-        };
+                .any(|definition| definition.name == "GetToolSpec");
 
         ToolListingSections {
-            skill_listing: if has_tool_definition("Skill") {
-                SkillTool::build_available_skills_context_section(Some(tool_context)).await
-            } else {
+            skill_listing: if !manifest.exposes_direct_tool("Skill") {
                 None
+            } else if manifest.exposes_direct_tool("FindSkill") {
+                let mut section = SkillTool::core_capability_context_section();
+                if let Some(board) = manifest.whiteboard_skill.as_ref() {
+                    section.push('\n');
+                    section.push_str(
+                        &crate::agentic::skill_agent_snapshot::render_full_skill_listing_body(
+                            std::slice::from_ref(board),
+                        ),
+                    );
+                }
+                Some(section)
+            } else {
+                SkillTool::build_available_skills_context_section(Some(tool_context)).await
             },
-            agent_listing: if has_tool_definition("Task") || has_tool_definition("AgentSpawn") {
+            agent_listing: if manifest.exposes_direct_tool("Task")
+                || manifest.exposes_direct_tool("AgentSpawn")
+            {
                 AgentExecutionTool::build_available_agents_context_section(Some(tool_context)).await
             } else {
                 None
             },
-            direct_tool_listing: (!manifest.deferred_tool_names.is_empty()).then(|| {
+            direct_tool_listing: (!manifest.is_ptc_mode()
+                && !manifest.deferred_tool_names.is_empty())
+            .then(|| {
                 render_direct_tool_listing_body(
                     manifest
                         .tool_definitions
@@ -1496,7 +1351,7 @@ impl ExecutionEngine {
                         .map(|definition| definition.name.as_str()),
                 )
             }),
-            deferred_tool_listing: if has_tool_definition("GetToolSpec") {
+            deferred_tool_listing: if has_native_get_tool_spec {
                 GetToolSpecTool::build_deferred_tools_context_section(
                     &manifest.deferred_tool_summaries,
                 )
@@ -1652,17 +1507,29 @@ impl ExecutionEngine {
             );
         }
         let user_context_identity = {
-            let base_identity = current_agent.user_context_cache_identity();
+            let mut key = current_agent.user_context_cache_identity().scope_key;
             // Append the remote connection to the cache scope so a failed overlay
             // (cached without remote hints) does not persist across reconnects.
             if let Some(connection) = &remote_connection_for_cache {
-                UserContextCacheIdentity::new(format!(
-                    "{}|remote:{}",
-                    base_identity.scope_key, connection
-                ))
-            } else {
-                base_identity
+                key.push_str("|remote:");
+                key.push_str(connection);
             }
+            if prompt_context.include_workspace_persona {
+                if prompt_context.remote_execution.is_some() {
+                    key.push_str("|persona:remote");
+                } else {
+                    let persona_text = crate::service::bootstrap::build_workspace_persona_prompt(
+                        std::path::Path::new(&prompt_context.workspace_path),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                    let digest = <sha2::Sha256 as sha2::Digest>::digest(persona_text.as_bytes());
+                    key.push_str(&format!("|persona:{digest:x}"));
+                }
+            }
+            UserContextCacheIdentity::new(key)
         };
         let user_context = if let Some(cached_user_context) = self
             .session_manager
@@ -1687,7 +1554,7 @@ impl ExecutionEngine {
             let (built_user_context, cacheable) = Self::build_user_context_for_cache_miss(
                 execution_context.workspace.as_ref(),
                 execution_context.workspace_services.as_ref(),
-                prompt_context,
+                prompt_context.clone(),
                 &user_context_policy,
             )
             .await;
@@ -1717,16 +1584,112 @@ impl ExecutionEngine {
             }
             built_user_context
         };
-        let runtime_context = prompt_builder.build_runtime_context_reminder().await;
-        let (skill_listing, agent_listing) =
-            skill_agent_listing_reminders(baseline_tool_sections.as_ref());
+        let runtime_context_identity = {
+            let mut key = format!(
+                "agent:{}|needs:{}|vision:{}",
+                current_agent.name(),
+                prompt_context.runtime_context_needs.cache_key_suffix(),
+                match prompt_context.supports_image_understanding {
+                    Some(true) => "1",
+                    Some(false) => "0",
+                    None => "u",
+                }
+            );
+            if let Some(remote) = prompt_context.remote_execution.as_ref() {
+                key.push_str("|remote:");
+                key.push_str(&remote.connection_display_name.replace('|', "/"));
+            }
+            if prompt_context.include_deep_research_session {
+                key.push_str("|research:");
+                key.push_str(session_id);
+                key.push_str("|rfd:");
+                key.push_str(if prompt_context.remote_file_delivery_channel {
+                    "1"
+                } else {
+                    "0"
+                });
+            }
+            RuntimeContextCacheIdentity::new(key)
+        };
+        let runtime_context = if let Some(cached_runtime_context) = self
+            .session_manager
+            .cached_runtime_context(session_id, &runtime_context_identity)
+            .await
+        {
+            debug!(
+                "Runtime context cache hit: session_id={}, scope_key={}",
+                session_id, runtime_context_identity.scope_key
+            );
+            Some(cached_runtime_context)
+        } else {
+            let built_runtime_context = prompt_builder.build_runtime_context_reminder().await;
+            if let Some(ref runtime_context) = built_runtime_context {
+                self.session_manager
+                    .remember_runtime_context(
+                        session_id,
+                        runtime_context_identity,
+                        runtime_context.clone(),
+                    )
+                    .await;
+            }
+            built_runtime_context
+        };
+        let ptc_tool_calling_guide =
+            if let Some(current_guide) = current_tool_sections.ptc_tool_calling_guide.as_ref() {
+                let mut guide_key = format!(
+                    "agent:{}|lang:{}|vision:{}",
+                    current_agent.name(),
+                    execution_context
+                        .context
+                        .get("ptc_language")
+                        .map(String::as_str)
+                        .unwrap_or("typescript"),
+                    match prompt_context.supports_image_understanding {
+                        Some(true) => "1",
+                        Some(false) => "0",
+                        None => "u",
+                    }
+                );
+                if let Some(remote) = prompt_context.remote_execution.as_ref() {
+                    guide_key.push_str("|remote:");
+                    guide_key.push_str(&remote.connection_display_name.replace('|', "/"));
+                }
+                let guide_identity = PtcToolCallingGuideCacheIdentity::new(guide_key);
+                if let Some(cached_guide) = self
+                    .session_manager
+                    .cached_ptc_tool_calling_guide(session_id, &guide_identity)
+                    .await
+                {
+                    debug!(
+                        "PTC tool calling guide cache hit: session_id={}, scope_key={}",
+                        session_id, guide_identity.scope_key
+                    );
+                    Some(cached_guide)
+                } else {
+                    self.session_manager
+                        .remember_ptc_tool_calling_guide(
+                            session_id,
+                            guide_identity,
+                            current_guide.clone(),
+                        )
+                        .await;
+                    Some(current_guide.clone())
+                }
+            } else {
+                None
+            };
+        let (skill_listing, agent_listing) = skill_agent_listing_reminders(
+            baseline_tool_sections
+                .as_ref()
+                .or(Some(&current_tool_sections)),
+        );
 
         PrependedPromptReminders {
             deferred_tool_listing: deferred_tool_listing_reminder(
                 &current_tool_sections,
                 baseline_tool_sections.as_ref(),
             ),
-            ptc_tool_calling_guide: current_tool_sections.ptc_tool_calling_guide.clone(),
+            ptc_tool_calling_guide,
             skill_listing,
             agent_listing,
             runtime_context,
@@ -1741,30 +1704,24 @@ impl ExecutionEngine {
         prompt_context: Option<&PromptBuilderContext>,
         prompt_policy_id: Option<&str>,
     ) -> OpenBitFunResult<String> {
-        // The GenUI profile is a fixed product route, just like the upstream
-        // Open Intelligent UI pages. Keep its official lang-core prompt in the
-        // system message, but scope it to the GenerativeUI tool because OpenBitFun
-        // still runs a general agent whose outer response is a JSON tool call.
-        // Include the profile in the cache key so changing the setting cannot
-        // reuse a prompt generated for the previous component library.
-        let genui_scope = "|genui-profile:disabled";
-        let identity = match prompt_policy_id {
-            Some(policy_id) => {
-                SystemPromptCacheIdentity::new(format!("harness:{policy_id}{genui_scope}"))
-            }
-            None => prompt_context
-                .map(|context| {
-                    let mut identity =
-                        current_agent.system_prompt_cache_identity(context.model_name.as_deref());
-                    identity.scope_key.push_str(&genui_scope);
-                    identity
-                })
-                .unwrap_or_else(|| {
-                    let mut identity = current_agent.system_prompt_cache_identity(None);
-                    identity.scope_key.push_str(&genui_scope);
-                    identity
-                }),
+        let base_identity = match prompt_policy_id {
+            Some(policy_id) => SystemPromptCacheIdentity::new(format!("harness:{policy_id}")),
+            None => current_agent.system_prompt_cache_identity(
+                prompt_context.and_then(|context| context.model_name.as_deref()),
+            ),
         };
+        let language_code = crate::service::config::get_app_language_code().await;
+        let mut scope_key = format!("{}|lang:{}", base_identity.scope_key, language_code);
+        if let Some(ctx) = prompt_context {
+            scope_key.push_str(&format!(
+                "|remote:{}|cu:{}|ch:{}|mb:{}",
+                u8::from(ctx.remote_execution.is_some()),
+                u8::from(ctx.runtime_context_needs.computer_use),
+                u8::from(ctx.runtime_context_needs.control_hub),
+                u8::from(ctx.runtime_context_needs.miniapp_browser),
+            ));
+        }
+        let identity = SystemPromptCacheIdentity::new(scope_key);
 
         if let Some(cached_system_prompt) = self
             .session_manager
@@ -1822,7 +1779,11 @@ impl ExecutionEngine {
             input.runtime_context_needs,
             &input.current_agent.user_context_policy(),
         )
-        .await;
+        .await
+        .map(|ctx| {
+            ctx.with_workspace_persona(input.current_agent.id() == "Claw")
+                .with_deep_research_session(input.current_agent.id() == "DeepResearch")
+        });
         let prepended_prompt_reminders = self
             .build_cached_prepended_prompt_reminders(
                 input.context,
@@ -1830,7 +1791,7 @@ impl ExecutionEngine {
                 prompt_context.as_ref(),
             )
             .await;
-        let system_prompt = self
+        let mut system_prompt = self
             .resolve_cached_system_prompt(
                 &input.context.session_id,
                 input.current_agent,
@@ -1839,6 +1800,14 @@ impl ExecutionEngine {
             )
             .await?;
 
+        // Keep whiteboard guidance stable across turns and panel visibility changes
+        // so the model can reuse the conversation prefix.
+        if input.runtime_context_needs.whiteboard {
+            if let Some(guidance) = get_embedded_prompt("session_whiteboard") {
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(guidance);
+            }
+        }
         Self::log_turn_prompt_scaffold(
             &input.context.session_id,
             &input.context.dialog_turn_id,
@@ -1911,10 +1880,12 @@ impl ExecutionEngine {
     /// checked separately by ImageInputRequirement::validate.
     pub(crate) async fn resolve_image_input_requirement(
         messages: &[Message],
+        current_turn_start: usize,
         tools_enabled: bool,
         tool_context: &ToolUseContext,
     ) -> ImageInputRequirement {
-        let requirement = Self::image_input_requirement(messages, tools_enabled);
+        let requirement =
+            Self::image_input_requirement(messages, current_turn_start, tools_enabled);
         if requirement != ImageInputRequirement::NativeOrAnalysisTool {
             return requirement;
         }
@@ -1926,13 +1897,7 @@ impl ExecutionEngine {
             )
             .await;
         let mut tool_context = tool_context.clone();
-        let deferred_enabled = match get_global_config_service().await {
-            Ok(service) => service
-                .get_config::<bool>(Some("ai.enable_deferred_tool_loading"))
-                .await
-                .unwrap_or(true),
-            Err(_) => true,
-        };
+        let deferred_enabled = tool_context_runtime::deferred_tool_loading_enabled().await;
         tool_context.custom_data.insert(
             "enable_deferred_tool_loading".into(),
             serde_json::Value::String(deferred_enabled.to_string()),
@@ -1947,15 +1912,13 @@ impl ExecutionEngine {
             .direct_tools
             .iter()
             .chain(&visible.deferred_tools)
-            .any(|tool| tool.name() == "analyze_image");
-        Self::image_input_requirement(messages, analysis_available)
+            .any(|tool| tool.name() == "view_image");
+        Self::image_input_requirement(messages, current_turn_start, analysis_available)
     }
 
     pub(crate) async fn resolve_model_id_for_turn(
         &self,
         session: &Session,
-        agent_type: &str,
-        workspace: Option<&WorkspaceBinding>,
         turn_index: usize,
         frozen_model_id: Option<&str>,
         frozen_model_binding_fingerprint: Option<&str>,
@@ -1965,24 +1928,9 @@ impl ExecutionEngine {
             let pool_id = session.config.model_pool_id.as_deref().ok_or_else(|| {
                 OpenBitFunError::validation("Pool session has no model pool selection")
             })?;
-            if let Some(binding) = session.config.model_pool_binding.clone() {
-                self.model_pools
-                    .restore_binding(
-                        &session.session_id,
-                        session.config.model_pool_selection_revision,
-                        binding,
-                    )
-                    .await?;
-            }
             return self
                 .model_pools
-                .preview(
-                    &session.session_id,
-                    session.config.model_pool_selection_revision,
-                    pool_id,
-                    session.config.enable_tools,
-                    image_requirement,
-                )
+                .preview_session_pool(session, pool_id, image_requirement)
                 .await;
         }
         let ai_config = SessionManager::load_ai_config_for_session(&session.config)
@@ -1992,106 +1940,16 @@ impl ExecutionEngine {
                     "Failed to get config service for model resolution".to_string(),
                 )
             })?;
-        if matches!(
-            session.config.model_binding_policy,
-            SessionModelBindingPolicy::ApprovedImmutable
-        ) {
-            let model_id = session
-                .config
-                .model_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|model_id| !model_id.is_empty())
-                .ok_or_else(|| {
-                    OpenBitFunError::AIClient(
-                        "Approved immutable session has no concrete model id".to_string(),
-                    )
-                })?;
-            let expected_fingerprint = session
-                .config
-                .model_binding_fingerprint
-                .as_deref()
-                .ok_or_else(|| {
-                    OpenBitFunError::AIClient(
-                        "Approved immutable session has no model binding fingerprint".to_string(),
-                    )
-                })?;
-            let mut matches = ai_config
-                .models
-                .iter()
-                .filter(|model| model.enabled && model.id == model_id);
-            let model = matches.next().ok_or_else(|| {
-                OpenBitFunError::AIClient(format!(
-                    "Approved model configuration is unavailable: {}",
-                    model_id
-                ))
-            })?;
-            if matches.next().is_some()
-                || model_runtime_binding_fingerprint(model) != expected_fingerprint
-            {
-                return Err(OpenBitFunError::AIClient(format!(
-                    "Approved model binding changed before execution: {}",
-                    model_id
-                )));
-            }
-            return Ok((model_id.to_string(), expected_fingerprint.to_string()));
-        }
-
-        let agent_registry = get_agent_registry();
-        let fallback_model_id = agent_registry
-            .get_model_id_for_agent(
-                agent_type,
-                workspace.and_then(|binding| binding.workspace_id.as_deref()),
+        let (model_id, model_binding_fingerprint) = self
+            .session_manager
+            .resolve_session_model_binding(
+                session,
+                &ai_config,
+                frozen_model_id,
+                frozen_model_binding_fingerprint,
+                image_requirement,
             )
-            .await
-            .map_err(|e| OpenBitFunError::AIClient(format!("Failed to get model ID: {}", e)))?;
-        let configured_model_id = session
-            .config
-            .model_id
-            .as_ref()
-            .map(|model_id| model_id.trim())
-            .filter(|model_id| !model_id.is_empty())
-            .map(str::to_string)
-            .unwrap_or(fallback_model_id.clone());
-        // Retained smart records still use their primary slot while release
-        // routing is closed. An explicit manual choice clears this policy in
-        // SessionManager; reads and execution never rewrite the saved record.
-        let configured_model_id = if session.config.model_routing.as_deref() == Some("smart")
-            && session.config.model_binding_policy != SessionModelBindingPolicy::ApprovedImmutable
-            && session.kind != crate::agentic::core::SessionKind::Subagent
-        {
-            "primary".to_string()
-        } else {
-            configured_model_id
-        };
-        let model_id = Self::resolve_model_id_for_turn_selection(
-            &ai_config,
-            &configured_model_id,
-            frozen_model_id,
-        )?;
-        let model = ai_config
-            .models
-            .iter()
-            .find(|model| model.enabled && model.id == model_id)
-            .ok_or_else(|| {
-                if frozen_model_id.is_some() {
-                    OpenBitFunError::Validation(format!(
-                        "Frozen dialog turn model contract is unavailable: {model_id}"
-                    ))
-                } else {
-                    OpenBitFunError::AIClient(format!(
-                        "Dialog turn model configuration is unavailable: {model_id}"
-                    ))
-                }
-            })?;
-        let model_binding_fingerprint = model_runtime_binding_fingerprint(model);
-        if frozen_model_binding_fingerprint
-            .is_some_and(|expected| expected != model_binding_fingerprint)
-        {
-            return Err(OpenBitFunError::Validation(format!(
-                "Frozen dialog turn model contract changed before execution: model_id={model_id}"
-            )));
-        }
+            .await?;
         if frozen_model_id.is_some() {
             info!(
                 "Using frozen dialog turn model: session_id={}, turn_index={}, resolved_model_id={}",
@@ -2104,11 +1962,7 @@ impl ExecutionEngine {
 
     /// Omit from model request: UI-only verification frames and legacy auto desktop snapshots.
     fn skip_message_for_model_send(msg: &Message) -> bool {
-        matches!(
-            msg.metadata.semantic_kind.as_ref(),
-            Some(MessageSemanticKind::ComputerUseVerificationScreenshot)
-                | Some(MessageSemanticKind::ComputerUsePostActionSnapshot)
-        )
+        msg.skip_for_model_send()
     }
 
     fn is_stale_interrupted_continue(msg: &Message, current_turn_id: &str) -> bool {
@@ -2120,15 +1974,24 @@ impl ExecutionEngine {
         messages: &[Message],
         reminders: &PrependedPromptReminders,
         tools: Option<&[ToolDefinition]>,
-        context_window: usize,
+        budget: CompressionTriggerBudget,
         current_turn_id: &str,
         attach_images: bool,
     ) -> openbitfun_core_types::UsageContextBreakdown {
-        let kept_images = if attach_images {
-            Self::image_bearing_indices_to_keep(messages)
-        } else {
-            HashSet::new()
-        };
+        let mut history = ImageHistory::new(messages);
+        if attach_images
+            && messages[..history.pending_start]
+                .iter()
+                .any(|msg| matches!(msg.content, MessageContent::Multimodal { .. }))
+        {
+            history = Self::estimate_auto_compression_pressure(
+                messages,
+                tools,
+                budget,
+                Self::prepended_reminder_tokens_for_pressure(&reminders.ordered_reminders()),
+            )
+            .image_history;
+        }
         let estimates = messages
             .iter()
             .enumerate()
@@ -2137,27 +2000,10 @@ impl ExecutionEngine {
                     && !Self::is_stale_interrupted_continue(message, current_turn_id)
             })
             .map(|(index, message)| {
-                // Use the same eligibility and image-retention policy as model sends;
-                // omitted pixels must not inflate the conversation slice.
-                let tokens = if !kept_images.contains(&index) && Self::message_bears_images(message)
-                {
-                    let mut projected = message.clone();
-                    match &mut projected.content {
-                        MessageContent::Multimodal { text, images } => {
-                            projected.content = MessageContent::Text(if attach_images {
-                                text.clone()
-                            } else {
-                                Self::render_multimodal_as_text(text, images)
-                            });
-                        }
-                        MessageContent::ToolResult {
-                            image_attachments, ..
-                        } => *image_attachments = None,
-                        _ => {}
-                    }
-                    projected.estimate_tokens_with_reasoning(true)
+                let tokens = if attach_images {
+                    history.estimate_tokens(index, message)
                 } else {
-                    message.estimate_tokens_with_reasoning(true)
+                    message.estimate_non_image_tokens_with_reasoning(true)
                 };
                 (message, tokens as u64)
             });
@@ -2165,7 +2011,7 @@ impl ExecutionEngine {
             estimates,
             reminders,
             tools,
-            context_window,
+            budget.context_window,
         )
     }
 
@@ -2178,17 +2024,13 @@ impl ExecutionEngine {
             MessageContent::Multimodal { images, .. } => !images.is_empty(),
             MessageContent::ToolResult {
                 image_attachments, ..
-            } => image_attachments.as_ref().is_some_and(|a| !a.is_empty()),
+            } => {
+                image_attachments.as_ref().is_some_and(|a| !a.is_empty())
+                    || !msg.metadata.tool_image_references.is_empty()
+            }
             _ => false,
         }
     }
-
-    /// The latest image-bearing messages that always keep their pixels.
-    const MIN_RETAINED_IMAGE_MESSAGES: usize = 2;
-    /// Eliding pixels rewrites an already-sent message and invalidates provider
-    /// prompt caches from that message onward, so older image-bearing messages
-    /// are elided this many at a time instead of one per new image.
-    const IMAGE_ELISION_BATCH: usize = 4;
 
     fn routing_capability_fallback(
         messages: &[Message],
@@ -2203,48 +2045,45 @@ impl ExecutionEngine {
 
     pub(crate) fn image_input_requirement(
         messages: &[Message],
+        current_turn_start: usize,
         analysis_tool_available: bool,
     ) -> ImageInputRequirement {
-        let retained = Self::image_bearing_indices_to_keep(messages);
-        if retained.is_empty() {
-            return ImageInputRequirement::None;
+        let fresh = &messages[Self::fresh_image_start(messages, current_turn_start)..];
+        let mut requirement = ImageInputRequirement::None;
+        for message in fresh.iter().filter(|msg| Self::message_bears_images(msg)) {
+            if let MessageContent::ToolResult {
+                tool_name,
+                effective_tool_name,
+                ..
+            } = &message.content
+            {
+                // Ordinary tool snapshots supplement a usable text result. Keep live
+                // control observations native and never delegate view_image to itself.
+                if matches!(
+                    effective_tool_name.as_deref().unwrap_or(tool_name),
+                    "ComputerUse" | "view_image"
+                ) {
+                    return ImageInputRequirement::Native;
+                }
+                continue;
+            }
+            // User attachments and steering images still require a working route.
+            if !analysis_tool_available {
+                return ImageInputRequirement::Native;
+            }
+            requirement = ImageInputRequirement::NativeOrAnalysisTool;
         }
-        // Tool-result pixels have no analyze_image path contract. Preserve them
-        // by requiring native image support rather than silently dropping them.
-        if !analysis_tool_available
-            || retained
-                .iter()
-                .any(|index| matches!(messages[*index].content, MessageContent::ToolResult { .. }))
-        {
-            ImageInputRequirement::Native
-        } else {
-            ImageInputRequirement::NativeOrAnalysisTool
-        }
+        requirement
     }
 
-    /// Indices of the image-bearing messages that should keep image payloads.
-    fn image_bearing_indices_to_keep(messages: &[Message]) -> HashSet<usize> {
-        let with_images: Vec<usize> = messages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| Self::message_bears_images(m))
-            .map(|(i, _)| i)
-            .collect();
-        let elided = Self::elided_image_message_count(with_images.len());
-        with_images[elided..].iter().copied().collect()
+    fn image_turn_start(messages: &[Message], current_turn_id: &str) -> usize {
+        Message::image_turn_start(messages, current_turn_id)
     }
 
-    /// Number of oldest image-bearing messages whose pixels are elided. It only
-    /// grows as history is appended, in steps of `IMAGE_ELISION_BATCH`, and
-    /// always leaves between `MIN_RETAINED_IMAGE_MESSAGES + 1` and
-    /// `MIN_RETAINED_IMAGE_MESSAGES + IMAGE_ELISION_BATCH` messages once it starts.
-    fn elided_image_message_count(image_bearing_messages: usize) -> usize {
-        let retained_ceiling = Self::MIN_RETAINED_IMAGE_MESSAGES + Self::IMAGE_ELISION_BATCH;
-        if image_bearing_messages <= retained_ceiling {
-            return 0;
-        }
-        (image_bearing_messages - Self::MIN_RETAINED_IMAGE_MESSAGES - 1) / Self::IMAGE_ELISION_BATCH
-            * Self::IMAGE_ELISION_BATCH
+    /// An assistant response consumes all preceding observations. The next request
+    /// carries new input and every result of the latest parallel tool call batch.
+    fn fresh_image_start(messages: &[Message], turn_start: usize) -> usize {
+        Message::fresh_image_start(messages, turn_start)
     }
 
     async fn run_finalize_round(
@@ -2259,16 +2098,23 @@ impl ExecutionEngine {
         let finalize_tool_names = Self::finalize_tool_names(input.tool_definitions.as_deref());
         let finalize_runtime_tool_restrictions =
             Self::finalize_runtime_tool_restrictions(input.context, &finalize_tool_names);
-        let mut final_ai_messages = Self::build_ai_messages_for_send(
+        let mut image_context = ToolUseContext::for_tool_listing(
+            input.context.workspace.clone(),
+            input.context.workspace_services.clone(),
+        );
+        image_context.session_id = Some(input.context.session_id.clone());
+        let (mut final_ai_messages, _) = Self::build_ai_message_prefix_for_send(
             input.messages,
             &input.ai_client.config.format,
-            input.context.workspace.as_ref(),
-            input.context.workspace_services.as_ref(),
+            image_context,
             &input.context.dialog_turn_id,
+            ImageHistory::for_turn(input.messages, input.omit_replayed_uploads),
             input.primary_model_facts.supports_image_inputs,
+            true,
             input.prepended_reminders,
         )
         .await?;
+
         final_ai_messages.push(AIMessage::user(render_system_reminder(input.reminder_text)));
         final_ai_messages.push(AIMessage::user(Self::FINALIZE_USER_FOLLOWUP.to_string()));
 
@@ -2328,6 +2174,7 @@ impl ExecutionEngine {
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn build_ai_messages_for_send(
         messages: &[Message],
         provider: &str,
@@ -2337,9 +2184,31 @@ impl ExecutionEngine {
         attach_images: bool,
         prepended_reminders: &[&str],
     ) -> OpenBitFunResult<Vec<AIMessage>> {
+        Self::build_ai_message_prefix_for_send(
+            messages,
+            provider,
+            ToolUseContext::for_tool_listing(workspace.cloned(), workspace_services.cloned()),
+            current_turn_id,
+            ImageHistory::new(messages),
+            attach_images,
+            false,
+            prepended_reminders,
+        )
+        .await
+        .map(|(messages, _)| messages)
+    }
+
+    pub(super) async fn build_ai_message_prefix_for_send(
+        messages: &[Message],
+        provider: &str,
+        image_context: ToolUseContext,
+        current_turn_id: &str,
+        history: ImageHistory,
+        attach_images: bool,
+        view_image_unavailable: bool,
+        prepended_reminders: &[&str],
+    ) -> OpenBitFunResult<(Vec<AIMessage>, image_history::UploadReplay)> {
         let limits = ImageLimits::for_provider(provider);
-        let image_context =
-            ToolUseContext::for_tool_listing(workspace.cloned(), workspace_services.cloned());
 
         let trimmed_reminders = prepended_reminders
             .iter()
@@ -2354,12 +2223,10 @@ impl ExecutionEngine {
             .unwrap_or(messages.len());
         let mut prepended_reminders_injected = false;
 
-        let keep_image_messages = if attach_images {
-            Self::image_bearing_indices_to_keep(messages)
-        } else {
-            HashSet::new()
-        };
-
+        let mut replayed_uploads = 0;
+        let fresh = history
+            .pending_start
+            .max(Self::image_turn_start(messages, current_turn_id));
         for (msg_idx, msg) in messages.iter().enumerate() {
             if !prepended_reminders_injected && msg_idx == first_non_system_index {
                 for reminder in &trimmed_reminders {
@@ -2373,51 +2240,81 @@ impl ExecutionEngine {
             {
                 continue;
             }
-            let keep_this_message_images = attach_images && keep_image_messages.contains(&msg_idx);
+
             match &msg.content {
                 MessageContent::Multimodal { text, images } => {
-                    if !attach_images {
-                        // Primary model is text-only (or images are disabled). Convert to text-only
-                        // placeholder so providers that don't support image inputs won't error.
-                        let mut text_message = msg.clone();
-                        text_message.content =
-                            MessageContent::Text(Self::render_multimodal_as_text(text, images));
-                        result.push(AIMessage::from(&text_message));
+                    if !attach_images || (history.omit_uploads && msg_idx < history.pending_start) {
+                        let content = if msg_idx < fresh && !images.is_empty() {
+                            let paths = images
+                                .iter()
+                                .filter_map(|image| image.image_path.as_deref())
+                                .collect::<Vec<_>>();
+                            let note = Self::historical_image_note(
+                                &paths,
+                                view_image_unavailable,
+                                &image_context,
+                            );
+                            format!("{text}\n\n{note}")
+                        } else {
+                            Self::render_multimodal_as_text(text, images)
+                        };
+                        result.push(AIMessage::user(content));
                         continue;
                     }
-
-                    let (filtered_images, dropped_count): (Vec<ImageContextData>, usize) =
-                        if images.is_empty() {
-                            (Vec::new(), 0)
-                        } else if keep_this_message_images {
-                            (images.clone(), 0)
-                        } else {
-                            (Vec::new(), images.len())
-                        };
-
-                    let prompt = if text.trim().is_empty() {
-                        "(image attached)".to_string()
-                    } else {
-                        text.clone()
+                    // Old path-only records can name a mutable workspace file. Replay
+                    // intact siblings even when one attachment has only a reference.
+                    let replayable = |image: &ImageContextData| {
+                        msg_idx >= fresh
+                            || image.data_url.is_some()
+                            || image.image_path.as_deref().is_some_and(|path| {
+                                crate::agentic::image_analysis::attachments::is_saved_image(
+                                    path,
+                                    &image_context,
+                                )
+                            })
                     };
-                    let prompt = if dropped_count > 0 {
-                        format!(
-                            "{}\n\n[{} image(s) from this message omitted: only the most recent messages in the conversation that contain images are sent to the model.]",
-                            prompt.trim_end(),
-                            dropped_count
+                    let filtered;
+                    let prompt_with_note;
+                    let (images, prompt) = if images.iter().all(replayable) {
+                        (
+                            images.as_slice(),
+                            if text.trim().is_empty() {
+                                "(image attached)"
+                            } else {
+                                text.as_str()
+                            },
                         )
                     } else {
-                        prompt
+                        let paths = images
+                            .iter()
+                            .filter(|image| !replayable(image))
+                            .filter_map(|image| image.image_path.as_deref())
+                            .collect::<Vec<_>>();
+                        let note = Self::historical_image_note(
+                            &paths,
+                            view_image_unavailable,
+                            &image_context,
+                        );
+                        prompt_with_note = format!("{text}\n\n{note}");
+                        filtered = images
+                            .iter()
+                            .filter(|image| replayable(image))
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        if filtered.is_empty() {
+                            result.push(AIMessage::user(prompt_with_note));
+                            continue;
+                        }
+                        (filtered.as_slice(), prompt_with_note.as_str())
                     };
 
-                    match process_image_contexts_in_workspace(
-                        &filtered_images,
-                        provider,
-                        &image_context,
-                    )
-                    .await
+                    match process_image_contexts_in_workspace(images, provider, &image_context)
+                        .await
                     {
                         Ok(processed) => {
+                            if msg_idx < history.pending_start {
+                                replayed_uploads += processed.len();
+                            }
                             let next_count = attached_image_count + processed.len();
                             if next_count > limits.max_images_per_request {
                                 return Err(OpenBitFunError::validation(format!(
@@ -2427,9 +2324,8 @@ impl ExecutionEngine {
                             }
                             attached_image_count = next_count;
 
-                            let multimodal = build_multimodal_message_with_images(
-                                &prompt, &processed, provider,
-                            )?;
+                            let multimodal =
+                                build_multimodal_message_with_images(prompt, &processed, provider)?;
                             result.extend(multimodal);
                         }
                         Err(err) => {
@@ -2459,45 +2355,124 @@ impl ExecutionEngine {
                         }
                     }
                 }
-                MessageContent::ToolResult { .. } => {
-                    if !attach_images {
-                        let mut ai = AIMessage::from(msg);
-                        if ai
-                            .tool_image_attachments
-                            .take()
-                            .is_some_and(|images| !images.is_empty())
+                MessageContent::ToolResult {
+                    tool_id,
+                    tool_name,
+                    effective_tool_name,
+                    result: tool_data,
+                    result_for_assistant,
+                    is_error,
+                    image_attachments,
+                } => {
+                    let name = effective_tool_name.as_deref().unwrap_or(tool_name);
+                    let is_delegated_text_analysis =
+                        tool_data.get("analysis").and_then(|v| v.as_str()).is_some();
+                    let view_data =
+                        (name == "view_image" && !is_error && !is_delegated_text_analysis)
+                            .then_some(tool_data);
+                    let view_source = view_data
+                        .and_then(|data| data.get("source_image_reference"))
+                        .and_then(|v| v.as_str());
+                    let view_path = view_data
+                        .and_then(|data| data.get("path"))
+                        .and_then(|v| v.as_str());
+                    let view_image_reply = view_data.is_some()
+                        && (view_source.is_some()
+                            || view_path.is_some()
+                            || result_for_assistant
+                                .as_deref()
+                                .is_some_and(|s| s.starts_with("Image attached for model vision")));
+                    let references = &msg.metadata.tool_image_references;
+                    let images = if !attach_images || msg_idx < history.pending_start {
+                        None
+                    } else if let Some(images) =
+                        image_attachments.as_ref().filter(|items| !items.is_empty())
+                    {
+                        Some(images.clone())
+                    } else if !references.is_empty() {
+                        match crate::agentic::image_analysis::attachments::restore_tool_images(
+                            references,
+                            &image_context,
+                        )
+                        .await
                         {
-                            ai.content = Some(format!("{}\n\n[Tool image pixels were not sent: the resolved model does not support image inputs.]", ai.content.as_deref().unwrap_or("")));
-                        }
-                        result.push(ai);
-                        continue;
-                    }
-                    let mut ai = AIMessage::from(msg.clone());
-                    if let Some(atts) = ai.tool_image_attachments.take() {
-                        if !atts.is_empty() {
-                            if keep_this_message_images {
-                                let next_count = attached_image_count + atts.len();
-                                if next_count > limits.max_images_per_request {
-                                    return Err(OpenBitFunError::validation(format!(
-                                        "Too many images in one request: {} > {}",
-                                        next_count, limits.max_images_per_request
-                                    )));
-                                }
-                                attached_image_count = next_count;
-                                ai.tool_image_attachments = Some(atts);
-                            } else {
-                                let dropped = atts.len();
-                                let content_str = ai.content.as_deref().unwrap_or("");
-                                ai.content = Some(format!(
-                                    "{}\n\n[{} image(s) from this tool result omitted: only the most recent messages in the conversation that contain images are sent to the model.]",
-                                    content_str.trim_end(),
-                                    dropped
-                                ));
-                                ai.tool_image_attachments = None;
+                            Ok(images) => Some(images),
+                            Err(error) if msg_idx < fresh => {
+                                warn!("Historical image snapshot unavailable: message_id={}, error={error}", msg.id);
+                                None
                             }
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        None
+                    };
+                    let mut assistant_text = result_for_assistant.clone();
+                    // Legacy MCP results only had a placeholder. New results already
+                    // report the saved URI or the capture error for each block.
+                    let mcp_image_marker = name.starts_with("mcp__")
+                        && assistant_text.as_deref().is_some_and(|text| {
+                            !text.starts_with(crate::agentic::tools::mcp_artifact::RESULT_HEADER)
+                                && text.lines().any(|line| {
+                                    line.starts_with("[Image: image/") && line.ends_with(']')
+                                })
+                        });
+                    if images.is_none()
+                        && (view_image_reply || Self::message_bears_images(msg) || mcp_image_marker)
+                    {
+                        let note = if name == "ComputerUse" {
+                            // A saved window capture is historical evidence. Reloading it
+                            // through a vision model cannot refresh live input targets.
+                            "[Earlier window pixels omitted. For authorized live control, if ComputerUse is available, observe the target again with get_app_state or describe_screen and use current AX/OCR facts. Never infer click coordinates from an old screenshot or replay a submitted action.]".to_string()
+                        } else if !attach_images
+                            && !view_image_reply
+                            && Self::message_bears_images(msg)
+                        {
+                            Self::tool_image_note(
+                                references,
+                                view_image_unavailable,
+                                &image_context,
+                            )
+                        } else {
+                            let paths: Vec<&str> = if let Some(source) = view_source {
+                                vec![source]
+                            } else if !references.is_empty() {
+                                references.iter().map(String::as_str).collect()
+                            } else {
+                                view_path.into_iter().collect()
+                            };
+                            Self::historical_image_note(
+                                &paths,
+                                view_image_unavailable,
+                                &image_context,
+                            )
+                        };
+                        if view_image_reply {
+                            assistant_text = Some(note);
+                        } else {
+                            let mut text = assistant_text
+                                .filter(|text| !text.trim().is_empty())
+                                .unwrap_or_else(|| tool_data.to_string());
+                            text.push_str("\n\n");
+                            text.push_str(&note);
+                            assistant_text = Some(text);
                         }
                     }
-                    result.push(ai);
+                    attached_image_count += images.as_ref().map_or(0, Vec::len);
+                    if attached_image_count > limits.max_images_per_request {
+                        return Err(OpenBitFunError::validation(format!(
+                            "Too many images in one request: {} > {}",
+                            attached_image_count, limits.max_images_per_request
+                        )));
+                    }
+                    result.push(Message::ai_tool_result(
+                        tool_id.clone(),
+                        tool_name.clone(),
+                        tool_data,
+                        assistant_text,
+                        *is_error,
+                        images,
+                        msg.metadata.model_response_replay.clone(),
+                    ));
                 }
                 _ => result.push(AIMessage::from(msg)),
             }
@@ -2509,7 +2484,88 @@ impl ExecutionEngine {
             }
         }
 
-        Ok(result)
+        Ok((
+            result,
+            image_history::UploadReplay {
+                replayed: replayed_uploads,
+                pending: attached_image_count - replayed_uploads,
+            },
+        ))
+    }
+
+    fn tool_image_note(
+        references: &[String],
+        view_image_unavailable: bool,
+        context: &ToolUseContext,
+    ) -> String {
+        let mut note =
+            String::from("[Tool image omitted. The primary model cannot inspect pixels directly.");
+        if view_image_unavailable {
+            note.push_str(" Image analysis is unavailable. Use the tool's text or structured data and report any visual checks you could not perform.]");
+            return note;
+        }
+        let mut paths = references
+            .iter()
+            .filter(|path| {
+                crate::agentic::image_analysis::attachments::is_saved_image(path, context)
+            })
+            .peekable();
+        if paths.peek().is_none() {
+            note.push_str(" No saved snapshot is available. Use the tool's text or structured data and report any visual checks you could not perform.]");
+            return note;
+        }
+        note.push_str(" For visual checks, call view_image with the exact saved path and a prompt describing what to inspect:");
+        for path in paths {
+            note.push('\n');
+            note.push_str(path);
+        }
+        note.push(']');
+        note
+    }
+
+    fn historical_image_note(
+        paths: &[&str],
+        view_image_unavailable: bool,
+        context: &ToolUseContext,
+    ) -> String {
+        let mut note = String::from(image_history::HISTORY_NOTE);
+        if view_image_unavailable {
+            note.push_str(
+                " Ask for a new attachment if the current task requires inspecting them.]",
+            );
+            return note;
+        }
+        let paths: Vec<_> = paths
+            .iter()
+            .copied()
+            .filter(|path| {
+                if crate::agentic::tools::workspace_paths::is_openbitfun_tool_uri(path) {
+                    context.resolve_tool_path(path).is_ok()
+                } else if context.is_remote() {
+                    context.resolve_workspace_tool_path(path).is_ok()
+                } else {
+                    !path.trim().is_empty()
+                }
+            })
+            .collect();
+        if paths.is_empty() {
+            note.push_str(
+                " This record has no saved image path. Ask for the image again if needed.",
+            );
+        } else {
+            note.push_str(" To inspect again, call view_image with the exact path:");
+            for path in paths {
+                if crate::agentic::image_analysis::attachments::is_saved_image(path, context) {
+                    note.push_str(&format!("\n{path}"));
+                } else {
+                    note.push_str(&format!(
+                        "\n{path} (source file; its contents may have changed)"
+                    ));
+                }
+            }
+        }
+        note.push(']');
+        note
     }
 
     fn render_multimodal_as_text(text: &str, images: &[ImageContextData]) -> String {
@@ -2547,7 +2603,7 @@ impl ExecutionEngine {
         content.push_str("]\n");
 
         if images.iter().any(|image| image.image_path.is_some()) {
-            content.push_str("The primary model cannot inspect image pixels directly. Use analyze_image with the exact attached path and the user's question before answering about image content. The configured image understanding model reads the pixels; do not ask the user to describe an attached image instead.\n");
+            content.push_str("The primary model cannot inspect image pixels directly. Use view_image with the exact attached path and a prompt describing the user's question before answering about image content. The image understanding model reads the pixels; do not ask the user to describe an attached image instead.\n");
         } else {
             content.push_str("Image pixels from this older message are unavailable. If the task requires them, ask the user to attach the image again.\n");
         }
@@ -2585,8 +2641,6 @@ impl ExecutionEngine {
         let (model_id, model_binding_fingerprint) = self
             .resolve_model_id_for_turn(
                 session,
-                &context.agent_type,
-                context.workspace.as_ref(),
                 context.turn_index,
                 context
                     .context
@@ -2600,9 +2654,14 @@ impl ExecutionEngine {
             )
             .await?;
 
-        let ai_client_factory = get_global_ai_client_factory().await.map_err(|e| {
-            OpenBitFunError::AIClient(format!("Failed to get AI client factory: {}", e))
-        })?;
+        let ai_client_factory = self
+            .round_executor
+            .models
+            .client_factory()
+            .await
+            .map_err(|e| {
+                OpenBitFunError::AIClient(format!("Failed to get AI client factory: {}", e))
+            })?;
         let reasoning_preset = match self
             .resolve_reasoning_selection_for_turn(&session.session_id, context)
             .await
@@ -2667,7 +2726,6 @@ impl ExecutionEngine {
 
         let primary_model_facts = Self::resolve_primary_model_context(
             &model_id,
-            session.config.model_binding_policy,
             &ai_client.config.model,
             &ai_client.config.format,
             "Config service unavailable, assuming compression model is text-only for image input gating",
@@ -2704,12 +2762,14 @@ impl ExecutionEngine {
             &context.runtime_tool_restrictions,
         );
         let tool_manifest = if enable_tools {
-            let manifest = resolve_tool_manifest(
-                &allowed_tools,
-                &tool_policy.exposure_overrides,
-                &tool_description_context,
-            )
-            .await;
+            let manifest = self
+                .round_executor
+                .tool_manifest(
+                    &allowed_tools,
+                    &tool_policy.exposure_overrides,
+                    &tool_description_context,
+                )
+                .await;
             Some(manifest)
         } else {
             None
@@ -2721,9 +2781,7 @@ impl ExecutionEngine {
         };
         let runtime_context_needs = tool_manifest
             .as_ref()
-            .map(|manifest| {
-                RuntimeContextNeeds::from_tool_names(manifest.allowed_tool_names.iter())
-            })
+            .map(runtime_context_needs_for_manifest)
             .unwrap_or_default();
         // Snapshot prompt-visible tool definitions once for this turn. Do not
         // re-resolve or rewrite them after GetToolSpec loads a deferred tool spec:
@@ -2798,6 +2856,7 @@ impl ExecutionEngine {
         trigger: &str,
         cancellation_token: CancellationToken,
         commit_gate: Arc<ManualCompactionCommitGate>,
+        resolved_context_window: &mut Option<usize>,
     ) -> OpenBitFunResult<ContextCompactionOutcome> {
         let mut session = self
             .session_manager
@@ -2830,25 +2889,21 @@ impl ExecutionEngine {
                 } else {
                     None
                 };
-            let context_window = pool_budget
-                .map(|budget| budget.context_window as usize)
-                .unwrap_or_else(|| (scaffold.ai_client.config.context_window as usize)
-                    .min(session.config.max_context_tokens));
+            let compression_trigger_budget = request_budget_with_override(
+                &scaffold.ai_client.config,
+                pool_budget,
+                session.config.context_window_override,
+            );
+            let context_window = compression_trigger_budget.context_window;
+            *resolved_context_window = Some(context_window);
             let prepended_reminders = scaffold.prepended_prompt_reminders.ordered_reminders();
             let prepended_reminder_tokens =
                 Self::prepended_reminder_tokens_for_pressure(&prepended_reminders);
-            let compression_trigger_budget = pool_budget
-                .map(CompressionTriggerBudget::for_pool)
-                .unwrap_or_else(|| Self::compression_trigger_budget(
-                    context_window,
-                    scaffold.ai_client.config.max_tokens,
-                ));
             let mut runtime_messages = vec![scaffold.system_prompt_message.clone()];
             runtime_messages.extend(messages.clone());
             let before_pressure = Self::estimate_auto_compression_pressure(
                 &runtime_messages,
                 scaffold.tool_definitions.as_deref(),
-                context_window,
                 compression_trigger_budget,
                 prepended_reminder_tokens,
             );
@@ -2951,12 +3006,7 @@ impl ExecutionEngine {
                 return Err(manual_compaction_terminal_error(err));
             }
         };
-        let context_window = before_pressure.context_window;
-        let compression_trigger_budget = CompressionTriggerBudget {
-            input_limit: before_pressure.input_limit,
-            output_reserve_tokens: before_pressure.output_reserve_tokens,
-            safety_reserve_tokens: before_pressure.safety_reserve_tokens,
-        };
+        let compression_trigger_budget = before_pressure.trigger_budget();
         let prepended_reminders = scaffold.prepended_prompt_reminders.ordered_reminders();
         let prepended_reminder_tokens =
             Self::prepended_reminder_tokens_for_pressure(&prepended_reminders);
@@ -3004,7 +3054,6 @@ impl ExecutionEngine {
                 let after_pressure = Self::estimate_auto_compression_pressure(
                     &compressed_runtime_messages,
                     scaffold.tool_definitions.as_deref(),
-                    context_window,
                     compression_trigger_budget,
                     prepended_reminder_tokens,
                 );
@@ -3247,10 +3296,13 @@ impl ExecutionEngine {
         // model output but before the tool result. Repair that boundary before
         // constructing any provider request and persist the canonical context so
         // every subsequent request sees a valid call/result pair.
-        if normalize_incomplete_tool_calls(
-            &mut initial_messages,
-            "Tool execution was still in progress when the application closed; the result is unknown. Verify any external side effects before continuing.",
-        ) {
+        if !context
+            .context
+            .contains_key(crate::agentic::execution::round_executor::RESUMING_NATIVE_TOOL_TURN)
+            && openbitfun_agent_runtime::message::normalization::normalize_after_interruption(
+                &mut initial_messages,
+            )
+        {
             self.session_manager
                 .replace_context_messages(&context.session_id, initial_messages.clone())
                 .await;
@@ -3388,6 +3440,7 @@ impl ExecutionEngine {
             );
             Self::resolve_image_input_requirement(
                 &initial_messages,
+                Self::image_turn_start(&initial_messages, &context.dialog_turn_id),
                 enable_tools,
                 &description_context,
             )
@@ -3414,6 +3467,7 @@ impl ExecutionEngine {
             Some(
                 self.model_pools
                     .prepare(
+                        self.round_executor.models.as_ref(),
                         &context.session_id,
                         session.config.model_pool_selection_revision,
                         pool_id,
@@ -3439,8 +3493,6 @@ impl ExecutionEngine {
             } else {
                 self.resolve_model_id_for_turn(
                     &session,
-                    &agent_type,
-                    context.workspace.as_ref(),
                     context.turn_index,
                     context
                         .context
@@ -3460,9 +3512,14 @@ impl ExecutionEngine {
             model_id
         );
 
-        let ai_client_factory = get_global_ai_client_factory().await.map_err(|e| {
-            OpenBitFunError::AIClient(format!("Failed to get AI client factory: {}", e))
-        })?;
+        let ai_client_factory = self
+            .round_executor
+            .models
+            .client_factory()
+            .await
+            .map_err(|e| {
+                OpenBitFunError::AIClient(format!("Failed to get AI client factory: {}", e))
+            })?;
 
         // Get AI client by model ID
         let reasoning_preset = if selected_pool.is_some() {
@@ -3487,6 +3544,19 @@ impl ExecutionEngine {
             &context.context,
         );
         model_request_context.conversation_scope = Some(session.model_conversation_scope.clone());
+        let output_schema = model_request_context
+            .output_schema
+            .as_ref()
+            .map(openbitfun_agent_runtime::structured_output::OutputSchema::compile)
+            .transpose()
+            .map_err(|error| OpenBitFunError::Validation(error.to_string()))?;
+        let mut output_retries = context
+            .context
+            .get(openbitfun_runtime_ports::OUTPUT_RETRIES_CONTEXT_KEY)
+            .map(|value| value.parse::<u32>())
+            .transpose()
+            .map_err(|_| OpenBitFunError::Validation("Invalid output correction budget".into()))?
+            .unwrap_or_default();
         let initialization_cancel = self.round_executor.ensure_cancel_token(&dialog_turn_id);
         let initialization_binding = if matches!(
             session.config.model_binding_policy,
@@ -3535,7 +3605,6 @@ impl ExecutionEngine {
         // Primary model vision capability (tools + system prompt appendix; also used below for API message stripping).
         let mut primary_model_facts = Self::resolve_primary_model_context(
             &model_id,
-            session.config.model_binding_policy,
             &ai_client.config.model,
             &ai_client.config.format,
             "Config service unavailable, assuming primary model is text-only for image input gating",
@@ -3543,19 +3612,13 @@ impl ExecutionEngine {
         .await;
         let mut primary_supports_image_understanding = primary_model_facts.supports_image_inputs;
 
-        let model_context_window = ai_client.config.context_window as usize;
-        let session_max_tokens = session.config.max_context_tokens;
-        let mut context_window = if let Some((attempt, _)) = &initial_pool_attempt {
-            attempt.context_budget.context_window as usize
-        } else {
-            model_context_window.min(session_max_tokens)
-        };
-        if model_context_window != session_max_tokens {
-            debug!(
-                "Context window: model={}, session_config={}, effective={}",
-                model_context_window, session_max_tokens, context_window
-            );
-        }
+        let mut compression_trigger_budget = request_budget_with_override(
+            &ai_client.config,
+            initial_pool_attempt
+                .as_ref()
+                .map(|(attempt, _)| attempt.context_budget),
+            session.config.context_window_override,
+        );
 
         // 3. Get available tools list (read tool configuration for current mode from global config)
         let tool_policy = agent_registry
@@ -3568,14 +3631,13 @@ impl ExecutionEngine {
             )
             .await;
         let allowed_tools = tool_policy.allowed_tools.clone();
-        let deferred_tool_loading_enabled = match get_global_config_service().await {
-            Ok(service) => service
-                .get_config::<bool>(Some("ai.enable_deferred_tool_loading"))
-                .await
-                .unwrap_or(true),
-            Err(_) => true,
-        };
+        let deferred_tool_loading_enabled =
+            tool_context_runtime::deferred_tool_loading_enabled().await;
         let mut execution_context_vars = context.context.clone();
+        execution_context_vars.insert(
+            "max_context_tokens".into(),
+            compression_trigger_budget.context_window.to_string(),
+        );
         execution_context_vars.insert(
             "enable_deferred_tool_loading".to_string(),
             deferred_tool_loading_enabled.to_string(),
@@ -3595,7 +3657,6 @@ impl ExecutionEngine {
                 serde_json::to_string(&allowed_tools).unwrap_or_else(|_| "[]".to_string()),
             );
         }
-        let tool_manifest_context_vars = execution_context_vars.clone();
 
         let tool_description_context = tool_context_runtime::build_tool_description_context(
             &agent_type,
@@ -3605,7 +3666,7 @@ impl ExecutionEngine {
             context.terminal_port.as_ref(),
             context.remote_exec_port.as_ref(),
             Some(&primary_model_facts),
-            &tool_manifest_context_vars,
+            &execution_context_vars,
             &context.runtime_tool_restrictions,
         );
 
@@ -3615,16 +3676,31 @@ impl ExecutionEngine {
                 agent_type,
                 allowed_tools.len()
             );
-            let manifest = resolve_tool_manifest(
-                &allowed_tools,
-                &tool_policy.exposure_overrides,
-                &tool_description_context,
-            )
-            .await;
+            let manifest = self
+                .round_executor
+                .tool_manifest(
+                    &allowed_tools,
+                    &tool_policy.exposure_overrides,
+                    &tool_description_context,
+                )
+                .await;
             Some(manifest)
         } else {
             None
         };
+        #[cfg(feature = "ptc-runtime")]
+        if let Some(manifest) = tool_manifest.as_ref().filter(|m| m.is_ptc_mode()) {
+            let nested: Vec<&str> = manifest
+                .allowed_tool_names
+                .iter()
+                .map(String::as_str)
+                .filter(|name| *name != openbitfun_agent_tools::PTC_RUN_CODE_TOOL_NAME)
+                .collect();
+            execution_context_vars.insert(
+                PTC_NESTED_ALLOWED_TOOLS_CONTEXT_KEY.to_string(),
+                serde_json::to_string(&nested).unwrap_or_else(|_| "[]".to_string()),
+            );
+        }
         let mut deferred_tools = tool_manifest
             .as_ref()
             .map(|manifest| manifest.deferred_tool_names.clone())
@@ -3692,12 +3768,14 @@ impl ExecutionEngine {
         // wholesale, but durable recovered-Turn completion must still append
         // every assistant/tool/injection message produced by this generation.
 
-        let mut round_index = initial_round_index(&context.context);
-        let mut completed_rounds = 0usize;
+        let mut turn = TurnExecution::new(
+            initial_round_index(&context.context),
+            self.config.max_rounds,
+        );
         let mut total_tools = 0;
         let mut last_partial_recovery_reason: Option<String> = None;
-        let mut finalization_reason: Option<&'static str> = None;
         let mut main_context_overflow_recoveries = 0usize;
+        let mut omit_replayed_uploads = false;
         let mut active_round_lifecycle: Option<ModelRoundLifecycle> = None;
         let mut active_round_model: Option<RoundExecutionModel> = None;
         // Router context is per execution generation and never writes to `messages` or
@@ -3824,26 +3902,11 @@ impl ExecutionEngine {
             router_context.observe(&messages);
         }
 
-        // Track tool-call patterns for context health, but only use rounds with
-        // actual failed tool results for no-progress recovery decisions.
-        let mut recent_tool_signatures: Vec<String> = Vec::new();
-        let mut recent_failed_tool_signatures: Vec<String> = Vec::new();
-        let mut failed_tool_recovery_attempts: usize = 0;
-        const MAX_FAILED_TOOL_RECOVERY_ATTEMPTS: usize = 3;
-        const MAX_PARTIAL_CONTINUATION_ATTEMPTS: usize = 3;
         let mut full_compression_count = 0usize;
         let compression_failure_count = 0u32;
 
         // Save the last token usage statistics
         let mut last_usage: Option<crate::util::types::ai::GeminiUsage> = None;
-
-        // Track thinking-only rescue reminders for observability. This counter
-        // is not a stop condition.
-        let mut thinking_only_rescue_attempts: usize = 0;
-        let mut partial_continuation_attempts: usize = 0;
-        // Bounds how often Stop hooks may reopen a finished turn.
-        let mut stop_hook_continuations: usize = 0;
-        const MAX_STOP_HOOK_CONTINUATIONS: usize = 3;
 
         // Add detailed logging showing the execution context messages.
         debug!(
@@ -3875,6 +3938,7 @@ impl ExecutionEngine {
         // Execution-local ownership deliberately prevents cross-turn reuse. Drop
         // cancels both pending IO and backoff on every exit path.
         let mut compression_prefetch: Option<PrefetchedCompression> = None;
+        let mut no_gain_history: Option<NoGainHistory> = None;
         // Preserve the turn-admission model as the stable primary candidate. A routed
         // round may shadow the names below, but auxiliary/finalization requests still
         // use this baseline model and do not recursively invoke the router.
@@ -3898,13 +3962,6 @@ impl ExecutionEngine {
             baseline_ai_client.config.model.clone(),
             baseline_supports_image_understanding,
         );
-        let mut compression_trigger_budget = initial_pool_attempt
-            .as_ref()
-            .map(|(attempt, _)| CompressionTriggerBudget::for_pool(attempt.context_budget))
-            .unwrap_or_else(|| {
-                Self::compression_trigger_budget(context_window, ai_client.config.max_tokens)
-            });
-
         // Project images at the provider boundary on every round. Keep the
         // canonical pixels and paths so steering, retries, and model switches
         // retain the same attachments.
@@ -3913,264 +3970,269 @@ impl ExecutionEngine {
             context.workspace.clone(),
             context.workspace_services.clone(),
         );
-        // Older turn metadata may still hold inline pixels even when its context
-        // snapshot predates durable attachments. Inline pixels also supersede
-        // old temporary/controller paths, which may no longer exist. Recover
-        // them without changing the record shape or requiring manual migration.
-        for message in &mut messages {
+        // Recover unconsumed input from older turn records without touching history.
+        let fresh = Self::fresh_image_start(
+            &messages,
+            Self::image_turn_start(&messages, &context.dialog_turn_id),
+        );
+        for message in &mut messages[fresh..] {
             if let MessageContent::Multimodal { images, .. } = &mut message.content {
-                if !images.iter().any(|image| image.data_url.is_some()) {
-                    continue;
-                }
-                if let Err(error) =
+                if images.iter().any(|image| {
+                    image.data_url.is_some()
+                        && !image.image_path.as_deref().is_some_and(|path| {
+                            crate::agentic::image_analysis::attachments::is_saved_image(
+                                path,
+                                &attachment_context,
+                            )
+                        })
+                }) {
                     crate::agentic::image_analysis::attachments::prepare_inline_image_attachments(
                         images,
                         &attachment_context,
                     )
-                    .await
-                {
-                    if message.metadata.turn_id.as_deref() == Some(context.dialog_turn_id.as_str())
-                    {
-                        return Err(error);
-                    }
-                    warn!(
-                        "Unable to recover historical image attachment: message_id={}, error={}",
-                        message.id, error
-                    );
+                    .await?;
                 }
             }
         }
 
-        // Loop to execute model rounds
-        loop {
-            if self
-                .round_executor
-                .is_dialog_turn_cancelled(&dialog_turn_id)
-            {
-                return Err(OpenBitFunError::Cancelled("Dialog cancelled".to_string()));
-            }
-            if reached_fixed_model_round_limit(self.config.max_rounds, completed_rounds) {
-                warn!(
-                    "Reached max rounds limit: {}, stopping execution",
-                    self.config.max_rounds
-                );
-                finalization_reason = Some("max_rounds");
-                break;
-            }
-
-            if selected_pool.is_none() {
-                // Select once at the logical-round boundary. Everything below, including
-                // provider retries and context-overflow recovery, reuses this selection.
-                // Approved immutable sessions and subagents retain the admitted model.
-                let selected_model = if let Some(selected_model) = active_round_model.clone() {
-                    selected_model
+        openbitfun_agent_runtime::drive_turn_rounds!(
+            turn,
+            || {
+                if self
+                    .round_executor
+                    .is_dialog_turn_cancelled(&dialog_turn_id)
+                {
+                    Err(OpenBitFunError::Cancelled("Dialog cancelled".to_string()))
                 } else {
-                    let routing_started = std::time::Instant::now();
-                    let mut fallback_reason = routing_setup_failure.clone();
-                    let requested_route = if turn_router.is_some() {
-                        if self
-                            .round_executor
-                            .is_dialog_turn_cancelled(&dialog_turn_id)
-                        {
-                            return Err(OpenBitFunError::cancelled(
-                                "Dialog cancelled before routing",
-                            ));
-                        }
+                    Ok(())
+                }
+            },
+            |round_index| {
+                if selected_pool.is_none() {
+                    // Select once at the logical-round boundary. Everything below, including
+                    // provider retries and context-overflow recovery, reuses this selection.
+                    // Approved immutable sessions and subagents retain the admitted model.
+                    let selected_model = if let Some(selected_model) = active_round_model.clone() {
+                        selected_model
+                    } else {
+                        let routing_started = std::time::Instant::now();
+                        let mut fallback_reason = routing_setup_failure.clone();
+                        let requested_route = if turn_router.is_some() {
+                            if self
+                                .round_executor
+                                .is_dialog_turn_cancelled(&dialog_turn_id)
+                            {
+                                return Err(OpenBitFunError::cancelled(
+                                    "Dialog cancelled before routing",
+                                ));
+                            }
 
-                        let prepared_context = if let Some(router_context) = router_context.as_mut()
-                        {
-                            let preparation_started = std::time::Instant::now();
-                            let token_metrics = router_context.token_metrics();
-                            // The append-only generation transcript also retains feedback that
-                            // main context-overflow recovery may already have removed.
-                            let generated = self
-                                .generation_messages
-                                .get(&(context.session_id.clone(), context.dialog_turn_id.clone()));
-                            let generation_lookup_ms =
-                                preparation_started.elapsed().as_millis() as u64;
-                            let observe_started = std::time::Instant::now();
-                            if let Some(generated) = generated.as_ref() {
-                                router_context.observe(generated.as_slice());
-                            }
-                            drop(generated);
-                            let generation_observe_ms =
-                                observe_started.elapsed().as_millis() as u64;
-                            let mut prepared = router_context.prepare(&messages).await;
-                            prepared.preparation.generation_lookup_ms = generation_lookup_ms;
-                            prepared.preparation.generation_observe_ms = generation_observe_ms;
-                            prepared.preparation.tokens =
-                                router_context.token_metrics().since(token_metrics);
-                            prepared.preparation_ms =
-                                preparation_started.elapsed().as_millis() as u64;
-                            Some(prepared)
-                        } else {
-                            None
-                        };
-                        let request = RoundModelRouteRequest {
-                            root_session_id: context.session_id.clone(),
-                            parent_session_id: None,
-                            session_id: context.session_id.clone(),
-                            dialog_turn_id: context.dialog_turn_id.clone(),
-                            turn_index: context.turn_index,
-                            round_index,
-                            agent_type: agent_type.clone(),
-                            original_user_input: original_user_input.clone(),
-                            messages: if prepared_context.is_some() {
-                                Vec::new()
+                            let prepared_context = if let Some(router_context) =
+                                router_context.as_mut()
+                            {
+                                let preparation_started = std::time::Instant::now();
+                                let token_metrics = router_context.token_metrics();
+                                // The append-only generation transcript also retains feedback that
+                                // main context-overflow recovery may already have removed.
+                                let generated = self.generation_messages.get(&(
+                                    context.session_id.clone(),
+                                    context.dialog_turn_id.clone(),
+                                ));
+                                let generation_lookup_ms =
+                                    preparation_started.elapsed().as_millis() as u64;
+                                let observe_started = std::time::Instant::now();
+                                if let Some(generated) = generated.as_ref() {
+                                    router_context.observe(generated.as_slice());
+                                }
+                                drop(generated);
+                                let generation_observe_ms =
+                                    observe_started.elapsed().as_millis() as u64;
+                                let mut prepared = router_context.prepare(&messages).await;
+                                prepared.preparation.generation_lookup_ms = generation_lookup_ms;
+                                prepared.preparation.generation_observe_ms = generation_observe_ms;
+                                prepared.preparation.tokens =
+                                    router_context.token_metrics().since(token_metrics);
+                                prepared.preparation_ms =
+                                    preparation_started.elapsed().as_millis() as u64;
+                                Some(prepared)
                             } else {
-                                messages.clone()
-                            },
-                            prepared_context,
-                        };
-                        let cancel = self.round_executor.ensure_cancel_token(&dialog_turn_id);
-                        let decision = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Err(OpenBitFunError::cancelled("Dialog cancelled during routing")),
-                            result = turn_router.as_ref().expect("turn router checked above").select_model(request) => result,
-                        };
-                        match decision {
-                            Ok(route) => route,
-                            Err(OpenBitFunError::Cancelled(reason)) => {
-                                return Err(OpenBitFunError::Cancelled(reason));
-                            }
-                            Err(error) => {
-                                fallback_reason = Some("router_request_failed".to_string());
-                                warn!(
+                                None
+                            };
+                            let request = RoundModelRouteRequest {
+                                root_session_id: context.session_id.clone(),
+                                parent_session_id: None,
+                                session_id: context.session_id.clone(),
+                                dialog_turn_id: context.dialog_turn_id.clone(),
+                                turn_index: context.turn_index,
+                                round_index,
+                                agent_type: agent_type.clone(),
+                                original_user_input: original_user_input.clone(),
+                                messages: if prepared_context.is_some() {
+                                    Vec::new()
+                                } else {
+                                    messages.clone()
+                                },
+                                prepared_context,
+                            };
+                            let cancel = self.round_executor.ensure_cancel_token(&dialog_turn_id);
+                            let decision = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Err(OpenBitFunError::cancelled("Dialog cancelled during routing")),
+                                result = turn_router.as_ref().expect("turn router checked above").select_model(request) => result,
+                            };
+                            match decision {
+                                Ok(route) => route,
+                                Err(OpenBitFunError::Cancelled(reason)) => {
+                                    return Err(OpenBitFunError::Cancelled(reason));
+                                }
+                                Err(error) => {
+                                    fallback_reason = Some("router_request_failed".to_string());
+                                    warn!(
                                 "Round model routing failed; falling back to primary: session_id={}, turn_id={}, round_index={}, error={}",
                                 context.session_id, context.dialog_turn_id, round_index, error
                             );
-                                RoundModelRoute::Primary
+                                    RoundModelRoute::Primary
+                                }
                             }
-                        }
-                    } else {
-                        RoundModelRoute::Primary
-                    };
+                        } else {
+                            RoundModelRoute::Primary
+                        };
 
-                    let (mut route, mut client) = match requested_route {
-                        RoundModelRoute::Primary => (
-                            RoundModelRoute::Primary,
-                            baseline_client
-                                .as_mut()
-                                .expect("admitted primary client")
-                                .take_for_round(),
-                        ),
-                        RoundModelRoute::Economy => {
-                            let fast_model = match economy_client.as_mut() {
-                                Some(client) => Ok(client.take_for_round()),
-                                _ => Err(OpenBitFunError::Configuration(
-                                    "Economy model is unavailable".into(),
-                                )),
-                            };
-                            match fast_model {
-                                Ok(client) => (RoundModelRoute::Economy, client),
-                                Err(error) => {
-                                    fallback_reason = Some("economy_model_unavailable".into());
-                                    warn!(
+                        let (mut route, mut client) = match requested_route {
+                            RoundModelRoute::Primary => (
+                                RoundModelRoute::Primary,
+                                baseline_client
+                                    .as_mut()
+                                    .expect("admitted primary client")
+                                    .take_for_round(),
+                            ),
+                            RoundModelRoute::Economy => {
+                                let fast_model = match economy_client.as_mut() {
+                                    Some(client) => Ok(client.take_for_round()),
+                                    _ => Err(OpenBitFunError::Configuration(
+                                        "Economy model is unavailable".into(),
+                                    )),
+                                };
+                                match fast_model {
+                                    Ok(client) => (RoundModelRoute::Economy, client),
+                                    Err(error) => {
+                                        fallback_reason = Some("economy_model_unavailable".into());
+                                        warn!(
                                     "Economy round model is unavailable; falling back to primary: session_id={}, turn_id={}, round_index={}, error={}",
                                     context.session_id,
                                     context.dialog_turn_id,
                                     round_index,
                                     error
                                 );
-                                    (
-                                        RoundModelRoute::Primary,
-                                        baseline_client
-                                            .as_mut()
-                                            .expect("admitted primary client")
-                                            .take_for_round(),
-                                    )
+                                        (
+                                            RoundModelRoute::Primary,
+                                            baseline_client
+                                                .as_mut()
+                                                .expect("admitted primary client")
+                                                .take_for_round(),
+                                        )
+                                    }
                                 }
                             }
+                        };
+                        let mut model_facts = if route == RoundModelRoute::Primary {
+                            baseline_primary_model_facts.clone()
+                        } else {
+                            Self::resolve_primary_model_context(
+                                &client.model_id,
+                                &client.ai_client.config.model,
+                                &client.ai_client.config.format,
+                                "Config service unavailable, assuming routed model is text-only for image input gating",
+                            )
+                            .await
+                        };
+                        if route == RoundModelRoute::Economy {
+                            let fresh = Self::fresh_image_start(
+                                &messages,
+                                Self::image_turn_start(&messages, &context.dialog_turn_id),
+                            );
+                            if let Some(reason) = Self::routing_capability_fallback(
+                                &messages[fresh..],
+                                &baseline_primary_model_facts,
+                                &model_facts,
+                            ) {
+                                route = RoundModelRoute::Primary;
+                                client = baseline_client
+                                    .as_mut()
+                                    .expect("admitted primary client")
+                                    .take_for_round();
+                                model_facts = baseline_primary_model_facts.clone();
+                                fallback_reason = Some(reason.into());
+                            }
                         }
+                        let selected_model = RoundExecutionModel {
+                            route,
+                            client,
+                            model_facts,
+                            routing: (turn_router.is_some() || routing_setup_failure.is_some())
+                                .then(|| openbitfun_events::agentic::ModelRoutingDecision {
+                                    route: route.model_selector().into(),
+                                    latency_ms: routing_started.elapsed().as_millis() as u64,
+                                    fallback_reason,
+                                }),
+                        };
+                        active_round_model = Some(selected_model.clone());
+                        selected_model
                     };
-                    let mut model_facts = if route == RoundModelRoute::Primary {
-                        baseline_primary_model_facts.clone()
-                    } else {
-                        Self::resolve_primary_model_context(
-                        &client.model_id,
-                        session.config.model_binding_policy,
-                        &client.ai_client.config.model,
-                        &client.ai_client.config.format,
-                        "Config service unavailable, assuming routed model is text-only for image input gating",
-                    )
-                    .await
-                    };
-                    if route == RoundModelRoute::Economy {
-                        if let Some(reason) = Self::routing_capability_fallback(
-                            &messages,
-                            &baseline_primary_model_facts,
-                            &model_facts,
-                        ) {
-                            route = RoundModelRoute::Primary;
-                            client = baseline_client
-                                .as_mut()
-                                .expect("admitted primary client")
-                                .take_for_round();
-                            model_facts = baseline_primary_model_facts.clone();
-                            fallback_reason = Some(reason.into());
-                        }
+
+                    if self
+                        .round_executor
+                        .is_dialog_turn_cancelled(&dialog_turn_id)
+                    {
+                        return Err(OpenBitFunError::cancelled("Dialog cancelled after routing"));
                     }
-                    let selected_model = RoundExecutionModel {
-                        route,
-                        client,
-                        model_facts,
-                        routing: (turn_router.is_some() || routing_setup_failure.is_some()).then(
-                            || openbitfun_events::agentic::ModelRoutingDecision {
-                                route: route.model_selector().into(),
-                                latency_ms: routing_started.elapsed().as_millis() as u64,
-                                fallback_reason,
-                            },
-                        ),
-                    };
-                    active_round_model = Some(selected_model.clone());
-                    selected_model
-                };
 
-                if self
-                    .round_executor
-                    .is_dialog_turn_cancelled(&dialog_turn_id)
-                {
-                    return Err(OpenBitFunError::cancelled("Dialog cancelled after routing"));
-                }
-
-                let route = selected_model.route;
-                model_id = selected_model.client.model_id;
-                ai_client = selected_model.client.ai_client;
-                account_client_source = selected_model.client.account_source;
-                channel_client_source = selected_model.client.channel_source;
-                primary_model_facts = selected_model.model_facts;
-                primary_supports_image_understanding = primary_model_facts.supports_image_inputs;
-                context_window = (ai_client.config.context_window as usize).min(session_max_tokens);
-                compression_trigger_budget =
-                    Self::compression_trigger_budget(context_window, ai_client.config.max_tokens);
-
-                let next_scaffold_model_key = (
-                    model_id.clone(),
-                    ai_client.config.model.clone(),
-                    primary_supports_image_understanding,
-                );
-                if next_scaffold_model_key != scaffold_model_key {
-                    // A speculative summary owns the previous model's context/budget.
-                    // Dropping it cancels pending IO before publishing another scaffold.
-                    compression_prefetch.take();
-                    turn_prompt_scaffold = self
-                        .resolve_turn_prompt_scaffold(TurnPromptScaffoldInput {
-                            context: &context,
-                            current_agent: current_agent.as_ref(),
-                            model_name: &ai_client.config.model,
-                            supports_image_understanding: primary_supports_image_understanding,
-                            tool_listing_sections: tool_listing_sections.clone(),
-                            runtime_context_needs,
-                            stage: "round_model_switch",
-                        })
-                        .await?;
-                    Self::apply_turn_prompt_scaffold_to_messages(
-                        &mut messages,
-                        &turn_prompt_scaffold,
+                    let route = selected_model.route;
+                    model_id = selected_model.client.model_id;
+                    ai_client = selected_model.client.ai_client;
+                    account_client_source = selected_model.client.account_source;
+                    channel_client_source = selected_model.client.channel_source;
+                    primary_model_facts = selected_model.model_facts;
+                    primary_supports_image_understanding =
+                        primary_model_facts.supports_image_inputs;
+                    compression_trigger_budget = request_budget_with_override(
+                        &ai_client.config,
+                        None,
+                        session.config.context_window_override,
                     );
-                    scaffold_model_key = next_scaffold_model_key;
-                }
-                info!(
+
+                    execution_context_vars.insert(
+                        "max_context_tokens".into(),
+                        compression_trigger_budget.context_window.to_string(),
+                    );
+
+                    let next_scaffold_model_key = (
+                        model_id.clone(),
+                        ai_client.config.model.clone(),
+                        primary_supports_image_understanding,
+                    );
+                    if next_scaffold_model_key != scaffold_model_key {
+                        // A speculative summary owns the previous model's context/budget.
+                        // Dropping it cancels pending IO before publishing another scaffold.
+                        compression_prefetch.take();
+                        turn_prompt_scaffold = self
+                            .resolve_turn_prompt_scaffold(TurnPromptScaffoldInput {
+                                context: &context,
+                                current_agent: current_agent.as_ref(),
+                                model_name: &ai_client.config.model,
+                                supports_image_understanding: primary_supports_image_understanding,
+                                tool_listing_sections: tool_listing_sections.clone(),
+                                runtime_context_needs,
+                                stage: "round_model_switch",
+                            })
+                            .await?;
+                        Self::apply_turn_prompt_scaffold_to_messages(
+                            &mut messages,
+                            &turn_prompt_scaffold,
+                        );
+                        scaffold_model_key = next_scaffold_model_key;
+                    }
+                    info!(
                 "Round execution model selected: session_id={}, turn_id={}, round_index={}, route={:?}, model_config_id={}, effective_model_name={}, context_window={}",
                 context.session_id,
                 context.dialog_turn_id,
@@ -4178,165 +4240,174 @@ impl ExecutionEngine {
                 route,
                 model_id,
                 ai_client.config.model,
-                context_window
+                compression_trigger_budget.context_window
             );
-                if let Some(router) = turn_router.as_ref() {
-                    router.record_execution_model(RoundModelExecutionRecord {
-                        root_session_id: context.session_id.clone(),
-                        parent_session_id: None,
-                        session_id: context.session_id.clone(),
-                        dialog_turn_id: context.dialog_turn_id.clone(),
-                        round_index,
-                        route,
-                        model_config_id: model_id.clone(),
-                        effective_model_name: ai_client.config.model.clone(),
-                    });
+                    if let Some(router) = turn_router.as_ref() {
+                        router.record_execution_model(RoundModelExecutionRecord {
+                            root_session_id: context.session_id.clone(),
+                            parent_session_id: None,
+                            session_id: context.session_id.clone(),
+                            dialog_turn_id: context.dialog_turn_id.clone(),
+                            round_index,
+                            route,
+                            model_config_id: model_id.clone(),
+                            effective_model_name: ai_client.config.model.clone(),
+                        });
+                    }
                 }
-            }
-            let routing_decision = active_round_model
-                .as_ref()
-                .and_then(|model| model.routing.clone());
-            let pool_attempt = if let Some(pool_id) = selected_pool.as_deref() {
-                let image_requirement = Self::image_input_requirement(
-                    &messages,
-                    enable_tools && available_tools.iter().any(|name| name == "analyze_image"),
-                );
-                let (attempt, _next_client) = if let Some(prepared) = initial_pool_attempt.take() {
-                    prepared
-                } else {
-                    self.model_pools
-                        .prepare(
-                            &context.session_id,
-                            session.config.model_pool_selection_revision,
-                            pool_id,
-                            &mut pool_excluded,
-                            enable_tools,
-                            image_requirement,
-                        )
-                        .await?
-                };
-                let next_context_window = attempt.context_budget.context_window as usize;
-                let next_budget = CompressionTriggerBudget::for_pool(attempt.context_budget);
-                if context_window != next_context_window
-                    || compression_trigger_budget != next_budget
-                {
-                    compression_prefetch.take();
-                    context_window = next_context_window;
-                    compression_trigger_budget = next_budget;
-                }
-                let binding = &attempt.reservation.binding;
-                if model_id != binding.model_id
-                    || model_fingerprint != binding.configuration_fingerprint
-                {
-                    compression_prefetch.take();
-                    model_id = binding.model_id.clone();
-                    model_fingerprint = binding.configuration_fingerprint.clone();
-                    let (next_prepared, next_channels) = tokio::select! {
-                        biased;
-                        _ = initialization_cancel.cancelled() => return Err(OpenBitFunError::Cancelled("Execution cancelled during pool model initialization".into())),
-                        result = ai_client_factory.prepare_native_routed_model_client(
-                            &model_id,
-                            &model_fingerprint,
-                            None,
-                            model_request_context.prompt_cache_route_key.as_deref(),
-                            current_agent.model_temperature_override(),
-                        ) => result.map_err(|error| OpenBitFunError::AIClient(format!("Failed to initialize model pool member: {error:#}")))?,
-                    };
-                    ai_client = next_prepared.client.clone();
-                    account_client_source = next_prepared.account_source.clone();
-                    channel_client_source = next_channels;
-                    prepared_model = Some(next_prepared);
-                    primary_model_facts = Self::resolve_primary_model_context(
-                        &model_id,
-                        SessionModelBindingPolicy::ApprovedImmutable,
-                        &ai_client.config.model,
-                        &ai_client.config.format,
-                        "Model pool configuration unavailable",
-                    )
-                    .await;
-                    primary_supports_image_understanding =
-                        primary_model_facts.supports_image_inputs;
-                    let description_context = tool_context_runtime::build_tool_description_context(
-                        &agent_type,
-                        context.workspace.as_ref(),
-                        context.workspace_services.as_ref(),
-                        Some(&context.session_id),
-                        context.terminal_port.as_ref(),
-                        context.remote_exec_port.as_ref(),
-                        Some(&primary_model_facts),
-                        &tool_manifest_context_vars,
-                        &context.runtime_tool_restrictions,
+                let routing_decision = active_round_model
+                    .as_ref()
+                    .and_then(|model| model.routing.clone());
+                let pool_attempt = if let Some(pool_id) = selected_pool.as_deref() {
+                    let image_requirement = Self::image_input_requirement(
+                        &messages,
+                        Self::image_turn_start(&messages, &context.dialog_turn_id),
+                        enable_tools && available_tools.iter().any(|name| name == "view_image"),
                     );
-                    if enable_tools {
-                        let manifest = resolve_tool_manifest(
-                            &allowed_tools,
-                            &tool_policy.exposure_overrides,
-                            &description_context,
+                    let (attempt, _next_client) =
+                        if let Some(prepared) = initial_pool_attempt.take() {
+                            prepared
+                        } else {
+                            self.model_pools
+                                .prepare(
+                                    self.round_executor.models.as_ref(),
+                                    &context.session_id,
+                                    session.config.model_pool_selection_revision,
+                                    pool_id,
+                                    &mut pool_excluded,
+                                    enable_tools,
+                                    image_requirement,
+                                )
+                                .await?
+                        };
+                    let next_budget = CompressionTriggerBudget::for_pool(attempt.context_budget);
+                    if compression_trigger_budget != next_budget {
+                        compression_prefetch.take();
+                        compression_trigger_budget = next_budget;
+                        execution_context_vars.insert(
+                            "max_context_tokens".into(),
+                            next_budget.context_window.to_string(),
+                        );
+                    }
+                    let binding = &attempt.reservation.binding;
+                    if model_id != binding.model_id
+                        || model_fingerprint != binding.configuration_fingerprint
+                    {
+                        compression_prefetch.take();
+                        model_id = binding.model_id.clone();
+                        model_fingerprint = binding.configuration_fingerprint.clone();
+                        let (next_prepared, next_channels) = tokio::select! {
+                            biased;
+                            _ = initialization_cancel.cancelled() => return Err(OpenBitFunError::Cancelled("Execution cancelled during pool model initialization".into())),
+                            result = ai_client_factory.prepare_native_routed_model_client(
+                                &model_id,
+                                &model_fingerprint,
+                                None,
+                                model_request_context.prompt_cache_route_key.as_deref(),
+                                current_agent.model_temperature_override(),
+                            ) => result.map_err(|error| OpenBitFunError::AIClient(format!("Failed to initialize model pool member: {error:#}")))?,
+                        };
+                        ai_client = next_prepared.client.clone();
+                        account_client_source = next_prepared.account_source.clone();
+                        channel_client_source = next_channels;
+                        prepared_model = Some(next_prepared);
+                        primary_model_facts = Self::resolve_primary_model_context(
+                            &model_id,
+                            &ai_client.config.model,
+                            &ai_client.config.format,
+                            "Model pool configuration unavailable",
                         )
                         .await;
-                        tool_listing_sections =
-                            Self::build_tool_listing_sections(&manifest, &description_context)
+                        primary_supports_image_understanding =
+                            primary_model_facts.supports_image_inputs;
+                        let description_context =
+                            tool_context_runtime::build_tool_description_context(
+                                &agent_type,
+                                context.workspace.as_ref(),
+                                context.workspace_services.as_ref(),
+                                Some(&context.session_id),
+                                context.terminal_port.as_ref(),
+                                context.remote_exec_port.as_ref(),
+                                Some(&primary_model_facts),
+                                &execution_context_vars,
+                                &context.runtime_tool_restrictions,
+                            );
+                        if enable_tools {
+                            let manifest = self
+                                .round_executor
+                                .tool_manifest(
+                                    &allowed_tools,
+                                    &tool_policy.exposure_overrides,
+                                    &description_context,
+                                )
                                 .await;
-                        runtime_context_needs = runtime_context_needs_for_manifest(&manifest);
-                        available_tools = manifest.allowed_tool_names;
-                        deferred_tools = manifest.deferred_tool_names;
-                        tool_definitions = Some(manifest.tool_definitions);
+                            tool_listing_sections =
+                                Self::build_tool_listing_sections(&manifest, &description_context)
+                                    .await;
+                            runtime_context_needs = runtime_context_needs_for_manifest(&manifest);
+                            available_tools = manifest.allowed_tool_names;
+                            deferred_tools = manifest.deferred_tool_names;
+                            tool_definitions = Some(manifest.tool_definitions);
+                        }
+                        turn_prompt_scaffold = self
+                            .resolve_turn_prompt_scaffold(TurnPromptScaffoldInput {
+                                context: &context,
+                                current_agent: current_agent.as_ref(),
+                                model_name: &ai_client.config.model,
+                                supports_image_understanding: primary_supports_image_understanding,
+                                tool_listing_sections: tool_listing_sections.clone(),
+                                runtime_context_needs,
+                                stage: "model_pool_switch",
+                            })
+                            .await?;
+                        Self::apply_turn_prompt_scaffold_to_messages(
+                            &mut messages,
+                            &turn_prompt_scaffold,
+                        );
                     }
-                    turn_prompt_scaffold = self
-                        .resolve_turn_prompt_scaffold(TurnPromptScaffoldInput {
-                            context: &context,
-                            current_agent: current_agent.as_ref(),
-                            model_name: &ai_client.config.model,
-                            supports_image_understanding: primary_supports_image_understanding,
-                            tool_listing_sections: tool_listing_sections.clone(),
-                            runtime_context_needs,
-                            stage: "model_pool_switch",
-                        })
-                        .await?;
-                }
-                Some(attempt)
-            } else {
-                None
-            };
+                    Some(attempt)
+                } else {
+                    None
+                };
 
-            // Check and compress before sending AI request
-            //
-            // NOTE: There used to be a "microcompact" pre-pass here that
-            // silently rewrote older tool-result contents into a placeholder.
-            // It has been removed: it mutated already-sent message prefixes —
-            // killing provider KV-cache hits on every round — and stripped the
-            // model of memory of what it had already done, which directly
-            // drove repetitive tool-call loops in long exploratory subagents
-            // (see deep-review subagent loop incident, 2026-05-12).
-            //
-            // The remaining context-pressure layers are:
-            //   - L1: AI-summary based full compression (preserves semantics).
-            //   - L2: Emergency truncation (only if tokens still exceed the
-            //         provider context window after L1).
-            let pressure_prepended_reminders = turn_prompt_scaffold
-                .prepended_prompt_reminders
-                .ordered_reminders();
-            let pressure_prepended_reminder_tokens =
-                Self::prepended_reminder_tokens_for_pressure(&pressure_prepended_reminders);
-            let token_anchor_selection = self
-                .session_manager
-                .select_latest_matching_token_anchor_for_model(
-                    &context.session_id,
-                    &messages,
-                    &model_id,
-                )
-                .await;
-            let (token_pressure, anchor_details) =
-                Self::estimate_auto_compression_pressure_with_anchor(
-                    &messages,
-                    tool_definitions.as_deref(),
-                    context_window,
-                    compression_trigger_budget,
-                    token_anchor_selection.selected.as_ref(),
-                    pressure_prepended_reminder_tokens,
-                );
-            if let Some(details) = anchor_details.as_ref() {
-                debug!(
+                let context_window = compression_trigger_budget.context_window;
+                // Check and compress before sending AI request
+                //
+                // NOTE: There used to be a "microcompact" pre-pass here that
+                // silently rewrote older tool-result contents into a placeholder.
+                // It has been removed: it mutated already-sent message prefixes —
+                // killing provider KV-cache hits on every round — and stripped the
+                // model of memory of what it had already done, which directly
+                // drove repetitive tool-call loops in long exploratory subagents
+                // (see deep-review subagent loop incident, 2026-05-12).
+                //
+                // The remaining context-pressure layers are:
+                //   - L1: AI-summary based full compression (preserves semantics).
+                //   - L2: Emergency truncation (only if tokens still exceed the
+                //         provider context window after L1).
+                let pressure_prepended_reminders = turn_prompt_scaffold
+                    .prepended_prompt_reminders
+                    .ordered_reminders();
+                let pressure_prepended_reminder_tokens =
+                    Self::prepended_reminder_tokens_for_pressure(&pressure_prepended_reminders);
+                let token_anchor_selection = self
+                    .session_manager
+                    .select_latest_matching_token_anchor_for_model(
+                        &context.session_id,
+                        &messages,
+                        &model_id,
+                    )
+                    .await;
+                let (token_pressure, anchor_details) =
+                    Self::estimate_auto_compression_pressure_with_anchor(
+                        &messages,
+                        tool_definitions.as_deref(),
+                        compression_trigger_budget,
+                        token_anchor_selection.selected.as_ref(),
+                        pressure_prepended_reminder_tokens,
+                    );
+                if let Some(details) = anchor_details.as_ref() {
+                    trace!(
                     "Token pressure estimate: session_id={}, turn_id={}, round_index={}, source=provider_anchor, anchor_id={}, prefix_messages={}, input_tokens={}, adjusted_anchor_tokens={}, tail_tokens={}, system_tokens_at_anchor={}, current_system_tokens={}, system_delta={}, tool_tokens_at_anchor={}, current_tool_tokens={}, tool_delta={}, prepended_reminder_tokens_at_anchor={}, current_prepended_reminder_tokens={}, prepended_reminder_delta={}, total_tokens={}, system_tokens={}, tool_tokens={}, prepended_reminder_tokens={}, conversation_tokens={}, context_window={}, input_limit={}, output_reserve={}, safety_reserve={}, usage={:.3}",
                     context.session_id,
                     context.dialog_turn_id,
@@ -4366,19 +4437,19 @@ impl ExecutionEngine {
                     token_pressure.safety_reserve_tokens,
                     token_pressure.usage_ratio
                 );
-                if !token_anchor_selection.skipped.is_empty() {
-                    trace!(
-                        "Token anchor selection skipped newer anchors before match: session_id={}, turn_id={}, round_index={}, selected_anchor_id={}, skipped={:?}",
+                    if !token_anchor_selection.skipped.is_empty() {
+                        trace!(
+                        "Token anchor selection skipped newer anchors before match: session_id={}, turn_id={}, round_index={}, selected_anchor_id={}, skipped_count={}",
                         context.session_id,
                         context.dialog_turn_id,
                         round_index,
                         details.anchor_id,
-                        token_anchor_selection.skipped
+                        token_anchor_selection.skipped.len()
                     );
-                }
-            } else {
-                debug!(
-                    "Token pressure estimate: session_id={}, turn_id={}, round_index={}, source=full_estimate, total_tokens={}, system_tokens={}, tool_tokens={}, prepended_reminder_tokens={}, conversation_tokens={}, context_window={}, input_limit={}, output_reserve={}, safety_reserve={}, usage={:.3}, fallback_reasons={:?}",
+                    }
+                } else {
+                    trace!(
+                    "Token pressure estimate: session_id={}, turn_id={}, round_index={}, source=full_estimate, total_tokens={}, system_tokens={}, tool_tokens={}, prepended_reminder_tokens={}, conversation_tokens={}, context_window={}, input_limit={}, output_reserve={}, safety_reserve={}, usage={:.3}, skipped_anchor_count={}",
                     context.session_id,
                     context.dialog_turn_id,
                     round_index,
@@ -4392,10 +4463,10 @@ impl ExecutionEngine {
                     token_pressure.output_reserve_tokens,
                     token_pressure.safety_reserve_tokens,
                     token_pressure.usage_ratio,
-                    token_anchor_selection.skipped
+                    token_anchor_selection.skipped.len()
                 );
-            }
-            debug!(
+                }
+                debug!(
                 "Round {} token usage before send: total={} / {}, conversation={} / {}, usage={:.1}%, input_limit={}, output_reserve={}, safety_reserve={}",
                 round_index,
                 token_pressure.total_tokens,
@@ -4408,72 +4479,83 @@ impl ExecutionEngine {
                 token_pressure.safety_reserve_tokens
             );
 
-            let should_compress = enable_context_compression
-                && token_pressure.total_tokens >= token_pressure.input_limit;
-            let mut send_pressure_reusable = true;
+                if enable_context_compression {
+                    token_pressure.check_fixed_input_fits()?;
+                }
+                let compression_eligible = enable_context_compression
+                    && !no_gain_history.as_ref().is_some_and(|history| {
+                        history.matches(&messages, &model_id, token_pressure)
+                    });
+                let should_compress = compression_eligible
+                    && token_pressure.total_tokens >= token_pressure.input_limit;
+                let mut send_pressure_reusable = true;
 
-            if !should_compress {
-                if enable_context_compression
-                    && prefetch_enabled
-                    && compression_prefetch.is_none()
-                    && openbitfun_agent_runtime::compression_prefetch::in_prefetch_window(
-                        token_pressure.total_tokens,
-                        token_pressure.input_limit,
-                    )
-                {
-                    let prefetch_id = format!("prefetch_{}", uuid::Uuid::new_v4());
-                    info!(
+                if !should_compress {
+                    if compression_eligible
+                        && prefetch_enabled
+                        && compression_prefetch.is_none()
+                        && openbitfun_agent_runtime::compression_prefetch::in_prefetch_window(
+                            token_pressure.total_tokens,
+                            token_pressure.input_limit,
+                        )
+                    {
+                        let prefetch_id = format!("prefetch_{}", uuid::Uuid::new_v4());
+                        info!(
                         "Compression prefetch admitted: session_id={}, turn_id={}, round_index={}, total_tokens={}, prefetch_limit={}, input_limit={}, context_window={}",
                         context.session_id, context.dialog_turn_id, round_index,
                         token_pressure.total_tokens,
                         token_pressure.input_limit.saturating_sub(openbitfun_agent_runtime::compression_prefetch::PREFETCH_LEAD_TOKENS),
                         token_pressure.input_limit, context_window
                     );
-                    let trace_dir = self
-                        .session_manager
-                        .persistent_model_exchange_trace_dir(&context.session_id)
+                        let trace_dir = self
+                            .session_manager
+                            .persistent_model_exchange_trace_dir(&context.session_id)
+                            .await;
+                        let trace_config = prepare_model_exchange_trace_for_workspace(
+                            &context.session_id,
+                            &context.dialog_turn_id,
+                            context.workspace.as_ref(),
+                            trace_dir.as_deref(),
+                            ModelExchangeTraceOperation {
+                                kind: "context_compression_prefetch",
+                                id: &prefetch_id,
+                                trigger: Some("prefetch"),
+                            },
+                            ai_client.as_ref(),
+                        )
                         .await;
-                    let trace_config = prepare_model_exchange_trace_for_workspace(
-                        &context.session_id,
-                        &context.dialog_turn_id,
-                        context.workspace.as_ref(),
-                        trace_dir.as_deref(),
-                        ModelExchangeTraceOperation {
-                            kind: "context_compression_prefetch",
-                            id: &prefetch_id,
-                            trigger: Some("prefetch"),
-                        },
-                        ai_client.as_ref(),
-                    )
-                    .await;
-                    let job = CompressionJob::new(
-                        self.context_compressor.clone(),
-                        &context.session_id,
-                        context_window,
-                        0,
-                        CompressionModelSummaryInput {
-                            ai_client: ai_client.clone(),
-                            model_request_context: &model_request_context,
-                            runtime_messages: &messages,
-                            dialog_turn_id: &context.dialog_turn_id,
-                            workspace: context.workspace.as_ref(),
-                            workspace_services: context.workspace_services.as_ref(),
-                            tool_definitions: &tool_definitions,
-                            prepended_prompt_reminders: &turn_prompt_scaffold
-                                .prepended_prompt_reminders,
-                            primary_supports_image_understanding,
-                            trace_config,
-                        },
-                    );
-                    compression_prefetch = Some(
-                        job.spawn_prefetch(
-                            &self
-                                .round_executor
-                                .ensure_cancel_token(&context.dialog_turn_id),
-                        ),
-                    );
-                }
-                debug!(
+                        let job = CompressionJob::new(
+                            self.context_compressor.clone(),
+                            &context.session_id,
+                            context_window,
+                            0,
+                            CompressionModelSummaryInput {
+                                ai_client: ai_client.clone(),
+                                model_request_context: &model_request_context,
+                                runtime_messages: &messages,
+                                dialog_turn_id: &context.dialog_turn_id,
+                                workspace: context.workspace.as_ref(),
+                                workspace_services: context.workspace_services.as_ref(),
+                                tool_definitions: &tool_definitions,
+                                prepended_prompt_reminders: &turn_prompt_scaffold
+                                    .prepended_prompt_reminders,
+                                primary_supports_image_understanding,
+                                trace_config,
+                            },
+                        );
+                        compression_prefetch = Some(
+                            job.spawn_prefetch(
+                                &self
+                                    .round_executor
+                                    .ensure_cancel_token(&context.dialog_turn_id),
+                                self.session_manager.compression_contract_for_session(
+                                    &context.session_id,
+                                    DEFAULT_COMPRESSION_CONTRACT_LIMIT,
+                                ),
+                            ),
+                        );
+                    }
+                    trace!(
                     "No compression needed: session={}, total_tokens={}, input_limit={}, context_window={}, output_reserve={}, safety_reserve={}, usage={:.1}%",
                     context.session_id,
                     token_pressure.total_tokens,
@@ -4483,8 +4565,8 @@ impl ExecutionEngine {
                     token_pressure.safety_reserve_tokens,
                     token_pressure.usage_ratio * 100.0
                 );
-            } else {
-                info!(
+                } else {
+                    info!(
                     "Triggering context compression: session={}, total_tokens={}, input_limit={}, context_window={}, output_reserve={}, safety_reserve={}, usage={:.1}%",
                     context.session_id,
                     token_pressure.total_tokens,
@@ -4495,329 +4577,13 @@ impl ExecutionEngine {
                     token_pressure.usage_ratio * 100.0
                 );
 
-                match self
-                    .compress_messages(
-                        &context.session_id,
-                        &context.dialog_turn_id,
-                        "auto",
-                        messages.clone(),
-                        token_pressure,
-                        context_window,
-                        baseline_ai_client.clone(),
-                        &model_request_context,
-                        &tool_definitions,
-                        turn_prompt_scaffold.system_prompt_message.clone(),
-                        &turn_prompt_scaffold.prepended_prompt_reminders,
-                        baseline_supports_image_understanding,
-                        context.workspace.as_ref(),
-                        context.workspace_services.as_ref(),
-                        compression_prefetch.take(),
-                    )
-                    .await
-                {
-                    Ok(Some((compressed_tokens, compressed_messages))) => {
-                        info!(
-                            "Round {} compression completed: messages {} -> {}, tokens {} -> {}",
-                            round_index,
-                            messages.len(),
-                            compressed_messages.len(),
-                            token_pressure.total_tokens,
-                            compressed_tokens,
-                        );
-
-                        if self
-                            .round_executor
-                            .is_dialog_turn_cancelled(&dialog_turn_id)
-                        {
-                            return Err(OpenBitFunError::Cancelled("Dialog cancelled".to_string()));
-                        }
-                        messages = compressed_messages;
-                        turn_prompt_scaffold = self
-                            .resolve_turn_prompt_scaffold(TurnPromptScaffoldInput {
-                                context: &context,
-                                current_agent: current_agent.as_ref(),
-                                model_name: &ai_client.config.model,
-                                supports_image_understanding: primary_supports_image_understanding,
-                                tool_listing_sections: tool_listing_sections.clone(),
-                                runtime_context_needs,
-                                stage: "after_context_compression",
-                            })
-                            .await?;
-                        Self::apply_turn_prompt_scaffold_to_messages(
-                            &mut messages,
-                            &turn_prompt_scaffold,
-                        );
-                        full_compression_count += 1;
-                        send_pressure_reusable = false;
-                    }
-                    Ok(None) => {
-                        return Err(OpenBitFunError::AIClient(
-                            "Context compression has no eligible plan".to_string(),
-                        ));
-                    }
-                    Err(err @ OpenBitFunError::Cancelled(_)) => return Err(err),
-                    Err(e) => return Err(e),
-                }
-            }
-
-            // L2: Emergency truncation — if tokens still exceed context_window
-            // after all compression layers, drop oldest API rounds until we fit.
-            let send_prepended_reminders = turn_prompt_scaffold
-                .prepended_prompt_reminders
-                .ordered_reminders();
-            let send_prepended_reminder_tokens =
-                Self::prepended_reminder_tokens_for_pressure(&send_prepended_reminders);
-            let mut send_pressure = if send_pressure_reusable
-                && token_pressure.prepended_reminder_tokens == send_prepended_reminder_tokens
-            {
-                token_pressure
-            } else {
-                Self::estimate_auto_compression_pressure(
-                    &messages,
-                    tool_definitions.as_deref(),
-                    context_window,
-                    compression_trigger_budget,
-                    send_prepended_reminder_tokens,
-                )
-            };
-            if send_pressure.total_tokens > context_window {
-                warn!(
-                    "Round {} tokens ({}) still exceed context_window ({}) after compression, performing emergency truncation",
-                    round_index, send_pressure.total_tokens, context_window
-                );
-                let before_truncate_tokens = send_pressure.total_tokens;
-                messages = Self::emergency_truncate_messages(
-                    messages,
-                    context_window,
-                    tool_definitions.as_deref(),
-                    send_prepended_reminder_tokens,
-                );
-                self.session_manager
-                    .prune_token_anchors_to_messages(&context.session_id, &messages)
-                    .await;
-                send_pressure = Self::estimate_auto_compression_pressure(
-                    &messages,
-                    tool_definitions.as_deref(),
-                    context_window,
-                    compression_trigger_budget,
-                    send_prepended_reminder_tokens,
-                );
-                info!(
-                    "Emergency truncation complete: tokens {} -> {}",
-                    before_truncate_tokens, send_pressure.total_tokens
-                );
-            }
-
-            ContextHealthSnapshot::from_runtime_observations(
-                send_pressure.usage_ratio,
-                full_compression_count,
-                compression_failure_count,
-                &recent_tool_signatures,
-                &messages,
-            )
-            .log(
-                &context.session_id,
-                &context.dialog_turn_id,
-                round_index,
-                "before_send",
-            );
-
-            // Create round context
-            let round_context_vars = self
-                .context_vars_for_round(
-                    &execution_context_vars,
-                    &context.session_id,
-                    &context.dialog_turn_id,
-                )
-                .await;
-            let loaded_deferred_tool_specs =
-                collect_product_loaded_deferred_tool_specs(&messages, &deferred_tools);
-
-            let model_exchange_trace_dir = self
-                .session_manager
-                .persistent_model_exchange_trace_dir(&context.session_id)
-                .await;
-            let mut round_context = RoundContext {
-                session_id: context.session_id.clone(),
-                subagent_parent_info: context.subagent_parent_info.clone(),
-                permission_delegation: context.permission_delegation.clone(),
-                dialog_turn_id: context.dialog_turn_id.clone(),
-                turn_index: context.turn_index,
-                round_number: round_index,
-                round_group_id: None,
-                workspace: context.workspace.clone(),
-                model_exchange_trace_dir,
-                available_tools: available_tools.clone(),
-                deferred_tools: deferred_tools.clone(),
-                loaded_deferred_tool_specs,
-                model_config_id: model_id.clone(),
-                effective_model_name: ai_client.config.model.clone(),
-                model_request_context: model_request_context.clone(),
-                account_client_source: account_client_source.clone(),
-                channel_client_source: channel_client_source.clone(),
-                prepared_model: prepared_model.take(),
-                primary_model_facts: primary_model_facts.clone(),
-                agent_type: agent_type.clone(),
-                context_vars: round_context_vars,
-                permission_constraints: tool_policy.permission_constraints.clone(),
-                permission_runtime_ceiling: context.permission_runtime_ceiling.clone(),
-                delegation_policy: context.delegation_policy,
-                runtime_tool_restrictions: context.runtime_tool_restrictions.clone(),
-                steering_interrupt: context.round_injection.as_ref().map(|source| {
-                    crate::agentic::round_preempt::DialogRoundInjectionInterrupt::new(
-                        context.session_id.clone(),
-                        context.dialog_turn_id.clone(),
-                        Arc::clone(source),
-                    )
-                }),
-                cancellation_token: CancellationToken::new(),
-                workspace_services: context.workspace_services.clone(),
-                terminal_port: context.terminal_port.clone(),
-                remote_exec_port: context.remote_exec_port.clone(),
-                recover_partial_on_cancel: context.recover_partial_on_cancel,
-            };
-            if let Some(selected) = active_round_model.as_mut() {
-                ai_client = selected.client.install(&mut round_context);
-            }
-
-            // Execute single model round
-            debug!(
-                "Starting model round: round_index={}, messages={}",
-                round_index,
-                messages.len()
-            );
-
-            let analysis_available =
-                enable_tools && available_tools.iter().any(|name| name == "analyze_image");
-            let send_image_requirement = if selected_pool.is_some() {
-                Self::image_input_requirement(&messages, analysis_available)
-            } else if !primary_supports_image_understanding
-                && messages.iter().any(|message| {
-                    message.metadata.turn_id.as_deref() == Some(context.dialog_turn_id.as_str())
-                        && matches!(&message.content, MessageContent::Multimodal { images, .. } if !images.is_empty())
-                })
-            {
-                if analysis_available {
-                    ImageInputRequirement::NativeOrAnalysisTool
-                } else {
-                    ImageInputRequirement::Native
-                }
-            } else {
-                ImageInputRequirement::None
-            };
-            if send_image_requirement != ImageInputRequirement::None {
-                let config_service = get_global_config_service().await?;
-                let ai_config = config_service.get_config(Some("ai")).await?;
-                if let Err(error) = send_image_requirement.validate(&ai_config, &model_id) {
-                    if selected_pool.is_some() {
-                        // A tool/config change since preparation is request incompatibility,
-                        // not provider failure. Exclude locally without poisoning health.
-                        pool_excluded.insert(model_id.clone());
-                        continue;
-                    }
-                    return Err(error);
-                }
-            }
-
-            let request_messages = super::model_pool::replay_safe_messages(
-                &messages,
-                &model_fingerprint,
-                selected_pool.is_some(),
-            );
-            let ai_messages = Self::build_ai_messages_for_send(
-                &request_messages,
-                &ai_client.config.format,
-                context.workspace.as_ref(),
-                context.workspace_services.as_ref(),
-                &context.dialog_turn_id,
-                primary_supports_image_understanding,
-                &send_prepended_reminders,
-            )
-            .await?;
-
-            let round_lifecycle =
-                active_round_lifecycle.get_or_insert_with(ModelRoundLifecycle::new);
-            round_lifecycle.routing = routing_decision;
-            let attempts_before_member = round_lifecycle.attempts_started();
-            let round_result = match self
-                .round_executor
-                .execute_round_with_lifecycle(
-                    ai_client.clone(),
-                    round_context,
-                    ai_messages,
-                    tool_definitions.clone(),
-                    Some(context_window),
-                    round_lifecycle,
-                    Some(self.session_manager.as_ref()),
-                    pool_attempt.as_ref(),
-                )
-                .await
-            {
-                Ok(result) => {
-                    pool_excluded.clear();
-                    result
-                }
-                Err(error)
-                    if pool_attempt.is_some() && round_lifecycle.allows_pool_failover(&error) =>
-                {
-                    let attempt = pool_attempt.as_ref().expect("pool attempt checked");
-                    let provider_error = match &error {
-                        OpenBitFunError::AIProvider(error) => error.clone(),
-                        _ => openbitfun_core_types::errors::AiProviderError::classified(
-                            error.to_string(),
-                            error.error_category(),
-                        ),
-                    };
-                    let delay = openbitfun_agent_stream::retry::delay_ms(
-                        round_lifecycle
-                            .attempts_started()
-                            .saturating_sub(attempts_before_member)
-                            .saturating_sub(1) as usize,
-                        &provider_error.message,
-                        Some(&provider_error),
-                    );
-                    // Member request budgets are independent. Exclusion below
-                    // bounds traversal to one visit per failed member, not ten
-                    // members per logical round.
-                    if attempt.fail(&provider_error, delay).await {
-                        self.round_executor
-                            .record_pool_failover(
-                                &context.session_id,
-                                &context.dialog_turn_id,
-                                round_lifecycle,
-                                &attempt.reservation.binding.model_id,
-                                &provider_error.category,
-                            )
-                            .await;
-                        pool_excluded.insert(attempt.reservation.binding.model_id.clone());
-                        continue;
-                    }
-                    return Err(error);
-                }
-                Err(err)
-                    if enable_context_compression
-                        && err.is_recoverable_context_overflow()
-                        && main_context_overflow_recoveries
-                            < Self::MAX_MAIN_CONTEXT_OVERFLOW_RECOVERIES =>
-                {
-                    main_context_overflow_recoveries += 1;
-                    warn!(
-                        "Main model request exceeded provider context; starting recovery compression: session_id={}, turn_id={}, round_index={}, recovery={}/{}, error={}",
-                        context.session_id,
-                        context.dialog_turn_id,
-                        round_index,
-                        main_context_overflow_recoveries,
-                        Self::MAX_MAIN_CONTEXT_OVERFLOW_RECOVERIES,
-                        err
-                    );
                     match self
                         .compress_messages(
                             &context.session_id,
                             &context.dialog_turn_id,
-                            "context_overflow_recovery",
+                            "auto",
                             messages.clone(),
-                            send_pressure,
-                            context_window,
+                            token_pressure,
                             baseline_ai_client.clone(),
                             &model_request_context,
                             &tool_definitions,
@@ -4830,18 +4596,20 @@ impl ExecutionEngine {
                         )
                         .await
                     {
-                        Ok(Some((compressed_tokens, compressed_messages))) => {
+                        Ok(AutoCompressionOutcome::Applied(
+                            compressed_tokens,
+                            compressed_messages,
+                        )) => {
+                            no_gain_history = None;
                             info!(
-                                "Context-overflow recovery compression completed: session_id={}, turn_id={}, round_index={}, recovery={}, messages {} -> {}, tokens {} -> {}",
-                                context.session_id,
-                                context.dialog_turn_id,
-                                round_index,
-                                main_context_overflow_recoveries,
-                                messages.len(),
-                                compressed_messages.len(),
-                                send_pressure.total_tokens,
-                                compressed_tokens
-                            );
+                            "Round {} compression completed: messages {} -> {}, tokens {} -> {}",
+                            round_index,
+                            messages.len(),
+                            compressed_messages.len(),
+                            token_pressure.total_tokens,
+                            compressed_tokens,
+                        );
+
                             if self
                                 .round_executor
                                 .is_dialog_turn_cancelled(&dialog_turn_id)
@@ -4860,340 +4628,608 @@ impl ExecutionEngine {
                                         primary_supports_image_understanding,
                                     tool_listing_sections: tool_listing_sections.clone(),
                                     runtime_context_needs,
-                                    stage: "after_context_overflow_recovery",
+                                    stage: "after_context_compression",
                                 })
                                 .await?;
                             Self::apply_turn_prompt_scaffold_to_messages(
                                 &mut messages,
                                 &turn_prompt_scaffold,
                             );
+                            full_compression_count += 1;
+                            send_pressure_reusable = false;
+                        }
+                        Ok(AutoCompressionOutcome::NoGain(latest)) => {
+                            no_gain_history =
+                                Some(NoGainHistory::new(&latest, &model_id, token_pressure));
+                            // Preserve any canonical suffix appended while the summary ran.
+                            send_pressure_reusable = latest.len() == messages.len();
+                            messages = latest;
+                        }
+                        Err(err @ OpenBitFunError::Cancelled(_)) => return Err(err),
+                        Err(e) => return Err(e),
+                    }
+                }
+
+                // L2: Emergency truncation — if tokens still exceed context_window
+                // after all compression layers, drop oldest API rounds until we fit.
+                let send_prepended_reminders = turn_prompt_scaffold
+                    .prepended_prompt_reminders
+                    .ordered_reminders();
+                let send_prepended_reminder_tokens =
+                    Self::prepended_reminder_tokens_for_pressure(&send_prepended_reminders);
+                let same_pressure = send_pressure_reusable
+                    && token_pressure.prepended_reminder_tokens == send_prepended_reminder_tokens;
+                let mut send_pressure = if same_pressure {
+                    token_pressure
+                } else {
+                    Self::estimate_auto_compression_pressure(
+                        &messages,
+                        tool_definitions.as_deref(),
+                        compression_trigger_budget,
+                        send_prepended_reminder_tokens,
+                    )
+                };
+                if send_pressure.total_tokens > context_window {
+                    warn!(
+                    "Round {} tokens ({}) still exceed context_window ({}) after compression, performing emergency truncation",
+                    round_index, send_pressure.total_tokens, context_window
+                );
+                    let before_truncate_tokens = send_pressure.total_tokens;
+                    messages = Self::emergency_truncate_messages(
+                        messages,
+                        context_window,
+                        tool_definitions.as_deref(),
+                        send_prepended_reminder_tokens,
+                    );
+                    self.session_manager
+                        .prune_token_anchors_to_messages(&context.session_id, &messages)
+                        .await;
+                    send_pressure = Self::estimate_auto_compression_pressure(
+                        &messages,
+                        tool_definitions.as_deref(),
+                        compression_trigger_budget,
+                        send_prepended_reminder_tokens,
+                    );
+                    info!(
+                        "Emergency truncation complete: tokens {} -> {}",
+                        before_truncate_tokens, send_pressure.total_tokens
+                    );
+                }
+
+                ContextHealthSnapshot::from_runtime_observations(
+                    send_pressure.usage_ratio,
+                    full_compression_count,
+                    compression_failure_count,
+                    turn.tool_signatures(),
+                    &messages,
+                )
+                .log(
+                    &context.session_id,
+                    &context.dialog_turn_id,
+                    round_index,
+                    "before_send",
+                );
+
+                // Create round context
+                let round_context_vars = self
+                    .context_vars_for_round(
+                        &execution_context_vars,
+                        &context.session_id,
+                        &context.dialog_turn_id,
+                    )
+                    .await;
+                let loaded_deferred_tool_specs =
+                    collect_product_loaded_deferred_tool_specs(&messages, &deferred_tools);
+
+                let model_exchange_trace_dir = self
+                    .session_manager
+                    .persistent_model_exchange_trace_dir(&context.session_id)
+                    .await;
+                let mut round_context = RoundContext {
+                    session_id: context.session_id.clone(),
+                    subagent_parent_info: context.subagent_parent_info.clone(),
+                    permission_delegation: context.permission_delegation.clone(),
+                    dialog_turn_id: context.dialog_turn_id.clone(),
+                    turn_index: context.turn_index,
+                    round_number: round_index,
+                    round_group_id: None,
+                    workspace: context.workspace.clone(),
+                    model_exchange_trace_dir,
+                    available_tools: available_tools.clone(),
+                    deferred_tools: deferred_tools.clone(),
+                    loaded_deferred_tool_specs,
+                    model_config_id: model_id.clone(),
+                    effective_model_name: ai_client.config.model.clone(),
+                    model_request_context: model_request_context.clone(),
+                    account_client_source: account_client_source.clone(),
+                    channel_client_source: channel_client_source.clone(),
+                    prepared_model: prepared_model.take(),
+                    primary_model_facts: primary_model_facts.clone(),
+                    agent_type: agent_type.clone(),
+                    context_vars: round_context_vars,
+                    permission_constraints: tool_policy.permission_constraints.clone(),
+                    permission_runtime_ceiling: context.permission_runtime_ceiling.clone(),
+                    delegation_policy: context.delegation_policy,
+                    runtime_tool_restrictions: context.runtime_tool_restrictions.clone(),
+                    steering_interrupt: context.round_injection.as_ref().map(|source| {
+                        crate::agentic::round_preempt::DialogRoundInjectionInterrupt::new(
+                            context.session_id.clone(),
+                            context.dialog_turn_id.clone(),
+                            Arc::clone(source),
+                        )
+                    }),
+                    cancellation_token: CancellationToken::new(),
+                    workspace_services: context.workspace_services.clone(),
+                    terminal_port: context.terminal_port.clone(),
+                    remote_exec_port: context.remote_exec_port.clone(),
+                    recover_partial_on_cancel: context.recover_partial_on_cancel,
+                };
+                if let Some(selected) = active_round_model.as_mut() {
+                    ai_client = selected.client.install(&mut round_context);
+                }
+
+                // Execute single model round
+                debug!(
+                    "Starting model round: round_index={}, messages={}",
+                    round_index,
+                    messages.len()
+                );
+
+                let analysis_available =
+                    enable_tools && available_tools.iter().any(|name| name == "view_image");
+                let send_image_requirement =
+                    if selected_pool.is_some() || !primary_supports_image_understanding {
+                        Self::image_input_requirement(
+                            &messages,
+                            Self::image_turn_start(&messages, &context.dialog_turn_id),
+                            analysis_available,
+                        )
+                    } else {
+                        ImageInputRequirement::None
+                    };
+                if send_image_requirement != ImageInputRequirement::None {
+                    let config_service = get_global_config_service().await?;
+                    let ai_config = config_service.get_effective_ai_config().await?;
+                    if let Err(error) = send_image_requirement.validate(&ai_config, &model_id) {
+                        if selected_pool.is_some() {
+                            // A tool/config change since preparation is request incompatibility,
+                            // not provider failure. Exclude locally without poisoning health.
+                            pool_excluded.insert(model_id.clone());
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+
+                let request_messages = super::model_pool::replay_safe_messages(
+                    &messages,
+                    &model_fingerprint,
+                    selected_pool.is_some(),
+                );
+                // A visible view_image tool alone does not guarantee a configured
+                // delegate. Only look it up when projecting saved tool snapshots.
+                let view_image_unavailable = !enable_tools
+                    || context
+                        .runtime_tool_restrictions
+                        .denied_tool_names
+                        .contains("view_image")
+                    || !available_tools
+                        .iter()
+                        .chain(&deferred_tools)
+                        .any(|name| name == "view_image")
+                    || (!primary_supports_image_understanding
+                        && request_messages
+                            .iter()
+                            .any(|msg| !msg.metadata.tool_image_references.is_empty())
+                        && resolve_vision_model_from_global_config().await.is_err());
+                let mut image_context = ToolUseContext::for_tool_listing(
+                    context.workspace.clone(),
+                    context.workspace_services.clone(),
+                );
+                image_context.session_id = Some(context.session_id.clone());
+                omit_replayed_uploads |= send_pressure.image_history.omit_uploads;
+                let (ai_messages, uploads) = Self::build_ai_message_prefix_for_send(
+                    &request_messages,
+                    &ai_client.config.format,
+                    image_context,
+                    &context.dialog_turn_id,
+                    ImageHistory {
+                        omit_uploads: omit_replayed_uploads,
+                        ..send_pressure.image_history
+                    },
+                    primary_supports_image_understanding,
+                    view_image_unavailable,
+                    &send_prepended_reminders,
+                )
+                .await?;
+                let round_lifecycle =
+                    active_round_lifecycle.get_or_insert_with(ModelRoundLifecycle::new);
+                round_lifecycle.routing = routing_decision;
+                let attempts_before_member = round_lifecycle.attempts_started();
+                let round_result = match self
+                    .round_executor
+                    .execute_round_with_lifecycle(
+                        ai_client.clone(),
+                        round_context,
+                        ai_messages,
+                        tool_definitions.clone(),
+                        Some(context_window),
+                        round_lifecycle,
+                        Some(self.session_manager.as_ref()),
+                        pool_attempt.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(result) => {
+                        pool_excluded.clear();
+                        result
+                    }
+                    Err(error)
+                        if pool_attempt.is_some()
+                            && RoundExecutor::allows_pool_failover(round_lifecycle, &error) =>
+                    {
+                        let attempt = pool_attempt.as_ref().expect("pool attempt checked");
+                        let provider_error = match &error {
+                            OpenBitFunError::AIProvider(error) => error.clone(),
+                            _ => openbitfun_core_types::errors::AiProviderError::classified(
+                                error.to_string(),
+                                error.error_category(),
+                            ),
+                        };
+                        let delay = openbitfun_agent_stream::retry::delay_ms(
+                            round_lifecycle
+                                .attempts_started()
+                                .saturating_sub(attempts_before_member)
+                                .saturating_sub(1) as usize,
+                            &provider_error.message,
+                            Some(&provider_error),
+                        );
+                        // Member request budgets are independent. Exclusion below
+                        // bounds traversal to one visit per failed member, not ten
+                        // members per logical round.
+                        if attempt.fail(&provider_error, delay).await {
                             self.round_executor
-                                .record_context_overflow_recovery(
+                                .record_pool_failover(
                                     &context.session_id,
                                     &context.dialog_turn_id,
                                     round_lifecycle,
-                                    err.to_string(),
+                                    &attempt.reservation.binding.model_id,
+                                    &provider_error.category,
                                 )
                                 .await;
-                            full_compression_count += 1;
+                            pool_excluded.insert(attempt.reservation.binding.model_id.clone());
                             continue;
                         }
-                        Ok(None) => {
-                            warn!(
+                        return Err(error);
+                    }
+                    Err(error)
+                        if uploads.can_retry_without_uploads(
+                            &error,
+                            round_lifecycle,
+                            &ai_client.config,
+                        ) =>
+                    {
+                        // One smaller request within this logical round, even when
+                        // the user has disabled summaries. Never replay partial output.
+                        omit_replayed_uploads = true;
+                        self.round_executor
+                            .record_context_overflow_recovery(
+                                &context.session_id,
+                                &context.dialog_turn_id,
+                                round_lifecycle,
+                                error.to_string(),
+                            )
+                            .await;
+                        continue;
+                    }
+                    Err(err)
+                        if enable_context_compression
+                            && err.is_recoverable_context_overflow()
+                            && !no_gain_history.as_ref().is_some_and(|history| {
+                                history.matches(&messages, &model_id, send_pressure)
+                            })
+                            && main_context_overflow_recoveries
+                                < Self::MAX_MAIN_CONTEXT_OVERFLOW_RECOVERIES =>
+                    {
+                        main_context_overflow_recoveries += 1;
+                        warn!(
+                        "Main model request exceeded provider context; starting recovery compression: session_id={}, turn_id={}, round_index={}, recovery={}/{}, error={}",
+                        context.session_id,
+                        context.dialog_turn_id,
+                        round_index,
+                        main_context_overflow_recoveries,
+                        Self::MAX_MAIN_CONTEXT_OVERFLOW_RECOVERIES,
+                        err
+                    );
+                        match self
+                            .compress_messages(
+                                &context.session_id,
+                                &context.dialog_turn_id,
+                                "context_overflow_recovery",
+                                messages.clone(),
+                                send_pressure,
+                                baseline_ai_client.clone(),
+                                &model_request_context,
+                                &tool_definitions,
+                                turn_prompt_scaffold.system_prompt_message.clone(),
+                                &turn_prompt_scaffold.prepended_prompt_reminders,
+                                baseline_supports_image_understanding,
+                                context.workspace.as_ref(),
+                                context.workspace_services.as_ref(),
+                                compression_prefetch.take(),
+                            )
+                            .await
+                        {
+                            Ok(AutoCompressionOutcome::Applied(
+                                compressed_tokens,
+                                compressed_messages,
+                            )) => {
+                                no_gain_history = None;
+                                info!(
+                                "Context-overflow recovery compression completed: session_id={}, turn_id={}, round_index={}, recovery={}, messages {} -> {}, tokens {} -> {}",
+                                context.session_id,
+                                context.dialog_turn_id,
+                                round_index,
+                                main_context_overflow_recoveries,
+                                messages.len(),
+                                compressed_messages.len(),
+                                send_pressure.total_tokens,
+                                compressed_tokens
+                            );
+                                if self
+                                    .round_executor
+                                    .is_dialog_turn_cancelled(&dialog_turn_id)
+                                {
+                                    return Err(OpenBitFunError::Cancelled(
+                                        "Dialog cancelled".to_string(),
+                                    ));
+                                }
+                                messages = compressed_messages;
+                                turn_prompt_scaffold = self
+                                    .resolve_turn_prompt_scaffold(TurnPromptScaffoldInput {
+                                        context: &context,
+                                        current_agent: current_agent.as_ref(),
+                                        model_name: &ai_client.config.model,
+                                        supports_image_understanding:
+                                            primary_supports_image_understanding,
+                                        tool_listing_sections: tool_listing_sections.clone(),
+                                        runtime_context_needs,
+                                        stage: "after_context_overflow_recovery",
+                                    })
+                                    .await?;
+                                Self::apply_turn_prompt_scaffold_to_messages(
+                                    &mut messages,
+                                    &turn_prompt_scaffold,
+                                );
+                                self.round_executor
+                                    .record_context_overflow_recovery(
+                                        &context.session_id,
+                                        &context.dialog_turn_id,
+                                        round_lifecycle,
+                                        err.to_string(),
+                                    )
+                                    .await;
+                                full_compression_count += 1;
+                                continue;
+                            }
+                            Ok(AutoCompressionOutcome::NoGain(_)) => {
+                                warn!(
                                 "Context-overflow recovery found no compressible context: session_id={}, turn_id={}, round_index={}",
                                 context.session_id, context.dialog_turn_id, round_index
                             );
-                            return Err(err);
-                        }
-                        Err(err @ OpenBitFunError::Cancelled(_)) => return Err(err),
-                        Err(compression_error) => {
-                            error!(
+                                return Err(err);
+                            }
+                            Err(err @ OpenBitFunError::Cancelled(_)) => return Err(err),
+                            Err(compression_error) => {
+                                error!(
                                 "Context-overflow recovery compression failed: session_id={}, turn_id={}, round_index={}, error={}",
                                 context.session_id,
                                 context.dialog_turn_id,
                                 round_index,
                                 compression_error
                             );
-                            return Err(compression_error);
+                                return Err(compression_error);
+                            }
                         }
                     }
-                }
-                Err(err) => {
-                    if let Some(attempt) = &pool_attempt {
-                        let provider_error = match &err {
-                            OpenBitFunError::AIProvider(error) => error.clone(),
-                            _ => openbitfun_core_types::errors::AiProviderError::classified(
-                                err.to_string(),
-                                err.error_category(),
-                            ),
-                        };
-                        attempt
-                            .fail(
-                                &provider_error,
-                                openbitfun_agent_stream::retry::delay_ms(
-                                    0,
-                                    &provider_error.message,
-                                    Some(&provider_error),
+                    Err(err) => {
+                        if let Some(attempt) = &pool_attempt {
+                            let provider_error = match &err {
+                                OpenBitFunError::AIProvider(error) => error.clone(),
+                                _ => openbitfun_core_types::errors::AiProviderError::classified(
+                                    err.to_string(),
+                                    err.error_category(),
                                 ),
-                            )
-                            .await;
+                            };
+                            attempt
+                                .fail(
+                                    &provider_error,
+                                    openbitfun_agent_stream::retry::delay_ms(
+                                        0,
+                                        &provider_error.message,
+                                        Some(&provider_error),
+                                    ),
+                                )
+                                .await;
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
-                }
-            };
-            active_round_lifecycle = None;
-            active_round_model = None;
+                };
+                active_round_lifecycle = None;
+                active_round_model = None;
 
-            debug!(
-                "Model round completed: round_index={}, has_more_rounds={}, tool_calls={}",
-                round_index,
-                round_result.has_more_rounds,
-                round_result.tool_calls.len()
-            );
-            completed_rounds += 1;
-
-            // Save the last token usage statistics (update each time, keep the last one)
-            if let Some(ref usage) = round_result.usage {
-                last_usage = Some(usage.clone());
-                let round_id = round_result
-                    .assistant_message
-                    .metadata
-                    .round_id
-                    .clone()
-                    .unwrap_or_else(|| format!("round_{}", round_index));
-                let system_tokens_at_anchor = Self::system_tokens_for_pressure(&messages);
-                let tool_tokens_at_anchor = tool_definitions
-                    .as_deref()
-                    .map(TokenCounter::estimate_tool_definitions_tokens)
-                    .unwrap_or(0);
-                let anchor = TokenAnchor::from_request_prefix(
-                    TokenAnchorInput {
-                        session_id: context.session_id.clone(),
-                        turn_id: context.dialog_turn_id.clone(),
-                        round_id,
-                        model_id: ai_client.config.model.clone(),
-                        input_tokens: usage.prompt_token_count as usize,
-                        system_tokens_at_anchor,
-                        tool_tokens_at_anchor,
-                        prepended_reminder_tokens_at_anchor: send_prepended_reminder_tokens,
-                    },
-                    &messages,
+                debug!(
+                    "Model round completed: round_index={}, has_more_rounds={}, tool_calls={}",
+                    round_index,
+                    round_result.has_more_rounds,
+                    round_result.tool_calls.len()
                 );
-                self.session_manager.remember_token_anchor(anchor).await;
-            }
+                turn.round_completed();
 
-            // Add assistant message to history
-            messages.push(round_result.assistant_message.clone());
-            self.remember_generation_message(
-                &context.session_id,
-                &context.dialog_turn_id,
-                &round_result.assistant_message,
-            );
-
-            // Publish the assistant message and all tool results as one context
-            // mutation.  A fork must never observe the assistant tool calls
-            // without their corresponding results.
-            let mut committed_round_messages = Vec::new();
-            if !round_result.assistant_message_committed {
-                committed_round_messages.push(round_result.assistant_message.clone());
-            }
-
-            // Add tool result messages to history
-            for tool_result_msg in round_result.tool_result_messages.iter() {
-                messages.push(tool_result_msg.clone());
-                self.remember_generation_message(
-                    &context.session_id,
-                    &context.dialog_turn_id,
-                    tool_result_msg,
-                );
-                committed_round_messages.push(tool_result_msg.clone());
-            }
-            if let Err(e) = self
-                .session_manager
-                .add_messages(&context.session_id, committed_round_messages)
-                .await
-            {
-                warn!("Failed to update round messages in memory: {}", e);
-            }
-
-            #[cfg(feature = "agent-runtime")]
-            {
-                let previous_message_count = messages.len();
-                activate_conditional_instructions_after_round(
-                    self.session_manager.as_ref(),
-                    &context,
-                    &round_result,
-                    &mut messages,
-                )
-                .await;
-                for message in &messages[previous_message_count..] {
-                    self.remember_generation_message(
-                        &context.session_id,
-                        &context.dialog_turn_id,
-                        message,
+                // Save the last token usage statistics (update each time, keep the last one)
+                if let Some(ref usage) = round_result.usage {
+                    last_usage = Some(usage.clone());
+                    let round_id = round_result
+                        .assistant_message
+                        .metadata
+                        .round_id
+                        .clone()
+                        .unwrap_or_else(|| format!("round_{}", round_index));
+                    let system_tokens_at_anchor = Self::system_tokens_for_pressure(&messages);
+                    let tool_tokens_at_anchor = tool_definitions
+                        .as_deref()
+                        .map(TokenCounter::estimate_tool_definitions_tokens)
+                        .unwrap_or(0);
+                    let anchor = TokenAnchor::from_request_prefix(
+                        TokenAnchorInput {
+                            session_id: context.session_id.clone(),
+                            turn_id: context.dialog_turn_id.clone(),
+                            round_id,
+                            model_id: model_id.clone(),
+                            input_tokens: usage.prompt_token_count as usize,
+                            system_tokens_at_anchor,
+                            tool_tokens_at_anchor,
+                            prepended_reminder_tokens_at_anchor: send_prepended_reminder_tokens,
+                        },
+                        &messages,
                     );
+                    self.session_manager.remember_token_anchor(anchor).await;
                 }
-            }
 
-            debug!(
-                "Updated round messages in memory: round_index={}, assistant + {} tool results",
-                round_index,
-                round_result.tool_result_messages.len()
-            );
-
-            total_tools += round_result.tool_calls.len();
-
-            // Track partial recovery reason from the last round
-            if round_result.partial_recovery_reason.is_some() {
-                last_partial_recovery_reason = round_result.partial_recovery_reason.clone();
-            }
-
-            if let Some(round_signature) = Self::tool_call_signature(&round_result.tool_calls) {
-                recent_tool_signatures.push(round_signature.clone());
-                if Self::failed_tool_round_signature(
-                    &round_result.tool_calls,
-                    &round_result.tool_result_messages,
-                )
-                .is_some()
+                let committed_round_messages =
+                    openbitfun_agent_runtime::turn_execution::append_round_messages(
+                        &mut messages,
+                        &round_result.assistant_message,
+                        round_result.assistant_message_committed,
+                        &round_result.tool_result_messages,
+                        |message| {
+                            self.remember_generation_message(
+                                &context.session_id,
+                                &context.dialog_turn_id,
+                                message,
+                            )
+                        },
+                    );
+                if let Err(e) = self
+                    .session_manager
+                    .add_messages(&context.session_id, committed_round_messages)
+                    .await
                 {
-                    recent_failed_tool_signatures.push(round_signature);
-                } else {
-                    recent_failed_tool_signatures.clear();
-                    failed_tool_recovery_attempts = 0;
+                    warn!("Failed to update round messages in memory: {}", e);
                 }
-            } else {
-                recent_tool_signatures.clear();
-                recent_failed_tool_signatures.clear();
-                failed_tool_recovery_attempts = 0;
-            }
 
-            let after_round_pressure = Self::estimate_auto_compression_pressure(
-                &messages,
-                tool_definitions.as_deref(),
-                context_window,
-                compression_trigger_budget,
-                send_prepended_reminder_tokens,
-            );
-            let after_round_health = ContextHealthSnapshot::from_runtime_observations(
-                after_round_pressure.usage_ratio,
-                full_compression_count,
-                compression_failure_count,
-                &recent_tool_signatures,
-                &messages,
-            );
-            after_round_health.log(
-                &context.session_id,
-                &context.dialog_turn_id,
-                round_index,
-                "after_round",
-            );
-            let max_consec = self.config.max_consecutive_same_tool.max(1);
-            if recent_failed_tool_signatures.len() >= max_consec {
-                let tail = &recent_failed_tool_signatures
-                    [recent_failed_tool_signatures.len() - max_consec..];
-                if tail.windows(2).all(|w| w[0] == w[1]) {
-                    if failed_tool_recovery_attempts < MAX_FAILED_TOOL_RECOVERY_ATTEMPTS {
-                        failed_tool_recovery_attempts += 1;
-                        warn!(
-                            "Repeated tool failure detected: {} consecutive rounds with identical tool signatures, injecting recovery prompt #{}",
-                            max_consec, failed_tool_recovery_attempts
-                        );
-                        let reminder = format!(
-                            "<system_reminder>Repeated tool failure detected: the same tool call with identical arguments has failed {} times in a row. \
-                            The current approach is not making progress. You MUST now change your strategy: \
-                            (1) if the tool keeps failing, try a completely different approach or tool; \
-                            (2) if you are stuck, step back and reason about the root cause before acting; \
-                            (3) if the task is genuinely impossible with the available tools, provide a clear explanation to the user. \
-                            Do NOT repeat the same tool call again.</system_reminder>",
-                            max_consec
-                        );
-                        let user_msg = Message::internal_reminder(
-                            InternalReminderKind::LoopRecovery,
-                            reminder,
-                        )
-                        .with_turn_id(context.dialog_turn_id.clone());
-                        messages.push(user_msg.clone());
+                #[cfg(feature = "agent-runtime")]
+                {
+                    let previous_message_count = messages.len();
+                    activate_conditional_instructions_after_round(
+                        self.session_manager.as_ref(),
+                        &context,
+                        &round_result,
+                        &mut messages,
+                    )
+                    .await;
+                    for message in &messages[previous_message_count..] {
                         self.remember_generation_message(
                             &context.session_id,
                             &context.dialog_turn_id,
-                            &user_msg,
+                            message,
                         );
-                        if let Err(e) = self
-                            .session_manager
-                            .add_message(&context.session_id, user_msg)
-                            .await
-                        {
-                            warn!("Failed to persist failed-tool recovery reminder: {}", e);
-                        }
-                        recent_failed_tool_signatures.clear();
-                    } else {
-                        warn!(
-                            "Repeated tool failure detected: {} consecutive rounds with identical tool signatures, max recovery attempts ({}) exhausted, finalizing without tools",
-                            max_consec, MAX_FAILED_TOOL_RECOVERY_ATTEMPTS
-                        );
-                        finalization_reason = Some("repeated_tool_failures");
-                        break;
                     }
                 }
-            }
 
-            // Periodic-pattern loop detection.
-            //
-            // The strict consecutive check above only fires on `A-A-A` patterns.
-            // Real-world subagent loops often alternate between a small set of
-            // signatures (e.g. `A-B-A-B-A-B` when the model toggles a single
-            // argument such as the regex pattern, while every other call is
-            // identical). Such rounds never collapse to a single signature, so
-            // the model can stay stuck for hundreds of rounds without tripping
-            // the strict check.
-            //
-            // The periodic detector inspects the last `2 * max_consec` rounds:
-            // if at most `max_consec` distinct signatures appear AND every one
-            // of those signatures appears at least twice, the window contains
-            // no genuine new exploration and we treat it as a loop.
-            if Self::is_periodic_tool_signature_loop(&recent_failed_tool_signatures, max_consec) {
-                let window_size = max_consec.max(1).saturating_mul(2);
-                if failed_tool_recovery_attempts < MAX_FAILED_TOOL_RECOVERY_ATTEMPTS {
-                    failed_tool_recovery_attempts += 1;
-                    warn!(
-                        "Repeated tool failure detected: last {} failed rounds form a periodic tool-call pattern (<= {} distinct signatures, each repeated), injecting recovery prompt #{}",
-                        window_size, max_consec, failed_tool_recovery_attempts
+                debug!(
+                    "Updated round messages in memory: round_index={}, assistant + {} tool results",
+                    round_index,
+                    round_result.tool_result_messages.len()
+                );
+
+                total_tools += round_result.tool_calls.len();
+
+                // Track partial recovery reason from the last round
+                if round_result.partial_recovery_reason.is_some() {
+                    last_partial_recovery_reason = round_result.partial_recovery_reason.clone();
+                }
+
+                // Varying the progress wording must not change a repeated
+                // call's signature. The committed messages retain the label.
+                let mut observed_calls = round_result.tool_calls;
+                for call in &mut observed_calls {
+                    crate::agentic::tools::product_runtime::strip_activity_label(
+                        &call.tool_name,
+                        &mut call.arguments,
                     );
-                    let reminder = format!(
-                        "<system_reminder>Repeated tool failure detected: your last {} failed tool calls form a repeating pattern with no new progress. \
-                        You are cycling between failing actions without advancing the task. You MUST now change your strategy: \
-                        (1) try a completely different approach or tool; \
-                        (2) step back and reason about the root cause before acting; \
-                        (3) if the task is genuinely impossible with the available tools, provide a clear explanation to the user. \
-                        Do NOT repeat the same pattern of tool calls.</system_reminder>",
-                        window_size
-                    );
-                    let user_msg = Message::internal_reminder(
-                        InternalReminderKind::PeriodicLoopRecovery,
-                        reminder,
-                    )
-                    .with_turn_id(context.dialog_turn_id.clone());
-                    messages.push(user_msg.clone());
+                }
+                turn.observe_tool_results(&observed_calls, &round_result.tool_result_messages);
+
+                let after_round_pressure = Self::estimate_auto_compression_pressure(
+                    &messages,
+                    tool_definitions.as_deref(),
+                    compression_trigger_budget,
+                    send_prepended_reminder_tokens,
+                );
+                let after_round_health = ContextHealthSnapshot::from_runtime_observations(
+                    after_round_pressure.usage_ratio,
+                    full_compression_count,
+                    compression_failure_count,
+                    turn.tool_signatures(),
+                    &messages,
+                );
+                after_round_health.log(
+                    &context.session_id,
+                    &context.dialog_turn_id,
+                    round_index,
+                    "after_round",
+                );
+                let failure_recovery =
+                    turn.tool_failure_recovery(self.config.max_consecutive_same_tool);
+                let reminder = match failure_recovery {
+                    ToolFailureRecovery::None => None,
+                    ToolFailureRecovery::Repeated(text) => {
+                        Some((InternalReminderKind::LoopRecovery, text))
+                    }
+                    ToolFailureRecovery::Periodic(text) => {
+                        Some((InternalReminderKind::PeriodicLoopRecovery, text))
+                    }
+                    ToolFailureRecovery::Exhausted => {
+                        turn.finish(Some("repeated_tool_failures"));
+                        break;
+                    }
+                };
+                if let Some((kind, text)) = reminder {
+                    let message = Message::internal_reminder(kind, text)
+                        .with_turn_id(context.dialog_turn_id.clone());
+                    messages.push(message.clone());
                     self.remember_generation_message(
                         &context.session_id,
                         &context.dialog_turn_id,
-                        &user_msg,
+                        &message,
                     );
-                    if let Err(e) = self
+                    if let Err(error) = self
                         .session_manager
-                        .add_message(&context.session_id, user_msg)
+                        .add_message(&context.session_id, message)
                         .await
                     {
-                        warn!("Failed to persist periodic loop recovery reminder: {}", e);
+                        warn!("Failed to persist tool recovery reminder: {}", error);
                     }
-                    recent_failed_tool_signatures.clear();
-                } else {
-                    warn!(
-                            "Repeated tool failure detected: last {} failed rounds form a periodic tool-call pattern, max recovery attempts ({}) exhausted, finalizing without tools",
-                            window_size, MAX_FAILED_TOOL_RECOVERY_ATTEMPTS
-                    );
-                    finalization_reason = Some("repeated_tool_failures");
-                    break;
                 }
-            }
 
-            // Human steering becomes the next persisted user turn. Runtime
-            // reminders still enter this turn through the injection channel.
-            let mut injection_applied = false;
-            if let Some(source) = context.round_injection.as_ref() {
-                let pending = source.take_pending(&context.session_id, &context.dialog_turn_id);
-                if !pending.is_empty() {
-                    info!(
+                // Human steering becomes the next persisted user turn. Runtime
+                // reminders still enter this turn through the injection channel.
+                let mut injection_applied = false;
+                if let Some(source) = context.round_injection.as_ref() {
+                    let pending = source.take_pending(&context.session_id, &context.dialog_turn_id);
+                    if !pending.is_empty() {
+                        info!(
                         "Injecting {} round message(s) at round boundary: session_id={}, dialog_turn_id={}, round_index={}",
                         pending.len(),
                         context.session_id,
                         context.dialog_turn_id,
                         round_index
                     );
-                    for injection in pending {
-                        let injection_id = injection.id.clone();
-                        let injection_kind = injection.kind;
-                        let wrapped = match injection.kind {
+                        for injection in pending {
+                            let injection_id = injection.id.clone();
+                            let injection_kind = injection.kind;
+                            let wrapped = match injection.kind {
                             RoundInjectionKind::UserSteering => format!(
                                 "<system_reminder>\nThe user sent a new message while this turn was running. You have just finished the previous atomic action; handle this new user message now as the current direction, while preserving the existing conversation and task context. Do not ignore it or wait for a separate future turn.\n\nNew user message:\n{}\n</system_reminder>",
                                 // A steering message carries whatever the
@@ -5216,210 +5252,39 @@ impl ExecutionEngine {
                                 injection.content.clone()
                             }
                         };
-                        let reminder_kind = match injection.kind {
-                            RoundInjectionKind::UserSteering => InternalReminderKind::UserSteering,
-                            RoundInjectionKind::BackgroundResult => {
-                                InternalReminderKind::BackgroundResult
-                            }
-                            RoundInjectionKind::ThreadGoalObjectiveUpdated => {
-                                InternalReminderKind::GoalObjectiveUpdated
-                            }
-                        };
-                        // Use the same durable input path as turn-boundary messages.
-                        // A malformed image must not silently become a text-only turn.
-                        let mut images = agent_dialog_turn_image_contexts(&injection.attachments)
-                            .map_err(|error| OpenBitFunError::validation(error.to_string()))?
-                            .unwrap_or_default();
-                        crate::agentic::image_analysis::attachments::prepare_inline_image_attachments(
-                            &mut images, &attachment_context,
-                        ).await?;
-                        let user_msg = if images.is_empty() {
-                            Message::internal_reminder(reminder_kind, wrapped)
-                        } else {
-                            Message::internal_reminder_multimodal(reminder_kind, wrapped, images)
-                        }
-                        .with_turn_id(context.dialog_turn_id.clone());
-                        messages.push(user_msg.clone());
-                        self.remember_generation_message(
-                            &context.session_id,
-                            &context.dialog_turn_id,
-                            &user_msg,
-                        );
-                        if let Err(e) = self
-                            .session_manager
-                            .add_message(&context.session_id, user_msg)
-                            .await
-                        {
-                            warn!("Failed to persist user steering message in memory: {}", e);
-                        }
-
-                        self.emit_event(
-                            AgenticEvent::UserSteeringInjected {
-                                session_id: context.session_id.clone(),
-                                turn_id: context.dialog_turn_id.clone(),
-                                round_index,
-                                steering_id: injection.id,
-                                content: injection.content,
-                                display_content: injection.display_content,
-                            },
-                            EventPriority::Normal,
-                        )
-                        .await;
-                        source.acknowledge_consumed(
-                            &context.session_id,
-                            &context.dialog_turn_id,
-                            &injection_id,
-                            injection_kind,
-                        );
-                        injection_applied = true;
-                    }
-                }
-                if source.should_yield_to_user_turn(&context.session_id, &context.dialog_turn_id)
-                    && !self
-                        .round_executor
-                        .is_dialog_turn_cancelled(&dialog_turn_id)
-                {
-                    // Persist runtime reminders before handing off, so background
-                    // results arriving at this boundary stay in session context.
-                    // Already-started tools and results keep their original turn.
-                    finalization_reason = Some("user_steering");
-                    break;
-                }
-            }
-
-            // P0-1: Decide whether to end the turn here.
-            //
-            // If the user just injected a steering message we always continue so the
-            // model can respond to it.
-            //
-            // Otherwise, if the round produced any tool_call, we already continue via
-            // `has_more_rounds = true`. The interesting case is `has_more_rounds == false`:
-            //
-            // - Model emitted user-visible text  -> final answer, end the turn, unless
-            //   the stream was partially recovered (timeout / interruption) in which
-            //   case inject a continuation reminder and keep going.
-            // - Model emitted thinking only      -> stalled mid-reasoning. Inject a
-            //   system_reminder asking it to either act (call a tool) or finish
-            //   (write the answer), and continue.
-            // - Model emitted nothing at all     -> partial recovery / truncation.
-            //   Retrying without new context will not help, so end the turn.
-            let quiet_model_end = if context
-                .context
-                .contains_key(super::background_delivery::BACKGROUND_DELIVERY_CONTEXT_KEY)
-                && !round_result.has_more_rounds
-                && !round_result.had_assistant_text
-                && !round_result.had_thinking_content
-                && round_result.partial_recovery_reason.is_none()
-            {
-                let delivery = self
-                    .session_manager
-                    .background_delivery_for_turn(&context.session_id, &context.dialog_turn_id)
-                    .await
-                    .ok()
-                    .flatten();
-                openbitfun_agent_runtime::scheduler::result_delivery::accepts_quiet_model_end(
-                    delivery.as_ref(),
-                    false,
-                    false,
-                    false,
-                    false,
-                )
-            } else {
-                false
-            };
-            if injection_applied {
-                // fall through to next round so the model can respond to the steering
-            } else if !round_result.has_more_rounds {
-                if round_result.had_assistant_text || quiet_model_end {
-                    if let Some(ref reason) = round_result.partial_recovery_reason {
-                        if Self::should_continue_after_partial_response(reason) {
-                            partial_continuation_attempts += 1;
-                            if partial_continuation_attempts <= MAX_PARTIAL_CONTINUATION_ATTEMPTS {
-                                let reminder = format!(
-                                    "<system_reminder>Your previous assistant response was interrupted mid-stream ({reason}). Continue writing from exactly where you stopped. Do not repeat content that was already delivered; pick up seamlessly and complete the answer.</system_reminder>"
-                                );
-                                let user_msg = Message::internal_reminder(
-                                    InternalReminderKind::InterruptedContinue,
-                                    reminder.clone(),
-                                )
-                                .with_turn_id(context.dialog_turn_id.clone());
-                                messages.push(user_msg.clone());
-                                self.remember_generation_message(
-                                    &context.session_id,
-                                    &context.dialog_turn_id,
-                                    &user_msg,
-                                );
-                                if let Err(e) = self
-                                    .session_manager
-                                    .add_message(&context.session_id, user_msg)
-                                    .await
-                                {
-                                    warn!("Failed to persist partial continuation reminder: {}", e);
+                            let reminder_kind = match injection.kind {
+                                RoundInjectionKind::UserSteering => {
+                                    InternalReminderKind::UserSteering
                                 }
-                                warn!(
-                                    "Partial stream recovery with assistant text; injecting continuation reminder #{}/{}: turn={}, round={}, reason={}",
-                                    partial_continuation_attempts,
-                                    MAX_PARTIAL_CONTINUATION_ATTEMPTS,
-                                    context.dialog_turn_id,
-                                    round_index,
-                                    reason
-                                );
-                                // Continue into the next round so the model can finish.
+                                RoundInjectionKind::BackgroundResult => {
+                                    InternalReminderKind::BackgroundResult
+                                }
+                                RoundInjectionKind::ThreadGoalObjectiveUpdated => {
+                                    InternalReminderKind::GoalObjectiveUpdated
+                                }
+                            };
+                            // Use the same durable input path as turn-boundary messages.
+                            // A malformed image must not silently become a text-only turn.
+                            let mut images =
+                                agent_dialog_turn_image_contexts(&injection.attachments)
+                                    .map_err(|error| {
+                                        OpenBitFunError::validation(error.to_string())
+                                    })?
+                                    .unwrap_or_default();
+                            crate::agentic::image_analysis::attachments::prepare_input_attachments(
+                                &mut images,
+                                &attachment_context,
+                            )
+                            .await?;
+                            let user_msg = if images.is_empty() {
+                                Message::internal_reminder(reminder_kind, wrapped)
                             } else {
-                                warn!(
-                                    "Partial stream continuation attempts exhausted; accepting truncated answer: turn={}, round={}, reason={}",
-                                    context.dialog_turn_id, round_index, reason
-                                );
-                                finalization_reason = Some("partial_truncated");
-                                break;
+                                Message::internal_reminder_multimodal(
+                                    reminder_kind,
+                                    wrapped,
+                                    images,
+                                )
                             }
-                        } else {
-                            debug!(
-                                "Model round {} ended with partial answer after cancellation, reason: {:?}",
-                                round_index, round_result.finish_reason
-                            );
-                            break;
-                        }
-                    } else {
-                        debug!(
-                            "Model round {} ended with final answer, reason: {:?}",
-                            round_index, round_result.finish_reason
-                        );
-                        // Stop hooks may block the natural end of the turn and
-                        // ask the agent to keep working. `stop_hook_active`
-                        // tells the hook it is already running inside such a
-                        // continuation so it can avoid an endless loop, and the
-                        // engine caps continuations regardless.
-                        // Subagent turns run through this same loop; their
-                        // completion is reported by SubagentStop instead, so
-                        // Stop stays a top-level-turn event as in Codex.
-                        let stop_block_reason = if context.subagent_parent_info.is_none()
-                            && stop_hook_continuations < MAX_STOP_HOOK_CONTINUATIONS
-                        {
-                            native_hooks::dispatch_stop(
-                                Self::native_hook_facts(
-                                    &context.session_id,
-                                    &context.dialog_turn_id,
-                                    context.workspace.as_ref(),
-                                    context.workspace_services.as_ref(),
-                                    &ai_client.config.model,
-                                ),
-                                stop_hook_continuations > 0,
-                                Self::assistant_message_text(&round_result.assistant_message),
-                            )
-                            .await
-                        } else {
-                            None
-                        };
-                        if let Some(reason) = stop_block_reason {
-                            stop_hook_continuations += 1;
-                            let reminder = format!(
-                                "<system_reminder>A Stop hook blocked the end of this turn: {reason}\nAddress this before finishing, then produce your final answer.</system_reminder>"
-                            );
-                            let user_msg = Message::internal_reminder(
-                                InternalReminderKind::StopHookBlock,
-                                reminder,
-                            )
                             .with_turn_id(context.dialog_turn_id.clone());
                             messages.push(user_msg.clone());
                             self.remember_generation_message(
@@ -5432,98 +5297,167 @@ impl ExecutionEngine {
                                 .add_message(&context.session_id, user_msg)
                                 .await
                             {
-                                warn!("Failed to persist Stop hook reminder: {}", e);
+                                warn!("Failed to persist user steering message in memory: {}", e);
                             }
-                            info!(
-                                "Stop hook blocked turn completion; continuing turn #{}/{}: turn={}, round={}",
-                                stop_hook_continuations,
-                                MAX_STOP_HOOK_CONTINUATIONS,
-                                context.dialog_turn_id,
-                                round_index
+
+                            self.emit_event(
+                                AgenticEvent::UserSteeringInjected {
+                                    session_id: context.session_id.clone(),
+                                    turn_id: context.dialog_turn_id.clone(),
+                                    round_index,
+                                    steering_id: injection.id,
+                                    content: injection.content,
+                                    display_content: injection.display_content,
+                                },
+                                EventPriority::Normal,
+                            )
+                            .await;
+                            source.acknowledge_consumed(
+                                &context.session_id,
+                                &context.dialog_turn_id,
+                                &injection_id,
+                                injection_kind,
                             );
-                            // Continue into the next round so the agent can act
-                            // on the hook feedback.
-                        } else {
-                            if quiet_model_end {
-                                finalization_reason = Some("background_quiet");
-                            }
-                            break;
+                            injection_applied = true;
                         }
                     }
-                } else if round_result.had_thinking_content {
-                    thinking_only_rescue_attempts += 1;
-                    let reminder = "<system_reminder>The previous round produced internal reasoning only — no tool call and no user-visible response. You MUST now either: (1) call the single tool that best advances the user's task, or (2) write your final answer to the user. Do not produce another round of reasoning without taking action.</system_reminder>".to_string();
-                    let user_msg = Message::internal_reminder(
-                        InternalReminderKind::ThinkingOnlyRescue,
-                        reminder.clone(),
-                    )
-                    .with_turn_id(context.dialog_turn_id.clone());
-                    messages.push(user_msg.clone());
-                    self.remember_generation_message(
-                        &context.session_id,
-                        &context.dialog_turn_id,
-                        &user_msg,
-                    );
-                    if let Err(e) = self
-                        .session_manager
-                        .add_message(&context.session_id, user_msg)
-                        .await
+                    if source
+                        .should_yield_to_user_turn(&context.session_id, &context.dialog_turn_id)
+                        && !self
+                            .round_executor
+                            .is_dialog_turn_cancelled(&dialog_turn_id)
                     {
-                        warn!("Failed to persist thinking-only rescue reminder: {}", e);
+                        // Persist runtime reminders before handing off, so background
+                        // results arriving at this boundary stay in session context.
+                        // Already-started tools and results keep their original turn.
+                        // If this round already produced a final tool-less assistant
+                        // answer, let the turn settle as complete (`has_final_response = true`)
+                        // while still handing off immediately to the promoted user turn.
+                        if round_result.has_more_rounds
+                            || !round_result.had_assistant_text
+                            || round_result.partial_recovery_reason.is_some()
+                        {
+                            turn.finish(Some("user_steering"));
+                        }
+                        break;
                     }
-                    warn!(
-                        "Thinking-only round detected; injecting rescue reminder #{}: turn={}, round={}",
-                        thinking_only_rescue_attempts, context.dialog_turn_id, round_index
-                    );
-                    // Continue into the next round so the model gets a chance to act.
-                } else {
-                    warn!(
-                        "Empty round (no text/thinking/tool_call); ending turn: turn={}, round={}",
-                        context.dialog_turn_id, round_index
-                    );
-                    finalization_reason = Some("empty_round");
-                    break;
                 }
-            }
 
-            // Check if cancellation was requested after each round. Tokens stay
-            // registered until final cleanup so early cancellation can be
-            // observed by the first round.
-            if self
-                .round_executor
-                .is_dialog_turn_cancelled(&dialog_turn_id)
-            {
-                debug!(
-                    "Dialog turn cancelled, stopping execution: dialog_turn_id={}",
-                    dialog_turn_id
-                );
-
-                if context.emit_lifecycle_events
-                    && execution_engine_owns_cancel_lifecycle(&context.context)
+                // P0-1: Decide whether to end the turn here.
+                //
+                // If the user just injected a steering message we always continue so the
+                // model can respond to it.
+                //
+                // Otherwise, if the round produced any tool_call, we already continue via
+                // `has_more_rounds = true`. The interesting case is `has_more_rounds == false`:
+                //
+                // - Model emitted user-visible text  -> final answer, end the turn, unless
+                //   the stream was partially recovered (timeout / interruption) in which
+                //   case inject a continuation reminder and keep going.
+                // - Model emitted thinking only      -> stalled mid-reasoning. Inject a
+                //   system_reminder asking it to either act (call a tool) or finish
+                //   (write the answer), and continue.
+                // - Model emitted nothing at all     -> partial recovery / truncation.
+                //   Retrying without new context will not help, so end the turn.
+                let quiet_model_end = if context
+                    .context
+                    .contains_key(super::background_delivery::BACKGROUND_DELIVERY_CONTEXT_KEY)
+                    && !round_result.has_more_rounds
+                    && !round_result.had_assistant_text
+                    && !round_result.had_thinking_content
+                    && round_result.partial_recovery_reason.is_none()
                 {
-                    self.emit_event(
-                        AgenticEvent::DialogTurnCancelled {
-                            session_id: context.session_id.clone(),
-                            turn_id: context.dialog_turn_id.clone(),
-                        },
-                        EventPriority::High,
+                    let delivery = self
+                        .session_manager
+                        .background_delivery_for_turn(&context.session_id, &context.dialog_turn_id)
+                        .await
+                        .ok()
+                        .flatten();
+                    openbitfun_agent_runtime::scheduler::result_delivery::accepts_quiet_model_end(
+                        delivery.as_ref(),
+                        false,
+                        false,
+                        false,
+                        false,
                     )
-                    .await;
+                } else {
+                    false
+                };
+                turn.after_round(
+                    RoundOutput {
+                        injected: injection_applied,
+                        tool_results: round_result.has_more_rounds,
+                        assistant_text: round_result.had_assistant_text,
+                        quiet_end: quiet_model_end,
+                        thinking: round_result.had_thinking_content,
+                        partial_reason: round_result.partial_recovery_reason.as_deref(),
+                        top_level: context.subagent_parent_info.is_none(),
+                    },
+                    |already_active| {
+                        native_hooks::dispatch_stop(
+                            Self::native_hook_facts(
+                                &context.session_id,
+                                &context.dialog_turn_id,
+                                context.workspace.as_ref(),
+                                context.workspace_services.as_ref(),
+                                &ai_client.config.model,
+                            ),
+                            already_active,
+                            Self::assistant_message_text(&round_result.assistant_message),
+                        )
+                    },
+                )
+                .await
+            },
+            |kind, text| {
+                let message = Message::internal_reminder(kind, text)
+                    .with_turn_id(context.dialog_turn_id.clone());
+                messages.push(message.clone());
+                self.remember_generation_message(
+                    &context.session_id,
+                    &context.dialog_turn_id,
+                    &message,
+                );
+                if let Err(error) = self
+                    .session_manager
+                    .add_message(&context.session_id, message)
+                    .await
+                {
+                    warn!("Failed to persist turn continuation reminder: {}", error);
                 }
+            },
+            {
+                // Check if cancellation was requested after each round. Tokens stay
+                // registered until final cleanup so early cancellation can be
+                // observed by the first round.
+                if self
+                    .round_executor
+                    .is_dialog_turn_cancelled(&dialog_turn_id)
+                {
+                    debug!(
+                        "Dialog turn cancelled, stopping execution: dialog_turn_id={}",
+                        dialog_turn_id
+                    );
 
-                // Note: Token will be cleaned up when outer function exits
-                return Err(OpenBitFunError::cancelled("Dialog cancelled"));
+                    if context.emit_lifecycle_events
+                        && execution_engine_owns_cancel_lifecycle(&context.context)
+                    {
+                        self.emit_event(
+                            AgenticEvent::DialogTurnCancelled {
+                                session_id: context.session_id.clone(),
+                                turn_id: context.dialog_turn_id.clone(),
+                            },
+                            EventPriority::High,
+                        )
+                        .await;
+                    }
+
+                    // Note: Token will be cleaned up when outer function exits
+                    return Err(OpenBitFunError::cancelled("Dialog cancelled"));
+                }
             }
-
-            // Continue to next round
-            round_index += 1;
-
-            debug!(
-                "Model round {} completed, continuing to round {}",
-                round_index - 1,
-                round_index
-            );
-        }
+        );
+        let (mut completed_rounds, finalization_reason) = turn.into_result();
 
         // P1-6: Track the actual termination reason for downstream reporting.
         // Defaults to "complete" (model produced a final answer naturally).
@@ -5534,6 +5468,11 @@ impl ExecutionEngine {
         let mut has_final_response = finalization_reason.is_none();
         let mut used_local_final_response_synthesis = false;
 
+        if output_schema.is_some() && finalization_reason.is_some() {
+            return Err(OpenBitFunError::Validation(format!(
+                "Structured turn ended without a complete answer: {effective_finish_reason}"
+            )));
+        }
         if let Some(reason) = finalization_reason {
             let finalize_reminder = match reason {
                 "repeated_tool_failures" => {
@@ -5544,6 +5483,7 @@ impl ExecutionEngine {
             };
 
             if let Some(finalize_reminder) = finalize_reminder {
+                let context_window = compression_trigger_budget.context_window;
                 let finalize_round_group_id = Some(format!(
                     "{}:finalize:{}",
                     context.dialog_turn_id, completed_rounds
@@ -5561,7 +5501,117 @@ impl ExecutionEngine {
                     &model_fingerprint,
                     selected_pool.is_some(),
                 );
-                let final_round_result = self
+                let (reply, chosen_usage) =
+                    openbitfun_agent_runtime::turn_execution::finalize_turn(|| async {
+                        let result = self
+                            .run_finalize_round(FinalizeRoundInput {
+                                permission_constraints: tool_policy.permission_constraints.clone(),
+                                ai_client: ai_client.clone(),
+                                account_client_source: account_client_source.clone(),
+                                channel_client_source: channel_client_source.clone(),
+                                context: &context,
+                                agent_type: agent_type.clone(),
+                                round_number: completed_rounds,
+                                round_group_id: finalize_round_group_id.clone(),
+                                execution_context_vars: &execution_context_vars,
+                                primary_model_facts: &primary_model_facts,
+                                model_request_context: &model_request_context,
+                                prepended_reminders: &finalize_prepended_reminders,
+                                messages: &finalize_messages,
+                                omit_replayed_uploads,
+                                reminder_text: finalize_reminder,
+                                tool_definitions: tool_definitions.clone(),
+                                context_window,
+                            })
+                            .await?;
+                        let usable = result.had_assistant_text
+                            && !Self::assistant_has_tool_calls(&result.assistant_message);
+                        Ok::<_, OpenBitFunError>((
+                            usable.then_some(result.assistant_message),
+                            result.usage,
+                        ))
+                    })
+                    .await?;
+                used_local_final_response_synthesis = reply.is_none();
+                has_final_response = reply.is_some();
+                let msg = reply.unwrap_or_else(|| Message::assistant(
+                    openbitfun_agent_runtime::turn_execution::build_local_final_response_message(reason)
+                ).with_turn_id(context.dialog_turn_id.clone()));
+                if has_final_response {
+                    let finalize_cache_anchor_messages = Self::build_finalize_cache_anchor_messages(
+                        &context.dialog_turn_id,
+                        finalize_reminder,
+                    );
+                    for anchor_message in finalize_cache_anchor_messages {
+                        messages.push(anchor_message.clone());
+                        self.remember_generation_message(
+                            &context.session_id,
+                            &context.dialog_turn_id,
+                            &anchor_message,
+                        );
+                        if let Err(e) = self
+                            .session_manager
+                            .add_message(&context.session_id, anchor_message)
+                            .await
+                        {
+                            warn!("Failed to persist finalize cache anchor message: {}", e);
+                        }
+                    }
+                }
+                completed_rounds += 1;
+                if let Some(usage) = chosen_usage {
+                    last_usage = Some(usage);
+                }
+                messages.push(msg.clone());
+                self.remember_generation_message(
+                    &context.session_id,
+                    &context.dialog_turn_id,
+                    &msg,
+                );
+                if let Err(e) = self
+                    .session_manager
+                    .add_message(&context.session_id, msg)
+                    .await
+                {
+                    warn!("Failed to update final assistant message in memory: {}", e);
+                }
+            } else if reason == "partial_truncated" {
+                has_final_response = true;
+            }
+        }
+
+        if let Some(schema) = output_schema {
+            loop {
+                if self
+                    .round_executor
+                    .is_dialog_turn_cancelled(&dialog_turn_id)
+                {
+                    return Err(OpenBitFunError::cancelled("Structured turn cancelled"));
+                }
+                let candidate = messages.iter().rev().find(|m| {
+                    m.role == MessageRole::Assistant
+                        && m.metadata.turn_id.as_deref() == Some(&context.dialog_turn_id)
+                });
+                let text = candidate
+                    .and_then(|m| match &m.content {
+                        MessageContent::Text(text) | MessageContent::Mixed { text, .. } => {
+                            Some(text.as_str())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let Err(error) = schema.parse(text) else {
+                    break;
+                };
+                let feedback = error
+                    .correction(&mut output_retries)
+                    .ok_or_else(|| OpenBitFunError::Validation(error.to_string()))?;
+                let correction_messages = super::model_pool::replay_safe_messages(
+                    &messages,
+                    &model_fingerprint,
+                    selected_pool.is_some(),
+                );
+                let result = self
                     .run_finalize_round(FinalizeRoundInput {
                         permission_constraints: tool_policy.permission_constraints.clone(),
                         ai_client: ai_client.clone(),
@@ -5570,118 +5620,37 @@ impl ExecutionEngine {
                         context: &context,
                         agent_type: agent_type.clone(),
                         round_number: completed_rounds,
-                        round_group_id: finalize_round_group_id.clone(),
+                        round_group_id: None,
                         execution_context_vars: &execution_context_vars,
                         primary_model_facts: &primary_model_facts,
                         model_request_context: &model_request_context,
-                        prepended_reminders: &finalize_prepended_reminders,
-                        messages: &finalize_messages,
-                        reminder_text: finalize_reminder,
-                        tool_definitions: tool_definitions.clone(),
-                        context_window,
+                        prepended_reminders: &turn_prompt_scaffold
+                            .prepended_prompt_reminders
+                            .ordered_reminders(),
+                        messages: &correction_messages,
+                        omit_replayed_uploads,
+                        reminder_text: &feedback,
+                        tool_definitions: None,
+                        context_window: compression_trigger_budget.context_window,
                     })
                     .await?;
-
-                let mut accepted = final_round_result.had_assistant_text
-                    && !Self::assistant_has_tool_calls(&final_round_result.assistant_message);
-                let chosen_assistant_message: Option<Message>;
-                let mut chosen_usage: Option<crate::util::types::ai::GeminiUsage> =
-                    final_round_result.usage.clone();
-
-                if accepted {
-                    chosen_assistant_message = Some(final_round_result.assistant_message.clone());
-                } else {
-                    warn!(
-                        "Finalize round did not return usable assistant text; retrying once: session_id={}, turn_id={}",
-                        context.session_id, context.dialog_turn_id
-                    );
-                    let retry_result = self
-                        .run_finalize_round(FinalizeRoundInput {
-                            permission_constraints: tool_policy.permission_constraints.clone(),
-                            ai_client: ai_client.clone(),
-                            account_client_source: account_client_source.clone(),
-                            channel_client_source: channel_client_source.clone(),
-                            context: &context,
-                            agent_type: agent_type.clone(),
-                            round_number: completed_rounds,
-                            round_group_id: finalize_round_group_id.clone(),
-                            execution_context_vars: &execution_context_vars,
-                            primary_model_facts: &primary_model_facts,
-                            model_request_context: &model_request_context,
-                            prepended_reminders: &finalize_prepended_reminders,
-                            messages: &finalize_messages,
-                            reminder_text: finalize_reminder,
-                            tool_definitions: tool_definitions.clone(),
-                            context_window,
-                        })
+                completed_rounds += 1;
+                last_usage = result.usage.or(last_usage);
+                for message in
+                    Self::build_finalize_cache_anchor_messages(&context.dialog_turn_id, &feedback)
+                        .into_iter()
+                        .chain(std::iter::once(result.assistant_message))
+                {
+                    self.session_manager
+                        .add_message(&context.session_id, message.clone())
                         .await?;
-                    if !retry_result.had_assistant_text
-                        || Self::assistant_has_tool_calls(&retry_result.assistant_message)
-                    {
-                        warn!(
-                            "Finalize retry did not return usable assistant text; synthesizing local final response: session_id={}, turn_id={}",
-                            context.session_id, context.dialog_turn_id
-                        );
-                        accepted = true;
-                        used_local_final_response_synthesis = true;
-                        chosen_assistant_message = Some(
-                            Message::assistant(Self::build_local_final_response_message(reason))
-                                .with_turn_id(context.dialog_turn_id.clone()),
-                        );
-                    } else {
-                        accepted = true;
-                        chosen_usage = retry_result.usage.clone();
-                        chosen_assistant_message = Some(retry_result.assistant_message);
-                    }
-                }
-
-                has_final_response = Self::should_mark_has_final_response(
-                    chosen_assistant_message.is_some(),
-                    used_local_final_response_synthesis,
-                );
-                if let Some(msg) = chosen_assistant_message {
-                    if accepted && !used_local_final_response_synthesis {
-                        let finalize_cache_anchor_messages =
-                            Self::build_finalize_cache_anchor_messages(
-                                &context.dialog_turn_id,
-                                finalize_reminder,
-                            );
-                        for anchor_message in finalize_cache_anchor_messages {
-                            messages.push(anchor_message.clone());
-                            self.remember_generation_message(
-                                &context.session_id,
-                                &context.dialog_turn_id,
-                                &anchor_message,
-                            );
-                            if let Err(e) = self
-                                .session_manager
-                                .add_message(&context.session_id, anchor_message)
-                                .await
-                            {
-                                warn!("Failed to persist finalize cache anchor message: {}", e);
-                            }
-                        }
-                    }
-                    completed_rounds += 1;
-                    if let Some(usage) = chosen_usage {
-                        last_usage = Some(usage);
-                    }
-                    messages.push(msg.clone());
                     self.remember_generation_message(
                         &context.session_id,
                         &context.dialog_turn_id,
-                        &msg,
+                        &message,
                     );
-                    if let Err(e) = self
-                        .session_manager
-                        .add_message(&context.session_id, msg)
-                        .await
-                    {
-                        warn!("Failed to update final assistant message in memory: {}", e);
-                    }
+                    messages.push(message);
                 }
-            } else if reason == "partial_truncated" {
-                has_final_response = true;
             }
         }
 
@@ -5703,33 +5672,13 @@ impl ExecutionEngine {
                 "max_rounds" | "repeated_tool_failures" | "user_steering"
             );
 
-        // Post-processing hook: when a DeepResearch dialog turn finishes
-        // successfully, renumber `cit_XXX` references in the final report
-        // into consecutive `[N]` display IDs. Two gates apply (agent type +
-        // dialog success) so other agents and failed turns are unaffected.
-        #[cfg(feature = "deep-research")]
-        {
-            if openbitfun_agent_workflows::deep_research::should_post_process_research_report(
+        if let Some(hook) = self.turn_postprocessor.as_ref() {
+            hook.on_completion(
                 &agent_type,
+                &context,
                 success && effective_finish_reason != "user_steering",
-            ) {
-                if let Some(workspace) = context.workspace.as_ref() {
-                    if let Some(workspace_services) = context.workspace_services.as_ref() {
-                        openbitfun_services_integrations::deep_research::run_for_session_workspace(
-                            workspace_services.fs.as_ref(),
-                            &workspace.root_path().to_string_lossy(),
-                            &context.session_id,
-                        )
-                        .await;
-                    } else {
-                        warn!(
-                            "citation_renumber: skipped because workspace filesystem services are unavailable: session_id={}, workspace={}",
-                            context.session_id,
-                            workspace.root_path().display()
-                        );
-                    }
-                }
-            }
+            )
+            .await;
         }
 
         let background_delivery = if let Some(initial) = context
@@ -5816,6 +5765,7 @@ impl ExecutionEngine {
                     session_id: context.session_id.clone(),
                     turn_id: context.dialog_turn_id.clone(),
                     messages: messages.clone(),
+                    omit_replayed_uploads,
                     ai_client: ai_client.clone(),
                     tool_definitions: tool_definitions.clone(),
                     model_request_context: model_request_context.clone(),
@@ -5954,21 +5904,22 @@ mod tests {
         manual_compaction_terminal_error, reached_fixed_model_round_limit,
         resolve_round_permission_mode, runtime_context_needs_for_manifest,
         skill_agent_listing_reminders, ContextHealthSnapshot, ExecutionEngine,
-        ExecutionEngineConfig, RoundResult, TurnPromptScaffold,
+        ExecutionEngineConfig, RoundResult, TurnExecution, TurnPromptScaffold,
     };
     use crate::agentic::agents::{
         PrependedPromptReminders, PromptBuilderContext, ToolListingSections, UserContextPolicy,
     };
     use crate::agentic::core::{
-        InternalReminderKind, Message, MessageRole, MessageSemanticKind, ToolCall, ToolResult,
+        InternalReminderKind, Message, MessageHelper, MessageRole, MessageSemanticKind,
+        RequestReasoningTokenPolicy, ToolCall, ToolResult,
     };
+    use crate::agentic::execution::context_budget::model_budget;
     use crate::agentic::persistence::PersistenceManager;
     use crate::agentic::session::{
         ContextCompressor, PromptCachePolicy, SessionContextStore, SessionManager,
         SessionManagerConfig, TokenAnchor, TokenAnchorInput,
     };
-    use crate::agentic::tools::ResolvedToolManifest;
-    use crate::agentic::tools::ToolRuntimeRestrictions;
+    use crate::agentic::tools::{ResolvedToolManifest, ToolRuntimeRestrictions, ToolUseContext};
     use crate::agentic::workspace::{local_workspace_services, WorkspaceBinding};
     use crate::infrastructure::PathManager;
 
@@ -6184,7 +6135,162 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn configured_image_limit_recovers_legacy_tool_history_on_plain_continue() {
+    async fn computer_use_history_keeps_receipts_without_recommending_old_pixel_targets() {
+        let mut message = Message::tool_result(ToolResult {
+            tool_id: "input".into(),
+            tool_name: "ComputerUse".into(),
+            effective_tool_name: None,
+            result: json!({"status":"submitted","screenshot_id":"old"}),
+            result_for_assistant: Some("Input submitted".into()),
+            is_error: false,
+            duration_ms: None,
+            image_attachments: None,
+        })
+        .with_turn_id("old".into());
+        message.metadata.tool_image_references =
+            vec!["openbitfun://current-session/attachments/images/old.jpg".into()];
+        for attach_images in [false, true] {
+            let messages = ExecutionEngine::build_ai_messages_for_send(
+                std::slice::from_ref(&message),
+                "openai",
+                None,
+                None,
+                "new",
+                attach_images,
+                &[],
+            )
+            .await
+            .unwrap();
+            let text = messages[0].content.as_deref().unwrap();
+            assert!(text.contains("Input submitted"), "{text}");
+            assert!(text.contains("describe_screen"), "{text}");
+            assert!(!text.contains("view_image"), "{text}");
+            assert!(messages[0].tool_image_attachments.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn image_projection_sends_only_unanswered_tool_observations_over_http() {
+        use crate::agentic::execution::round_executor::tests::{
+            retry_test_success, RetryTestServer,
+        };
+        let server = RetryTestServer::new(vec![retry_test_success()]);
+        let client = server.client();
+        use base64::Engine;
+        // A small PNG on the wire can still cost thousands of vision tokens.
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_luma8(1920, 1080)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let pixels = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        let mut history = Vec::new();
+        for index in 0..16 {
+            let turn = format!("turn-{index}");
+            let id = format!("read-{index}");
+            let path = format!("screen-{index}.png");
+            history.push(Message::user("Inspect".into()).with_turn_id(turn.clone()));
+            history.push(
+                Message::assistant_with_tools(
+                    String::new(),
+                    vec![ToolCall {
+                        tool_id: id.clone(),
+                        tool_name: "view_image".into(),
+                        arguments: json!({"path": path}),
+                        ..Default::default()
+                    }],
+                )
+                .with_turn_id(turn.clone()),
+            );
+            history.push(
+                Message::tool_result(ToolResult {
+                    tool_id: id,
+                    tool_name: "view_image".into(),
+                    effective_tool_name: None,
+                    result: json!({"path": path}),
+                    result_for_assistant: Some("Image attached for model vision.".into()),
+                    is_error: false,
+                    duration_ms: None,
+                    image_attachments: Some(vec![crate::util::types::ToolImageAttachment {
+                        mime_type: "image/png".into(),
+                        data_base64: pixels.clone(),
+                    }]),
+                })
+                .with_turn_id(turn.clone()),
+            );
+            let outgoing = ExecutionEngine::build_ai_messages_for_send(
+                &history,
+                "openai",
+                None,
+                None,
+                &turn,
+                true,
+                &[],
+            )
+            .await
+            .unwrap();
+            let reply = client
+                .send_message_once_with_trace_and_request_context(outgoing, None, None, None)
+                .await
+                .unwrap();
+            history.push(Message::assistant(reply.text).with_turn_id(turn));
+        }
+        history.push(Message::user("Continue".into()).with_turn_id("followup".into()));
+        let budget = model_budget(32_000, Some(4_000));
+        let raw: usize = history
+            .iter()
+            .map(|msg| msg.estimate_tokens_with_reasoning(true))
+            .sum();
+        assert!(raw > budget.context_window);
+        let pressure =
+            ExecutionEngine::estimate_auto_compression_pressure(&history, None, budget, 0);
+        assert!(pressure.total_tokens < budget.input_limit);
+        let before = serde_json::to_value(&history).unwrap();
+        let outgoing = ExecutionEngine::build_ai_messages_for_send(
+            &history,
+            "openai",
+            None,
+            None,
+            "followup",
+            true,
+            &[],
+        )
+        .await
+        .unwrap();
+        client
+            .send_message_once_with_trace_and_request_context(outgoing, None, None, None)
+            .await
+            .unwrap();
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 17);
+        for (index, request) in requests.iter().enumerate() {
+            let wire = request["messages"].to_string();
+            assert_eq!(
+                wire.matches(&pixels).count(),
+                usize::from(index < 16),
+                "request {index}"
+            );
+            let tools = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .collect::<Vec<_>>();
+            assert_eq!(tools.len(), (index + 1).min(16));
+            for (n, tool) in tools.iter().enumerate() {
+                assert_eq!(tool["tool_call_id"], format!("read-{n}"));
+                if n < index {
+                    assert!(tool["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("screen-{n}.png")));
+                }
+            }
+        }
+        assert_eq!(serde_json::to_value(history).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn configured_image_limit_applies_to_new_and_replayed_tool_images() {
         use crate::agentic::execution::round_executor::tests::{
             retry_test_success, RetryTestServer,
         };
@@ -6206,9 +6312,8 @@ mod tests {
             .unwrap()
             .1
             .to_owned();
-        let mut original = vec![Message::user("Inspect these files".into())];
-        for index in 0..4 {
-            let call = ToolCall {
+        let calls: Vec<_> = (0..4)
+            .map(|index| ToolCall {
                 tool_id: format!("view-{index}"),
                 tool_name: "view_image".into(),
                 arguments: json!({"path": format!("image-{index}.png")}),
@@ -6217,11 +6322,14 @@ mod tests {
                 parse_error: None,
                 recovered_from_truncation: false,
                 repair_kind: Default::default(),
-            };
-            original.push(Message::assistant_with_tools(
-                String::new(),
-                vec![call.clone()],
-            ));
+            })
+            .collect();
+        let mut original = vec![
+            Message::user("Inspect these files".into()).with_turn_id("inspect".into()),
+            Message::assistant_with_tools(String::new(), calls.clone())
+                .with_turn_id("inspect".into()),
+        ];
+        for (index, call) in calls.into_iter().enumerate() {
             original.push(Message::tool_result(ToolResult {
                 tool_id: call.tool_id,
                 tool_name: "view_image".into(),
@@ -6248,15 +6356,21 @@ mod tests {
         capped.config.max_images_per_request = Some(3);
 
         for attempt in 0..3 {
-            if attempt > 0 {
-                store.add_message("image-limit", Message::user("Continue".into()));
-            }
+            let turn = if attempt == 2 {
+                store.add_message(
+                    "image-limit",
+                    Message::user("Continue".into()).with_turn_id("continue".into()),
+                );
+                "continue"
+            } else {
+                "inspect"
+            };
             let messages = ExecutionEngine::build_ai_messages_for_send(
                 &store.get_context_messages("image-limit"),
                 "openai",
                 None,
                 None,
-                "continued-turn",
+                turn,
                 true,
                 &[],
             )
@@ -6280,7 +6394,7 @@ mod tests {
                     ErrorCategory::InvalidRequest,
                 );
             } else {
-                result.expect("plain continuation must fit the configured image limit");
+                result.expect("capped retry and plain continuation must succeed");
             }
         }
 
@@ -6296,15 +6410,16 @@ mod tests {
                 .filter(|part| part["type"] == "image_url")
                 .count();
             assert_eq!(images, expected, "{request}");
-            assert_eq!(
-                request["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|message| message["role"] == "tool")
-                    .count(),
-                4
-            );
+            let tool_results: Vec<_> = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .collect();
+            assert_eq!(tool_results.len(), 4);
+            for (index, tool) in tool_results.iter().enumerate() {
+                assert_eq!(tool["tool_call_id"], format!("view-{index}"));
+            }
         }
         let preserved = store.get_context_messages("image-limit");
         assert_eq!(
@@ -6314,23 +6429,29 @@ mod tests {
     }
 
     #[test]
-    fn image_input_requirement_tracks_inherited_steered_and_retained_images() {
+    fn image_input_requirement_tracks_only_pending_observations() {
         use super::ImageInputRequirement as Requirement;
         let image = crate::agentic::image_analysis::attachments::test_image();
-        let mut messages = vec![Message::user("Text only".into())];
+        let user_image =
+            Message::user_multimodal("Inspect the attachment".into(), vec![image.clone()]);
+        let mut messages = vec![user_image.clone(), Message::user("Follow up".into())];
         assert_eq!(
-            ExecutionEngine::image_input_requirement(&messages, false),
+            ExecutionEngine::image_input_requirement(&messages, 1, false),
             Requirement::None
         );
-        let user_image = Message::user_multimodal("Inherited image".into(), vec![image.clone()]);
         messages.push(user_image.clone());
         assert_eq!(
-            ExecutionEngine::image_input_requirement(&messages, true),
+            ExecutionEngine::image_input_requirement(&messages, 1, true),
             Requirement::NativeOrAnalysisTool
         );
         assert_eq!(
-            ExecutionEngine::image_input_requirement(&messages, false),
+            ExecutionEngine::image_input_requirement(&messages, 1, false),
             Requirement::Native
+        );
+        messages.push(Message::assistant("I see it".into()));
+        assert_eq!(
+            ExecutionEngine::image_input_requirement(&messages, 1, true),
+            Requirement::None
         );
         let tool_image = Message::tool_result(ToolResult {
             tool_id: "image-call".into(),
@@ -6347,47 +6468,118 @@ mod tests {
         });
         messages.push(tool_image);
         assert_eq!(
-            ExecutionEngine::image_input_requirement(&messages, true),
+            ExecutionEngine::image_input_requirement(&messages, 1, true),
             Requirement::Native
         );
-        messages.push(user_image.clone());
-        assert_eq!(
-            ExecutionEngine::image_input_requirement(&messages, true),
-            Requirement::Native
-        );
+        messages.push(Message::assistant("I inspected the tool result".into()));
         messages.push(Message::internal_reminder_multimodal(
             InternalReminderKind::UserSteering,
-            "New image",
-            vec![image.clone()],
-        ));
-        // Elision advances in batches, so the tool pixels stay in the sent window.
-        assert_eq!(
-            ExecutionEngine::image_input_requirement(&messages, true),
-            Requirement::Native
-        );
-        messages.push(user_image.clone());
-        messages.push(user_image.clone());
-        assert_eq!(
-            ExecutionEngine::image_input_requirement(&messages, true),
-            Requirement::Native
-        );
-        messages.push(Message::internal_reminder_multimodal(
-            InternalReminderKind::UserSteering,
-            "Seventh image",
+            "Also look at this",
             vec![image],
         ));
-        // The seventh image-bearing message elides the oldest batch, including
-        // the tool pixels, from the same window used for sending.
         assert_eq!(
-            ExecutionEngine::image_input_requirement(&messages, true),
+            ExecutionEngine::image_input_requirement(&messages, 1, true),
             Requirement::NativeOrAnalysisTool
         );
         let mut hidden = user_image;
         hidden.metadata.semantic_kind =
             Some(super::MessageSemanticKind::ComputerUseVerificationScreenshot);
         assert_eq!(
-            ExecutionEngine::image_input_requirement(&[hidden], true),
+            ExecutionEngine::image_input_requirement(&[hidden], 0, true),
             Requirement::None
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_image_preview_preserves_whiteboard_data_and_offers_only_usable_snapshots() {
+        use super::ImageInputRequirement as Requirement;
+        use crate::agentic::image_analysis::attachments;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = crate::agentic::tools::ToolUseContext::for_tool_listing(
+            Some(WorkspaceBinding::new(None, dir.path().to_owned())),
+            None,
+        );
+        context.session_id = Some("board-session".into());
+        context
+            .custom_data
+            .insert("__openbitfun_test_runtime_root".into(), json!(dir.path()));
+        let pixels = attachments::test_image().data_url.unwrap();
+        let frame = crate::util::types::ToolImageAttachment {
+            mime_type: "image/png".into(),
+            data_base64: pixels.split_once(',').unwrap().1.to_owned(),
+        };
+        let mut message = Message::tool_result(ToolResult {
+            tool_id: "draw".into(),
+            tool_name: "CallDeferredTool".into(),
+            effective_tool_name: Some("create_diagram".into()),
+            result: json!({"status": "pending_review", "diagramId": "board-1"}),
+            result_for_assistant: None,
+            is_error: false,
+            duration_ms: None,
+            image_attachments: Some(vec![frame.clone()]),
+        })
+        .with_turn_id("turn".into());
+        let references = attachments::tool_image_references(std::slice::from_ref(&frame), &context)
+            .await
+            .unwrap();
+        message.metadata.tool_image_references = references.clone();
+        for available in [false, true] {
+            let messages = std::slice::from_ref(&message);
+            assert_eq!(
+                ExecutionEngine::image_input_requirement(messages, 0, available),
+                Requirement::None
+            );
+            let (outgoing, _) = ExecutionEngine::build_ai_message_prefix_for_send(
+                messages,
+                "openai",
+                context.clone(),
+                "turn",
+                super::ImageHistory::new(messages),
+                false,
+                !available,
+                &[],
+            )
+            .await
+            .unwrap();
+            let text = outgoing[0].content.as_deref().unwrap();
+            assert!(
+                text.contains("pending_review") && text.contains("board-1"),
+                "{text}"
+            );
+            assert!(outgoing[0].tool_image_attachments.is_none());
+            assert_eq!(text.contains("view_image"), available, "{text}");
+            assert_eq!(text.contains(&references[0]), available, "{text}");
+            assert_eq!(
+                text.contains("Image analysis is unavailable"),
+                !available,
+                "{text}"
+            );
+            assert!(!text.contains(&frame.data_base64));
+        }
+        let (native, _) = ExecutionEngine::build_ai_message_prefix_for_send(
+            std::slice::from_ref(&message),
+            "openai",
+            context.clone(),
+            "turn",
+            super::ImageHistory::new(std::slice::from_ref(&message)),
+            true,
+            false,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            native[0].tool_image_attachments.as_ref().unwrap()[0].data_base64,
+            frame.data_base64
+        );
+        assert!(!native[0].content.as_deref().unwrap().contains("omitted"));
+        assert!(
+            ExecutionEngine::tool_image_note(&[], false, &context).contains("No saved snapshot")
+        );
+        assert!(
+            !ExecutionEngine::tool_image_note(&["C:/other/board.png".into()], false, &context)
+                .contains("view_image")
         );
     }
 
@@ -6402,20 +6594,21 @@ mod tests {
             crate::agentic::tools::framework::ToolUseContext::for_tool_listing(None, None);
         context.agent_type = Some("Claw".into());
         assert_eq!(
-            ExecutionEngine::resolve_image_input_requirement(&messages, false, &context).await,
+            ExecutionEngine::resolve_image_input_requirement(&messages, 0, false, &context).await,
             Requirement::Native
         );
         context
             .runtime_tool_restrictions
             .denied_tool_names
-            .insert("analyze_image".into());
+            .insert("view_image".into());
         assert_eq!(
-            ExecutionEngine::resolve_image_input_requirement(&messages, true, &context).await,
+            ExecutionEngine::resolve_image_input_requirement(&messages, 0, true, &context).await,
             Requirement::Native
         );
         assert_eq!(
             ExecutionEngine::resolve_image_input_requirement(
                 &[Message::user("No image".into())],
+                0,
                 true,
                 &context
             )
@@ -6427,19 +6620,19 @@ mod tests {
     #[cfg(feature = "tools-image-analysis")]
     #[tokio::test]
     async fn builtin_miniapp_image_input_keeps_the_normal_analysis_tool_path() {
-        use crate::agentic::agents::{Agent, CoworkMode};
-        use crate::agentic::tools::{implementations::AnalyzeImageTool, Tool};
+        use crate::agentic::agents::{Agent, StandardHarness};
+        use crate::agentic::tools::{implementations::ViewImageTool, Tool};
 
         let messages = vec![Message::user_multimodal(
             "Compare these references".into(),
             vec![crate::agentic::image_analysis::attachments::test_image(); 5],
         )];
-        let agent = CoworkMode::new();
+        let agent = StandardHarness::new();
         // Select the real image tool explicitly: the minimal runtime test
         // registry deliberately excludes optional product tool groups.
-        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(AnalyzeImageTool::new())];
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(ViewImageTool::new())];
         let mut context = crate::agentic::tools::ToolUseContext::for_tool_listing(None, None);
-        context.agent_type = Some("Cowork".into());
+        context.agent_type = Some("Standard".into());
         let miniapp_restrictions = crate::agentic::tools::miniapp_agent_run_tool_restrictions(
             Some(&serde_json::json!({ "surface": "miniapp_agent" })),
             Some("miniapp-agent:builtin-ppt-live:run-1"),
@@ -6458,12 +6651,75 @@ mod tests {
                 .direct_tools
                 .iter()
                 .chain(&visible.deferred_tools)
-                .any(|tool| tool.name() == "analyze_image");
+                .any(|tool| tool.name() == "view_image");
             assert_eq!(
-                ExecutionEngine::image_input_requirement(&messages, analysis_available),
+                ExecutionEngine::image_input_requirement(&messages, 0, analysis_available),
                 super::ImageInputRequirement::NativeOrAnalysisTool,
             );
         }
+    }
+
+    #[tokio::test]
+    async fn delegated_view_image_text_analysis_is_preserved_across_later_turns() {
+        let messages = vec![
+            Message::user("Read screenshot.png".into()).with_turn_id("turn-1".into()),
+            Message::assistant_with_tools(
+                String::new(),
+                vec![ToolCall {
+                    tool_id: "view-1".into(),
+                    tool_name: "view_image".into(),
+                    arguments: json!({"path": "screenshot.png", "prompt": "Read memory usage"}),
+                    raw_arguments: None,
+                    is_error: false,
+                    parse_error: None,
+                    recovered_from_truncation: false,
+                    repair_kind: Default::default(),
+                }],
+            )
+            .with_turn_id("turn-1".into()),
+            Message::tool_result(ToolResult {
+                tool_id: "view-1".into(),
+                tool_name: "view_image".into(),
+                effective_tool_name: None,
+                result: json!({
+                    "path": "screenshot.png",
+                    "summary": "openbitfun-nsh uses 621 MB",
+                    "analysis": "openbitfun-nsh uses 621 MB of working set memory.",
+                }),
+                result_for_assistant: Some(
+                    "Image analysis for screenshot.png:\nopenbitfun-nsh uses 621 MB of working set memory."
+                        .into(),
+                ),
+                is_error: false,
+                duration_ms: None,
+                image_attachments: None,
+            })
+            .with_turn_id("turn-1".into()),
+            Message::assistant("It uses 621 MB.".into()).with_turn_id("turn-1".into()),
+            Message::user("Follow up".into()).with_turn_id("turn-2".into()),
+        ];
+
+        let outgoing = ExecutionEngine::build_ai_messages_for_send(
+            &messages,
+            "openai",
+            None,
+            None,
+            "turn-2",
+            false,
+            &[],
+        )
+        .await
+        .unwrap();
+        let tool_reply = outgoing
+            .iter()
+            .find(|msg| msg.role == "tool")
+            .expect("delegated view_image tool result");
+        let content = tool_reply.content.as_deref().unwrap_or_default();
+        assert!(
+            content.contains("621 MB"),
+            "delegated text analysis must not be overwritten with an omitted-pixels note: {content}"
+        );
+        assert!(!content.contains("Earlier image pixels omitted"));
     }
 
     #[tokio::test]
@@ -6536,7 +6792,7 @@ mod tests {
             .zip([images.as_slice(), &images[1..2]])
         {
             let text = message.content.unwrap();
-            assert!(text.contains("analyze_image"));
+            assert!(text.contains("view_image"));
             for image in expected_images {
                 assert!(text.contains(image.image_path.as_deref().unwrap()));
                 assert!(text.contains(&format!("image_id={}", image.id)));
@@ -6546,69 +6802,274 @@ mod tests {
         assert!(messages.iter().all(|message| matches!(&message.content, crate::agentic::core::MessageContent::Multimodal { images, .. } if images[0].data_url.is_some())));
     }
 
-    #[test]
-    fn image_elision_advances_in_batches_and_never_reverts() {
-        let min = ExecutionEngine::MIN_RETAINED_IMAGE_MESSAGES;
-        let batch = ExecutionEngine::IMAGE_ELISION_BATCH;
-        let mut previous = 0;
-        for count in 0..=40 {
-            let elided = ExecutionEngine::elided_image_message_count(count);
-            assert!(elided >= previous, "count={count}");
-            assert_eq!(elided % batch, 0, "count={count}");
-            let retained = count - elided;
-            if count <= min + batch {
-                assert_eq!(elided, 0, "count={count}");
-            } else {
-                assert!(retained > min && retained <= min + batch, "count={count}");
+    #[tokio::test]
+    async fn image_snapshot_replays_a_redacted_tool_result_on_followup() {
+        use crate::agentic::image_analysis::attachments;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = PersistenceManager::new(Arc::new(PathManager::with_user_root_for_tests(
+            dir.path().join("user-data"),
+        )))
+        .unwrap();
+        let workspace = WorkspaceBinding::new(None, dir.path().to_owned());
+        let mut context =
+            crate::agentic::tools::ToolUseContext::for_tool_listing(Some(workspace.clone()), None);
+        context.custom_data.insert(
+            "__openbitfun_test_runtime_root".into(),
+            json!(dir.path().join("attachments-root")),
+        );
+        let pixels = attachments::test_image().data_url.unwrap();
+        let frame = crate::util::types::ToolImageAttachment {
+            mime_type: "image/png".into(),
+            data_base64: pixels.split_once(',').unwrap().1.to_owned(),
+        };
+        let references = attachments::tool_image_references(std::slice::from_ref(&frame), &context)
+            .await
+            .unwrap();
+        let mut message = Message::tool_result(ToolResult {
+            tool_id: "capture".into(),
+            tool_name: "screen_capture".into(),
+            effective_tool_name: None,
+            result: json!({"window": "Workspace"}),
+            result_for_assistant: Some("Workspace screenshot".into()),
+            is_error: false,
+            duration_ms: None,
+            image_attachments: Some(vec![frame.clone()]),
+        })
+        .with_turn_id("inspection".into());
+        message.metadata.tool_image_references = references.clone();
+        let live_tokens = message.estimate_tokens_with_reasoning(false);
+        let session = uuid::Uuid::new_v4().to_string();
+        manager
+            .save_turn_context_snapshot(dir.path(), &session, 0, &[message])
+            .await
+            .unwrap();
+        let restored = manager
+            .load_turn_context_snapshot(dir.path(), &session, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            restored[0].content,
+            crate::agentic::core::MessageContent::ToolResult {
+                image_attachments: None,
+                ..
             }
-            previous = elided;
-        }
-        assert_eq!(ExecutionEngine::elided_image_message_count(6), 0);
-        assert_eq!(ExecutionEngine::elided_image_message_count(7), 4);
-        assert_eq!(ExecutionEngine::elided_image_message_count(10), 4);
-        assert_eq!(ExecutionEngine::elided_image_message_count(11), 8);
+        ));
+        assert_eq!(restored[0].metadata.tool_image_references, references);
+        assert_eq!(
+            restored[0].estimate_tokens_with_reasoning(false),
+            live_tokens
+        );
+        // Older snapshots only stored references. They still replay and use the
+        // unknown-size estimate until the runtime can read their pixels.
+        let mut legacy = serde_json::to_value(&restored[0]).unwrap();
+        legacy["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("tool_image_dimensions")
+            .unwrap();
+        let legacy: Message = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.metadata.tool_image_references, references);
+        assert!(legacy.estimate_tokens_with_reasoning(false) > live_tokens);
+        let legacy: Message =
+            serde_json::from_value(serde_json::to_value(legacy).unwrap()).unwrap();
+        let (pending, _) = ExecutionEngine::build_ai_message_prefix_for_send(
+            std::slice::from_ref(&legacy),
+            "openai",
+            context.clone(),
+            "inspection",
+            super::ImageHistory::new(std::slice::from_ref(&legacy)),
+            true,
+            false,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pending[0].tool_image_attachments.as_ref().unwrap()[0].data_base64,
+            frame.data_base64
+        );
+        let (outgoing, _) = ExecutionEngine::build_ai_message_prefix_for_send(
+            &restored,
+            "openai",
+            context.clone(),
+            "followup",
+            super::ImageHistory::new(&restored),
+            true,
+            false,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outgoing[0].tool_image_attachments.as_ref().unwrap()[0].data_base64,
+            frame.data_base64
+        );
+        assert_eq!(outgoing[0].tool_call_id.as_deref(), Some("capture"));
+        let text = outgoing[0].content.as_deref().unwrap();
+        assert!(text.contains("Workspace screenshot"));
+        assert!(!text.contains("may have changed"));
+
+        let mut answered = restored;
+        answered.push(Message::assistant("I see the workspace".into()));
+        let (outgoing, _) = ExecutionEngine::build_ai_message_prefix_for_send(
+            &answered,
+            "openai",
+            context,
+            "followup",
+            super::ImageHistory::new(&answered),
+            true,
+            false,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(outgoing[0].tool_image_attachments.is_none());
+        let text = outgoing[0].content.as_deref().unwrap();
+        assert!(text.contains("Workspace screenshot"));
+        assert!(text.contains(&references[0]));
+        assert!(text.contains("view_image"));
     }
 
     #[tokio::test]
-    async fn new_images_keep_earlier_sent_messages_unchanged_between_elision_batches() {
-        let image = crate::agentic::image_analysis::attachments::test_image();
-        let image_message = |index: usize| {
-            Message::user_multimodal(format!("Screenshot {index}"), vec![image.clone()])
-                .with_turn_id("turn".into())
+    async fn image_projection_without_view_tool_keeps_the_latest_upload_on_the_wire() {
+        use crate::agentic::execution::round_executor::tests::{
+            retry_test_success, RetryTestServer,
         };
-        let send = |messages: Vec<Message>| async move {
-            serde_json::to_value(
-                ExecutionEngine::build_ai_messages_for_send(
-                    &messages,
-                    "anthropic",
-                    None,
-                    None,
-                    "turn",
-                    true,
-                    &["stable reminder"],
-                )
-                .await
-                .unwrap(),
+        let server = RetryTestServer::new(vec![retry_test_success(), retry_test_success()]);
+        let image = crate::agentic::image_analysis::attachments::test_image();
+        let mut history =
+            vec![
+                Message::user_multimodal("Look at this screenshot".into(), vec![image])
+                    .with_turn_id("initial".into()),
+            ];
+        let client = server.client();
+        for turn in ["initial", "followup"] {
+            let (messages, _) = ExecutionEngine::build_ai_message_prefix_for_send(
+                &history,
+                "openai",
+                ToolUseContext::for_tool_listing(None, None),
+                turn,
+                super::ImageHistory::new(&history),
+                true,
+                true,
+                &[],
             )
+            .await
+            .unwrap();
+            let response = client
+                .send_message_once_with_trace_and_request_context(messages, None, None, None)
+                .await
+                .unwrap();
+            if turn == "initial" {
+                history.push(Message::assistant(response.text).with_turn_id("initial".into()));
+                history.push(
+                    Message::user("Read the value in the lower right".into())
+                        .with_turn_id("followup".into()),
+                );
+            }
+        }
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for body in requests.iter() {
+            assert!(body.get("tools").is_none());
+            let image_count = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|message| message["content"].as_array())
+                .flatten()
+                .filter(|part| part["type"] == "image_url")
+                .count();
+            assert_eq!(image_count, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn image_projection_replays_inline_siblings_of_legacy_path_only_uploads() {
+        let image = crate::agentic::image_analysis::attachments::test_image();
+        let mut legacy = image.clone();
+        legacy.data_url = None;
+        legacy.image_path = Some("old-workspace-file.png".into());
+        let history = [
+            Message::user_multimodal("compare".into(), vec![legacy, image])
+                .with_turn_id("old".into()),
+            Message::assistant("seen".into()).with_turn_id("old".into()),
+            Message::user("continue".into()).with_turn_id("new".into()),
+        ];
+        let outgoing = ExecutionEngine::build_ai_messages_for_send(
+            &history,
+            "openai",
+            None,
+            None,
+            "new",
+            true,
+            &[],
+        )
+        .await
+        .unwrap();
+        let parts: Vec<serde_json::Value> =
+            serde_json::from_str(outgoing[0].content.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            parts
+                .iter()
+                .filter(|part| part.get("image_url").is_some())
+                .count(),
+            1
+        );
+        assert!(parts
+            .iter()
+            .any(|part| part["text"].as_str().is_some_and(|text| text
+                .contains("old-workspace-file.png")
+                && text.contains("compare"))));
+    }
+
+    #[tokio::test]
+    async fn image_projection_replays_the_upload_after_an_assistant_reads_it() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace =
+            WorkspaceBinding::new(Some("image-reference-test".into()), root.path().into());
+        let mut context =
+            crate::agentic::tools::ToolUseContext::for_tool_listing(Some(workspace), None);
+        context
+            .custom_data
+            .insert("__openbitfun_test_runtime_root".into(), json!(root.path()));
+        let mut image = crate::agentic::image_analysis::attachments::test_image();
+        crate::agentic::image_analysis::attachments::prepare_inline_image_attachments(
+            std::slice::from_mut(&mut image),
+            &context,
+        )
+        .await
+        .unwrap();
+        let mut messages =
+            vec![
+                Message::user_multimodal("Inspect this screenshot".into(), vec![image])
+                    .with_turn_id("turn".into()),
+            ];
+        let send = |messages: Vec<Message>| async move {
+            ExecutionEngine::build_ai_messages_for_send(
+                &messages,
+                "anthropic",
+                None,
+                None,
+                "turn",
+                true,
+                &[],
+            )
+            .await
             .unwrap()
         };
-        let mut messages = vec![Message::system("system".into())];
-        let mut previous = send(messages.clone()).await;
-        for index in 1..=7 {
-            messages.push(image_message(index));
-            let current = send(messages.clone()).await;
-            let previous_len = previous.as_array().unwrap().len();
-            let prefix_kept =
-                current.as_array().unwrap()[..previous_len] == previous.as_array().unwrap()[..];
-            // Only the seventh image-bearing message elides a batch and rewrites history.
-            assert_eq!(prefix_kept, index < 7, "image message {index}");
-            previous = current;
-        }
-        let sent = previous.to_string();
-        assert_eq!(
-            sent.matches("image(s) from this message omitted").count(),
-            4
+        let initial = send(messages.clone()).await;
+        assert!(initial[0].content.as_deref().unwrap().contains("base64"));
+        messages.push(
+            Message::assistant("I inspected the screenshot.".into()).with_turn_id("turn".into()),
         );
+        let after_reply = send(messages.clone()).await;
+        assert_eq!(after_reply[0].content, initial[0].content);
+        messages
+            .push(Message::user("Summarize the observations.".into()).with_turn_id("turn".into()));
+        let continued = send(messages).await;
+        assert_eq!(continued[0].content, after_reply[0].content);
     }
 
     #[tokio::test]
@@ -6699,6 +7160,7 @@ mod tests {
         tool_definition_names: &[&str],
     ) -> ResolvedToolManifest {
         ResolvedToolManifest {
+            whiteboard_skill: None,
             allowed_tool_names: allowed_tool_names
                 .iter()
                 .map(|name| (*name).to_string())
@@ -6715,6 +7177,8 @@ mod tests {
             deferred_tool_summaries: Vec::new(),
             #[cfg(feature = "ptc-runtime")]
             ptc_tool_calling_guide: None,
+            #[cfg(feature = "ptc-runtime")]
+            ptc_direct_tool_names: Vec::new(),
             catalog_generation: 0,
         }
     }
@@ -6762,7 +7226,7 @@ mod tests {
 
         let head = deferred_tool_listing_reminder(&current, Some(&baseline))
             .expect("current agent lists deferred tools");
-        assert!(head.contains("<direct_tools>\n- Read\n</direct_tools>"));
+        assert!(!head.contains("<direct_tools>"));
         assert!(head.contains("<deferred_tools>\n- WebFetch\n</deferred_tools>"));
         assert!(!head.contains("mcp__late__tool"));
 
@@ -6795,21 +7259,16 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn prepended_deferred_listing_stays_on_the_session_baseline_when_tools_arrive() {
-        use crate::agentic::skill_agent_snapshot::{
-            DeferredToolSnapshotEntry, TurnSkillAgentSnapshot,
-        };
-
-        let (temp, engine) = super::compression_tests::engine();
-        let session_id = "deferred-listing-session";
-        let workspace_root = temp.path().to_path_buf();
-        let context = crate::agentic::execution::types::ExecutionContext {
+    fn prompt_test_context(
+        session_id: &str,
+        workspace_root: &std::path::Path,
+    ) -> super::ExecutionContext {
+        super::ExecutionContext {
             session_id: session_id.to_string(),
             dialog_turn_id: "turn-1".to_string(),
             turn_index: 1,
             agent_type: "Standard".to_string(),
-            workspace: Some(WorkspaceBinding::new(None, workspace_root.clone())),
+            workspace: Some(WorkspaceBinding::new(None, workspace_root.to_path_buf())),
             context: HashMap::new(),
             subagent_parent_info: None,
             permission_delegation: None,
@@ -6824,7 +7283,293 @@ mod tests {
             round_injection: None,
             emit_lifecycle_events: false,
             recover_partial_on_cancel: false,
+        }
+    }
+
+    async fn outgoing_whiteboard_prompt(mode: &str, board: bool, ptc: bool) -> String {
+        use crate::agentic::skill_agent_snapshot::resolve_skill_agent_snapshot_for_turn;
+        use crate::agentic::tools::tool_context_runtime::build_tool_description_context;
+
+        let (temp, engine) = super::compression_tests::engine();
+        let mut context = prompt_test_context("core-skills", temp.path());
+        context.agent_type = mode.into();
+        context.turn_index = 0;
+        context.workspace = Some(WorkspaceBinding::new(Some("ws".into()), temp.path().into()));
+        if board {
+            context.context.insert(
+                "whiteboardContext".into(),
+                json!({
+                    "sessionId": context.session_id, "workspaceId":"ws", "scope":"session"
+                })
+                .to_string(),
+            );
+        }
+        if ptc {
+            context
+                .context
+                .insert("tool_presentation_mode".into(), "ptc".into());
+        }
+        let agent = crate::agentic::agents::get_agent_registry()
+            .get_agent(mode, None)
+            .unwrap();
+        let tc = build_tool_description_context(
+            agent.id(),
+            context.workspace.as_ref(),
+            context.workspace_services.as_ref(),
+            Some(&context.session_id),
+            None,
+            None,
+            None,
+            &context.context,
+            &context.runtime_tool_restrictions,
+        );
+        let resolution = resolve_skill_agent_snapshot_for_turn(agent.id(), true, &tc).await;
+        engine
+            .session_manager
+            .remember_turn_skill_agent_snapshot(&context.session_id, 0, resolution.snapshot)
+            .await;
+        let manifest = engine
+            .round_executor
+            .tool_manifest(&agent.default_tools(), agent.tool_exposure_overrides(), &tc)
+            .await;
+        let scaffold = engine
+            .resolve_turn_prompt_scaffold(super::TurnPromptScaffoldInput {
+                context: &context,
+                current_agent: agent.as_ref(),
+                model_name: "model",
+                supports_image_understanding: false,
+                tool_listing_sections: ExecutionEngine::build_tool_listing_sections(&manifest, &tc)
+                    .await,
+                runtime_context_needs: runtime_context_needs_for_manifest(&manifest),
+                stage: "test",
+            })
+            .await
+            .unwrap();
+        let mut history = vec![];
+        ExecutionEngine::apply_turn_prompt_scaffold_to_messages(&mut history, &scaffold);
+        history.push(Message::user("Hello".into()).with_turn_id(context.dialog_turn_id.clone()));
+        let outgoing = ExecutionEngine::build_ai_messages_for_send(
+            &history,
+            "openai",
+            None,
+            None,
+            &context.dialog_turn_id,
+            false,
+            &scaffold.prepended_prompt_reminders.ordered_reminders(),
+        )
+        .await
+        .unwrap();
+        outgoing
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn whiteboard_intro_replaces_scene_listing_in_model_messages() {
+        for mode in ["Standard", "Creative", "Claw", "Ultimate"] {
+            let text = outgoing_whiteboard_prompt(mode, true, false).await;
+            assert_eq!(
+                text.matches("user::openbitfun-system::whiteboard").count(),
+                1,
+                "{mode}"
+            );
+            assert!(!text.contains("# Session Whiteboard"), "{mode}");
+            for name in openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS {
+                assert!(!text.contains(name), "{mode}: {name}");
+            }
+        }
+        let no_board = outgoing_whiteboard_prompt("Standard", false, false).await;
+        assert!(!no_board.contains("user::openbitfun-system::whiteboard"));
+        for mode in ["DeepResearch", "PaperWriting"] {
+            let text = outgoing_whiteboard_prompt(mode, true, false).await;
+            assert!(!text.contains("user::openbitfun-system::whiteboard"));
+            assert!(text.contains("# Session Whiteboard"), "{mode}");
+            for name in openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS {
+                assert!(text.contains(&format!("- {name}: ")), "{mode}: {name}");
+            }
+        }
+    }
+
+    #[cfg(feature = "ptc-runtime")]
+    #[tokio::test]
+    async fn whiteboard_intro_replaces_the_catalog_in_code_mode() {
+        let text = outgoing_whiteboard_prompt("Standard", true, true).await;
+        assert!(text.contains("# Tool Calling Guide (Code Mode)"));
+        assert!(text.contains("getToolSpec("));
+        assert_eq!(
+            text.matches("user::openbitfun-system::whiteboard").count(),
+            1
+        );
+        for name in openbitfun_tool_packs::WHITEBOARD_SCENE_TOOLS {
+            assert!(!text.contains(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn whiteboard_visibility_and_followups_preserve_the_request_prefix() {
+        let (temp, engine) = super::compression_tests::engine();
+        let mut context = prompt_test_context("board-session", temp.path());
+        let agent = crate::agentic::agents::get_agent_registry()
+            .get_agent("Standard", None)
+            .unwrap();
+        let tools = ["create_mermaid_diagram"];
+        let manifest = resolved_tool_manifest(&tools, &tools);
+        let guidance = super::get_embedded_prompt("session_whiteboard").unwrap();
+        let mut history = Vec::new();
+        let mut previous = Vec::new();
+        for (turn, visible, text) in [
+            ("first", false, "Draw a diagram"),
+            ("next", true, "Revise it"),
+        ] {
+            context.dialog_turn_id = turn.into();
+            context.context.insert(
+                "whiteboardContext".into(),
+                json!({"visible": visible}).to_string(),
+            );
+            let scaffold = engine
+                .resolve_turn_prompt_scaffold(super::TurnPromptScaffoldInput {
+                    context: &context,
+                    current_agent: agent.as_ref(),
+                    model_name: "model",
+                    supports_image_understanding: false,
+                    tool_listing_sections: ToolListingSections::default(),
+                    runtime_context_needs: runtime_context_needs_for_manifest(&manifest),
+                    stage: "test",
+                })
+                .await
+                .unwrap();
+            ExecutionEngine::apply_turn_prompt_scaffold_to_messages(&mut history, &scaffold);
+            history.push(Message::user(text.into()).with_turn_id(turn.into()));
+            let reminders = scaffold.prepended_prompt_reminders.ordered_reminders();
+            let outgoing = ExecutionEngine::build_ai_messages_for_send(
+                &history, "openai", None, None, turn, false, &reminders,
+            )
+            .await
+            .unwrap();
+            assert!(outgoing[0].content.as_deref().unwrap().ends_with(guidance));
+            assert_eq!(outgoing.len(), history.len() + reminders.len());
+            assert_eq!(outgoing.last().unwrap().content.as_deref(), Some(text));
+            assert_eq!(json!(&outgoing[..previous.len()]), json!(&previous));
+            previous = outgoing;
+            history.push(Message::assistant("Done".into()).with_turn_id(turn.into()));
+        }
+    }
+
+    async fn outgoing_visualize_prompt(mode: &str, ptc: bool) -> String {
+        use crate::agentic::skill_agent_snapshot::resolve_skill_agent_snapshot_for_turn;
+        use crate::agentic::tools::tool_context_runtime::build_tool_description_context;
+
+        let (temp, engine) = super::compression_tests::engine();
+        let mut context = prompt_test_context("core-skills", temp.path());
+        context.agent_type = mode.into();
+        context.turn_index = 0;
+        context.workspace = Some(WorkspaceBinding::new(Some("ws".into()), temp.path().into()));
+        if ptc {
+            context
+                .context
+                .insert("tool_presentation_mode".into(), "ptc".into());
+        }
+        let agent = crate::agentic::agents::get_agent_registry()
+            .get_agent(mode, None)
+            .unwrap();
+        let tc = build_tool_description_context(
+            agent.id(),
+            context.workspace.as_ref(),
+            context.workspace_services.as_ref(),
+            Some(&context.session_id),
+            None,
+            None,
+            None,
+            &context.context,
+            &context.runtime_tool_restrictions,
+        );
+        let resolution = resolve_skill_agent_snapshot_for_turn(agent.id(), true, &tc).await;
+        engine
+            .session_manager
+            .remember_turn_skill_agent_snapshot(&context.session_id, 0, resolution.snapshot)
+            .await;
+        let manifest = engine
+            .round_executor
+            .tool_manifest(&agent.default_tools(), agent.tool_exposure_overrides(), &tc)
+            .await;
+        let scaffold = engine
+            .resolve_turn_prompt_scaffold(super::TurnPromptScaffoldInput {
+                context: &context,
+                current_agent: agent.as_ref(),
+                model_name: "model",
+                supports_image_understanding: false,
+                tool_listing_sections: ExecutionEngine::build_tool_listing_sections(&manifest, &tc)
+                    .await,
+                runtime_context_needs: runtime_context_needs_for_manifest(&manifest),
+                stage: "test",
+            })
+            .await
+            .unwrap();
+        let mut history = vec![];
+        ExecutionEngine::apply_turn_prompt_scaffold_to_messages(&mut history, &scaffold);
+        history.push(Message::user("Hello".into()).with_turn_id(context.dialog_turn_id.clone()));
+        let outgoing = ExecutionEngine::build_ai_messages_for_send(
+            &history,
+            "openai",
+            None,
+            None,
+            &context.dialog_turn_id,
+            false,
+            &scaffold.prepended_prompt_reminders.ordered_reminders(),
+        )
+        .await
+        .unwrap();
+        outgoing
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn visualize_intro_reaches_model_messages_once() {
+        for mode in ["Standard", "Creative", "Claw", "Ultimate"] {
+            let text = outgoing_visualize_prompt(mode, false).await;
+            assert_eq!(
+                text.matches("user::openbitfun-system::visualize").count(),
+                1,
+                "{mode}"
+            );
+            assert!(!text.contains("# Visual answers in FlowChat"));
+        }
+        for mode in ["DeepResearch", "PaperWriting", "Minimal"] {
+            assert!(
+                !outgoing_visualize_prompt(mode, false)
+                    .await
+                    .contains("user::openbitfun-system::visualize"),
+                "{mode}"
+            );
+        }
+    }
+
+    #[cfg(feature = "ptc-runtime")]
+    #[tokio::test]
+    async fn visualize_intro_reaches_code_mode_once() {
+        let text = outgoing_visualize_prompt("Standard", true).await;
+        assert!(text.contains("# Tool Calling Guide (Code Mode)"));
+        assert_eq!(
+            text.matches("user::openbitfun-system::visualize").count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn prepended_deferred_listing_stays_on_the_session_baseline_when_tools_arrive() {
+        use crate::agentic::skill_agent_snapshot::{
+            DeferredToolSnapshotEntry, TurnSkillAgentSnapshot,
         };
+
+        let (temp, engine) = super::compression_tests::engine();
+        let session_id = "deferred-listing-session";
+        let workspace_root = temp.path().to_path_buf();
+        let context = prompt_test_context(session_id, &workspace_root);
         let agent = crate::agentic::agents::get_agent_registry()
             .get_agent("Standard", None)
             .expect("Standard agent should be registered");
@@ -6877,7 +7622,7 @@ mod tests {
         let head = tracked
             .deferred_tool_listing
             .expect("the agent still exposes deferred tools");
-        assert!(head.contains("<direct_tools>\n- GetToolSpec\n</direct_tools>"));
+        assert!(!head.contains("<direct_tools>"));
         assert!(head.contains("<deferred_tools>\n- WebFetch\n</deferred_tools>"));
         assert!(!head.contains("mcp__late__search"));
     }
@@ -6967,7 +7712,7 @@ mod tests {
             &[current.clone(), screenshot, stale],
             &PrependedPromptReminders::default(),
             None,
-            128_000,
+            model_budget(128_000, None),
             "current-turn",
             false,
         );
@@ -7585,7 +8330,7 @@ mod tests {
         ai_config.default_models.fast = Some("deleted-fast-model".to_string());
 
         assert_eq!(
-            ExecutionEngine::resolve_configured_model_id(&ai_config, "fast"),
+            SessionManager::resolve_model_id_for_turn_selection(&ai_config, "fast", None).unwrap(),
             "model-primary"
         );
     }
@@ -7602,7 +8347,7 @@ mod tests {
         ai_config.default_models.primary = Some("model-new-default".to_string());
 
         assert_eq!(
-            ExecutionEngine::resolve_model_id_for_turn_selection(
+            SessionManager::resolve_model_id_for_turn_selection(
                 &ai_config,
                 "primary",
                 Some("model-original"),
@@ -7617,7 +8362,7 @@ mod tests {
         let ai_config = AIConfig::default();
 
         let error =
-            ExecutionEngine::resolve_model_id_for_turn_selection(&ai_config, "primary", None)
+            SessionManager::resolve_model_id_for_turn_selection(&ai_config, "primary", None)
                 .expect_err("a symbolic selector cannot become the frozen Turn model");
 
         assert!(error.to_string().contains("primary model"), "{error}");
@@ -7632,7 +8377,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = ExecutionEngine::resolve_model_id_for_turn_selection(
+        let error = SessionManager::resolve_model_id_for_turn_selection(
             &ai_config,
             "primary",
             Some("model-original"),
@@ -7664,8 +8409,7 @@ mod tests {
         let snapshot = ExecutionEngine::estimate_auto_compression_pressure(
             &messages,
             Some(&tools),
-            128_000,
-            ExecutionEngine::compression_trigger_budget(128_000, None),
+            model_budget(128_000, None),
             prepended_reminder_tokens,
         );
 
@@ -7685,20 +8429,20 @@ mod tests {
 
     #[test]
     fn compression_trigger_budget_reserves_output_and_safety_tokens() {
-        let budget = ExecutionEngine::compression_trigger_budget(128_000, Some(32_000));
+        let budget = model_budget(128_000, Some(32_000));
 
         assert_eq!(budget.output_reserve_tokens, 32_000);
-        assert_eq!(budget.safety_reserve_tokens, 10_000);
-        assert_eq!(budget.input_limit, 86_000);
+        assert_eq!(budget.safety_reserve_tokens, 6_400);
+        assert_eq!(budget.input_limit, 89_600);
     }
 
     #[test]
     fn compression_trigger_budget_uses_the_automatic_output_tier_when_max_tokens_is_unset() {
-        let budget = ExecutionEngine::compression_trigger_budget(128_000, None);
+        let budget = model_budget(128_000, None);
 
-        assert_eq!(budget.output_reserve_tokens, 32_000);
-        assert_eq!(budget.safety_reserve_tokens, 10_000);
-        assert_eq!(budget.input_limit, 86_000);
+        assert_eq!(budget.output_reserve_tokens, 16_000);
+        assert_eq!(budget.safety_reserve_tokens, 6_400);
+        assert_eq!(budget.input_limit, 102_400);
     }
 
     #[test]
@@ -7729,14 +8473,296 @@ mod tests {
         let (snapshot, details) = ExecutionEngine::estimate_auto_compression_pressure_with_anchor(
             &messages,
             None,
-            1_000,
-            ExecutionEngine::compression_trigger_budget(1_000, None),
+            model_budget(1_000, None),
             Some(&anchor),
             0,
         );
 
         assert_eq!(snapshot.total_tokens, 100 + tail_tokens);
         assert_eq!(details.expect("anchor details").tail_tokens, tail_tokens);
+    }
+
+    #[test]
+    fn replayed_reasoning_text_from_earlier_turns_counts_as_input_pressure() {
+        let mut messages = vec![
+            Message::system("instructions".into()),
+            Message::user("earlier question".into()),
+        ];
+        messages.push(
+            Message::assistant_with_reasoning(Some("deliberation ".repeat(400)), "".into(), vec![])
+                .with_turn_id("old-turn".into()),
+        );
+        messages.push(Message::user("follow-up".into()).with_turn_id("new-turn".into()));
+        messages.push(
+            Message::assistant_with_reasoning(
+                Some("current deliberation".into()),
+                "".into(),
+                vec![],
+            )
+            .with_turn_id("new-turn".into()),
+        );
+
+        let expected = MessageHelper::estimate_request_tokens_with(
+            &messages,
+            None,
+            RequestReasoningTokenPolicy::FullHistory,
+            Message::estimate_tokens_with_reasoning,
+        );
+        let latest_turn_only = MessageHelper::estimate_request_tokens_with(
+            &messages,
+            None,
+            RequestReasoningTokenPolicy::LatestTurnOnly,
+            Message::estimate_tokens_with_reasoning,
+        );
+        let pressure = ExecutionEngine::estimate_auto_compression_pressure(
+            &messages,
+            None,
+            model_budget(10_000, None),
+            0,
+        );
+
+        // The provider receives replayed reasoning_content, so a request that
+        // still fits under the latest-turn-only view must already read as
+        // pressure here.
+        assert_eq!(pressure.total_tokens, expected);
+        assert!(pressure.total_tokens > latest_turn_only + 1_000);
+    }
+
+    #[test]
+    fn image_projection_counts_new_image_dimensions_after_a_text_anchor() {
+        let image = crate::agentic::image_analysis::attachments::test_image();
+        let prefix = vec![
+            Message::system("instructions".into()),
+            Message::user("history".into()),
+        ];
+        let anchor = TokenAnchor::from_request_prefix(
+            TokenAnchorInput {
+                session_id: "s".into(),
+                turn_id: "t".into(),
+                round_id: "r".into(),
+                model_id: "m".into(),
+                input_tokens: 900,
+                system_tokens_at_anchor: ExecutionEngine::system_tokens_for_pressure(&prefix),
+                tool_tokens_at_anchor: 0,
+                prepended_reminder_tokens_at_anchor: 0,
+            },
+            &prefix,
+        );
+        let mut messages = prefix;
+        messages.push(Message::user_multimodal("inspect".into(), vec![image; 30]));
+        // Pixels added after the anchor was recorded stay out of its baseline:
+        // the provider count covered text only.
+        assert!(anchor.prefix_is_text_only(&messages));
+        let (pressure, _) = ExecutionEngine::estimate_auto_compression_pressure_with_anchor(
+            &messages,
+            None,
+            model_budget(2_000, None),
+            Some(&anchor),
+            0,
+        );
+        assert_eq!(
+            pressure.total_tokens,
+            900 + messages
+                .last()
+                .unwrap()
+                .estimate_tokens_with_reasoning(false)
+        );
+        assert!(
+            messages
+                .last()
+                .unwrap()
+                .estimate_tokens_with_reasoning(false)
+                > 2_000
+        );
+        let kept = ExecutionEngine::emergency_truncate_messages(messages.clone(), 2_000, None, 0);
+        assert_eq!(kept.len(), messages.len());
+    }
+
+    #[test]
+    fn image_prefix_anchors_are_skipped_and_older_text_only_anchors_still_calibrate() {
+        let image = crate::agentic::image_analysis::attachments::test_image();
+        // A conversation whose first user message already carries an image keeps
+        // a provider count mixing text and pixels. Byte and count limits can
+        // change the image projection, so use the shorter image-free prefix.
+        let text_prefix = vec![
+            Message::system("instructions".into()),
+            Message::user("history".into()),
+        ];
+        let text_only_anchor = TokenAnchor::from_request_prefix(
+            TokenAnchorInput {
+                session_id: "s".into(),
+                turn_id: "t1".into(),
+                round_id: "r1".into(),
+                model_id: "m".into(),
+                input_tokens: 900,
+                system_tokens_at_anchor: ExecutionEngine::system_tokens_for_pressure(&text_prefix),
+                tool_tokens_at_anchor: 0,
+                prepended_reminder_tokens_at_anchor: 0,
+            },
+            &text_prefix,
+        );
+
+        let mut image_prefix = text_prefix.clone();
+        image_prefix.push(Message::user_multimodal("look at this".into(), vec![image]));
+        let image_anchor = TokenAnchor::from_request_prefix(
+            TokenAnchorInput {
+                session_id: "s".into(),
+                turn_id: "t2".into(),
+                round_id: "r2".into(),
+                model_id: "m".into(),
+                input_tokens: 2_400,
+                system_tokens_at_anchor: ExecutionEngine::system_tokens_for_pressure(&image_prefix),
+                tool_tokens_at_anchor: 0,
+                prepended_reminder_tokens_at_anchor: 0,
+            },
+            &image_prefix,
+        );
+        assert!(!image_anchor.prefix_is_text_only(&image_prefix));
+        assert!(text_only_anchor.prefix_is_text_only(&image_prefix));
+
+        let (uncalibrated, details) =
+            ExecutionEngine::estimate_auto_compression_pressure_with_anchor(
+                &image_prefix,
+                None,
+                model_budget(10_000, None),
+                Some(&image_anchor),
+                0,
+            );
+        assert!(details.is_none());
+        assert_eq!(
+            uncalibrated.total_tokens,
+            ExecutionEngine::estimate_auto_compression_pressure(
+                &image_prefix,
+                None,
+                model_budget(10_000, None),
+                0
+            )
+            .total_tokens
+        );
+
+        let mut messages = image_prefix;
+        messages.push(Message::assistant("done".into()));
+        let tail_tokens = ExecutionEngine::estimate_tail_tokens(&messages[text_prefix.len()..]);
+        let (pressure, details) = ExecutionEngine::estimate_auto_compression_pressure_with_anchor(
+            &messages,
+            None,
+            model_budget(10_000, None),
+            Some(&text_only_anchor),
+            0,
+        );
+        assert_eq!(pressure.total_tokens, 900 + tail_tokens);
+        assert!(details.is_some());
+    }
+
+    #[tokio::test]
+    async fn image_projection_preserves_all_pending_pixels_from_the_active_turn() {
+        use super::ImageInputRequirement;
+        let image = crate::agentic::image_analysis::attachments::test_image();
+        let mut messages = vec![
+            Message::user_multimodal("earlier".into(), vec![image.clone()])
+                .with_turn_id("old".into()),
+        ];
+        messages.push(
+            Message::tool_result(ToolResult {
+                tool_id: "read-image".into(),
+                tool_name: "Read".into(),
+                effective_tool_name: None,
+                result_for_assistant: None,
+                is_error: false,
+                duration_ms: None,
+                result: serde_json::json!({}),
+                image_attachments: Some(vec![crate::util::types::ToolImageAttachment {
+                    mime_type: "image/png".into(),
+                    data_base64: image
+                        .data_url
+                        .as_deref()
+                        .unwrap()
+                        .split_once(',')
+                        .unwrap()
+                        .1
+                        .into(),
+                }]),
+            })
+            .with_turn_id("active".into()),
+        );
+        for _ in 0..6 {
+            messages.push(
+                Message::user_multimodal("active image".into(), vec![image.clone()])
+                    .with_turn_id("active".into()),
+            );
+        }
+        let start = ExecutionEngine::image_turn_start(&messages, "active");
+        assert_eq!(
+            ExecutionEngine::image_input_requirement(&messages, start, true),
+            ImageInputRequirement::NativeOrAnalysisTool
+        );
+        assert_eq!(
+            ExecutionEngine::image_input_requirement(&messages, start, false),
+            ImageInputRequirement::Native
+        );
+        let outgoing = ExecutionEngine::build_ai_messages_for_send(
+            &messages,
+            "openai",
+            None,
+            None,
+            "active",
+            true,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(outgoing[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("image_url"));
+        assert_eq!(
+            outgoing[1].tool_image_attachments.as_ref().unwrap().len(),
+            1
+        );
+        assert!(outgoing[2..]
+            .iter()
+            .all(|m| m.content.as_deref().unwrap().contains("image_url")));
+    }
+
+    #[tokio::test]
+    async fn image_projection_filters_stale_reminders_and_inserts_current_turn_reminders() {
+        let messages = vec![
+            Message::system("system".into()),
+            Message::internal_reminder(InternalReminderKind::InterruptedContinue, "stale")
+                .with_turn_id("older".into()),
+            Message::user("earlier request".into()).with_turn_id("older".into()),
+            Message::user("verification".into())
+                .with_semantic_kind(MessageSemanticKind::ComputerUseVerificationScreenshot)
+                .with_turn_id("current".into()),
+            Message::user("inspect".into()).with_turn_id("current".into()),
+            Message::internal_reminder(InternalReminderKind::FinalizeCacheAnchor, "finish")
+                .with_turn_id("current".into()),
+        ];
+        let outgoing = ExecutionEngine::build_ai_messages_for_send(
+            &messages,
+            "openai",
+            None,
+            None,
+            "current",
+            true,
+            &["injected reminder"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(outgoing[3].content.as_deref(), Some("inspect"));
+        let history = ExecutionEngine::build_ai_messages_for_send(
+            &messages[..3],
+            "openai",
+            None,
+            None,
+            "current",
+            true,
+            &["injected reminder"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(history.len(), 3);
     }
 
     #[test]
@@ -7776,8 +8802,7 @@ mod tests {
         let (snapshot, details) = ExecutionEngine::estimate_auto_compression_pressure_with_anchor(
             &messages,
             Some(&new_tools),
-            1_000,
-            ExecutionEngine::compression_trigger_budget(1_000, None),
+            model_budget(1_000, None),
             Some(&anchor),
             0,
         );
@@ -7824,8 +8849,7 @@ mod tests {
         let (snapshot, details) = ExecutionEngine::estimate_auto_compression_pressure_with_anchor(
             &messages,
             None,
-            1_000,
-            ExecutionEngine::compression_trigger_budget(1_000, None),
+            model_budget(1_000, None),
             Some(&anchor),
             new_reminder_tokens,
         );
@@ -7888,7 +8912,7 @@ mod tests {
         let args = format!("{}{}", "a".repeat(62), "案".repeat(30));
         let args_hash = hex::encode(Sha256::digest(args.as_bytes()));
 
-        let summary = ExecutionEngine::tool_signature_args_summary(&args);
+        let summary = TurnExecution::tool_signature_args_summary(&args);
 
         assert_eq!(
             summary,
@@ -7900,29 +8924,37 @@ mod tests {
     fn tool_signature_args_summary_keeps_short_arguments() {
         let args = r#"{"content":"short"}"#;
 
-        let summary = ExecutionEngine::tool_signature_args_summary(args);
+        let summary = TurnExecution::tool_signature_args_summary(args);
 
         assert_eq!(summary, args);
     }
 
     #[test]
     fn partial_continuation_allowed_for_stream_stall_reasons() {
-        assert!(ExecutionEngine::should_continue_after_partial_response(
-            "Stream processor watchdog timeout (no data received for 45 seconds)"
-        ));
-        assert!(ExecutionEngine::should_continue_after_partial_response(
-            "Stream processing error: SSE stream error"
-        ));
+        assert!(
+            openbitfun_agent_runtime::turn_execution::should_continue_after_partial_response(
+                "Stream processor watchdog timeout (no data received for 45 seconds)"
+            )
+        );
+        assert!(
+            openbitfun_agent_runtime::turn_execution::should_continue_after_partial_response(
+                "Stream processing error: SSE stream error"
+            )
+        );
     }
 
     #[test]
     fn partial_continuation_skipped_for_user_cancellation() {
-        assert!(!ExecutionEngine::should_continue_after_partial_response(
-            "Stream processing cancelled after partial output"
-        ));
-        assert!(!ExecutionEngine::should_continue_after_partial_response(
-            "Stream processing cancelled"
-        ));
+        assert!(
+            !openbitfun_agent_runtime::turn_execution::should_continue_after_partial_response(
+                "Stream processing cancelled after partial output"
+            )
+        );
+        assert!(
+            !openbitfun_agent_runtime::turn_execution::should_continue_after_partial_response(
+                "Stream processing cancelled"
+            )
+        );
     }
 
     #[test]
@@ -7984,26 +9016,23 @@ mod tests {
     #[test]
     fn local_final_response_message_mentions_reason() {
         assert!(
-            ExecutionEngine::build_local_final_response_message("repeated_tool_failures")
-                .contains("repeated tool failures")
+            openbitfun_agent_runtime::turn_execution::build_local_final_response_message(
+                "repeated_tool_failures"
+            )
+            .contains("repeated tool failures")
         );
         assert!(
-            ExecutionEngine::build_local_final_response_message("max_rounds")
-                .contains("round limit")
+            openbitfun_agent_runtime::turn_execution::build_local_final_response_message(
+                "max_rounds"
+            )
+            .contains("round limit")
         );
         assert!(
-            !ExecutionEngine::build_local_final_response_message("max_rounds")
-                .contains("finalize mode")
+            !openbitfun_agent_runtime::turn_execution::build_local_final_response_message(
+                "max_rounds"
+            )
+            .contains("finalize mode")
         );
-    }
-
-    #[test]
-    fn local_fallback_response_does_not_count_as_agent_final_response() {
-        assert!(ExecutionEngine::should_mark_has_final_response(true, false));
-        assert!(!ExecutionEngine::should_mark_has_final_response(true, true));
-        assert!(!ExecutionEngine::should_mark_has_final_response(
-            false, false
-        ));
     }
 
     #[test]
@@ -8031,8 +9060,8 @@ mod tests {
         let first = format!("{}{}", "x".repeat(64), "a".repeat(80));
         let second = format!("{}{}", "x".repeat(64), "b".repeat(80));
 
-        let first_summary = ExecutionEngine::tool_signature_args_summary(&first);
-        let second_summary = ExecutionEngine::tool_signature_args_summary(&second);
+        let first_summary = TurnExecution::tool_signature_args_summary(&first);
+        let second_summary = TurnExecution::tool_signature_args_summary(&second);
 
         assert_eq!(first.len(), second.len());
         assert_ne!(first, second);
@@ -8063,7 +9092,7 @@ mod tests {
         })];
 
         assert!(
-            ExecutionEngine::failed_tool_round_signature(&tool_calls, &results).is_none(),
+            TurnExecution::failed_tool_round_signature(&tool_calls, &results).is_none(),
             "successful polling must not be treated as a failed loop"
         );
     }
@@ -8092,7 +9121,7 @@ mod tests {
         })];
 
         assert_eq!(
-            ExecutionEngine::failed_tool_round_signature(&tool_calls, &results).as_deref(),
+            TurnExecution::failed_tool_round_signature(&tool_calls, &results).as_deref(),
             Some(r#"Read:{"path":"missing.txt"}"#)
         );
     }
@@ -8100,19 +9129,23 @@ mod tests {
     #[test]
     fn periodic_loop_detector_ignores_short_windows() {
         let signatures: Vec<String> = vec!["A".to_string(), "B".to_string(), "A".to_string()];
-        assert!(!ExecutionEngine::is_periodic_tool_signature_loop(
-            &signatures,
-            3
-        ));
+        assert!(
+            !openbitfun_agent_runtime::turn_execution::is_periodic_tool_signature_loop(
+                &signatures,
+                3
+            )
+        );
     }
 
     #[test]
     fn periodic_loop_detector_catches_consecutive_identical_window() {
         let signatures: Vec<String> = std::iter::repeat_n("A".to_string(), 6).collect();
-        assert!(ExecutionEngine::is_periodic_tool_signature_loop(
-            &signatures,
-            3
-        ));
+        assert!(
+            openbitfun_agent_runtime::turn_execution::is_periodic_tool_signature_loop(
+                &signatures,
+                3
+            )
+        );
     }
 
     #[test]
@@ -8124,10 +9157,12 @@ mod tests {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        assert!(ExecutionEngine::is_periodic_tool_signature_loop(
-            &signatures,
-            3
-        ));
+        assert!(
+            openbitfun_agent_runtime::turn_execution::is_periodic_tool_signature_loop(
+                &signatures,
+                3
+            )
+        );
     }
 
     #[test]
@@ -8137,10 +9172,12 @@ mod tests {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        assert!(ExecutionEngine::is_periodic_tool_signature_loop(
-            &signatures,
-            3
-        ));
+        assert!(
+            openbitfun_agent_runtime::turn_execution::is_periodic_tool_signature_loop(
+                &signatures,
+                3
+            )
+        );
     }
 
     #[test]
@@ -8151,10 +9188,12 @@ mod tests {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        assert!(!ExecutionEngine::is_periodic_tool_signature_loop(
-            &signatures,
-            3
-        ));
+        assert!(
+            !openbitfun_agent_runtime::turn_execution::is_periodic_tool_signature_loop(
+                &signatures,
+                3
+            )
+        );
     }
 
     #[test]
@@ -8165,10 +9204,12 @@ mod tests {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        assert!(!ExecutionEngine::is_periodic_tool_signature_loop(
-            &signatures,
-            3
-        ));
+        assert!(
+            !openbitfun_agent_runtime::turn_execution::is_periodic_tool_signature_loop(
+                &signatures,
+                3
+            )
+        );
     }
 
     #[test]
@@ -8179,10 +9220,12 @@ mod tests {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        assert!(ExecutionEngine::is_periodic_tool_signature_loop(
-            &signatures,
-            3
-        ));
+        assert!(
+            openbitfun_agent_runtime::turn_execution::is_periodic_tool_signature_loop(
+                &signatures,
+                3
+            )
+        );
     }
 
     #[test]
@@ -8190,10 +9233,12 @@ mod tests {
         let signatures: Vec<String> = ["A", "A"].iter().map(|s| (*s).to_string()).collect();
         // A two-round window of identical signatures with threshold 0 should
         // still register as a loop (threshold is clamped to 1, window = 2).
-        assert!(ExecutionEngine::is_periodic_tool_signature_loop(
-            &signatures,
-            0
-        ));
+        assert!(
+            openbitfun_agent_runtime::turn_execution::is_periodic_tool_signature_loop(
+                &signatures,
+                0
+            )
+        );
     }
 
     #[test]

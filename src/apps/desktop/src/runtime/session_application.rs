@@ -9,6 +9,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use openbitfun_agent_runtime::deep_review::{
+    remediation::{PostFixReviewScope, ReviewRemediationPlan, ReviewRemediationProgress},
+    ReviewTargetEvidence,
+};
 use openbitfun_agent_runtime::sdk::{
     AgentLocalCommandTurnRecordRequest, AgentRuntime, AgentSessionArchiveStateRequest,
     AgentSessionDeleteRequest, AgentSessionForkAtTurnRequest, AgentSessionForkRequest,
@@ -17,8 +21,13 @@ use openbitfun_agent_runtime::sdk::{
     SessionEventJournal, SessionEventProjectionSnapshot, SessionInteractionSnapshot,
 };
 use openbitfun_core::agentic::coordination::{ConversationCoordinator, DialogScheduler};
-use openbitfun_core::agentic::core::Session;
-use openbitfun_core::agentic::persistence::{SessionBranchResult, SessionMetadataPage};
+use openbitfun_core::agentic::core::{ProcessingPhase, Session, SessionState};
+use openbitfun_core::agentic::deep_review::history::{
+    PullRequestReviewPage, PullRequestReviewRun, PullRequestReviewSelection, ReviewHistoryCursor,
+};
+use openbitfun_core::agentic::persistence::{
+    PersistedSessionTurnPage, SessionBranchResult, SessionMetadataPage,
+};
 use openbitfun_core::agentic::session::SessionViewRestoreTiming;
 use openbitfun_core::product_runtime::{CoreAgentRuntimeCompatibility, CoreProductAgentRuntime};
 #[cfg(test)]
@@ -27,7 +36,7 @@ use openbitfun_core::service::remote_ssh::SSHConnectionManager;
 use openbitfun_core::service::session::{
     DialogTurnData, DialogTurnKind, SessionContextUsage, SessionMetadata, SessionStatus,
     SessionTranscriptExport, SessionTranscriptExportOptions, SessionTurnCatalog,
-    SessionTurnWindowResponse,
+    SessionTurnWindowResponse, SESSION_PROVIDER_ACP, SESSION_PROVIDER_METADATA_KEY,
 };
 use openbitfun_core::service::session_usage::SessionUsageReport;
 use openbitfun_core::service::token_usage::TokenUsageService;
@@ -92,6 +101,9 @@ fn desktop_core_session_error(error: OpenBitFunError) -> DesktopSessionApplicati
 
 fn desktop_runtime_session_error(error: RuntimeError) -> DesktopSessionApplicationError {
     match error {
+        RuntimeError::Port(port_error) if port_error.kind == PortErrorKind::SessionInUse => {
+            DesktopSessionApplicationError::SessionInUse(port_error.message)
+        }
         RuntimeError::Port(port_error) if port_error.kind == PortErrorKind::OutcomeUnknown => {
             DesktopSessionApplicationError::OutcomeUnknown(port_error.message)
         }
@@ -125,6 +137,7 @@ fn local_command_turn_record_request(
 
 #[derive(Debug)]
 pub(crate) struct DesktopSessionViewRestore {
+    pub execution_projection: Option<&'static str>,
     pub session: Session,
     pub turns: Vec<DialogTurnData>,
     pub interaction_snapshot: SessionInteractionSnapshot,
@@ -228,9 +241,24 @@ impl DesktopSessionScopeResolver {
     }
 }
 
+pub(crate) struct DesktopSessionExecutionSnapshot {
+    pub running: bool,
+    pub projection: SessionEventProjectionSnapshot,
+}
+
 #[async_trait]
 pub(crate) trait DesktopSessionHostEffects: Send + Sync {
     async fn release_session(&self, session_id: &str);
+    fn forget_session_recovery(&self, _session_id: &str) {}
+    async fn recover_acp_history(&self, _path: &Path, _session: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn supports_acp_projection(&self) -> bool {
+        false
+    }
+    fn acp_execution_snapshot(&self, _session_id: &str) -> Option<DesktopSessionExecutionSnapshot> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -386,6 +414,131 @@ impl DesktopSessionApplication {
         Ok(records)
     }
 
+    pub(crate) async fn pull_request_review_history(
+        &self,
+        request: DesktopSessionScopeRequest,
+        selection: &PullRequestReviewSelection,
+        before: Option<&ReviewHistoryCursor>,
+    ) -> DesktopSessionApplicationResult<PullRequestReviewPage> {
+        let scope = self.resolved_scope(request).await?;
+        self.compatibility
+            .pull_request_review_history(&self.storage_path(&scope), selection, before)
+            .await
+            .map_err(desktop_core_session_error)
+    }
+
+    pub(crate) async fn list_session_review_records(
+        &self,
+        request: DesktopSessionScopeRequest,
+        parent_session_id: &str,
+        before: Option<&ReviewHistoryCursor>,
+    ) -> DesktopSessionApplicationResult<
+        openbitfun_core::agentic::deep_review::history::SessionReviewPage,
+    > {
+        let scope = self.resolved_scope(request).await?;
+        self.compatibility
+            .list_session_review_records(&self.storage_path(&scope), parent_session_id, before)
+            .await
+            .map_err(desktop_core_session_error)
+    }
+
+    pub(crate) async fn workspace_review_record_runs(
+        &self,
+        request: DesktopSessionScopeRequest,
+        parent_session_id: &str,
+        record_id: &str,
+    ) -> DesktopSessionApplicationResult<Vec<PullRequestReviewRun>> {
+        let scope = self.resolved_scope(request).await?;
+        self.ensure_runtime_ownership(&scope)?;
+        self.compatibility
+            .workspace_review_record_runs(&self.storage_path(&scope), parent_session_id, record_id)
+            .await
+            .map_err(desktop_core_session_error)
+    }
+
+    pub(crate) async fn load_workspace_review_remediation(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+        report_tool_id: &str,
+    ) -> DesktopSessionApplicationResult<(
+        ReviewRemediationPlan,
+        ReviewTargetEvidence,
+        SessionMetadata,
+    )> {
+        let scope = self.resolved_scope(request).await?;
+        self.ensure_runtime_ownership(&scope)?;
+        self.compatibility
+            .load_workspace_review_remediation(
+                &self.storage_path(&scope),
+                &scope.workspace_id,
+                session_id,
+                report_tool_id,
+            )
+            .await
+            .map_err(desktop_core_session_error)
+    }
+
+    pub(crate) async fn load_review_coverage_retry(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+        report_tool_id: &str,
+    ) -> DesktopSessionApplicationResult<(
+        Vec<openbitfun_agent_runtime::deep_review::report::IncompleteReviewCheck>,
+        ReviewTargetEvidence,
+        SessionMetadata,
+    )> {
+        let scope = self.resolved_scope(request).await?;
+        self.ensure_runtime_ownership(&scope)?;
+        self.compatibility
+            .load_review_coverage_retry(
+                &self.storage_path(&scope),
+                &scope.workspace_id,
+                session_id,
+                report_tool_id,
+            )
+            .await
+            .map_err(desktop_core_session_error)
+    }
+
+    pub(crate) async fn workspace_review_remediation_progress(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+        report_tool_id: &str,
+        plan: &ReviewRemediationPlan,
+        follow_up_scope: Option<(&str, &mut PostFixReviewScope)>,
+    ) -> DesktopSessionApplicationResult<ReviewRemediationProgress> {
+        let scope = self.resolved_scope(request).await?;
+        self.ensure_runtime_ownership(&scope)?;
+        self.compatibility
+            .workspace_review_remediation_progress(
+                &self.storage_path(&scope),
+                &scope.workspace_id,
+                session_id,
+                report_tool_id,
+                plan,
+                follow_up_scope,
+            )
+            .await
+            .map_err(desktop_core_session_error)
+    }
+
+    pub(crate) async fn pull_request_review_runs(
+        &self,
+        request: DesktopSessionScopeRequest,
+        selection: &PullRequestReviewSelection,
+    ) -> DesktopSessionApplicationResult<
+        Vec<openbitfun_core::agentic::deep_review::history::PullRequestReviewRun>,
+    > {
+        let scope = self.resolved_scope(request).await?;
+        self.compatibility
+            .pull_request_review_runs(&self.storage_path(&scope), selection)
+            .await
+            .map_err(desktop_core_session_error)
+    }
+
     pub(crate) async fn list_persisted_sessions_page(
         &self,
         request: DesktopSessionScopeRequest,
@@ -466,6 +619,19 @@ impl DesktopSessionApplication {
             .collect())
     }
 
+    pub(crate) async fn render_session_markdown(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+    ) -> DesktopSessionApplicationResult<String> {
+        let scope = self.resolved_scope(request).await?;
+        self.ensure_runtime_ownership(&scope)?;
+        self.compatibility
+            .render_persisted_session_markdown(&self.storage_path(&scope), session_id)
+            .await
+            .map_err(desktop_core_session_error)
+    }
+
     pub(crate) async fn export_session_transcript(
         &self,
         request: DesktopSessionScopeRequest,
@@ -490,6 +656,28 @@ impl DesktopSessionApplication {
         let storage_path = self.storage_path(&scope);
         self.compatibility
             .load_persisted_session_turns(&storage_path, session_id, limit)
+            .await
+            .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))
+    }
+
+    pub(crate) async fn load_session_turns_page(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+        before_turn_index: Option<usize>,
+        limit: Option<usize>,
+        refresh_external_history: bool,
+    ) -> DesktopSessionApplicationResult<PersistedSessionTurnPage> {
+        let scope = self.resolved_scope(request).await?;
+        let storage_path = self.storage_path(&scope);
+        if refresh_external_history {
+            self.compatibility
+                .refresh_external_session_history(&storage_path, session_id)
+                .await
+                .map_err(desktop_core_session_error)?;
+        }
+        self.compatibility
+            .load_persisted_session_turns_page(&storage_path, session_id, before_turn_index, limit)
             .await
             .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))
     }
@@ -597,6 +785,38 @@ impl DesktopSessionApplication {
             .await
             .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))?;
         Ok(())
+    }
+
+    /// Acknowledges a session's unread result for every client: the host
+    /// receipt is cleared only when the reader saw a result at least as new as
+    /// the one recorded (`seen_through_ms`), so a turn that settled later stays
+    /// unread. Returns whether the receipt changed.
+    pub(crate) async fn mark_session_seen(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+        seen_through_ms: Option<u64>,
+    ) -> DesktopSessionApplicationResult<bool> {
+        let storage_path =
+            if request.workspace_id.is_some() || !request.workspace_path.trim().is_empty() {
+                let scope = self.resolved_scope(request).await?;
+                self.ensure_runtime_ownership(&scope)?;
+                self.storage_path(&scope)
+            } else {
+                self.compatibility
+                    .find_session_storage_path(&self.scope_resolver.workspace_service, session_id)
+                    .await
+                    .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))?
+                    .ok_or_else(|| {
+                        DesktopSessionApplicationError::Core(format!(
+                            "Session metadata not found: {session_id}"
+                        ))
+                    })?
+            };
+        self.compatibility
+            .acknowledge_session_unread(&storage_path, session_id, seen_through_ms)
+            .await
+            .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))
     }
 
     pub(crate) async fn generate_usage_report(
@@ -751,6 +971,7 @@ impl DesktopSessionApplication {
         Ok(updated_title)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn update_unloaded_session_model(
         &self,
         request: DesktopSessionScopeRequest,
@@ -759,6 +980,7 @@ impl DesktopSessionApplication {
         reasoning_preset: Option<&str>,
         include_internal: bool,
         routing_mode: Option<&str>,
+        context_window_override: Option<Option<usize>>,
     ) -> DesktopSessionApplicationResult<bool> {
         if self
             .compatibility
@@ -770,12 +992,13 @@ impl DesktopSessionApplication {
         let scope = self.resolved_scope(request).await?;
         self.ensure_runtime_ownership(&scope)?;
         self.compatibility
-            .update_session_model_selection_from_storage_path_with_routing(
+            .update_session_model_selection_from_storage_path_with_options(
                 &self.storage_path(&scope),
                 session_id,
                 model_id,
                 reasoning_preset,
                 routing_mode,
+                context_window_override,
                 include_internal,
             )
             .await
@@ -862,8 +1085,63 @@ impl DesktopSessionApplication {
         stream_id: &str,
         cursor: u64,
     ) -> Option<SessionEventBackfill> {
+        let mut backfill = self
+            .agent_runtime
+            .session_events_since(session_id, stream_id, cursor)?;
+        if let SessionEventBackfill::Delta {
+            cursor: end,
+            events,
+            ..
+        } = &mut backfill
+        {
+            if matches!(
+                events.last(),
+                Some(
+                    openbitfun_events::AgenticEvent::DialogTurnCompleted { .. }
+                        | openbitfun_events::AgenticEvent::DialogTurnCancelled { .. }
+                        | openbitfun_events::AgenticEvent::DialogTurnFailed { .. }
+                )
+            ) {
+                if let Some(acp) = self.host_effects.acp_execution_snapshot(session_id) {
+                    // The history write fences terminal delivery for both live subscribers and cursor readers.
+                    if acp.running
+                        && acp.projection.stream_id == stream_id
+                        && acp.projection.cursor < *end
+                    {
+                        events.pop();
+                        *end = acp.projection.cursor;
+                    }
+                }
+            }
+        }
+        Some(backfill)
+    }
+
+    /// The runtime journal's projection of the Turn a session is running now,
+    /// for a client that attaches mid-turn (transcript view hydration).
+    ///
+    /// An ACP prompt owned by this host answers from its execution snapshot,
+    /// the same authority `restore_session_view` uses; `None` when nothing is
+    /// running here, so a pre-restart record is never revived as live.
+    /// The `bool` says the projection came from ACP.
+    pub(crate) fn running_turn_projection(
+        &self,
+        session_id: &str,
+    ) -> Option<(SessionEventProjectionSnapshot, bool)> {
+        if self.host_effects.supports_acp_projection() {
+            if let Some(acp) = self.host_effects.acp_execution_snapshot(session_id) {
+                return acp.running.then_some((acp.projection, true));
+            }
+        }
         self.agent_runtime
-            .session_events_since(session_id, stream_id, cursor)
+            .session_event_projection_snapshot(session_id)
+            .map(|snapshot| (snapshot, false))
+    }
+
+    pub(crate) fn has_acp_execution(&self, session_id: &str) -> bool {
+        self.host_effects
+            .acp_execution_snapshot(session_id)
+            .is_some()
     }
 
     pub(crate) async fn restore_session_view<F>(
@@ -883,6 +1161,34 @@ impl DesktopSessionApplication {
         let resolve_storage_path_duration_ms =
             path_started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
         on_storage_path_resolved(resolve_storage_path_duration_ms);
+        let metadata = self
+            .compatibility
+            .load_persisted_session_metadata(&storage_path, session_id)
+            .await
+            .map_err(desktop_core_session_error)?;
+        if self.host_effects.supports_acp_projection()
+            && metadata.as_ref().is_some_and(|m| {
+                m.agent_type.starts_with("acp:")
+                    || m.custom_metadata
+                        .as_ref()
+                        .and_then(|v| v.get(SESSION_PROVIDER_METADATA_KEY))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(SESSION_PROVIDER_ACP)
+            })
+        {
+            // The saved history is readable even when this recovery cannot write.
+            // Opening must not depend on it; the next send retries and reports.
+            if let Err(error) = self
+                .host_effects
+                .recover_acp_history(&storage_path, session_id)
+                .await
+            {
+                log::warn!(
+                    "Failed to recover interrupted ACP history while restoring a session: session_id={session_id} error={error}"
+                );
+            }
+        }
+        let current_context_usage = metadata.and_then(|m| m.current_context_usage);
         let (mut session, turns, total_turn_count, turn_catalog, mut timings) = self
             .compatibility
             .restore_session_view_from_storage_path(
@@ -899,17 +1205,38 @@ impl DesktopSessionApplication {
             .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))?;
         overlay_live_session_state(&mut session, live_session);
         let interaction_snapshot = self.agent_runtime.session_interaction_snapshot(session_id);
-        let runtime_event_snapshot = self
+        let mut runtime_event_snapshot = self
             .agent_runtime
             .session_event_projection_snapshot(session_id);
-        let current_context_usage = self
-            .compatibility
-            .load_persisted_session_metadata(&storage_path, session_id)
-            .await
-            .map_err(desktop_core_session_error)?
-            .and_then(|metadata| metadata.current_context_usage);
+        // Native coordinator state is not the execution authority for an
+        // external ACP prompt. Read its facts without acquiring its long-held
+        // protocol session mutex. The journal is shared with live delivery.
+        let execution_projection = if session.agent_type.starts_with("acp:")
+            && self.host_effects.supports_acp_projection()
+        {
+            if let Some(acp) = self.host_effects.acp_execution_snapshot(session_id) {
+                session.state = if acp.running {
+                    SessionState::Processing {
+                        current_turn_id: acp.projection.active_turn_id.clone().unwrap_or_default(),
+                        phase: ProcessingPhase::Streaming,
+                    }
+                } else {
+                    SessionState::Idle
+                };
+                runtime_event_snapshot = Some(acp.projection);
+            } else {
+                // No prompt is owned by this host process. Do not revive a
+                // pre-restart execution from a persisted intermediate record.
+                session.state = SessionState::Idle;
+                runtime_event_snapshot = None;
+            }
+            Some("acp")
+        } else {
+            None
+        };
         timings.resolve_storage_path_duration_ms = resolve_storage_path_duration_ms;
         Ok(DesktopSessionViewRestore {
+            execution_projection,
             session,
             turns,
             interaction_snapshot,
@@ -1016,7 +1343,8 @@ async fn delete_session_with_host_effects(
             remote_ssh_host: scope.resolved_remote_ssh_host,
         })
         .await
-        .map_err(|error| DesktopSessionApplicationError::Runtime(error.into_message()))?;
+        .map_err(desktop_runtime_session_error)?;
+    host_effects.forget_session_recovery(&session_id);
     Ok(())
 }
 
@@ -1026,6 +1354,12 @@ fn merge_ui_owned_session_metadata(
     fields: &[UiSessionMetadataField],
 ) {
     if fields.contains(&UiSessionMetadataField::SessionName) {
+        if current.session_name != incoming.session_name
+            && !fields.contains(&UiSessionMetadataField::TitleMetadata)
+            && openbitfun_services_core::session::naming::is_default_title(current)
+        {
+            openbitfun_services_core::session::naming::clear_default_title(current, true);
+        }
         current.session_name = incoming.session_name.clone();
     }
     if fields.contains(&UiSessionMetadataField::Tags) {

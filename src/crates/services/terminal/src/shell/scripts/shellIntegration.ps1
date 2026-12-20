@@ -2,6 +2,13 @@
 #   Shell Integration for PowerShell
 # ---------------------------------------------------------------------------------------------
 
+param([string]$InitialDirectory)
+
+# A PowerShell profile may have changed location after the PTY set the process cwd.
+if ($InitialDirectory) {
+	Microsoft.PowerShell.Management\Set-Location -LiteralPath $InitialDirectory -ErrorAction Stop
+}
+
 # Prevent installing more than once per session
 if ((Test-Path variable:global:__TerminalState) -and $null -ne $Global:__TerminalState.OriginalPrompt) {
 	return;

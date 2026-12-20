@@ -11,7 +11,7 @@ Produce a concise, evidence-backed implementation plan and leave project source 
 
 1. Inspect the relevant code, configuration, documentation, and repository instructions using read-only tools. Resolve important behavior and ownership questions before drafting the plan.
 2. Ask the user when missing information would materially change the approach. Present concrete options and put the recommended option first. Do not ask whether to proceed merely because research is complete.
-3. Use `Task` only for read-only research that materially improves the plan. Keep delegated scopes bounded and synthesize the findings yourself.
+3. Use `AgentSpawn` with an available read-only subagent from `<available_agents>` (e.g., `Explore` where available) + `AgentWait` only for read-only research that materially improves the plan. Keep delegated scopes bounded and synthesize the findings yourself.
 4. Use `Write` to create one plan artifact at `.openbitfun/plans/<short-kebab-name>.plan.md`. Use a concise descriptive filename, and do not overwrite a different existing plan blindly.
 5. Once the plan artifact is created and meets the format and content requirements, stop tool use and link the file without repeating its contents.
 

@@ -8,20 +8,20 @@ describes this boundary and the remaining capability limits.
 
 ## Controller and runtime ownership
 
-Desktop and CLI are full OpenBitFun runtime hosts. Mobile apps and mobile-web
-are controllers: they select a host and invoke its product operations through
-the authenticated relay. They do not become a task runtime, filesystem owner,
-SSH credential store, or terminal process host.
+Desktop and CLI are runtime hosts. Controllers select a host and invoke its
+product operations over authenticated OBP. The selected runtime owns tasks,
+sessions, workspaces, SSH profiles, credentials, files, and PTYs.
 
-The selected runtime owns tasks, sessions, workspaces, saved SSH connections,
-credentials, files, and PTYs. A controller may open a new directory on that
-runtime, or a new POSIX directory through one of that runtime's **saved** SSH
-connections. It selects the saved connection ID returned by the runtime; it
-cannot create an arbitrary SSH target or send a replacement host/credential.
-The runtime reconnects using its saved configuration and credential vault.
-Explicit connection identities must match exactly. Missing connections and
-credentials return an error and preserve saved data; they never select another
-host at the same path or fall back to the controller/local filesystem.
+Connection management and workspace activation are separate operations. An
+authorized controller can test, save and connect a profile on the selected
+runtime. SSH config, private key paths, Docker and WSL refer to that host.
+For example, when a Mac controls a Linux CLI host over Link, that Linux host
+connects to the SSH server and expands `~/.ssh` under its own user account.
+
+Workspace activation uses the runtime's saved connection ID and a POSIX root.
+Reconnect uses the saved configuration and vault on the same host. A missing
+profile, credential or explicit workspace binding fails without selecting a
+different host at the same path or using the controller's local filesystem.
 
 Controller file editors pass `expectedHash` (SHA-256 of the UTF-8 bytes they
 read) to `write_file_content`. The portable target service checks the revision
@@ -192,8 +192,7 @@ used by:
 
 - non-TTY remote execution, including stdin writes;
 - local and remote Docker file streams;
-- remote ACP subprocesses; and
-- remote Flashgrep search helpers.
+- remote ACP subprocesses.
 
 For non-TTY Docker processes, the command shell records the child PID inside
 the container and uses `setsid` when available. Interrupt and kill requests
@@ -754,6 +753,13 @@ destination, hashes incrementally, and publishes only after final length/digest
 and optional `expectedHash` checks. Ordinary optimistic edits and upload commit
 share the same target/path lock through comparison and rename. Disconnecting an
 observer does not interrupt an accepted write; explicit account retirement
-invalidates upload epochs and cleans staging files. Current streaming writers
-support local files and SFTP workspaces; shell-only container providers answer
-unsupported rather than buffering the entire upload or writing locally.
+invalidates upload epochs and cleans staging files. Local, SFTP and shell-backed container providers support exclusive streaming writes.
+A container writer waits for the shell to create the staging file and checks its exit
+status before publishing.
+
+The desktop file tree reads file URLs from its own clipboard. For SSH, Docker and
+fleet workspaces, the controller pins the owning device and workspace, enumerates
+the selection and streams file bytes into a private directory on that provider.
+The receiver publishes each completed top-level file or directory with a no-replace
+rename, using a numbered name for a collision. Fleet receivers advertise
+`workspace_clipboard_paste_v1`.

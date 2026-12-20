@@ -12,19 +12,3 @@ export function marketImageUrl(source: string, variant: MarketImageVariant): str
   params.set('variant', variant);
   return `${path}?${params.toString()}${hash}`;
 }
-
-export function marketImageSrcSet(source: string): string {
-  return [
-    `${marketImageUrl(source, 'compact-v1')} 640w`,
-    `${marketImageUrl(source, 'large-v1')} 1280w`,
-  ].join(', ');
-}
-
-export function retryOriginalMarketImage(image: HTMLImageElement, source: string): boolean {
-  if (!source || image.dataset.marketImageOriginal === source) return false;
-  image.dataset.marketImageOriginal = source;
-  image.removeAttribute('srcset');
-  image.removeAttribute('sizes');
-  image.src = source;
-  return true;
-}

@@ -162,12 +162,6 @@
     background: var(--openbitfun-color-border-subtle);
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .surface {
-      transition: none;
-    }
-  }
-
   @media (prefers-reduced-transparency: reduce) {
     .root[data-has-context="true"] {
       background: var(--openbitfun-color-surface-panel);

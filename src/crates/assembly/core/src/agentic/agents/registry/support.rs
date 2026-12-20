@@ -146,15 +146,35 @@ pub(super) async fn project_agent_discovery_root(
     Ok(Some(record.root_path))
 }
 
+const MCP_RESOURCE_PROMPT_TOOLS: &[&str] = &[
+    "ListMCPResources",
+    "ReadMCPResource",
+    "ListMCPPrompts",
+    "GetMCPPrompt",
+];
+
 pub(super) fn merge_dynamic_mcp_tools(
     configured_tools: Vec<String>,
     registered_tool_names: &[String],
 ) -> Vec<String> {
-    merge_dynamic_tool_names(
+    let mut merged = merge_dynamic_tool_names(
         configured_tools,
         registered_tool_names,
         &[DYNAMIC_MCP_TOOL_PREFIX],
-    )
+    );
+    // Built-in MCP resource/prompt tools stay hidden unless a connected MCP
+    // server exists (`is_available_in_context`), so admitting them alongside
+    // dynamic MCP tools makes them reachable when MCP servers are active
+    // without polluting sessions that have no MCP servers.
+    let mut seen: std::collections::HashSet<&str> = merged.iter().map(String::as_str).collect();
+    let mut extra = Vec::new();
+    for tool in MCP_RESOURCE_PROMPT_TOOLS {
+        if registered_tool_names.iter().any(|name| name == tool) && seen.insert(*tool) {
+            extra.push((*tool).to_string());
+        }
+    }
+    merged.extend(extra);
+    merged
 }
 
 /// Append the tools of every ACP client that is enabled as a subagent.

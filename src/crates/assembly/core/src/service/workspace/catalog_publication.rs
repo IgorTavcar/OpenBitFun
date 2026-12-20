@@ -12,10 +12,12 @@
 //! through their normal commands; the revision only lets them ignore hints
 //! they already applied.
 
-use super::service::WorkspaceService;
+use super::service::{workspace_directory_unavailable, WorkspaceService};
 use crate::infrastructure::events::EventEmitter;
 use log::warn;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -26,6 +28,7 @@ pub const WORKSPACE_CATALOG_CHANGED_EVENT: &str = "workspace-catalog-changed";
 
 /// Metadata writes from one runtime operation are coalesced into one hint.
 const CATALOG_PUBLICATION_COALESCE: Duration = Duration::from_millis(75);
+const DIRECTORY_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,16 +40,51 @@ pub struct WorkspaceCatalogChangedEvent {
 /// Forward workspace catalog revisions to `emitter` until the emitter task is
 /// aborted or the catalog channel closes. The revision current at start is the
 /// baseline and is not announced: the surface bootstraps the catalog itself.
-pub fn start_workspace_catalog_publication(emitter: Arc<dyn EventEmitter>) -> JoinHandle<()> {
-    publish_catalog_revisions(WorkspaceService::subscribe_catalog_changes(), emitter)
+pub fn start_workspace_catalog_publication(
+    service: Arc<WorkspaceService>,
+    emitter: Arc<dyn EventEmitter>,
+) -> JoinHandle<()> {
+    let publication =
+        publish_catalog_revisions(WorkspaceService::subscribe_catalog_changes(), emitter);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = publication => {},
+            _ = monitor_workspace_directories(service) => {},
+        }
+    })
+}
+
+async fn monitor_workspace_directories(service: Arc<WorkspaceService>) {
+    let mut unavailable = HashSet::new();
+    loop {
+        let mut records = service.get_opened_workspaces().await;
+        records.extend(service.get_recent_workspaces().await);
+        match tokio::task::spawn_blocking(move || {
+            records
+                .into_iter()
+                .filter(workspace_directory_unavailable)
+                .map(|workspace| workspace.id)
+                .collect::<HashSet<_>>()
+        })
+        .await
+        {
+            Ok(current) if current != unavailable => {
+                unavailable = current;
+                WorkspaceService::notify_catalog_changed();
+            }
+            Ok(_) => {}
+            Err(error) => warn!("Unable to check workspace directories: {error}"),
+        }
+        tokio::time::sleep(DIRECTORY_CHECK_INTERVAL).await;
+    }
 }
 
 fn publish_catalog_revisions(
     mut changes: tokio::sync::watch::Receiver<u64>,
     emitter: Arc<dyn EventEmitter>,
-) -> JoinHandle<()> {
+) -> impl Future<Output = ()> {
     let mut published = *changes.borrow_and_update();
-    tokio::spawn(async move {
+    async move {
         loop {
             if changes.changed().await.is_err() {
                 break;
@@ -68,7 +106,7 @@ fn publish_catalog_revisions(
                 warn!("Unable to publish workspace catalog change hint: {error}");
             }
         }
-    })
+    }
 }
 
 #[cfg(test)]
@@ -119,7 +157,7 @@ mod tests {
     async fn coalesces_catalog_writes_into_one_hint_and_skips_the_baseline() {
         let (sender, receiver) = tokio::sync::watch::channel(10u64);
         let emitter = Arc::new(RecordingEmitter::default());
-        let task = publish_catalog_revisions(receiver, emitter.clone());
+        let task = tokio::spawn(publish_catalog_revisions(receiver, emitter.clone()));
         settle().await;
         assert!(
             revisions(&emitter).is_empty(),

@@ -9,8 +9,12 @@ const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp";
 const CODEX_ACP_ARGS: &[&str] = &["--yes", "@agentclientprotocol/codex-acp@latest"];
 const LEGACY_CODEX_ACP_ARGS: &[&str] = &["--yes", "@zed-industries/codex-acp@latest"];
 
+const PI_ACP_PACKAGE: &str = "pi-acp@0.0.35";
+const LEGACY_GEMINI_ARGS: &[&str] = &["--acp"];
+
 pub(crate) struct BuiltinAcpClientPreset {
     pub(crate) id: &'static str,
+    pub(crate) name: &'static str,
     pub(crate) command: &'static str,
     pub(crate) args: &'static [&'static str],
     pub(crate) tool_command: &'static str,
@@ -33,6 +37,7 @@ pub(crate) const DSH_BUNDLED_PROFILE: &str = "openbitfun-acp";
 const BUILTIN_ACP_CLIENT_PRESETS: &[BuiltinAcpClientPreset] = &[
     BuiltinAcpClientPreset {
         id: "opencode",
+        name: "OpenCode",
         command: "opencode",
         args: &["acp"],
         tool_command: "opencode",
@@ -48,6 +53,7 @@ const BUILTIN_ACP_CLIENT_PRESETS: &[BuiltinAcpClientPreset] = &[
     // from npm like codex, hence install_package; native ACP, hence no adapter.
     BuiltinAcpClientPreset {
         id: "dsh",
+        name: "DeepSeek Harness",
         command: "dsh",
         args: &["--profile", DSH_BUNDLED_PROFILE],
         tool_command: "dsh",
@@ -56,24 +62,20 @@ const BUILTIN_ACP_CLIENT_PRESETS: &[BuiltinAcpClientPreset] = &[
         adapter_bin: None,
         bundled_profile: Some(DSH_BUNDLED_PROFILE),
     },
-    // Oh My Pi (omp) — a terminal coding agent that speaks ACP natively via
-    // `omp acp` (no adapter needed, like opencode). User-managed: omp targets
-    // the bun runtime (installed via `bun install -g @oh-my-pi/pi-coding-agent`
-    // or `curl -fsSL https://omp.sh/install | sh`), which OpenBitFun's npm-based
-    // installer cannot provide — so install_package is None and OpenBitFun only
-    // detects `omp` on PATH and launches it. https://github.com/can1357/oh-my-pi
     BuiltinAcpClientPreset {
-        id: "omp",
-        command: "omp",
-        args: &["acp"],
-        tool_command: "omp",
-        install_package: None,
-        adapter_package: None,
-        adapter_bin: None,
+        id: "pi",
+        name: "Pi",
+        command: "npx",
+        args: &["--yes", PI_ACP_PACKAGE],
+        tool_command: "pi",
+        install_package: Some("@earendil-works/pi-coding-agent"),
+        adapter_package: Some(PI_ACP_PACKAGE),
+        adapter_bin: Some("pi-acp"),
         bundled_profile: None,
     },
     BuiltinAcpClientPreset {
         id: "claude-code",
+        name: "Claude Code",
         command: "npx",
         args: CLAUDE_ACP_ARGS,
         tool_command: "claude",
@@ -83,7 +85,19 @@ const BUILTIN_ACP_CLIENT_PRESETS: &[BuiltinAcpClientPreset] = &[
         bundled_profile: None,
     },
     BuiltinAcpClientPreset {
+        id: "antigravity",
+        name: "Antigravity CLI",
+        command: "agy",
+        args: &["acp"],
+        tool_command: "agy",
+        install_package: None,
+        adapter_package: None,
+        adapter_bin: None,
+        bundled_profile: None,
+    },
+    BuiltinAcpClientPreset {
         id: "codex",
+        name: "Codex",
         command: "npx",
         args: CODEX_ACP_ARGS,
         tool_command: "codex",
@@ -93,6 +107,32 @@ const BUILTIN_ACP_CLIENT_PRESETS: &[BuiltinAcpClientPreset] = &[
         bundled_profile: None,
     },
 ];
+
+// Older SSH sessions could select this preset without storing a local entry.
+const LEGACY_OMP_PRESET: BuiltinAcpClientPreset = BuiltinAcpClientPreset {
+    id: "omp",
+    name: "Oh My Pi",
+    command: "omp",
+    args: &["acp"],
+    tool_command: "omp",
+    install_package: None,
+    adapter_package: None,
+    adapter_bin: None,
+    bundled_profile: None,
+};
+
+// Older remote sessions could select Gemini CLI without storing a local entry.
+const LEGACY_GEMINI_PRESET: BuiltinAcpClientPreset = BuiltinAcpClientPreset {
+    id: "gemini",
+    name: "Gemini CLI",
+    command: "gemini",
+    args: LEGACY_GEMINI_ARGS,
+    tool_command: "gemini",
+    install_package: Some("@google/gemini-cli"),
+    adapter_package: None,
+    adapter_bin: None,
+    bundled_profile: None,
+};
 
 pub(crate) fn builtin_client_ids() -> impl Iterator<Item = &'static str> {
     BUILTIN_ACP_CLIENT_PRESETS.iter().map(|preset| preset.id)
@@ -107,9 +147,22 @@ pub(crate) fn builtin_acp_client_preset(
 }
 
 pub(crate) fn default_config_for_builtin_client(client_id: &str) -> Option<AcpClientConfig> {
-    let preset = builtin_acp_client_preset(client_id)?;
-    Some(AcpClientConfig {
-        name: None,
+    builtin_acp_client_preset(client_id).map(config_from_preset)
+}
+
+pub(crate) fn default_config_for_remote_client(client_id: &str) -> Option<AcpClientConfig> {
+    if client_id == LEGACY_OMP_PRESET.id {
+        return Some(config_from_preset(&LEGACY_OMP_PRESET));
+    }
+    if client_id == LEGACY_GEMINI_PRESET.id {
+        return Some(config_from_preset(&LEGACY_GEMINI_PRESET));
+    }
+    default_config_for_builtin_client(client_id)
+}
+
+fn config_from_preset(preset: &BuiltinAcpClientPreset) -> AcpClientConfig {
+    AcpClientConfig {
+        name: Some(preset.name.to_owned()),
         command: preset.command.to_string(),
         args: preset
             .args
@@ -121,7 +174,7 @@ pub(crate) fn default_config_for_builtin_client(client_id: &str) -> Option<AcpCl
         readonly: false,
         subagent: Default::default(),
         permission_mode: AcpClientPermissionMode::Ask,
-    })
+    }
 }
 
 pub(crate) fn migrate_legacy_builtin_client_configs(config_file: &mut AcpClientConfigFile) {
@@ -163,21 +216,36 @@ mod tests {
     }
 
     #[test]
-    fn omp_is_a_native_acp_preset() {
-        let preset = builtin_acp_client_preset("omp").expect("omp preset registered");
-        assert_eq!(preset.command, "omp");
-        assert_eq!(preset.args, &["acp"]);
-        assert_eq!(preset.tool_command, "omp");
-        // Native ACP — no adapter package/bin, like opencode.
-        assert!(preset.adapter_package.is_none());
-        assert!(preset.adapter_bin.is_none());
-        // User-managed: OpenBitFun provides no installer for omp.
-        assert!(preset.install_package.is_none());
+    fn pi_preset_launches_the_original_cli_through_acp() {
+        let preset = builtin_acp_client_preset("pi").expect("Pi preset");
+        assert_eq!(preset.tool_command, "pi");
+        assert_eq!(
+            preset.install_package,
+            Some("@earendil-works/pi-coding-agent")
+        );
+        assert_eq!(preset.adapter_package, Some(PI_ACP_PACKAGE));
+        assert_eq!(preset.adapter_bin, Some("pi-acp"));
 
-        let config = default_config_for_builtin_client("omp").expect("omp config");
+        let config = default_config_for_builtin_client("pi").expect("Pi config");
+        assert_eq!(config.name.as_deref(), Some("Pi"));
+        assert_eq!(config.command, "npx");
+        assert_eq!(config.args, vec!["--yes", PI_ACP_PACKAGE]);
         assert!(config.enabled);
-        assert_eq!(config.command, "omp");
-        assert_eq!(config.args, vec!["acp"]);
+        assert!(!builtin_client_ids().any(|id| id == "omp"));
+        assert!(default_config_for_builtin_client("omp").is_none());
+    }
+
+    #[test]
+    fn antigravity_preset_uses_the_native_acp_command() {
+        let preset = builtin_acp_client_preset("antigravity").expect("Antigravity preset");
+        assert_eq!(preset.name, "Antigravity CLI");
+        assert_eq!(preset.command, "agy");
+        assert_eq!(preset.args, &["acp"]);
+        assert_eq!(preset.tool_command, "agy");
+        assert!(preset.install_package.is_none());
+        assert!(preset.adapter_package.is_none());
+        assert!(!builtin_client_ids().any(|id| id == "gemini"));
+        assert!(default_config_for_builtin_client("gemini").is_none());
     }
 
     #[test]

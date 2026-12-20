@@ -6,7 +6,7 @@
 <!--
   deck_index.html — 多文件 slide deck 的拼接器
 
-  配合「每页一个独立 HTML」架构使用。与单文件 deck_stage.js 对比：
+  配合「每页一个独立 HTML」架构使用：
   · 每页独立作用域（CSS/JS 都隔离），一页出 bug 不影响其他页
   · 单页可直接在浏览器打开验证，不依赖 JS goTo()
   · 多 agent 可并行做不同页，merge 时零冲突
@@ -16,7 +16,7 @@
     1. 把本文件复制到 deck 根目录，重命名 index.html
     2. 在同目录建 slides/ 子目录，放每一页独立 HTML
     3. 编辑下方 MANIFEST 数组，按顺序列出文件名和人类可读标签
-    4. 每张 slide HTML 建议尺寸 1920×1080，自带背景/字体；不要依赖外层 CSS
+    4. 每张 slide HTML 固定尺寸 1280×720（editable PPTX 契约），自带背景/字体；不要依赖外层 CSS
 
   共享资源（如果需要）：
     · shared/tokens.css  — 跨页 CSS 变量（色板/字号）
@@ -37,9 +37,9 @@
     // 继续往下加。file 是相对本文件的路径，label 用于计数器
   ];
 
-  // 固定 canvas 尺寸。每页 HTML 都应该按这个尺寸设计。
-  window.DECK_WIDTH = 1920;
-  window.DECK_HEIGHT = 1080;
+  // 固定 canvas 尺寸（与 editable-pptx 1280×720 契约一致）。
+  window.DECK_WIDTH = 1280;
+  window.DECK_HEIGHT = 720;
 </script>
 
 <style>
@@ -113,15 +113,15 @@
 
   /* Print: one slide per page, no navigation UI */
   @media print {
-    @page { size: 1920px 1080px; margin: 0; }
+    @page { size: 1280px 720px; margin: 0; }
     html, body { background: #fff; overflow: visible; height: auto; }
     #stage { position: static; transform: none !important; box-shadow: none; }
     .counter, .nav-zone { display: none !important; }
     /* In print mode we render all slides sequentially — see JS */
     .print-stack { display: block; }
     .print-stack iframe {
-      width: 1920px;
-      height: 1080px;
+      width: 1280px;
+      height: 720px;
       page-break-after: always;
       display: block;
     }
@@ -143,8 +143,8 @@
 
 <script>
 (function () {
-  const W = window.DECK_WIDTH || 1920;
-  const H = window.DECK_HEIGHT || 1080;
+  const W = window.DECK_WIDTH || 1280;
+  const H = window.DECK_HEIGHT || 720;
   const deck = window.DECK_MANIFEST || [];
   const stage = document.getElementById('stage');
   const frame = document.getElementById('frame');

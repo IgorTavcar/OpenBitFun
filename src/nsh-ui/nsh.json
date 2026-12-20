@@ -1,0 +1,51 @@
+{
+  "name": "OpenBitFun",
+  "id": "com.openbitfun.nshui",
+  "version": "0.1.0",
+  "build": 82,
+  "capabilities": {
+    "host": [
+      "openbitfun.*"
+    ],
+    "network": {
+      "hosts": [
+        "super.openbitfun.com",
+      "tiles.versatiles.org",
+      "photon.komoot.io",
+      "raw.githubusercontent.com"
+      ],
+      "http": [
+        {
+          "host": "*",
+          "methods": [
+            "GET",
+            "HEAD"
+          ],
+          "schemes": [
+            "https",
+            "http"
+          ]
+        }
+      ]
+    },
+    "application": true,
+    "clipboard": true,
+    "picker": true,
+    "statusBar": true,
+    "webview": {
+      "hosts": [
+        "*"
+      ]
+    },
+    "openUrl": {
+      "schemes": [
+        "https",
+        "http"
+      ]
+    },
+    "windows": true
+  },
+  "web": {
+    "host": "./host.js"
+  }
+}

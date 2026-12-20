@@ -26,7 +26,6 @@ export function VoiceParticleLogo({ readAudio, active = true, formation = 1, cla
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     const colors = getComputedStyle(canvas);
     let foreground = colors.color;
     let background = colors.getPropertyValue("--openbitfun-color-content-on-light").trim();
@@ -44,7 +43,7 @@ export function VoiceParticleLogo({ readAudio, active = true, formation = 1, cla
     let width = 0;
     let height = 0;
     const frameDuration = 1000 / 60;
-    const canAnimate = () => (activeRef.current || formationRef.current.moving) && visible && !document.hidden && !motion.matches && width > 0 && height > 0;
+    const canAnimate = () => (activeRef.current || formationRef.current.moving) && visible && !document.hidden && width > 0 && height > 0;
     const animate = (time: number) => {
       frame = 0;
       if (!canAnimate()) return;
@@ -73,7 +72,7 @@ export function VoiceParticleLogo({ readAudio, active = true, formation = 1, cla
       lastFrame = 0;
       if (!width || !height) return;
       if (canAnimate()) frame = requestAnimationFrame(animate);
-      else renderer.draw(lastDrawTime, SILENT_VOICE_AUDIO, false, formationRef.current.sample(performance.now(), motion.matches));
+      else renderer.draw(lastDrawTime, SILENT_VOICE_AUDIO, false, formationRef.current.sample(performance.now()));
     };
     syncRef.current = sync;
     const resize = new ResizeObserver(([entry]) => {
@@ -111,7 +110,6 @@ export function VoiceParticleLogo({ readAudio, active = true, formation = 1, cla
     };
     resize.observe(canvas);
     intersection.observe(canvas);
-    motion.addEventListener("change", sync);
     document.addEventListener("visibilitychange", sync);
     document.addEventListener("transitionend", finishColorTransition);
     window.addEventListener("resize", updateProjection);
@@ -121,7 +119,6 @@ export function VoiceParticleLogo({ readAudio, active = true, formation = 1, cla
       resize.disconnect();
       intersection.disconnect();
       theme.disconnect();
-      motion.removeEventListener("change", sync);
       document.removeEventListener("visibilitychange", sync);
       document.removeEventListener("transitionend", finishColorTransition);
       window.removeEventListener("resize", updateProjection);

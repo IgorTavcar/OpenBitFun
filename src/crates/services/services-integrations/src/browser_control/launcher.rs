@@ -63,10 +63,11 @@ pub struct BrowserDebugEndpoint {
     pub web_socket_url: String,
 }
 
-/// Cache for browser installation status to avoid repeated filesystem checks.
-/// The cache is valid for the lifetime of the process since browser installations
-/// don't change during a session.
-static BROWSER_INSTALL_CACHE: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+/// Coalesce bursts of install checks without retaining stale results for a
+/// whole session. Never cache a miss: a newly installed browser must appear
+/// when Settings refreshes.
+static BROWSER_INSTALL_CACHE: Mutex<Option<HashMap<String, std::time::Instant>>> = Mutex::new(None);
+const INSTALL_CHECK_MAX_AGE: Duration = Duration::from_secs(2);
 
 pub struct BrowserLauncher;
 
@@ -309,47 +310,59 @@ impl BrowserLauncher {
         }
     }
 
+    // Only use the handler for web links. A different browser can own a file
+    // extension (or be installed) without being the user's choice for HTTPS.
+    fn browser_from_handler(handler: &str) -> Result<BrowserKind> {
+        let id = handler.trim().to_ascii_lowercase();
+        match id.as_str() {
+            "com.google.chrome" | "google-chrome.desktop" | "google-chrome-stable.desktop"
+            | "com.google.chrome.desktop" | "chromehtml" => Ok(BrowserKind::Chrome),
+            "com.microsoft.edgemac" | "microsoft-edge.desktop" | "microsoft-edge-stable.desktop"
+            | "com.microsoft.edge.desktop" | "msedgehtm" => Ok(BrowserKind::Edge),
+            "com.brave.browser" | "brave-browser.desktop" | "com.brave.browser.desktop"
+            | "bravehtml" => Ok(BrowserKind::Brave),
+            "company.thebrowser.browser" => Ok(BrowserKind::Arc),
+            "org.chromium.chromium" | "chromium.desktop" | "chromium-browser.desktop"
+            | "org.chromium.chromium.desktop" | "chromiumhtml" => Ok(BrowserKind::Chromium),
+            // Windows may suffix the ProgId with an installation identifier.
+            id if id.starts_with("chromehtml.") => Ok(BrowserKind::Chrome),
+            id if id.starts_with("bravehtml.") => Ok(BrowserKind::Brave),
+            _ => Err(anyhow!("[BROWSER_DEFAULT_UNSUPPORTED] Could not identify a supported default browser. Select a browser in Settings.")),
+        }
+    }
+
+    // A missing utility or an unsuccessful OS query needs the same manual
+    // selection prompt. Never interpret a failed command's stdout as a handler.
+    fn default_handler_output(output: std::io::Result<std::process::Output>) -> Result<String> {
+        let output = output.map_err(|e| {
+            anyhow!("[BROWSER_DEFAULT_UNSUPPORTED] Could not read the default browser: {e}")
+        })?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "[BROWSER_DEFAULT_UNSUPPORTED] Default browser query failed: {}",
+                output.status
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
     #[cfg(target_os = "macos")]
     fn detect_default_browser_macos() -> Result<BrowserKind> {
-        let output = silent_command("defaults")
+        // Ask Launch Services through NSWorkspace. This resolves the handler
+        // without opening a URL, starting a browser or querying its tabs.
+        let output = silent_command("/usr/bin/osascript")
             .args([
-                "read",
-                "com.apple.LaunchServices/com.apple.launchservices.secure",
-                "LSHandlers",
+                "-l",
+                "JavaScript",
+                "-e",
+                r#"ObjC.import("AppKit");
+                const url = $.NSURL.URLWithString("https://example.invalid");
+                const app = $.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL(url);
+                ObjC.unwrap($.NSBundle.bundleWithURL(app).bundleIdentifier)"#,
             ])
-            .output()
-            .ok();
-
-        if let Some(out) = output {
-            let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
-            if text.contains("com.google.chrome") {
-                return Ok(BrowserKind::Chrome);
-            } else if text.contains("com.microsoft.edgemac") {
-                return Ok(BrowserKind::Edge);
-            } else if text.contains("com.brave.browser") {
-                return Ok(BrowserKind::Brave);
-            } else if text.contains("company.thebrowser.browser") {
-                return Ok(BrowserKind::Arc);
-            }
-        }
-
-        // Fallback: check which browsers are installed
-        let browsers = [
-            ("/Applications/Google Chrome.app", BrowserKind::Chrome),
-            ("/Applications/Microsoft Edge.app", BrowserKind::Edge),
-            ("/Applications/Brave Browser.app", BrowserKind::Brave),
-            ("/Applications/Arc.app", BrowserKind::Arc),
-            ("/Applications/Chromium.app", BrowserKind::Chromium),
-        ];
-
-        for (path, kind) in &browsers {
-            if std::path::Path::new(path).exists() {
-                debug!("Found browser at {}", path);
-                return Ok(kind.clone());
-            }
-        }
-
-        Ok(BrowserKind::Chrome)
+            .output();
+        let handler = Self::default_handler_output(output)?;
+        Self::browser_from_handler(&handler)
     }
 
     #[cfg(target_os = "windows")]
@@ -357,53 +370,25 @@ impl BrowserLauncher {
         let output = silent_command("reg")
             .args([
                 "query",
-                r"HKEY_CURRENT_USER\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice",
+                r"HKEY_CURRENT_USER\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
                 "/v",
                 "ProgId",
             ])
-            .output()
-            .ok();
-
-        if let Some(out) = output {
-            let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
-            if text.contains("chrome") {
-                return Ok(BrowserKind::Chrome);
-            } else if text.contains("edge") {
-                return Ok(BrowserKind::Edge);
-            } else if text.contains("brave") {
-                return Ok(BrowserKind::Brave);
-            }
-        }
-
-        Ok(BrowserKind::Chrome)
+            .output();
+        let handler = Self::default_handler_output(output)?;
+        Self::browser_from_handler(handler.split_whitespace().last().unwrap_or_default())
     }
 
     #[cfg(target_os = "linux")]
     fn detect_default_browser_linux() -> Result<BrowserKind> {
         let output = silent_command("xdg-settings")
             .args(["get", "default-web-browser"])
-            .output()
-            .ok();
-
-        if let Some(out) = output {
-            let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
-            if text.contains("chrome") || text.contains("google") {
-                return Ok(BrowserKind::Chrome);
-            } else if text.contains("edge") || text.contains("microsoft") {
-                return Ok(BrowserKind::Edge);
-            } else if text.contains("brave") {
-                return Ok(BrowserKind::Brave);
-            } else if text.contains("chromium") {
-                return Ok(BrowserKind::Chromium);
-            }
-        }
-
-        Ok(BrowserKind::Chrome)
+            .output();
+        let handler = Self::default_handler_output(output)?;
+        Self::browser_from_handler(&handler)
     }
 
     /// Check whether a browser's executable (or app bundle) is present on disk.
-    /// Results are cached for the process lifetime since browser installations
-    /// don't change during a session.
     pub fn is_browser_installed(kind: &BrowserKind) -> bool {
         // Unknown browsers are never considered installed.
         if matches!(kind, BrowserKind::Unknown(_)) {
@@ -412,30 +397,23 @@ impl BrowserLauncher {
 
         let cache_key = format!("{:?}", kind);
 
-        // Check cache first.
+        if BROWSER_INSTALL_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|cache| cache.get(&cache_key))
+            .is_some_and(|checked| checked.elapsed() < INSTALL_CHECK_MAX_AGE)
         {
-            let cache = BROWSER_INSTALL_CACHE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref map) = *cache {
-                if let Some(&cached) = map.get(&cache_key) {
-                    return cached;
-                }
-            }
+            return true;
         }
-
-        // Compute the result.
         let result = Self::check_browser_installed_impl(kind);
-
-        // Store in cache.
-        {
-            let mut cache = BROWSER_INSTALL_CACHE
+        if result {
+            BROWSER_INSTALL_CACHE
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let map = cache.get_or_insert_with(HashMap::new);
-            map.insert(cache_key, result);
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                .insert(cache_key, std::time::Instant::now());
         }
-
         debug!("Browser {:?} installed: {}", kind, result);
         result
     }
@@ -458,7 +436,7 @@ impl BrowserLauncher {
                 return std::path::Path::new(app_path).exists();
             }
         }
-        std::path::Path::new(&exe).exists()
+        std::path::Path::new(&exe).is_file()
     }
 
     /// Clear the browser installation cache. Useful for testing or when
@@ -1022,15 +1000,31 @@ impl BrowserLauncher {
 
         #[cfg(target_os = "linux")]
         {
-            match kind {
-                BrowserKind::Chrome => "google-chrome".into(),
-                BrowserKind::Edge => "microsoft-edge".into(),
-                BrowserKind::Brave => "brave-browser".into(),
-                BrowserKind::Chromium => "chromium-browser".into(),
-                BrowserKind::Arc => "arc".into(),
-                BrowserKind::Unknown(name) => name.clone(),
-            }
+            let names: &[&str] = match kind {
+                BrowserKind::Chrome => &["google-chrome", "google-chrome-stable"],
+                BrowserKind::Edge => &["microsoft-edge", "microsoft-edge-stable"],
+                BrowserKind::Brave => &["brave-browser", "brave"],
+                BrowserKind::Chromium => &["chromium-browser", "chromium"],
+                BrowserKind::Arc => &["arc"],
+                BrowserKind::Unknown(name) => return name.clone(),
+            };
+            std::env::var_os("PATH")
+                .and_then(|path| Self::linux_executable_in(names, &path))
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| names[0].to_string())
         }
+    }
+
+    #[cfg(any(target_os = "linux", all(test, unix)))]
+    fn linux_executable_in(names: &[&str], path: &std::ffi::OsStr) -> Option<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        std::env::split_paths(path)
+            .filter(|dir| dir.is_absolute())
+            .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+            .find(|file| {
+                file.metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
     }
 
     /// Windows: resolve a browser's executable path by probing common install
@@ -1608,6 +1602,67 @@ pub enum LaunchResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_browser_probe_checks_executables_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let path = bin.path().as_os_str();
+        let names = ["chromium-browser", "chromium"];
+        let browser = bin.path().join("chromium");
+        std::fs::write(&browser, b"").unwrap();
+        assert_eq!(BrowserLauncher::linux_executable_in(&names, path), None);
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            BrowserLauncher::linux_executable_in(&names, path),
+            Some(browser)
+        );
+    }
+
+    #[test]
+    fn unavailable_handler_query_requests_manual_selection() {
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let error = BrowserLauncher::default_handler_output(Err(missing)).unwrap_err();
+        assert!(error.to_string().contains("[BROWSER_DEFAULT_UNSUPPORTED]"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let failed = std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: b"google-chrome.desktop".to_vec(),
+                stderr: Vec::new(),
+            };
+            let error = BrowserLauncher::default_handler_output(Ok(failed)).unwrap_err();
+            assert!(error.to_string().contains("[BROWSER_DEFAULT_UNSUPPORTED]"));
+        }
+    }
+
+    #[test]
+    fn default_browser_uses_only_the_registered_web_handler() {
+        for (id, expected) in [
+            ("com.google.Chrome\n", BrowserKind::Chrome),
+            ("com.microsoft.edgemac", BrowserKind::Edge),
+            ("ChromeHTML.abc", BrowserKind::Chrome),
+            ("MSEdgeHTM", BrowserKind::Edge),
+            ("chromium-browser.desktop", BrowserKind::Chromium),
+            ("com.brave.Browser.desktop", BrowserKind::Brave),
+        ] {
+            assert_eq!(BrowserLauncher::browser_from_handler(id).unwrap(), expected);
+        }
+        for id in [
+            "",
+            "com.apple.Safari",
+            "com.microsoft.edgemac com.google.Chrome",
+            "some-chrome-helper.desktop",
+        ] {
+            assert!(BrowserLauncher::browser_from_handler(id).is_err());
+        }
+        assert_eq!(
+            BrowserLauncher::resolve_browser_kind(Some("edge")).unwrap(),
+            BrowserKind::Edge
+        );
+    }
 
     #[test]
     fn browser_kind_from_config_parses_known_values() {

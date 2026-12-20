@@ -94,6 +94,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { classNames } from "../../internal/classNames";
+import { Agent } from './agent';
 import { CloudGit } from './cloudGit';
 import { Galaxy } from './galaxy';
 import { LayersPlus } from './layersPlus';
@@ -108,6 +109,7 @@ import reasoningAutoUrl from "./assets/reasoning-auto.svg";
 import styles from "./Icon.module.css";
 
 export const iconNames = [
+  "agent",
   "arrow-down",
   "unselected",
   "chevron-left",
@@ -247,6 +249,7 @@ const iconSources: Partial<Record<IconName, string>> = {
 };
 
 const lineGlyphs = {
+  "agent": Agent,
   "arrow-down": ArrowDown,
   "unselected": Circle,
   "chevron-left": ChevronLeft,

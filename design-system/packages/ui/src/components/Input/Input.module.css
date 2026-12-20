@@ -129,12 +129,6 @@
     block-size: var(--_field-icon-size);
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .field {
-      transition: none;
-    }
-  }
-
   @media (forced-colors: active) {
     .field,
     .field[data-invalid="true"] {

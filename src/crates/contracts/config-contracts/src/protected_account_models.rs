@@ -1,7 +1,5 @@
-//! A single-document downgrade boundary for explicit subscription accounts.
-//! Legacy readers retain raw model metadata but do not understand account_id.
-//! Keep the original there and expose an API-key projection which cannot reach
-//! a real provider or obtain a provider-default subscription credential.
+//! Storage protection for API models with explicit channel routing. Retired
+//! subscription records are recognized only to exclude them from model use.
 
 use crate::{
     AIModelConfig, AuthConfig, ConfigDiagnostic, ConfigDiagnosticRecoverability,
@@ -13,14 +11,6 @@ use std::collections::HashMap;
 pub const ACCOUNT_MODEL_GUARD_KEY: &str = "openbitfun_subscription_account_binding";
 pub const ACCOUNT_MODEL_GUARD_URL: &str = "https://subscription-accounts.openbitfun.invalid";
 const GUARD_API_KEY: &str = "requires-subscription-accounts-v1";
-const AUTH_BINDING_KEYS: &[&str] = &[
-    "type",
-    "provider",
-    "plan",
-    "account_id",
-    "accounts",
-    "revision",
-];
 
 fn model_id_counts(value: &Value) -> HashMap<String, usize> {
     let mut counts = HashMap::new();
@@ -44,10 +34,13 @@ pub fn account_guard_sources(value: &Value) -> HashMap<String, Value> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .filter(|model| !is_retired_subscription_model(model))
         .filter_map(|model| {
             Some((
                 model.get("id")?.as_str()?.to_string(),
-                guard_entry(model)?.clone(),
+                guard_entry(model)
+                    .filter(|entry| entry["version"] == 3)?
+                    .clone(),
             ))
         })
         .collect()
@@ -100,40 +93,9 @@ pub fn preserve_account_guard_sources(value: &mut Value, sources: &HashMap<Strin
         else {
             continue;
         };
-        if !matches!(
-            current.get("version").and_then(Value::as_u64),
-            Some(1 | 2 | 3)
-        ) || current.get("version") != source.get("version")
+        if current.get("version").and_then(Value::as_u64) != Some(3)
+            || current.get("version") != source.get("version")
         {
-            continue;
-        }
-        let same_binding = AUTH_BINDING_KEYS.iter().all(|key| {
-            let left = current
-                .get("model")
-                .and_then(|model| model.get("auth"))
-                .and_then(|auth| auth.get(key))
-                .filter(|value| !value.is_null());
-            let right = source
-                .get("model")
-                .and_then(|model| model.get("auth"))
-                .and_then(|auth| auth.get(key))
-                .filter(|value| !value.is_null());
-            if *key == "revision" {
-                left.and_then(Value::as_u64).unwrap_or(0)
-                    == right.and_then(Value::as_u64).unwrap_or(0)
-            } else if *key == "accounts" {
-                left.and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[])
-                    == right
-                        .and_then(Value::as_array)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[])
-            } else {
-                left == right
-            }
-        });
-        if !same_binding {
             continue;
         }
         if let Some(fields) = source.as_object() {
@@ -157,7 +119,7 @@ pub fn preserve_account_guard_sources(value: &mut Value, sources: &HashMap<Strin
                         .into_iter()
                         .flatten()
                     {
-                        if !AUTH_BINDING_KEYS.contains(&key.as_str()) {
+                        if key != "type" {
                             auth.insert(key.clone(), data.clone());
                         }
                     }
@@ -184,27 +146,33 @@ pub fn preserve_account_guard_sources(value: &mut Value, sources: &HashMap<Strin
     }
 }
 
-fn explicit_account(model: &Value) -> bool {
-    // New subscription tags need the same downgrade boundary even when they
-    // use their provider-default slot: older readers cannot parse those tags.
-    // `workbuddy`/`workbuddy_ai` are retired providers, but the models an
-    // earlier release wrote under those tags keep this boundary.
-    model
-        .get("channel_routing")
-        .is_some_and(|route| !route.is_null())
-        || model.pointer("/auth/type").and_then(Value::as_str) == Some("subscription_pool")
-        || (model.pointer("/auth/type").and_then(Value::as_str) == Some("subscription")
-            && (model
-                .pointer("/auth/account_id")
-                .is_some_and(|id| !id.is_null())
-                || matches!(
-                    model.pointer("/auth/provider").and_then(Value::as_str),
-                    Some("workbuddy" | "workbuddy_ai" | "zcode" | "zcode_cn")
-                )))
+fn channel_model(model: &Value) -> bool {
+    !has_subscription_binding(model)
+        && model
+            .get("channel_routing")
+            .is_some_and(|route| !route.is_null())
 }
 
 fn guard_entry(model: &Value) -> Option<&Value> {
     model.get("metadata")?.get(ACCOUNT_MODEL_GUARD_KEY)
+}
+
+fn has_subscription_binding(model: &Value) -> bool {
+    matches!(
+        model.pointer("/auth/type").and_then(Value::as_str),
+        Some("subscription" | "subscription_pool")
+    ) || model["provider"]
+        .as_str()
+        .is_some_and(openbitfun_core_types::ai::is_retired_subscription_format)
+}
+
+pub(crate) fn guarded_subscription(entry: &Value) -> bool {
+    matches!(entry["version"].as_u64(), Some(1 | 2))
+        || entry.get("model").is_some_and(has_subscription_binding)
+}
+
+pub fn is_retired_subscription_model(model: &Value) -> bool {
+    has_subscription_binding(model) || guard_entry(model).is_some_and(guarded_subscription)
 }
 
 /// Reject these records at runtime if their payload cannot be restored. A
@@ -244,28 +212,15 @@ fn make_projection(model: &mut Value, entry: Value) {
     fields.insert("custom_request_body".into(), Value::Null);
     fields.remove("channel_routing");
     // Preserve enabled and capability facts so legacy reference reconciliation
-    // cannot replace an explicitly selected account model with another model.
+    // cannot replace an explicitly routed model with another model.
     let name = fields
         .get("name")
         .and_then(Value::as_str)
-        .unwrap_or("Subscription account");
-    let suffix = if entry_version_is_channel(fields) {
-        " [requires channel-capable OpenBitFun]"
-    } else {
-        " [requires account-capable OpenBitFun]"
-    };
+        .unwrap_or("Model");
+    let suffix = " [requires channel-capable OpenBitFun]";
     if !name.ends_with(suffix) {
         fields.insert("name".into(), format!("{name}{suffix}").into());
     }
-}
-
-fn entry_version_is_channel(fields: &Map<String, Value>) -> bool {
-    fields
-        .get("metadata")
-        .and_then(|metadata| metadata.get(ACCOUNT_MODEL_GUARD_KEY))
-        .and_then(|entry| entry.get("version"))
-        .and_then(Value::as_u64)
-        == Some(3)
 }
 
 /// Protects persisted/exported model values without changing the live DTO or
@@ -278,21 +233,12 @@ pub fn protect_account_models(value: &mut Value) {
         return;
     };
     for model in models {
-        if explicit_account(model) {
-            let original = model.clone();
-            let version = if model
-                .get("channel_routing")
-                .is_some_and(|route| !route.is_null())
-            {
-                3
-            } else if model.pointer("/auth/type").and_then(Value::as_str)
-                == Some("subscription_pool")
-            {
-                2
-            } else {
-                1
-            };
-            make_projection(model, json!({"version":version,"model":original}));
+        if is_retired_subscription_model(model) {
+            continue;
+        }
+        if channel_model(model) {
+            let entry = json!({"version":3,"model":model});
+            make_projection(model, entry);
         } else if let Some(entry) = guard_entry(model).cloned() {
             // Unknown versions remain raw and unusable even after unrelated
             // settings writes. Never replace their retained source payload.
@@ -305,7 +251,7 @@ pub fn protect_account_models(value: &mut Value) {
     }
 }
 
-/// Restores only this codec's supported account records. Unsupported or
+/// Restores supported API-key channel records. Unsupported or
 /// malformed source data stays in metadata behind the safe projection.
 pub fn restore_account_models(value: &mut Value) -> Vec<ConfigDiagnostic> {
     let id_counts = model_id_counts(value);
@@ -317,6 +263,9 @@ pub fn restore_account_models(value: &mut Value) -> Vec<ConfigDiagnostic> {
     };
     let mut diagnostics = Vec::new();
     for (index, model) in models.iter_mut().enumerate() {
+        if is_retired_subscription_model(model) {
+            continue;
+        }
         let Some(entry) = guard_entry(model).cloned() else {
             continue;
         };
@@ -332,18 +281,6 @@ pub fn restore_account_models(value: &mut Value) -> Vec<ConfigDiagnostic> {
             .and_then(|id| id_counts.get(id))
             .is_some_and(|count| *count > 1);
         let version_matches = match entry.get("version").and_then(Value::as_u64) {
-            Some(1) => {
-                source
-                    .and_then(|model| model.pointer("/auth/type"))
-                    .and_then(Value::as_str)
-                    == Some("subscription")
-            }
-            Some(2) => {
-                source
-                    .and_then(|model| model.pointer("/auth/type"))
-                    .and_then(Value::as_str)
-                    == Some("subscription_pool")
-            }
             Some(3) => source
                 .and_then(|model| model.get("channel_routing"))
                 .is_some_and(|route| {
@@ -358,7 +295,7 @@ pub fn restore_account_models(value: &mut Value) -> Vec<ConfigDiagnostic> {
             && version_matches
             && source.is_some_and(|source| {
                 source.get("id") == model.get("id")
-                    && explicit_account(source)
+                    && channel_model(source)
                     && serde_json::from_value::<AIModelConfig>(source.clone()).is_ok()
             });
         if restorable {
@@ -368,11 +305,11 @@ pub fn restore_account_models(value: &mut Value) -> Vec<ConfigDiagnostic> {
             diagnostics.push(ConfigDiagnostic {
                 path: format!("ai.models[{index}]"),
                 message: if ambiguous {
-                    "Multiple models share this account binding's configuration ID; their original records were preserved and requests are blocked.".into()
+                    "Multiple routed models share this configuration ID. Check the model configuration.".into()
                 } else {
-                    "This subscription account binding is unreadable or requires a newer OpenBitFun; its original data was preserved and requests are blocked.".into()
+                    "The saved model channel configuration cannot be read. Check the model configuration.".into()
                 },
-                code: "SUBSCRIPTION_ACCOUNT_BINDING_UNSUPPORTED".into(),
+                code: "MODEL_CHANNEL_BINDING_UNSUPPORTED".into(),
                 severity: ConfigDiagnosticSeverity::Warning,
                 recoverability: ConfigDiagnosticRecoverability::None,
             });
@@ -384,8 +321,7 @@ pub fn restore_account_models(value: &mut Value) -> Vec<ConfigDiagnostic> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{model_runtime_binding_fingerprint, GlobalConfig, SubscriptionProvider};
-    use serde::{Deserialize, Serialize};
+    use crate::GlobalConfig;
 
     fn config() -> Value {
         let mut config = GlobalConfig::default();
@@ -396,13 +332,8 @@ mod tests {
             model_name: "fixture-model".into(),
             capabilities: vec![crate::ModelCapability::TextChat],
             enabled: true,
-            base_url: "https://chatgpt.com/backend-api/codex".into(),
-            request_url: Some("https://chatgpt.com/backend-api/codex/responses".into()),
-            auth: AuthConfig::Subscription {
-                provider: SubscriptionProvider::Codex,
-                plan: None,
-                account_id: Some("codex-account-58134808-15a6-45db-ae33-2ad7d85cc570".into()),
-            },
+            base_url: "https://api.example.test/v1".into(),
+            channel_routing: Some(crate::channel_routing::ModelChannelRouting::default()),
             metadata: Some(json!({"provider_instance_id":"seat-two","future_field":{"keep":true}})),
             custom_headers: Some(std::collections::HashMap::from([(
                 "Authorization".into(),
@@ -413,43 +344,6 @@ mod tests {
         }];
         config.ai.default_models.primary = Some("named-model".into());
         serde_json::to_value(config).unwrap()
-    }
-
-    // Auth and metadata behavior from the released 7ac47e655 model shape: the
-    // former understands only api_key/provider-default subscription, and the
-    // latter is an opaque serde_json::Value which survives settings writes.
-    #[derive(Debug, Serialize, Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
-    enum LegacyAuth {
-        ApiKey,
-        Subscription { provider: SubscriptionProvider },
-    }
-
-    #[test]
-    fn new_subscription_defaults_survive_legacy_settings_round_trip() {
-        for provider in ["workbuddy", "workbuddy_ai", "zcode", "zcode_cn"] {
-            let mut original = config();
-            original["ai"]["models"][0]["auth"] =
-                json!({"type":"subscription","provider":provider});
-            let mut persisted = original.clone();
-            protect_account_models(&mut persisted);
-            let outer = &persisted["ai"]["models"][0];
-            assert_eq!(outer["auth"], json!({"type":"api_key"}));
-            assert_eq!(outer["base_url"], ACCOUNT_MODEL_GUARD_URL);
-            // An old settings writer preserves opaque metadata while changing
-            // unrelated settings. The source auth cannot reach its public URL.
-            let mut legacy: GlobalConfig = serde_json::from_value(persisted).unwrap();
-            legacy.ai.default_models.primary = Some("named-model".into());
-            let mut restored = serde_json::to_value(legacy).unwrap();
-            assert!(restore_account_models(&mut restored).is_empty());
-            assert_eq!(restored, original);
-        }
-        // Existing provider-default records keep their original on-disk shape.
-        let mut old = config();
-        old["ai"]["models"][0]["auth"] = json!({"type":"subscription","provider":"codex"});
-        let unchanged = old.clone();
-        protect_account_models(&mut old);
-        assert_eq!(old, unchanged);
     }
 
     #[test]
@@ -470,10 +364,7 @@ mod tests {
         let outer = &protected["ai"]["models"][0];
         assert_eq!(outer["metadata"][ACCOUNT_MODEL_GUARD_KEY]["version"], 3);
         assert!(outer.get("channel_routing").is_none());
-        assert!(matches!(
-            serde_json::from_value::<LegacyAuth>(outer["auth"].clone()).unwrap(),
-            LegacyAuth::ApiKey
-        ));
+        assert_eq!(outer["auth"], json!({"type":"api_key"}));
         assert_eq!(outer["base_url"], ACCOUNT_MODEL_GUARD_URL);
         assert_eq!(outer["api_key"], GUARD_API_KEY);
         let sources = account_guard_sources(&protected);
@@ -507,71 +398,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_auth_roundtrip_cannot_select_a_default_account_and_preserves_binding() {
-        let original = config();
-        let before: GlobalConfig = serde_json::from_value(original.clone()).unwrap();
-        let mut persisted = original.clone();
-        protect_account_models(&mut persisted);
-        let model = &persisted["ai"]["models"][0];
-        let old_auth: LegacyAuth = serde_json::from_value(model["auth"].clone()).unwrap();
-        assert!(matches!(old_auth, LegacyAuth::ApiKey));
-        assert_eq!(model["base_url"], ACCOUNT_MODEL_GUARD_URL);
-        assert_eq!(model["api_key"], GUARD_API_KEY);
-        assert_eq!(model["custom_headers"], Value::Null);
-        assert_eq!(model["custom_request_body"], Value::Null);
-        assert_eq!(model["enabled"], true);
-        let mut old_write = persisted.clone();
-        old_write["ai"]["models"][0]["auth"] = serde_json::to_value(old_auth).unwrap();
-        old_write["app"]["auto_update"] = json!(false);
-        assert!(restore_account_models(&mut old_write).is_empty());
-        assert_eq!(old_write["ai"]["models"], original["ai"]["models"]);
-        assert_eq!(old_write["app"]["auto_update"], false);
-        let after: GlobalConfig = serde_json::from_value(old_write).unwrap();
-        assert_eq!(
-            model_runtime_binding_fingerprint(&before.ai.models[0]),
-            model_runtime_binding_fingerprint(&after.ai.models[0])
-        );
-        // Legacy enabled/reference facts must remain intact. Otherwise its
-        // normalizer could clear the selected model and pick another account.
-        let mut legacy_projection: GlobalConfig = serde_json::from_value(persisted).unwrap();
-        crate::normalization::recover_persisted_config(&mut legacy_projection);
-        assert_eq!(
-            legacy_projection.ai.default_models.primary.as_deref(),
-            Some("named-model")
-        );
-        assert!(legacy_projection.ai.models[0].enabled);
-    }
-
-    #[test]
-    fn default_accounts_and_unrelated_models_keep_the_existing_format() {
-        let mut value = config();
-        value["ai"]["models"][0]["auth"]
-            .as_object_mut()
-            .unwrap()
-            .remove("account_id");
-        let before = value.clone();
-        protect_account_models(&mut value);
-        assert_eq!(value, before);
-        value["ai"]["models"][0]["auth"] = json!({"type":"api_key"});
-        let before = value.clone();
-        protect_account_models(&mut value);
-        assert_eq!(value, before);
-    }
-
-    #[test]
     fn unsupported_and_corrupt_guards_preserve_source_and_remain_unusable() {
         for source in [
             json!({"version":99,"model":{"future":"keep"}}),
-            json!({"version":1,"model":{"id":"wrong"}}),
+            json!({"version":3,"model":{"id":"wrong"}}),
         ] {
             let mut value = config();
             protect_account_models(&mut value);
             value["ai"]["models"][0]["metadata"][ACCOUNT_MODEL_GUARD_KEY] = source.clone();
             let diagnostics = restore_account_models(&mut value);
-            assert_eq!(
-                diagnostics[0].code,
-                "SUBSCRIPTION_ACCOUNT_BINDING_UNSUPPORTED"
-            );
+            assert_eq!(diagnostics[0].code, "MODEL_CHANNEL_BINDING_UNSUPPORTED");
             protect_account_models(&mut value);
             assert_eq!(
                 value["ai"]["models"][0]["metadata"][ACCOUNT_MODEL_GUARD_KEY],
@@ -582,7 +418,7 @@ mod tests {
             assert!(is_guarded_account_model(&model));
             assert!(crate::conversion::AIConfig::try_from(model)
                 .unwrap_err()
-                .contains("account-capable"));
+                .contains("could not be restored"));
         }
     }
 
@@ -627,18 +463,13 @@ mod tests {
     }
 
     #[test]
-    fn account_pools_use_version_two_and_roundtrip_without_legacy_default_auth() {
+    fn plain_subscription_records_are_never_encoded_for_other_versions() {
         let mut value = config();
-        value["ai"]["models"][0]["auth"] = json!({"type":"subscription_pool","provider":"codex","accounts":["codex","codex-account-58134808-15a6-45db-ae33-2ad7d85cc570"],"revision":2});
+        value["ai"]["models"][0]["auth"] =
+            json!({"type":"subscription_pool","provider":"codex","accounts":["test"]});
         let original = value.clone();
         protect_account_models(&mut value);
-        assert_eq!(
-            value["ai"]["models"][0]["metadata"][ACCOUNT_MODEL_GUARD_KEY]["version"],
-            2
-        );
-        let old_auth: LegacyAuth =
-            serde_json::from_value(value["ai"]["models"][0]["auth"].clone()).unwrap();
-        assert!(matches!(old_auth, LegacyAuth::ApiKey));
+        assert_eq!(value, original);
         assert!(restore_account_models(&mut value).is_empty());
         assert_eq!(value, original);
     }

@@ -1394,6 +1394,19 @@ pub async fn remote_io_for_legacy_or_id(
 /// Preserve the IO projection for old readers; the runtime refreshes it by ID.
 #[cfg(all(feature = "agent-runtime", feature = "scheduled-jobs"))]
 pub(crate) async fn upgrade_legacy_cron_target(
+    target: crate::service::cron::CronJobTarget,
+) -> OpenBitFunResult<crate::service::cron::CronJobTarget> {
+    if target.workspace().workspace_id.is_some() {
+        return Ok(target);
+    }
+    let service = super::get_global_workspace_service()
+        .ok_or_else(|| OpenBitFunError::service("Workspace service is unavailable"))?;
+    upgrade_legacy_cron_target_with_service(&service, target).await
+}
+
+#[cfg(all(feature = "agent-runtime", feature = "scheduled-jobs"))]
+pub(crate) async fn upgrade_legacy_cron_target_with_service(
+    service: &WorkspaceService,
     mut target: crate::service::cron::CronJobTarget,
 ) -> OpenBitFunResult<crate::service::cron::CronJobTarget> {
     use crate::service::cron::CronJobTarget;
@@ -1403,8 +1416,6 @@ pub(crate) async fn upgrade_legacy_cron_target(
         }
     };
     if workspace.workspace_id.is_none() {
-        let service = super::get_global_workspace_service()
-            .ok_or_else(|| OpenBitFunError::service("Workspace service is unavailable"))?;
         let record = service
             .resolve_legacy_workspace_reference(
                 None,

@@ -1,6 +1,8 @@
 //! InitMiniApp tool — create a new MiniApp skeleton; AI then uses generic file tools to edit.
 
-use crate::agentic::tools::framework::{PermissionIntent, Tool, ToolResult, ToolUseContext};
+use crate::agentic::tools::framework::{
+    PermissionIntent, Tool, ToolExposure, ToolResult, ToolUseContext,
+};
 use crate::infrastructure::events::{emit_global_event, BackendEvent};
 use crate::miniapp::try_get_global_miniapp_manager;
 use crate::miniapp::types::{
@@ -107,11 +109,20 @@ Returns app_id and the app root directory. Use the root directory and file names
         "Create a new MiniApp skeleton in the Toolbox.".to_string()
     }
 
+    fn default_exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
+    }
+
+    async fn is_available_in_context(&self, context: Option<&ToolUseContext>) -> bool {
+        !context.is_some_and(ToolUseContext::is_remote)
+    }
+
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
             "additionalProperties": false,
             "required": ["name"],
+            "x-property-order": ["name", "description", "icon", "category"],
             "properties": {
                 "name": {
                     "type": "string",
@@ -127,7 +138,8 @@ Returns app_id and the app root directory. Use the root directory and file names
                 },
                 "category": {
                     "type": "string",
-                    "description": "Category: utility, media, dev, productivity. Default 'utility'."
+                    "enum": ["utility", "media", "dev", "productivity"],
+                    "description": "Category (default 'utility')."
                 }
             }
         })
@@ -138,9 +150,22 @@ Returns app_id and the app root directory. Use the root directory and file names
             "type": "object",
             "properties": {
                 "app_id": {"type": "string"},
-                "path": {"type": "string"}
+                "path": {"type": "string"},
+                "files": {
+                    "type": "object",
+                    "properties": {
+                        "manifest": {"type": "string"},
+                        "ui": {"type": "string"},
+                        "worker": {"type": "string"},
+                        "style": {"type": "string"},
+                        "html": {"type": "string"},
+                        "package": {"type": "string"},
+                        "storage": {"type": "string"}
+                    },
+                    "additionalProperties": false
+                }
             },
-            "required": ["app_id", "path"],
+            "required": ["app_id", "path", "files"],
             "additionalProperties": false
         })
     }
@@ -160,8 +185,8 @@ Returns app_id and the app root directory. Use the root directory and file names
             .unwrap_or("unnamed")
             .trim();
         Ok(vec![PermissionIntent::new(
-            "custom_tool",
-            vec![format!("miniapp:InitMiniApp:{name}")],
+            "miniapp.create",
+            vec![format!("app:{name}")],
         )])
     }
 
@@ -284,9 +309,9 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn init_miniapp_stays_expanded_for_assistant_creation() {
+    fn init_miniapp_is_deferred_by_default() {
         let tool = InitMiniAppTool::new();
-        assert_eq!(tool.default_exposure(), ToolExposure::Direct);
+        assert_eq!(tool.default_exposure(), ToolExposure::Deferred);
     }
 
     #[test]
@@ -298,10 +323,7 @@ mod tests {
             .expect("permission intent");
 
         assert_eq!(intents.len(), 1);
-        assert_eq!(intents[0].action, "custom_tool");
-        assert_eq!(
-            intents[0].resources,
-            ["miniapp:InitMiniApp:Release Notes".to_string()]
-        );
+        assert_eq!(intents[0].action, "miniapp.create");
+        assert_eq!(intents[0].resources, ["app:Release Notes".to_string()]);
     }
 }

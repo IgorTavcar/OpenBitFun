@@ -6,6 +6,7 @@ mod background_outcomes;
 mod control_conversation;
 mod coordination_store;
 mod delegation_context;
+pub(crate) mod file_attachments;
 pub use control_conversation::{
     ControlConversation, CreateControlConversationRequest, VoiceExchangeRequest,
 };

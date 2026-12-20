@@ -11,7 +11,8 @@ use openbitfun_runtime_ports::{
 use openbitfun_services_core::credential_vault::CredentialVault;
 use openbitfun_services_integrations::web_tools::{
     DeepSeekSearchProvider, ExaSearchApiProvider, FreeExaMcpProvider, KeenableSearchProvider,
-    OpenBitFunSearchHttpAuth, OpenBitFunSearchHttpProvider, TavilySearchProvider,
+    OctenSearchProvider, OpenBitFunSearchHttpAuth, OpenBitFunSearchHttpProvider,
+    ParallelSearchProvider, TavilySearchProvider,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -146,6 +147,17 @@ async fn resolve_provider(config: &WebSearchConfig) -> Arc<dyn WebSearchProvider
                     read_credential(&vault, &config.providers.tavily.credential_id).await?;
                 Ok(Arc::new(TavilySearchProvider::new(secret)) as Arc<dyn WebSearchProvider>)
             }
+            ParallelSearchProvider::ID => {
+                let vault = credential_vault()?;
+                let secret =
+                    read_credential(&vault, &config.providers.parallel.credential_id).await?;
+                Ok(Arc::new(ParallelSearchProvider::new(secret)) as Arc<dyn WebSearchProvider>)
+            }
+            OctenSearchProvider::ID => {
+                let vault = credential_vault()?;
+                let secret = read_credential(&vault, &config.providers.octen.credential_id).await?;
+                Ok(Arc::new(OctenSearchProvider::new(secret)) as Arc<dyn WebSearchProvider>)
+            }
             WebSearchProviderId::DEEPSEEK => {
                 let vault = credential_vault()?;
                 let secret =
@@ -265,6 +277,8 @@ fn credential_id_for_provider<'a>(
             Ok(config.providers.exa_search_api.credential_id.as_str())
         }
         WebSearchProviderId::TAVILY => Ok(config.providers.tavily.credential_id.as_str()),
+        ParallelSearchProvider::ID => Ok(config.providers.parallel.credential_id.as_str()),
+        OctenSearchProvider::ID => Ok(config.providers.octen.credential_id.as_str()),
         WebSearchProviderId::DEEPSEEK => Ok(config.providers.deepseek.credential_id.as_str()),
         WebSearchProviderId::KEENABLE => Ok(config.providers.keenable.credential_id.as_str()),
         WebSearchProviderId::OPENBITFUN_SEARCH_HTTP => {
@@ -506,6 +520,8 @@ mod tests {
             WebSearchProviderId::EXA_SEARCH_API,
             WebSearchProviderId::DEEPSEEK,
             WebSearchProviderId::KEENABLE,
+            ParallelSearchProvider::ID,
+            OctenSearchProvider::ID,
         ] {
             let credential_id =
                 credential_id_for_provider(&config, provider).expect("Search API credential id");

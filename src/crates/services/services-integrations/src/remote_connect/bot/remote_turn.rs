@@ -1,9 +1,13 @@
 //! Account-routed bot IO. The immutable target follows the submitted turn,
 //! independently of later menu selection on the bot host.
 use super::RemoteBotTarget;
-use crate::remote_connect::{account::AccountClient, RemoteToolStatus};
+use crate::remote_connect::RemoteToolStatus;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+
+/// Single-frame OBP `obp_remote_command` attachment limit (20 MiB raw -> ~26.7 MiB
+/// base64 + JSON envelope, safely under OBP's 32 MiB `MAX_MESSAGE_BYTES`).
+pub const MAX_OBP_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
 impl RemoteBotTarget {
     pub async fn require_session_attachments(&self) -> Result<(), String> {
@@ -19,14 +23,21 @@ impl RemoteBotTarget {
         Ok(())
     }
 
-    /// File bytes travel in the existing authenticated, encrypted bulk RPC lane.
-    /// 30 MiB becomes under 54 MiB after both base64 envelopes (64 MiB limit).
+    /// File bytes travel in one authenticated, E2E-encrypted OBP RPC frame
+    /// (`MAX_MESSAGE_BYTES = 32 MiB`). Capped at 20 MiB raw (~26.7 MiB base64)
+    /// so oversized attachments fail clearly instead of tearing down the OBP
+    /// connection.
     pub async fn store_attachment(
         &self,
         file: &super::inbound_files::InboundFile,
     ) -> Result<String, String> {
-        if file.bytes.len() > super::inbound_files::MAX_SESSION_ATTACHMENT_BYTES {
-            return Err("Session attachment exceeds the transfer limit".into());
+        let limit =
+            MAX_OBP_ATTACHMENT_BYTES.min(super::inbound_files::MAX_SESSION_ATTACHMENT_BYTES);
+        if file.bytes.len() > limit {
+            return Err(format!(
+                "Session attachment exceeds the {} MiB remote transfer limit",
+                limit / (1024 * 1024)
+            ));
         }
         let attachment_id = uuid::Uuid::new_v4().to_string();
         let reply = self.rpc(json!({"cmd":"store_session_attachment", "session_id": self.session_id,
@@ -46,17 +57,21 @@ impl RemoteBotTarget {
             .ok_or_else(|| "Execution host omitted the attachment path".into())
     }
 
+    /// One `RemoteCommand` on the execution host, over OBP on OpenBitFun
+    /// Link (`obp_remote_command`). A host that is not on Link gets an explicit
+    /// `device_not_on_link` refusal; 2.0 has no relay fallback.
     async fn rpc_response(&self, command: Value) -> Result<Value, String> {
-        let reply = AccountClient::new()
-            .device_rpc(
-                &self.relay_url,
-                &self.account,
-                &self.device_id,
-                &command.to_string(),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        serde_json::from_str(&reply).map_err(|e| e.to_string())
+        use crate::remote_connect::mesh_route::{
+            call_mesh, mesh_route, CAPABILITY_REMOTE_COMMAND_V1, OBP_REMOTE_COMMAND,
+        };
+        call_mesh(
+            mesh_route(),
+            &self.device_id,
+            CAPABILITY_REMOTE_COMMAND_V1,
+            OBP_REMOTE_COMMAND,
+            json!({ "command": command }),
+        )
+        .await
     }
 
     pub async fn start_question_interaction(&self, tool_id: &str) -> Result<(), String> {
@@ -184,6 +199,12 @@ impl FileTransfer {
 #[derive(Default, Debug)]
 pub struct ObservedTurn {
     pub text: String,
+    /// Ordered non-empty plain-text segments from the turn's direct assistant output.
+    pub text_segments: Vec<String>,
+    /// Number of leading entries in [`Self::text_segments`] guaranteed complete
+    /// (all of them once terminal, or every segment followed by a tool /
+    /// steering item while still running).
+    pub completed_segment_count: usize,
     pub status: String,
     pub error: Option<String>,
     pub tools: Vec<RemoteToolStatus>,
@@ -218,31 +239,62 @@ pub fn observe_turn(poll: &Value, turn_id: &str) -> Option<ObservedTurn> {
     } else {
         message?
     };
+    let status: String = source["status"].as_str().unwrap_or_default().into();
+    let is_terminal = matches!(
+        status.as_str(),
+        "done" | "completed" | "failed" | "cancelled" | "error"
+    );
+    let mut text_segments = Vec::new();
+    let mut completed_segment_count = 0usize;
+    let text = if let Some(items) = source["items"].as_array().filter(|items| !items.is_empty()) {
+        let mut raw_parts = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            if item["type"] != "text" || item["is_subagent"] == true {
+                continue;
+            }
+            let Some(content) = item["content"].as_str() else {
+                continue;
+            };
+            raw_parts.push(content);
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let followed_by_boundary = items[idx + 1..].iter().any(|next| {
+                matches!(next["type"].as_str(), Some("tool" | "user-steering"))
+                    && next["is_subagent"] != true
+            });
+            text_segments.push(trimmed.to_string());
+            if is_terminal || followed_by_boundary {
+                completed_segment_count = text_segments.len();
+            }
+        }
+        raw_parts.join("\n\n")
+    } else {
+        let fallback = source["text"]
+            .as_str()
+            .or(source["content"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        let trimmed = fallback.trim();
+        if !trimmed.is_empty() {
+            text_segments.push(trimmed.to_string());
+            if is_terminal {
+                completed_segment_count = 1;
+            }
+        }
+        fallback
+    };
     Some(ObservedTurn {
         background_delivery:
             openbitfun_core_types::background_delivery::BackgroundDelivery::from_metadata(
                 source.get("metadata"),
                 turn_id,
             ),
-        text: source["items"]
-            .as_array()
-            .filter(|items| !items.is_empty())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|item| item["type"] == "text" && item["is_subagent"] != true)
-                    .filter_map(|item| item["content"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
-            })
-            .unwrap_or_else(|| {
-                source["text"]
-                    .as_str()
-                    .or(source["content"].as_str())
-                    .unwrap_or_default()
-                    .into()
-            }),
-        status: source["status"].as_str().unwrap_or_default().into(),
+        text,
+        text_segments,
+        completed_segment_count,
+        status,
         error: source["error"].as_str().map(str::to_string),
         tools: serde_json::from_value(source["tools"].clone()).unwrap_or_default(),
     })
@@ -275,6 +327,31 @@ mod tests {
             observed.text,
             "![image](result.png)\n\n[report](report.pdf)"
         );
+        assert_eq!(
+            observed.text_segments,
+            vec!["![image](result.png)", "[report](report.pdf)"]
+        );
+        assert_eq!(observed.completed_segment_count, 2);
+    }
+
+    #[test]
+    fn running_turn_marks_only_segments_followed_by_tool_or_steering_complete() {
+        let poll = json!({"active_turn":{"turn_id":"ours","status":"active","text":"",
+        "items":[
+            {"type":"text","content":"Checking files"},
+            {"type":"tool","tool":{"id":"t1","name":"Read","status":"completed"}},
+            {"type":"text","content":"Subagent note","is_subagent":true},
+            {"type":"text","content":"Applying fix"},
+            {"type":"tool","tool":{"id":"t2","name":"Edit","status":"running"}},
+            {"type":"text","content":"Still streaming"}
+        ]}});
+        let observed = observe_turn(&poll, "ours").unwrap();
+        assert!(!observed.terminal());
+        assert_eq!(
+            observed.text_segments,
+            vec!["Checking files", "Applying fix", "Still streaming"]
+        );
+        assert_eq!(observed.completed_segment_count, 2);
     }
     #[test]
     fn chunks_preserve_binary_bytes_and_legacy_payloads() {
@@ -306,5 +383,33 @@ mod tests {
         first["chunk_size"] = json!(0);
         first["chunk_base64"] = json!("");
         assert!(transfer.append(first, 2).is_err());
+    }
+
+    #[tokio::test]
+    async fn obp_attachment_cap_fits_within_32_mib_frame_and_rejects_oversized() {
+        const OBP_MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+        let encoded_len = MAX_OBP_ATTACHMENT_BYTES.div_ceil(3) * 4;
+        assert!(
+            encoded_len + 64 * 1024 < OBP_MAX_MESSAGE_BYTES,
+            "base64-encoded attachment plus JSON/OBP envelope must fit within 32 MiB"
+        );
+        let target = RemoteBotTarget {
+            relay_url: "https://example.invalid".into(),
+            device_id: "dev-1".into(),
+            device_name: "Dev 1".into(),
+            session_id: "sess-1".into(),
+            account: crate::remote_connect::account::AccountSession::new(
+                "fixture".into(),
+                "user".into(),
+                [7; 32],
+            )
+            .into(),
+        };
+        let oversized = super::super::inbound_files::InboundFile {
+            name: "too-big.bin".into(),
+            bytes: vec![0u8; MAX_OBP_ATTACHMENT_BYTES + 1],
+        };
+        let err = target.store_attachment(&oversized).await.unwrap_err();
+        assert!(err.contains("20 MiB"), "unexpected error: {err}");
     }
 }

@@ -12,7 +12,7 @@ Use this 4-part structure:
 
 4. **Looking ahead** - As we move to much more capable models over the next 3-6 months, what should they prepare for? What workflows that seem impossible now will become possible?
 
-Keep each section to 2-3 not-too-long sentences. Don't overwhelm the user. Don't mention specific numerical stats or underlined_categories from the session data below. Use a coaching tone.
+Keep each section to 2-3 not-too-long sentences. Don't overwhelm the user. Don't mention specific numerical stats or underlying category names from the session data below. Use a coaching tone.
 
 RESPOND WITH ONLY A VALID JSON OBJECT. Every value MUST be a plain string (never a nested object or array):
 {

@@ -100,6 +100,7 @@ pub(crate) enum ActionHandler {
     Status,
     WorkspaceDiff,
     CompactSession,
+    PruneSession,
     GoalPrompt,
     Usage,
     Editor,
@@ -169,6 +170,7 @@ impl ActionHandler {
                 | Self::Init
                 | Self::Status
                 | Self::WorkspaceDiff
+                | Self::PruneSession
                 | Self::CompactSession
                 | Self::GoalPrompt
                 | Self::Editor
@@ -716,6 +718,22 @@ static ACTION_SPECS: &[ActionSpec] = &[
         contexts: CHAT,
         availability: ActionAvailability::Idle,
         handler: ActionHandler::CompactSession,
+        default_bindings: &[],
+        fallback_bindings: &[],
+        shortcut_field: None,
+        palette: palette("Session", false),
+        shortcut_label: None,
+        slash_on_startup: false,
+    },
+    ActionSpec {
+        id: "prune_session",
+        name: "Prune context",
+        aliases: &["/prune"],
+        description:
+            "Prune context without a model call. /prune [N] keeps the latest N turns (default 3).",
+        contexts: CHAT,
+        availability: ActionAvailability::Idle,
+        handler: ActionHandler::PruneSession,
         default_bindings: &[],
         fallback_bindings: &[],
         shortcut_field: None,

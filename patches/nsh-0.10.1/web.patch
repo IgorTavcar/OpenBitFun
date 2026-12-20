@@ -1,0 +1,28 @@
+diff --git a/nsh.js b/nsh.js
+index f6ce5aa..44a174e 100644
+--- a/nsh.js
++++ b/nsh.js
+@@ -4384,7 +4384,9 @@ class Player {
+ 
+   op_t([, id, cx, cy, , , runs, styles, selectable, selection, color, backgrounds, links, copies, label]) {
+     const el = this.view(id);
+-    if (!el) return;
++    // A native field already draws its placeholder, text and selection.
++    // A second layer of text runs can escape the field's bounds.
++    if (!el || el._field) return;
+     // What its attachments copy as (`copyText`): `[offset, text, run,
+     // before]`, by where the copy puts them among the runs.
+     el._copyTexts = copies?.length ? copies : null;
+@@ -8113,6 +8115,12 @@ class Player {
+     let restoreSelection = null;
+     if (!field || field.tagName !== tag) {
+       const old = field;
++      // The initial text mount can precede the field in the same batch.
++      if (!old && el._textLabel != null) {
++        this.replaceRuns(el, 0, 0, [], []);
++        el._copyTexts = null;
++        el._textLabel = null;
++      }
+       const value = old ? old.value : "";
+       const known = old ? old._known : "";
+       const count = old ? old._count : 0;

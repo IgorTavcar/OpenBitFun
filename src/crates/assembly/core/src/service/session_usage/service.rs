@@ -1610,7 +1610,7 @@ mod tests {
                 SystemPromptCacheIdentity::new("test"),
                 text,
             )),
-            user_context: None,
+            ..Default::default()
         };
         persistence
             .save_prompt_cache(&storage, "session-1", &cache)
@@ -3050,6 +3050,7 @@ mod tests {
         tool_items: Vec<ToolItemData>,
     ) -> DialogTurnData {
         DialogTurnData {
+            published_figures: Default::default(),
             turn_id: turn_id.to_string(),
             turn_index,
             session_id: "session-1".to_string(),

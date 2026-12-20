@@ -2,7 +2,7 @@ import type { ComponentMeta } from "../../registry.types";
 
 export const shimmerTextMeta = {
   category: "primitive",
-  description: "A slow, softly feathered fade across activity text that keeps every glyph visible, with static fallbacks for reduced motion, high contrast and print.",
+  description: "A slow, softly feathered fade across activity text that keeps every glyph visible, with a static fallback for print.",
   maturity: "stable",
   name: "ShimmerText",
   props: [

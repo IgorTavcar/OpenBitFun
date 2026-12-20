@@ -598,19 +598,6 @@
     }
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .details,
-    .root[data-openbitfun-has-summary="true"][data-openbitfun-expanded="false"] .details,
-    .option {
-      transition: none;
-    }
-
-    .root[data-openbitfun-state="loading"] .statusIcon > :is(svg, [data-openbitfun-component="icon"]),
-    .root[data-openbitfun-state="submitting"] .statusIcon > :is(svg, [data-openbitfun-component="icon"]) {
-      animation: none;
-    }
-  }
-
   @media (forced-colors: active) {
     .root,
     .option,

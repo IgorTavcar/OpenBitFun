@@ -1,4 +1,4 @@
-use crate::agentic::core::{Message, MessageRole, MessageSemanticKind};
+use crate::agentic::core::{Message, MessageContent, MessageRole, MessageSemanticKind};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,7 +17,11 @@ pub struct TokenAnchor {
     pub prefix_message_count: usize,
     pub prefix_last_message_id: Option<String>,
     pub prefix_digest: String,
+    /// Model configuration ID. Legacy provider-model-name values remain readable
+    /// but do not match a configuration ID.
     pub model_id: String,
+    /// Provider input tokens for this exact prefix, including the reasoning text
+    /// the next request replays for it.
     pub input_tokens: usize,
     pub system_tokens_at_anchor: usize,
     pub tool_tokens_at_anchor: usize,
@@ -53,6 +57,7 @@ pub struct TokenAnchorInput {
     pub session_id: String,
     pub turn_id: String,
     pub round_id: String,
+    /// Model configuration ID, not the provider model name.
     pub model_id: String,
     pub input_tokens: usize,
     pub system_tokens_at_anchor: usize,
@@ -77,6 +82,30 @@ impl TokenAnchor {
             prepended_reminder_tokens_at_anchor: input.prepended_reminder_tokens_at_anchor,
             created_at_unix_ms: current_unix_ms(),
         }
+    }
+
+    /// Whether this anchor's prefix can be reused as a text-only baseline.
+    ///
+    /// A provider count over a prefix that carries pixels mixes text and pixels
+    /// that cannot be separated after the fact. History trimming, model-specific
+    /// image limits and text-only routes can change which pixels reach the next
+    /// request. An earlier image-free prefix is still usable for calibration.
+    pub fn prefix_is_text_only(&self, messages: &[Message]) -> bool {
+        let Some(prefix) = messages.get(..self.prefix_message_count) else {
+            return false;
+        };
+        !prefix.iter().any(|message| match &message.content {
+            MessageContent::Multimodal { images, .. } => !images.is_empty(),
+            MessageContent::ToolResult {
+                image_attachments, ..
+            } => {
+                image_attachments
+                    .as_ref()
+                    .is_some_and(|images| !images.is_empty())
+                    || !message.metadata.tool_image_references.is_empty()
+            }
+            _ => false,
+        })
     }
 
     pub fn matches_prefix(&self, messages: &[Message]) -> bool {
@@ -189,7 +218,9 @@ impl TokenAnchorStore {
     /// Select the newest matching prefix produced by the requested model.
     ///
     /// Provider token counts are model-specific, so a mixed-model conversation
-    /// must not reuse an anchor emitted by a different model.
+    /// must not reuse an anchor emitted by a different model. Anchors whose
+    /// prefix carries pixels are skipped as well, because their provider count
+    /// cannot be split into a reusable text baseline.
     pub fn select_latest_matching_for_model(
         &self,
         session_id: &str,
@@ -211,8 +242,12 @@ impl TokenAnchorStore {
         for anchor in anchors.iter().rev() {
             let mismatch = if model_id.is_some_and(|id| id != anchor.model_id) {
                 Some("model_id_mismatch".to_string())
+            } else if let Some(reason) = anchor.prefix_mismatch_reason(messages) {
+                Some(reason)
+            } else if !anchor.prefix_is_text_only(messages) {
+                Some("prefix_carries_pixels".to_string())
             } else {
-                anchor.prefix_mismatch_reason(messages)
+                None
             };
             if let Some(reason) = mismatch {
                 skipped.push(TokenAnchorSkip {
@@ -408,6 +443,186 @@ mod tests {
             .skipped
             .iter()
             .all(|skip| skip.reason == "model_id_mismatch"));
+    }
+
+    #[test]
+    fn legacy_model_name_anchor_survives_upgrade_and_config_id_anchor_restores_matching() {
+        let messages = vec![Message::user("hello".into())];
+        let legacy_payload = serde_json::json!({
+            "anchor_id": "token_anchor_legacy",
+            "session_id": "session",
+            "turn_id": "turn",
+            "round_id": "round-legacy",
+            "prefix_message_count": messages.len(),
+            "prefix_last_message_id": messages.last().unwrap().id,
+            "prefix_digest": digest_message_prefix(&messages),
+            "model_id": "shared-provider-model-name",
+            "input_tokens": 123,
+            "system_tokens_at_anchor": 0,
+            "tool_tokens_at_anchor": 0,
+            "prepended_reminder_tokens_at_anchor": 0,
+            "created_at_unix_ms": 1
+        });
+        let legacy: TokenAnchor = serde_json::from_value(legacy_payload.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), legacy_payload);
+
+        let store = TokenAnchorStore::new();
+        store.replace_session("session", vec![legacy.clone()]);
+        let selection =
+            store.select_latest_matching_for_model("session", &messages, Some("model-config-id"));
+        assert!(selection.selected.is_none());
+        assert_eq!(selection.skipped.len(), 1);
+        assert_eq!(selection.skipped[0].reason, "model_id_mismatch");
+
+        let current = TokenAnchor::from_request_prefix(
+            TokenAnchorInput {
+                session_id: "session".into(),
+                turn_id: "turn".into(),
+                round_id: "round-current".into(),
+                model_id: "model-config-id".into(),
+                input_tokens: 456,
+                system_tokens_at_anchor: 0,
+                tool_tokens_at_anchor: 0,
+                prepended_reminder_tokens_at_anchor: 0,
+            },
+            &messages,
+        );
+        store.append(current.clone());
+        let selection =
+            store.select_latest_matching_for_model("session", &messages, Some("model-config-id"));
+        assert_eq!(selection.selected, Some(current));
+        assert!(selection.skipped.is_empty());
+        assert!(store.anchors("session").contains(&legacy));
+        assert!(store
+            .select_latest_matching_for_model("session", &messages, Some("other-config-id"))
+            .selected
+            .is_none());
+    }
+
+    #[test]
+    fn anchors_over_image_prefixes_are_skipped_for_text_calibration() {
+        let image = crate::agentic::image_analysis::attachments::test_image();
+        let prefix = vec![
+            Message::system("sys".to_string()),
+            Message::user_multimodal("look".to_string(), vec![image.clone()]),
+            Message::user("history".to_string()),
+        ];
+        let anchor = TokenAnchor::from_request_prefix(
+            TokenAnchorInput {
+                session_id: "session".to_string(),
+                turn_id: "turn".to_string(),
+                round_id: "round".to_string(),
+                model_id: "model".to_string(),
+                input_tokens: 1_000,
+                system_tokens_at_anchor: 10,
+                tool_tokens_at_anchor: 0,
+                prepended_reminder_tokens_at_anchor: 0,
+            },
+            &prefix,
+        );
+        assert!(!anchor.prefix_is_text_only(&prefix));
+
+        // The provider count mixes pixels that the next request does not resend,
+        // so this anchor must not calibrate the durable text baseline.
+        let store = TokenAnchorStore::new();
+        store.append(anchor.clone());
+        let selection = store.select_latest_matching_for_model("session", &prefix, Some("model"));
+        assert!(selection.selected.is_none());
+        assert_eq!(selection.skipped.len(), 1);
+        assert_eq!(selection.skipped[0].reason, "prefix_carries_pixels");
+
+        // Tool-result pixels make a prefix unusable in the same way.
+        let tool_prefix = vec![Message::tool_result(crate::agentic::core::ToolResult {
+            tool_id: "call".to_string(),
+            tool_name: "view_image".to_string(),
+            effective_tool_name: None,
+            result: serde_json::json!({"path": "/tmp/fixture.png"}),
+            result_for_assistant: Some("Image attached for model vision".to_string()),
+            is_error: false,
+            duration_ms: None,
+            image_attachments: Some(vec![crate::util::types::ToolImageAttachment {
+                mime_type: "image/png".to_string(),
+                data_base64: "fixture-pixels".to_string(),
+            }]),
+        })];
+        let tool_anchor = TokenAnchor::from_request_prefix(
+            TokenAnchorInput {
+                session_id: "session".to_string(),
+                turn_id: "turn".to_string(),
+                round_id: "round".to_string(),
+                model_id: "model".to_string(),
+                input_tokens: 900,
+                system_tokens_at_anchor: 0,
+                tool_tokens_at_anchor: 0,
+                prepended_reminder_tokens_at_anchor: 0,
+            },
+            &tool_prefix,
+        );
+        assert!(!tool_anchor.prefix_is_text_only(&tool_prefix));
+
+        // Restored references count as pixels even without inline attachments,
+        // and a prefix longer than the message list is never reusable.
+        let mut referenced_prefix = tool_prefix;
+        if let MessageContent::ToolResult {
+            image_attachments, ..
+        } = &mut referenced_prefix[0].content
+        {
+            *image_attachments = None;
+        }
+        referenced_prefix[0].metadata.tool_image_references =
+            vec!["fixtures/frame.png".to_string()];
+        assert!(!tool_anchor.prefix_is_text_only(&referenced_prefix));
+        assert!(!tool_anchor.prefix_is_text_only(&[]));
+    }
+
+    #[test]
+    fn older_text_only_anchor_still_calibrates_past_a_newer_image_prefix() {
+        let image = crate::agentic::image_analysis::attachments::test_image();
+        let text_prefix = vec![
+            Message::system("sys".to_string()),
+            Message::user("hello".to_string()),
+        ];
+        let text_only = TokenAnchor::from_request_prefix(
+            TokenAnchorInput {
+                session_id: "session".to_string(),
+                turn_id: "turn-1".to_string(),
+                round_id: "round-1".to_string(),
+                model_id: "model".to_string(),
+                input_tokens: 100,
+                system_tokens_at_anchor: 10,
+                tool_tokens_at_anchor: 0,
+                prepended_reminder_tokens_at_anchor: 0,
+            },
+            &text_prefix,
+        );
+
+        let mut image_prefix = text_prefix.clone();
+        image_prefix.push(Message::user_multimodal("look".to_string(), vec![image]));
+        let with_image = TokenAnchor::from_request_prefix(
+            TokenAnchorInput {
+                session_id: "session".to_string(),
+                turn_id: "turn-2".to_string(),
+                round_id: "round-2".to_string(),
+                model_id: "model".to_string(),
+                input_tokens: 1_400,
+                system_tokens_at_anchor: 10,
+                tool_tokens_at_anchor: 0,
+                prepended_reminder_tokens_at_anchor: 0,
+            },
+            &image_prefix,
+        );
+
+        let store = TokenAnchorStore::new();
+        store.append(text_only.clone());
+        store.append(with_image.clone());
+        let mut current = image_prefix;
+        current.push(Message::assistant("answer".to_string()));
+
+        let selection = store.select_latest_matching_for_model("session", &current, Some("model"));
+        assert_eq!(selection.selected, Some(text_only));
+        assert_eq!(selection.skipped.len(), 1);
+        assert_eq!(selection.skipped[0].anchor_id, with_image.anchor_id);
+        assert_eq!(selection.skipped[0].reason, "prefix_carries_pixels");
     }
 
     #[test]

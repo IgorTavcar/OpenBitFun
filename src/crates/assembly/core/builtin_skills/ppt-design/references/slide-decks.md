@@ -30,36 +30,34 @@
                                               只使用可映射的 text / shape / line / table / intentional image
 ```
 
-### 需求确认（动手前一句）
+> **优先级声明**：本文档只作结构与多页组织参考。在 **PPT Live / 默认可编辑 PPTX** 流程下，严格服从 `SKILL.md` 的「One-Shot First（首轮不反问、直接按 1280px × 720px editable-only 契约推进，不做额外的 2 页打样停顿）」。`assets/` 下仅提供多文件拼接器 `deck_index.html`（无单文件 `deck_stage.js`）。
 
-> 我会先做可在浏览器里翻页的 HTML 幻灯片。请确认：**同事是否要在 PowerPoint 里改文字？**
-> - **否**（演讲/存档为主）→ 可用 1920 版，视觉自由
-> - **是** → 全程 1280px × 720px + editable-only authoring contract
+### 默认交付策略（服从 `SKILL.md` One-Shot First）
 
-### 为什么「要 PPTX 就得从头走 4 条硬约束」
+默认直接按 **1280px × 720px + editable-only authoring contract** 制作每页独立 HTML（`slides/slide-XX.html`），无需首轮反问；这样产出的页面同时支持浏览器全屏演讲（配合 `deck_index.html`）与 PPT Live 可编辑 PPTX 导出。只有在用户明确声明「只需浏览器演讲、无需可编辑 PPTX」时，才放宽视觉约束。
+
+### 为什么「要 PPTX 就得从头遵守硬约束」
 
 PPTX 可编辑的前提是 PPT Live 把 DOM 规范化为 `EditableSlideScene`，再序列化为 OOXML。唯一链路是 **editable HTML → EditableSlideScene → OOXML**，没有视觉保底或降级成功路径：
 
 1. body 固定 1280px × 720px（匹配 `LAYOUT_WIDE`，13.333″ × 7.5″）
-2. 所有文字包在 `<p>`/`<h1>`-`<h6>` 里（禁止 div 直接放文字，禁止用 `<span>` 承载主文字）
+2. 所有文字包在 `<p>`/`<h1>`-`<h6>`/`<li>` 里（禁止 div 直接放文字）
 3. `<p>`/`<h*>` 自身不能有 background/border/shadow（放外层 div）
-4. `<div>` 不能用 `background-image`（用 `<img>` 标签）
+4. `<div>` 不能用 `background-image`（intentional 图片用内联 base64 `<img>` 标签）
 5. authoring 只使用 solid color 与受支持的 SVG/CSS 原语；无法表示时停止生成并报告具体元素
 
-**本 skill 默认的 HTML 视觉自由度高**——大量 span、嵌套 flex、复杂 SVG、web component（如 `<deck-stage>`）、CSS 渐变——**几乎没有一条能天然过 html2pptx 的约束**（实测视觉驱动的 HTML 直接上 html2pptx，pass 率 < 30%）。
-
-### 两条真实路径的代价对比（2026-04-20 真实踩坑）
+### 两条路径对比
 
 | 路径 | 做法 | 结果 | 代价 |
 |------|------|------|------|
-| ❌ **先自由写 HTML，事后补救 PPTX** | 单文件 deck-stage + 大量 SVG/span 装饰 | 要可编辑 PPTX 只剩两条路：<br>A. 手写 pptxgenjs 几百行 hardcode 坐标<br>B. 重写 17 页 HTML 成 Path A 格式 | 2-3 小时返工，且手写版**维护成本永续**（HTML 改一个字，PPTX 要再人肉同步） |
-| ✅ **从第一步按 editable-only 约束写** | 每页独立 1280×720 HTML + 完整 authoring contract | 可转可编辑 PPTX，也能浏览器演讲 | 多花几分钟使用可映射原语，零返工 |
+| ❌ **先自由写 HTML，事后补救 PPTX** | 大量渐变、复杂 SVG 与非受支持布局 | 无法通过 `EditableSlideScene` 导出，只能整套重写为 1280×720 受支持原语 | 高额返工 |
+| ✅ **从第一步按 editable-only 约束写** | 每页独立 1280×720 HTML + 完整 authoring contract | 可转可编辑 PPTX，也能浏览器演讲 | 零返工 |
 
 ### 混合交付怎么办
 
-用户说「我要 HTML 演讲 **和** 可编辑 PPTX」——**这不是混合**，是 PPTX 需求覆盖 HTML 需求。按 Path A 写出来的 HTML 本身就能浏览器全屏演讲（加个 `deck_index.html` 拼接器就行）。**没有额外代价。**
+用户说「我要 HTML 演讲 **和** 可编辑 PPTX」——**这不是混合**，是 PPTX 需求覆盖 HTML 需求。按 editable-only 写出来的 1280×720 HTML 本身就能浏览器全屏演讲（配合 `deck_index.html` 拼接器即可）。
 
-用户说「我要 PPTX **和** 动画 / web component」——**这是真矛盾**。告诉用户：要可编辑 PPTX 就得牺牲这些视觉能力。让他做取舍，不要偷偷做手写 pptxgenjs 方案（会变成永续维护债）。
+用户说「我要 PPTX **和** 动画 / 复杂滤镜」——**这是真矛盾**。明确告知取舍，不要设计第二条导出链路。
 
 ### 事后才知道要 PPTX 怎么办
 
@@ -67,9 +65,9 @@ PPTX 可编辑的前提是 PPT Live 把 DOM 规范化为 `EditableSlideScene`，
 
 ---
 
-## 🛑 批量制作前：先做 2 页 showcase 定 grammar
+## （可选）长 deck 视觉 grammar 统一建议
 
-**只要 deck ≥ 5 页，绝对不能从第 1 页直接写到最后一页。** 2026-04-22 moxt brochure 实战验证的正确顺序：
+> **注意**：在 PPT Live 默认流程下遵循 `SKILL.md` 的「One-Shot First」与「不要先做 2 页打样再停顿等待」，直接先定好统一视觉 grammar 后按节奏批量产出。仅当用户明确要求「先看 2 页风格样稿再继续」时，才按以下顺序分阶段确认：
 
 1. 选 **2 个视觉差异最大的页面类型**先做 showcase（如「封面」+「情绪/引用页」，或「封面」+「产品展示页」）
 2. 截图让用户确认 grammar（masthead / 字体 / 色 / 间距 / 结构 / 中英双语比例）

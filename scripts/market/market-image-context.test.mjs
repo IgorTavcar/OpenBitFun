@@ -75,6 +75,24 @@ test('vendored crate patches ship with the market build contexts', () => {
   }
 });
 
+test('market builds can resolve vendored workspace dependencies even for a single package', () => {
+  const manifest = read('Cargo.toml');
+  const roots = new Set();
+  let dependencies = false;
+  for (const line of manifest.split('\n')) {
+    if (line.startsWith('[')) dependencies = line.trim() === '[workspace.dependencies]';
+    if (!dependencies || line.trimStart().startsWith('#')) continue;
+    const match = /\bpath\s*=\s*"(third_party\/[^/"]+)/.exec(line);
+    if (match) roots.add(match[1]);
+  }
+  assert.ok(roots.size > 0, 'expected vendored workspace dependencies');
+  for (const image of marketImages) {
+    const sources = copiedPaths(read(image.dockerfile));
+    const missing = [...roots].filter((root) => !sources.includes(root + '/'));
+    assert.deepEqual(missing, [], `${image.name} Dockerfile is missing workspace path dependencies`);
+  }
+});
+
 test('every third_party COPY source is allowlisted in its build context', () => {
   for (const image of marketImages) {
     const ignore = read(image.ignoreFile);
@@ -94,11 +112,18 @@ test('every third_party COPY source is allowlisted in its build context', () => 
 });
 
 test('committed builtin assets survive the dist pruning rules', () => {
-  // `product-domains` include_str!s this bundle, and it lives under a `dist`
-  // directory, which the market context otherwise prunes wholesale.
-  const bundle =
-    'src/crates/contracts/product-domains/src/miniapp/builtin/assets/ppt-live/dist/ui.bundle.js';
-  assert.ok(exists(bundle), `${bundle} is committed and must stay in the tree`);
+  // `product-domains` include_str!s these bundles, and they live under `dist`
+  // directories, which the market context otherwise prunes wholesale. Read
+  // the list from the source so a new built-in app cannot be missed.
+  const builtin = 'src/crates/contracts/product-domains/src/miniapp/builtin.rs';
+  const bundles = [...read(builtin).matchAll(/include_str!\("(builtin\/assets\/[^"]+\/dist\/[^"]+)"\)/g)].map(
+    ([, asset]) => `src/crates/contracts/product-domains/src/miniapp/${asset}`,
+  );
+  assert.ok(bundles.length > 0, `${builtin} is expected to embed dist bundles`);
+
+  for (const bundle of bundles) {
+    assert.ok(exists(bundle), `${bundle} is committed and must stay in the tree`);
+  }
 
   for (const image of marketImages) {
     const ignore = read(image.ignoreFile);
@@ -107,10 +132,12 @@ test('committed builtin assets survive the dist pruning rules', () => {
       /^\*\*\/dist$/m,
       `${image.name} build context is expected to prune dist directories`,
     );
-    assert.match(
-      ignore,
-      new RegExp(`^!${bundle}$`, 'm'),
-      `${image.name} build context must re-allowlist ${bundle}`,
-    );
+    for (const bundle of bundles) {
+      assert.match(
+        ignore,
+        new RegExp(`^!${bundle}$`, 'm'),
+        `${image.name} build context must re-allowlist ${bundle}`,
+      );
+    }
   }
 });

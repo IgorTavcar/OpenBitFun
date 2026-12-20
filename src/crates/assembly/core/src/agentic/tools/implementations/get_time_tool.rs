@@ -28,12 +28,7 @@ impl Tool for GetTimeTool {
     }
 
     async fn description(&self) -> OpenBitFunResult<String> {
-        Ok(r#"Return the current time, weekday, and Unix timestamp.
-
-Use this tool when you need reliable current date/time facts for planning, timestamping, report names, or date-sensitive reasoning. It returns local time, UTC time, weekday, and Unix timestamps in seconds and milliseconds.
-
-This tool takes no parameters."#
-            .to_string())
+        Ok("Return current local time, UTC time, weekday, and Unix timestamps (seconds and milliseconds). Takes no parameters.".to_string())
     }
 
     fn short_description(&self) -> String {
@@ -107,10 +102,12 @@ This tool takes no parameters."#
             "timezone_offset": timezone_offset,
         });
         let result_for_assistant = format!(
-            "Current local time: {} ({}); Unix timestamp: {}.",
+            "Current local time: {} ({}); UTC: {}; Unix: {}s ({}ms).",
             data["local_time"].as_str().unwrap_or_default(),
             data["weekday"].as_str().unwrap_or_default(),
-            unix_timestamp_seconds
+            data["utc_time"].as_str().unwrap_or_default(),
+            unix_timestamp_seconds,
+            unix_timestamp_millis
         );
 
         Ok(vec![ToolResult::Result {

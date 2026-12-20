@@ -36,7 +36,7 @@ test("Disclosure removes collapsed content from sequential focus navigation", ()
   assert.match(markup, /inert=""/);
 });
 
-test("Disclosure uses public geometry tokens and honors reduced motion", async () => {
+test("Disclosure uses public geometry tokens across system motion preferences", async () => {
   const styles = await readFile(
     new URL("../src/components/Disclosure/Disclosure.module.css", import.meta.url),
     "utf8",
@@ -44,7 +44,7 @@ test("Disclosure uses public geometry tokens and honors reduced motion", async (
 
   assert.match(styles, /--openbitfun-layout-disclosure-trigger-min-block-size/);
   assert.match(styles, /--openbitfun-layout-disclosure-content-padding-inline/);
-  assert.match(styles, /prefers-reduced-motion: reduce/);
+  assert.doesNotMatch(styles, /prefers-reduced-motion: reduce/);
   assert.doesNotMatch(styles, /#[0-9a-f]{3,8}/i);
 });
 

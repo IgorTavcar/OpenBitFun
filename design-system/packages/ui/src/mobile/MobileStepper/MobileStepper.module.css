@@ -29,7 +29,5 @@
   .input:disabled { color: var(--openbitfun-color-content-disabled); }
   .unit { color: var(--openbitfun-color-content-secondary); font-size: var(--openbitfun-type-body-sm-font-size); }
   .root[data-invalid="true"] .input { color: var(--openbitfun-color-status-danger-content); }
-
-  @media (prefers-reduced-motion: reduce) { .button { transition: none; } }
   @media (forced-colors: active) { .control { border-color: ButtonText; } .button:focus-visible { outline-color: Highlight; } }
 }

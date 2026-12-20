@@ -39,38 +39,91 @@ pub fn model_summary(model: &AIModelConfig) -> ModelSummary {
         provider: model.provider.clone(),
         model_name: model.model_name.clone(),
         base_url: model.base_url.clone(),
-        enabled: model.enabled,
+        enabled: model.enabled && model.validate_api_auth().is_ok(),
         context_window: model.context_window,
         max_tokens: model.max_tokens,
         max_images_per_request: model.max_images_per_request,
         api_key_configured: !model.api_key.is_empty(),
         custom_header_names,
         custom_request_body_configured: model.custom_request_body.is_some(),
-        auth_source: Some(match model.auth {
-            AuthConfig::ApiKey => "api_key".to_string(),
-            AuthConfig::Subscription { provider, .. } => {
-                format!("subscription:{provider:?}").to_ascii_lowercase()
-            }
-            AuthConfig::SubscriptionPool { provider, .. } => {
-                format!("subscription_pool:{provider:?}").to_ascii_lowercase()
-            }
-        }),
+        auth_source: matches!(model.auth, AuthConfig::ApiKey).then(|| "api_key".to_string()),
     }
+}
+
+/// Resolves the concrete text-chat model ID that a new normal session on this
+/// device will default to: the user's last explicitly used model when still
+/// enabled/online in `effective_ai`, otherwise this device's primary model.
+pub fn effective_new_session_model_id(
+    config: &GlobalConfig,
+    effective_ai: &AIConfig,
+) -> Option<String> {
+    if let Some(last) = config.app.flow_chat.last_model_selection.as_ref() {
+        if last
+            .model_pool_id
+            .as_deref()
+            .is_some_and(|pool_id| !pool_id.trim().is_empty())
+        {
+            return None;
+        }
+        if let Some(model_ref) = last
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if let Some(resolved) = resolve_model_selector(effective_ai, model_ref).filter(|id| {
+                effective_ai.models.iter().any(|model| {
+                    model.enabled
+                        && model.id == *id
+                        && model.supports_capability(
+                            crate::service::config::types::ModelCapability::TextChat,
+                        )
+                })
+            }) {
+                return Some(resolved);
+            }
+        }
+    }
+    if matches!(
+        effective_ai
+            .effective_model_selections()
+            .ok()
+            .map(|s| s.mode),
+        Some(openbitfun_core_types::model_pool::ModelSelection::Pool { .. })
+    ) {
+        return None;
+    }
+    resolve_selector(effective_ai, &effective_ai.default_models.primary).or_else(|| {
+        effective_ai
+            .mode_model_reference()
+            .ok()
+            .and_then(|reference| resolve_model_selector(effective_ai, &reference))
+    })
 }
 
 pub fn model_list_projection(
     models: &[AIModelConfig],
     config: &GlobalConfig,
 ) -> ModelListProjection {
+    let visible = |id: Option<String>| {
+        id.filter(|id| {
+            models
+                .iter()
+                .any(|model| model.id == *id && !model.uses_retired_subscription())
+        })
+    };
     ModelListProjection {
-        models: models.iter().map(model_summary).collect(),
-        primary_model_id: resolve_selector(&config.ai, &config.ai.default_models.primary),
-        fast_model_id: resolve_selector(&config.ai, &config.ai.default_models.fast),
-        mode_default_model_id: config
-            .ai
-            .mode_model_reference()
-            .ok()
-            .and_then(|reference| resolve_model_selector(&config.ai, &reference)),
+        models: models
+            .iter()
+            .filter(|model| !model.uses_retired_subscription())
+            .map(model_summary)
+            .collect(),
+        primary_model_id: visible(resolve_selector(
+            &config.ai,
+            &config.ai.default_models.primary,
+        )),
+        fast_model_id: visible(resolve_selector(&config.ai, &config.ai.default_models.fast)),
+        mode_default_model_id: visible(effective_new_session_model_id(config, &config.ai)),
     }
 }
 

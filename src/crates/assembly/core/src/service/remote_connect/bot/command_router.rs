@@ -19,7 +19,7 @@ use crate::service_agent_runtime::{
 };
 use log::{error, info, warn};
 use serde_json::Value;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 pub use super::locale::{current_bot_language, BotLanguage};
 use super::locale::{fmt_count, strings_for, BotStrings};
@@ -27,7 +27,8 @@ use super::menu::{MenuItem, MenuView};
 pub use openbitfun_services_integrations::remote_connect::bot::{
     parse_command, BotAction, BotActionStyle, BotChatState, BotCommand, BotDisplayMode,
     BotInteractionHandler, BotInteractiveRequest, BotMessageSender, BotQuestion, BotQuestionOption,
-    BotWorkspaceChoice, BotWorkspaceRef, PendingAction, RemoteBotTarget, RemoteDeviceTarget,
+    BotTurnMessage, BotTurnMessageSender, BotWorkspaceChoice, BotWorkspaceRef, PendingAction,
+    RemoteBotTarget, RemoteDeviceTarget,
 };
 
 // ── Constants ──────────────────────────────────────────────────────
@@ -60,35 +61,8 @@ const REMOTE_POLL_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_s
 
 // ── Global delegated identity provider (set by desktop layer) ─────
 
-/// Returns `(relay_url, token, master_key)` if the desktop is logged into an
-/// account. Set by the desktop layer via `set_delegated_identity_provider` so
-/// the bot can inherit the account identity when pairing succeeds, enabling
-/// multi-device control without going through the room channel.
-type DelegateFn = Arc<
-    dyn Fn() -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Option<(String, String, Vec<u8>)>> + Send>,
-        > + Send
-        + Sync,
->;
-
-static DELEGATE_PROVIDER: OnceLock<DelegateFn> = OnceLock::new();
-
-/// Called by the desktop layer after account login. Installs a closure that
-/// returns `(relay_url, delegated_token, master_key_bytes)` on demand.
-pub fn set_delegated_identity_provider<F, Fut>(f: F)
-where
-    F: Fn() -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Option<(String, String, Vec<u8>)>> + Send + 'static,
-{
-    let _ = DELEGATE_PROVIDER.set(Arc::new(move || Box::pin(f())));
-}
-
-/// Try to obtain the delegated identity from the global provider. Returns
-/// `None` if the desktop is not logged in or the provider is not set.
-async fn try_get_delegated_identity() -> Option<(String, String, Vec<u8>)> {
-    let provider = DELEGATE_PROVIDER.get()?;
-    provider().await
-}
+use openbitfun_services_integrations::remote_connect::bot::delegation;
+pub use openbitfun_services_integrations::remote_connect::bot::delegation::set_delegated_identity_provider;
 
 // ── Per-chat state ─────────────────────────────────────────────────
 
@@ -155,25 +129,20 @@ fn welcome_view(s: &'static BotStrings) -> MenuView {
 }
 
 fn ready_to_chat_body(state: &BotChatState, s: &'static BotStrings) -> Option<String> {
-    // When switched to a remote device, show the device name instead of
-    // workspace/assistant — the remote device has its own workspace context.
-    if let Some(ref dev) = state.active_remote_device {
-        return Some(format!("{}: {}", s.devices_remote_prefix, dev.device_name));
-    }
     // Always show the workspace / assistant name (a human-meaningful
     // identifier) regardless of whether a session is active. We deliberately
     // do NOT surface `current_session_id` — the random UUID tail (e.g.
     // "5cff6a1") is opaque to the user and adds nothing useful. If the
     // user wants to manage sessions they can use /resume which renders
     // proper session names.
-    if state.display_mode == BotDisplayMode::Pro {
+    let context_line = if state.display_mode == BotDisplayMode::Pro {
         match state.current_workspace_path() {
             Some(p) => Some(format!(
                 "{}: {}",
                 s.current_workspace_label,
                 short_path_name(p)
             )),
-            None => Some(s.no_workspace.to_string()),
+            None => (state.active_remote_device.is_none()).then(|| s.no_workspace.to_string()),
         }
     } else {
         // Assistant mode: prefer the cached assistant display name (set by
@@ -191,9 +160,18 @@ fn ready_to_chat_body(state: &BotChatState, s: &'static BotStrings) -> Option<St
                     .unwrap_or_else(|| short_path_name(p));
                 Some(format!("{}: {}", s.current_assistant_label, label))
             }
-            None => Some(s.no_assistant.to_string()),
+            None => (state.active_remote_device.is_none()).then(|| s.no_assistant.to_string()),
         }
+    };
+
+    if let Some(ref dev) = state.active_remote_device {
+        let device_line = format!("{}: {}", s.devices_remote_prefix, dev.device_name);
+        return Some(match context_line {
+            Some(ctx) => format!("{device_line} · {ctx}"),
+            None => device_line,
+        });
     }
+    context_line
 }
 
 /// Refresh the selected assistant label from current identity facts, including
@@ -244,71 +222,45 @@ fn short_path_name(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
+/// Keep reply numbers stable between the main menu and help.
+fn navigation_items(mode: BotDisplayMode, s: &BotStrings, last_item: MenuItem) -> Vec<MenuItem> {
+    let (new_session, switch_context, switch_mode) = match mode {
+        BotDisplayMode::Pro => (
+            MenuItem::primary(s.item_new_code_session, "/new_code_session"),
+            s.item_switch_workspace,
+            MenuItem::default(s.item_switch_to_assistant, "/assistant"),
+        ),
+        BotDisplayMode::Assistant => (
+            MenuItem::primary(s.item_new_session, "/new"),
+            s.item_switch_assistant,
+            MenuItem::default(s.item_switch_to_expert, "/expert"),
+        ),
+    };
+    vec![
+        new_session,
+        MenuItem::default(s.item_resume_session, "/resume"),
+        MenuItem::default(switch_context, "/switch"),
+        MenuItem::default(s.item_switch_model, "/model"),
+        MenuItem::default(s.item_devices, "/devices"),
+        switch_mode,
+        last_item,
+    ]
+}
+
 fn main_menu_view(state: &BotChatState, s: &'static BotStrings) -> MenuView {
     let title = if state.display_mode == BotDisplayMode::Pro {
         s.main_title_expert
     } else {
         s.main_title_assistant
     };
-    let body = ready_to_chat_body(state, s);
-    let mut items: Vec<MenuItem> = Vec::new();
-    if state.display_mode == BotDisplayMode::Pro {
-        items.push(MenuItem::primary(
-            s.item_new_code_session,
-            "/new_code_session",
-        ));
-        items.push(MenuItem::default(
-            s.item_new_cowork_session,
-            "/new_cowork_session",
-        ));
-        items.push(MenuItem::default(s.item_resume_session, "/resume"));
-        items.push(MenuItem::default(s.item_switch_workspace, "/switch"));
-    } else {
-        items.push(MenuItem::primary(s.item_new_session, "/new"));
-        items.push(MenuItem::default(s.item_resume_session, "/resume"));
-        items.push(MenuItem::default(s.item_switch_assistant, "/switch"));
-    }
-    items.push(MenuItem::default(s.item_devices, "/devices"));
-    items.push(MenuItem::default(s.item_settings, "/settings"));
-    let mut view = MenuView::plain(title).with_items(items);
-    if let Some(b) = body {
-        view = view.with_body(b);
-    }
-    view
-}
-
-fn settings_menu_view(verbose: bool, state: &BotChatState, s: &'static BotStrings) -> MenuView {
-    let mut items: Vec<MenuItem> = Vec::new();
-    if state.display_mode == BotDisplayMode::Pro {
-        items.push(MenuItem::default(s.item_switch_to_assistant, "/assistant"));
-    } else {
-        items.push(MenuItem::default(s.item_switch_to_expert, "/expert"));
-    }
-    if verbose {
-        items.push(MenuItem::default(s.item_verbose_off, "/concise"));
-    } else {
-        items.push(MenuItem::default(s.item_verbose_on, "/verbose"));
-    }
-    items.push(MenuItem::default(s.item_switch_model, "/model"));
-    items.push(MenuItem::default(s.item_help, "/help"));
-    items.push(MenuItem::default(s.item_back, "/menu"));
-    let body = format!(
-        "{} · {}: {}",
-        if state.display_mode == BotDisplayMode::Pro {
-            s.mode_expert
-        } else {
-            s.mode_assistant
-        },
-        s.verbose_label,
-        if verbose {
-            s.verbose_status_on
-        } else {
-            s.verbose_status_off
-        },
+    let items = navigation_items(
+        state.display_mode,
+        s,
+        MenuItem::default(s.item_help, "/help"),
     );
-    MenuView::plain(s.settings_title)
-        .with_body(body)
-        .with_items(items)
+    let mut view = MenuView::plain(title).with_items(items);
+    view.body = ready_to_chat_body(state, s);
+    view
 }
 
 fn need_session_view(state: &BotChatState, s: &'static BotStrings) -> MenuView {
@@ -317,10 +269,6 @@ fn need_session_view(state: &BotChatState, s: &'static BotStrings) -> MenuView {
         items.push(MenuItem::primary(
             s.item_new_code_session,
             "/new_code_session",
-        ));
-        items.push(MenuItem::default(
-            s.item_new_cowork_session,
-            "/new_cowork_session",
         ));
     } else {
         items.push(MenuItem::primary(s.item_new_session, "/new"));
@@ -340,7 +288,7 @@ fn confirm_mode_switch_view(target_mode: BotDisplayMode, s: &'static BotStrings)
         "{} → {}\n\n1. {}",
         s.mode_confirm_switch_prefix, target_label, s.item_confirm_switch
     );
-    MenuView::plain(s.settings_title)
+    MenuView::plain(s.switch_mode_title)
         .with_numbered_body(body)
         .with_items(vec![
             MenuItem::primary(s.item_confirm_switch, "1"),
@@ -373,7 +321,7 @@ fn model_selection_view(
         body.push_str(&format!("{}. {}{}\n", i + 1, label, marker));
         items.push(MenuItem::default(
             truncate_label(label, 24),
-            model_id.clone(),
+            (i + 1).to_string(),
         ));
     }
 
@@ -440,6 +388,54 @@ fn model_selection_options(
     options
 }
 
+/// Merge account-wide `FleetModels` into the target device's local model
+/// options so a bot running on a device with few or zero local models can
+/// select models hosted on any online device in the account (`fleet:<device>/<model>`).
+fn merge_fleet_model_options(
+    catalog: Option<&crate::service::remote_connect::remote_server::RemoteModelCatalog>,
+    fleet_models: Option<&openbitfun_product_domains::fleet::FleetModels>,
+    s: &'static BotStrings,
+) -> (Vec<(String, String)>, bool) {
+    let mut options = match catalog {
+        Some(cat) if cat.models.iter().any(|m| m.enabled) => model_selection_options(cat, s),
+        _ => Vec::new(),
+    };
+    let mut has_concrete = catalog.is_some_and(|cat| cat.models.iter().any(|m| m.enabled));
+    let mut seen: std::collections::BTreeSet<String> =
+        options.iter().map(|(id, _)| id.clone()).collect();
+
+    if let Some(fleet) = fleet_models {
+        for device in &fleet.devices {
+            if !device.online {
+                continue;
+            }
+            for choice in &device.models {
+                if !choice.selectable || choice.model_ref.trim().is_empty() {
+                    continue;
+                }
+                if !seen.insert(choice.model_ref.clone()) {
+                    continue;
+                }
+                let lbl = choice.model.model_label();
+                let base = if lbl.detail.is_empty() {
+                    lbl.label
+                } else {
+                    format!("{} · {}", lbl.label, lbl.detail)
+                };
+                let display = if device.is_this_device || device.name.trim().is_empty() {
+                    base
+                } else {
+                    format!("{base} ({})", device.name.trim())
+                };
+                options.push((choice.model_ref.clone(), display));
+                has_concrete = true;
+            }
+        }
+    }
+
+    (options, has_concrete)
+}
+
 async fn start_switch_model(state: &mut BotChatState, s: &'static BotStrings) -> HandleResult {
     use crate::service_agent_runtime::CoreServiceAgentRuntime;
     let session_id = match state.current_session_id.clone() {
@@ -458,23 +454,36 @@ async fn start_switch_model(state: &mut BotChatState, s: &'static BotStrings) ->
     // controller never offers provider or reasoning-catalog editing.
     // The session lives on the routed device, so its catalog and selection
     // are read there; this host's session store does not know the session.
+    let target_device_id = state
+        .active_remote_device
+        .as_ref()
+        .map(|dev| dev.device_id.as_str());
     let catalog = if state.active_remote_device.is_some() {
         load_remote_device_model_catalog(state, &session_id).await
     } else {
         CoreServiceAgentRuntime::load_remote_model_catalog(Some(&session_id)).await
     };
-    let catalog = match catalog {
-        Ok(c) => c,
-        Err(e) => {
+    let fleet_models = match super::bot_fleet_port() {
+        Some(port) => port.models(target_device_id).await,
+        None => None,
+    };
+
+    let (catalog_opt, catalog_err) = match catalog {
+        Ok(c) => (Some(c), None),
+        Err(e) => (None, Some(e)),
+    };
+
+    let (options, has_concrete) =
+        merge_fleet_model_options(catalog_opt.as_ref(), fleet_models.as_ref(), s);
+
+    if !has_concrete {
+        if let Some(err) = catalog_err {
             return result_from_menu(
                 state,
-                MenuView::plain(format!("{}{e}", s.switch_model_failed_prefix))
+                MenuView::plain(format!("{}{err}", s.switch_model_failed_prefix))
                     .with_items(vec![MenuItem::default(s.item_back, "/menu")]),
             );
         }
-    };
-
-    if !catalog.models.iter().any(|m| m.enabled) {
         return result_from_menu(
             state,
             MenuView::plain(s.switch_model_no_models)
@@ -482,8 +491,7 @@ async fn start_switch_model(state: &mut BotChatState, s: &'static BotStrings) ->
         );
     }
 
-    let options = model_selection_options(&catalog, s);
-    let current_model_id = catalog.session_model_id;
+    let current_model_id = catalog_opt.and_then(|c| c.session_model_id);
     let view = model_selection_view(&current_model_id, &options, s);
     state.set_pending(PendingAction::SelectModel {
         options,
@@ -660,6 +668,9 @@ pub async fn bootstrap_im_chat_after_pairing(state: &mut BotChatState) -> String
 
 /// Mark chat paired, run assistant/session bootstrap, return main menu.
 pub async fn complete_im_bot_pairing(state: &mut BotChatState) -> HandleResult {
+    if let Err(error) = super::super::device::require_remote_control() {
+        return result_from_menu(state, MenuView::plain(error.to_string()));
+    }
     state.paired = true;
     let language = current_bot_language().await;
     let s = strings_for(language);
@@ -667,9 +678,9 @@ pub async fn complete_im_bot_pairing(state: &mut BotChatState) -> HandleResult {
     // If the desktop is logged into an account, inject the delegated
     // identity + relay_url so the bot can use /devices and remote RPC.
     if state.relay_url.is_none() || !state.has_delegated_identity() {
-        if let Some((relay_url, token, master_key)) = try_get_delegated_identity().await {
+        if let Some((relay_url, account)) = delegation::issue().await {
             state.relay_url = Some(relay_url);
-            state.set_delegated_identity(token, master_key);
+            state.delegated_account = Some(account);
             info!("Bot inherited account identity for multi-device control");
         }
     }
@@ -786,9 +797,7 @@ pub(super) fn retire_completed_remote_tools(
     let completed = |action: &PendingAction, origin: Option<&RemoteBotTarget>| {
         let same_origin = match (origin, target) {
             (Some(origin), Some(target)) => {
-                origin.relay_url == target.relay_url
-                    && origin.device_id == target.device_id
-                    && origin.session_id == target.session_id
+                origin.device_id == target.device_id && origin.session_id == target.session_id
             }
             (None, None) => true,
             _ => false,
@@ -843,6 +852,9 @@ pub async fn handle_command(
     cmd: BotCommand,
     images: Vec<super::super::remote_server::ImageAttachment>,
 ) -> HandleResult {
+    if let Err(error) = super::super::device::require_remote_control() {
+        return result_from_menu(state, MenuView::plain(error.to_string()));
+    }
     if state.active_remote_device.is_none()
         && !state.account_remote_context
         && state.current_workspace.as_ref().is_some_and(|workspace| {
@@ -890,9 +902,14 @@ async fn dispatch(
             state.pending_invalid_count = invalid_count;
         } else {
             state.clear_pending();
-            let mut view = main_menu_view(state, s);
-            view = view.with_body(s.pending_expired);
-            return result_from_menu(state, view);
+            // Only intercept an ambiguous bare numeric reply after a menu
+            // picker expired; an explicit command or natural chat message
+            // should proceed immediately instead of being discarded.
+            if matches!(cmd, BotCommand::NumberSelection(_)) {
+                let mut view = main_menu_view(state, s);
+                view = view.with_body(s.pending_expired);
+                return result_from_menu(state, view);
+            }
         }
     }
 
@@ -921,7 +938,7 @@ async fn dispatch(
     // Refresh both legacy missing labels and cached names after identity edits.
     refresh_assistant_name(state).await;
 
-    // Handle /cancel as task cancellation when an active session exists.
+    // Handle /stop as task cancellation when an active session exists.
     if let BotCommand::CancelTask(turn_id) = &cmd {
         return handle_cancel_task(state, turn_id.as_deref(), s).await;
     }
@@ -932,44 +949,39 @@ async fn dispatch(
         return handle_number(state, n, s).await;
     }
 
+    // Any explicit navigation command replaces a non-blocking menu picker so
+    // an early return (e.g. "no active session" in /model) never leaves an
+    // earlier picker active to hijack the next numeric reply. Blocking host
+    // interactions (questions / tool approvals) remain intact until answered.
+    if !matches!(cmd, BotCommand::ChatMessage(_))
+        && state
+            .pending_action
+            .as_ref()
+            .is_some_and(|action| interaction_tool(action).is_none())
+    {
+        state.clear_pending();
+    }
+
     match cmd {
         BotCommand::Help => {
-            let mut items: Vec<MenuItem> = Vec::new();
-            if state.display_mode == BotDisplayMode::Pro {
-                items.push(MenuItem::primary(
-                    s.item_new_code_session,
-                    "/new_code_session",
-                ));
-                items.push(MenuItem::default(
-                    s.item_new_cowork_session,
-                    "/new_cowork_session",
-                ));
-                items.push(MenuItem::default(s.item_switch_workspace, "/switch"));
-            } else {
-                items.push(MenuItem::primary(s.item_new_session, "/new"));
-                items.push(MenuItem::default(s.item_switch_assistant, "/switch"));
-            }
-            items.push(MenuItem::default(s.item_resume_session, "/resume"));
-            items.push(MenuItem::default(s.item_switch_model, "/model"));
-            items.push(MenuItem::default(s.item_devices, "/devices"));
-            items.push(MenuItem::default(s.item_settings, "/settings"));
+            let items = navigation_items(
+                state.display_mode,
+                s,
+                MenuItem::default(s.item_back, "/menu"),
+            );
             result_from_menu(
                 state,
-                MenuView::plain(s.welcome_title)
+                MenuView::plain(s.item_help)
                     .with_body(s.help_body)
                     .with_items(items),
             )
         }
-        BotCommand::Settings => {
-            let verbose = super::load_bot_persistence().verbose_mode;
-            result_from_menu(state, settings_menu_view(verbose, state, s))
-        }
+        BotCommand::Settings => menu_or_welcome(state, s),
         BotCommand::SwitchMode(target) => switch_mode(state, target, s).await,
         BotCommand::SetVerbose(on) => set_verbose(state, on, s).await,
         BotCommand::SwitchContext => start_switch(state, s).await,
         BotCommand::NewSession => new_session_for_mode(state, s).await,
         BotCommand::NewCodeSession => guarded_new(state, "Standard", s).await,
-        BotCommand::NewCoworkSession => guarded_new(state, "Cowork", s).await,
         BotCommand::NewClawSession => guarded_new(state, "Claw", s).await,
         BotCommand::ResumeSession => start_resume(state, 0, s).await,
         BotCommand::SwitchModel => start_switch_model(state, s).await,
@@ -984,11 +996,10 @@ async fn dispatch(
 
 // ── Multi-device control ──────────────────────────────────────────
 //
-// The bot drives the relay's HTTP device-control API directly using a
-// delegated account identity (token + master key) that the desktop layer
-// installs on `BotChatState` after pairing + account login. We reuse the
-// existing `AccountClient` (which wraps reqwest + AES-256-GCM) rather than
-// re-implementing the encryption/request envelope inline.
+// In OpenBitFun 2.0, `/devices` and `/model` read live Fleet Link state via
+// `BotFleetPort` (no legacy relay token required). When no Fleet port is
+// installed (older harnesses / unit tests), `/devices` falls back to the
+// delegated account directory path.
 
 fn devices_unavailable_view(s: &'static BotStrings) -> MenuView {
     MenuView::plain(s.devices_title)
@@ -996,12 +1007,96 @@ fn devices_unavailable_view(s: &'static BotStrings) -> MenuView {
         .with_items(vec![MenuItem::default(s.item_back, "/menu")])
 }
 
+fn format_fleet_route(
+    route: Option<&openbitfun_product_domains::fleet::FleetDeviceRoute>,
+    s: &'static BotStrings,
+) -> Option<String> {
+    use openbitfun_product_domains::fleet::FleetRouteKind;
+    let route = route?;
+    let kind = match route.kind {
+        FleetRouteKind::DirectLan => s.devices_route_lan,
+        FleetRouteKind::DirectIpv4 | FleetRouteKind::DirectIpv6 => s.devices_route_p2p,
+        FleetRouteKind::RelayedPeer | FleetRouteKind::RelayedServer => s.devices_route_relay,
+        FleetRouteKind::Local | FleetRouteKind::Unknown => return None,
+    };
+    Some(match route.latency_ms {
+        Some(ms) => format!("{kind} {ms}ms"),
+        None => kind.to_string(),
+    })
+}
+
+/// Build the selectable device list from the live 2.0 `FleetNavigator`: local
+/// runtime host first, then every other online runtime device (excluding the
+/// cloud control-plane node) annotated with its Link route and latency.
+fn fleet_device_menu_options(
+    local_device_id: Option<&str>,
+    navigator: &openbitfun_product_domains::fleet::FleetNavigator,
+    s: &'static BotStrings,
+) -> Vec<(String, String)> {
+    use openbitfun_product_domains::fleet::{FleetDeviceState, FleetHostKind};
+    let mut local_label = s.devices_local.to_string();
+    let mut remote = Vec::new();
+    for device in &navigator.devices {
+        if device.host_kind == FleetHostKind::Cloud {
+            continue;
+        }
+        let is_local =
+            device.is_client_device || local_device_id == Some(device.device_id.as_str());
+        let name = device.name.trim();
+        let display_name = if name.is_empty() {
+            device.device_id.as_str()
+        } else {
+            name
+        };
+        if is_local {
+            local_label = format!("{} ({display_name})", s.devices_local);
+        } else if device.state == FleetDeviceState::Online {
+            let label = match format_fleet_route(device.route.as_ref(), s) {
+                Some(route) => format!("{display_name} · {route}"),
+                None => display_name.to_string(),
+            };
+            remote.push((device.device_id.clone(), label));
+        }
+    }
+    let mut options = vec![("local".to_string(), local_label)];
+    options.extend(remote);
+    options
+}
+
 async fn list_devices(state: &mut BotChatState, s: &'static BotStrings) -> HandleResult {
-    // Lazy-inject delegated identity if not yet set (e.g. after restart restore).
-    if state.relay_url.is_none() {
-        if let Some((relay_url, token, master_key)) = try_get_delegated_identity().await {
-            state.relay_url = Some(relay_url);
-            state.set_delegated_identity(token, master_key);
+    let local_device_id = crate::service::remote_connect::DeviceIdentity::from_current_machine()
+        .map(|identity| identity.device_id)
+        .map_err(|e| warn!("Bot list_devices could not resolve the local device id: {e}"))
+        .ok();
+
+    // Prefer live OpenBitFun 2.0 Fleet Link presence when available.
+    if let Some(port) = super::bot_fleet_port() {
+        if let Some(navigator) = port.navigator().await {
+            let effective_local = navigator
+                .devices
+                .iter()
+                .find(|d| d.is_client_device)
+                .map(|d| d.device_id.as_str())
+                .or(local_device_id.as_deref());
+            if let (Some(local_id), Some(active)) =
+                (effective_local, state.active_remote_device.as_ref())
+            {
+                if active.device_id == local_id {
+                    info!("Bot active device is this host; switching back to the local target");
+                    state.select_local_device();
+                }
+            }
+            let options = fleet_device_menu_options(effective_local, &navigator, s);
+            let view = device_selection_view(state, &options, s);
+            state.set_pending(PendingAction::SelectDevice { options });
+            return result_from_menu(state, view);
+        }
+    }
+
+    if !state.has_delegated_identity() || state.relay_url.is_none() {
+        if let Some((relay, account)) = delegation::issue().await {
+            state.relay_url = Some(relay);
+            state.delegated_account = Some(account);
         }
     }
     let Some(relay_url) = state.relay_url.clone() else {
@@ -1011,8 +1106,7 @@ async fn list_devices(state: &mut BotChatState, s: &'static BotStrings) -> Handl
         return result_from_menu(state, devices_unavailable_view(s));
     };
 
-    let client = crate::service::remote_connect::AccountClient::new();
-    let devices = match client.list_devices(&relay_url, session).await {
+    let devices = match session.list_devices(&relay_url).await {
         Ok(d) => d,
         Err(e) => {
             error!("Bot list_devices failed: {e}");
@@ -1024,11 +1118,6 @@ async fn list_devices(state: &mut BotChatState, s: &'static BotStrings) -> Handl
         }
     };
 
-    // The relay lists every account host, including the one serving this bot.
-    let local_device_id = crate::service::remote_connect::DeviceIdentity::from_current_machine()
-        .map(|identity| identity.device_id)
-        .map_err(|e| warn!("Bot list_devices could not resolve the local device id: {e}"))
-        .ok();
     if let (Some(local_id), Some(active)) = (
         local_device_id.as_deref(),
         state.active_remote_device.as_ref(),
@@ -1108,24 +1197,32 @@ fn device_selection_view(
 
 // ── Remote device RPC helpers ────────────────────────────────────
 
-/// Execute a RemoteCommand on the active remote device via HTTP RPC.
-/// Returns the decrypted response JSON string.
-/// Caller must check `state.active_remote_device.is_some()` first.
+/// Execute a RemoteCommand on the active remote device and return the reply
+/// JSON string. Caller must check `state.active_remote_device.is_some()` first.
+///
+/// The device answers over OBP on OpenBitFun Link (`obp_remote_command`
+/// through the `mesh_route` port, like the bot's turn lane in
+/// `RemoteBotTarget`). A device that is not on Link gets an explicit
+/// `device_not_on_link` error; 2.0 has no relay fallback.
 async fn exec_remote_rpc(state: &BotChatState, command_json: &str) -> Result<String, String> {
+    use crate::service::remote_connect::mesh_route::{
+        call_mesh, mesh_route, CAPABILITY_REMOTE_COMMAND_V1, OBP_REMOTE_COMMAND,
+    };
     let device = state
         .active_remote_device
         .as_ref()
         .ok_or("no active remote device")?;
-    let relay_url = state.relay_url.as_ref().ok_or("no relay_url")?;
-    let session = state
-        .delegated_account
-        .as_ref()
-        .ok_or("no delegated identity")?;
-    let client = crate::service::remote_connect::AccountClient::new();
-    client
-        .device_rpc(relay_url, session, &device.device_id, command_json)
-        .await
-        .map_err(|e| format!("{e}"))
+    let command: Value = serde_json::from_str(command_json)
+        .map_err(|error| format!("invalid remote command: {error}"))?;
+    call_mesh(
+        mesh_route(),
+        &device.device_id,
+        CAPABILITY_REMOTE_COMMAND_V1,
+        OBP_REMOTE_COMMAND,
+        serde_json::json!({ "command": command }),
+    )
+    .await
+    .map(|value| value.to_string())
 }
 
 /// Run one `RemoteCommand` (as wire JSON) on the active remote device and
@@ -1199,16 +1296,8 @@ async fn confirm_then_run(
     result_from_menu(state, confirm_mode_switch_view(target, s))
 }
 
-async fn set_verbose(state: &mut BotChatState, on: bool, s: &'static BotStrings) -> HandleResult {
-    super::update_bot_persistence(|data| data.verbose_mode = on);
-
-    let body = if on {
-        s.verbose_enabled
-    } else {
-        s.verbose_disabled
-    };
-    let mut view = settings_menu_view(on, state, s);
-    view = view.with_body(body);
+async fn set_verbose(state: &mut BotChatState, _on: bool, s: &'static BotStrings) -> HandleResult {
+    let view = main_menu_view(state, s).with_body(s.stream_auto_mode_notice);
     result_from_menu(state, view)
 }
 
@@ -2517,15 +2606,11 @@ async fn guarded_new(
     agent_type: &str,
     s: &'static BotStrings,
 ) -> HandleResult {
-    let needs_pro = matches!(agent_type, "Standard" | "Cowork");
+    let needs_pro = matches!(agent_type, "Standard" | "Ultimate");
     let needs_assistant = matches!(agent_type, "Claw");
 
     if needs_pro && state.display_mode != BotDisplayMode::Pro {
-        let target_cmd = match agent_type {
-            "Standard" => "/new_code_session",
-            "Cowork" => "/new_cowork_session",
-            _ => "/new_code_session",
-        };
+        let target_cmd = "/new_code_session";
         return confirm_then_run(state, BotDisplayMode::Pro, target_cmd.to_string(), s).await;
     }
     if needs_assistant && state.display_mode != BotDisplayMode::Assistant {
@@ -2603,11 +2688,15 @@ async fn create_session(state: &mut BotChatState, agent_type: &str) -> HandleRes
     // ── Remote device branch ──
     // When switched to a remote device, create the session there via RPC.
     if state.active_remote_device.is_some() {
-        let session_name = if language.is_chinese() {
-            "远程会话"
-        } else {
-            "Remote Session"
-        };
+        // Like a client-created session, send no title: the owning device
+        // applies its localized default and later names the session from the
+        // first message. A fixed title here would be stored as user-edited and
+        // block that naming.
+        let session_name = crate::service::i18n::generated_locale_contract::generated_shared_term(
+            crate::service::config::get_app_language().await,
+            "sessions.new",
+        )
+        .unwrap_or("New Session");
         let is_claw = agent_type == "Claw";
         let workspace = match remote_session_workspace(state, is_claw).await {
             Ok(workspace) => workspace,
@@ -2622,7 +2711,6 @@ async fn create_session(state: &mut BotChatState, agent_type: &str) -> HandleRes
         let mut cmd = serde_json::json!({
             "cmd": "create_session",
             "agent_type": agent_type,
-            "session_name": session_name,
         });
         // An assistant session with no selection omits the workspace so the
         // device places it in its own default assistant.
@@ -2789,10 +2877,15 @@ async fn create_session(state: &mut BotChatState, agent_type: &str) -> HandleRes
     match runtime.create_session(request).await {
         Ok(session) => {
             state.current_session_id = Some(session.session_id.clone());
+            let created_name = if session.session_name.trim().is_empty() {
+                s.resume_untitled
+            } else {
+                session.session_name.trim()
+            };
             let body = format!(
                 "{}{}\n{}{}\n\n{}",
                 s.session_created_prefix,
-                session_name,
+                created_name,
                 s.session_workspace_label,
                 if is_claw {
                     state
@@ -2940,10 +3033,7 @@ async fn route_pending(
                     let choice = options[n - 1].clone();
                     select_workspace(state, &choice, s).await
                 }
-                _ => {
-                    state.set_pending(PendingAction::SelectWorkspace { options });
-                    Box::pin(pending_invalid(state, s)).await
-                }
+                _ => Box::pin(pending_invalid(state, s)).await,
             }
         }
         PendingAction::SelectAssistant { options } => {
@@ -2958,10 +3048,7 @@ async fn route_pending(
                     let (path, _) = &options[n - 1];
                     select_assistant(state, path, s).await
                 }
-                _ => {
-                    state.set_pending(PendingAction::SelectAssistant { options });
-                    Box::pin(pending_invalid(state, s)).await
-                }
+                _ => Box::pin(pending_invalid(state, s)).await,
             }
         }
         PendingAction::SelectSession {
@@ -2984,14 +3071,7 @@ async fn route_pending(
                     let (id, name) = options[n - 1].clone();
                     select_session(state, &id, &name, s).await
                 }
-                _ => {
-                    state.set_pending(PendingAction::SelectSession {
-                        options,
-                        page,
-                        has_more,
-                    });
-                    Box::pin(pending_invalid(state, s)).await
-                }
+                _ => Box::pin(pending_invalid(state, s)).await,
             }
         }
         PendingAction::AskUserQuestion {
@@ -3017,7 +3097,7 @@ async fn route_pending(
         }
         PendingAction::SelectModel {
             options,
-            current_model_id,
+            current_model_id: _,
         } => {
             let parsed: Option<usize> = raw_input.parse().ok();
             match parsed {
@@ -3031,11 +3111,15 @@ async fn route_pending(
                     select_model(state, &model_id, &model_name, s).await
                 }
                 _ => {
-                    state.set_pending(PendingAction::SelectModel {
-                        options,
-                        current_model_id,
-                    });
-                    Box::pin(pending_invalid(state, s)).await
+                    let trimmed = raw_input.trim();
+                    if let Some((model_id, model_name)) =
+                        options.iter().find(|(id, _)| id == trimmed).cloned()
+                    {
+                        state.clear_pending();
+                        select_model(state, &model_id, &model_name, s).await
+                    } else {
+                        Box::pin(pending_invalid(state, s)).await
+                    }
                 }
             }
         }
@@ -3055,13 +3139,7 @@ async fn route_pending(
                     state.clear_pending();
                     menu_or_welcome(state, s)
                 }
-                _ => {
-                    state.set_pending(PendingAction::ConfirmModeSwitch {
-                        target_mode,
-                        target_cmd,
-                    });
-                    Box::pin(pending_invalid(state, s)).await
-                }
+                _ => Box::pin(pending_invalid(state, s)).await,
             }
         }
         PendingAction::SelectDevice { options } => {
@@ -3078,27 +3156,30 @@ async fn route_pending(
                         view = view.with_body(body);
                         result_from_menu(state, view)
                     } else {
-                        // Switch to remote device
+                        // Switch to remote device (strip any route/latency suffix)
+                        let clean_name = device_name
+                            .split(" · ")
+                            .next()
+                            .unwrap_or(&device_name)
+                            .trim()
+                            .to_string();
                         state.select_remote_device(
                             crate::service::remote_connect::bot::RemoteDeviceTarget {
                                 device_id: device_id.clone(),
-                                device_name: device_name.clone(),
+                                device_name: clean_name.clone(),
                             },
                         );
-                        let body = format!("{}: {}", s.devices_switched_to, device_name);
+                        let body = format!("{}: {}", s.devices_switched_to, clean_name);
                         let mut view = main_menu_view(state, s);
                         view = view.with_body(body);
                         result_from_menu(state, view)
                     }
                 }
-                Some(0) | None => {
+                Some(0) => {
                     state.clear_pending();
                     menu_or_welcome(state, s)
                 }
-                _ => {
-                    state.set_pending(PendingAction::SelectDevice { options });
-                    Box::pin(pending_invalid(state, s)).await
-                }
+                _ => Box::pin(pending_invalid(state, s)).await,
             }
         }
     }
@@ -3527,24 +3608,6 @@ async fn submit_question_answers(
 
 // ── Free-form chat handling ───────────────────────────────────────
 
-/// Look up the agent type a session was created with (e.g. "Claw", "Cowork",
-/// "Standard").  Returns `None` if the coordinator is unavailable or the
-/// session is not currently hot in memory; in that case `send_message` will
-/// lazily restore the session from disk and `resolve_agent_type` falls back
-/// to the safe default ("Standard"), so chat keeps working.
-async fn resolve_session_agent_type(session_id: &str) -> Option<String> {
-    use crate::agentic::coordination::get_global_coordinator;
-    use crate::service_agent_runtime::CoreServiceAgentRuntime;
-
-    let coordinator = get_global_coordinator()?;
-    let runtime = CoreServiceAgentRuntime::agent_runtime(coordinator).ok()?;
-    runtime
-        .resolve_session_agent_type(session_id)
-        .await
-        .ok()
-        .flatten()
-}
-
 async fn handle_chat(
     state: &mut BotChatState,
     message: &str,
@@ -3566,32 +3629,77 @@ async fn handle_chat(
             return result_from_menu(state, MenuView::plain(s.pending_invalid_input));
         }
     }
-    // If there is a pending action, route the message to it (text answer for
-    // questions, "ignore" for menu-style pendings).
+    // Blocking host interactions (questions & tool approvals) must always
+    // consume the reply. For non-blocking navigation pickers, a natural-language
+    // chat message escapes the picker cleanly instead of being discarded as
+    // "invalid input" (preserving exact legacy model_id button callbacks).
     if let Some(pending) = state.pending_action.clone() {
-        return route_pending(state, pending, message, s).await;
+        let keep_in_pending = match &pending {
+            PendingAction::AskUserQuestion { .. } | PendingAction::ConfirmRemoteTool { .. } => true,
+            PendingAction::SelectModel { options, .. } => {
+                let trimmed = message.trim();
+                options.iter().any(|(id, _)| id == trimmed)
+            }
+            PendingAction::SelectWorkspace { .. }
+            | PendingAction::SelectAssistant { .. }
+            | PendingAction::SelectSession { .. }
+            | PendingAction::SelectDevice { .. }
+            | PendingAction::ConfirmModeSwitch { .. } => false,
+        };
+        if keep_in_pending {
+            return route_pending(state, pending, message, s).await;
+        }
+        state.clear_pending();
     }
 
     // ── Remote device branch ──
-    // When switched to a remote device, send the message via RPC.
-    if state.active_remote_device.is_some() {
+    // When switched to a remote device, run the turn directly on that device
+    // over OpenBitFun Link (preferring native push via `bot_channel_run_turn`,
+    // falling back to legacy `send_message` + poll only for older 2.0 peers).
+    if let Some(device) = state.active_remote_device.as_ref() {
+        // Session maintenance always belongs to the selected runtime.
+        if let Some((command, arg)) = crate::agentic::session_policy::parse_session_command(message)
+        {
+            if command == crate::agentic::session_policy::SessionCommandId::Prune {
+                let Some(session_id) = state.current_session_id.as_deref() else {
+                    return result_from_menu(state, need_session_view(state, s));
+                };
+                if let Some(port) = super::bot_fleet_port() {
+                    let text = match remote_prune(
+                        port.as_ref(),
+                        &device.device_id,
+                        session_id,
+                        arg.as_deref(),
+                        s,
+                    )
+                    .await
+                    {
+                        Ok(reply) => reply,
+                        Err(error) => format!("{}{error}", s.session_command_failed_prefix),
+                    };
+                    return result_from_menu(state, MenuView::plain(text));
+                }
+            }
+            return result_from_menu(state, MenuView::plain(s.session_command_remote_unsupported));
+        }
         let session_id = match state.current_session_id.clone() {
             Some(id) => id,
             None => return result_from_menu(state, need_session_view(state, s)),
         };
-        let Some(account) = state.delegated_account.clone() else {
-            return result_from_menu(state, devices_unavailable_view(s));
-        };
-        let Some(relay_url) = state.relay_url.clone() else {
-            return result_from_menu(state, devices_unavailable_view(s));
-        };
-        let device = state.active_remote_device.as_ref().unwrap();
-        let remote_target = RemoteBotTarget {
-            relay_url,
-            account,
-            session_id: session_id.clone(),
-            device_id: device.device_id.clone(),
-            device_name: device.device_name.clone(),
+        let remote_target = match (state.relay_url.clone(), state.delegated_account.clone()) {
+            (Some(relay_url), Some(account)) => RemoteBotTarget {
+                relay_url,
+                account,
+                session_id: session_id.clone(),
+                device_id: device.device_id.clone(),
+                device_name: device.device_name.clone(),
+            },
+            _ if super::bot_fleet_port().is_some() => remote_target_for_pushed_device(
+                device.device_id.clone(),
+                device.device_name.clone(),
+                session_id.clone(),
+            ),
+            _ => return result_from_menu(state, devices_unavailable_view(s)),
         };
         let forward = ForwardRequest {
             remote_target: Some(remote_target),
@@ -3619,21 +3727,30 @@ async fn handle_chat(
         }
 
         let session_id = state.current_session_id.clone().unwrap();
+        if let Some((command, arg)) = crate::agentic::session_policy::parse_session_command(message)
+        {
+            return run_session_command(state, &session_id, command, arg.as_deref(), s).await;
+        }
         let turn_id = format!("turn_{}", uuid::Uuid::new_v4());
 
-        // Pick the agent type from the actual session — NOT a hardcoded
-        // "Standard" — otherwise every chat message goes through the Code
-        // (`agentic`) agent regardless of what kind of session was created.
-        // Concretely: the IM pairing bootstrap creates a `Claw` session for
-        // assistant mode, but the old hardcoded value caused all subsequent
-        // messages to be re-routed to the Code agent and the assistant flow
-        // was effectively bypassed.  We mirror the agent type the session was
-        // actually created with, falling back to "Standard" only if the session
-        // is missing in memory (e.g. needs lazy restore — `send_message` will
-        // also normalize via `resolve_agent_type`).
-        let agent_type = resolve_session_agent_type(&session_id)
+        let agent_type =
+            match crate::service_agent_runtime::CoreServiceAgentRuntime::bot_dialog_agent(
+                &session_id,
+                None,
+            )
             .await
-            .unwrap_or_else(|| "Standard".to_string());
+            {
+                Ok(Some(agent)) => agent,
+                Ok(None) => {
+                    return result_from_menu(state, MenuView::plain(s.acp_chat_unsupported))
+                }
+                Err(error) => {
+                    return result_from_menu(
+                        state,
+                        MenuView::plain(format!("{}{error}", s.send_failed_prefix)),
+                    )
+                }
+            };
 
         // Intentionally do NOT send a "Processing..." / "Queued" interstitial
         // message with a Cancel-task menu. The session manager queues new user
@@ -3659,13 +3776,550 @@ async fn handle_chat(
     } // end local branch
 }
 
-// ── Forwarded turn execution (largely unchanged) ──────────────────
+async fn remote_prune(
+    port: &dyn super::BotFleetPort,
+    device: &str,
+    session_id: &str,
+    arg: Option<&str>,
+    s: &BotStrings,
+) -> Result<String, String> {
+    let commands = port
+        .call_fleet(
+            device,
+            "list_session_commands",
+            serde_json::json!({"request": {"sessionId": session_id}}),
+        )
+        .await?;
+    let Some(descriptor) = commands
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == "prune"))
+    else {
+        return Ok(s.session_command_prune_unsupported.into());
+    };
+    if descriptor["available"] == false {
+        return Ok(s.session_command_busy.into());
+    }
+    let response = port
+        .call_fleet(
+            device,
+            "execute_session_command",
+            serde_json::json!({"request": {"sessionId": session_id, "id": "prune", "arg": arg}}),
+        )
+        .await?;
+    let result =
+        serde_json::from_value(response["prune"].clone()).map_err(|error| error.to_string())?;
+    Ok(prune_reply(result, s))
+}
+
+fn prune_reply(
+    result: openbitfun_product_domains::context_prune::ContextPruneResult,
+    s: &BotStrings,
+) -> String {
+    let mut message = s
+        .session_command_pruned
+        .replace("{turns}", &result.recent_turns.to_string())
+        .replace("{users}", &result.earlier_user_messages.to_string())
+        .replace("{images}", &result.images_replaced.to_string());
+    if result.exceeds_window {
+        message.push(' ');
+        message.push_str(s.session_command_prune_smaller);
+    }
+    message
+}
+
+/// Execute a session command through the same owner as the composer.
+async fn run_session_command(
+    state: &mut BotChatState,
+    session_id: &str,
+    command: crate::agentic::session_policy::SessionCommandId,
+    arg: Option<&str>,
+    s: &'static BotStrings,
+) -> HandleResult {
+    use crate::agentic::coordination::{
+        get_global_scheduler, DialogTriggerSource, SessionCommandOutcome, SESSION_COMMAND_BUSY_CODE,
+    };
+    let Some(scheduler) = get_global_scheduler() else {
+        return result_from_menu(
+            state,
+            MenuView::plain(format!(
+                "{}Dialog scheduler is not initialized",
+                s.session_command_failed_prefix
+            )),
+        );
+    };
+    let text = match scheduler
+        .execute_session_command(session_id, command, arg, DialogTriggerSource::Bot)
+        .await
+    {
+        Ok(SessionCommandOutcome::Pruned { prune }) => prune_reply(prune, s),
+        Ok(SessionCommandOutcome::CompactionStarted { .. }) => {
+            s.session_command_compact_started.to_string()
+        }
+        Ok(SessionCommandOutcome::InitStarted { .. }) => s.session_command_init_started.to_string(),
+        Ok(SessionCommandOutcome::Reloaded { .. }) => s.session_command_reloaded.to_string(),
+        Err(error) if error.to_string().contains(SESSION_COMMAND_BUSY_CODE) => {
+            s.session_command_busy.to_string()
+        }
+        Err(error) => format!("{}{error}", s.session_command_failed_prefix),
+    };
+    result_from_menu(state, MenuView::plain(text))
+}
+
+// ── Forwarded turn execution & cross-device push ──────────────────
+
+/// Constructs an immutable `RemoteBotTarget` for OpenBitFun 2.0 Link-routed
+/// interactions and file reads (no legacy 1.x relay URL or delegated token).
+pub(crate) fn remote_target_for_pushed_device(
+    device_id: String,
+    device_name: String,
+    session_id: String,
+) -> RemoteBotTarget {
+    RemoteBotTarget {
+        relay_url: String::new(),
+        device_id,
+        device_name,
+        session_id,
+        account: crate::service::remote_connect::AccountSession::new(
+            String::new(),
+            String::new(),
+            [0u8; 32],
+        )
+        .into(),
+    }
+}
+
+/// Converts a pushed cross-device `BotChannelDeliveryPayload::Interaction` into
+/// a renderable `BotInteractiveRequest` on the live channel owner.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_pushed_interaction(
+    session_id: &str,
+    source_device_id: &str,
+    source_device_name: &str,
+    local_device_id: Option<&str>,
+    tool_id: String,
+    tool_name: String,
+    status: String,
+    input_preview: Option<String>,
+    tool_input: Option<Value>,
+    language: BotLanguage,
+) -> Option<BotInteractiveRequest> {
+    let s = strings_for(language);
+    let tool = openbitfun_services_integrations::remote_connect::RemoteToolStatus {
+        id: tool_id,
+        name: tool_name,
+        status,
+        duration_ms: None,
+        start_ms: None,
+        input_preview,
+        tool_input,
+        plan: None,
+    };
+    let (mut view, pending_action) = blocked_tool_interaction(&tool, s)?;
+    let is_remote =
+        !source_device_id.trim().is_empty() && local_device_id != Some(source_device_id);
+    let remote_target = if is_remote {
+        let display_name = if source_device_name.trim().is_empty() {
+            source_device_id.to_string()
+        } else {
+            source_device_name.trim().to_string()
+        };
+        view.title = format!("{display_name} · {session_id} · {}", view.title);
+        Some(remote_target_for_pushed_device(
+            source_device_id.to_string(),
+            display_name,
+            session_id.to_string(),
+        ))
+    } else {
+        None
+    };
+    Some(BotInteractiveRequest {
+        remote_target,
+        reply: view.render_text_block(),
+        actions: view.items.iter().cloned().map(BotAction::from).collect(),
+        menu: view,
+        pending_action,
+    })
+}
+
+fn is_unsupported_push_turn_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("unknown command")
+        || lower.contains("unsupported")
+        || lower.contains("no handler")
+        || lower.contains("not implemented")
+        || lower.contains("command_not_found")
+}
+
+/// Attempts to submit a cross-device bot turn via `bot_channel_run_turn` so the
+/// executing runtime device streams completed plain-text segments, interactions,
+/// and final results directly back to the account IM channel via
+/// `fleet_bot_deliver` with zero polling.
+///
+/// Returns `None` when no Fleet port is installed or when the target is an
+/// older 2.0 build that does not implement `bot_channel_run_turn` yet, letting
+/// the caller fall back seamlessly to legacy polling.
+pub(crate) async fn try_start_remote_push_turn(
+    forward: &ForwardRequest,
+    reply_bot_type: &str,
+    reply_chat_id: &str,
+) -> Option<Result<openbitfun_product_domains::fleet::BotChannelRunTurnResponse, String>> {
+    let port = super::bot_fleet_port()?;
+    try_start_remote_push_turn_with_port(port.as_ref(), forward, reply_bot_type, reply_chat_id)
+        .await
+}
+
+async fn try_start_remote_push_turn_with_port(
+    port: &dyn super::BotFleetPort,
+    forward: &ForwardRequest,
+    reply_bot_type: &str,
+    reply_chat_id: &str,
+) -> Option<Result<openbitfun_product_domains::fleet::BotChannelRunTurnResponse, String>> {
+    use openbitfun_product_domains::fleet::{BotChannelRunTurnRequest, BotChannelRunTurnResponse};
+
+    let target = forward.remote_target.as_ref()?;
+    let image_contexts: Vec<Value> = forward
+        .image_contexts
+        .iter()
+        .filter_map(|ctx| serde_json::to_value(ctx).ok())
+        .collect();
+    let request = BotChannelRunTurnRequest {
+        session_id: forward.session_id.clone(),
+        content: forward.content.clone(),
+        turn_id: forward.turn_id.clone(),
+        agent_type: (!forward.agent_type.trim().is_empty()).then(|| forward.agent_type.clone()),
+        image_contexts,
+        reply_bot_type: reply_bot_type.to_string(),
+        reply_chat_id: reply_chat_id.to_string(),
+    };
+    let args = serde_json::json!({ "request": request });
+    match port
+        .call_fleet(&target.device_id, "bot_channel_run_turn", args)
+        .await
+    {
+        Ok(value) => match serde_json::from_value::<BotChannelRunTurnResponse>(value) {
+            Ok(resp) => Some(Ok(resp)),
+            Err(err) => Some(Err(format!(
+                "Invalid bot_channel_run_turn response from {}: {err}",
+                target.device_name
+            ))),
+        },
+        Err(err) if is_unsupported_push_turn_error(&err) => {
+            info!(
+                "Peer {} does not support bot_channel_run_turn yet; falling back to legacy remote poll: {err}",
+                target.device_id
+            );
+            None
+        }
+        Err(err) => Some(Err(err)),
+    }
+}
+
+type BlockedToolCallback = Arc<
+    dyn Fn(
+            openbitfun_services_integrations::remote_connect::RemoteToolStatus,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+fn tool_is_user_blocking(
+    tool: &openbitfun_services_integrations::remote_connect::RemoteToolStatus,
+) -> bool {
+    if tool.status == "pending_confirmation" {
+        return true;
+    }
+    tool.name == "AskUserQuestion"
+        && tool.status == "running"
+        && tool
+            .tool_input
+            .as_ref()
+            .and_then(|input| input.get("questions"))
+            .and_then(|value| serde_json::from_value::<Vec<BotQuestion>>(value.clone()).ok())
+            .is_some()
+}
+
+async fn present_blocked_tools_via_callback(
+    tools: &[openbitfun_services_integrations::remote_connect::RemoteToolStatus],
+    interactions: &mut TurnInteractions,
+    on_blocked_tool: Option<&BlockedToolCallback>,
+) {
+    let Some(callback) = on_blocked_tool else {
+        return;
+    };
+    let mut blocked = Vec::new();
+    for tool in tools {
+        if !tool_is_user_blocking(tool) {
+            continue;
+        }
+        blocked.push(tool.id.as_str());
+        if !interactions.presentation_due(&tool.id) {
+            continue;
+        }
+        callback(tool.clone()).await;
+        interactions.record(&tool.id);
+    }
+    interactions.retain_blocked(&blocked);
+}
+
+async fn deliver_final_result_with_retry(
+    port: &dyn super::BotFleetPort,
+    request: openbitfun_product_domains::fleet::BotChannelDeliverRequest,
+) {
+    const RETRY_DELAYS_SECS: &[u64] = &[0, 1, 3, 5];
+    for (attempt, delay_secs) in RETRY_DELAYS_SECS.iter().enumerate() {
+        if *delay_secs > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(*delay_secs)).await;
+        }
+        match port.deliver_to_channel(request.clone()).await {
+            Ok(_) => return,
+            Err(err) => {
+                warn!(
+                    "Failed to deliver pushed bot final result (attempt {}): bot_type={}, error={err}",
+                    attempt + 1,
+                    request.bot_type
+                );
+            }
+        }
+    }
+}
+
+/// Executes a bot turn natively on this runtime device (`bot_channel_run_turn`)
+/// and pushes completed plain-text segments, blocking interactions, and the
+/// final result directly to the account IM channel via `fleet_bot_deliver`.
+pub async fn run_bot_channel_turn(
+    request: openbitfun_product_domains::fleet::BotChannelRunTurnRequest,
+) -> Result<openbitfun_product_domains::fleet::BotChannelRunTurnResponse, String> {
+    use crate::service::remote_connect::remote_server::get_or_init_global_dispatcher;
+    use openbitfun_product_domains::fleet::{
+        BotChannelDeliverRequest, BotChannelDeliveryPayload, BotChannelRunTurnResponse,
+    };
+    use openbitfun_services_integrations::remote_connect::{
+        RemoteConnectSubmissionSource, RemoteDialogSubmitOutcome,
+    };
+
+    super::super::device::require_remote_control().map_err(|err| err.to_string())?;
+    let port = super::bot_fleet_port()
+        .ok_or_else(|| "Fleet delivery port is unavailable on this device".to_string())?;
+
+    let session_id = request.session_id.trim().to_string();
+    if session_id.is_empty() {
+        return Err("sessionId is required".to_string());
+    }
+    let reply_bot_type = request.reply_bot_type.trim().to_ascii_lowercase();
+    if reply_bot_type.is_empty() {
+        return Err("replyBotType is required".to_string());
+    }
+    let reply_chat_id = request.reply_chat_id.trim().to_string();
+    let turn_id = if request.turn_id.trim().is_empty() {
+        format!("turn_{}", uuid::Uuid::new_v4())
+    } else {
+        request.turn_id.trim().to_string()
+    };
+
+    let requested = request
+        .agent_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(agent_type) = crate::service_agent_runtime::CoreServiceAgentRuntime::bot_dialog_agent(
+        &session_id,
+        requested,
+    )
+    .await?
+    else {
+        return Err(strings_for(current_bot_language().await)
+            .acp_chat_unsupported
+            .into());
+    };
+    let mut image_contexts = Vec::with_capacity(request.image_contexts.len());
+    for raw in request.image_contexts {
+        let parsed: crate::agentic::image_analysis::ImageContextData = serde_json::from_value(raw)
+            .map_err(|err| format!("Invalid image context payload: {err}"))?;
+        image_contexts.push(parsed);
+    }
+
+    super::mark_bot_owned_turn(&turn_id);
+
+    let dispatcher = get_or_init_global_dispatcher();
+    let tracker = dispatcher.ensure_tracker(&session_id);
+    let event_rx = tracker.subscribe();
+
+    let submission = dispatcher
+        .send_message(
+            &session_id,
+            request.content,
+            Some(&agent_type),
+            image_contexts,
+            RemoteConnectSubmissionSource::Bot,
+            Some(turn_id.clone()),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+
+    if matches!(submission, RemoteDialogSubmitOutcome::Steered { .. }) {
+        return Ok(BotChannelRunTurnResponse {
+            status: "steered".to_string(),
+            turn_id,
+        });
+    }
+
+    let source_device_id = port
+        .local_device_id()
+        .await
+        .or_else(|| {
+            crate::service::remote_connect::DeviceIdentity::from_current_machine()
+                .ok()
+                .map(|identity| identity.device_id)
+        })
+        .unwrap_or_default();
+    let source_device_name = port
+        .navigator()
+        .await
+        .and_then(|nav| {
+            nav.devices
+                .into_iter()
+                .find(|device| device.is_client_device || device.device_id == source_device_id)
+                .map(|device| device.name)
+                .filter(|name| !name.trim().is_empty())
+        })
+        .or_else(|| {
+            crate::service::remote_connect::DeviceIdentity::from_current_machine()
+                .ok()
+                .map(|identity| identity.device_name)
+                .filter(|name| !name.trim().is_empty())
+        })
+        .unwrap_or_else(|| source_device_id.clone());
+
+    let chat_id_opt = (!reply_chat_id.is_empty()).then_some(reply_chat_id);
+    let spawned_turn_id = turn_id.clone();
+
+    tokio::spawn(async move {
+        let language = current_bot_language().await;
+        let s = strings_for(language);
+
+        let port_msg = port.clone();
+        let bot_type_msg = reply_bot_type.clone();
+        let chat_id_msg = chat_id_opt.clone();
+        let turn_id_msg = spawned_turn_id.clone();
+        let device_name_msg = source_device_name.clone();
+        let message_sender: BotTurnMessageSender = Arc::new(move |msg: BotTurnMessage| {
+            let port_msg = port_msg.clone();
+            let bot_type_msg = bot_type_msg.clone();
+            let chat_id_msg = chat_id_msg.clone();
+            let turn_id_msg = turn_id_msg.clone();
+            let device_name_msg = device_name_msg.clone();
+            Box::pin(async move {
+                let payload = match msg {
+                    BotTurnMessage::TextSegment(text) => {
+                        BotChannelDeliveryPayload::ProcessSegment {
+                            turn_id: turn_id_msg,
+                            text,
+                        }
+                    }
+                    BotTurnMessage::SystemNotice(text) => {
+                        let prefixed = if device_name_msg.trim().is_empty() {
+                            text
+                        } else {
+                            format!("{device_name_msg} · {text}")
+                        };
+                        BotChannelDeliveryPayload::SystemNotice {
+                            turn_id: turn_id_msg,
+                            text: prefixed,
+                        }
+                    }
+                };
+                if let Err(err) = port_msg
+                    .deliver_to_channel(BotChannelDeliverRequest {
+                        bot_type: bot_type_msg.clone(),
+                        chat_id: chat_id_msg,
+                        payload,
+                    })
+                    .await
+                {
+                    warn!(
+                        "Failed to push bot turn segment to account IM channel: bot_type={bot_type_msg}, error={err}"
+                    );
+                }
+            })
+        });
+
+        let port_int = port.clone();
+        let bot_type_int = reply_bot_type.clone();
+        let chat_id_int = chat_id_opt.clone();
+        let turn_id_int = spawned_turn_id.clone();
+        let session_id_int = session_id.clone();
+        let device_id_int = source_device_id.clone();
+        let device_name_int = source_device_name.clone();
+        let on_blocked_tool: BlockedToolCallback = Arc::new(move |tool| {
+            let port_int = port_int.clone();
+            let bot_type_int = bot_type_int.clone();
+            let chat_id_int = chat_id_int.clone();
+            let turn_id_int = turn_id_int.clone();
+            let session_id_int = session_id_int.clone();
+            let device_id_int = device_id_int.clone();
+            let device_name_int = device_name_int.clone();
+            Box::pin(async move {
+                let req = BotChannelDeliverRequest {
+                    bot_type: bot_type_int.clone(),
+                    chat_id: chat_id_int,
+                    payload: BotChannelDeliveryPayload::Interaction {
+                        turn_id: turn_id_int,
+                        session_id: session_id_int,
+                        source_device_id: device_id_int,
+                        source_device_name: device_name_int,
+                        tool_id: tool.id,
+                        tool_name: tool.name,
+                        status: tool.status,
+                        input_preview: tool.input_preview,
+                        tool_input: tool.tool_input,
+                    },
+                };
+                if let Err(err) = port_int.deliver_to_channel(req).await {
+                    warn!(
+                        "Failed to push bot interaction prompt to account IM channel: bot_type={bot_type_int}, error={err}"
+                    );
+                }
+            })
+        });
+
+        let result = watch_local_turn_events(
+            &dispatcher,
+            tracker,
+            event_rx,
+            &session_id,
+            &spawned_turn_id,
+            || true,
+            Some(on_blocked_tool),
+            Some(message_sender),
+            s,
+        )
+        .await;
+
+        let final_req = BotChannelDeliverRequest {
+            bot_type: reply_bot_type,
+            chat_id: chat_id_opt,
+            payload: BotChannelDeliveryPayload::FinalResult {
+                turn_id: spawned_turn_id,
+                session_id,
+                source_device_id,
+                display_text: result.display_text,
+                full_text: result.full_text,
+                completed_tool_ids: result.completed_remote_tools,
+            },
+        };
+        deliver_final_result_with_retry(port.as_ref(), final_req).await;
+    });
+
+    Ok(BotChannelRunTurnResponse {
+        status: "started".to_string(),
+        turn_id,
+    })
+}
 
 pub(crate) async fn execute_forwarded_turn(
     forward: ForwardRequest,
     interaction_handler: Option<BotInteractionHandler>,
-    message_sender: Option<BotMessageSender>,
-    verbose_mode: bool,
+    message_sender: Option<BotTurnMessageSender>,
     runtime_fence: &super::BotRuntimeFence,
     identity_epoch: u64,
 ) -> ForwardedTurnResult {
@@ -3673,7 +4327,6 @@ pub(crate) async fn execute_forwarded_turn(
         forward,
         interaction_handler,
         message_sender,
-        verbose_mode,
         runtime_fence,
         identity_epoch,
         None,
@@ -3686,8 +4339,7 @@ pub(crate) async fn execute_forwarded_turn(
 pub(crate) async fn execute_forwarded_turn_with_submission(
     forward: ForwardRequest,
     interaction_handler: Option<BotInteractionHandler>,
-    message_sender: Option<BotMessageSender>,
-    verbose_mode: bool,
+    message_sender: Option<BotTurnMessageSender>,
     runtime_fence: &super::BotRuntimeFence,
     identity_epoch: u64,
     submission_finished: Option<tokio::sync::oneshot::Sender<()>>,
@@ -3710,17 +4362,17 @@ pub(crate) async fn execute_forwarded_turn_with_submission(
         )
         .await;
     }
-    use crate::service::remote_connect::remote_server::{
-        get_or_init_global_dispatcher, TrackerEvent,
-    };
+    use crate::service::remote_connect::remote_server::get_or_init_global_dispatcher;
     use openbitfun_services_integrations::remote_connect::RemoteConnectSubmissionSource;
 
     let language = current_bot_language().await;
     let s = strings_for(language);
 
+    super::mark_bot_owned_turn(&forward.turn_id);
+
     let dispatcher = get_or_init_global_dispatcher();
     let tracker = dispatcher.ensure_tracker(&forward.session_id);
-    let mut event_rx = tracker.subscribe();
+    let event_rx = tracker.subscribe();
 
     let target_turn_id = forward.turn_id.clone();
 
@@ -3735,14 +4387,82 @@ pub(crate) async fn execute_forwarded_turn_with_submission(
         )
         .await;
     drop(submission_finished);
-    if let Err(e) = submission {
-        let msg = format!("{}{e}", s.send_failed_prefix);
-        return ForwardedTurnResult {
-            completed_remote_tools: Vec::new(),
-            display_text: msg.clone(),
-            full_text: msg,
-        };
+    match submission {
+        Err(e) => {
+            let msg = format!("{}{e}", s.send_failed_prefix);
+            return ForwardedTurnResult {
+                completed_remote_tools: Vec::new(),
+                display_text: msg.clone(),
+                full_text: msg,
+            };
+        }
+        // The message joined the running turn, whose own watcher reports the
+        // result; watching it here too would deliver that answer twice.
+        Ok(
+            openbitfun_services_integrations::remote_connect::RemoteDialogSubmitOutcome::Steered {
+                ..
+            },
+        ) => {
+            return ForwardedTurnResult {
+                completed_remote_tools: Vec::new(),
+                display_text: s.message_steered.to_string(),
+                full_text: String::new(),
+            };
+        }
+        Ok(_) => {}
     }
+
+    let on_blocked_tool = interaction_handler.map(|handler| -> BlockedToolCallback {
+        Arc::new(move |tool| {
+            let handler = handler.clone();
+            Box::pin(async move {
+                if let Some((view, pending_action)) = blocked_tool_interaction(&tool, s) {
+                    handler(BotInteractiveRequest {
+                        remote_target: None,
+                        reply: view.render_text_block(),
+                        actions: view.items.iter().cloned().map(BotAction::from).collect(),
+                        menu: view,
+                        pending_action,
+                    })
+                    .await;
+                }
+            })
+        })
+    });
+
+    watch_local_turn_events(
+        &dispatcher,
+        tracker,
+        event_rx,
+        &forward.session_id,
+        &target_turn_id,
+        || runtime_fence.is_lifecycle_current() && runtime_fence.identity_epoch() == identity_epoch,
+        on_blocked_tool,
+        message_sender,
+        s,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn watch_local_turn_events<F>(
+    dispatcher: &crate::service::remote_connect::remote_server::RemoteExecutionDispatcher,
+    tracker: Arc<openbitfun_services_integrations::remote_connect::RemoteSessionStateTracker>,
+    mut event_rx: tokio::sync::broadcast::Receiver<
+        crate::service::remote_connect::remote_server::TrackerEvent,
+    >,
+    session_id: &str,
+    target_turn_id: &str,
+    is_current: F,
+    on_blocked_tool: Option<BlockedToolCallback>,
+    message_sender: Option<BotTurnMessageSender>,
+    s: &'static BotStrings,
+) -> ForwardedTurnResult
+where
+    F: Fn() -> bool,
+{
+    use crate::service::remote_connect::remote_server::TrackerEvent;
+    use openbitfun_services_integrations::remote_connect::bot::delivery::TurnSegmentAccumulator;
 
     // No wall-clock cap: a long turn keeps running on this host, so the chat
     // is told once that it is still running and receives the result when the
@@ -3774,259 +4494,254 @@ pub(crate) async fn execute_forwarded_turn_with_submission(
         display_text: notice.to_string(),
         full_text: String::new(),
     };
-    {
-        let mut response = String::new();
-        let mut thinking_buf = String::new();
 
-        let streams_our_turn = || {
-            tracker
-                .snapshot_active_turn()
-                .map(|st| st.turn_id == target_turn_id)
-                .unwrap_or(false)
-        };
+    let mut segments = TurnSegmentAccumulator::default();
 
-        loop {
-            let received = tokio::select! {
-                received = event_rx.recv() => received,
-                _ = tick.tick() => {
-                    if !runtime_fence.is_lifecycle_current()
-                        || runtime_fence.identity_epoch() != identity_epoch
-                    {
-                        return ForwardedTurnResult {
-                            completed_remote_tools: Vec::new(),
-                            display_text: String::new(),
-                            full_text: String::new(),
-                        };
+    let streams_our_turn = || {
+        tracker
+            .snapshot_active_turn()
+            .map(|st| st.turn_id == target_turn_id)
+            .unwrap_or(false)
+    };
+
+    loop {
+        let received = tokio::select! {
+            received = event_rx.recv() => received,
+            _ = tick.tick() => {
+                if !is_current() {
+                    return ForwardedTurnResult {
+                        completed_remote_tools: Vec::new(),
+                        display_text: String::new(),
+                        full_text: String::new(),
+                    };
+                }
+                let snapshot = tracker.snapshot_active_turn();
+                let ours_active = snapshot
+                    .as_ref()
+                    .is_some_and(|turn| turn.turn_id == target_turn_id);
+                let other_running = snapshot.as_ref().is_some_and(|turn| {
+                    turn.turn_id != target_turn_id && turn.status == "active"
+                });
+                let settled = match snapshot.filter(|turn| turn.turn_id == target_turn_id) {
+                    Some(turn) => {
+                        present_blocked_tools_via_callback(
+                            &turn.tools,
+                            &mut interactions,
+                            on_blocked_tool.as_ref(),
+                        )
+                        .await;
+                        match turn.status.as_str() {
+                            "failed" => {
+                                return failed(&interactions, &turn.error.unwrap_or_default())
+                            }
+                            "cancelled" => return cancelled(&interactions),
+                            "completed" => true,
+                            _ => false,
+                        }
                     }
-                    let snapshot = tracker.snapshot_active_turn();
-                    let ours_active = snapshot
-                        .as_ref()
-                        .is_some_and(|turn| turn.turn_id == target_turn_id);
-                    let other_running = snapshot.as_ref().is_some_and(|turn| {
-                        turn.turn_id != target_turn_id && turn.status == "active"
-                    });
-                    let settled = match snapshot.filter(|turn| turn.turn_id == target_turn_id) {
-                        Some(turn) => {
-                            present_blocked_tools(
-                                &turn.tools,
-                                None,
-                                &mut interactions,
-                                interaction_handler.as_ref(),
-                                s,
-                            )
-                            .await;
-                            match turn.status.as_str() {
-                                "failed" => {
-                                    return failed(&interactions, &turn.error.unwrap_or_default())
+                    // Another turn is running: ours is queued behind it or
+                    // settled already, and is read once nothing runs.
+                    None if other_running && local_session_busy_or_queued(session_id) => false,
+                    None if last_settle_probe.elapsed() >= LOCAL_SETTLE_PROBE => {
+                        last_settle_probe = std::time::Instant::now();
+                        let probe =
+                            probe_local_turn(dispatcher, session_id, target_turn_id).await;
+                        // Without a wall-clock cap the watcher must end on
+                        // facts instead of probing forever.
+                        match settle_watch.observe(probe, local_session_busy_or_queued(session_id))
+                        {
+                            LocalSettleVerdict::Wait => false,
+                            LocalSettleVerdict::Settled(turn) => match turn.status.as_str() {
+                                "failed" | "error" => {
+                                    return failed(
+                                        &interactions,
+                                        &turn.error.unwrap_or_default(),
+                                    )
                                 }
                                 "cancelled" => return cancelled(&interactions),
-                                "completed" => true,
-                                _ => false,
+                                _ => true,
+                            },
+                            LocalSettleVerdict::SessionUnavailable => {
+                                warn!(
+                                    "Bot turn watcher ended: session is no longer available on this host: session_id={}, turn_id={}",
+                                    session_id, target_turn_id
+                                );
+                                // The turn was not cancelled; say what is known.
+                                return ended(&interactions, s.session_unavailable_on_host);
                             }
-                        }
-                        // Another turn is running: ours is queued behind it or
-                        // settled already, and is read once nothing runs.
-                        None if other_running
-                            && local_session_busy_or_queued(&forward.session_id) =>
-                        {
-                            false
-                        }
-                        None if last_settle_probe.elapsed() >= LOCAL_SETTLE_PROBE => {
-                            last_settle_probe = std::time::Instant::now();
-                            let probe =
-                                probe_local_turn(&dispatcher, &forward.session_id, &target_turn_id)
-                                    .await;
-                            // Without a wall-clock cap the watcher must end on
-                            // facts instead of probing forever.
-                            match settle_watch
-                                .observe(probe, local_session_busy_or_queued(&forward.session_id))
-                            {
-                                LocalSettleVerdict::Wait => false,
-                                LocalSettleVerdict::Settled(turn) => match turn.status.as_str() {
-                                    "failed" | "error" => {
-                                        return failed(
-                                            &interactions,
-                                            &turn.error.unwrap_or_default(),
-                                        )
-                                    }
-                                    "cancelled" => return cancelled(&interactions),
-                                    _ => true,
-                                },
-                                LocalSettleVerdict::SessionUnavailable => {
-                                    warn!(
-                                        "Bot turn watcher ended: session is no longer available on this host: session_id={}, turn_id={}",
-                                        forward.session_id, target_turn_id
-                                    );
-                                    // The turn was not cancelled; say what is known.
-                                    return ended(&interactions, s.session_unavailable_on_host);
-                                }
-                                LocalSettleVerdict::NotRun => {
-                                    warn!(
-                                        "Bot turn watcher ended: turn is neither queued nor running on this host: session_id={}, turn_id={}",
-                                        forward.session_id, target_turn_id
-                                    );
-                                    return ended(&interactions, s.turn_not_run);
-                                }
-                            }
-                        }
-                        None => false,
-                    };
-                    if settled {
-                        // Keep streamed text that is still queued behind the
-                        // settlement observed here.
-                        while let Ok(event) = event_rx.try_recv() {
-                            if let TrackerEvent::TextChunk(text) = event {
-                                if streams_our_turn() {
-                                    response.push_str(&text);
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    // Only a turn seen running is said to be still running; a
-                    // message still queued behind other work is not.
-                    if !still_running_sent
-                        && ours_active
-                        && started.elapsed() >= STILL_RUNNING_NOTICE_AFTER
-                    {
-                        still_running_sent = true;
-                        if let Some(sender) = message_sender.as_ref() {
-                            sender(s.turn_still_running.to_string()).await;
-                        }
-                    }
-                    continue;
-                }
-            };
-            match received {
-                Ok(event) => match event {
-                    TrackerEvent::ThinkingChunk(chunk) => {
-                        if !streams_our_turn() {
-                            continue;
-                        }
-                        thinking_buf.push_str(&chunk);
-                    }
-                    TrackerEvent::ThinkingEnd => {
-                        if !streams_our_turn() {
-                            continue;
-                        }
-                        if verbose_mode && !thinking_buf.trim().is_empty() {
-                            if let Some(sender) = message_sender.as_ref() {
-                                let content = truncate_at_char_boundary(&thinking_buf, 500);
-                                let msg = format!("[{}] {}", s.thinking_label, content);
-                                sender(msg).await;
-                            }
-                        }
-                        thinking_buf.clear();
-                    }
-                    TrackerEvent::TextChunk(t) => {
-                        if !streams_our_turn() {
-                            continue;
-                        }
-                        response.push_str(&t);
-                    }
-                    TrackerEvent::ToolStarted {
-                        tool_id,
-                        tool_name,
-                        params,
-                    } => {
-                        if !streams_our_turn() {
-                            continue;
-                        }
-                        // Only AskUserQuestion needs an IM-side prompt; every
-                        // other tool call is internal and not surfaced to the
-                        // user (verbose mode keeps thinking summaries only —
-                        // see ToolCompleted handler below).
-                        if tool_name == "AskUserQuestion" {
-                            if let Some(questions_value) =
-                                params.and_then(|p| p.get("questions").cloned())
-                            {
-                                if let Ok(questions) =
-                                    serde_json::from_value::<Vec<BotQuestion>>(questions_value)
-                                {
-                                    let view = build_question_view(s, &questions, 0, false);
-                                    let actions: Vec<BotAction> =
-                                        view.items.iter().cloned().map(BotAction::from).collect();
-                                    let request = BotInteractiveRequest {
-                                        remote_target: None,
-                                        reply: view.render_text_block(),
-                                        actions,
-                                        menu: view,
-                                        pending_action: PendingAction::AskUserQuestion {
-                                            tool_id: tool_id.clone(),
-                                            questions,
-                                            current_index: 0,
-                                            answers: Vec::new(),
-                                            awaiting_custom_text: false,
-                                            pending_answer: None,
-                                        },
-                                    };
-                                    if let Some(handler) = interaction_handler.as_ref() {
-                                        handler(request).await;
-                                        interactions.record(&tool_id);
-                                    }
-                                }
+                            LocalSettleVerdict::NotRun => {
+                                warn!(
+                                    "Bot turn watcher ended: turn is neither queued nor running on this host: session_id={}, turn_id={}",
+                                    session_id, target_turn_id
+                                );
+                                return ended(&interactions, s.turn_not_run);
                             }
                         }
                     }
-                    TrackerEvent::ToolCompleted { .. } => {
-                        // Verbose mode used to push a `[ToolName] params => OK 627ms`
-                        // line for every tool call. That is noisy on IM channels
-                        // (especially WeChat where each line costs a context_token
-                        // slot) and provides little value to the end user — they
-                        // only care about the thinking summary and the final
-                        // answer. Drop the tool-call notifications entirely while
-                        // keeping `ThinkingEnd` summaries for verbose mode.
-                    }
-                    TrackerEvent::TurnCompleted { turn_id } => {
-                        if turn_id == target_turn_id {
-                            break;
+                    None => false,
+                };
+                if settled {
+                    // Keep streamed text that is still queued behind the
+                    // settlement observed here.
+                    while let Ok(event) = event_rx.try_recv() {
+                        if let TrackerEvent::TextChunk(text) = event {
+                            if streams_our_turn() {
+                                segments.push_chunk(&text);
+                            }
                         }
                     }
-                    TrackerEvent::TurnFailed { turn_id, error } => {
-                        if turn_id == target_turn_id {
-                            return failed(&interactions, &error);
-                        }
-                    }
-                    TrackerEvent::TurnCancelled { turn_id } => {
-                        if turn_id == target_turn_id {
-                            return cancelled(&interactions);
-                        }
-                    }
-                },
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    log::warn!("Bot event receiver lagged by {n} events");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     break;
                 }
+                // Only a turn seen running is said to be still running; a
+                // message still queued behind other work is not.
+                if !still_running_sent
+                    && ours_active
+                    && started.elapsed() >= STILL_RUNNING_NOTICE_AFTER
+                {
+                    still_running_sent = true;
+                    if let Some(sender) = message_sender.as_ref() {
+                        sender(BotTurnMessage::SystemNotice(
+                            s.turn_still_running.to_string(),
+                        ))
+                        .await;
+                    }
+                }
+                continue;
+            }
+        };
+        match received {
+            Ok(event) => match event {
+                TrackerEvent::ThinkingChunk(_) => {
+                    if !streams_our_turn() {
+                        continue;
+                    }
+                    // If the model emitted plain text and then began a new
+                    // interleaved thinking block, that plain-text segment
+                    // is complete and can be sent right away.
+                    if let Some(seg) = segments.finish_in_progress_segment() {
+                        if let Some(sender) = message_sender.as_ref() {
+                            sender(BotTurnMessage::TextSegment(seg)).await;
+                        }
+                    }
+                }
+                TrackerEvent::ThinkingEnd => {
+                    // Thinking summaries are intentionally not sent to IM
+                    // chats; users receive each completed plain-text segment
+                    // live instead.
+                }
+                TrackerEvent::TextChunk(t) => {
+                    if !streams_our_turn() {
+                        continue;
+                    }
+                    segments.push_chunk(&t);
+                }
+                TrackerEvent::ModelRoundAttemptSuperseded { turn_id } => {
+                    if turn_id == target_turn_id {
+                        segments.discard_current_attempt();
+                    }
+                }
+                TrackerEvent::ModelRoundStarted { turn_id } => {
+                    if turn_id == target_turn_id {
+                        if let Some(seg) = segments.finish_in_progress_segment() {
+                            if let Some(sender) = message_sender.as_ref() {
+                                sender(BotTurnMessage::TextSegment(seg)).await;
+                            }
+                        }
+                    }
+                }
+                TrackerEvent::ModelRoundCompleted {
+                    turn_id,
+                    has_tool_calls,
+                } => {
+                    if turn_id == target_turn_id && has_tool_calls {
+                        if let Some(seg) = segments.finish_in_progress_segment() {
+                            if let Some(sender) = message_sender.as_ref() {
+                                sender(BotTurnMessage::TextSegment(seg)).await;
+                            }
+                        }
+                    }
+                }
+                TrackerEvent::ToolStarted {
+                    tool_id,
+                    tool_name,
+                    params,
+                } => {
+                    if !streams_our_turn() {
+                        continue;
+                    }
+                    // Flush any plain-text segment preceding the tool call
+                    // if ModelRoundCompleted was not emitted before ToolStarted.
+                    if let Some(seg) = segments.finish_in_progress_segment() {
+                        if let Some(sender) = message_sender.as_ref() {
+                            sender(BotTurnMessage::TextSegment(seg)).await;
+                        }
+                    }
+                    if tool_name == "AskUserQuestion" {
+                        let tool =
+                            openbitfun_services_integrations::remote_connect::RemoteToolStatus {
+                                id: tool_id.clone(),
+                                name: tool_name,
+                                status: "running".to_string(),
+                                duration_ms: None,
+                                start_ms: None,
+                                input_preview: None,
+                                tool_input: params,
+                                plan: None,
+                            };
+                        if tool_is_user_blocking(&tool) && interactions.presentation_due(&tool_id) {
+                            if let Some(callback) = on_blocked_tool.as_ref() {
+                                callback(tool).await;
+                                interactions.record(&tool_id);
+                            }
+                        }
+                    }
+                }
+                TrackerEvent::ToolCompleted { .. } => {}
+                TrackerEvent::TurnCompleted { turn_id } => {
+                    if turn_id == target_turn_id {
+                        break;
+                    }
+                }
+                TrackerEvent::TurnFailed { turn_id, error } => {
+                    if turn_id == target_turn_id {
+                        return failed(&interactions, &error);
+                    }
+                }
+                TrackerEvent::TurnCancelled { turn_id } => {
+                    if turn_id == target_turn_id {
+                        return cancelled(&interactions);
+                    }
+                }
+            },
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                log::warn!("Bot event receiver lagged by {n} events");
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                break;
             }
         }
+    }
 
-        // Read the submitted turn by identity. Another controller may already
-        // have started the next turn and replaced the tracker's text buffer.
-        let full_text = read_local_turn(&dispatcher, &forward.session_id, &target_turn_id)
-            .await
-            .map(|turn| turn.text)
-            .filter(|text| !text.is_empty())
-            .unwrap_or(response);
+    // Read the submitted turn by identity. Another controller may already
+    // have started the next turn and replaced the tracker's text buffer.
+    let observed = read_local_turn(dispatcher, session_id, target_turn_id).await;
+    let finalized = segments.finalize(
+        observed.as_ref().map(|turn| turn.text_segments.as_slice()),
+        observed.as_ref().map(|turn| turn.text.as_str()),
+    );
 
-        // Do NOT truncate here. Each IM adapter knows its own per-message
-        // size limit and chunks accordingly (e.g. WeChat splits via
-        // `chunk_text_for_weixin`, Telegram chunks at 4096 chars). A global
-        // 4000-char hard cut here would silently drop the tail of long
-        // replies (e.g. PPT outlines, code reviews) and confuse users with
-        // a "(truncated)" suffix they cannot recover from.
-        let display_text = full_text.clone();
+    let display_text = if !finalized.unsent_tail.is_empty() {
+        finalized.unsent_tail
+    } else if finalized.sent_live_count > 0 {
+        String::new()
+    } else {
+        s.no_response.to_string()
+    };
 
-        ForwardedTurnResult {
-            completed_remote_tools: interactions.tool_ids(),
-            display_text: if display_text.is_empty() {
-                s.no_response.to_string()
-            } else {
-                display_text
-            },
-            full_text,
-        }
+    ForwardedTurnResult {
+        completed_remote_tools: interactions.tool_ids(),
+        display_text,
+        full_text: finalized.full_text,
     }
 }
 
@@ -4301,7 +5016,7 @@ async fn present_blocked_tools(
 async fn execute_remote_forward(
     forward: ForwardRequest,
     interaction_handler: Option<BotInteractionHandler>,
-    message_sender: Option<BotMessageSender>,
+    message_sender: Option<BotTurnMessageSender>,
     fence: &super::BotRuntimeFence,
     epoch: u64,
     submission_finished: Option<tokio::sync::oneshot::Sender<()>>,
@@ -4331,6 +5046,15 @@ async fn execute_remote_forward(
         return empty();
     }
     let turn_id = match sent {
+        Ok(reply)
+            if reply["resp"] == "steering_accepted" && reply["session_id"] == target.session_id =>
+        {
+            return ForwardedTurnResult {
+                completed_remote_tools: Vec::new(),
+                display_text: s.message_steered.to_string(),
+                full_text: String::new(),
+            };
+        }
         Ok(reply)
             if reply["resp"] == "message_sent" && reply["session_id"] == target.session_id =>
         {
@@ -4367,12 +5091,16 @@ async fn execute_remote_forward(
     let mut version = 0;
     let mut interactions = TurnInteractions::default();
     let mut reachability = RemoteReachability::default();
+    let mut delivered_remote_segments: usize = 0;
     let notify = |text: String| {
         let sender = message_sender.clone();
         let device_name = target.device_name.clone();
         async move {
             if let Some(sender) = sender {
-                sender(format!("{device_name} · {text}")).await;
+                sender(BotTurnMessage::SystemNotice(format!(
+                    "{device_name} · {text}"
+                )))
+                .await;
             }
         }
     };
@@ -4410,6 +5138,11 @@ async fn execute_remote_forward(
                                 format!("{}{}", s.error_prefix, turn.error.unwrap_or_default())
                             }
                             "cancelled" => s.task_cancelled.to_string(),
+                            _ if delivered_remote_segments > 0
+                                && turn.text_segments.len() >= delivered_remote_segments =>
+                            {
+                                turn.text_segments[delivered_remote_segments..].join("\n\n")
+                            }
                             _ if turn.text.is_empty() => s.no_response.to_string(),
                             _ => turn.text.clone(),
                         };
@@ -4418,6 +5151,18 @@ async fn execute_remote_forward(
                             display_text,
                             full_text: turn.text,
                         };
+                    }
+                    // Emit newly completed plain-text segments while the remote
+                    // turn is still running (each segment followed by a tool or
+                    // steering boundary in the remote active turn items).
+                    while delivered_remote_segments < turn.completed_segment_count {
+                        let seg = &turn.text_segments[delivered_remote_segments];
+                        if !seg.is_empty() {
+                            if let Some(sender) = message_sender.as_ref() {
+                                sender(BotTurnMessage::TextSegment(seg.clone())).await;
+                            }
+                        }
+                        delivered_remote_segments += 1;
                     }
                     present_blocked_tools(
                         &turn.tools,
@@ -4534,17 +5279,6 @@ fn remote_tool_view(tool_id: &str, description: &str, s: &'static BotStrings) ->
             MenuItem::primary(s.tool_approve, format!("approve-tool:{tool_id}")),
             MenuItem::default(s.tool_reject, format!("reject-tool:{tool_id}")),
         ])
-}
-
-fn truncate_at_char_boundary(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        return s.to_string();
-    }
-    let mut end = max_len;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &s[..end])
 }
 
 // ── Tests ─────────────────────────────────────────────────────────
@@ -5048,7 +5782,7 @@ mod parse_command_tests {
         ));
         assert!(matches!(
             parse_command("/new_cowork_session"),
-            BotCommand::NewCoworkSession
+            BotCommand::NewCodeSession
         ));
         assert!(matches!(
             parse_command("/new_claw_session"),
@@ -5072,7 +5806,7 @@ mod parse_command_tests {
     #[test]
     fn cancel_aliases() {
         assert!(matches!(
-            parse_command("/cancel"),
+            parse_command("/stop"),
             BotCommand::CancelTask(None)
         ));
         match parse_command("/cancel_task turn_abc") {
@@ -5152,7 +5886,8 @@ mod state_tests {
                 "token".into(),
                 String::new(),
                 [5; 32],
-            ),
+            )
+            .into(),
         };
         let ids = vec!["approval-a".to_string()];
         assert!(retire_completed_remote_tools(&mut state, Some(&remote), &ids).is_none());
@@ -5458,29 +6193,105 @@ mod state_tests {
 }
 
 #[cfg(test)]
+pub(super) mod mesh_fixture {
+    //! A process-wide fake mesh route for bot tests: each test registers a
+    //! device under a fresh id and answers its `RemoteCommand`s, so tests
+    //! that run at the same time never share a device.
+    use crate::service::remote_connect::mesh_route::{
+        install_mesh_route, AccountDeviceMeshRoute, CAPABILITY_REMOTE_COMMAND_V1,
+        OBP_REMOTE_COMMAND,
+    };
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, Once, OnceLock};
+
+    /// Answers one `RemoteCommand`; `Err` is a failed mesh call.
+    pub(crate) type Responder = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
+    pub(crate) type Calls = Arc<Mutex<Vec<Value>>>;
+
+    fn devices() -> &'static Mutex<HashMap<String, (Responder, Calls)>> {
+        static DEVICES: OnceLock<Mutex<HashMap<String, (Responder, Calls)>>> = OnceLock::new();
+        DEVICES.get_or_init(Default::default)
+    }
+
+    struct FixtureMesh;
+
+    #[async_trait::async_trait]
+    impl AccountDeviceMeshRoute for FixtureMesh {
+        async fn call(
+            &self,
+            device_id: &str,
+            required_capability: &str,
+            command: &str,
+            args: Value,
+        ) -> Option<Result<Value, String>> {
+            let (respond, calls) = devices().lock().unwrap().get(device_id).cloned()?;
+            assert_eq!(required_capability, CAPABILITY_REMOTE_COMMAND_V1);
+            assert_eq!(command, OBP_REMOTE_COMMAND);
+            let command = args["command"].clone();
+            calls.lock().unwrap().push(command.clone());
+            Some(respond(&command))
+        }
+    }
+
+    /// Registers a device answering with `respond`; returns its id and the
+    /// commands it receives.
+    pub(crate) fn register(respond: Responder) -> (String, Calls) {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| install_mesh_route(Arc::new(FixtureMesh)));
+        let device_id = format!("fixture-{}", uuid::Uuid::new_v4());
+        let calls = Calls::default();
+        devices()
+            .lock()
+            .unwrap()
+            .insert(device_id.clone(), (respond, calls.clone()));
+        (device_id, calls)
+    }
+}
+
+#[cfg(test)]
 mod menu_tests {
     use super::*;
 
     #[test]
-    fn main_menu_assistant_has_five_items() {
-        let state = BotChatState::new("c".into());
-        let view = main_menu_view(&state, strings_for(BotLanguage::ZhCN));
-        assert_eq!(view.items.len(), 5);
-        assert!(view.items.iter().any(|i| i.command == "/new"));
-        assert!(view.items.iter().any(|i| i.command == "/resume"));
-        assert!(view.items.iter().any(|i| i.command == "/switch"));
-        assert!(view.items.iter().any(|i| i.command == "/devices"));
-        assert!(view.items.iter().any(|i| i.command == "/settings"));
-    }
-
-    #[test]
-    fn main_menu_expert_has_six_items() {
+    fn main_menu_lists_mode_switch_and_help_after_devices() {
         let mut state = BotChatState::new("c".into());
-        state.display_mode = BotDisplayMode::Pro;
-        let view = main_menu_view(&state, strings_for(BotLanguage::ZhCN));
-        assert_eq!(view.items.len(), 6);
-        assert!(view.items.iter().any(|i| i.command == "/new_code_session"));
-        assert!(view.items.iter().any(|i| i.command == "/devices"));
+        let s = strings_for(BotLanguage::ZhCN);
+        for (mode, new_session, switch, label) in [
+            (
+                BotDisplayMode::Pro,
+                "/new_code_session",
+                "/assistant",
+                s.item_switch_to_assistant,
+            ),
+            (
+                BotDisplayMode::Assistant,
+                "/new",
+                "/expert",
+                s.item_switch_to_expert,
+            ),
+        ] {
+            state.display_mode = mode;
+            let view = main_menu_view(&state, s);
+            assert_eq!(
+                view.numeric_commands(),
+                [
+                    new_session,
+                    "/resume",
+                    "/switch",
+                    "/model",
+                    "/devices",
+                    switch,
+                    "/help"
+                ]
+            );
+            let text = view.render_plain_text(BotLanguage::ZhCN);
+            assert!(
+                text.contains(&format!("5. 设备\n6. {label}\n7. 帮助")),
+                "{text}"
+            );
+            assert!(!text.contains("设置"), "{text}");
+        }
     }
 
     /// Main menu must NOT surface the random session UUID tail. The user
@@ -5697,6 +6508,149 @@ mod menu_tests {
         assert!(!text.contains("3. 返回"), "{text}");
         assert!(text.contains("发送 0 返回"), "{text}");
     }
+
+    #[tokio::test]
+    async fn main_menu_numbers_switch_both_ways_and_open_help_on_selected_device() {
+        let mut state = BotChatState::new("c".into());
+        state.paired = true;
+        state.display_mode = BotDisplayMode::Pro;
+        state.select_remote_device(RemoteDeviceTarget {
+            device_id: "mac".into(),
+            device_name: "MacBookPro".into(),
+        });
+        let s = strings_for(current_bot_language().await);
+        let main = handle_command(&mut state, BotCommand::Menu, vec![]).await;
+        assert_eq!(main.actions[5].command, "/assistant");
+        assert_eq!(main.actions[6].command, "/help");
+
+        let assistant = handle_command(&mut state, parse_command("6"), vec![]).await;
+        assert_eq!(state.display_mode, BotDisplayMode::Assistant);
+        assert_eq!(assistant.actions[5].command, "/expert");
+        let help = handle_command(&mut state, parse_command("7"), vec![]).await;
+        assert_eq!(help.menu.body.as_deref(), Some(s.help_body));
+        assert_eq!(
+            &help.menu.numeric_commands()[..6],
+            &assistant.menu.numeric_commands()[..6]
+        );
+        assert_eq!(help.actions[6].command, "/menu");
+
+        let back = handle_command(&mut state, parse_command("7"), vec![]).await;
+        assert_eq!(back.menu.title, s.main_title_assistant);
+        assert!(back.reply.contains("MacBookPro"));
+        let expert = handle_command(&mut state, parse_command("6"), vec![]).await;
+        assert_eq!(state.display_mode, BotDisplayMode::Pro);
+        assert_eq!(expert.menu.numeric_commands(), main.menu.numeric_commands());
+    }
+
+    #[test]
+    fn model_selection_buttons_use_numeric_commands_and_remote_context_shows_device_and_workspace()
+    {
+        let mut state = BotChatState::new("c".into());
+        state.display_mode = BotDisplayMode::Pro;
+        state.select_remote_device(RemoteDeviceTarget {
+            device_id: "mac".into(),
+            device_name: "MacBookPro".into(),
+        });
+        state.current_workspace = Some(BotWorkspaceRef::local("/work/OpenBitFun"));
+        let s = strings_for(BotLanguage::ZhCN);
+        let main = main_menu_view(&state, s);
+        let body = main.body.as_deref().unwrap_or("");
+        assert!(body.contains("MacBookPro"), "{body}");
+        assert!(body.contains("OpenBitFun"), "{body}");
+
+        let options = vec![
+            ("primary".to_string(), "主力模型".to_string()),
+            (
+                "fleet:mac/gpt-5".to_string(),
+                "gpt-5 (MacBookPro)".to_string(),
+            ),
+        ];
+        let model_view = model_selection_view(&None, &options, s);
+        assert_eq!(model_view.items[0].command, "1");
+        assert_eq!(model_view.items[1].command, "2");
+        assert_eq!(model_view.items[2].command, "/menu");
+    }
+
+    #[tokio::test]
+    async fn non_blocking_pickers_escape_cleanly_and_enforce_retry_limit() {
+        let mut state = BotChatState::new("c".into());
+        state.paired = true;
+
+        // 1. Out-of-range numeric replies increment pending_invalid_count and
+        // auto-return to main menu after PENDING_INVALID_LIMIT retries.
+        state.set_pending(PendingAction::SelectDevice {
+            options: vec![("local".into(), "Local".into())],
+        });
+        handle_command(&mut state, BotCommand::NumberSelection(9), vec![]).await;
+        assert_eq!(state.pending_invalid_count, 1);
+        assert!(state.pending_action.is_some());
+        handle_command(&mut state, BotCommand::NumberSelection(9), vec![]).await;
+        assert_eq!(state.pending_invalid_count, 2);
+        assert!(state.pending_action.is_some());
+        handle_command(&mut state, BotCommand::NumberSelection(9), vec![]).await;
+        assert!(
+            state.pending_action.is_none(),
+            "third invalid numeric reply must clear the picker and return to main menu"
+        );
+
+        // 2. Explicit command clears an active non-blocking picker cleanly.
+        state.set_pending(PendingAction::SelectDevice {
+            options: vec![("local".into(), "Local".into())],
+        });
+        let legacy = handle_command(&mut state, parse_command("/settings"), vec![]).await;
+        assert!(state.pending_action.is_none());
+        let s = strings_for(current_bot_language().await);
+        assert_eq!(
+            legacy.menu.numeric_commands(),
+            main_menu_view(&state, s).numeric_commands()
+        );
+
+        // 3. Expired picker intercepts bare numbers, but lets explicit commands run.
+        state.set_pending(PendingAction::SelectDevice {
+            options: vec![("local".into(), "Local".into())],
+        });
+        state.pending_expires_at = 0;
+        let expired_num = handle_command(&mut state, BotCommand::NumberSelection(1), vec![]).await;
+        assert!(state.pending_action.is_none());
+        assert!(expired_num.menu.items.iter().any(|i| i.command == "/model"));
+
+        state.set_pending(PendingAction::SelectDevice {
+            options: vec![("local".into(), "Local".into())],
+        });
+        state.pending_expires_at = 0;
+        let direct_cmd = handle_command(&mut state, BotCommand::Help, vec![]).await;
+        assert!(state.pending_action.is_none());
+        assert_eq!(direct_cmd.menu.body.as_deref(), Some(s.help_body));
+
+        // 4. Natural chat message escapes a non-blocking picker instead of
+        // being discarded as invalid input.
+        state.current_session_id = Some("session-1".into());
+        state.set_pending(PendingAction::SelectDevice {
+            options: vec![("local".into(), "Local".into())],
+        });
+        let chat = handle_command(
+            &mut state,
+            BotCommand::ChatMessage("Check the build status".into()),
+            vec![],
+        )
+        .await;
+        assert!(state.pending_action.is_none());
+        assert!(
+            chat.forward_to_session.is_some(),
+            "chat message should escape a non-blocking picker and forward directly"
+        );
+
+        // 5. Legacy /verbose command does not mutate behavior and returns notice.
+        let verbose_res = handle_command(&mut state, BotCommand::SetVerbose(true), vec![]).await;
+        assert_eq!(
+            verbose_res.menu.body.as_deref(),
+            Some(s.stream_auto_mode_notice)
+        );
+        assert_eq!(
+            verbose_res.menu.numeric_commands(),
+            legacy.menu.numeric_commands()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5735,7 +6689,8 @@ mod handle_chat_tests {
                 "old-token".into(),
                 String::new(),
                 [3; 32],
-            ),
+            )
+            .into(),
         };
         let forward = ForwardRequest {
             remote_target: Some(target),
@@ -5750,7 +6705,6 @@ mod handle_chat_tests {
             forward,
             None,
             None,
-            false,
             &fence,
             fence.identity_epoch() + 1,
             Some(submission_finished),
@@ -5785,7 +6739,8 @@ mod handle_chat_tests {
                         "test-secret-token".into(),
                         String::new(),
                         [5; 32],
-                    ),
+                    )
+                    .into(),
                 }),
                 reply: view.render_text_block(),
                 actions: vec![],
@@ -5832,7 +6787,8 @@ mod handle_chat_tests {
                         "test".into(),
                         String::new(),
                         [5; 32],
-                    ),
+                    )
+                    .into(),
                 }),
                 reply: menu.render_text_block(),
                 actions: vec![],
@@ -5881,157 +6837,99 @@ mod handle_chat_tests {
     }
 
     async fn assert_remote_question_round_trip(supports_interaction: bool) {
-        use openbitfun_services_integrations::remote_connect::{device_crypto, encryption};
-        use std::sync::{Arc, Mutex};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let relay_url = format!("http://{}", listener.local_addr().unwrap());
-        let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let observed = calls.clone();
-        let peer_secret = [11u8; 32];
-        let local_secret = [7u8; 32];
-        let public = device_crypto::public_key_base64(&peer_secret);
-        let key = device_crypto::derive_message_key(
-            &peer_secret,
-            &device_crypto::public_key(&local_secret),
-        )
-        .unwrap();
-        let server = tokio::spawn(async move {
-            use futures::{SinkExt, StreamExt};
-            use tokio_tungstenite::tungstenite::{
-                handshake::derive_accept_key, protocol::Role, Message,
-            };
-            let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let mut clients = tokio::task::JoinSet::new();
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let public = public.clone();
-                let observed = observed.clone();
-                let polls = polls.clone();
-                clients.spawn(async move {
-                    let mut bytes = Vec::new();
-                    let header_end = loop {
-                        let mut block = [0u8; 4096];
-                        let count = socket.read(&mut block).await.unwrap();
-                        if count == 0 { return; }
-                        bytes.extend_from_slice(&block[..count]);
-                        if let Some(end) = bytes.windows(4).position(|v| v == b"\r\n\r\n") { break end + 4; }
-                        assert!(bytes.len() < 128 * 1024);
-                    };
-                    let header = std::str::from_utf8(&bytes[..header_end]).unwrap();
-                    if header.starts_with("GET /api/devices/device-a/key ") {
-                        let reply = serde_json::json!({"device_id":"device-a","public_key":public}).to_string();
-                        let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply);
-                        socket.write_all(http.as_bytes()).await.unwrap();
-                        return;
+        use std::sync::Arc;
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (device_id, calls) = super::mesh_fixture::register(Arc::new(move |command: &Value| {
+            let response = match command["cmd"].as_str().unwrap() {
+                "send_message" => {
+                    assert_eq!(command["session_id"], "session-a");
+                    assert_eq!(
+                        command["image_contexts"][0]["data_url"],
+                        "data:image/png;base64,AP8B"
+                    );
+                    assert_eq!(
+                        command["content"]
+                            .as_str()
+                            .unwrap()
+                            .contains("/remote/session-a/key.pem"),
+                        supports_interaction
+                    );
+                    // Legacy hosts may select their own accepted turn ID.
+                    serde_json::json!({"resp":"message_sent","session_id":"session-a","turn_id":"accepted-turn"})
+                }
+                "poll_session" => {
+                    assert_eq!(command["session_id"], "session-a");
+                    let polls = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if polls == 1 {
+                        // Lost connection after submission.
+                        return Err("mesh_unreachable: connection lost".into());
                     }
-                    assert!(header.starts_with("GET /v1/updates/"), "{header}");
-                    let websocket_key = header.lines().find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("sec-websocket-key").then_some(value.trim())
-                    }).unwrap();
-                    let accept = derive_accept_key(websocket_key.as_bytes());
-                    socket.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await.unwrap();
-                    let mut ws = tokio_tungstenite::WebSocketStream::from_partially_read(socket, bytes[header_end..].to_vec(), Role::Server, None).await;
-                    ws.send(Message::Text(r#"0{"sid":"fixture","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}"#.into())).await.unwrap();
-                    while let Some(frame) = ws.next().await {
-                        let Ok(Message::Text(text)) = frame else { break; };
-                        if text.starts_with("40") {
-                            ws.send(Message::Text(r#"40{"sid":"fixture"}"#.into())).await.unwrap();
-                            ws.send(Message::Text(r#"42["auth-ok",{"userId":"test-user","deviceId":"controller"}]"#.into())).await.unwrap();
-                            continue;
-                        }
-                        if text == "3" { continue; }
-                        assert!(text.starts_with("42"), "Unexpected Socket.IO frame: {text}");
-                        let array_start = text.find('[').unwrap();
-                        let ack_id = &text[2..array_start];
-                        let event: Value = serde_json::from_str(&text[array_start..]).unwrap();
-                        assert_eq!(event[0], "rpc-call");
-                        assert_eq!(event[1]["method"], "device-a:invoke");
-                        let envelope = &event[1]["params"];
-                        let plaintext = encryption::decrypt_from_base64(&key, envelope["encrypted_data"].as_str().unwrap(), envelope["nonce"].as_str().unwrap()).unwrap();
-                        let command: Value = serde_json::from_str(&plaintext).unwrap();
-                        observed.lock().unwrap().push(command.clone());
-                    let response=match command["cmd"].as_str().unwrap() {
-                        "send_message" => {
-                            assert_eq!(command["session_id"],"session-a");
-                            assert_eq!(command["image_contexts"][0]["data_url"],"data:image/png;base64,AP8B");
-                            assert_eq!(command["content"].as_str().unwrap().contains("/remote/session-a/key.pem"), supports_interaction);
-                            // Legacy hosts may select their own accepted turn ID.
-                            serde_json::json!({"resp":"message_sent","session_id":"session-a","turn_id":"accepted-turn"})
-                        }
-                        "poll_session" => {
-                            assert_eq!(command["session_id"],"session-a");
-                            let polls = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                            if polls == 1 { break; } // Lost connection after submission.
-                            let tool = if polls == 2 {
-                                serde_json::json!({"id":"question-a","name":"AskUserQuestion","status":"running",
+                    let tool = if polls == 2 {
+                        serde_json::json!({"id":"question-a","name":"AskUserQuestion","status":"running",
                                     "tool_input":{"questions":[{"question":"Format?","options":[{"label":"PNG"}]}]}})
-                            } else {
-                                serde_json::json!({"id":"approval-a","name":"Bash","status":"pending_confirmation","input_preview":"render image"})
-                            };
-                            if polls <= 3 {
-                                serde_json::json!({"resp":"session_poll","version":polls,"active_turn":{"turn_id":"accepted-turn","status":"active","text":"","tools":[tool]}})
-                            } else {
-                                serde_json::json!({"resp":"session_poll","version":polls,
+                    } else {
+                        serde_json::json!({"id":"approval-a","name":"Bash","status":"pending_confirmation","input_preview":"render image"})
+                    };
+                    if polls <= 3 {
+                        serde_json::json!({"resp":"session_poll","version":polls,"active_turn":{"turn_id":"accepted-turn","status":"active","text":"","tools":[tool]}})
+                    } else {
+                        serde_json::json!({"resp":"session_poll","version":polls,
                                     "active_turn":{"turn_id":"next-turn","status":"active","text":"do not send this"},
                                     "new_messages":[{"id":"accepted-turn_assistant","role":"assistant","status":"done","content":"![image](result.png)"}]})
-                            }
-                        }
-                        "get_workspace_info" => serde_json::json!({"resp":"workspace_info", "capabilities":
-                            if supports_interaction { vec!["user_question_interaction_v1", "session_attachments_v1"] } else { vec![] }
-                        }),
-                        "store_session_attachment" => {
-                            assert!(supports_interaction);
-                            assert_eq!(command["session_id"], "session-a");
-                            assert_eq!(command["attachment"]["content_base64"], "AP8B");
-                            assert!(uuid::Uuid::parse_str(command["attachment"]["attachment_id"].as_str().unwrap()).is_ok());
-                            serde_json::json!({"resp":"session_attachment_stored","session_id":"session-a",
+                    }
+                }
+                "get_workspace_info" => serde_json::json!({"resp":"workspace_info", "capabilities":
+                    if supports_interaction { vec!["user_question_interaction_v1", "session_attachments_v1"] } else { vec![] }
+                }),
+                "store_session_attachment" => {
+                    assert!(supports_interaction);
+                    assert_eq!(command["session_id"], "session-a");
+                    assert_eq!(command["attachment"]["content_base64"], "AP8B");
+                    assert!(uuid::Uuid::parse_str(
+                        command["attachment"]["attachment_id"].as_str().unwrap()
+                    )
+                    .is_ok());
+                    serde_json::json!({"resp":"session_attachment_stored","session_id":"session-a",
                                 "attachment":{"attachment_id":command["attachment"]["attachment_id"],
                                     "name":"key.pem","path":"/remote/session-a/key.pem","size":3}})
-                        }
-                        "start_question_interaction" => {
-                            assert!(supports_interaction);
-                            assert_eq!(command["session_id"], "session-a");
-                            assert_eq!(command["tool_id"], "question-a");
-                            serde_json::json!({"resp":"interaction_accepted", "action":"start_question_interaction", "target_id":"question-a"})
-                        }
-                        "answer_question" => {
-                            assert_eq!(command["tool_id"],"question-a");
-                            assert_eq!(command["answers"]["0"],"PNG");
-                            serde_json::json!({"resp":"answer_accepted"})
-                        }
-                        "confirm_tool" => {
-                            assert_eq!(command["tool_id"],"approval-a");
-                            serde_json::json!({"resp":"interaction_accepted","action":"confirm_tool","target_id":"approval-a"})
-                        }
-                                                "read_file_chunk" => {
-                            assert_eq!(command["session_id"],"session-a");
-                            assert_eq!(command["path"],"result.png");
-                            let offset = command["offset"].as_u64().unwrap();
-                            assert!(command["limit"].as_u64().unwrap() <= 3 * 1024 * 1024);
-                            let (count, encoded) = match offset {
-                                0 => (1, "AA=="),
-                                1 => (2, "/wE="),
-                                other => panic!("Unexpected file offset: {other}"),
-                            };
-                            serde_json::json!({"resp":"file_chunk","name":"result.png","total_size":3,"offset":offset,"chunk_size":count,"mime_type":"image/png","chunk_base64":encoded,"revision":"3:1"})
-                        }
-                        other=>panic!("Unexpected command: {other}"),
+                }
+                "start_question_interaction" => {
+                    assert!(supports_interaction);
+                    assert_eq!(command["session_id"], "session-a");
+                    assert_eq!(command["tool_id"], "question-a");
+                    serde_json::json!({"resp":"interaction_accepted", "action":"start_question_interaction", "target_id":"question-a"})
+                }
+                "answer_question" => {
+                    assert_eq!(command["tool_id"], "question-a");
+                    assert_eq!(command["answers"]["0"], "PNG");
+                    serde_json::json!({"resp":"answer_accepted"})
+                }
+                "confirm_tool" => {
+                    assert_eq!(command["tool_id"], "approval-a");
+                    serde_json::json!({"resp":"interaction_accepted","action":"confirm_tool","target_id":"approval-a"})
+                }
+                "read_file_chunk" => {
+                    assert_eq!(command["session_id"], "session-a");
+                    assert_eq!(command["path"], "result.png");
+                    let offset = command["offset"].as_u64().unwrap();
+                    assert!(command["limit"].as_u64().unwrap() <= 3 * 1024 * 1024);
+                    let (count, encoded) = match offset {
+                        0 => (1, "AA=="),
+                        1 => (2, "/wE="),
+                        other => panic!("Unexpected file offset: {other}"),
                     };
-                    let (encrypted_data, nonce) = encryption::encrypt_to_base64(&key, &response.to_string()).unwrap();
-                    let response = serde_json::json!([{"ok":true,"result":{"encrypted_data":encrypted_data,"nonce":nonce}}]);
-                    ws.send(Message::Text(format!("43{ack_id}{response}").into())).await.unwrap();
-                    }
-                });
-            }
-        });
+                    serde_json::json!({"resp":"file_chunk","name":"result.png","total_size":3,"offset":offset,"chunk_size":count,"mime_type":"image/png","chunk_base64":encoded,"revision":"3:1"})
+                }
+                other => panic!("Unexpected command: {other}"),
+            };
+            Ok(response)
+        }));
         let mut state = BotChatState::new("chat".into());
         state.paired = true;
-        state.relay_url = Some(relay_url);
-        state.set_delegated_identity("test-token".into(), local_secret.to_vec());
+        state.relay_url = Some("https://directory.invalid".into());
+        state.set_delegated_identity("test-token".into(), vec![7u8; 32]);
         state.active_remote_device = Some(RemoteDeviceTarget {
-            device_id: "device-a".into(),
+            device_id,
             device_name: "Device A".into(),
         });
         state.current_session_id = Some("session-a".into());
@@ -6103,7 +7001,6 @@ mod handle_chat_tests {
             forward,
             Some(handler),
             None,
-            false,
             &fence,
             fence.identity_epoch(),
             Some(submission_finished),
@@ -6154,7 +7051,6 @@ mod handle_chat_tests {
         if let Some(activity) = activity {
             assert!(activity < answer);
         }
-        server.abort();
     }
 
     /// `handle_chat` must NOT push a "Processing… [Cancel Task]" interstitial
@@ -6200,133 +7096,22 @@ mod remote_device_flow_tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    type Responder = Arc<dyn Fn(&Value, usize) -> Value + Send + Sync>;
-
-    /// Loopback relay that answers encrypted device RPCs for `device-a` with
-    /// `respond`, recording every decrypted command.
-    async fn spawn_device_fixture(respond: Responder) -> (String, Vec<u8>, Arc<Mutex<Vec<Value>>>) {
-        use openbitfun_services_integrations::remote_connect::{device_crypto, encryption};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let relay_url = format!("http://{}", listener.local_addr().unwrap());
-        let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
-        let observed = calls.clone();
-        let peer_secret = [11u8; 32];
-        let local_secret = [7u8; 32];
-        let public = device_crypto::public_key_base64(&peer_secret);
-        let key = device_crypto::derive_message_key(
-            &peer_secret,
-            &device_crypto::public_key(&local_secret),
-        )
-        .unwrap();
-        tokio::spawn(async move {
-            use futures::{SinkExt, StreamExt};
-            use tokio_tungstenite::tungstenite::{
-                handshake::derive_accept_key, protocol::Role, Message,
-            };
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let public = public.clone();
-                let observed = observed.clone();
-                let respond = respond.clone();
-                tokio::spawn(async move {
-                    let mut bytes = Vec::new();
-                    let header_end = loop {
-                        let mut block = [0u8; 4096];
-                        let count = socket.read(&mut block).await.unwrap();
-                        if count == 0 {
-                            return;
-                        }
-                        bytes.extend_from_slice(&block[..count]);
-                        if let Some(end) = bytes.windows(4).position(|v| v == b"\r\n\r\n") {
-                            break end + 4;
-                        }
-                    };
-                    let header = std::str::from_utf8(&bytes[..header_end]).unwrap();
-                    if header.starts_with("GET /api/devices/device-a/key ") {
-                        let reply = serde_json::json!({"device_id":"device-a","public_key":public})
-                            .to_string();
-                        let http = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply);
-                        socket.write_all(http.as_bytes()).await.unwrap();
-                        return;
-                    }
-                    assert!(header.starts_with("GET /v1/updates/"), "{header}");
-                    let websocket_key = header
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("sec-websocket-key")
-                                .then_some(value.trim())
-                        })
-                        .unwrap();
-                    let accept = derive_accept_key(websocket_key.as_bytes());
-                    socket.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await.unwrap();
-                    let mut ws = tokio_tungstenite::WebSocketStream::from_partially_read(
-                        socket,
-                        bytes[header_end..].to_vec(),
-                        Role::Server,
-                        None,
-                    )
-                    .await;
-                    ws.send(Message::Text(r#"0{"sid":"fixture","upgrades":[],"pingInterval":25000,"pingTimeout":20000,"maxPayload":1000000}"#.into())).await.unwrap();
-                    while let Some(frame) = ws.next().await {
-                        let Ok(Message::Text(text)) = frame else {
-                            break;
-                        };
-                        if text.starts_with("40") {
-                            ws.send(Message::Text(r#"40{"sid":"fixture"}"#.into()))
-                                .await
-                                .unwrap();
-                            ws.send(Message::Text(
-                                r#"42["auth-ok",{"userId":"test-user","deviceId":"controller"}]"#
-                                    .into(),
-                            ))
-                            .await
-                            .unwrap();
-                            continue;
-                        }
-                        if text == "3" {
-                            continue;
-                        }
-                        let array_start = text.find('[').unwrap();
-                        let ack_id = &text[2..array_start];
-                        let event: Value = serde_json::from_str(&text[array_start..]).unwrap();
-                        let envelope = &event[1]["params"];
-                        let plaintext = encryption::decrypt_from_base64(
-                            &key,
-                            envelope["encrypted_data"].as_str().unwrap(),
-                            envelope["nonce"].as_str().unwrap(),
-                        )
-                        .unwrap();
-                        let command: Value = serde_json::from_str(&plaintext).unwrap();
-                        observed.lock().unwrap().push(command.clone());
-                        let response =
-                            respond(&command, envelope["encrypted_data"].as_str().unwrap().len());
-                        let (encrypted_data, nonce) = encryption::encrypt_relay_message(
-                            &key,
-                            &response.to_string(),
-                            envelope["accept_encoding"] == "zstd-1",
-                        )
-                        .unwrap();
-                        let response = serde_json::json!([{"ok":true,"result":{"encrypted_data":encrypted_data,"nonce":nonce,"accept_encoding":"zstd-1"}}]);
-                        ws.send(Message::Text(format!("43{ack_id}{response}").into()))
-                            .await
-                            .unwrap();
-                    }
-                });
-            }
-        });
-        (relay_url, local_secret.to_vec(), calls)
+    /// A device on the fake mesh answering with `respond`.
+    fn spawn_device_fixture(
+        respond: impl Fn(&Value) -> Value + Send + Sync + 'static,
+    ) -> (String, super::mesh_fixture::Calls) {
+        super::mesh_fixture::register(Arc::new(move |command: &Value| Ok(respond(command))))
     }
 
-    fn remote_state(relay_url: String, secret: Vec<u8>, mode: BotDisplayMode) -> BotChatState {
+    fn remote_state(device_id: String, mode: BotDisplayMode) -> BotChatState {
         let mut state = BotChatState::new("chat".into());
         state.paired = true;
         state.display_mode = mode;
-        state.relay_url = Some(relay_url);
-        state.set_delegated_identity("test-token".into(), secret);
+        // The signed-in account (directory); device calls go over the mesh.
+        state.relay_url = Some("https://directory.invalid".into());
+        state.set_delegated_identity("test-token".into(), vec![7u8; 32]);
         state.active_remote_device = Some(RemoteDeviceTarget {
-            device_id: "device-a".into(),
+            device_id,
             device_name: "Device A".into(),
         });
         state
@@ -6339,7 +7124,7 @@ mod remote_device_flow_tests {
         ]})
     }
 
-    fn device_response(command: &Value, _: usize) -> Value {
+    fn device_response(command: &Value) -> Value {
         match command["cmd"].as_str().unwrap() {
             "get_model_catalog" => {
                 assert_eq!(command["session_id"], "remote-session");
@@ -6377,7 +7162,7 @@ mod remote_device_flow_tests {
     async fn refused_remote_poll_retires_the_prompts_the_watch_presented() {
         let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = polls.clone();
-        let (url, key, _) = spawn_device_fixture(Arc::new(move |command, _| {
+        let (device_id, _) = spawn_device_fixture(move |command| {
             match command["cmd"].as_str().unwrap() {
                 "send_message" => serde_json::json!({"resp":"message_sent",
                     "session_id":"session-a","turn_id":"turn-a"}),
@@ -6394,9 +7179,8 @@ mod remote_device_flow_tests {
                 }
                 other => panic!("Unexpected command: {other}"),
             }
-        }))
-        .await;
-        let mut state = remote_state(url, key, BotDisplayMode::Assistant);
+        });
+        let mut state = remote_state(device_id, BotDisplayMode::Assistant);
         state.current_session_id = Some("session-a".into());
         let forward = handle_chat(&mut state, "render", vec![], strings_for(BotLanguage::EnUS))
             .await
@@ -6412,14 +7196,7 @@ mod remote_device_flow_tests {
         let fence = super::super::BotRuntimeFence::standalone();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            execute_forwarded_turn(
-                forward,
-                Some(handler),
-                None,
-                false,
-                &fence,
-                fence.identity_epoch(),
-            ),
+            execute_forwarded_turn(forward, Some(handler), None, &fence, fence.identity_epoch()),
         )
         .await
         .unwrap();
@@ -6439,37 +7216,10 @@ mod remote_device_flow_tests {
     }
 
     #[tokio::test]
-    async fn consecutive_bot_commands_reuse_the_negotiated_relay_encoding() {
-        let (url, key, _) =
-            spawn_device_fixture(Arc::new(|_, wire_bytes| serde_json::json!(wire_bytes))).await;
-        let state = remote_state(url, key, BotDisplayMode::Assistant);
-        let command =
-            serde_json::json!({"cmd":"send_message","content":"x".repeat(4096)}).to_string();
-        let first: usize = exec_remote_rpc(&state, &command)
-            .await
-            .unwrap()
-            .parse()
-            .unwrap();
-        let next: usize = exec_remote_rpc(&state, &command)
-            .await
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!(
-            first > command.len(),
-            "unknown host gets legacy JSON plus base64"
-        );
-        assert!(
-            next < command.len(),
-            "the bot should keep the host's encoding offer"
-        );
-    }
-
-    #[tokio::test]
     async fn remote_model_switch_reads_and_updates_the_device_session() {
-        let (relay_url, secret, calls) = spawn_device_fixture(Arc::new(device_response)).await;
+        let (device_id, calls) = spawn_device_fixture(device_response);
         let s = strings_for(BotLanguage::EnUS);
-        let mut state = remote_state(relay_url, secret, BotDisplayMode::Assistant);
+        let mut state = remote_state(device_id, BotDisplayMode::Assistant);
         state.current_session_id = Some("remote-session".into());
 
         let result = start_switch_model(&mut state, s).await;
@@ -6563,9 +7313,9 @@ mod remote_device_flow_tests {
 
     #[tokio::test]
     async fn remote_assistant_mode_selects_resumes_and_creates_in_device_assistants() {
-        let (relay_url, secret, calls) = spawn_device_fixture(Arc::new(device_response)).await;
+        let (device_id, calls) = spawn_device_fixture(device_response);
         let s = strings_for(BotLanguage::EnUS);
-        let mut state = remote_state(relay_url, secret, BotDisplayMode::Assistant);
+        let mut state = remote_state(device_id, BotDisplayMode::Assistant);
 
         // Creating with no selection lets the device pick its default
         // assistant, and the chat remembers where the session landed.
@@ -6607,6 +7357,8 @@ mod remote_device_flow_tests {
             .unwrap();
         assert!(create.get("workspace_id").is_none(), "{create}");
         assert!(create.get("workspace_path").is_none(), "{create}");
+        // The device titles the session the same way as a client-created one.
+        assert!(create.get("session_name").is_none(), "{create}");
         let list = calls
             .iter()
             .find(|call| call["cmd"] == "list_sessions")
@@ -6614,6 +7366,66 @@ mod remote_device_flow_tests {
         assert_eq!(list["workspace_id"], "ws-other");
         assert!(!calls.iter().any(|call| call["cmd"] == "device_query_info"));
         assert!(!calls.iter().any(|call| call["cmd"] == "set_assistant"));
+    }
+
+    /// An IM bot on this host drives a session on another account device
+    /// on OpenBitFun Link (a desktop or a CLI host): every menu command goes
+    /// through the `mesh_route` port (the fixture asserts `remote_command_v1`
+    /// and `obp_remote_command`).
+    #[tokio::test]
+    async fn mesh_devices_answer_the_bot_router_over_obp() {
+        let (device_id, calls) = spawn_device_fixture(device_response);
+        let s = strings_for(BotLanguage::EnUS);
+        let mut state = remote_state(device_id, BotDisplayMode::Assistant);
+
+        let created = create_session(&mut state, "Claw").await;
+        assert_eq!(
+            state.current_session_id.as_deref(),
+            Some("s-new"),
+            "{}",
+            created.reply
+        );
+        let switch = start_switch(&mut state, s).await;
+        let text = switch.menu.render_plain_text(BotLanguage::EnUS);
+        assert!(text.contains("Xiaofu") && text.contains("Other"), "{text}");
+        let pending = state.pending_action.clone().unwrap();
+        route_pending(&mut state, pending, "2", s).await;
+        start_resume(&mut state, 0, s).await;
+        let pending = state.pending_action.clone().unwrap();
+        let resumed = route_pending(&mut state, pending, "1", s).await;
+        assert_eq!(state.current_session_id.as_deref(), Some("s-old"));
+        assert!(resumed.reply.contains("hi there"), "{}", resumed.reply);
+
+        let calls = calls.lock().unwrap();
+        let commands: Vec<&str> = calls
+            .iter()
+            .map(|command| command["cmd"].as_str().unwrap_or("-"))
+            .collect();
+        for expected in [
+            "create_session",
+            "list_assistants",
+            "list_sessions",
+            "get_session_messages",
+        ] {
+            assert!(
+                commands.contains(&expected),
+                "{expected} not routed: {commands:?}"
+            );
+        }
+    }
+
+    /// A device that is not on Link gets an explicit refusal, never a
+    /// fallback.
+    #[tokio::test]
+    async fn devices_off_link_are_refused_explicitly() {
+        let state = remote_state("not-on-link".into(), BotDisplayMode::Assistant);
+        let error = exec_remote_rpc(&state, r#"{"cmd":"list_sessions"}"#)
+            .await
+            .unwrap_err();
+        assert!(
+            error.starts_with(crate::service::remote_connect::mesh_route::DEVICE_NOT_ON_LINK),
+            "{error}"
+        );
     }
 
     #[test]
@@ -6624,5 +7436,445 @@ mod remote_device_flow_tests {
             "Session storage is unavailable"
         );
         assert!(parse_remote_response("not json").is_err());
+    }
+}
+
+#[cfg(test)]
+mod session_policy_tests {
+    use super::*;
+
+    fn paired_state() -> BotChatState {
+        let mut state = BotChatState::new("session-policy-chat".into());
+        state.paired = true;
+        state.display_mode = BotDisplayMode::Assistant;
+        state.current_session_id = Some("session-policy-missing".into());
+        state
+    }
+
+    #[tokio::test]
+    async fn local_bot_runs_session_commands_instead_of_forwarding_them_as_chat() {
+        let strings = strings_for(BotLanguage::EnUS);
+        let mut state = paired_state();
+        let result = handle_chat(&mut state, "/compact", Vec::new(), strings).await;
+        // The command reached the shared session-command owner (which refuses
+        // the unknown session); it was not forwarded to the agent as a prompt.
+        assert!(result.forward_to_session.is_none());
+        assert!(
+            result
+                .reply
+                .starts_with(strings.session_command_failed_prefix),
+            "{}",
+            result.reply
+        );
+
+        // Text that only starts like a command is still an ordinary message.
+        let result = handle_chat(&mut state, "/compact now please", Vec::new(), strings).await;
+        assert!(result.forward_to_session.is_some());
+    }
+
+    #[tokio::test]
+    async fn remote_device_bot_refuses_session_commands_loudly() {
+        let strings = strings_for(BotLanguage::EnUS);
+        let mut state = paired_state();
+        state.active_remote_device = Some(RemoteDeviceTarget {
+            device_id: "other-device".into(),
+            device_name: "Other device".into(),
+        });
+        let result = handle_chat(&mut state, "/reload skills", Vec::new(), strings).await;
+        assert!(result.forward_to_session.is_none());
+        assert!(result
+            .reply
+            .contains(strings.session_command_remote_unsupported));
+    }
+}
+
+#[cfg(test)]
+mod fleet_bot_router_tests {
+    use super::*;
+    use openbitfun_product_domains::fleet::{
+        BotChannelDeliverRequest, BotChannelDeliverResponse, FleetBotsResponse, FleetDevice,
+        FleetDeviceRoute, FleetDeviceState, FleetHostKind, FleetModel, FleetModelChoice,
+        FleetModels, FleetModelsDevice, FleetNavigator, FleetRouteKind,
+    };
+    use std::sync::Mutex;
+
+    #[test]
+    fn fleet_device_menu_options_lists_local_first_and_formats_online_routes() {
+        let s = strings_for(BotLanguage::EnUS);
+        let nav = FleetNavigator {
+            devices: vec![
+                FleetDevice {
+                    device_id: "ubuntu".into(),
+                    name: "Ubuntu".into(),
+                    host_kind: FleetHostKind::Cli,
+                    state: FleetDeviceState::Online,
+                    is_client_device: true,
+                    ..FleetDevice::default()
+                },
+                FleetDevice {
+                    device_id: "mac".into(),
+                    name: "MacBookPro".into(),
+                    host_kind: FleetHostKind::Desktop,
+                    state: FleetDeviceState::Online,
+                    route: Some(FleetDeviceRoute {
+                        kind: FleetRouteKind::DirectLan,
+                        latency_ms: Some(2),
+                        ..FleetDeviceRoute::default()
+                    }),
+                    ..FleetDevice::default()
+                },
+                FleetDevice {
+                    device_id: "win".into(),
+                    name: "Win".into(),
+                    host_kind: FleetHostKind::Desktop,
+                    state: FleetDeviceState::Offline,
+                    ..FleetDevice::default()
+                },
+                FleetDevice {
+                    device_id: "cloud-1".into(),
+                    name: "Super Agent".into(),
+                    host_kind: FleetHostKind::Cloud,
+                    state: FleetDeviceState::Online,
+                    ..FleetDevice::default()
+                },
+            ],
+            ..FleetNavigator::default()
+        };
+
+        let opts = fleet_device_menu_options(Some("ubuntu"), &nav, s);
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0].0, "local");
+        assert!(opts[0].1.contains("Ubuntu"), "{}", opts[0].1);
+        assert_eq!(opts[1].0, "mac");
+        assert_eq!(opts[1].1, "MacBookPro · LAN 2ms");
+    }
+
+    #[test]
+    fn merge_fleet_model_options_exposes_remote_models_when_local_is_empty() {
+        let s = strings_for(BotLanguage::EnUS);
+        let fleet = FleetModels {
+            revision: 1,
+            devices: vec![
+                FleetModelsDevice {
+                    device_id: "ubuntu".into(),
+                    name: "Ubuntu".into(),
+                    online: true,
+                    is_this_device: true,
+                    models: Vec::new(),
+                    ..FleetModelsDevice::default()
+                },
+                FleetModelsDevice {
+                    device_id: "mac".into(),
+                    name: "MacBookPro".into(),
+                    online: true,
+                    is_this_device: false,
+                    models: vec![FleetModelChoice {
+                        model: FleetModel {
+                            model_id: "m1".into(),
+                            model_name: "claude-sonnet-4".into(),
+                            display_name: "Anthropic".into(),
+                            provider: "anthropic".into(),
+                            label: "claude-sonnet-4".into(),
+                            detail: "Anthropic".into(),
+                            ..FleetModel::default()
+                        },
+                        model_ref: "fleet:mac/m1".into(),
+                        selectable: true,
+                    }],
+                    ..FleetModelsDevice::default()
+                },
+            ],
+        };
+
+        let (opts, has_concrete) = merge_fleet_model_options(None, Some(&fleet), s);
+        assert!(has_concrete);
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0].0, "fleet:mac/m1");
+        assert_eq!(opts[0].1, "claude-sonnet-4 · Anthropic (MacBookPro)");
+    }
+
+    struct MockBotFleetPort {
+        calls: Mutex<Vec<(String, String, Value)>>,
+        reply: Mutex<Result<Value, String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl super::super::BotFleetPort for MockBotFleetPort {
+        async fn local_device_id(&self) -> Option<String> {
+            Some("ubuntu".into())
+        }
+
+        async fn navigator(&self) -> Option<FleetNavigator> {
+            Some(FleetNavigator {
+                devices: vec![FleetDevice {
+                    device_id: "mac".into(),
+                    name: "MacBookPro".into(),
+                    host_kind: FleetHostKind::Desktop,
+                    state: FleetDeviceState::Online,
+                    ..FleetDevice::default()
+                }],
+                ..FleetNavigator::default()
+            })
+        }
+
+        async fn models(&self, _device_id: Option<&str>) -> Option<FleetModels> {
+            None
+        }
+
+        async fn bots(&self) -> Option<FleetBotsResponse> {
+            None
+        }
+
+        async fn deliver_to_channel(
+            &self,
+            _request: BotChannelDeliverRequest,
+        ) -> Result<BotChannelDeliverResponse, String> {
+            Ok(BotChannelDeliverResponse {
+                delivered: true,
+                owner_device_id: Some("ubuntu".into()),
+            })
+        }
+
+        async fn call_fleet(
+            &self,
+            target_device_id: &str,
+            command: &str,
+            args: Value,
+        ) -> Result<Value, String> {
+            self.calls.lock().unwrap().push((
+                target_device_id.to_string(),
+                command.to_string(),
+                args,
+            ));
+            self.reply
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|reply| reply.get(command).cloned().unwrap_or(reply))
+        }
+    }
+
+    #[tokio::test]
+    async fn prune_is_routed_to_the_selected_fleet_owner_after_capability_discovery() {
+        let s = strings_for(BotLanguage::EnUS);
+        let port = MockBotFleetPort {
+            calls: Mutex::default(),
+            reply: Mutex::new(Ok(serde_json::json!({
+                "list_session_commands": [{"id":"prune","available":true}],
+                "execute_session_command":{"outcome":"pruned","prune":{"recentTurns":1,"earlierUserMessages":2,"imagesReplaced":3,"exceedsWindow":false}}
+            }))),
+        };
+        let reply = remote_prune(&port, "peer", "session-a", Some("1"), s)
+            .await
+            .unwrap();
+        assert!(reply.contains("Images replaced: 3"), "{reply}");
+        let calls = port.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1],
+            (
+                "peer".into(),
+                "execute_session_command".into(),
+                serde_json::json!({
+                    "request": {"sessionId":"session-a","id":"prune","arg":"1"}
+                })
+            )
+        );
+        *port.reply.lock().unwrap() = Ok(serde_json::json!([{"id":"compact"}]));
+        assert_eq!(
+            remote_prune(&port, "older", "session-b", None, s)
+                .await
+                .unwrap(),
+            s.session_command_prune_unsupported
+        );
+        assert_eq!(port.calls.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn try_start_remote_push_turn_invokes_native_push_and_falls_back_for_legacy_peers() {
+        let forward = ForwardRequest {
+            remote_target: Some(remote_target_for_pushed_device(
+                "mac".into(),
+                "MacBookPro".into(),
+                "sess-mac".into(),
+            )),
+            session_id: "sess-mac".into(),
+            content: "check build".into(),
+            agent_type: String::new(),
+            turn_id: "turn-push-1".into(),
+            image_contexts: vec![],
+        };
+
+        // 1. Modern peer accepts `bot_channel_run_turn` and streams back via `fleet_bot_deliver`.
+        let port = MockBotFleetPort {
+            calls: Mutex::new(Vec::new()),
+            reply: Mutex::new(Ok(serde_json::json!({
+                "status": "started",
+                "turnId": "turn-push-1"
+            }))),
+        };
+        let started = try_start_remote_push_turn_with_port(&port, &forward, "weixin", "wx-peer-1")
+            .await
+            .expect("modern peer must not fall back")
+            .expect("started response");
+        assert_eq!(started.status, "started");
+        assert_eq!(started.turn_id, "turn-push-1");
+        let calls = port.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "mac");
+        assert_eq!(calls[0].1, "bot_channel_run_turn");
+        assert_eq!(calls[0].2["request"]["replyBotType"], "weixin");
+        assert_eq!(calls[0].2["request"]["replyChatId"], "wx-peer-1");
+        assert_eq!(calls[0].2["request"]["sessionId"], "sess-mac");
+
+        // 2. Older peer returning unknown command returns `None` to trigger legacy fallback.
+        let legacy_port = MockBotFleetPort {
+            calls: Mutex::new(Vec::new()),
+            reply: Mutex::new(Err("unknown command: bot_channel_run_turn".into())),
+        };
+        assert!(try_start_remote_push_turn_with_port(
+            &legacy_port,
+            &forward,
+            "weixin",
+            "wx-peer-1"
+        )
+        .await
+        .is_none());
+
+        // 3. Pushed interaction attaches the source device target for reply routing.
+        let pushed = build_pushed_interaction(
+            "sess-mac",
+            "mac",
+            "MacBookPro",
+            Some("ubuntu"),
+            "tool-9".into(),
+            "Bash".into(),
+            "pending_confirmation".into(),
+            Some("cargo test".into()),
+            None,
+            BotLanguage::EnUS,
+        )
+        .expect("approval interaction");
+        assert!(pushed.menu.title.contains("MacBookPro"));
+        assert_eq!(
+            pushed
+                .remote_target
+                .as_ref()
+                .map(|t| (t.device_id.as_str(), t.session_id.as_str())),
+            Some(("mac", "sess-mac"))
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_turn_streams_completed_segments_live_and_dedups_final_reply() {
+        let poll_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let poll_counter = poll_count.clone();
+        let (device_id, _calls) = mesh_fixture::register(Arc::new(move |cmd| {
+            match cmd["cmd"].as_str().unwrap_or_default() {
+                "send_message" => Ok(serde_json::json!({
+                    "resp": "message_sent",
+                    "session_id": cmd["session_id"],
+                    "turn_id": "turn-stream-1",
+                })),
+                "poll_session" => {
+                    let step = poll_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    match step {
+                        0 => Ok(serde_json::json!({
+                            "resp": "session_poll",
+                            "version": 1,
+                            "active_turn": {
+                                "turn_id": "turn-stream-1",
+                                "status": "active",
+                                "items": [
+                                    {"type": "text", "content": "Segment 1: inspecting repo."},
+                                    {"type": "tool", "tool": {"id": "t1", "name": "Read", "status": "running"}},
+                                    {"type": "text", "content": "Segment 2 still writing..."}
+                                ],
+                                "tools": []
+                            }
+                        })),
+                        1 => Ok(serde_json::json!({
+                            "resp": "session_poll",
+                            "version": 2,
+                            "active_turn": {
+                                "turn_id": "turn-stream-1",
+                                "status": "active",
+                                "items": [
+                                    {"type": "text", "content": "Segment 1: inspecting repo."},
+                                    {"type": "tool", "tool": {"id": "t1", "name": "Read", "status": "completed"}},
+                                    {"type": "text", "content": "Segment 2: running tests."},
+                                    {"type": "tool", "tool": {"id": "t2", "name": "Bash", "status": "running"}}
+                                ],
+                                "tools": []
+                            }
+                        })),
+                        _ => Ok(serde_json::json!({
+                            "resp": "session_poll",
+                            "version": 3,
+                            "active_turn": {
+                                "turn_id": "turn-stream-1",
+                                "status": "completed",
+                                "items": [
+                                    {"type": "text", "content": "Segment 1: inspecting repo."},
+                                    {"type": "tool", "tool": {"id": "t1", "name": "Read", "status": "completed"}},
+                                    {"type": "text", "content": "Segment 2: running tests."},
+                                    {"type": "tool", "tool": {"id": "t2", "name": "Bash", "status": "completed"}},
+                                    {"type": "text", "content": "Segment 3: all done."}
+                                ],
+                                "tools": []
+                            }
+                        })),
+                    }
+                }
+                other => panic!("unexpected remote cmd: {other}"),
+            }
+        }));
+
+        let forward = ForwardRequest {
+            remote_target: Some(RemoteBotTarget {
+                relay_url: "https://mesh.invalid".into(),
+                device_id,
+                device_name: "Ubuntu".into(),
+                session_id: "session-stream".into(),
+                account: crate::service::remote_connect::AccountSession::new(
+                    "tok".into(),
+                    String::new(),
+                    [9; 32],
+                )
+                .into(),
+            }),
+            session_id: "session-stream".into(),
+            content: "run check".into(),
+            agent_type: String::new(),
+            turn_id: "turn-stream-1".into(),
+            image_contexts: vec![],
+        };
+
+        let streamed = Arc::new(std::sync::Mutex::new(Vec::<BotTurnMessage>::new()));
+        let sink = streamed.clone();
+        let sender: BotTurnMessageSender = Arc::new(move |msg| {
+            sink.lock().unwrap().push(msg);
+            Box::pin(async {})
+        });
+        let fence = super::super::BotRuntimeFence::standalone();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            execute_forwarded_turn(forward, None, Some(sender), &fence, fence.identity_epoch()),
+        )
+        .await
+        .expect("remote turn finished");
+
+        assert_eq!(
+            *streamed.lock().unwrap(),
+            vec![
+                BotTurnMessage::TextSegment("Segment 1: inspecting repo.".into()),
+                BotTurnMessage::TextSegment("Segment 2: running tests.".into()),
+            ]
+        );
+        assert_eq!(result.display_text, "Segment 3: all done.");
+        assert_eq!(
+            result.full_text,
+            "Segment 1: inspecting repo.\n\nSegment 2: running tests.\n\nSegment 3: all done."
+        );
     }
 }

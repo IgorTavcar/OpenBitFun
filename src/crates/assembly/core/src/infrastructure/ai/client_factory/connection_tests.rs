@@ -69,7 +69,7 @@ async fn probe_draft(
     let original = serde_json::to_value(&model).unwrap();
     let client = AIClient::new(model.clone().try_into().unwrap());
     let transport_config = serde_json::to_value(&client.config).unwrap();
-    let client = apply_model_default_reasoning(client, &model).await;
+    let client = apply_model_default_reasoning(client, &model, &Default::default()).await;
     assert_eq!(
         serde_json::to_value(&client.config).unwrap(),
         transport_config

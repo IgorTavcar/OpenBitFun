@@ -32,6 +32,7 @@ const MAX_DISPATCH_STDIN_BYTES: u64 = 24 * 1024 * 1024;
 
 pub(crate) struct ExecCommandArgs {
     pub message: Option<String>,
+    pub prompt_file: Option<std::path::PathBuf>,
     pub agent: String,
     pub continue_last: bool,
     pub resume: Option<String>,
@@ -73,11 +74,16 @@ pub(crate) async fn handle_dispatch_action(action: DispatchAction) -> Result<()>
         DispatchAction::Continue => "continue",
         DispatchAction::Query => "query",
         DispatchAction::WorkspaceProvision => "workspace-provision",
+        DispatchAction::WorkspaceProvisionSource => "workspace-provision-source",
+        DispatchAction::PendingPrompts => "pending-prompts",
         DispatchAction::WorkspaceBundleBegin => "workspace-bundle-begin",
         DispatchAction::WorkspaceBundleChunk => "workspace-bundle-chunk",
         DispatchAction::WorkspaceBundleCommit => "workspace-bundle-commit",
         DispatchAction::WorkspaceSync => "workspace-sync",
         DispatchAction::WorkspaceSyncChunk => "workspace-sync-chunk",
+        DispatchAction::WorkspacePublish => "workspace-publish",
+        DispatchAction::PeerImportCommit => "peer-import-commit",
+        DispatchAction::PendingQuestions => "pending-questions",
     };
     let result = async {
         use std::io::{IsTerminal, Read};
@@ -126,7 +132,7 @@ pub(crate) async fn handle_exec_command(config: CliConfig, args: ExecCommandArgs
         tracing::info!("Workspace path set: {:?}", ws_path);
     }
 
-    let message = match resolve_exec_message(args.message) {
+    let message = match resolve_exec_message(args.message, args.prompt_file.as_deref()) {
         Ok(message) => message,
         Err(error) => return exec_preflight_error(args.output_format, error),
     };
@@ -242,19 +248,44 @@ fn exec_preflight_error<T>(output_format: ExecOutputFormat, error: anyhow::Error
     Err(error)
 }
 
-fn resolve_exec_message(message: Option<String>) -> Result<String> {
-    let mut combined = message.unwrap_or_default();
-    if !std::io::stdin().is_terminal() {
+fn resolve_exec_message(message: Option<String>, prompt_file: Option<&Path>) -> Result<String> {
+    let stdin_content = if !std::io::stdin().is_terminal() {
         use std::io::Read;
-        let mut stdin_content = String::new();
-        std::io::stdin().read_to_string(&mut stdin_content)?;
-        let stdin_content = stdin_content.trim_end().to_string();
+        let mut raw = String::new();
+        std::io::stdin().read_to_string(&mut raw)?;
+        Some(raw)
+    } else {
+        None
+    };
+
+    resolve_exec_message_with_stdin(message, prompt_file, stdin_content.as_deref())
+}
+
+fn resolve_exec_message_with_stdin(
+    message: Option<String>,
+    prompt_file: Option<&Path>,
+    piped_stdin: Option<&str>,
+) -> Result<String> {
+    if message.is_some() && prompt_file.is_some() {
+        anyhow::bail!("Cannot combine positional message with --prompt-file");
+    }
+
+    let mut combined = match (message, prompt_file) {
+        (Some(text), None) => text,
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read prompt file '{}'", path.display()))?,
+        (None, None) => String::new(),
+        (Some(_), Some(_)) => unreachable!(),
+    };
+
+    if let Some(raw_stdin) = piped_stdin {
+        let stdin_content = raw_stdin.trim_end();
         if !stdin_content.is_empty() {
             if combined.is_empty() {
-                combined = stdin_content;
+                combined = stdin_content.to_string();
             } else {
                 combined.push('\n');
-                combined.push_str(&stdin_content);
+                combined.push_str(stdin_content);
             }
         }
     }
@@ -877,6 +908,73 @@ async fn handle_external_config_action(action: ExternalConfigAction) -> Result<(
     Ok(())
 }
 
+/// `openbitfun remote-control [status|on|off]`: the machine-wide switch
+/// (shared with the desktop app) and what the CLI host serving this device
+/// reports about OpenBitFun Link. Presentation only; the host owns the state
+/// (`obp_host`).
+pub(crate) fn handle_remote_control(action: crate::RemoteControlAction) -> Result<()> {
+    use openbitfun_core::service::remote_connect::device;
+    match action {
+        crate::RemoteControlAction::On => device::set_remote_control_allowed(true)?,
+        crate::RemoteControlAction::Off => device::set_remote_control_allowed(false)?,
+        crate::RemoteControlAction::Status => {}
+    }
+    let allowed = device::remote_control_allowed()?;
+    println!("Remote control: {}", if allowed { "on" } else { "off" });
+    if !allowed {
+        println!("Your other devices cannot control this one. Turn it on with `openbitfun remote-control on`.");
+        return Ok(());
+    }
+    let Some(status) = crate::obp_host::read_status() else {
+        println!(
+            "No OpenBitFun CLI host is serving this device right now. Start `openbitfun` or `openbitfun daemon run` while signed in (a desktop app on this machine serves it instead when it runs)."
+        );
+        return Ok(());
+    };
+    println!("Host process: pid {}", status.pid);
+    match status.gate.as_str() {
+        "serving" => {}
+        "signed_out" => {
+            println!("Not signed in: sign in with `/login` in `openbitfun` to use remote control.");
+            return Ok(());
+        }
+        "another_host_serves_this_device" => {
+            println!("Another OpenBitFun host on this machine (the desktop app or the daemon) serves this device.");
+            return Ok(());
+        }
+        "remote_control_off" => {
+            println!(
+                "The host has not picked up the new setting yet; it re-checks within 15 seconds."
+            );
+            return Ok(());
+        }
+        other => println!("Host state: {other}"),
+    }
+    println!("OpenBitFun Link: {}", status.state);
+    if let Some(reason) = status.reason.as_deref().filter(|reason| !reason.is_empty()) {
+        println!("  {reason}");
+    }
+    if let Some(device_id) = &status.device_id {
+        println!("Device: {device_id}");
+    }
+    if let Some(ip) = &status.virtual_ip {
+        println!("Link address: {ip}");
+    }
+    match status.obp_port {
+        Some(port) => println!("Serving OBP on port {port} (account devices, the phone app and the browser controller)"),
+        None => println!("Not serving OBP yet"),
+    }
+    println!(
+        "Account devices in the network: {}; relay nodes: {}",
+        status.peers, status.relay_nodes
+    );
+    println!(
+        "Connected controllers: {} device(s), {} paired client(s)",
+        status.account_device_connections, status.paired_connections
+    );
+    Ok(())
+}
+
 pub(crate) fn handle_health_command() -> Result<()> {
     use openbitfun_core::runtime_ports::PluginRuntimeAvailability;
 
@@ -1018,5 +1116,67 @@ mod external_ecosystem_selection_tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("unsupported and safely off"));
+    }
+}
+
+#[cfg(test)]
+mod exec_prompt_file_tests {
+    use super::resolve_exec_message_with_stdin;
+
+    #[test]
+    fn reads_utf8_prompt_from_file_without_touching_argv() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let prompt_path = temp.path().join("instruction.md");
+        std::fs::write(
+            &prompt_path,
+            "  Fix vinext dev and vinext start\n第二行指令  \n",
+        )
+        .expect("write prompt file");
+
+        let resolved = resolve_exec_message_with_stdin(None, Some(&prompt_path), Some(""))
+            .expect("resolve prompt from file");
+        assert_eq!(resolved, "Fix vinext dev and vinext start\n第二行指令");
+    }
+
+    #[test]
+    fn combines_prompt_file_with_non_empty_piped_stdin() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let prompt_path = temp.path().join("prompt.md");
+        std::fs::write(&prompt_path, "Review this diff:").expect("write prompt");
+
+        let resolved =
+            resolve_exec_message_with_stdin(None, Some(&prompt_path), Some("+added line\n"))
+                .expect("combine prompt file and stdin");
+        assert_eq!(resolved, "Review this diff:\n+added line");
+    }
+
+    #[test]
+    fn rejects_missing_empty_invalid_utf8_and_conflicting_prompt_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        let missing = temp.path().join("does-not-exist.md");
+        let err = resolve_exec_message_with_stdin(None, Some(&missing), None)
+            .expect_err("missing prompt file must fail");
+        assert!(err.to_string().contains("Failed to read prompt file"));
+
+        let empty = temp.path().join("empty.md");
+        std::fs::write(&empty, "   \n\t  ").expect("write whitespace");
+        let err = resolve_exec_message_with_stdin(None, Some(&empty), None)
+            .expect_err("empty prompt file must fail");
+        assert!(err.to_string().contains("Prompt cannot be empty"));
+
+        let invalid = temp.path().join("invalid.bin");
+        std::fs::write(&invalid, [0xff, 0xfe, 0xfd]).expect("write invalid utf8");
+        let err = resolve_exec_message_with_stdin(None, Some(&invalid), None)
+            .expect_err("invalid UTF-8 prompt file must fail");
+        assert!(err.to_string().contains("Failed to read prompt file"));
+
+        let valid = temp.path().join("valid.md");
+        std::fs::write(&valid, "from file").expect("write valid");
+        let err = resolve_exec_message_with_stdin(Some("inline".to_string()), Some(&valid), None)
+            .expect_err("combining positional message and prompt file must fail");
+        assert!(err
+            .to_string()
+            .contains("Cannot combine positional message with --prompt-file"));
     }
 }

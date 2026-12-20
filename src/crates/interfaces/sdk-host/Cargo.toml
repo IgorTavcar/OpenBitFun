@@ -10,7 +10,7 @@ name = "openbitfun_sdk_host"
 
 [dependencies]
 async-trait = { workspace = true }
-openbitfun-agent-runtime = { path = "../../execution/agent-runtime", features = ["agent-runtime"] }
+openbitfun-agent-runtime = { path = "../../execution/agent-runtime", features = ["agent-runtime", "structured-output"] }
 openbitfun-core-types = { path = "../../contracts/core-types" }
 openbitfun-events = { path = "../../contracts/events" }
 openbitfun-runtime-ports = { path = "../../contracts/runtime-ports", features = ["agent-api"] }

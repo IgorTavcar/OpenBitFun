@@ -275,6 +275,7 @@ async fn handle_connection(
                 capabilities: RuntimeIpcCapabilities {
                     workspace_id_references: true,
                     health: true,
+                    context_prune: interactive_tui,
                     interactive_tui,
                 },
             },

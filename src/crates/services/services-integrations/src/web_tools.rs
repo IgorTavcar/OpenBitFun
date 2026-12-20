@@ -3,13 +3,17 @@
 mod deepseek;
 mod exa_search_api;
 mod keenable;
+mod octen;
 mod openbitfun_search_http;
+mod parallel;
 mod tavily;
 
 pub use deepseek::DeepSeekSearchProvider;
 pub use exa_search_api::ExaSearchApiProvider;
 pub use keenable::KeenableSearchProvider;
+pub use octen::OctenSearchProvider;
 pub use openbitfun_search_http::{OpenBitFunSearchHttpAuth, OpenBitFunSearchHttpProvider};
+pub use parallel::ParallelSearchProvider;
 pub use tavily::TavilySearchProvider;
 
 use async_trait::async_trait;
@@ -165,11 +169,12 @@ pub(crate) fn validate_search_request(
 
 impl WebToolNetworkProvider {
     pub async fn fetch_text(url: &str) -> Result<WebFetchResponse, WebToolNetworkError> {
-        let client = crate::reqwest_client_builder()
-            .user_agent(USER_AGENT_VALUE)
-            .timeout(Duration::from_secs(WEB_FETCH_TIMEOUT_SECS))
-            .build()
-            .map_err(|error| WebToolNetworkError::BuildClient(error.to_string()))?;
+        let client = crate::build_reqwest_client(|builder| {
+            builder
+                .user_agent(USER_AGENT_VALUE)
+                .timeout(Duration::from_secs(WEB_FETCH_TIMEOUT_SECS))
+        })
+        .map_err(|error| WebToolNetworkError::BuildClient(error.to_string()))?;
 
         let response = client
             .get(url)
@@ -477,18 +482,43 @@ pub(crate) fn search_client(
     provider: WebSearchProviderId,
     timeout_secs: u64,
 ) -> Result<reqwest::Client, WebSearchError> {
-    crate::reqwest_client_builder()
-        .user_agent(USER_AGENT_VALUE)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|error| {
-            WebSearchError::new(
-                provider,
-                WebSearchErrorKind::InvalidConfiguration,
-                format!("Failed to create web search HTTP client: {error}"),
-            )
-        })
+    crate::build_reqwest_client(|builder| {
+        builder
+            .user_agent(USER_AGENT_VALUE)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(timeout_secs))
+    })
+    .map_err(|error| {
+        WebSearchError::new(
+            provider,
+            WebSearchErrorKind::InvalidConfiguration,
+            format!("Failed to create web search HTTP client: {error}"),
+        )
+    })
+}
+
+async fn post_keyed_search(
+    provider: &WebSearchProviderId,
+    endpoint: &str,
+    api_key: &str,
+    payload: &serde_json::Value,
+) -> Result<(StatusCode, HeaderMap, Vec<u8>), WebSearchError> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err(WebSearchError::new(
+            provider.clone(),
+            WebSearchErrorKind::InvalidConfiguration,
+            format!("{provider} API key is not configured on this device"),
+        ));
+    }
+    let response = search_client(provider.clone(), 60)?
+        .post(endpoint)
+        .header("x-api-key", key)
+        .json(payload)
+        .send()
+        .await
+        .map_err(|error| transport_error(provider.clone(), "Failed to call search API", error))?;
+    read_bounded_body(response, provider.clone()).await
 }
 
 pub(crate) async fn read_bounded_body(
@@ -811,6 +841,87 @@ mod tests {
 
         assert_eq!(error.kind, WebSearchErrorKind::Authentication);
         assert_eq!(error.request_id.as_deref(), Some("exa-request-401"));
+    }
+
+    #[tokio::test]
+    async fn parallel_fast_maps_ranked_sources_and_uses_v1_request_shape() {
+        let (endpoint, request_task) = serve_once(json_response(
+            r#"{"results":[{"title":null,"url":"https://example.com/no-title"},{"title":"One","url":"https://example.com/one","publish_date":"2026-07-30","excerpts":["unused"]}]}"#,
+        )).await;
+        let response = ParallelSearchProvider::with_endpoint("parallel-key", endpoint)
+            .search(WebSearchRequest {
+                query: "Rust 文档".into(),
+                max_results: 2,
+            })
+            .await
+            .unwrap();
+        let request = request_task.await.unwrap();
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("x-api-key: parallel-key\r\n"));
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            json!({
+                "mode": "fast", "search_queries": ["Rust 文档"], "advanced_settings": { "max_results": 2 }
+            })
+        );
+        assert_eq!(response.provider.as_str(), "parallel");
+        assert_eq!(response.results.len(), 1);
+        assert_eq!(response.results[0].url, "https://example.com/one");
+        assert_eq!(
+            response.results[0].published_at.as_deref(),
+            Some("2026-07-30")
+        );
+    }
+
+    #[tokio::test]
+    async fn octen_reads_nested_sources_and_requests_metadata_only() {
+        let (endpoint, request_task) = serve_once(json_response(
+            r#"{"code":0,"data":{"results":[{"title":"Two","url":"https://example.com/two","authors":"Contributor","time_published":"2026-11-03T00:00:00Z"}]}}"#,
+        )).await;
+        let response = OctenSearchProvider::with_endpoint("octen-key", endpoint)
+            .search(WebSearchRequest {
+                query: "Rust 文档".into(),
+                max_results: 20,
+            })
+            .await
+            .unwrap();
+        let request = request_task.await.unwrap();
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("x-api-key: octen-key\r\n"));
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            json!({
+                "query": "Rust 文档", "count": 20, "highlight": {"enable": false}, "full_content": {"enable": false}
+            })
+        );
+        assert_eq!(response.provider.as_str(), "octen");
+        assert_eq!(response.results[0].author.as_deref(), Some("Contributor"));
+        assert_eq!(
+            response.results[0].published_at.as_deref(),
+            Some("2026-11-03T00:00:00+00:00")
+        );
+    }
+
+    #[tokio::test]
+    async fn octen_insufficient_balance_is_a_quota_error() {
+        let body = r#"{"code":403,"msg":"Insufficient balance","request_id":"r-42"}"#;
+        let (endpoint, request_task) =
+            serve_once(json_response(body).replacen("200 OK", "403 Forbidden", 1)).await;
+        let error = OctenSearchProvider::with_endpoint("octen-key", endpoint)
+            .search(WebSearchRequest {
+                query: "Rust".into(),
+                max_results: 1,
+            })
+            .await
+            .unwrap_err();
+        request_task.await.unwrap();
+        assert_eq!(error.kind, WebSearchErrorKind::QuotaExhausted);
+        assert_eq!(error.message, "Insufficient balance");
+        assert_eq!(error.request_id.as_deref(), Some("r-42"));
     }
 
     #[tokio::test]

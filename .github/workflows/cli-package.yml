@@ -1,9 +1,29 @@
 name: CLI Package
 
 on:
-  release:
-    types:
-      - published
+  workflow_call:
+    inputs:
+      checkout_ref:
+        required: true
+        type: string
+      tag_name:
+        required: true
+        type: string
+      prebuilt_web_ui_artifact:
+        required: false
+        type: string
+        default: ""
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
+      TAURI_UPDATER_PUBKEY:
+        required: false
+      HOMEBREW_TAP_DISPATCH_TOKEN:
+        required: false
+      OPENBITFUN_SYNC_WEBHOOK_URL:
+        required: false
   workflow_dispatch:
     inputs:
       tag_name:
@@ -11,22 +31,22 @@ on:
         required: false
         type: string
       upload_to_release:
-        description: "Upload built artifacts to the release specified by tag_name."
+        description: "Replace all five CLI packages and refresh download links on an existing release."
         required: false
         default: false
         type: boolean
 
 permissions:
+  actions: write
   contents: read
 
 concurrency:
-  group: cli-package-${{ github.event.release.tag_name || inputs.tag_name || github.sha }}
-  cancel-in-progress: true
+  group: cli-package-${{ inputs.tag_name || github.sha }}
+  cancel-in-progress: false
 
 jobs:
   # ── Resolve version info (mirrors desktop-package.yml) ─────────────
   prepare:
-    if: github.event_name != 'release' || (!startsWith(github.event.release.tag_name, 'data-tools-v') && !startsWith(github.event.release.tag_name, 'data-migrator-v'))
     name: Prepare
     runs-on: ubuntu-latest
     outputs:
@@ -41,27 +61,20 @@ jobs:
         id: meta
         shell: bash
         env:
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
-          GITHUB_SHA: ${{ github.sha }}
-          RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
+          INPUT_CHECKOUT_REF: ${{ inputs.checkout_ref }}
           INPUT_TAG_NAME: ${{ inputs.tag_name }}
           INPUT_UPLOAD_TO_RELEASE: ${{ inputs.upload_to_release }}
         run: |
           set -euo pipefail
 
-          if [[ "${GITHUB_EVENT_NAME}" == "release" ]]; then
-            TAG="${RELEASE_TAG_NAME}"
+          if [[ -n "${INPUT_TAG_NAME}" ]]; then
+            TAG="$INPUT_TAG_NAME"
             VERSION="${TAG#v}"
-            UPLOAD="true"
-            CHECKOUT_REF="${TAG}"
-          elif [[ -n "${INPUT_TAG_NAME}" ]]; then
-            TAG="${INPUT_TAG_NAME}"
-            VERSION="${TAG#v}"
-            CHECKOUT_REF="${TAG}"
-            if [[ "${INPUT_UPLOAD_TO_RELEASE}" == "true" ]]; then
-              UPLOAD="true"
-            else
-              UPLOAD="false"
+            CHECKOUT_REF="${INPUT_CHECKOUT_REF:-$TAG}"
+            # A reusable call always leaves publication to the parent.
+            UPLOAD=false
+            if [[ -z "$INPUT_CHECKOUT_REF" && "$INPUT_UPLOAD_TO_RELEASE" == true ]]; then
+              UPLOAD=true
             fi
           else
             VERSION="$(jq -r '.version' package.json)"
@@ -75,17 +88,113 @@ jobs:
           echo "upload_to_release=$UPLOAD"   >> "$GITHUB_OUTPUT"
           echo "checkout_ref=$CHECKOUT_REF"  >> "$GITHUB_OUTPUT"
 
+  # ── Build platform-independent CLI web UI and plugin Host once ─────
+  build-ui:
+    name: Build CLI Web UI & Plugin Host
+    if: ${{ !inputs.prebuilt_web_ui_artifact }}
+    runs-on: ubuntu-24.04
+    needs: prepare
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Restore NSH web runtime cache
+        id: nsh-web-runtime
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            target/nsh-runtime
+            ~/.nsh
+          key: nsh-web-runtime-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/install-nsh.mjs', 'scripts/nsh-motion-runtime.mjs', 'patches/**') }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: package.json
+          cache: pnpm
+
+      - name: Resolve Bun executable cache
+        id: bun-cache-target
+        shell: bash
+        run: |
+          if [[ -f scripts/ci/bun-cache-target.mjs ]]; then
+            node scripts/ci/bun-cache-target.mjs 1.3.14
+          fi
+
+      - name: Restore Bun executable
+        id: bun-executable-cache
+        if: steps.bun-cache-target.outputs.key != ''
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.bun-cache-target.outputs.path }}
+          key: ${{ steps.bun-cache-target.outputs.key }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+          no-cache: true
+
+      - name: Save Bun executable
+        if: >-
+          steps.bun-cache-target.outputs.key != '' &&
+          steps.bun-executable-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.bun-cache-target.outputs.path }}
+          key: ${{ steps.bun-cache-target.outputs.key }}
+
+      - name: Install NSH CLI
+        run: node scripts/ci/install-nsh.mjs
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Project CLI version
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: node scripts/set-build-version.mjs --version "$RELEASE_VERSION"
+
+      - name: Build CLI web UI and plugin Host resources
+        run: node scripts/ci/build-shared-ui.mjs --web-only
+
+      - name: Save NSH web runtime cache
+        if: >-
+          success() &&
+          steps.nsh-web-runtime.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            target/nsh-runtime
+            ~/.nsh
+          key: ${{ steps.nsh-web-runtime.outputs.cache-primary-key }}
+
+      - name: Upload shared CLI UI bundle
+        uses: actions/upload-artifact@v6
+        with:
+          name: openbitfun-cli-shared-ui-${{ needs.prepare.outputs.release_tag }}
+          path: target/shared-ui-bundle/common/
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+
   # ── Build the CLI per (os, target) ─────────────────────────────────
   build:
     name: Build (${{ matrix.platform.name }})
     runs-on: ${{ matrix.platform.os }}
-    needs: prepare
+    needs: [prepare, build-ui]
 
-    # Linux x86_64/aarch64 are intentionally absent. They are built and published
-    # by .github/workflows/linux-binaries.yml, which is the only producer that
-    # also covers nightly and which must hold the CLI and Relay archives together
-    # to emit linux-binaries-v1.json. Adding them back here would upload identical
-    # asset names from two workflows racing on the same `release: published`.
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.build-ui.result == 'success' ||
+       (inputs.prebuilt_web_ui_artifact && needs.build-ui.result == 'skipped'))
+
     strategy:
       fail-fast: false
       matrix:
@@ -101,31 +210,79 @@ jobs:
             target: x86_64-pc-windows-msvc
 
     steps:
+      - name: Exclude build paths from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
+
       - name: Checkout
         uses: actions/checkout@v5
         with:
           ref: ${{ needs.prepare.outputs.checkout_ref }}
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
         with:
-          bun-version: "1.3.14"
+          node-version-file: package.json
+          package-manager-cache: false
 
-      - name: Build plugin Host resources
+      - name: Download shared CLI UI and plugin Host bundle
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ inputs.prebuilt_web_ui_artifact || format('openbitfun-cli-shared-ui-{0}', needs.prepare.outputs.release_tag) }}
+          path: .
+
+      - name: Configure embedded CLI web UI directory
+        shell: bash
         run: |
-          bun install --cwd src/apps/extension-host --frozen-lockfile
-          bun run --cwd src/apps/extension-host build
+          set -euo pipefail
+          WEB_DIR="${GITHUB_WORKSPACE}/target/desktop-nsh/web-release/OpenBitFun"
+          test -f "${WEB_DIR}/ui-bundle.json"
+          test -f "src/apps/extension-host/dist/extension-host.js"
+          echo "OPENBITFUN_CLI_WEB_UI_DIR=${WEB_DIR}" >> "$GITHUB_ENV"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.platform.target }}
 
-      - name: Cache Rust build
-        uses: swatinem/rust-cache@v2
+      - name: Resolve Rust release cache keys
+        id: rust-cache-keys
+        shell: bash
+        run: |
+          args=(key --scope cli --platform "${{ matrix.platform.name }}" --target "${{ matrix.platform.target }}")
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            args+=(--rustflags "-C target-feature=+crt-static")
+          fi
+          node scripts/ci/rust-release-cache.mjs "${args[@]}"
+
+      - name: Restore Cargo registry cache
+        id: cargo-registry
+        uses: actions/cache/restore@v5
         with:
-          shared-key: "cli-v1-${{ matrix.platform.name }}"
-          cache-bin: false
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.rust-cache-keys.outputs.registry_key }}
+          restore-keys: ${{ steps.rust-cache-keys.outputs.registry_restore_key }}
+
+      - name: Restore Rust compiler cache
+        id: rust-target
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.rust-cache-keys.outputs.target_paths }}
+          key: ${{ steps.rust-cache-keys.outputs.target_key }}
+          restore-keys: ${{ steps.rust-cache-keys.outputs.target_restore_key }}
+
+      - name: Project CLI version
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          node scripts/set-build-version.mjs --version "$RELEASE_VERSION"
+          cargo metadata --locked --no-deps
 
       - name: Build CLI (Unix)
         if: runner.os != 'Windows'
@@ -136,22 +293,26 @@ jobs:
           OPENBITFUN_RELEASE_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
           set -euo pipefail
-          cargo build --release \
+          cargo build --locked --release \
             --target ${{ matrix.platform.target }} \
-            -p openbitfun-cli
+            -p openbitfun-cli ${{ hashFiles('src/crates/services/remote-desktop-stream/Cargo.toml') != '' && '-p openbitfun-rd-stream --features openbitfun-rd-stream/media' || '' }}
 
       - name: Build CLI (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --target ${{ matrix.platform.target }} -p openbitfun-cli
+          OPENBITFUN_RELEASE_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+        run: cargo build --locked --release --target ${{ matrix.platform.target }} -p openbitfun-cli ${{ hashFiles('src/crates/services/remote-desktop-stream/Cargo.toml') != '' && '-p openbitfun-rd-stream --features openbitfun-rd-stream/media' || '' }}
 
+      # Reuse the just-built release binary instead of letting install.sh/ps1
+      # invoke `cargo build` without OPENBITFUN_RELEASE_PUBKEY.
       - name: Test installer (Unix)
         if: runner.os != 'Windows'
         shell: bash
         env:
           CARGO_BUILD_TARGET: ${{ matrix.platform.target }}
+          OPENBITFUN_CLI_SKIP_BUILD: "1"
         run: bash scripts/cli/test-install-unix.sh "${{ matrix.platform.target }}"
 
       - name: Test installer (Windows)
@@ -160,6 +321,7 @@ jobs:
         env:
           CARGO_BUILD_TARGET: ${{ matrix.platform.target }}
           RUSTFLAGS: -C target-feature=+crt-static
+          OPENBITFUN_CLI_SKIP_BUILD: "1"
         run: ./scripts/cli/test-install-windows.ps1 -Target $env:CARGO_BUILD_TARGET
 
       - name: Package and smoke test (Unix)
@@ -196,6 +358,49 @@ jobs:
             "${{ steps.stage.outputs.archive }}" \
             "${{ steps.stage.outputs.checksum }}"
 
+      - name: Save Cargo registry cache
+        if: >-
+          success() &&
+          steps.cargo-registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ steps.cargo-registry.outputs.cache-primary-key }}
+
+      - name: Clean workspace crates before saving Rust cache
+        if: >-
+          success() &&
+          steps.rust-target.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          node scripts/ci/rust-release-cache.mjs clean \
+            --target "${{ matrix.platform.target }}"
+
+      - name: Save Rust compiler cache
+        if: >-
+          success() &&
+          steps.rust-target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.rust-cache-keys.outputs.target_paths }}
+          key: ${{ steps.rust-target.outputs.cache-primary-key }}
+
+      - name: Prune superseded Rust compiler caches
+        if: >-
+          success() &&
+          steps.rust-target.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/ci/rust-release-cache.mjs prune \
+            --prefix "${{ steps.rust-cache-keys.outputs.target_restore_key }}" \
+            --keep "${{ steps.rust-target.outputs.cache-primary-key }}"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v6
         with:
@@ -204,19 +409,47 @@ jobs:
           path: |
             ${{ steps.stage.outputs.archive || steps.stage-windows.outputs.archive }}
             ${{ steps.stage.outputs.checksum || steps.stage-windows.outputs.checksum }}
-            openbitfun-cli-*.tar.gz.sig
-            openbitfun-cli-*.tar.gz.sha256.sig
+            OpenBitFun-CLI-*.tar.gz.sig
+            OpenBitFun-CLI-*.tar.gz.sha256.sig
+
+  # Desktop Package already runs Linux in parallel. A standalone upload
+  # produces the same five archives so SHA256SUMS never drops Linux entries.
+  linux-binaries:
+    name: Linux CLI
+    needs: [prepare, build-ui]
+    if: needs.prepare.outputs.upload_to_release == 'true'
+    uses: ./.github/workflows/linux-binaries.yml
+    with:
+      checkout_ref: ${{ needs.prepare.outputs.checkout_ref }}
+      version: ${{ needs.prepare.outputs.version }}
+      artifact_prefix: ${{ needs.prepare.outputs.release_tag }}
+      prebuilt_web_ui_artifact: openbitfun-cli-shared-ui-${{ needs.prepare.outputs.release_tag }}
+    secrets:
+      release_signing_key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      release_signing_password: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      release_pubkey: ${{ secrets.TAURI_UPDATER_PUBKEY }}
 
   # ── Aggregate and upload to GitHub Release ─────────────────────────
   upload-release-assets:
     name: Upload Release Assets
-    needs: [prepare, build]
+    needs: [prepare, build, linux-binaries]
     if: needs.prepare.outputs.upload_to_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+
       - name: Download CLI artifacts
         uses: actions/download-artifact@v7
         with:
@@ -224,82 +457,66 @@ jobs:
           path: cli-release-assets
           merge-multiple: true
 
-      - name: List release assets
-        run: |
-          echo "CLI release assets:"
-          find cli-release-assets -type f | sort
+      - name: Download Linux CLI artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: openbitfun-linux-${{ needs.prepare.outputs.release_tag }}-*
+          path: cli-release-assets
+          merge-multiple: true
 
-      - name: Generate SHA256SUMS for macOS and Windows archives
-        working-directory: cli-release-assets
+      - name: Sign CLI packages and generate both manifests
+        shell: bash
+        env:
+          OPENBITFUN_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          OPENBITFUN_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          OPENBITFUN_SIGNING_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: bash scripts/cli/prepare-release.sh cli-release-assets "$RELEASE_VERSION" "$RELEASE_TAG" "$GITHUB_REPOSITORY"
+
+      - name: Update CLI downloads on the existing release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
         run: |
           set -euo pipefail
-          # Scope note: Linux archives are published by linux-binaries.yml in a
-          # different workflow run that finishes after this one, so they cannot
-          # be folded in here deterministically. Every archive on the release —
-          # Linux included — still ships its own `<archive>.sha256` sidecar, which
-          # is the complete and uniform verification surface. Keep this file's
-          # contents deterministic rather than dependent on cross-workflow timing.
-          mapfile -t archives < <(
-            find . -maxdepth 1 -type f \
-              \( -name 'openbitfun-cli-*.tar.gz' -o -name 'openbitfun-cli-*.zip' \) \
-              -printf '%f\n' | sort
-          )
-          [[ "${#archives[@]}" -gt 0 ]]
-          sha256sum "${archives[@]}" > SHA256SUMS
-
-          echo "---- SHA256SUMS ----"
-          cat SHA256SUMS
-
-      - name: Upload to release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ needs.prepare.outputs.release_tag }}
-          files: |
-            cli-release-assets/openbitfun-cli-*.tar.gz
-            cli-release-assets/openbitfun-cli-*.tar.gz.sha256
-            cli-release-assets/openbitfun-cli-*.tar.gz.sig
-            cli-release-assets/openbitfun-cli-*.tar.gz.sha256.sig
-            cli-release-assets/openbitfun-cli-*.zip
-            cli-release-assets/openbitfun-cli-*.zip.sha256
-            cli-release-assets/SHA256SUMS
-          fail_on_unmatched_files: true
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            cli-release-assets/OpenBitFun-CLI-* cli-release-assets/SHA256SUMS \
+            cli-release-assets/linux-binaries-v1.json cli-release-assets/cli-binaries-v1.json
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body,assets > release-state.json
+          node scripts/generate-release-downloads.mjs --release release-state.json --partial \
+            --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --version "$RELEASE_VERSION" --out release-notes.md
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+          bash scripts/cli/verify-release.sh cli-release-assets \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG"
 
       # This post-publication dispatch only proves that GitHub accepted the
       # notification. The external tap owns formula rollout and readback.
       - name: Notify homebrew-tap (post-publication)
+        if: ${{ !contains(needs.prepare.outputs.version, '-') }}
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_DISPATCH_TOKEN }}
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
           TAP_REPOSITORY: ${{ vars.HOMEBREW_TAP_REPOSITORY }}
         shell: bash
+        run: bash scripts/cli/notify-homebrew.sh
+
+      - name: Request openbitfun mirror sync
+        if: github.repository_id == '1147866277' && !contains(needs.prepare.outputs.version, '-')
+        continue-on-error: true
+        env:
+          SYNC_WEBHOOK_URL: ${{ secrets.OPENBITFUN_SYNC_WEBHOOK_URL }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
         run: |
           set -euo pipefail
-          if [[ -z "${GH_TOKEN}" ]]; then
-            if [[ -n "${TAP_REPOSITORY}" ]]; then
-              echo "::error::HOMEBREW_TAP_DISPATCH_TOKEN is required for the configured tap."
-              exit 1
-            fi
-            echo "Homebrew tap notification is not configured."
+          if [[ -z "${SYNC_WEBHOOK_URL:-}" ]]; then
+            echo "OPENBITFUN_SYNC_WEBHOOK_URL is not configured; the mirror will pick this up on its next cron run."
             exit 0
           fi
-
-          TAP_REPOSITORY="${TAP_REPOSITORY:-GCWing/homebrew-tap}"
-          [[ "$TAP_REPOSITORY" =~ ^[a-zA-Z0-9-]+/[a-zA-Z0-9._-]+$ &&
-             "${TAP_REPOSITORY#*/}" != . && "${TAP_REPOSITORY#*/}" != .. ]] || {
-            echo "::error::HOMEBREW_TAP_REPOSITORY must be an owner/repository pair."
-            exit 1
-          }
-          echo "Dispatching openbitfun-release-published for ${RELEASE_TAG} to ${TAP_REPOSITORY}"
-          PAYLOAD="$(jq -cn --arg tag_name "${RELEASE_TAG}" '{
-            event_type: "openbitfun-release-published",
-            client_payload: {
-              tag_name: $tag_name,
-              primary_binary: "openbitfun"
-            }
-          }')"
-          curl -fsSL -X POST \
-            -H "Authorization: Bearer ${GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "${GITHUB_API_URL}/repos/${TAP_REPOSITORY}/dispatches" \
-            -d "$PAYLOAD"
+          curl -fsSL -X POST --retry 3 --retry-delay 5 --max-time 30 \
+            -H 'Content-Type: application/json' \
+            -d "{\"tag\":\"${RELEASE_TAG}\",\"channel\":\"stable\"}" \
+            "${SYNC_WEBHOOK_URL}" >/dev/null
+          echo "Mirror sync requested for ${RELEASE_TAG}."

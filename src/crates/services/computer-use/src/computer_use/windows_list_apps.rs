@@ -37,6 +37,50 @@ extern "system" {
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
     fn QueryFullProcessImageNameW(handle: Handle, flags: u32, buf: *mut u16, len: *mut u32) -> i32;
     fn CloseHandle(h: Handle) -> i32;
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *mut c_void;
+}
+
+type GetAppUserModelIdFn = unsafe extern "system" fn(Handle, *mut u32, *mut u16) -> i32;
+
+/// Best-effort UWP / packaged-app AUMID lookup via `kernel32!GetApplicationUserModelId`
+/// (resolved dynamically so no extra Cargo feature is required and Win7/headless
+/// systems degrade gracefully to `None`).
+fn aumid_for_pid(pid: u32) -> Option<String> {
+    use std::sync::OnceLock;
+    static LOOKUP: OnceLock<Option<GetAppUserModelIdFn>> = OnceLock::new();
+    let func = (*LOOKUP.get_or_init(|| unsafe {
+        let mut k32: Vec<u16> = "kernel32.dll".encode_utf16().collect();
+        k32.push(0);
+        let module = GetModuleHandleW(k32.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let sym = GetProcAddress(module, b"GetApplicationUserModelId\0".as_ptr());
+        if sym.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, GetAppUserModelIdFn>(sym))
+        }
+    }))?;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut len: u32 = 256;
+        let mut buf = vec![0u16; len as usize];
+        let status = func(handle, &mut len, buf.as_mut_ptr());
+        CloseHandle(handle);
+        // ERROR_SUCCESS == 0; len includes trailing NUL.
+        if status != 0 || len <= 1 {
+            return None;
+        }
+        let actual = (len as usize).saturating_sub(1).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..actual]);
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
 }
 
 /// One visible top-level window discovered during enumeration.
@@ -53,11 +97,10 @@ struct EnumState {
 }
 
 /// List running applications that own at least one visible, titled top-level
-/// window, sorted by name. `include_hidden` is accepted for parity with the
-/// macOS host; on Windows there is no per-app hidden flag, so every windowed
-/// process is returned regardless.
-pub(super) fn list_running_apps(_include_hidden: bool) -> OpenBitFunResult<Vec<AppInfo>> {
-    let windows = enumerate_windows(false);
+/// window, sorted by name. Include minimized applications when requested
+/// so a name selector can locate them for explicit foreground restoration.
+pub(super) fn list_running_apps(include_hidden: bool) -> OpenBitFunResult<Vec<AppInfo>> {
+    let windows = enumerate_windows(include_hidden);
 
     // Group by pid: keep the first non-empty title as a fallback display name.
     let mut by_pid: HashMap<u32, String> = HashMap::new();
@@ -73,7 +116,7 @@ pub(super) fn list_running_apps(_include_hidden: bool) -> OpenBitFunResult<Vec<A
             .unwrap_or_else(|| fallback_title.clone());
         apps.push(AppInfo {
             name,
-            bundle_id: None,
+            bundle_id: aumid_for_pid(pid),
             pid: Some(pid as i32),
             running: true,
             last_used_ms: None,
@@ -140,7 +183,7 @@ pub(super) fn list_windows() -> Vec<AppWindowInfo> {
                 window_id: window.hwnd as u64,
                 application,
                 title: window.title,
-                bundle_id: None,
+                bundle_id: aumid_for_pid(window.pid),
                 is_on_screen: Some(!window.minimized && !cloaked),
                 bounds: bounds.map(|[left, top, width, height]| ComputerUseImageGlobalBounds {
                     left,
@@ -154,7 +197,7 @@ pub(super) fn list_windows() -> Vec<AppWindowInfo> {
 }
 
 fn sort_apps_by_name(apps: &mut [AppInfo]) {
-    apps.sort_by_cached_key(|app| app.name.to_lowercase());
+    apps.sort_by_cached_key(|app| (app.name.to_lowercase(), app.pid));
 }
 
 /// Choose an initial content window for a PID-only selector. Floating companions
@@ -201,6 +244,34 @@ pub(super) fn restore_window(pid: u32, window: Option<usize>) -> OpenBitFunResul
     // The return value reports prior visibility, not success.
     let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
     log::info!("Computer Use window restore: pid={pid}, window={handle}");
+    Ok(true)
+}
+
+/// Level-3 background restore of a minimized window without stealing user
+/// focus (`ShowWindowAsync(SW_SHOWNOACTIVATE)` — exact `dsh-cua-windows`
+/// non-activating visibility restore).
+pub(super) fn show_window_background(pid: u32, window: Option<usize>) -> OpenBitFunResult<bool> {
+    use openbitfun_agent_tools::computer_use_host::error::OpenBitFunError;
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, ShowWindowAsync, SW_SHOWNOACTIVATE};
+    crate::computer_use::control_session::input_allowed().map_err(OpenBitFunError::tool)?;
+    let Some(handle) = window.or_else(|| minimized_window_for_pid(pid)) else {
+        return Ok(false);
+    };
+    let hwnd = HWND(handle as *mut c_void);
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || owner != pid {
+        return Err(OpenBitFunError::tool(
+            "[TARGET_WINDOW_UNAVAILABLE] The requested window no longer belongs to this process; refresh list_windows and select the intended window",
+        ));
+    }
+    crate::computer_use::control_session::target_admissible(&format!("pid:{pid}/window:{handle}"))
+        .map_err(OpenBitFunError::tool)?;
+    if !unsafe { IsIconic(hwnd) }.as_bool() {
+        return Ok(false);
+    }
+    let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE) };
+    log::info!("Computer Use background show_window: pid={pid}, window={handle}");
     Ok(true)
 }
 
@@ -318,8 +389,8 @@ mod tests {
     }
 
     #[test]
-    fn app_name_sort_is_case_insensitive_ascending_and_stable() {
-        let mut apps = vec![app("beta", 1), app("ALPHA", 2), app("Beta", 3)];
+    fn app_name_sort_is_case_insensitive_and_breaks_ties_by_pid() {
+        let mut apps = vec![app("Beta", 3), app("ALPHA", 2), app("beta", 1)];
 
         sort_apps_by_name(&mut apps);
 

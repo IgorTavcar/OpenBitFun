@@ -183,15 +183,24 @@ impl ConfigService {
     where
         T: serde::de::DeserializeOwned,
     {
-        let manager = self.manager.read().await;
+        self.manager.read().await.get(path.unwrap_or_default())
+    }
 
-        if let Some(path) = path {
-            manager.get(path)
-        } else {
-            let config = manager.get_config();
-            serde_json::from_value(serde_json::to_value(config)?)
-                .map_err(|e| OpenBitFunError::config(format!("Failed to serialize config: {}", e)))
-        }
+    /// Project the permissions page from one committed device configuration.
+    pub async fn permission_settings(&self) -> OpenBitFunResult<serde_json::Value> {
+        let manager = self.manager.read().await;
+        let config = manager.get_config();
+        super::settings_mutations::permission_page_view(
+            &serde_json::to_value(&config.tool_permissions)?,
+            &serde_json::to_value(&config.ai.models)?,
+            &serde_json::to_value(config.ai.api_default_models())?,
+            &config.app.flow_chat.show_permission_mode_control.into(),
+        )
+        .map_err(OpenBitFunError::config)
+    }
+
+    pub(super) async fn api_model_pools(&self) -> super::model_pool_store::ModelPoolDocument {
+        self.manager.read().await.get_config().ai.api_model_pools()
     }
 
     pub async fn model_pool_store(&self) -> super::model_pool_store::ModelPoolStore<'_> {
@@ -216,8 +225,11 @@ impl ConfigService {
         self.runtime_ai_models.read().await.get(model_id).cloned()
     }
 
-    pub async fn get_effective_ai_config(&self) -> OpenBitFunResult<AIConfig> {
-        let mut ai: AIConfig = self.get_config(Some("ai")).await?;
+    /// Preserve explicitly selected bindings for execution diagnostics, including unavailable ones.
+    pub(crate) async fn ai_config_with_runtime_models(&self) -> OpenBitFunResult<AIConfig> {
+        let manager = self.manager.read().await;
+        let config = manager.get_config();
+        let mut ai = config.ai.clone();
         for runtime_model in self.runtime_ai_models.read().await.values() {
             if let Some(model) = ai
                 .models
@@ -227,6 +239,18 @@ impl ConfigService {
                 *model = runtime_model.clone();
             } else {
                 ai.models.push(runtime_model.clone());
+            }
+        }
+        config.media.disable_image_service_models(&mut ai);
+        Ok(ai)
+    }
+
+    pub async fn get_effective_ai_config(&self) -> OpenBitFunResult<AIConfig> {
+        let mut ai = self.ai_config_with_runtime_models().await?;
+        ai.models.retain(|model| !model.uses_retired_subscription());
+        for model in &mut ai.models {
+            if model.validate_api_auth().is_err() {
+                model.enabled = false;
             }
         }
         Ok(ai)
@@ -271,6 +295,33 @@ impl ConfigService {
         self.set_config_if_changed(path, value).await.map(|_| ())
     }
 
+    pub async fn set_default_models(
+        &self,
+        request: &super::settings_mutations::SetDefaultModelsRequest,
+    ) -> OpenBitFunResult<DefaultModelsConfig> {
+        let mut manager = self.manager.write().await;
+        let config = manager.get_config();
+        let mut ai = config.ai.clone();
+        config.media.disable_image_service_models(&mut ai);
+        let defaults = request.apply(&ai).map_err(OpenBitFunError::validation)?;
+        let primary_changed = defaults.primary != config.ai.default_models.primary;
+        if !primary_changed && defaults.fast == config.ai.default_models.fast {
+            return Ok(defaults);
+        }
+        if primary_changed {
+            let mut next = config.clone();
+            next.ai.default_models = defaults;
+            Self::reset_session_model_selection(&mut next);
+            manager.set("", &next).await?;
+        } else {
+            manager.set("ai.default_models", defaults).await?;
+        }
+        let stored = manager.get_config().ai.default_models.clone();
+        drop(manager);
+        self.after_config_change("ai.default_models").await;
+        Ok(stored)
+    }
+
     /// Compares and persists under the same lock; unchanged preferences do not
     /// trigger validation, disk writes, account sync, or runtime notifications.
     pub async fn set_config_if_changed<T>(&self, path: &str, value: T) -> OpenBitFunResult<bool>
@@ -309,13 +360,32 @@ impl ConfigService {
     where
         T: serde::Serialize + serde::de::DeserializeOwned,
     {
+        self.update_config_or_insert(path, None, update).await
+    }
+
+    pub async fn update_config_or_insert<T, R>(
+        &self,
+        path: &str,
+        initial: Option<T>,
+        update: impl FnOnce(&mut T) -> OpenBitFunResult<R>,
+    ) -> OpenBitFunResult<R>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
         let (result, changed) = {
             let mut manager = self.manager.write().await;
-            let before: serde_json::Value = manager.get(path)?;
-            let mut value: T = serde_json::from_value(before.clone())?;
+            let before: Option<serde_json::Value> = match manager.get(path) {
+                Ok(value) => Some(value),
+                Err(OpenBitFunError::NotFound(_)) if initial.is_some() => None,
+                Err(error) => return Err(error),
+            };
+            let mut value: T = match before.as_ref() {
+                Some(value) => serde_json::from_value(value.clone())?,
+                None => initial.expect("missing paths require an initial value"),
+            };
             let result = update(&mut value)?;
             let after = serde_json::to_value(value)?;
-            let changed = before != after;
+            let changed = before.as_ref() != Some(&after);
             if changed {
                 manager.set(path, after).await?;
             }
@@ -328,6 +398,9 @@ impl ConfigService {
     }
 
     async fn after_config_change(&self, path: &str) {
+        if path == "ai.default_models.primary" {
+            self.reset_session_model_memory_to_primary().await;
+        }
         let model_configuration_changed = Self::path_touches_models(path);
         if model_configuration_changed {
             if path != "ai.agent_model_selections.mode" {
@@ -348,6 +421,34 @@ impl ConfigService {
             self.refresh_web_search_runtime().await;
         }
         self.local_changes.send_replace(());
+    }
+
+    /// When the user explicitly updates this device's primary model, clear any
+    /// stale last-used session selection and repoint non-pool `mode` defaults
+    /// back to `"primary"` so the very next new session picks up the new primary.
+    pub(crate) async fn reset_session_model_memory_to_primary(&self) {
+        let mut manager = self.manager.write().await;
+        let mut config = manager.get_config().clone();
+        if Self::reset_session_model_selection(&mut config) {
+            if let Err(error) = manager.set("", &config).await {
+                warn!("Failed to reset session model memory after primary model update: error={error}");
+            }
+        }
+    }
+
+    fn reset_session_model_selection(config: &mut GlobalConfig) -> bool {
+        use openbitfun_core_types::model_pool::ModelSelection;
+        let cleared = config.app.flow_chat.last_model_selection.take().is_some();
+        if let Ok(mut selections) = config.ai.effective_model_selections() {
+            if matches!(&selections.mode, ModelSelection::Model { model_ref } if model_ref != "primary")
+            {
+                selections.mode = ModelSelection::Model {
+                    model_ref: "primary".into(),
+                };
+                return config.ai.set_model_selections(selections).is_ok() || cleared;
+            }
+        }
+        cleared
     }
 
     #[cfg(feature = "web-tools")]
@@ -581,6 +682,12 @@ impl ConfigService {
         Ok(())
     }
 
+    /// Returns the persisted configuration file path managed by this service.
+    pub async fn config_file_path(&self) -> std::path::PathBuf {
+        let manager = self.manager.read().await;
+        manager.config_file().to_path_buf()
+    }
+
     /// Reloads when another writer (a hand edit, another OpenBitFun process)
     /// replaced the config file since this service last loaded or wrote it.
     ///
@@ -641,10 +748,59 @@ impl ConfigService {
         manager.register_provider(provider);
     }
 
-    /// Returns all AI model configurations.
+    pub async fn model_api_settings(&self, path: &str) -> OpenBitFunResult<serde_json::Value> {
+        let manager = self.manager.read().await;
+        let config = manager.get_config();
+        match path {
+            "media" => Ok(serde_json::to_value(
+                config.media.clone().into_api_settings(),
+            )?),
+            "ai.default_models" => Ok(serde_json::to_value(config.ai.api_default_models())?),
+            _ => Err(OpenBitFunError::validation("Unknown model settings path")),
+        }
+    }
+
+    /// Models exposed to configuration clients. Raw config remains available for atomic edits.
     pub async fn get_ai_models(&self) -> OpenBitFunResult<Vec<AIModelConfig>> {
-        let config: GlobalConfig = self.get_config(None).await?;
-        Ok(config.ai.models)
+        let mut models: Vec<AIModelConfig> = self.get_config(Some("ai.models")).await?;
+        models.retain(|model| !model.uses_retired_subscription());
+        Ok(models)
+    }
+
+    /// Stop a saved model's probe (including retries) when its owner disables or
+    /// removes it. A new editor draft has no saved row and runs independently.
+    #[cfg(any(test, feature = "agent-runtime"))]
+    pub async fn run_model_connection_test<T>(
+        &self,
+        model_id: &str,
+        probe: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        let mut changes = self.subscribe_local_changes();
+        let enabled = || async {
+            self.manager
+                .read()
+                .await
+                .get_config()
+                .ai
+                .models
+                .iter()
+                .find(|model| model.id == model_id)
+                .map(|model| model.enabled)
+        };
+        let Some(mut active) = enabled().await else {
+            return probe.await;
+        };
+        tokio::pin!(probe);
+        while active {
+            tokio::select! {
+                biased;
+                _ = changes.changed() => active = enabled().await == Some(true),
+                result = &mut probe => return result,
+            }
+        }
+        Err(format!(
+            "Model '{model_id}' is disabled or no longer configured"
+        ))
     }
 
     /// Adds an AI model configuration.
@@ -677,10 +833,8 @@ impl ConfigService {
 
     /// Deletes an AI model configuration.
     pub async fn delete_ai_model(&self, model_id: &str) -> OpenBitFunResult<()> {
-        self.update_config("ai.models", |models: &mut Vec<AIModelConfig>| {
-            let original_len = models.len();
-            models.retain(|m| m.id != model_id);
-            if models.len() == original_len {
+        self.update_config("ai.models", |models: &mut Vec<serde_json::Value>| {
+            if !super::settings_mutations::remove_ai_model_by_id(models, model_id) {
                 return Err(OpenBitFunError::config(format!(
                     "AI model '{}' not found",
                     model_id
@@ -970,6 +1124,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_connection_test_stops_only_for_the_disabled_model() {
+        let (service, _dir) = test_service("model-connection-test").await;
+        let mut target = runtime_model("a", "fixture-key");
+        let sibling = runtime_model("b", "fixture-key");
+        service.add_ai_model(target.clone()).await.unwrap();
+        service.add_ai_model(sibling).await.unwrap();
+
+        let pending = service.run_model_connection_test::<()>("a", std::future::pending());
+        let (finish, done) = tokio::sync::oneshot::channel();
+        let other =
+            service.run_model_connection_test("b", async { done.await.map_err(|e| e.to_string()) });
+        tokio::pin!(pending, other);
+        // Poll both probes before committing the change, without timing assumptions.
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("target probe ended early"),
+            _ = &mut other => panic!("sibling probe ended early"),
+            _ = std::future::ready(()) => {}
+        }
+        target.enabled = false;
+        service.update_ai_model("a", target).await.unwrap();
+        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+            .await
+            .expect("the pending probe should be dropped on disable");
+        assert!(cancelled.unwrap_err().contains("disabled"));
+        finish.send(()).unwrap();
+        other.await.unwrap();
+        assert!(service
+            .run_model_connection_test::<()>("a", async { panic!("disabled probe started") })
+            .await
+            .is_err());
+        service
+            .run_model_connection_test("draft", async { Ok(()) })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn model_pool_main_config_defaults_roundtrip() {
         use openbitfun_config_contracts::model_pool::{AgentModelSelection, ModelPoolDefinition};
         let (service, _dir) = test_service("model-pool-main-config").await;
@@ -1142,6 +1334,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_read_back_after_restoring_omitted_defaults() {
+        use serde_json::{json, Value};
+
+        let (service, _dir) = test_service("settings-readback").await;
+        let cases = [
+            (
+                "app.flow_chat.show_permission_mode_control",
+                json!(false),
+                json!(true),
+            ),
+            (
+                "app.flow_chat.send_during_turn",
+                json!("immediate"),
+                json!("queue"),
+            ),
+            (
+                "app.flow_chat.file_link_open_behavior",
+                json!("external_app"),
+                json!("auto"),
+            ),
+            (
+                "ai.enable_context_compression_prefetch",
+                json!(false),
+                json!(true),
+            ),
+            ("ai.enable_edit_constraint_guard", json!(true), json!(false)),
+            (
+                "ai.task_models.session_title",
+                json!({"kind":"inherit"}),
+                json!({"kind":"fixed","model_id":"fast"}),
+            ),
+            (
+                "ai.task_models.git_commit",
+                json!({"kind":"fixed","model_id":"primary"}),
+                json!({"kind":"fixed","model_id":"fast"}),
+            ),
+            (
+                "tool_permissions.approval.timeout_ms",
+                json!(15000),
+                json!(30000),
+            ),
+        ];
+        for (path, changed, default) in &cases {
+            for value in [changed, default] {
+                assert!(
+                    service.set_config_if_changed(path, value).await.unwrap(),
+                    "{path}"
+                );
+                assert_eq!(
+                    &service.get_config::<Value>(Some(path)).await.unwrap(),
+                    value,
+                    "{path}"
+                );
+                assert!(
+                    !service.set_config_if_changed(path, value).await.unwrap(),
+                    "{path}"
+                );
+            }
+        }
+
+        service.reload().await.unwrap();
+        let root: Value = service.get_config(None).await.unwrap();
+        assert_eq!(
+            service.permission_settings().await.unwrap()["showPermissionModeControl"],
+            true
+        );
+        for (path, _, default) in cases {
+            assert_eq!(
+                service.get_config::<Value>(Some(path)).await.unwrap(),
+                default,
+                "{path}"
+            );
+            let pointer = format!("/{}", path.replace('.', "/"));
+            assert_eq!(root.pointer(&pointer), Some(&default), "{path}");
+        }
+    }
+
+    #[tokio::test]
     async fn reload_if_changed_on_disk_picks_up_external_edits_only() {
         let (service, dir) = test_service("reload-on-disk-change").await;
         service
@@ -1183,6 +1453,61 @@ mod tests {
         std::fs::remove_file(&config_file).unwrap();
         assert!(!service.reload_if_changed_on_disk().await.unwrap());
         assert!(!config_file.exists());
+    }
+
+    #[tokio::test]
+    async fn set_default_models_resolves_names_and_commits_valid_slots_together() {
+        use super::settings_mutations::SetDefaultModelsRequest;
+        let name = "default-model-control";
+        let (service, dir) = test_service(name).await;
+        let mut primary = runtime_model("device-primary", "fixture");
+        primary.model_name = "glm-5.4".into();
+        service.add_ai_model(primary).await.unwrap();
+        service
+            .add_ai_model(runtime_model("device-fast", "fixture"))
+            .await
+            .unwrap();
+        service
+            .set_config("ai.default_models.economy", "device-fast")
+            .await
+            .unwrap();
+        let request = |primary: Option<&str>, fast: Option<&str>| SetDefaultModelsRequest {
+            primary: primary.map(str::to_owned),
+            fast: fast.map(str::to_owned),
+        };
+        let p = request(Some("GLM-5.4"), None);
+        let f = request(None, Some("device-fast"));
+        let (a, b) = tokio::join!(
+            service.set_default_models(&p),
+            service.set_default_models(&f)
+        );
+        a.unwrap();
+        b.unwrap();
+        let changes = service.subscribe_local_changes();
+        let stored = service.set_default_models(&p).await.unwrap();
+        assert_eq!(stored.primary.as_deref(), Some("device-primary"));
+        assert_eq!(stored.fast.as_deref(), Some("device-fast"));
+        assert_eq!(stored.economy.as_deref(), Some("device-fast"));
+        assert!(!changes.has_changed().unwrap());
+        assert!(service
+            .set_default_models(&request(Some("device-fast"), Some("missing")))
+            .await
+            .is_err());
+        assert!(service
+            .set_default_models(&request(Some("SDK fixture"), None))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Multiple"));
+        assert!(!changes.has_changed().unwrap());
+        let restarted = restart_test_service(&dir, name).await;
+        let read: DefaultModelsConfig = restarted
+            .get_config(Some("ai.default_models"))
+            .await
+            .unwrap();
+        assert_eq!(read.primary, stored.primary);
+        assert_eq!(read.fast, stored.fast);
+        assert_eq!(read.economy, stored.economy);
     }
 
     #[tokio::test]
@@ -1317,6 +1642,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_with_retired_models_exposes_only_api_models_and_saves_current_pool_members() {
+        let (service, dir) = test_service("retired-api-settings").await;
+        let mut ai: AIConfig = service.get_config(Some("ai")).await.unwrap();
+        let mut retired = runtime_model("retired", "");
+        retired.auth = AuthConfig::Subscription {
+            provider: SubscriptionProvider::Codex,
+            account_id: None,
+            plan: None,
+        };
+        ai.models = vec![retired.clone(), runtime_model("api", "fixture")];
+        ai.default_models.primary = Some("retired".into());
+        ai.model_pools.pools.push(serde_json::json!({"id":"mixed","name":"Mixed","strategy":"ordered","member_model_ids":["retired","api"]}));
+        service.set_config("ai", ai).await.unwrap();
+        let service = restart_test_service(&dir, "retired-api-settings").await;
+        assert_eq!(service.get_ai_models().await.unwrap().len(), 1);
+        assert_eq!(
+            service.get_effective_ai_config().await.unwrap().models[0].id,
+            "api"
+        );
+        assert!(service
+            .model_api_settings("ai.default_models")
+            .await
+            .unwrap()["primary"]
+            .is_null());
+        let permissions = service.permission_settings().await.unwrap();
+        assert!(!permissions["approvalModels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|option| option["modelId"] == "retired"));
+        let store = service.model_pool_store().await;
+        let mut pool = store.get("mixed").await.unwrap();
+        assert_eq!(pool.member_model_ids, ["api"]);
+        pool.name = "Renamed".into();
+        assert_eq!(
+            store
+                .save(pool)
+                .await
+                .unwrap()
+                .get("mixed")
+                .unwrap()
+                .member_model_ids,
+            ["api"]
+        );
+        let saved: AIConfig = service.get_config(Some("ai")).await.unwrap();
+        assert_eq!(saved.models[0].auth, retired.auth);
+        assert_eq!(
+            saved.model_pools.get("mixed").unwrap().member_model_ids,
+            ["api"]
+        );
+    }
+
+    #[tokio::test]
     async fn concurrent_model_additions_keep_both_credentials_after_restart() {
         let name = "concurrent-model-additions";
         let (service, dir) = test_service(name).await;
@@ -1338,6 +1716,40 @@ mod tests {
         assert!(models
             .iter()
             .any(|m| m.id == "second" && m.api_key == "second-fixture-key"));
+    }
+
+    #[tokio::test]
+    async fn deleting_a_fallback_persists_the_remaining_route_after_restart() {
+        use openbitfun_config_contracts::channel_routing::{channel_members, ModelChannelRouting};
+
+        let name = "delete-model-channel";
+        let (service, dir) = test_service(name).await;
+        let mut primary = runtime_model("main", "main-key");
+        primary.channel_routing = Some(ModelChannelRouting {
+            fallback_model_ids: vec!["remove".into(), "keep".into()],
+            manual_channel: Some("remove".into()),
+            ..Default::default()
+        });
+        let models = vec![
+            primary,
+            runtime_model("remove", "removed-key"),
+            runtime_model("keep", "kept-key"),
+        ];
+        service.set_config("ai.models", models).await.unwrap();
+
+        service.delete_ai_model("remove").await.unwrap();
+        let restarted = restart_test_service(&dir, name).await;
+        let models = restarted.get_ai_models().await.unwrap();
+        let members = channel_members(&models[0], &models).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].api_key, "main-key");
+        assert_eq!(members[1].id, "keep");
+        assert_eq!(members[1].api_key, "kept-key");
+        assert_eq!(
+            models[0].channel_routing.as_ref().unwrap().manual_channel,
+            None
+        );
     }
 
     #[tokio::test]
@@ -2832,6 +3244,96 @@ mod tests {
                 .await
                 .unwrap(),
             original
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_primary_model_clears_last_model_selection_and_resets_stale_mode_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user_root = dir.path().join("primary-reset-last-model");
+        let path_manager = Arc::new(PathManager::with_user_root_for_tests(user_root));
+        let service = ConfigService::with_settings(ConfigManagerSettings {
+            path_manager: Some(path_manager),
+            auto_save: true,
+            backup_count: 0,
+        })
+        .await
+        .expect("config service");
+
+        let make_model = |id: &str| AIModelConfig {
+            id: id.to_string(),
+            name: id.to_string(),
+            provider: "openai".to_string(),
+            model_name: id.to_string(),
+            base_url: "https://api.example.com/v1".to_string(),
+            api_key: "key".to_string(),
+            enabled: true,
+            category: ModelCategory::GeneralChat,
+            capabilities: vec![ModelCapability::TextChat],
+            ..AIModelConfig::default()
+        };
+        service
+            .set_config(
+                "ai.models",
+                vec![
+                    make_model("model-a"),
+                    make_model("model-b"),
+                    make_model("model-c"),
+                ],
+            )
+            .await
+            .unwrap();
+        service
+            .set_config("ai.default_models.primary", "model-a")
+            .await
+            .unwrap();
+        service
+            .set_config(
+                "ai.agent_model_selections.mode",
+                serde_json::json!({ "kind": "model", "model_ref": "model-b" }),
+            )
+            .await
+            .unwrap();
+        service
+            .set_config(
+                "app.flow_chat.last_model_selection",
+                serde_json::json!({
+                    "model_id": "model-b",
+                    "reasoning_preset": "high",
+                    "context_window_override": 300000
+                }),
+            )
+            .await
+            .unwrap();
+
+        // While last_model_selection is set, the projected new-session default follows it.
+        let before: GlobalConfig = service.get_config(None).await.unwrap();
+        assert_eq!(
+            crate::service::config::model_projection::effective_new_session_model_id(
+                &before, &before.ai
+            )
+            .as_deref(),
+            Some("model-b")
+        );
+
+        // Changing primary model clears last_model_selection and resets stale mode default to "primary".
+        service
+            .set_config("ai.default_models.primary", "model-c")
+            .await
+            .unwrap();
+
+        let after: GlobalConfig = service.get_config(None).await.unwrap();
+        assert_eq!(after.app.flow_chat.last_model_selection, None);
+        assert_eq!(
+            after.ai.mode_model_reference().as_deref().ok(),
+            Some("primary")
+        );
+        assert_eq!(
+            crate::service::config::model_projection::effective_new_session_model_id(
+                &after, &after.ai
+            )
+            .as_deref(),
+            Some("model-c")
         );
     }
 }

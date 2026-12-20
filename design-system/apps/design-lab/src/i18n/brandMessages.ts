@@ -17,7 +17,7 @@ export const brandAssetsEn = {
   "brandAssets.flow": "Flow",
   "brandAssets.particles": "Particles",
   "brandAssets.voiceIdle": "Idle",
-  "brandAssets.motionPreference": "Motion respects system preferences and pauses when out of view."
+  "brandAssets.motionVisibility": "Playback pauses when the artwork is out of view."
 } as const;
 
 export const brandAssetsZhCN = {
@@ -39,7 +39,7 @@ export const brandAssetsZhCN = {
   "brandAssets.flow": "流光",
   "brandAssets.particles": "粒子",
   "brandAssets.voiceIdle": "待机",
-  "brandAssets.motionPreference": "动效遵循系统偏好，并在不可见时暂停。"
+  "brandAssets.motionVisibility": "作品移出可视区域时，动效会暂停。"
 } satisfies Record<keyof typeof brandAssetsEn, string>;
 
 export const brandAssetsZhTW = {
@@ -61,5 +61,5 @@ export const brandAssetsZhTW = {
   "brandAssets.flow": "流光",
   "brandAssets.particles": "粒子",
   "brandAssets.voiceIdle": "待機",
-  "brandAssets.motionPreference": "動效遵循系統偏好，並在不可見時暫停。"
+  "brandAssets.motionVisibility": "作品移出可視範圍時，動效會暫停。"
 } satisfies Record<keyof typeof brandAssetsEn, string>;

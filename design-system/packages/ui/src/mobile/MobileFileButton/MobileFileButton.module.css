@@ -7,5 +7,4 @@
   .slot > :where(svg, img) { inline-size: 100%; block-size: 100%; }
   .spinner { border: 2px solid currentColor; border-inline-end-color: transparent; border-radius: var(--openbitfun-radius-pill); animation: openbitfun-mobile-file-button-spin var(--openbitfun-motion-duration-loop) linear infinite; }
   @keyframes openbitfun-mobile-file-button-spin { to { transform: rotate(360deg); } }
-  @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
 }

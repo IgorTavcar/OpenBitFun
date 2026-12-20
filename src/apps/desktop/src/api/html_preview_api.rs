@@ -1,9 +1,8 @@
 //! Controller-owned HTTP gateway for workspace HTML, including SSH and peer hosts.
 
 use crate::api::app_state::AppState;
-use crate::api::remote_connect_api::{
-    account_context_generation, account_context_is_current, account_device_rpc,
-};
+use crate::api::remote_connect_api::{account_context_generation, account_context_is_current};
+use crate::backend_protocol::ws::mesh_client::{MeshConnectOptions, MeshObpConnection};
 use axum::{
     body::Body,
     extract::State,
@@ -21,9 +20,8 @@ use openbitfun_product_domains::{
     },
     remote_surface::PeerHostCapability,
 };
-use openbitfun_services_integrations::remote_connect::{
-    html_preview::transfer::{HtmlPreviewReader as PreviewReader, HtmlPreviewTransfer},
-    RemoteCommand, RemoteResponse,
+use openbitfun_services_integrations::remote_connect::html_preview::transfer::{
+    HtmlPreviewReader as PreviewReader, HtmlPreviewTransfer,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -60,12 +58,33 @@ pub struct HtmlPreviewReleaseRequest {
     pub session_id: String,
 }
 
+/// Reads a peer device's workspace HTML over OBP on OpenBitFun Link (one
+/// cached `account-device` connection per preview, redialed once when it
+/// closed).
 struct PeerPreviewReader {
     device_id: String,
     account_generation: u64,
+    connection: tokio::sync::Mutex<Option<Arc<MeshObpConnection>>>,
 }
 
 impl PeerPreviewReader {
+    async fn connection(&self, fresh: bool) -> Result<Arc<MeshObpConnection>, HtmlPreviewError> {
+        let mut guard = self.connection.lock().await;
+        if fresh {
+            guard.take();
+        }
+        if let Some(connection) = guard.as_ref() {
+            return Ok(Arc::clone(connection));
+        }
+        let connection = Arc::new(
+            crate::mesh::connect_device(&self.device_id, MeshConnectOptions::default())
+                .await
+                .map_err(HtmlPreviewError::unavailable)?,
+        );
+        *guard = Some(Arc::clone(&connection));
+        Ok(connection)
+    }
+
     async fn invoke(
         &self,
         command: &str,
@@ -76,57 +95,44 @@ impl PeerPreviewReader {
                 "HTML preview account changed; reopen the preview",
             ));
         }
-        let command = serde_json::to_string(&RemoteCommand::HostInvoke {
-            command: command.to_string(),
-            args,
-        })
-        .map_err(|error| HtmlPreviewError::unavailable(error.to_string()))?;
-        let raw = account_device_rpc(self.device_id.clone(), command, None)
-            .await
-            .map_err(HtmlPreviewError::unavailable)?;
+        let connection = self.connection(false).await?;
+        let result = match connection.call(command, args.clone()).await {
+            // Code 0 is a transport failure (a cached connection that closed).
+            Err(error) if error.code == 0 => self
+                .connection(true)
+                .await?
+                .call(command, args)
+                .await
+                .map_err(|error| error.message),
+            other => other.map_err(|error| error.message),
+        };
         if !self.is_current() {
             return Err(HtmlPreviewError::unavailable(
                 "HTML preview account changed; reopen the preview",
             ));
         }
-        decode_peer_result(&raw)
+        result.map_err(HtmlPreviewError::unavailable)
     }
 
     async fn ensure_supported(&self) -> Result<(), HtmlPreviewError> {
-        let ping = self.invoke("peer_mode_ping", serde_json::json!({})).await?;
-        require_preview_capability(&ping)
+        let connection = self.connection(false).await?;
+        require_preview_capability(&connection.hello()["hostCapabilities"])
     }
 }
 
-fn require_preview_capability(ping: &serde_json::Value) -> Result<(), HtmlPreviewError> {
-    if ping
-        .get("capabilities")
-        .and_then(|caps| caps.get(PeerHostCapability::WorkspaceHtmlPreviewV1.key()))
-        .and_then(serde_json::Value::as_bool)
-        != Some(true)
-    {
+/// The peer's `hostCapabilities` (the hello's registry list) must name the
+/// HTML preview resource capability.
+fn require_preview_capability(
+    host_capabilities: &serde_json::Value,
+) -> Result<(), HtmlPreviewError> {
+    let key = PeerHostCapability::WorkspaceHtmlPreviewV1.key();
+    let supported = host_capabilities
+        .as_array()
+        .is_some_and(|list| list.iter().any(|value| value.as_str() == Some(key)));
+    if !supported {
         return Err(HtmlPreviewError::unavailable("This device does not support HTML preview resources; update OpenBitFun on the controlled device"));
     }
     Ok(())
-}
-
-fn decode_peer_result(raw: &str) -> Result<serde_json::Value, HtmlPreviewError> {
-    match serde_json::from_str::<RemoteResponse>(raw)
-        .map_err(|_| HtmlPreviewError::unavailable("Invalid peer HTML preview response"))?
-    {
-        RemoteResponse::HostInvokeResult {
-            ok: true,
-            value: Some(value),
-            ..
-        } => Ok(value),
-        RemoteResponse::HostInvokeResult { error, .. } => Err(HtmlPreviewError::unavailable(
-            error.unwrap_or_else(|| "Peer HTML preview failed".into()),
-        )),
-        RemoteResponse::Error { message } => Err(HtmlPreviewError::unavailable(message)),
-        _ => Err(HtmlPreviewError::unavailable(
-            "Invalid peer HTML preview response",
-        )),
-    }
 }
 
 #[async_trait::async_trait]
@@ -150,6 +156,16 @@ impl PreviewReader for PeerPreviewReader {
     }
 }
 
+const MAX_PREVIEW_SESSIONS: usize = 16;
+const PREVIEW_IDLE_TTL_SECS: u64 = 20 * 60;
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[derive(Clone)]
 struct PreviewState {
     token: String,
@@ -158,23 +174,41 @@ struct PreviewState {
     request: HtmlPreviewResourceRequest,
     transfer: Arc<HtmlPreviewTransfer>,
     closed: watch::Receiver<bool>,
+    last_activity: Arc<std::sync::atomic::AtomicU64>,
+}
+
+struct PreviewSessionEntry {
+    shutdown: watch::Sender<bool>,
+    last_activity: Arc<std::sync::atomic::AtomicU64>,
 }
 
 static SESSIONS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, watch::Sender<bool>>>,
+    std::sync::Mutex<std::collections::HashMap<String, PreviewSessionEntry>>,
 > = std::sync::OnceLock::new();
-fn sessions() -> &'static std::sync::Mutex<std::collections::HashMap<String, watch::Sender<bool>>> {
+fn sessions() -> &'static std::sync::Mutex<std::collections::HashMap<String, PreviewSessionEntry>> {
     SESSIONS.get_or_init(Default::default)
 }
 
-#[tauri::command]
+/// Closes every active local HTML preview loopback server and drops its
+/// underlying peer/remote reader (called on shutdown and account teardown).
+pub(crate) fn release_all_previews() {
+    let entries: Vec<PreviewSessionEntry> = {
+        let mut map = sessions()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.drain().map(|(_, entry)| entry).collect()
+    };
+    for entry in entries {
+        let _ = entry.shutdown.send(true);
+    }
+}
+
+// @backend-command
 pub async fn html_preview_create(
-    app_state: tauri::State<'_, AppState>,
+    app_state: crate::host::State<'_, AppState>,
     request: HtmlPreviewCreateRequest,
 ) -> Result<HtmlPreviewCreateResponse, String> {
-    let is_peer = request.peer_device_mode
-        || request.peer_device_id.is_some()
-        || super::peer_host_invoke::is_peer_controller_active();
+    let is_peer = request.peer_device_mode || request.peer_device_id.is_some();
     let reader: Arc<dyn PreviewReader>;
     let workspace_id;
     if is_peer {
@@ -189,27 +223,38 @@ pub async fn html_preview_create(
         let peer = PeerPreviewReader {
             device_id,
             account_generation: account_context_generation(),
+            connection: tokio::sync::Mutex::new(None),
         };
         peer.ensure_supported()
             .await
             .map_err(|error| error.message)?;
         reader = Arc::new(peer);
     } else {
-        workspace_id = match request.workspace_id {
+        workspace_id = match request.workspace_id.filter(|id| !id.trim().is_empty()) {
             Some(id) => id,
             None => {
-                app_state
-                    .workspace_service
-                    .resolve_legacy_workspace_reference(
-                        None,
-                        &request.workspace_path,
-                        request.remote_connection_id.as_deref(),
-                        None,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .ok_or("HTML preview workspace is unavailable")?
-                    .id
+                let has_legacy_workspace = !request.workspace_path.trim().is_empty()
+                    || request
+                        .remote_connection_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|value| !value.is_empty());
+                if has_legacy_workspace {
+                    app_state
+                        .workspace_service
+                        .resolve_legacy_workspace_reference(
+                            None,
+                            &request.workspace_path,
+                            request.remote_connection_id.as_deref(),
+                            None,
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .ok_or("HTML preview workspace is unavailable")?
+                        .id
+                } else {
+                    String::new()
+                }
             }
         };
         reader = Arc::new(
@@ -234,7 +279,7 @@ pub async fn html_preview_create(
 }
 
 /// Runs on the workspace owner. Desktop and CLI use the same assembly/service path.
-#[tauri::command]
+// @backend-command
 pub async fn html_preview_read_resource(
     request: HtmlPreviewResourceRequest,
 ) -> HtmlPreviewResourceReply {
@@ -255,6 +300,7 @@ async fn start_preview(
     request.expected_source = Some(entry.source);
     let token = Uuid::new_v4().simple().to_string();
     let session_id = Uuid::new_v4().simple().to_string();
+    let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(now_epoch_secs()));
     let state = PreviewState {
         token: token.clone(),
         cookie_name: format!("openbitfun_html_preview_{session_id}"),
@@ -262,6 +308,7 @@ async fn start_preview(
         request,
         transfer,
         closed: closed.clone(),
+        last_activity: Arc::clone(&last_activity),
     };
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -273,17 +320,67 @@ async fn start_preview(
     let router = Router::new()
         .fallback(any(preview_handler))
         .with_state(state);
-    sessions()
-        .lock()
-        .map_err(|_| "HTML preview registry poisoned")?
-        .insert(session_id.clone(), shutdown);
+    let evicted = {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "HTML preview registry poisoned")?;
+        let mut evicted = Vec::new();
+        while map.len() >= MAX_PREVIEW_SESSIONS {
+            let lru_key = map
+                .iter()
+                .min_by_key(|(_, entry)| {
+                    entry
+                        .last_activity
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                })
+                .map(|(k, _)| k.clone());
+            let Some(key) = lru_key else {
+                break;
+            };
+            if let Some(entry) = map.remove(&key) {
+                evicted.push(entry.shutdown);
+            }
+        }
+        map.insert(
+            session_id.clone(),
+            PreviewSessionEntry {
+                shutdown,
+                last_activity: Arc::clone(&last_activity),
+            },
+        );
+        evicted
+    };
+    for old_shutdown in evicted {
+        let _ = old_shutdown.send(true);
+    }
+    let session_id_for_task = session_id.clone();
     tokio::spawn(async move {
         let mut closed = closed;
+        let idle_session_id = session_id_for_task.clone();
         let _ = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
-                let _ = closed.wait_for(|closed| *closed).await;
+                loop {
+                    let last = last_activity.load(std::sync::atomic::Ordering::Relaxed);
+                    let elapsed = now_epoch_secs().saturating_sub(last);
+                    if elapsed >= PREVIEW_IDLE_TTL_SECS {
+                        if let Ok(mut map) = sessions().lock() {
+                            if let Some(entry) = map.remove(&idle_session_id) {
+                                let _ = entry.shutdown.send(true);
+                            }
+                        }
+                        break;
+                    }
+                    let remaining = PREVIEW_IDLE_TTL_SECS - elapsed;
+                    tokio::select! {
+                        _ = closed.wait_for(|closed| *closed) => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(remaining.max(1))) => {}
+                    }
+                }
             })
             .await;
+        if let Ok(mut map) = sessions().lock() {
+            map.remove(&session_id_for_task);
+        }
     });
     Ok(HtmlPreviewCreateResponse {
         url: format!("http://127.0.0.1:{port}/__openbitfun_preview_bootstrap?previewToken={token}"),
@@ -291,14 +388,14 @@ async fn start_preview(
     })
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn html_preview_release(request: HtmlPreviewReleaseRequest) -> Result<(), String> {
-    if let Some(shutdown) = sessions()
+    if let Some(entry) = sessions()
         .lock()
         .map_err(|_| "HTML preview registry poisoned")?
         .remove(&request.session_id)
     {
-        let _ = shutdown.send(true);
+        let _ = entry.shutdown.send(true);
     }
     Ok(())
 }
@@ -309,6 +406,9 @@ async fn preview_handler(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
+    state
+        .last_activity
+        .store(now_epoch_secs(), std::sync::atomic::Ordering::Relaxed);
     let query_token = uri.query().and_then(|query| {
         query.split('&').find_map(|pair| {
             let (key, value) = pair.split_once('=')?;

@@ -1,6 +1,6 @@
 //! Closed SDK dispatch. Shell requests cannot invoke arbitrary Desktop commands.
 use super::*;
-use crate::api::{miniapp_agent_api as agent, miniapp_export_api};
+use crate::api::miniapp_agent_api as agent;
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|e| e.to_string())
@@ -9,14 +9,91 @@ fn encode(value: impl Serialize) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|e| e.to_string())
 }
 
+const MAX_CHAT_CONTEXT_FILES: usize = 16;
+const MAX_CHAT_CONTEXT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+fn validate_chat_context_filename(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|ch| ch.is_control())
+    {
+        return Err(format!("Invalid MiniApp context filename: {name}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn write_chat_context_files(
+    state: &AppState,
+    app_id: &str,
+    files: &[Value],
+) -> Result<Vec<Value>, String> {
+    if files.len() > MAX_CHAT_CONTEXT_FILES {
+        return Err(format!(
+            "Too many MiniApp context files (max {MAX_CHAT_CONTEXT_FILES})"
+        ));
+    }
+    let mut prepared: Vec<(String, String)> = Vec::with_capacity(files.len());
+    let mut total_bytes: usize = 0;
+    for entry in files {
+        let Some(obj) = entry.as_object() else {
+            return Err("MiniApp context file entry must be an object".into());
+        };
+        let raw_name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "MiniApp context file requires a string name".to_string())?;
+        let name = validate_chat_context_filename(raw_name)?;
+        let content_val = obj
+            .get("content")
+            .ok_or_else(|| format!("MiniApp context file '{name}' requires content"))?;
+        let content = match content_val {
+            Value::String(text) => text.clone(),
+            other => serde_json::to_string_pretty(other).map_err(|e| e.to_string())?,
+        };
+        total_bytes = total_bytes.saturating_add(content.len());
+        if total_bytes > MAX_CHAT_CONTEXT_TOTAL_BYTES {
+            return Err(format!(
+                "MiniApp context files exceed size limit ({MAX_CHAT_CONTEXT_TOTAL_BYTES} bytes)"
+            ));
+        }
+        prepared.push((name, content));
+    }
+
+    let data_dir = crate::api::miniapp_api::resolve_miniapp_data_dir(state, app_id).await;
+    let context_dir = data_dir.join("context").join("latest");
+    tokio::task::spawn_blocking(move || -> Result<Vec<Value>, String> {
+        std::fs::create_dir_all(&context_dir)
+            .map_err(|e| format!("Failed to create MiniApp context directory: {e}"))?;
+        let mut written = Vec::with_capacity(prepared.len());
+        for (name, content) in prepared {
+            let target = context_dir.join(&name);
+            std::fs::write(&target, content.as_bytes())
+                .map_err(|e| format!("Failed to write MiniApp context file '{name}': {e}"))?;
+            written.push(json!({
+                "name": name,
+                "path": target.to_string_lossy().to_string(),
+            }));
+        }
+        Ok(written)
+    })
+    .await
+    .map_err(|e| format!("MiniApp context file task failed: {e}"))?
+}
+
 pub(crate) async fn call(
-    app: &tauri::AppHandle,
+    app: &HostHandle,
     instance: &MiniAppInstance,
     view_id: &str,
     method: String,
     mut params: Value,
 ) -> Result<Value, String> {
-    let state = app.state::<AppState>();
+    let state = crate::host::State::from(app.state::<AppState>());
     let miniapp = state
         .miniapp_manager
         .get(&instance.app_id)
@@ -121,7 +198,7 @@ pub(crate) async fn call(
                 params["appDataWorkspace"] = json!("");
             }
             let result =
-                agent::miniapp_agent_ensure_session(state, app.state(), decode(params)?).await?;
+                agent::miniapp_agent_ensure_session(state, crate::host::State::from(app.state()), decode(params)?).await?;
             host.sessions.lock().unwrap_or_else(|p| p.into_inner())
                 .entry(instance.instance_id.clone()).or_default().insert(result.session_id.clone());
             encode(result)
@@ -140,17 +217,22 @@ pub(crate) async fn call(
                 }
             }
             let result =
-                agent::miniapp_agent_run(state, app.state(), app.state(), decode(params)?).await?;
+                agent::miniapp_agent_run(state, crate::host::State::from(app.state()), crate::host::State::from(app.state()), decode(params)?).await?;
             host.sessions.lock().unwrap_or_else(|p| p.into_inner())
                 .entry(instance.instance_id.clone()).or_default().insert(result.session_id.clone());
             encode(result)
         }
         "agent.cancel" => {
-            agent::miniapp_agent_cancel(state, app.state(), decode(params)?).await?;
+            agent::miniapp_agent_cancel(state, crate::host::State::from(app.state()), decode(params)?).await?;
+            Ok(Value::Null)
+        }
+        "agent.whiteboardSession" => {
+            let coordinator = app.state::<Arc<openbitfun_core::agentic::coordination::ConversationCoordinator>>();
+            agent::whiteboard_session_action(&state, &coordinator, decode(params)?).await?;
             Ok(Value::Null)
         }
         "agent.turnText" => {
-            encode(agent::miniapp_agent_turn_text(state, app.state(), decode(params)?).await?)
+            encode(agent::miniapp_agent_turn_text(state, crate::host::State::from(app.state()), decode(params)?).await?)
         }
         // Reloading a view does not revoke accepted work. Explicit cancellation
         // remains available by the session/turn identity owned by the application.
@@ -165,9 +247,7 @@ pub(crate) async fn call(
             {
                 return Err("MiniApp lacks host.deck_render permission".into());
             }
-            encode(
-                miniapp_export_api::miniapp_render_slide_page(app.clone(), decode(params)?).await?,
-            )
+            encode(super::deck_render::render_slide_page(decode(params)?).await?)
         }
         "authorizeLocal" => {
             let action = string(&params, "action")?;
@@ -179,6 +259,7 @@ pub(crate) async fn call(
                 "clipboard.readText" => !strict || permissions.is_some_and(|p| p.clipboard_read),
                 "clipboard.writeText" => !strict || permissions.is_some_and(|p| p.clipboard_write),
                 "system.openExternal" => !strict || permissions.is_some_and(|p| p.open_external),
+                "system.saveFile" => !strict || permissions.is_some_and(|p| p.dialog),
                 "system.revealInFolder" => {
                     !strict || permissions.is_some_and(|p| p.reveal_in_folder)
                 }
@@ -187,7 +268,12 @@ pub(crate) async fn call(
                     .notifications
                     .as_ref()
                     .is_some_and(|p| p.system),
-                "chat.claimComposer" | "chat.focusSession" => {
+                "chat.open" | "chat.toggle" | "chat.close" => true,
+                "chat.sendMessage" | "chat.claimComposer" => {
+                    miniapp.permissions.agent.as_ref().is_some_and(|p| p.enabled)
+                        || super::chat::chat_allowed(&miniapp.permissions, strict)
+                }
+                "chat.focusSession" => {
                     super::chat::chat_allowed(&miniapp.permissions, strict)
                 }
                 _ => false,
@@ -199,9 +285,59 @@ pub(crate) async fn call(
             if !granted {
                 return Err(format!("MiniApp lacks permission for {action}"));
             }
+            if action == "chat.sendMessage" {
+                if let Some(files) = params.get("contextFiles").and_then(Value::as_array) {
+                    if !files.is_empty() {
+                        let written = write_chat_context_files(
+                            state.inner(),
+                            &instance.app_id,
+                            files,
+                        )
+                        .await?;
+                        return Ok(json!({ "contextFiles": written }));
+                    }
+                }
+            }
+            Ok(Value::Null)
+        }
+        "system.revealInFolder" => {
+            let is_window = instance
+                .primary_view
+                .iter()
+                .chain(instance.pending_view.iter())
+                .any(|view| view.view_id == view_id && view.kind == MiniAppViewKind::Window);
+            if !is_window {
+                return Err("system.revealInFolder is only available in an independent desktop window".into());
+            }
+            if strict
+                && !miniapp
+                    .permissions
+                    .host
+                    .as_ref()
+                    .is_some_and(|p| p.reveal_in_folder)
+            {
+                return Err("MiniApp lacks permission for system.revealInFolder".into());
+            }
+            let path = string(&params, "path")?;
+            tokio::task::spawn_blocking(move || {
+                crate::api::commands::reveal_local_path_in_explorer(
+                    std::path::Path::new(&path),
+                    &path,
+                )
+            })
+            .await
+            .map_err(|e| format!("Failed to reveal in folder: {e}"))??;
             Ok(Value::Null)
         }
         "grantSelectedPath" => {
+            let is_window = instance
+                .primary_view
+                .iter()
+                .chain(instance.pending_view.iter())
+                .any(|view| view.view_id == view_id && view.kind == MiniAppViewKind::Window);
+            if !is_window {
+                return Err("grantSelectedPath is only available in an independent desktop window".into());
+            }
             miniapp_api::grant_miniapp_path(
                 state,
                 instance.app_id.clone(),
@@ -217,92 +353,109 @@ pub(crate) async fn call(
     result
 }
 
-pub(crate) fn install_events(app: &tauri::AppHandle) {
-    let handle = app.clone();
-    app.listen("miniapp://ai-stream", move |event| {
-        let Ok(payload) = serde_json::from_str::<Value>(event.payload()) else {
-            return;
-        };
-        let Some(stream) = payload["streamId"].as_str() else {
-            return;
-        };
-        let host = handle.state::<DesktopMiniApps>();
-        for lease in host
-            .shells
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values_mut()
-        {
-            if lease.streams.contains(stream) {
-                let mut payload = payload.clone();
-                payload["streamId"] =
-                    json!(stream.split_once(':').map(|(_, id)| id).unwrap_or(stream));
-                lease.push("ai:stream", payload);
-            }
+const AGENTIC_EVENTS: &[&str] = &[
+    "dialog-turn-started",
+    "model-round-started",
+    "model-round-completed",
+    "text-chunk",
+    "tool-event",
+    "dialog-turn-completed",
+    "dialog-turn-failed",
+    "dialog-turn-cancelled",
+    "token-usage-updated",
+    "subagent-session-linked",
+];
+
+/// Subscribes MiniApp SDK event listeners only while at least one MiniApp shell
+/// is active, and removes them as soon as the last shell closes. Uses
+/// `listen_value` / `listen_prefix_value` so hot-path streaming events never
+/// incur JSON serialize+deserialize round-trips.
+pub(crate) fn sync_event_subscriptions(app: &HostHandle) {
+    let host = app.state::<DesktopMiniApps>();
+    let has_shells = !host
+        .shells
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty();
+    let mut listeners = host.sdk_listeners.lock().unwrap_or_else(|p| p.into_inner());
+    if !has_shells {
+        for id in listeners.drain(..) {
+            app.unlisten(id);
         }
-    });
-    for event_name in [
-        "dialog-turn-started",
-        "model-round-started",
-        "model-round-completed",
-        "text-chunk",
-        "tool-event",
-        "dialog-turn-completed",
-        "dialog-turn-failed",
-        "dialog-turn-cancelled",
-        "token-usage-updated",
-        "subagent-session-linked",
-    ] {
-        let handle = app.clone();
-        app.listen(format!("agentic://{event_name}"), move |event| {
-            let Ok(mut payload) = serde_json::from_str::<Value>(event.payload()) else {
+        return;
+    }
+    if !listeners.is_empty() {
+        return;
+    }
+
+    let handle = app.clone();
+    listeners.push(
+        app.listen_value("miniapp://ai-stream", move |_event, payload| {
+            let Some(stream) = payload["streamId"].as_str() else {
                 return;
             };
-            let Some(session) = payload["sessionId"].as_str().map(str::to_owned) else {
-                return;
-            };
-            let parent = payload["parentSessionId"].as_str().map(str::to_owned);
-            payload["sourceEvent"] = json!(event_name);
             let host = handle.state::<DesktopMiniApps>();
-            let mut owners = host.sessions.lock().unwrap_or_else(|p| p.into_inner());
             for lease in host
                 .shells
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .values_mut()
             {
-                let sessions = owners.entry(lease.instance_id.clone()).or_default();
-                if sessions.contains(&session)
-                    || (event_name == "subagent-session-linked"
-                        && parent
-                            .as_ref()
-                            .is_some_and(|parent| sessions.contains(parent)))
-                {
-                    sessions.insert(session.clone());
-                    lease.push("agent:event", payload.clone());
+                if lease.streams.contains(stream) {
+                    let mut payload = payload.clone();
+                    payload["streamId"] =
+                        json!(stream.split_once(':').map(|(_, id)| id).unwrap_or(stream));
+                    lease.push("ai:stream", payload);
                 }
             }
-        });
-    }
-}
+        }),
+    );
 
-pub(crate) fn install_worker_events(app: &tauri::AppHandle, app_id: &str) {
     let handle = app.clone();
-    let app_id = app_id.to_string();
+    listeners.push(
+        app.listen_prefix_value("agentic://", move |full_event, payload| {
+            let Some(event_name) = full_event.strip_prefix("agentic://") else {
+                return;
+            };
+            if !AGENTIC_EVENTS.contains(&event_name) {
+                return;
+            }
+            let Some(session) = payload["sessionId"].as_str() else {
+                return;
+            };
+            let parent = payload["parentSessionId"].as_str();
+            let host = handle.state::<DesktopMiniApps>();
+            let mut owners = host.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let mut shells = host.shells.lock().unwrap_or_else(|p| p.into_inner());
+            let mut enriched: Option<Value> = None;
+            for lease in shells.values_mut() {
+                let sessions = owners.entry(lease.instance_id.clone()).or_default();
+                if sessions.contains(session)
+                    || (event_name == "subagent-session-linked"
+                        && parent.is_some_and(|parent| sessions.contains(parent)))
+                {
+                    sessions.insert(session.to_owned());
+                    let event_payload = enriched.get_or_insert_with(|| {
+                        let mut cloned = payload.clone();
+                        cloned["sourceEvent"] = json!(event_name);
+                        cloned
+                    });
+                    lease.push("agent:event", event_payload.clone());
+                }
+            }
+        }),
+    );
+
     for name in [
         "miniapp-updated",
         "miniapp-recompiled",
         "miniapp-rolled-back",
     ] {
         let handle = app.clone();
-        let id = app_id.clone();
-        app.listen(name, move |event| {
-            let Ok(payload) = serde_json::from_str::<Value>(event.payload()) else {
+        listeners.push(app.listen_value(name, move |_event, payload| {
+            let Some(app_id) = payload["id"].as_str() else {
                 return;
             };
-            if payload["id"].as_str() != Some(id.as_str()) {
-                return;
-            }
             let host = handle.state::<DesktopMiniApps>();
             let instances = host.instances.snapshot();
             for lease in host
@@ -312,33 +465,38 @@ pub(crate) fn install_worker_events(app: &tauri::AppHandle, app_id: &str) {
                 .values_mut()
             {
                 if instances.instances.iter().any(|instance| {
-                    instance.instance_id == lease.instance_id && instance.app_id == id
+                    instance.instance_id == lease.instance_id && instance.app_id == app_id
                 }) {
                     lease.push("reload", Value::Null);
                 }
             }
-        });
+        }));
     }
-    app.listen(format!("miniapp://worker-event:{app_id}"), move |event| {
-        let Ok(payload) = serde_json::from_str::<Value>(event.payload()) else {
-            return;
-        };
-        let host = handle.state::<DesktopMiniApps>();
-        let instances = host.instances.snapshot();
-        for lease in host
-            .shells
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values_mut()
-        {
-            if instances.instances.iter().any(|instance| {
-                instance.instance_id == lease.instance_id && instance.app_id == app_id
-            }) {
-                lease.push(
-                    "worker:event",
-                    json!({"event":payload["event"],"data":payload["data"]}),
-                );
+
+    let handle = app.clone();
+    listeners.push(app.listen_prefix_value(
+        "miniapp://worker-event:",
+        move |full_event, payload| {
+            let Some(app_id) = full_event.strip_prefix("miniapp://worker-event:") else {
+                return;
+            };
+            let host = handle.state::<DesktopMiniApps>();
+            let instances = host.instances.snapshot();
+            for lease in host
+                .shells
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values_mut()
+            {
+                if instances.instances.iter().any(|instance| {
+                    instance.instance_id == lease.instance_id && instance.app_id == app_id
+                }) {
+                    lease.push(
+                        "worker:event",
+                        json!({"event": payload["event"], "data": payload["data"]}),
+                    );
+                }
             }
-        }
-    });
+        },
+    ));
 }

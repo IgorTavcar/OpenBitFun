@@ -4,6 +4,7 @@ use crate::agentic::tools::framework::{
     PermissionIntent, Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext,
     ValidationResult,
 };
+use crate::agentic::tools::mcp_artifact::capture;
 use crate::service::mcp::adapter::PromptAdapter;
 use crate::service::mcp::get_global_mcp_service;
 use crate::service::mcp::protocol::{MCPPrompt, MCPResource, MCPResourceContent};
@@ -60,6 +61,24 @@ async fn list_prompts_for_server(
         prompts = manager.get_cached_prompts(server_id).await;
     }
     Ok(prompts)
+}
+
+async fn any_mcp_server_connected(context: Option<&ToolUseContext>) -> bool {
+    let Ok(manager) = get_mcp_server_manager().await else {
+        return false;
+    };
+    let workspace_id = context.and_then(|ctx| ctx.workspace_id());
+    let is_remote = context.is_some_and(|ctx| ctx.is_remote());
+    for server_id in manager.get_all_server_ids().await {
+        if manager.get_connection(&server_id).await.is_some()
+            && manager
+                .server_available_for_context(&server_id, workspace_id, is_remote)
+                .await
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn ensure_mcp_server_available_for_context(
@@ -169,7 +188,7 @@ fn render_resource_contents(contents: &[MCPResourceContent], max_chars: usize) -
             truncated_any |= truncated;
             remaining = remaining.saturating_sub(text_chunk.chars().count());
         } else if content.blob.is_some() {
-            rendered.push_str("\n\n[Binary resource content omitted]");
+            rendered.push_str("\n\n[Binary resource]");
         } else {
             rendered.push_str("\n\n[Empty resource content]");
         }
@@ -266,9 +285,14 @@ impl Tool for ListMCPResourcesTool {
         ToolExposure::Deferred
     }
 
+    async fn is_available_in_context(&self, context: Option<&ToolUseContext>) -> bool {
+        any_mcp_server_connected(context).await
+    }
+
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": ["server_id", "refresh"],
             "properties": {
                 "server_id": {
                     "type": "string",
@@ -404,9 +428,14 @@ impl Tool for ReadMCPResourceTool {
         ToolExposure::Deferred
     }
 
+    async fn is_available_in_context(&self, context: Option<&ToolUseContext>) -> bool {
+        any_mcp_server_connected(context).await
+    }
+
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": ["server_id", "uri"],
             "properties": {
                 "server_id": {
                     "type": "string",
@@ -503,6 +532,12 @@ impl Tool for ReadMCPResourceTool {
         let result = connection.read_resource(uri).await?;
         let content_count = result.contents.len();
         let rendered = render_resource_contents(&result.contents, self.max_render_chars);
+        let rendered = capture::with_references(
+            context,
+            rendered,
+            result.contents.iter().map(capture::resource).enumerate(),
+        )
+        .await;
 
         Ok(vec![ToolResult::ok(
             json!({
@@ -548,9 +583,14 @@ impl Tool for ListMCPPromptsTool {
         ToolExposure::Deferred
     }
 
+    async fn is_available_in_context(&self, context: Option<&ToolUseContext>) -> bool {
+        any_mcp_server_connected(context).await
+    }
+
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": ["server_id", "refresh"],
             "properties": {
                 "server_id": {
                     "type": "string",
@@ -686,9 +726,14 @@ impl Tool for GetMCPPromptTool {
         ToolExposure::Deferred
     }
 
+    async fn is_available_in_context(&self, context: Option<&ToolUseContext>) -> bool {
+        any_mcp_server_connected(context).await
+    }
+
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": ["server_id", "name", "arguments"],
             "properties": {
                 "server_id": {
                     "type": "string",

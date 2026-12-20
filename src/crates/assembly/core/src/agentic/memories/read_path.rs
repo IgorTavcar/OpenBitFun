@@ -60,14 +60,20 @@ fn truncate_head_tokens(text: &str, token_limit: usize) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let byte_limit = token_limit.saturating_mul(APPROX_BYTES_PER_TOKEN);
-    if text.len() <= byte_limit {
+    if approx_token_count(text) <= token_limit {
         return text.to_string();
     }
 
-    let mut end = byte_limit.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+    let mut used_weight: usize = 0;
+    let limit_weight = token_limit.saturating_mul(4);
+    let mut end = 0;
+    for (idx, ch) in text.char_indices() {
+        let weight = approx_char_quarter_tokens(ch);
+        if used_weight.saturating_add(weight) > limit_weight {
+            break;
+        }
+        used_weight += weight;
+        end = idx + ch.len_utf8();
     }
     let omitted_tokens = approx_token_count(&text[end..]);
     format!(
@@ -77,67 +83,51 @@ fn truncate_head_tokens(text: &str, token_limit: usize) -> String {
     )
 }
 
+fn approx_char_quarter_tokens(ch: char) -> usize {
+    if ch.is_ascii() {
+        // ~4 ASCII chars per token => 1 quarter-token per ASCII char.
+        1
+    } else if matches!(
+        ch as u32,
+        0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xFF00..=0xFFEF
+    ) {
+        // CJK characters average ~1-1.5 tokens each => 4 quarter-tokens.
+        4
+    } else {
+        // Other non-ASCII UTF-8 characters average ~0.5 token each.
+        2
+    }
+}
+
 fn approx_token_count(text: &str) -> usize {
-    text.len().div_ceil(APPROX_BYTES_PER_TOKEN)
+    let quarter_tokens: usize = text.chars().map(approx_char_quarter_tokens).sum();
+    quarter_tokens.div_ceil(APPROX_BYTES_PER_TOKEN)
 }
 
 fn render_memory_read_path_reminder(memory_root: &Path, memory_summary: &str) -> String {
     format!(
         r#"## Memory
 
-You have access to a local OpenBitFun memory folder with guidance from prior runs. Use it when it is likely to help with the current request.
+Local OpenBitFun memory folder (`{base_path}`):
+- `memory_summary.md` is injected below; do not re-read it.
+- {base_path}/MEMORY.md is the searchable registry for deeper context; `{base_path}/rollout_summaries/` holds per-rollout snippets referenced by `MEMORY.md`.
+- `{base_path}/extensions/ad_hoc/notes/` stores user-requested memory updates (`YYYY-MM-DDTHH-MM-SS-<slug>.md`, lowercase ASCII/digits/hyphens; query current time via `Cron` `action="get_time"` or shell if needed). Use the normal Write tool when the user explicitly asks to remember/update memory; never edit `MEMORY.md` or `memory_summary.md` directly.
 
-Decision boundary:
-- Skip memory only when the request is clearly self-contained and does not need workspace history, prior decisions, or user preferences.
-- Use memory when the request mentions this repo, paths, modules, prior work, prior decisions, or a non-trivial task related to the memory summary below.
-- If unsure, do a quick memory pass.
+Use memory when the request touches prior work, repo modules, or user preferences; skip for clearly self-contained requests. When deeper lookup is needed, search `MEMORY.md` via local file/search tools (authorized for `{base_path}` only) and read at most 1–2 matching rollout summaries.
 
-Memory layout:
-- {base_path}/memory_summary.md is already provided below; do not read it again.
-- {base_path}/MEMORY.md is the searchable registry and the primary file to inspect for deeper context.
-- {base_path}/rollout_summaries/ contains per-rollout evidence snippets referenced by MEMORY.md.
-- {base_path}/extensions/ad_hoc/notes/ is where user-requested memory updates should be written.
-
-Quick memory pass:
-1. Skim MEMORY_SUMMARY below and extract task-relevant keywords.
-2. Search {base_path}/MEMORY.md for those keywords.
-3. Only if MEMORY.md points to relevant evidence, read the 1-2 matching files under {base_path}/rollout_summaries/.
-4. If there are no relevant hits, stop memory lookup and continue normally.
-
-Tool access:
-- When deeper memory lookup is needed, use the normal local file/search tools available in this session, such as Read, Grep, Glob, or ExecCommand, against the memory folder above.
-- The memory folder path above is an authorized local memory root for this read path. Do not use it to inspect unrelated user files.
-- If file/search tools are unavailable, rely only on MEMORY_SUMMARY and say when a useful deeper lookup could not be performed.
-
-Memory citation requirements:
-- If any memory files beyond the injected MEMORY_SUMMARY were used, append exactly one <openbitfun-mem-citation> block as the very last content of the final reply.
-- Use this structure:
+If you read any memory file beyond `MEMORY_SUMMARY`, append one final `<openbitfun-mem-citation>` block (not inside PR messages or generated artifacts):
 <openbitfun-mem-citation>
 <citation_entries>
 MEMORY.md:10-12|note=[short reason]
-rollout_summaries/example.md:3-4|note=[short reason]
 </citation_entries>
 <rollout_ids>
 rollout-or-session-id
 </rollout_ids>
 </openbitfun-mem-citation>
-- citation_entries paths must be relative to the memory root.
-- Use tight, non-blank line ranges.
-- Include rollout_ids only when the referenced memory file exposes stable rollout or session ids.
-- Do not include memory citations inside pull-request messages or other user-requested generated artifacts.
-
-Updating memories:
-- Write ad hoc memory notes only when the user explicitly asks to update, save, or remember memory.
-- Write one small note under {base_path}/extensions/ad_hoc/notes/.
-- Name it YYYY-MM-DDTHH-MM-SS-<short-slug>.md using only lowercase ASCII letters, digits, and hyphens in the slug.
-- Use the normal Write tool for this exact path when an ad hoc note is needed.
-- Do not edit MEMORY.md or memory_summary.md directly for ad hoc updates.
 
 ========= MEMORY_SUMMARY BEGINS =========
 {memory_summary}
-========= MEMORY_SUMMARY ENDS =========
-
-When memory is likely relevant, start with the quick memory pass before deeper repo exploration."#,
+========= MEMORY_SUMMARY ENDS ========="#,
         base_path = memory_root.display(),
         memory_summary = memory_summary.trim()
     )

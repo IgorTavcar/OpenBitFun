@@ -4,21 +4,57 @@ OpenBitFun redistributes selected material and links libraries from the followin
 third-party projects. These notices are included with OpenBitFun's Desktop and CLI
 release packages.
 
-## HarmonyOS Sans Fonts
+## Glass
 
-- Project: HarmonyOS Sans Fonts
-- Provider: Huawei Device Co., Ltd.
-- License: HarmonyOS Sans Fonts License Agreement
-- Copyright: Copyright 2021 Huawei Device Co., Ltd.
+The optional remote desktop media process includes a modified subset of
+[Glass 0.24.1](https://github.com/Ntarasiuk/glass/tree/a9d20aa8147c3e0ab79d6367bbbd71589a028879)
+(MIT, copyright 2026 Nathan Tarasiuk). Packages that include the process
+ship its license and notices for voxl, Opus, OpenH264, fast_image_resize, Rayon,
+yuv, gstreamer-rs and gtk-rs under `third-party/glass/` in the media resources.
+CLI archives place these resources under `resources/openbitfun-rd-stream/`.
+Windows and Linux builds compile OpenH264 from source. Linux packages also
+include Glass's MIT-licensed `libglass_gst.so` bridge. It loads the host's
+GStreamer libraries and plugins for hardware encoding.
 
-Non-Apple OpenBitFun GUI distributions bundle unmodified copies of the Base and
-Simplified Chinese variable fonts (Version 2.040), exposing the design system's
-Regular (400), Medium (500), Semibold (600), and Bold (700) weights. They do not bundle the
-Traditional Chinese font family. Apple GUI distributions and Traditional
-Chinese UI text use platform system fonts instead.
+## Apache ECharts and zrender
 
-The complete license agreement and a font-specific notice are included only in
-the non-Apple frontend artifact under `third-party/fonts/harmonyos-sans/`.
+OpenBitFun uses Apache ECharts 6.0.0 and zrender 6.0.0 for inline charts.
+ECharts is distributed under the Apache License 2.0 and includes portions of
+d3.js under the BSD 3-Clause license. zrender uses the BSD 3-Clause license.
+NSH uses the same ECharts distribution for transcript figures and declarative
+previews. The generated figure renderer carries the upstream license and notice
+texts and the MIT licenses for Zod, parse5, React, React DOM, and Scheduler.
+The React runtime is included in the isolated figure renderer asset.
+
+## D3 geographic projections
+
+The map renderer includes d3-geo 3.1.1, d3-array, InternMap and TopoJSON
+Client 3.1.0. NSH packages their copyright and license texts as
+`figure-atlas/NOTICES.txt` and loads the published Natural Earth layers on demand.
+Street-map snapshots decode vector tiles with `@mapbox/vector-tile`,
+`@mapbox/point-geometry` and `pbf`. Their licenses ship in the same asset, and
+the street-map view includes OpenStreetMap and VersaTiles attribution.
+
+## Mozilla PDF.js
+
+OpenBitFun's NSH PDF reader uses `pdfjs-dist` 5.4.624 from
+[Mozilla PDF.js](https://github.com/mozilla/pdf.js/tree/v5.4.624), licensed under
+Apache-2.0. The generated reader script includes the license notices from that
+distribution for the engine, Adobe character maps, standard font data, and
+image decoders.
+
+The same script uses pdf-lib 1.17.1 (MIT) to preserve interactive PDF
+annotations and review data. Its license and the notices for bundled
+standard-fonts, UPNG, pako, and tslib are included in the generated script.
+
+## Fira Code
+
+- Project: Fira Code
+- License: SIL Open Font License 1.1
+
+Windows and Linux native desktop distributions bundle the original Regular (400),
+Medium (500), and SemiBold (600) WOFF2 faces used by the former React desktop UI.
+The complete license and copyright notice ship under `nsh/third-party/fonts/fira-code/LICENSE.txt`.
 
 ## models.dev catalog data
 
@@ -47,6 +83,33 @@ the canonical copies of both files beside the bundled snapshot under
 
 The device list uses the Font Awesome Linux brand icon as the mark for a device
 that runs Linux, redrawn at row icon size by narrowing its view box.
+
+## FlashGrep
+
+OpenBitFun links FlashGrep for indexed workspace search. The source is available
+at https://github.com/openBitFun/FlashGrep.
+
+MIT License
+
+Copyright (c) 2026 openBitFun contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ## anydoc
 
@@ -310,3 +373,28 @@ The complete upstream Apache-2.0 license follows:
    See the License for the specific language governing permissions and
    limitations under the License.
 ```
+
+The FlowChat figure guest also bundles D3, TopoJSON Client, US Atlas, Lucide and Floating UI. Their notices accompany the built frontend in `third-party/visualize-NOTICES.txt`. The release source includes Natural Earth regional map layers and records their upstream and distributed SHA-256 hashes in `scripts/visualize-regional-atlas.json`.
+
+## EasyTier (OpenBitFun Link fork)
+
+- Project: EasyTier
+- Source: https://github.com/EasyTier/EasyTier (release v2.7.1, commit
+  `0d9c52b169dc2112687ddefcf571cd01d383193c`)
+- Modified source: `third_party/easytier` in the OpenBitFun repository
+  (https://github.com/openBitFun/OpenBitFun), with every change listed in
+  `third_party/easytier/OPENBITFUN-PATCH.md`
+- License: GNU Lesser General Public License v3.0 (LGPL-3.0),
+  https://www.gnu.org/licenses/lgpl-3.0.html (`third_party/easytier/LICENSE`)
+- Copyright: Copyright (c) EasyTier contributors
+
+OpenBitFun Link, the device network of the desktop app, the CLI and the relay
+node, is a modified copy of the `easytier`, `easytier-core` and
+`easytier-proto` crates, compiled into those programs. The complete
+corresponding source of the modified library, including the scripts that
+build it (`cargo build`; `third_party/easytier/easytier-proto/codegen`
+regenerates its protobuf code), is published in the OpenBitFun repository at
+the same revision as each release, so you can modify the library and relink
+the programs against your version. Earlier OpenBitFun builds shipped the
+unmodified official `easytier-core` and `easytier-cli` v2.6.4 binaries
+instead (https://github.com/EasyTier/EasyTier/tree/v2.6.4).

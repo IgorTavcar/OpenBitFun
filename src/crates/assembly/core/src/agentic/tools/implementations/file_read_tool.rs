@@ -6,7 +6,6 @@ use crate::agentic::tools::framework::{
 use crate::agentic::tools::miniapp_context_runtime::{
     is_virtual_context_path, requires_virtual_context_path, virtual_context_file,
 };
-use crate::agentic::tools::parse_u64_value;
 use crate::agentic::tools::review_read_receipt_runtime::{
     file_revision, get_review_read_coverage, record_review_read_receipt,
     review_read_receipts_enabled,
@@ -121,6 +120,14 @@ impl FileReadTool {
 
     fn read_window_start_line(input: &Value) -> Result<usize, String> {
         Self::optional_line_number(input, "offset")?.map_or(Ok(1), |offset| Ok(offset.max(1)))
+    }
+
+    fn read_window_limit(&self, input: &Value) -> Result<usize, String> {
+        match Self::optional_line_number(input, "limit")? {
+            Some(0) => Err("limit must be at least 1".to_string()),
+            Some(limit) => Ok(limit),
+            None => Ok(self.default_max_lines_to_read),
+        }
     }
 
     fn read_tail_mode(input: &Value) -> Result<bool, String> {
@@ -349,10 +356,7 @@ impl Tool for FileReadTool {
     async fn description(&self) -> OpenBitFunResult<String> {
         #[cfg(feature = "document-read")]
         let document_guidance = format!(
-            r#"
-Documents: Word, PowerPoint, Excel, OpenDocument, RTF, EPUB and PDF are extracted offline as Markdown. PDF page markers identify source pages; extraction status and missing-page warnings describe coverage. Use available text, and seek OCR or visual inspection only if missing pages matter to the task. Read itself does not perform OCR. Other embedded images/objects may be represented only by available text.
-Use pages to select units after inspecting page_kind/page_count, especially when a large document is truncated. PDF units are original pages; PPTX slides and XLSX visible sheets follow source order. DOCX and other formats use {}-character text chunks, not printed pages. offset/limit/tail then address Markdown lines within that selection; keep the same pages when following next_offset. Extracted text is not exact source for Edit. Input limit: {} MiB; selected Markdown limit: {} MiB. Selection does not bypass source transfer limits; parsing may still process the full document.
-"#,
+            "\nDocuments: PDF/DOCX/PPTX/XLSX/ODF/RTF/EPUB extract offline as Markdown (not exact source for Edit; no OCR). Use `pages` (e.g. '1-3,7') by page/slide/sheet/{}-char chunk, then `offset`/`limit`/`tail` for Markdown lines. Limits: {} MiB input, {} MiB extracted.",
             TEXT_CHUNK_CHARS,
             MAX_DOCUMENT_INPUT_BYTES / (1024 * 1024),
             MAX_DOCUMENT_MARKDOWN_BYTES / (1024 * 1024),
@@ -361,9 +365,8 @@ Use pages to select units after inspecting page_kind/page_count, especially when
         let document_guidance = "";
 
         Ok(format!(
-            r#"Read a file from the active workspace, including a remote workspace. Use LS/Glob for directories and an image tool for images.
-Returns numbered lines (line number, tab, text). Prefer one call per file: omit limit to use the whole per-call budget of up to {max_lines} lines and {max_total_chars} characters in total, which covers most files at once. Set offset/limit only for a range you already know, or after Grep located it in a file larger than that budget; do not page a large file window by window. The continuation note states how many lines remain and whether one more call can return all of them. Separately, each returned line is capped at {max_line_chars} characters and a longer line ends with [truncated]. A truncated line needs another inspection method; rereading the same line window cannot recover its omitted characters. Use only complete source text for Edit.
-{document_guidance}"#,
+            "Read a file on the active workspace host (local or remote). Use Glob for directories and view_image for images when available.\n\
+Returns numbered lines (`line\\ttext`). Omit `limit` to read up to {max_lines} lines / {max_total_chars} chars in one call; pass `offset`/`limit` only for known ranges or after searching locates a section in a larger file. Lines longer than {max_line_chars} chars end with `[truncated]` and cannot be used verbatim for Edit.{document_guidance}",
             max_lines = self.default_max_lines_to_read,
             max_total_chars = self.max_total_chars,
             max_line_chars = self.max_line_chars,
@@ -378,24 +381,32 @@ Returns numbered lines (line number, tab, text). Prefer one call per file: omit 
     }
 
     fn input_schema(&self) -> Value {
+        #[cfg(feature = "document-read")]
+        let property_order = json!(["file_path", "offset", "limit", "tail", "render", "pages"]);
+        #[cfg(not(feature = "document-read"))]
+        let property_order = json!(["file_path", "offset", "limit", "tail", "render"]);
+
         let schema = json!({
             "type": "object",
+            "x-property-order": property_order,
             "properties": {
                 "file_path": {
                     "type": "string",
-                    "description": "The file to read. Use a workspace-relative path, an absolute path inside the current workspace, or an exact openbitfun:// URI returned by another tool."
+                    "description": "Workspace-relative path, absolute path on the workspace host, or exact openbitfun:// URI."
                 },
                 "offset": {
-                    "type": "number",
-                    "description": "1-based line to start at (default 1; legacy 0 also means 1). For documents these are extracted Markdown lines."
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based start line (default 1; Markdown lines for documents)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Max lines to return. Omit for full per-call budget."
                 },
                 "tail": {
                     "type": "boolean",
-                    "description": "Read the last N lines of the file, where N is limit. Do not provide offset when tail is true."
-                },
-                "limit": {
-                    "type": "number",
-                    "description": "Positive integer number of lines to return. Omit it to read up to the full per-call budget in one call; set it only when a specific range is enough."
+                    "description": "Read the last `limit` lines. Do not combine with `offset`."
                 }
             },
             "required": ["file_path"],
@@ -407,11 +418,11 @@ Returns numbered lines (line number, tab, text). Prefer one call per file: omit 
             schema["properties"]["render"] = json!({
                 "type": "string",
                 "enum": ["auto", "source", "markdown"],
-                "description": "auto (default): extract known documents, preserve CSV source. source: read text without conversion. markdown: extract a document by content, including misnamed files, or convert CSV to a table."
+                "description": "auto (default): extract known documents, keep CSV raw. source: raw text. markdown: force document/CSV extraction."
             });
             schema["properties"]["pages"] = json!({
                 "type": "string",
-                "description": "Optional 1-based document units, e.g. '1-3,7', in source order. See returned page_kind and page_count. Omit for the full extraction. Requires document rendering; offset/limit/tail apply within the selected units."
+                "description": "Optional 1-based document units (e.g. '1-3,7') in source order; offset/limit/tail apply within selection."
             });
             schema
         };
@@ -421,7 +432,7 @@ Returns numbered lines (line number, tab, text). Prefer one call per file: omit 
             schema["properties"]["render"] = json!({
                 "type": "string",
                 "enum": ["auto", "source"],
-                "description": "How to read the file. auto reads ordinary text and reports known document formats as unavailable; source bypasses document detection for text-based formats. Defaults to auto."
+                "description": "auto (default) reads text; source bypasses document detection."
             });
             schema
         };
@@ -439,9 +450,12 @@ Returns numbered lines (line number, tab, text). Prefer one call per file: omit 
                 "offset": {"type": "integer"},
                 "content_truncated": {"type": "boolean"},
                 "truncated_lines": {"type": "array", "items": {"type": "integer"}},
-                "next_offset": {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+                "next_offset": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                "status": {"type": "string"},
+                "start_line": {"type": "integer"},
+                "end_line": {"type": "integer"}
             },
-            "required": ["file_path", "content", "total_lines", "lines_read", "offset", "content_truncated", "truncated_lines", "next_offset"],
+            "required": ["file_path", "total_lines"],
             "additionalProperties": false
         })
     }
@@ -493,6 +507,7 @@ Returns numbered lines (line number, tab, text). Prefer one call per file: omit 
 
         if let Err(message) = Self::read_tail_mode(input)
             .and_then(|_| Self::read_window_start_line(input))
+            .and_then(|_| self.read_window_limit(input))
             .and_then(|_| Self::read_render_mode(input))
             .and_then(|_| Self::read_page_selection(input))
         {
@@ -655,10 +670,9 @@ Returns numbered lines (line number, tab, text). Prefer one call per file: omit 
         let pages = Self::read_page_selection(input).map_err(OpenBitFunError::tool)?;
         let start_line = Self::read_window_start_line(input).map_err(OpenBitFunError::tool)?;
 
-        let limit = input
-            .get("limit")
-            .and_then(parse_u64_value)
-            .unwrap_or(self.default_max_lines_to_read as u64) as usize;
+        let limit = self
+            .read_window_limit(input)
+            .map_err(OpenBitFunError::tool)?;
 
         let resolved = context.resolve_tool_path(file_path)?;
         context.enforce_path_operation(ToolPathOperation::Read, &resolved)?;

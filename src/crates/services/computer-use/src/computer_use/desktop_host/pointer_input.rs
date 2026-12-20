@@ -10,8 +10,12 @@
 
 #[cfg(target_os = "macos")]
 use super::macos;
-use super::{NativeComputerUseHost, PointerMap};
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+#[cfg(target_os = "windows")]
+use super::windows_input;
+use super::{InputReadiness, NativeComputerUseHost, PointerMap};
+#[cfg(not(target_os = "windows"))]
+use enigo::Coordinate;
+use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use log::debug;
 use openbitfun_agent_tools::computer_use_host::error::{OpenBitFunError, OpenBitFunResult};
 #[cfg(target_os = "windows")]
@@ -21,7 +25,59 @@ use openbitfun_agent_tools::computer_use_host::ClickTarget;
 use openbitfun_agent_tools::computer_use_host::{ComputerUseHost, ComputerUseLastMutationKind};
 use std::time::Duration;
 
+/// Always release the keys that were pressed, including on cancellation or
+/// focus loss while the OS registers modifiers. Keep the first failure.
+fn send_chord(
+    modifiers: &[Key],
+    main: Key,
+    before_main: impl FnOnce() -> OpenBitFunResult<()>,
+    mut send: impl FnMut(Key, Direction) -> OpenBitFunResult<()>,
+) -> OpenBitFunResult<()> {
+    let mut pressed = 0;
+    let mut result = (|| {
+        for &key in modifiers {
+            send(key, Direction::Press)?;
+            pressed += 1;
+        }
+        before_main()?;
+        send(main, Direction::Click)
+    })();
+    for &key in modifiers[..pressed].iter().rev() {
+        result = result.and(send(key, Direction::Release));
+    }
+    result
+}
+
 impl NativeComputerUseHost {
+    /// Validate the decision that led to a global input, including pointer
+    /// movement before an AX/OCR click. Never hold the state lock while waiting.
+    /// Native providers still check the actual foreground window at dispatch.
+    async fn guard_foreground_input(&self) -> OpenBitFunResult<()> {
+        use super::state::ForegroundObservation;
+        use crate::computer_use::{control_session, input_gap};
+        let scope = control_session::observation_scope().map_err(OpenBitFunError::tool)?;
+        let observation = self.state_for_scope(&scope)?.foreground_observation;
+        let at = match observation {
+            ForegroundObservation::Interrupted => {
+                return Err(OpenBitFunError::tool(input_gap::USER_INTERVENED))
+            }
+            ForegroundObservation::Observed(at) => at,
+            ForegroundObservation::Unobserved => std::time::Instant::now(),
+        };
+        let result =
+            input_gap::wait_for_quiet_period(input_gap::InputGapKind::ForegroundInput, Some(at))
+                .await;
+        let mut state = self.state_for_scope(&scope)?;
+        if state.foreground_observation != observation {
+            return Err(OpenBitFunError::tool("[STALE_CAPTURE] The observation changed before input. Use the latest window state."));
+        }
+        if let Err(reason) = result {
+            state.interrupt_foreground_input();
+            return Err(OpenBitFunError::tool(reason));
+        }
+        Ok(())
+    }
+
     pub(super) fn ensure_input_automation_allowed() -> OpenBitFunResult<()> {
         Self::ensure_foreground_target()?;
         #[cfg(target_os = "macos")]
@@ -101,85 +157,81 @@ impl NativeComputerUseHost {
         Ok(())
     }
 
-    /// Ease 0..1 for pointer paths (smooth acceleration/deceleration).
+    #[cfg(any(test, not(target_os = "windows")))]
     fn smoothstep01(t: f64) -> f64 {
         let t = t.clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
 
-    /// Move the pointer along a short visible path instead of warping in one event.
-    #[cfg(target_os = "macos")]
-    fn smooth_mouse_move_cg_global(x1: f64, y1: f64) -> OpenBitFunResult<()> {
-        Self::ensure_foreground_target()?;
-        const MIN_DIST: f64 = 2.5;
-        const MIN_STEPS: usize = 8;
-        const MAX_STEPS: usize = 85;
-        const MAX_DURATION_MS: u64 = 400;
-
-        let (x0, y0) = macos::quartz_mouse_location().unwrap_or((x1, y1));
-        let dx = x1 - x0;
-        let dy = y1 - y0;
-        let dist = (dx * dx + dy * dy).sqrt();
-        if dist < MIN_DIST {
-            return Self::post_mouse_moved_cg_global(x1, y1);
-        }
-        let duration_ms = (70.0 + dist * 0.28).min(MAX_DURATION_MS as f64) as u64;
-        let steps = ((dist / 5.5).ceil() as usize).clamp(MIN_STEPS, MAX_STEPS);
-        let step_delay = Duration::from_millis((duration_ms / steps as u64).max(1));
-
-        for i in 1..=steps {
-            let t = i as f64 / steps as f64;
-            let te = Self::smoothstep01(t);
-            let x = x0 + dx * te;
-            let y = y0 + dy * te;
-            Self::post_mouse_moved_cg_global(x, y)?;
-            if i < steps {
-                std::thread::sleep(step_delay);
+    /// Keep a short visible trajectory. Points have deadlines relative to the
+    /// start, so native post time does not accumulate into a longer animation.
+    #[cfg(any(test, not(target_os = "windows")))]
+    fn pointer_path(
+        from: (f64, f64),
+        to: (f64, f64),
+    ) -> impl Iterator<Item = (Duration, (f64, f64))> {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let distance = dx.hypot(dy);
+        let intervals = if distance < 2.5 {
+            0
+        } else {
+            ((distance / 120.0).ceil() as u64).clamp(1, 6)
+        };
+        (0..=intervals).map(move |i| {
+            let due = Duration::from_millis(i * 8);
+            if i == intervals {
+                return (due, to); // Always post the exact destination.
             }
+            let t = (i + 1) as f64 / (intervals + 1) as f64;
+            let progress = Self::smoothstep01(t);
+            (due, (from.0 + dx * progress, from.1 + dy * progress))
+        })
+    }
+
+    #[cfg(any(test, not(target_os = "windows")))]
+    fn move_pointer(
+        from: (f64, f64),
+        to: (f64, f64),
+        mut post: impl FnMut(f64, f64) -> OpenBitFunResult<()>,
+    ) -> OpenBitFunResult<()> {
+        let started = std::time::Instant::now();
+        let mut path = Self::pointer_path(from, to).peekable();
+        while let Some((due, (x, y))) = path.next() {
+            if let Some(wait) = due.checked_sub(started.elapsed()) {
+                std::thread::sleep(wait);
+            }
+            if path
+                .peek()
+                .is_some_and(|(next, _)| *next <= started.elapsed())
+            {
+                continue; // Drop expired intermediate samples after a stall.
+            }
+            post(x, y)?;
         }
         Ok(())
     }
 
-    /// Windows/Linux: same smooth path using enigo absolute moves (single `Enigo` session).
-    #[cfg(not(target_os = "macos"))]
-    fn smooth_mouse_move_enigo_abs(x1: f64, y1: f64) -> OpenBitFunResult<()> {
-        const MIN_DIST: f64 = 2.5;
-        const MIN_STEPS: usize = 8;
-        const MAX_STEPS: usize = 85;
-        const MAX_DURATION_MS: u64 = 400;
+    #[cfg(target_os = "macos")]
+    fn smooth_mouse_move_cg_global(x: f64, y: f64) -> OpenBitFunResult<()> {
+        // Only the focus check needs AppKit. Quartz events and the trajectory
+        // run on the token-bound worker, without creating an Enigo/TSM session.
+        Self::ensure_input_automation_allowed()?;
+        let from = macos::quartz_mouse_location().unwrap_or((x, y));
+        Self::move_pointer(from, (x, y), Self::post_mouse_moved_cg_global)
+    }
 
+    #[cfg(target_os = "linux")]
+    fn smooth_mouse_move_enigo_abs(x: f64, y: f64) -> OpenBitFunResult<()> {
         Self::run_enigo_job(|e| {
             let (cx, cy) = e.location().map_err(|err| {
                 OpenBitFunError::tool(format!("smooth_mouse_move: pointer location: {}", err))
             })?;
-            let x0 = cx as f64;
-            let y0 = cy as f64;
-            let dx = x1 - x0;
-            let dy = y1 - y0;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist < MIN_DIST {
-                return e
-                    .move_mouse(x1.round() as i32, y1.round() as i32, Coordinate::Abs)
-                    .map_err(|err| OpenBitFunError::tool(format!("mouse_move: {}", err)));
-            }
-            let duration_ms = (70.0 + dist * 0.28).min(MAX_DURATION_MS as f64) as u64;
-            let steps = ((dist / 5.5).ceil() as usize).clamp(MIN_STEPS, MAX_STEPS);
-            let step_delay = Duration::from_millis((duration_ms / steps as u64).max(1));
-
-            for i in 1..=steps {
+            Self::move_pointer((cx.into(), cy.into()), (x, y), |px, py| {
                 crate::computer_use::control_session::foreground_allowed()
                     .map_err(OpenBitFunError::tool)?;
-                let t = i as f64 / steps as f64;
-                let te = Self::smoothstep01(t);
-                let x = x0 + dx * te;
-                let y = y0 + dy * te;
-                e.move_mouse(x.round() as i32, y.round() as i32, Coordinate::Abs)
-                    .map_err(|err| OpenBitFunError::tool(format!("mouse_move: {}", err)))?;
-                if i < steps {
-                    std::thread::sleep(step_delay);
-                }
-            }
-            Ok(())
+                e.move_mouse(px.round() as i32, py.round() as i32, Coordinate::Abs)
+                    .map_err(|err| OpenBitFunError::tool(format!("mouse_move: {}", err)))
+            })
         })
     }
 
@@ -202,7 +254,7 @@ impl NativeComputerUseHost {
             "control" | "ctrl" => Key::Control,
             "shift" => Key::Shift,
             "alt" | "option" => Key::Alt,
-            "return" | "enter" => Key::Return,
+            "return" | "enter" | "kp_enter" | "\n" | "\r" => Key::Return,
             "tab" => Key::Tab,
             "escape" | "esc" => Key::Escape,
             "space" => Key::Space,
@@ -239,16 +291,55 @@ impl NativeComputerUseHost {
         })
     }
 
-    fn chord_includes_return_or_enter(keys: &[String]) -> bool {
-        keys.iter()
-            .any(|s| matches!(s.to_lowercase().as_str(), "return" | "enter" | "kp_enter"))
+    fn is_enter_key(key: &str) -> bool {
+        matches!(
+            key.to_ascii_lowercase().as_str(),
+            "return" | "enter" | "kp_enter" | "\n" | "\r"
+        )
+    }
+
+    fn guard_enter(&self) -> OpenBitFunResult<()> {
+        let scope = crate::computer_use::control_session::observation_scope()
+            .map_err(OpenBitFunError::tool)?;
+        let readiness = self.state_for_scope(&scope)?.take_enter_readiness();
+        match readiness {
+            InputReadiness::NeedsObservation => Err(OpenBitFunError::tool(
+                "[STALE_CAPTURE] Enter was not sent. Observe the authorized window with screenshot or describe_screen (text-only). Verify focus and whether the previous action already submitted. Do not repeat the click.",
+            )),
+            InputReadiness::Ready => Ok(()),
+            InputReadiness::AfterPrimaryClick => {
+                // Recheck live geometry without taking another screenshot. The
+                // provider still validates foreground ownership at dispatch.
+                self.observed_pointer_map(None, None, false)?;
+                crate::computer_use::control_session::validate_observation_scope(&scope)
+                    .map_err(OpenBitFunError::tool)
+            }
+        }
+    }
+
+    pub(super) fn record_native_click(&self, button: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.transition_after_click(button.eq_ignore_ascii_case("left"));
+        }
     }
 }
 
 impl NativeComputerUseHost {
+    #[cfg(target_os = "windows")]
+    fn expected_pointer(&self) -> OpenBitFunResult<Option<windows_input::Destination>> {
+        let scope = crate::computer_use::control_session::observation_scope()
+            .map_err(OpenBitFunError::tool)?;
+        Ok(self.state_for_scope(&scope)?.moved_to)
+    }
+
     /// Perform a physical click at the current pointer without running [`ComputerUseHost::computer_use_guard_click_allowed`].
     /// Used after `mouse_move_global_f64` when coordinates came from AX or OCR (not from vision model image coords).
     async fn mouse_click_at_current_pointer(&self, button: &str) -> OpenBitFunResult<()> {
+        self.guard_foreground_input().await?;
+        // A global press can move focus away from a field clicked earlier.
+        // This includes click_target and other authoritative click routes.
+        #[cfg(target_os = "macos")]
+        crate::computer_use::macos_input_focus::forget_web_text_focus();
         #[cfg(target_os = "linux")]
         if let Some(session) =
             crate::computer_use::linux_control::session().map_err(OpenBitFunError::tool)?
@@ -263,20 +354,28 @@ impl NativeComputerUseHost {
                 .button(code, false)
                 .await
                 .map_err(OpenBitFunError::tool)?;
-            ComputerUseHost::computer_use_after_click(self);
+            self.record_native_click(button);
             return Ok(());
         }
-        let button = button.to_string();
+        #[cfg(target_os = "windows")]
+        let expected = self.expected_pointer()?;
+        let name = button.to_string();
         crate::computer_use::control_session::spawn_blocking(move || {
             Self::run_enigo_job(|e| {
-                let b = Self::map_button(&button)?;
+                let b = Self::map_button(&name)?;
+                #[cfg(target_os = "windows")]
+                let (x, y) = windows_input::at_cursor(expected)?.point;
                 e.button(b, Direction::Click)
-                    .map_err(|err| OpenBitFunError::tool(format!("click: {}", err)))
+                    .map_err(|err| OpenBitFunError::tool(format!("click: {}", err)))?;
+                #[cfg(target_os = "windows")]
+                crate::computer_use::control_session::record_pointer(x.into(), y.into(), true);
+                Ok(())
             })
         })
         .await
         .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
 
+        crate::computer_use::input_gap::record_agent_foreground_input();
         // Flash a click highlight at current pointer (macOS only, non-blocking).
         #[cfg(target_os = "macos")]
         {
@@ -287,7 +386,7 @@ impl NativeComputerUseHost {
             }
         }
 
-        ComputerUseHost::computer_use_after_click(self);
+        self.record_native_click(button);
         Ok(())
     }
 
@@ -433,11 +532,35 @@ impl NativeComputerUseHost {
     pub(super) async fn windows_target(&self, app: &AppSelector) -> OpenBitFunResult<(i32, isize)> {
         app.validate_window_target()
             .map_err(OpenBitFunError::tool)?;
-        let pid = super::resolve_pid(self, app).await?;
+        let control = crate::computer_use::control_session::snapshot();
+        // An implicit first target means the exact foreground HWND, including
+        // a dialog or utility, not a higher-ranked sibling of its process.
+        let first_foreground = if app.is_empty()
+            && control.target.is_none()
+            && control.sharing.is_none()
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetForegroundWindow, GetWindowThreadProcessId,
+            };
+            let hwnd = unsafe { GetForegroundWindow() };
+            let mut pid = 0;
+            if hwnd.is_invalid()
+                || unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } == 0
+                || pid == 0
+            {
+                return Err(OpenBitFunError::tool("[TARGET_WINDOW_UNAVAILABLE] No foreground window. Select an exact pid and window_id from list_windows."));
+            }
+            Some((pid as i32, hwnd.0 as isize))
+        } else {
+            None
+        };
+        let pid = match first_foreground {
+            Some((pid, _)) => pid,
+            None => super::resolve_pid(self, app).await?,
+        };
         // A sharing indicator or newly opened utility window must not replace
         // the window already owned by the control session.
         let prefix = format!("pid:{pid}/window:");
-        let control = crate::computer_use::control_session::snapshot();
         let bound = control
             .target
             .as_deref()
@@ -459,7 +582,10 @@ impl NativeComputerUseHost {
                 "[SHARED_TARGET_ONLY] Window was not shared by the user",
             ));
         }
-        if let Some(window) = requested.or(bound) {
+        if let Some(window) = requested
+            .or(bound)
+            .or(first_foreground.map(|(_, hwnd)| hwnd))
+        {
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
             let hwnd = HWND(window as *mut std::ffi::c_void);
@@ -507,18 +633,14 @@ impl NativeComputerUseHost {
 
     /// Resolve a [`ClickTarget`] into a **global screen** `(x, y)` on Windows.
     ///
-    /// Mirrors the macOS coordinate-resolution arm of `app_click`, but every
-    /// branch targets the foreground window (Windows snapshots are always of the
-    /// foreground window). Image-pixel targets are mapped through the stored
-    /// pointer map; `NodeIdx` reads the node's `frame_global` center from a
-    /// fresh snapshot; `OcrText` runs OCR and takes the highest-confidence match.
+    /// Always use the same exact target for image, node and OCR coordinates.
     #[cfg(target_os = "windows")]
     pub(super) async fn resolve_click_target_windows(
         &self,
         target: &ClickTarget,
-        app: &AppSelector,
+        pid: i32,
+        hwnd_raw: isize,
     ) -> OpenBitFunResult<(f64, f64)> {
-        let (pid, hwnd_raw) = self.windows_target(app).await?;
         match target {
             ClickTarget::ScreenXy { x, y } => Ok((*x, *y)),
             ClickTarget::ImageXy {
@@ -562,19 +684,36 @@ impl NativeComputerUseHost {
                 })?;
                 if let Some(wait) = wait_ms_after_detection {
                     if *wait > 0 {
-                        tokio::time::sleep(Duration::from_millis(*wait as u64)).await;
+                        crate::computer_use::control_session::wait(*wait as u64)
+                            .await
+                            .map_err(OpenBitFunError::tool)?;
                     }
                 }
                 self.map_app_image_coords_to_pointer_f64(pid, ix, iy, shot.screenshot_id.as_deref())
             }
             ClickTarget::NodeIdx { idx } => {
-                let (_, hwnd) = self.windows_target(app).await?;
-                let idx = *idx;
+                let native_idx = self.resolve_native_node_idx(pid, *idx)?;
                 crate::computer_use::control_session::spawn_blocking(move || {
-                    crate::computer_use::windows_ax_ui::cached_node_center(hwnd, idx)
+                    crate::computer_use::windows_ax_ui::cached_node_center(hwnd_raw, native_idx)
                 })
                 .await
                 .map_err(|e| OpenBitFunError::tool(e.to_string()))?
+            }
+            ClickTarget::RelXy { x, y } => {
+                let [wx, wy, ww, wh] = crate::computer_use::windows_capture::window_bounds(
+                    windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void),
+                )?;
+                openbitfun_agent_tools::computer_use_geometry::relative_thousandths_in_bounds(
+                    &openbitfun_agent_tools::computer_use_host::ComputerUseImageGlobalBounds {
+                        left: wx,
+                        top: wy,
+                        width: ww,
+                        height: wh,
+                    },
+                    *x,
+                    *y,
+                )
+                .map_err(OpenBitFunError::tool)
             }
             ClickTarget::OcrText { needle } => {
                 let matches = self.ocr_find_text_matches(needle, None).await?;
@@ -622,6 +761,7 @@ impl NativeComputerUseHost {
         gx: f64,
         gy: f64,
     ) -> OpenBitFunResult<()> {
+        self.guard_foreground_input().await?;
         #[cfg(target_os = "linux")]
         if let Some(session) =
             crate::computer_use::linux_control::session().map_err(OpenBitFunError::tool)?
@@ -637,18 +777,31 @@ impl NativeComputerUseHost {
             "computer_use: mouse_move_global_f64 smooth target ({:.2}, {:.2})",
             gx, gy
         );
+        #[cfg(target_os = "windows")]
+        {
+            let scope = crate::computer_use::control_session::observation_scope()
+                .map_err(OpenBitFunError::tool)?;
+            let actual = crate::computer_use::control_session::spawn_blocking(move || {
+                windows_input::move_to(gx, gy)
+            })
+            .await
+            .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+            self.state_for_scope(&scope)?.moved_to = Some(actual);
+        }
+        #[cfg(not(target_os = "windows"))]
         crate::computer_use::control_session::spawn_blocking(move || {
             #[cfg(target_os = "macos")]
             {
-                Self::run_enigo_job(|_| Self::smooth_mouse_move_cg_global(gx, gy))
+                macos::catch_objc_local(|| Self::smooth_mouse_move_cg_global(gx, gy))
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             {
                 Self::smooth_mouse_move_enigo_abs(gx, gy)
             }
         })
         .await
         .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+        crate::computer_use::input_gap::record_agent_foreground_input();
         ComputerUseHost::computer_use_after_pointer_mutation(self);
         Ok(())
     }
@@ -676,6 +829,7 @@ impl NativeComputerUseHost {
 
         #[cfg(target_os = "macos")]
         {
+            self.guard_foreground_input().await?;
             // enigo `Coordinate::Rel` uses `location()` on macOS, which mixes NSEvent + main-display
             // pixel height — not the same space as `CGEvent` / our screenshot mapping. Use Quartz
             // position + scale from the last capture (display points per screenshot pixel).
@@ -697,11 +851,22 @@ impl NativeComputerUseHost {
             })
             .await
             .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+            crate::computer_use::input_gap::record_agent_foreground_input();
             ComputerUseHost::computer_use_after_pointer_mutation(self);
             Ok(())
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            Self::ensure_foreground_target()?;
+            let (px, py) = self
+                .observed_pointer_map(None, None, false)?
+                .image_delta_to_global(dx, dy)?;
+            let (cx, cy) = windows_input::cursor()?;
+            self.mouse_move_global_f64_impl(f64::from(cx) + px, f64::from(cy) + py)
+                .await
+        }
+        #[cfg(target_os = "linux")]
         {
             crate::computer_use::control_session::spawn_blocking(move || {
                 Self::run_enigo_job(|e| {
@@ -718,9 +883,6 @@ impl NativeComputerUseHost {
     }
 
     pub(super) async fn mouse_click_impl(&self, button: &str) -> OpenBitFunResult<()> {
-        // A global press can move focus away from a field clicked earlier.
-        #[cfg(target_os = "macos")]
-        crate::computer_use::macos_input_focus::forget_web_text_focus();
         debug!("computer_use: mouse_click button={}", button);
         ComputerUseHost::computer_use_guard_click_allowed(self)?;
         self.mouse_click_at_current_pointer(button).await
@@ -735,6 +897,7 @@ impl NativeComputerUseHost {
     }
 
     pub(super) async fn mouse_down_impl(&self, button: &str) -> OpenBitFunResult<()> {
+        self.guard_foreground_input().await?;
         // A global press can move focus away from a field clicked earlier.
         #[cfg(target_os = "macos")]
         crate::computer_use::macos_input_focus::forget_web_text_focus();
@@ -752,16 +915,21 @@ impl NativeComputerUseHost {
             return Ok(());
         }
         debug!("computer_use: mouse_down button={}", button);
+        #[cfg(target_os = "windows")]
+        let expected = self.expected_pointer()?;
         let button = button.to_string();
         crate::computer_use::control_session::spawn_blocking(move || {
             Self::run_enigo_job(|e| {
                 let b = Self::map_button(&button)?;
+                #[cfg(target_os = "windows")]
+                windows_input::at_cursor(expected)?;
                 e.button(b, Direction::Press)
                     .map_err(|err| OpenBitFunError::tool(format!("mouse_down: {}", err)))
             })
         })
         .await
         .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+        crate::computer_use::input_gap::record_agent_foreground_input();
         ComputerUseHost::computer_use_after_pointer_mutation(self);
         Ok(())
     }
@@ -791,6 +959,7 @@ impl NativeComputerUseHost {
         })
         .await
         .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+        crate::computer_use::input_gap::record_agent_foreground_input();
         ComputerUseHost::computer_use_after_pointer_mutation(self);
         Ok(())
     }
@@ -798,8 +967,8 @@ impl NativeComputerUseHost {
     /// Press-drag-release gesture. The desktop host performs a **background**
     /// (non-disruptive) drag where supported: macOS posts `bg_drag` to the
     /// frontmost app's pid, Windows posts `post_drag_screen` to the foreground
-    /// window. When the background path is unavailable it falls back to the
-    /// foreground composite gesture (visible cursor movement).
+    /// window. Never switch from a directed Windows drag to global input if
+    /// the observed target becomes unavailable.
     pub(super) async fn drag_impl(
         &self,
         from: (f64, f64),
@@ -807,6 +976,7 @@ impl NativeComputerUseHost {
         button: &str,
         duration_ms: u64,
     ) -> OpenBitFunResult<()> {
+        self.guard_foreground_input().await?;
         Self::ensure_foreground_target()?;
         debug!(
             "computer_use: drag from=({:.1},{:.1}) to=({:.1},{:.1}) button={} dur={}ms",
@@ -840,11 +1010,19 @@ impl NativeComputerUseHost {
                     break;
                 }
                 if step < 24 {
-                    tokio::time::sleep(Duration::from_millis(duration_ms.min(10_000) / 24)).await;
+                    let step_ms = duration_ms.min(10_000) / 24;
+                    if step_ms > 0 {
+                        if let Err(err) = crate::computer_use::control_session::wait(step_ms).await
+                        {
+                            result = Err(err);
+                            break;
+                        }
+                    }
                 }
             }
             let release = session.button(code, false).await;
             result.and(release).map_err(OpenBitFunError::tool)?;
+            crate::computer_use::input_gap::record_agent_foreground_input();
             ComputerUseHost::computer_use_after_pointer_mutation(self);
             ComputerUseHost::computer_use_after_committed_ui_action(self);
             return Ok(());
@@ -858,7 +1036,13 @@ impl NativeComputerUseHost {
             crate::computer_use::control_session::foreground_allowed()
                 .map_err(OpenBitFunError::tool)?;
             if crate::computer_use::macos_bg_input::supports_background_input() {
-                if let Some(pid) = crate::computer_use::macos_bg_input::frontmost_pid_macos() {
+                // Use the bound control target PID, never a drifted frontmost PID.
+                let bound_pid = crate::computer_use::control_session::snapshot()
+                    .target
+                    .as_deref()
+                    .and_then(super::foreground::parse_native_target)
+                    .map(|(pid, _)| pid);
+                if let Some(pid) = bound_pid {
                     let bg_button = match button {
                         "right" => crate::computer_use::macos_bg_input::BgDragButton::Right,
                         "middle" => crate::computer_use::macos_bg_input::BgDragButton::Middle,
@@ -888,6 +1072,7 @@ impl NativeComputerUseHost {
                     })
                     .await
                     .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+                    crate::computer_use::input_gap::record_agent_foreground_input();
                     return Ok(());
                 }
             }
@@ -895,48 +1080,63 @@ impl NativeComputerUseHost {
 
         #[cfg(target_os = "windows")]
         {
-            let hwnd_raw = crate::computer_use::windows_ax_ui::foreground_window_handle();
-            if hwnd_raw != 0 {
-                let bstr = button.to_string();
-                let (fx, fy) = (from.0.round() as i32, from.1.round() as i32);
-                let (tx, ty) = (to.0.round() as i32, to.1.round() as i32);
-                crate::computer_use::control_session::spawn_blocking(move || {
-                    let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut std::ffi::c_void);
-                    crate::computer_use::windows_bg_input::post_drag_screen(
-                        hwnd,
-                        fx,
-                        fy,
-                        tx,
-                        ty,
-                        duration_ms,
-                        DRAG_STEPS,
-                        &bstr,
-                    )
-                })
-                .await
-                .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
-                return Ok(());
-            }
+            let (_, hwnd_raw) = self.windows_target(&AppSelector::default()).await?;
+            let button = button.to_owned();
+            let (fx, fy) = windows_input::physical_point(from.0, from.1)?;
+            let (tx, ty) = windows_input::physical_point(to.0, to.1)?;
+            crate::computer_use::control_session::spawn_blocking(move || {
+                Self::ensure_foreground_target()?;
+                let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut _);
+                crate::computer_use::windows_bg_input::post_drag_screen(
+                    hwnd,
+                    fx,
+                    fy,
+                    tx,
+                    ty,
+                    duration_ms,
+                    DRAG_STEPS,
+                    &button,
+                )
+            })
+            .await
+            .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+            crate::computer_use::control_session::record_pointer(
+                f64::from(tx),
+                f64::from(ty),
+                false,
+            );
+            ComputerUseHost::computer_use_after_pointer_mutation(self);
+            ComputerUseHost::computer_use_after_committed_ui_action(self);
+            Ok(())
         }
 
-        // Foreground fallback: visible composite gesture (default behavior).
-        self.mouse_move_global_f64(from.0, from.1).await?;
-        self.mouse_down(button).await?;
-        let half = (duration_ms / 2).min(2_000);
-        if half > 0 {
-            self.wait_ms(half).await?;
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Foreground fallback: visible composite gesture.
+            self.mouse_move_global_f64(from.0, from.1).await?;
+            self.mouse_down(button).await?;
+            let motion = async {
+                let half = (duration_ms / 2).min(2_000);
+                if half > 0 {
+                    self.wait_ms(half).await?;
+                }
+                self.mouse_move_global_f64(to.0, to.1).await?;
+                if half > 0 {
+                    self.wait_ms(half).await?;
+                }
+                Ok(())
+            }
+            .await;
+            // A rejected move must still attempt the matching release.
+            motion.and(self.mouse_up(button).await)
         }
-        self.mouse_move_global_f64(to.0, to.1).await?;
-        if half > 0 {
-            self.wait_ms(half).await?;
-        }
-        self.mouse_up(button).await
     }
 
     pub(super) async fn scroll_impl(&self, delta_x: i32, delta_y: i32) -> OpenBitFunResult<()> {
         if delta_x == 0 && delta_y == 0 {
             return Ok(());
         }
+        self.guard_foreground_input().await?;
         #[cfg(target_os = "linux")]
         if let Some(session) =
             crate::computer_use::linux_control::session().map_err(OpenBitFunError::tool)?
@@ -953,14 +1153,23 @@ impl NativeComputerUseHost {
             );
             return Ok(());
         }
+        #[cfg(target_os = "windows")]
+        let expected = {
+            windows_input::validate_scroll(delta_x, delta_y)?;
+            self.expected_pointer()?
+        };
         crate::computer_use::control_session::spawn_blocking(move || {
             Self::run_enigo_job(|e| {
                 if delta_x != 0 {
+                    #[cfg(target_os = "windows")]
+                    windows_input::at_cursor(expected)?;
                     e.scroll(delta_x, Axis::Horizontal).map_err(|err| {
                         OpenBitFunError::tool(format!("scroll horizontal: {}", err))
                     })?;
                 }
                 if delta_y != 0 {
+                    #[cfg(target_os = "windows")]
+                    windows_input::at_cursor(expected)?;
                     e.scroll(delta_y, Axis::Vertical).map_err(|err| {
                         OpenBitFunError::tool(format!("scroll vertical: {}", err))
                     })?;
@@ -970,6 +1179,7 @@ impl NativeComputerUseHost {
         })
         .await
         .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+        crate::computer_use::input_gap::record_agent_foreground_input();
         ComputerUseHost::computer_use_after_pointer_mutation(self);
         ComputerUseHost::computer_use_after_committed_ui_action(self);
         ComputerUseHost::computer_use_record_mutation(self, ComputerUseLastMutationKind::Scroll);
@@ -977,22 +1187,20 @@ impl NativeComputerUseHost {
     }
 
     pub(super) async fn key_chord_impl(&self, keys: Vec<String>) -> OpenBitFunResult<()> {
-        if keys.is_empty() {
+        let Some((main, modifiers)) = keys.split_last() else {
             return Ok(());
+        };
+        if modifiers.iter().any(|key| Self::is_enter_key(key)) {
+            return Err(OpenBitFunError::tool(
+                "[INVALID_PARAMS] Return/Enter must be the final key of a single chord.",
+            ));
         }
+        self.guard_foreground_input().await?;
         debug!("computer_use: key_chord keys={:?}", keys);
-        if Self::chord_includes_return_or_enter(&keys) {
-            // Phase 1 fix: Enter/Return commits whatever has focus (form
-            // submit, send-button, default action), so it is just as
-            // dangerous as a `click` and must clear the **same** guard chain
-            // as `click`. The previous `guard_verified_ui` only blocked
-            // `click_needs_fresh_screenshot`, so a user could fire Enter
-            // after a coarse full-display screenshot without ever taking
-            // the required fine screenshot. Routing through
-            // `computer_use_guard_click_allowed` makes the two paths
-            // consistent and prevents the model from "smuggling" a click
-            // through an Enter key.
-            Self::computer_use_guard_click_allowed(self)?;
+        if Self::is_enter_key(main) {
+            self.guard_enter()?;
+        } else if let Ok(mut state) = self.state.lock() {
+            state.forget_click_focus();
         }
         #[cfg(target_os = "linux")]
         if let Some(session) =
@@ -1010,63 +1218,46 @@ impl NativeComputerUseHost {
             );
             return Ok(());
         }
-        let keys_for_job = keys;
+        let mapped = keys
+            .iter()
+            .map(|key| Self::map_key(key))
+            .collect::<OpenBitFunResult<Vec<_>>>()?;
         crate::computer_use::control_session::spawn_blocking(move || {
             Self::run_enigo_job(|e| {
-                let mapped: Vec<Key> = keys_for_job
+                let (&main, modifiers) = mapped.split_last().expect("nonempty chord");
+                let has_modifier = modifiers
                     .iter()
-                    .map(|s| Self::map_key(s))
-                    .collect::<OpenBitFunResult<_>>()?;
-                let chord_has_modifier = keys_for_job.iter().any(|s| {
-                    matches!(
-                        s.to_lowercase().as_str(),
-                        "command"
-                            | "meta"
-                            | "super"
-                            | "win"
-                            | "control"
-                            | "ctrl"
-                            | "shift"
-                            | "alt"
-                            | "option"
-                    )
-                });
-                if mapped.len() == 1 {
-                    e.key(mapped[0], Direction::Click)
-                        .map_err(|err| OpenBitFunError::tool(format!("key: {}", err)))?;
-                } else {
-                    let mods = &mapped[..mapped.len() - 1];
-                    let last = *mapped.last().unwrap();
-                    for k in mods {
-                        e.key(*k, Direction::Press)
-                            .map_err(|err| OpenBitFunError::tool(format!("key press: {}", err)))?;
-                    }
-                    if chord_has_modifier {
-                        // Modifiers must be registered before the main key; otherwise macOS / IME
-                        // treats the letter as plain typing (e.g. Cmd+F becomes "f" in the text box).
-                        #[cfg(target_os = "macos")]
-                        std::thread::sleep(std::time::Duration::from_millis(160));
-                        #[cfg(not(target_os = "macos"))]
-                        std::thread::sleep(std::time::Duration::from_millis(55));
-                    }
-                    crate::computer_use::control_session::foreground_allowed()
-                        .map_err(OpenBitFunError::tool)?;
-                    e.key(last, Direction::Click)
-                        .map_err(|err| OpenBitFunError::tool(format!("key click: {}", err)))?;
-                    for k in mods.iter().rev() {
-                        e.key(*k, Direction::Release).map_err(|err| {
-                            OpenBitFunError::tool(format!("key release: {}", err))
-                        })?;
-                    }
-                    if chord_has_modifier {
-                        std::thread::sleep(std::time::Duration::from_millis(35));
-                    }
+                    .any(|k| matches!(k, Key::Meta | Key::Control | Key::Shift | Key::Alt));
+                send_chord(
+                    modifiers,
+                    main,
+                    || {
+                        if has_modifier {
+                            // Brief settle so OS/IME registers modifiers before main key
+                            // without stalling foreground responsiveness.
+                            std::thread::sleep(Duration::from_millis(16));
+                        }
+                        // Focus may have changed during the modifier delay.
+                        if !modifiers.is_empty() {
+                            Self::ensure_foreground_target()?;
+                        }
+                        Ok(())
+                    },
+                    |key, direction| {
+                        e.key(key, direction).map_err(|err| {
+                            OpenBitFunError::tool(format!("key {direction:?}: {err}"))
+                        })
+                    },
+                )?;
+                if has_modifier {
+                    std::thread::sleep(Duration::from_millis(16));
                 }
                 Ok(())
             })
         })
         .await
         .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+        crate::computer_use::input_gap::record_agent_foreground_input();
         ComputerUseHost::computer_use_after_pointer_mutation(self);
         ComputerUseHost::computer_use_after_committed_ui_action(self);
         ComputerUseHost::computer_use_record_mutation(self, ComputerUseLastMutationKind::KeyChord);
@@ -1074,10 +1265,11 @@ impl NativeComputerUseHost {
     }
 
     pub(super) async fn type_text_impl(&self, text: &str) -> OpenBitFunResult<()> {
-        Self::ensure_foreground_target()?;
         if text.is_empty() {
             return Ok(());
         }
+        self.guard_foreground_input().await?;
+        Self::ensure_foreground_target()?;
         #[cfg(target_os = "linux")]
         if let Some(session) =
             crate::computer_use::linux_control::session().map_err(OpenBitFunError::tool)?
@@ -1115,6 +1307,7 @@ impl NativeComputerUseHost {
                         })
                         .await
                         .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+                        crate::computer_use::input_gap::record_agent_foreground_input();
                         ComputerUseHost::computer_use_after_committed_ui_action(self);
                         ComputerUseHost::computer_use_trust_pointer_after_text_input(self);
                         ComputerUseHost::computer_use_record_mutation(
@@ -1128,6 +1321,9 @@ impl NativeComputerUseHost {
         }
         let owned = text.to_string();
         crate::computer_use::control_session::spawn_blocking(move || {
+            #[cfg(target_os = "windows")]
+            return windows_input::type_text(&owned);
+            #[cfg(not(target_os = "windows"))]
             Self::run_enigo_job(|e| {
                 e.text(&owned)
                     .map_err(|err| OpenBitFunError::tool(format!("type_text: {}", err)))
@@ -1135,10 +1331,120 @@ impl NativeComputerUseHost {
         })
         .await
         .map_err(|e| OpenBitFunError::tool(e.to_string()))??;
+        crate::computer_use::input_gap::record_agent_foreground_input();
         // Typing does not move the pointer; do not set click_needs (would block Enter after search).
         ComputerUseHost::computer_use_after_committed_ui_action(self);
         ComputerUseHost::computer_use_trust_pointer_after_text_input(self);
         ComputerUseHost::computer_use_record_mutation(self, ComputerUseLastMutationKind::TypeText);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pointer_path_tests {
+    use super::*;
+
+    #[test]
+    fn pointer_motion_is_bounded_monotone_and_keeps_subpixel_destination() {
+        let origin = (10.5, 1.0);
+        let dest = (-3210.25, 881.75);
+        let path: Vec<_> = NativeComputerUseHost::pointer_path(origin, dest).collect();
+        assert_eq!(path.first().unwrap().0, Duration::ZERO);
+        assert_eq!(path.last(), Some(&(Duration::from_millis(48), dest)));
+        for pair in path.windows(2) {
+            let [(t1, (x1, y1)), (t2, (x2, y2))] = pair else {
+                unreachable!()
+            };
+            assert!(t1 < t2 && x1 > x2 && y1 < y2);
+        }
+        let near = (11.0, 1.5);
+        assert_eq!(
+            NativeComputerUseHost::pointer_path(origin, near).collect::<Vec<_>>(),
+            [(Duration::ZERO, near)]
+        );
+    }
+
+    #[test]
+    fn pointer_motion_stops_after_rejected_post() {
+        let mut posts = 0;
+        let result = NativeComputerUseHost::move_pointer((0.0, 0.0), (3024.0, 1964.0), |_, _| {
+            posts += 1;
+            Err(OpenBitFunError::tool("control stopped"))
+        });
+        assert!(result.is_err());
+        assert_eq!(posts, 1);
+    }
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn enter_cannot_be_used_as_a_modifier_to_submit_twice() {
+        let host = NativeComputerUseHost::new();
+        for key in ["ENTER", "Return", "kp_enter", "\n", "\r"] {
+            let error = host
+                .key_chord(vec![key.into(), "return".into()])
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("INVALID_PARAMS"), "{error}");
+        }
+    }
+
+    #[test]
+    fn focus_loss_releases_all_modifiers_without_submitting_or_masking_the_error() {
+        let mut events = Vec::new();
+        let result = send_chord(
+            &[Key::Control, Key::Shift],
+            Key::Return,
+            || Err(OpenBitFunError::tool("[FOREGROUND_TARGET_MISMATCH]")),
+            |key, direction| {
+                events.push((key, direction));
+                if (key, direction) == (Key::Shift, Direction::Release) {
+                    return Err(OpenBitFunError::tool("release failed"));
+                }
+                Ok(())
+            },
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("FOREGROUND_TARGET_MISMATCH"));
+        assert_eq!(
+            events,
+            [
+                (Key::Control, Direction::Press),
+                (Key::Shift, Direction::Press),
+                (Key::Shift, Direction::Release),
+                (Key::Control, Direction::Release),
+            ]
+        );
+    }
+
+    #[test]
+    fn partial_modifier_failure_releases_only_successfully_pressed_keys() {
+        let mut events = Vec::new();
+        let result = send_chord(
+            &[Key::Control, Key::Shift],
+            Key::Return,
+            || panic!("main key must not run"),
+            |key, direction| {
+                events.push((key, direction));
+                if key == Key::Shift {
+                    return Err(OpenBitFunError::tool("press failed"));
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            events,
+            [
+                (Key::Control, Direction::Press),
+                (Key::Shift, Direction::Press),
+                (Key::Control, Direction::Release),
+            ]
+        );
     }
 }

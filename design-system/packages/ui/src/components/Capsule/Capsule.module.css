@@ -102,10 +102,4 @@
   .root:is(:focus-visible, :has(:focus-visible), [data-openbitfun-preview-state="focus-visible"]) > .reservedAction > button {
     transition: none;
   }
-
-  @media (prefers-reduced-motion: reduce) {
-    .root[data-action-placement="reserved"] > [data-openbitfun-component="button"] > [data-openbitfun-part="content"] {
-      transition: none;
-    }
-  }
 }

@@ -636,6 +636,35 @@ impl GetFileDiffTool {
         (additions, deletions)
     }
 
+    fn standard_diff_for_assistant(&self, data: &Value) -> String {
+        let header = self.render_tool_result_message(data);
+        let file_path = data
+            .get("file_path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let diff_content = data
+            .get("diff_content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mut out = if file_path.is_empty() {
+            header
+        } else {
+            format!("{file_path}: {header}")
+        };
+        if let Some(stats) = data.get("stats") {
+            let adds = stats.get("additions").and_then(Value::as_u64).unwrap_or(0);
+            let dels = stats.get("deletions").and_then(Value::as_u64).unwrap_or(0);
+            if adds > 0 || dels > 0 {
+                out.push_str(&format!(" (+{adds}/-{dels})"));
+            }
+        }
+        if !diff_content.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(diff_content);
+        }
+        out
+    }
+
     fn diff_for_assistant(data: &Value) -> String {
         if data
             .get("review_budget_repeated_page")
@@ -1236,7 +1265,7 @@ This tool compares the current file content against:
 3. Full file content (if neither baseline nor git is available)
 
 Usage:
-- The file_path parameter must be workspace-relative, an absolute path inside the current workspace, or an exact `openbitfun://...` URI returned by another tool.
+- The file_path parameter accepts a workspace-relative path, an absolute path on the workspace host, or an exact `openbitfun://...` URI returned by another tool.
 - The diff is returned in unified diff format, showing additions (+) and deletions (-).
 - The response includes diff_type indicating the source: "baseline", "git", or "full".
 - The response includes stats for additions and deletions.
@@ -1282,10 +1311,12 @@ Usage:
     fn input_schema(&self) -> Value {
         json!({
             "type": "object",
+            "x-property-order": ["file_path"],
             "properties": {
                 "file_path": {
                     "type": "string",
-                    "description": "The file to get diff for. Use a workspace-relative path, an absolute path inside the current workspace, or an exact openbitfun:// URI returned by another tool."
+                    "minLength": 1,
+                    "description": "The file to get diff for. Use a workspace-relative path, an absolute path on the workspace host, or an exact openbitfun:// URI returned by another tool."
                 }
             },
             "required": ["file_path"],
@@ -1299,6 +1330,7 @@ Usage:
             .and_then(|context| Self::target_evidence(context).ok().flatten())
             .is_some();
         if prepared {
+            schema["x-property-order"] = json!(["file_path", "cursor"]);
             schema["properties"]["cursor"] = json!({
                 "type": "string",
                 "description": "Opaque prepared Review continuation cursor. Omit for the first page and reuse only the next_cursor returned for this same file."
@@ -1311,7 +1343,10 @@ Usage:
         json!({
             "type": "object",
             "properties": {
+                "file_path": {"type": "string"},
+                "diff_type": {"type": "string"},
                 "diff_content": {"type": "string"},
+                "stats": {"type": "object", "additionalProperties": true},
                 "has_more": {"type": "boolean"},
                 "next_cursor": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                 "diff_budget_truncated": {"type": "boolean"},
@@ -1710,7 +1745,7 @@ Usage:
                 },
                 "message": "File full content on remote workspace (baseline/git diff not available locally)"
             });
-            let result_for_assistant = self.render_tool_result_message(&data);
+            let result_for_assistant = self.standard_diff_for_assistant(&data);
             return Ok(vec![ToolResult::Result {
                 data,
                 result_for_assistant: Some(result_for_assistant),
@@ -1751,7 +1786,7 @@ Usage:
                 },
                 "message": "Runtime artifact full content (baseline/git diff not available)"
             });
-            let result_for_assistant = self.render_tool_result_message(&data);
+            let result_for_assistant = self.standard_diff_for_assistant(&data);
             return Ok(vec![ToolResult::Result {
                 data,
                 result_for_assistant: Some(result_for_assistant),
@@ -1773,7 +1808,7 @@ Usage:
                 match result {
                     Ok(data) => {
                         debug!("GetFileDiff tool using baseline diff");
-                        let result_for_assistant = self.render_tool_result_message(&data);
+                        let result_for_assistant = self.standard_diff_for_assistant(&data);
                         return Ok(vec![ToolResult::Result {
                             data,
                             result_for_assistant: Some(result_for_assistant),
@@ -1835,7 +1870,7 @@ Usage:
                     let result_for_assistant = if prepared_review {
                         Self::diff_for_assistant(&data)
                     } else {
-                        self.render_tool_result_message(&data)
+                        self.standard_diff_for_assistant(&data)
                     };
                     return Ok(vec![ToolResult::Result {
                         data,
@@ -1866,7 +1901,7 @@ Usage:
         // Priority 3: Return full file content
         debug!("GetFileDiff tool returning full file content");
         let data = self.return_full_content(path)?;
-        let result_for_assistant = self.render_tool_result_message(&data);
+        let result_for_assistant = self.standard_diff_for_assistant(&data);
 
         Ok(vec![ToolResult::Result {
             data,
@@ -2828,7 +2863,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordinary_get_file_diff_keeps_the_legacy_short_assistant_result() {
+    async fn ordinary_get_file_diff_includes_summary_and_diff_content_for_assistant() {
         let directory = committed_repo();
         let path = directory.path().join("tracked.txt");
         fs::write(&path, "after\n").expect("legacy fixture should be edited");
@@ -2852,10 +2887,11 @@ mod tests {
             panic!("expected a structured tool result");
         };
         assert!(data["diff_content"].as_str().unwrap().contains("+after"));
-        assert_eq!(
-            result_for_assistant.as_deref(),
-            Some("Diff from Git HEAD (git)")
-        );
+        let assistant_text = result_for_assistant
+            .as_deref()
+            .expect("ordinary diff should include assistant-visible diff text");
+        assert!(assistant_text.contains("Diff from Git HEAD (git)"));
+        assert!(assistant_text.contains("+after"));
     }
 
     #[cfg(unix)]

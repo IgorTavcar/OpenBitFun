@@ -372,6 +372,11 @@ mod tests {
             captured_at_ms: 0,
             screenshot: None,
             loop_warning: None,
+            truncated: false,
+            has_unreadable_elements: false,
+            tree_diff_applied: false,
+            previous_observation_id: None,
+            external_activity_notice: None,
         };
 
         // Verify we can compute an element token for this snapshot.

@@ -44,6 +44,60 @@ at delayed delivery time; replacement listeners cannot receive old events.
 A Session restore fences only that Session. Events buffered for other Sessions
 during the read must be flushed, never cleared with the restored projection.
 
+### ACP execution authority
+
+The ACP client on the executing host owns admission, cancellation, agent binding
+and the conversation transcript. A repeated submission with the same Turn ID
+and input returns its existing admission. The host accepts the input before
+contacting the agent. If earlier history is missing, it persists the admission
+and assigns the Turn's storage index after replay, before sending the prompt.
+The host records ordered text, thoughts and tool events in the Session journal.
+On completion it writes the terminal Turn to ordinary conversation history.
+If that write fails, the view receives the recorded outcome and a storage warning.
+The journal retains the Turn for a later save. Closing a view leaves the Turn
+running on the host. A restarted host can recover partial output and report an unknown
+outcome when the agent's terminal response was never recorded.
+
+Views use the existing Session read fence and the optional
+`executionProjection: "acp"` marker to hydrate history and execution state.
+Older hosts keep their persisted-history path. Older frontends can still send
+their checkpoints. The persistence owner protects the runtime-owned range of
+ordinary ACP turns. Legacy turns and other session types keep their existing
+checkpoint rules. Peer views observe the executing host's state. CLI Peer hosts
+continue to report unsupported ACP client operations explicitly.
+
+Switching views and reloading the WebView read the host's live metadata snapshot
+or the saved options. The last confirmed model and conversation are available
+with the agent offline. Opening a session that has never saved agent options
+attaches it once to obtain them, even if the user never opens the model picker.
+Sending or explicitly opening the agent controls can also attach the original
+session. Normal reattachment prefers the agent's advertised resume capability.
+After an unconfirmed stop the host requires load before sending another prompt.
+An agent with neither capability needs a new chat. The old chat keeps its
+original binding and local history. If load is available, a known gap takes
+priority over resume. The runtime registers its receiver before requesting
+load and consumes the history through the response. With complete local
+history it extracts only session metadata. With a known gap it matches
+stable message IDs and unambiguous legacy history. Consecutive user chunks
+without message IDs can represent one prompt or several. The saved prompts
+decide where they split, using the text the agent was sent, which the host
+keeps when it differs from the visible message. A split counts only when
+exactly one placement of the saved prompts explains the replay. Otherwise
+only stable IDs repair that replay. A local unsent turn has no position in
+the agent's history, so an unanchored remote suffix leaves the gap open.
+An unresolvable boundary is remembered together with the local history it
+was tried against, so a later attach skips the full replay until that history
+changes. An incomplete or still growing replay is not remembered. A load
+retires its connection after 60 seconds without an update or 10 minutes
+overall. The next attempt uses the saved binding, and the user's input remains
+available.
+
+An accepted turn whose prompt is not sent yet follows its own Turn ID. A stop,
+a session release or a newer Turn ends it before the prompt reaches the
+agent, including while the agent starts or the saved session loads. Releasing
+a session waits for a load already in progress, so no replay writes history
+after the session is deleted.
+
 ## The problem this replaces
 
 Seven independent writers currently produce a Session's on-screen state:
@@ -60,7 +114,8 @@ Seven independent writers currently produce a Session's on-screen state:
 
 None of them carries a position that the others can compare against, so every
 pair needs its own conflict rule. Those rules are the fourteen invariants in
-[`peer-device/README.md`](../../src/web-ui/src/infrastructure/peer-device/README.md),
+the retired React desktop UI's `src/web-ui/src/infrastructure/peer-device/README.md`
+(removed with that UI; see Git history),
 and they are written in terms of painted content rather than ordering:
 `snapshotDropsProjectedTurnContent` decides whether a write is safe by counting
 rounds and progress entries; `runtimeProjectionCaughtUp` decides whether a
@@ -164,57 +219,16 @@ Any state that is per-Session is reached through its stream. A feature cannot
 hold Session state that is not surface-scoped, because there is nowhere to
 put it.
 
-## Web UI selection and scene lifetime
+## Desktop UI selection and scene lifetime
 
-`FlowChatStore` owns the selected session on the active device surface.
-`ModernFlowChatStore` is its presentation projection, not a second selection
-owner. Synchronization includes an empty selection and a missing selected
-record, both on subscription and after every source change. Explicit sync from
-an async opener cannot select a different session. Shell and standalone chat
-hosts share one source subscription.
-
-`sceneStore` owns resource tabs and their navigation history. A Session tab is
-keyed by `(device surface, owning workspace)` and holds only a session reference.
-Opening another session in that workspace replaces the reference in place;
-other workspace tabs retain their references and order. The owning workspace
-is the project root even when execution runs in a worktree. Workspace ids are
-preferred; older metadata falls back to scoped local/SSH roots without changing
-persisted records. Labels show only the referenced session title; workspace
-ownership stays in the resource identity. Background title updates are scoped
-to their own tabs and never follow the currently selected session.
-
-The design system's `TabGroup` receives `labelTransitionKey = sessionId` for
-session slots. Its public `RollingText` component owns vertical replacement,
-width interpolation, interruption, reduced-motion preference, and accessibility.
-Session title edits and focusing a different workspace do not replay replacement.
-The shell does not own animation snapshots or timers.
-
-`app/services/sessionSceneLifecycle.ts`, installed for the `AppLayout` lifetime,
-provides the resource activation adapter. Tab clicks, shortcuts, history, and
-close fallback all activate the workspace and session through that adapter
-before committing navigation. Workspace activation is ordered, and superseded
-navigation cannot select a session after its history finishes loading. The
-scene store handles the tab transaction and settings-draft exit; the adapter
-uses the existing session/workspace owners for resource activation.
-
-`SceneViewport` mounts one Session presentation host for all workspace tabs.
-Tab identity and scene-host identity are separate: chrome, file/terminal
-routing, voice context, and the customization facade still address the
-`session` scene. No additional global composers or runtime subscriptions are
-mounted for background tabs.
-
-When a referenced session no longer exists, reconciliation removes its tab and
-history, including background tabs. A temporary empty selection does not remove
-other records' tabs. Closing a tab does not delete or stop a session; closing the
-final tab exposes the tabless empty surface. Device-surface changes reset the
-shell tabs without deleting either device's session container. Creating or
-opening a session establishes its record first. Loading, offline, and failed
-history records remain recoverable; absence of rendered turns is never evidence
-of removal.
-
-This is frontend view reconciliation. It does not delete persisted sessions,
-create replacement sessions, or change the runtime state machine and remote
-wire contracts.
+The React desktop UI (`src/web-ui`) that owned session selection and scene tabs
+(`FlowChatStore`, `sceneStore`, `SceneViewport`) was retired with the Tauri
+shell. Its view-reconciliation rules remain the contract for the native
+desktop UI (`src/nsh-ui`, see [`nsh-frontend.md`](nsh-frontend.md)) and every
+other surface: a missing rendered turn or a closed tab is never evidence that a
+persisted session was removed, loading/offline/failed records stay recoverable, and view
+reconciliation does not delete persisted sessions, create replacement sessions,
+or change the runtime state machine and remote wire contracts.
 
 ## Navigation activity and result receipts
 

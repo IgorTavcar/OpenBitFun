@@ -115,11 +115,6 @@
     letter-spacing: var(--openbitfun-type-support-letter-spacing);
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .circle,
-    .dot { transition: none; }
-  }
-
   @media (forced-colors: active) {
     .circle { border-color: ButtonText; }
     .input:checked + .circle { border-color: Highlight; background: Highlight; }

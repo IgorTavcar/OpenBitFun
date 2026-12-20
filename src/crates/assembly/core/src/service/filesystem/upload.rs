@@ -32,6 +32,64 @@ pub struct WorkspaceUploadRequest {
     #[serde(default)]
     pub content_base64: Option<String>,
 }
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasteTargetRequest {
+    pub workspace_id: String,
+    pub parent: String,
+    #[serde(flatten)]
+    pub operation: PasteOperation,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum PasteOperation {
+    Begin { transfer_id: String },
+    Entry { name: String, directory: bool },
+    Publish { transfer_id: String, name: String },
+    Discard { transfer_id: String },
+}
+
+pub async fn workspace_paste_target(request: PasteTargetRequest) -> Result<String, String> {
+    use crate::service_agent_runtime::CoreServiceAgentRuntime;
+    if request.workspace_id.trim().is_empty() || request.parent.contains("://") {
+        return Err("Paste requires an explicit workspace and filesystem directory".into());
+    }
+    let (target, _) = CoreServiceAgentRuntime::scoped_remote_file_target_with_identity(
+        &request.parent,
+        None,
+        Some(&request.workspace_id),
+        None,
+        None,
+    )
+    .await?;
+    let parent = target.checked_workspace_directory().await?;
+    use openbitfun_services_core::workspace_transfer::{paste_entry, paste_stage, publish_paste};
+    let fs = target.fs.as_ref();
+    let result = match request.operation {
+        PasteOperation::Begin { transfer_id } => {
+            let stage = paste_stage(fs, &parent, &transfer_id)?;
+            fs.create_dir_new(&stage).await.map(|()| stage)
+        }
+        PasteOperation::Entry { name, directory } => {
+            paste_entry(fs, &parent, &name, target.remote, directory).await
+        }
+        PasteOperation::Publish { transfer_id, name } => {
+            let stage = paste_stage(fs, &parent, &transfer_id)?;
+            publish_paste(fs, &parent, &stage, &name, target.remote).await
+        }
+        PasteOperation::Discard { transfer_id } => {
+            let stage = paste_stage(fs, &parent, &transfer_id)?;
+            fs.remove_dir(&stage, true).await.map(|()| stage)
+        }
+    };
+    result.map_err(|e| e.to_string())
+}
+
 fn transfers() -> &'static UploadTransfers {
     static TRANSFERS: OnceLock<UploadTransfers> = OnceLock::new();
     TRANSFERS.get_or_init(Default::default)
@@ -50,15 +108,47 @@ pub async fn workspace_file_upload(
 ) -> Result<UploadStatus, String> {
     use crate::service_agent_runtime::CoreServiceAgentRuntime;
     use base64::Engine;
-    let (target, target_id) = CoreServiceAgentRuntime::scoped_remote_file_target_with_identity(
-        &request.path,
-        request.session_id.as_deref(),
-        request.workspace_id.as_deref(),
-        request.workspace_path.as_deref(),
-        request.remote_connection_id.as_deref(),
-    )
-    .await?;
-    if request.action == "begin" && is_runtime_attachment_uri(&request.path) {
+    let is_runtime_attachment = is_runtime_attachment_uri(&request.path);
+    let has_explicit_scope = request.session_id.is_some()
+        || request
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+        || request
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+        || request
+            .remote_connection_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty());
+    let (target, target_id) = if !has_explicit_scope
+        && !request.path.starts_with("openbitfun://")
+        && std::path::Path::new(&request.path).is_absolute()
+    {
+        (
+            openbitfun_services_integrations::remote_connect::file_projection::SessionFileTarget {
+                fs: std::sync::Arc::new(openbitfun_services_core::workspace::LocalWorkspaceFs),
+                path: request.path.clone(),
+                root: String::new(),
+                remote: false,
+            },
+            "local".to_string(),
+        )
+    } else {
+        CoreServiceAgentRuntime::scoped_remote_file_target_with_identity(
+            &request.path,
+            request.session_id.as_deref(),
+            request.workspace_id.as_deref(),
+            request.workspace_path.as_deref(),
+            request.remote_connection_id.as_deref(),
+        )
+        .await?
+    };
+    if request.action == "begin" && is_runtime_attachment {
         ensure_runtime_attachment_parent(&target).await?;
     }
     let scope = TransferScope {
@@ -77,6 +167,7 @@ pub async fn workspace_file_upload(
                         fs: target.fs,
                         path: target.path,
                         remote: target.remote,
+                        confine_to_root: is_runtime_attachment,
                     },
                     request.total_bytes.ok_or("Upload totalBytes is required")?,
                     request.sha256.ok_or("Upload sha256 is required")?,
@@ -170,15 +261,54 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn upload_requires_explicit_workspace_without_session() {
+    async fn upload_requires_explicit_workspace_for_relative_path_without_session() {
         let request = serde_json::from_value(
-            json!({"action":"begin","transferId":"unused","path":"/tmp/file"}),
+            json!({"action":"begin","transferId":"unused","path":"relative/file.txt"}),
         )
         .unwrap();
         let error = workspace_file_upload("scope-test".into(), request)
             .await
             .unwrap_err();
         assert!(error.contains("workspace identity is required"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn upload_allows_absolute_local_path_without_workspace_or_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let dest = directory.path().join("pushed.txt");
+        let transfer = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let account = format!("host-push-{}", uuid::Uuid::new_v4());
+        let make = |action: &str| {
+            json!({
+                "action": action,
+                "transferId": transfer,
+                "path": dest,
+                "totalBytes": 5,
+                "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+                "offset": 0,
+                "contentBase64": "aGVsbG8="
+            })
+        };
+        workspace_file_upload(
+            account.clone(),
+            serde_json::from_value(make("begin")).unwrap(),
+        )
+        .await
+        .unwrap();
+        workspace_file_upload(
+            account.clone(),
+            serde_json::from_value(make("append")).unwrap(),
+        )
+        .await
+        .unwrap();
+        workspace_file_upload(account, serde_json::from_value(make("finish")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
     }
 
     #[test]

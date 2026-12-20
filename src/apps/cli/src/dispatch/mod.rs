@@ -3,7 +3,9 @@ mod permissions;
 pub(crate) mod protocol;
 mod query_file;
 mod runner;
+mod source;
 mod store;
+mod summary;
 mod worker;
 mod workspace;
 
@@ -11,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use openbitfun_core::infrastructure::ai::AIClientFactory;
-use openbitfun_core::service::config::{AuthConfig, GlobalConfig};
+use openbitfun_core::service::config::GlobalConfig;
 use openbitfun_core::service::git::trust;
 use serde::de::DeserializeOwned;
 
@@ -23,8 +25,9 @@ use protocol::{
     DispatchStatusRequest, DispatchStatusResponse, DispatchSubmitRequest, DispatchSubmitResponse,
     DispatchTurnKind, DispatchWorkspaceBundleBeginRequest, DispatchWorkspaceBundleChunkRequest,
     DispatchWorkspaceBundleCommitRequest, DispatchWorkspaceProbe,
-    DispatchWorkspaceProvisionRequest, DispatchWorkspaceSyncChunkRequest,
-    DispatchWorkspaceSyncRequest, DISPATCH_PROTOCOL_VERSION, MAX_DISPATCH_TEXT_BYTES,
+    DispatchWorkspaceProvisionRequest, DispatchWorkspaceProvisionSourceRequest,
+    DispatchWorkspaceSyncChunkRequest, DispatchWorkspaceSyncRequest, DISPATCH_PROTOCOL_VERSION,
+    MAX_DISPATCH_TEXT_BYTES,
 };
 use store::{CreateJobOutcome, DispatchStateRecord, DispatchStore};
 
@@ -48,25 +51,6 @@ pub(crate) async fn run_dispatch_verb(
     verb: &str,
     input: serde_json::Value,
 ) -> Result<serde_json::Value> {
-    use openbitfun_core_types::agent_identity_wire::{
-        translate_agent_identity_command, translate_agent_identity_response, AgentIdentityDialect,
-    };
-    let input = translate_agent_identity_command(verb, input, AgentIdentityDialect::Canonical)
-        .map_err(anyhow::Error::msg)?;
-    let result = run_dispatch_verb_canonical(verb, input).await?;
-    translate_agent_identity_response(
-        verb,
-        result,
-        &serde_json::Value::Null,
-        AgentIdentityDialect::Legacy,
-    )
-    .map_err(anyhow::Error::msg)
-}
-
-async fn run_dispatch_verb_canonical(
-    verb: &str,
-    input: serde_json::Value,
-) -> Result<serde_json::Value> {
     match verb {
         "probe" => {
             serde_json::to_value(probe(parse(input)?).await?).context("encode probe response")
@@ -74,23 +58,49 @@ async fn run_dispatch_verb_canonical(
         "submit" => {
             serde_json::to_value(submit(parse(input)?).await?).context("encode submit response")
         }
-        "status" => serde_json::to_value(status(parse(input)?)?).context("encode status response"),
-        "cancel" => serde_json::to_value(cancel(parse(input)?)?).context("encode cancel response"),
-        "list" => {
-            let _: DispatchListRequest = parse(input)?;
-            serde_json::to_value(list()?).context("encode dispatch job list")
-        }
-        "answer" => {
-            serde_json::to_value(answer(parse(input)?)?).context("encode permission answer")
-        }
-        "append" => serde_json::to_value(append(parse(input)?)?).context("encode appended message"),
         "continue" => serde_json::to_value(continue_job(parse(input)?).await?)
             .context("encode follow-up turn response"),
         "query" => query(parse(input)?).await.context("encode query response"),
+        _ => {
+            let verb_owned = verb.to_string();
+            tokio::task::spawn_blocking(move || run_sync_dispatch_verb(&verb_owned, input))
+                .await
+                .with_context(|| format!("dispatch verb '{verb}' blocking task failed"))?
+        }
+    }
+}
+
+/// Runs synchronous dispatch verbs (Git/flock/ps/fsync loops) on Tokio's
+/// blocking pool so async worker threads are never stalled.
+fn run_sync_dispatch_verb(verb: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+    match verb {
+        "status" => status(parse(input)?).context("encode status response"),
+        "cancel" => serde_json::to_value(cancel(parse(input)?)?).context("encode cancel response"),
+        "list" => {
+            let request: DispatchListRequest = parse(input)?;
+            serde_json::to_value(list(request)?).context("encode dispatch job list")
+        }
+        "answer" => {
+            // `answers` (a question, `user_question_mailbox_v1`) replaces
+            // `reply` (a permission); each shape stays strict on its own.
+            if input.get("answers").is_some() {
+                serde_json::to_value(answer_question(parse(input)?)?)
+                    .context("encode question answer")
+            } else {
+                serde_json::to_value(answer(parse(input)?)?).context("encode permission answer")
+            }
+        }
+        "append" => serde_json::to_value(append(parse(input)?)?).context("encode appended message"),
         "workspace-provision" => serde_json::to_value(workspace::provision(parse::<
             DispatchWorkspaceProvisionRequest,
         >(input)?)?)
         .context("encode workspace provision response"),
+        "workspace-provision-source" => {
+            serde_json::to_value(source::provision_source(parse::<
+                DispatchWorkspaceProvisionSourceRequest,
+            >(input)?)?)
+            .context("encode workspace source provision response")
+        }
         "workspace-bundle-begin" => {
             serde_json::to_value(workspace::bundle_begin(parse::<
                 DispatchWorkspaceBundleBeginRequest,
@@ -117,45 +127,180 @@ async fn run_dispatch_verb_canonical(
             DispatchWorkspaceSyncChunkRequest,
         >(input)?)?)
         .context("encode workspace sync chunk response"),
+        // `workspace_publish_v1`.
+        "workspace-publish" => serde_json::to_value(workspace::publish(parse::<
+            protocol::DispatchWorkspacePublishRequest,
+        >(input)?)?)
+        .context("encode workspace publish response"),
+        // Runner-internal half of a host's peer import (never a wire verb).
+        "peer-import-commit" => {
+            serde_json::to_value(workspace::peer_import_commit(parse::<
+                protocol::DispatchPeerImportCommitRequest,
+            >(input)?)?)
+            .context("encode peer import response")
+        }
+        "pending-questions" => {
+            let _: PendingPromptsRequest = parse(input)?;
+            serde_json::to_value(pending_question_entries()?).context("encode pending questions")
+        }
+        "pending-prompts" => {
+            let _: PendingPromptsRequest = parse(input)?;
+            serde_json::to_value(pending_prompt_entries()?).context("encode pending prompts")
+        }
         _ => bail!("unsupported dispatch verb: {verb}"),
     }
 }
 
+/// `pending-prompts` takes no arguments.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingPromptsRequest {}
+
+/// The pending permission requests of this host's live jobs, flattened for a
+/// host that reads them out of process (the desktop's fleet digest).
+fn pending_prompt_entries() -> Result<Vec<serde_json::Value>> {
+    let mut entries = Vec::new();
+    for (job, requests) in pending_dispatch_prompts()? {
+        for request in requests {
+            entries.push(serde_json::json!({
+                "jobId": job.job_id,
+                "sessionId": job.session_id,
+                "workspacePath": job.workspace_path,
+                "title": job.title,
+                "request": request,
+            }));
+        }
+    }
+    Ok(entries)
+}
+
+/// The waiting questions of this host's live jobs, flattened like
+/// [`pending_prompt_entries`] (a separate verb, so an older desktop that
+/// reads `pending-prompts` strictly never sees a question entry).
+fn pending_question_entries() -> Result<Vec<serde_json::Value>> {
+    let mut entries = Vec::new();
+    for (job, questions) in pending_dispatch_questions()? {
+        for question in questions {
+            entries.push(serde_json::json!({
+                "jobId": job.job_id,
+                "sessionId": job.session_id,
+                "workspacePath": job.workspace_path,
+                "title": job.title,
+                "question": question,
+            }));
+        }
+    }
+    Ok(entries)
+}
+
+/// The live jobs of this host's dispatch store with their waiting questions
+/// (read-only; the fleet digest's dispatch questions, `fleet_host`).
+pub(crate) fn pending_dispatch_questions() -> Result<
+    Vec<(
+        protocol::DispatchJobListEntry,
+        Vec<protocol::DispatchPendingQuestion>,
+    )>,
+> {
+    let store = DispatchStore::open_default()?;
+    Ok(store
+        .list_pending_dispatch_questions()?
+        .into_iter()
+        .filter(|(job, _)| dispatch_worker_is_live_or_unclaimed(&store, &job.job_id))
+        .collect())
+}
+
+/// The live jobs of this host's dispatch store with their pending permission
+/// requests (read-only; the fleet digest's dispatch prompts, `fleet_host`).
+pub(crate) fn pending_dispatch_prompts() -> Result<
+    Vec<(
+        protocol::DispatchJobListEntry,
+        Vec<openbitfun_agent_runtime::sdk::PermissionRequest>,
+    )>,
+> {
+    let store = DispatchStore::open_default()?;
+    Ok(store
+        .list_pending_dispatch_prompts()?
+        .into_iter()
+        .filter(|(job, _)| dispatch_worker_is_live_or_unclaimed(&store, &job.job_id))
+        .collect())
+}
+
+fn dispatch_worker_is_live_or_unclaimed(store: &DispatchStore, job_id: &str) -> bool {
+    match store.read_pid(job_id) {
+        Ok(Some(pid)) => runner::worker_process_alive(pid, job_id),
+        _ => true,
+    }
+}
+
 pub(crate) async fn run_worker(job_id: String) -> Result<()> {
+    let _containment = match runner::contain_detached_action("__run", &job_id) {
+        Ok(containment) => containment,
+        Err(error) => {
+            record_uncontained_worker_failure(&job_id, &error);
+            return Err(error);
+        }
+    };
     worker::run(job_id).await
 }
 
+/// Settle a job whose worker could not enter its containment. Without it no
+/// observer can authenticate or cancel the worker, so it must not run; the
+/// lease guard keeps a live duplicate's job untouched.
+fn record_uncontained_worker_failure(job_id: &str, error: &anyhow::Error) {
+    let Ok(store) = DispatchStore::open_default() else {
+        return;
+    };
+    if let Ok(Some(_lease)) = store.try_acquire_worker_lease(job_id) {
+        let _ = store.mark_state(
+            job_id,
+            DispatchJobState::Failed,
+            None,
+            Some(format!("Dispatch worker could not be contained: {error:#}")),
+        );
+        store.clear_preparing(job_id);
+    }
+}
+
 pub(crate) fn run_workspace_provision(job_id: String) -> Result<()> {
+    let _containment = runner::contain_detached_action("__workspace_provision_run", &job_id)?;
     workspace::run_provision(job_id)
 }
 
 pub(crate) fn run_workspace_bundle_commit(job_id: String) -> Result<()> {
+    let _containment = runner::contain_detached_action("__workspace_bundle_commit_run", &job_id)?;
     workspace::run_bundle_commit(job_id)
 }
 
 pub(crate) fn run_workspace_sync(job_id: String) -> Result<()> {
+    let _containment = runner::contain_detached_action("__workspace_sync_run", &job_id)?;
     workspace::run_sync(job_id)
 }
 
 async fn probe(request: DispatchProbeRequest) -> Result<DispatchProbeResponse> {
+    // Resolve the workspace before the (slower) model inspection so a bad
+    // id fails fast. Offload git/filesystem probes off the async runtime.
+    let workspace = match (request.workspace_path, request.workspace_id) {
+        (Some(_), Some(_)) => bail!("dispatch probe takes workspacePath or workspaceId, not both"),
+        (Some(path), None) => tokio::task::spawn_blocking(move || inspect_workspace(&path))
+            .await
+            .context("dispatch probe workspace inspection task failed")??
+            .into(),
+        (None, Some(workspace_id)) => tokio::task::spawn_blocking(move || {
+            let catalog = source::default_workspace_catalog()?;
+            let resolved = source::resolve_catalog_workspace(&catalog, &workspace_id)?;
+            let probe = inspect_workspace(&resolved.root.to_string_lossy())?;
+            Ok::<_, anyhow::Error>(Some(source::probe_repository_facts(probe, &resolved)))
+        })
+        .await
+        .context("dispatch probe catalog workspace task failed")??,
+        (None, None) => None,
+    };
     let readiness = inspect_model_readiness().await?;
-    let workspace = request
-        .workspace_path
-        .as_deref()
-        .map(inspect_workspace)
-        .transpose()?;
     let mut capabilities: Vec<String> =
         openbitfun_services_core::dispatch_contract::DISPATCH_BASE_TARGET_CAPABILITIES
             .iter()
             .map(|capability| capability.to_string())
             .collect();
-    // This CLI assembles native Agent Runtime and subscription-auth. These
-    // runtime facts do not advertise unsupported account-management handlers.
-    capabilities.extend(
-        openbitfun_services_core::dispatch_contract::DISPATCH_SUBSCRIPTION_ACCOUNT_CAPABILITIES
-            .iter()
-            .map(|capability| capability.to_string()),
-    );
     capabilities.push(
         openbitfun_services_core::dispatch_contract::DISPATCH_MODEL_CHANNEL_ROUTING_CAPABILITY
             .into(),
@@ -173,13 +318,23 @@ async fn probe(request: DispatchProbeRequest) -> Result<DispatchProbeResponse> {
     capabilities.push(
         openbitfun_services_core::dispatch_contract::DISPATCH_FILE_CHUNKS_CAPABILITY.to_string(),
     );
+    capabilities.extend(superagent_target_capabilities());
+    // Dispatch phase two. The bundle fact lets a host (which holds the Link
+    // connection) advertise `workspace_peer_import_v1` on top of it.
+    capabilities.push(contract_peer_bundle_capability().to_string());
+    capabilities.push(
+        openbitfun_services_core::dispatch_contract::DISPATCH_USER_QUESTION_MAILBOX_CAPABILITY
+            .to_string(),
+    );
+    if publish_routed() {
+        capabilities.push(
+            openbitfun_services_core::dispatch_contract::DISPATCH_WORKSPACE_PUBLISH_CAPABILITY
+                .to_string(),
+        );
+    }
     if runner::is_supported() {
         capabilities.push(
             openbitfun_services_core::dispatch_contract::DISPATCH_DETACHED_WORKER_CAPABILITY
-                .to_string(),
-        );
-        capabilities.push(
-            openbitfun_services_core::dispatch_contract::DISPATCH_ACCOUNT_DAEMON_PROVISIONING_CAPABILITY
                 .to_string(),
         );
     }
@@ -200,10 +355,48 @@ async fn probe(request: DispatchProbeRequest) -> Result<DispatchProbeResponse> {
     })
 }
 
+/// The superagent's target verbs this build serves. The source verb is a new
+/// target command, so it is advertised only once the Product Operation
+/// Registry has its row: without one, neither the desktop nor the CLI peer
+/// host routes the command here, and advertising it would promise a verb a
+/// controller cannot reach.
+fn superagent_target_capabilities() -> Vec<String> {
+    use openbitfun_services_core::dispatch_contract as contract;
+    let source_routed = openbitfun_product_domains::remote_surface::operations()
+        .iter()
+        .any(|operation| operation.id == contract::DISPATCH_TARGET_PROVISION_SOURCE_COMMAND);
+    contract::DISPATCH_SUPERAGENT_TARGET_CAPABILITIES
+        .iter()
+        .filter(|capability| {
+            **capability != contract::DISPATCH_WORKSPACE_TARGET_SOURCE_CAPABILITY || source_routed
+        })
+        .map(|capability| capability.to_string())
+        .collect()
+}
+
+const fn contract_peer_bundle_capability() -> &'static str {
+    openbitfun_services_core::dispatch_contract::DISPATCH_PEER_BUNDLE_CAPABILITY
+}
+
+/// Publish is a new target command: advertised only once the registry routes
+/// it (see [`superagent_target_capabilities`]).
+fn publish_routed() -> bool {
+    openbitfun_product_domains::remote_surface::operations()
+        .iter()
+        .any(|operation| {
+            operation.id
+                == openbitfun_services_core::dispatch_contract::DISPATCH_TARGET_PUBLISH_COMMAND
+        })
+}
+
 async fn submit(mut request: DispatchSubmitRequest) -> Result<DispatchSubmitResponse> {
     validate_submit_request(&request)?;
+    if let Some(submitter) = request.submitter.as_deref() {
+        openbitfun_services_core::dispatch_contract::validate_dispatch_submitter(submitter)
+            .map_err(anyhow::Error::msg)?;
+    }
     if !runner::is_supported() {
-        bail!("dispatch detached workers are supported only on Linux and macOS");
+        return Err(runner::unsupported_error());
     }
     openbitfun_agent_runtime::session_control::validate_session_id(&request.session_id)
         .map_err(anyhow::Error::msg)?;
@@ -213,17 +406,33 @@ async fn submit(mut request: DispatchSubmitRequest) -> Result<DispatchSubmitResp
     // fingerprint would incorrectly turn that safe retry into a conflict.
     intent.setup_audit.clear();
     let store = DispatchStore::open_default()?;
-    if let Some((record, state)) = store.load_existing_job_for_intent(&intent)? {
-        ensure_worker_spawned(&store, &record.request.job_id, state.state)?;
-        return Ok(DispatchSubmitResponse {
-            accepted: true,
-            job_id: record.request.job_id,
-            session_id: record.request.session_id,
-            state: state.state,
-        });
+    let existing = {
+        let store = store.clone();
+        let intent = intent.clone();
+        tokio::task::spawn_blocking(move || -> Result<Option<DispatchSubmitResponse>> {
+            if let Some((record, state)) = store.load_existing_job_for_intent(&intent)? {
+                ensure_worker_spawned(&store, &record.request.job_id, state.state)?;
+                return Ok(Some(DispatchSubmitResponse {
+                    accepted: true,
+                    job_id: record.request.job_id,
+                    session_id: record.request.session_id,
+                    state: state.state,
+                }));
+            }
+            Ok(None)
+        })
+        .await
+        .context("dispatch submit intent check task failed")??
+    };
+    if let Some(response) = existing {
+        return Ok(response);
     }
 
-    let canonical_workspace = canonical_workspace(&request.workspace_path)?;
+    let workspace_path = request.workspace_path.clone();
+    let canonical_workspace =
+        tokio::task::spawn_blocking(move || canonical_workspace(&workspace_path))
+            .await
+            .context("dispatch submit workspace canonicalization task failed")??;
     request.workspace_path = canonical_workspace.to_string_lossy().to_string();
     let selected_model = select_ready_model(request.model.as_deref()).await?;
     validate_reasoning_preset(&selected_model, request.reasoning_preset.as_deref()).await?;
@@ -238,13 +447,19 @@ async fn submit(mut request: DispatchSubmitRequest) -> Result<DispatchSubmitResp
         .unwrap_or_else(|| truncate_chars(request.prompt.trim(), 120));
     request.title = Some(title.clone());
 
-    let outcome = store.create_job_with_intent(intent, request.clone(), title)?;
-    let state = match outcome {
-        CreateJobOutcome::Created(state) | CreateJobOutcome::Existing(state) => {
-            ensure_worker_spawned(&store, &request.job_id, state.state)?;
-            state
-        }
-    };
+    let request_for_store = request.clone();
+    let state = tokio::task::spawn_blocking(move || -> Result<DispatchStateRecord> {
+        let outcome = store.create_job_with_intent(intent, request_for_store.clone(), title)?;
+        let state = match outcome {
+            CreateJobOutcome::Created(state) | CreateJobOutcome::Existing(state) => {
+                ensure_worker_spawned(&store, &request_for_store.job_id, state.state)?;
+                state
+            }
+        };
+        Ok(state)
+    })
+    .await
+    .context("dispatch submit persistence task failed")??;
     Ok(DispatchSubmitResponse {
         accepted: true,
         job_id: request.job_id,
@@ -298,13 +513,29 @@ async fn continue_job(request: DispatchContinueRequest) -> Result<DispatchContin
         validate_reasoning_preset_id(preset)?;
     }
     if !runner::is_supported() {
-        bail!("dispatch detached workers are supported only on Linux and macOS");
+        return Err(runner::unsupported_error());
     }
     let store = DispatchStore::open_default()?;
-    let job = store.load_job(&request.job_id)?;
-    // A worker may still be settling the previous turn's terminal state.
-    reconcile_worker_liveness(&store, &request.job_id)?;
-    let state = if let Some(state) = store.load_existing_follow_up_for_intent(&request)? {
+    let (job, existing_state) = {
+        let store = store.clone();
+        let request_for_check = request.clone();
+        tokio::task::spawn_blocking(move || {
+            let job = store.load_job(&request_for_check.job_id)?;
+            // A worker may still be settling the previous turn's terminal state.
+            reconcile_worker_liveness(&store, &request_for_check.job_id)?;
+            let existing = store.load_existing_follow_up_for_intent(&request_for_check)?;
+            Ok::<_, anyhow::Error>((job, existing))
+        })
+        .await
+        .context("dispatch continue pre-check task failed")??
+    };
+    let state = if let Some(state) = existing_state {
+        let store = store.clone();
+        let job_id = request.job_id.clone();
+        let state_value = state.state;
+        tokio::task::spawn_blocking(move || ensure_worker_spawned(&store, &job_id, state_value))
+            .await
+            .context("dispatch continue spawn task failed")??;
         state
     } else {
         // Validate before acceptance, just as submit does. The worker still
@@ -319,9 +550,15 @@ async fn continue_job(request: DispatchContinueRequest) -> Result<DispatchContin
                 .or(job.request.reasoning_preset.as_deref()),
         )
         .await?;
-        store.queue_follow_up_turn(&request)?
+        let request_for_queue = request.clone();
+        tokio::task::spawn_blocking(move || -> Result<DispatchStateRecord> {
+            let state = store.queue_follow_up_turn(&request_for_queue)?;
+            ensure_worker_spawned(&store, &request_for_queue.job_id, state.state)?;
+            Ok(state)
+        })
+        .await
+        .context("dispatch continue queue task failed")??
     };
-    ensure_worker_spawned(&store, &request.job_id, state.state)?;
     Ok(DispatchContinueResponse {
         accepted: true,
         job_id: request.job_id,
@@ -345,8 +582,27 @@ async fn query_in_store(
     store: &DispatchStore,
     request: DispatchQueryRequest,
 ) -> Result<serde_json::Value> {
-    let job = store.load_job(&request.job_id)?;
+    let store_for_job = store.clone();
+    let job_id = request.job_id.clone();
+    let job = tokio::task::spawn_blocking(move || store_for_job.load_job(&job_id))
+        .await
+        .context("dispatch query job load task failed")??;
     match request.kind {
+        DispatchQueryKind::ResultSummary => {
+            if request.file_path.is_some() || request.file_chunk.is_some() {
+                bail!("resultSummary does not accept a filePath");
+            }
+            let store = store.clone();
+            let job_id = request.job_id;
+            tokio::task::spawn_blocking(move || {
+                let state = store.load_state(&job_id)?;
+                Ok::<_, anyhow::Error>(serde_json::to_value(summary::result_summary(
+                    &store, &job_id, &state,
+                )?)?)
+            })
+            .await
+            .context("dispatch query result summary task failed")?
+        }
         DispatchQueryKind::ReadFileChunk => {
             let reference = request
                 .file_path
@@ -383,9 +639,14 @@ async fn query_in_store(
                 .file_path
                 .as_deref()
                 .filter(|path| !path.trim().is_empty())
-                .context("Dispatch file query requires a filePath")?;
-            let (path, content) =
-                query_file::read_workspace_file(Path::new(&job.request.workspace_path), file_path)?;
+                .context("Dispatch file query requires a filePath")?
+                .to_string();
+            let workspace_path = job.request.workspace_path.clone();
+            let (path, content) = tokio::task::spawn_blocking(move || {
+                query_file::read_workspace_file(Path::new(&workspace_path), &file_path)
+            })
+            .await
+            .context("dispatch query file read task failed")??;
             Ok(serde_json::json!({
                 "kind": "readFile",
                 "jobId": request.job_id,
@@ -462,9 +723,27 @@ fn ensure_worker_spawned(
     Ok(())
 }
 
-fn status(request: DispatchStatusRequest) -> Result<DispatchStatusResponse> {
+fn status(request: DispatchStatusRequest) -> Result<serde_json::Value> {
     let store = DispatchStore::open_default()?;
-    let state = reconcile_worker_liveness(&store, &request.job_id)?;
+    if request.summary_only {
+        let state = reconcile_worker_liveness(&store, &request.job_id)?;
+        if state.state.is_terminal() {
+            store.clear_pending_permissions(&request.job_id);
+        }
+        return Ok(serde_json::to_value(summary::status_summary(
+            &store,
+            &request.job_id,
+            &state,
+        )?)?);
+    }
+    Ok(serde_json::to_value(full_status(&store, request)?)?)
+}
+
+fn full_status(
+    store: &DispatchStore,
+    request: DispatchStatusRequest,
+) -> Result<DispatchStatusResponse> {
+    let state = reconcile_worker_liveness(store, &request.job_id)?;
     let page = store.read_events(&request.job_id, request.cursor)?;
     if state.state.is_terminal() {
         store.clear_pending_permissions(&request.job_id);
@@ -474,11 +753,17 @@ fn status(request: DispatchStatusRequest) -> Result<DispatchStatusResponse> {
     } else {
         store.list_pending_permissions(&request.job_id)?
     };
+    let pending_questions = if state.state.is_terminal() {
+        Vec::new()
+    } else {
+        store.list_pending_questions(&request.job_id)?
+    };
     Ok(DispatchStatusResponse {
         state: state.state,
         cursor: page.cursor,
         events: page.events,
         pending_permissions,
+        pending_questions,
         cursor_reset: page.cursor_reset,
         history_truncated: page.history_truncated,
         event_log_complete: !page.history_truncated && page.omitted_event_count == 0,
@@ -507,6 +792,54 @@ fn answer(request: DispatchAnswerRequest) -> Result<DispatchAnswerResponse> {
     let resolved =
         store.save_permission_answer(&request.job_id, &request.request_id, request.reply)?;
     Ok(DispatchAnswerResponse { resolved })
+}
+
+/// Answer a waiting question of a job (`user_question_mailbox_v1`). Any
+/// approval policy: a question is not a permission, and the job opted into
+/// the mailbox when it was submitted.
+fn answer_question(
+    request: protocol::DispatchQuestionAnswerRequest,
+) -> Result<DispatchAnswerResponse> {
+    if request.request_id.trim().is_empty() || request.request_id.len() > 512 {
+        bail!("dispatch question requestId is invalid");
+    }
+    validate_question_answers(&request.answers)?;
+    let store = DispatchStore::open_default()?;
+    let job = store.load_job(&request.job_id)?;
+    if !job.request.user_questions {
+        bail!("dispatch job did not enable the question mailbox");
+    }
+    let resolved =
+        store.save_question_answer(&request.job_id, &request.request_id, request.answers)?;
+    Ok(DispatchAnswerResponse { resolved })
+}
+
+/// The Runtime's answer shape: an object from question index to a label or
+/// a list of labels, bounded like other mailbox text.
+fn validate_question_answers(answers: &serde_json::Value) -> Result<()> {
+    let Some(map) = answers.as_object() else {
+        bail!("dispatch question answers must be an object keyed by question index");
+    };
+    if map.is_empty() || map.len() > 16 {
+        bail!("dispatch question answers must answer 1-16 questions");
+    }
+    for (key, value) in map {
+        if key.parse::<u8>().is_err() {
+            bail!("dispatch question answers are keyed by question index, not '{key}'");
+        }
+        let ok = match value {
+            serde_json::Value::String(_) => true,
+            serde_json::Value::Array(items) => items.iter().all(serde_json::Value::is_string),
+            _ => false,
+        };
+        if !ok {
+            bail!("dispatch question answer {key} must be a label or a list of labels");
+        }
+    }
+    if serde_json::to_vec(answers)?.len() > MAX_DISPATCH_TEXT_BYTES {
+        bail!("dispatch question answers exceed the 32 KiB request limit");
+    }
+    Ok(())
 }
 
 fn append(request: DispatchAppendRequest) -> Result<DispatchAppendResponse> {
@@ -613,13 +946,33 @@ fn cancel_in_store_with_process_checks(
     })
 }
 
-fn list() -> Result<Vec<DispatchJobListEntry>> {
+fn list(request: DispatchListRequest) -> Result<Vec<DispatchJobListEntry>> {
+    if let Some(submitter) = request.submitter.as_deref() {
+        openbitfun_services_core::dispatch_contract::validate_dispatch_submitter(submitter)
+            .map_err(anyhow::Error::msg)?;
+    }
     let store = DispatchStore::open_default()?;
-    let initial = store.list_jobs()?;
+    let initial = filter_by_submitter(store.list_jobs()?, request.submitter.as_deref());
     for job in &initial {
         let _ = reconcile_worker_liveness(&store, &job.job_id);
     }
-    store.list_jobs()
+    Ok(filter_by_submitter(
+        store.list_jobs()?,
+        request.submitter.as_deref(),
+    ))
+}
+
+fn filter_by_submitter(
+    jobs: Vec<DispatchJobListEntry>,
+    submitter: Option<&str>,
+) -> Vec<DispatchJobListEntry> {
+    match submitter {
+        None => jobs,
+        Some(submitter) => jobs
+            .into_iter()
+            .filter(|job| job.submitter.as_deref() == Some(submitter))
+            .collect(),
+    }
 }
 
 fn reconcile_worker_liveness(store: &DispatchStore, job_id: &str) -> Result<DispatchStateRecord> {
@@ -726,6 +1079,7 @@ async fn inspect_model_readiness() -> Result<ModelReadiness> {
                 models: Vec::new(),
                 provider_catalog: Default::default(),
                 default_models: Default::default(),
+                mode_default_model_id: None,
                 models_dev_reasoning_catalog: None,
                 reasoning_preset_selection_supported: true,
                 session_model_write_fence_supported: false,
@@ -744,12 +1098,21 @@ async fn inspect_model_readiness() -> Result<ModelReadiness> {
     let mut available_models = Vec::new();
     let mut unavailable = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for model in config.ai.models.iter().filter(|model| model.enabled) {
+    for model in config
+        .ai
+        .models
+        .iter()
+        .filter(|model| model.enabled && !model.uses_retired_subscription())
+    {
         if model.id.trim().is_empty() || !seen.insert(model.id.clone()) {
             unavailable.push("an enabled model has an empty or duplicate id".to_string());
             continue;
         }
-        if matches!(model.auth, AuthConfig::ApiKey) && model.api_key.trim().is_empty() {
+        if let Err(reason) = model.validate_api_auth() {
+            unavailable.push(format!("model '{}': {reason}", model.id));
+            continue;
+        }
+        if model.api_key.trim().is_empty() {
             unavailable.push(format!("model '{}' has no configured credential", model.id));
             continue;
         }
@@ -921,6 +1284,10 @@ fn inspect_workspace(workspace_path: &str) -> Result<DispatchWorkspaceProbe> {
         dirty,
         ahead,
         behind,
+        workspace_id: None,
+        name: None,
+        head_commit: None,
+        remote_url: None,
     })
 }
 
@@ -1143,6 +1510,8 @@ mod tests {
             title: Some("Task".to_string()),
             attachments: Vec::new(),
             setup_audit: Vec::new(),
+            submitter: None,
+            user_questions: false,
         }
     }
 
@@ -1152,6 +1521,7 @@ mod tests {
         let workspace = dir.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
         std::fs::write(workspace.join("image.png"), [0u8, 255, 1, 2]).unwrap();
+        std::fs::write(dir.path().join("outside.png"), [9u8, 8, 7]).unwrap();
         let store = DispatchStore::open(dir.path().join("dispatch")).unwrap();
         let mut job = test_request("binary-query");
         job.workspace_path = workspace.to_string_lossy().into_owned();
@@ -1170,10 +1540,11 @@ mod tests {
         assert!(query_in_store(&store, parse(resumed).unwrap())
             .await
             .is_err());
-        let escape = serde_json::json!({"jobId":"binary-query","kind":"readFileChunk","filePath":"../outside.png","fileChunk":{"offset":0,"limit":2}});
-        assert!(query_in_store(&store, parse(escape).unwrap())
+        let external = serde_json::json!({"jobId":"binary-query","kind":"readFileChunk","filePath":"../outside.png","fileChunk":{"offset":0,"limit":2}});
+        let external_reply = query_in_store(&store, parse(external).unwrap())
             .await
-            .is_err());
+            .unwrap();
+        assert_eq!(external_reply["name"], "outside.png");
     }
 
     #[test]
@@ -1216,6 +1587,53 @@ mod tests {
         let mut wrong_version = request;
         wrong_version.protocol_version = DISPATCH_PROTOCOL_VERSION + 1;
         assert!(validate_submit_request(&wrong_version).is_err());
+    }
+
+    #[test]
+    fn question_answers_use_the_runtime_shape_and_stay_bounded() {
+        for ok in [
+            serde_json::json!({"0": "sqlite"}),
+            serde_json::json!({"0": ["a", "b"], "1": "x"}),
+        ] {
+            assert!(validate_question_answers(&ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            serde_json::json!("sqlite"),
+            serde_json::json!({}),
+            serde_json::json!({"first": "a"}),
+            serde_json::json!({"0": 1}),
+            serde_json::json!({"0": ["a", 2]}),
+            serde_json::json!({"0": "x".repeat(MAX_DISPATCH_TEXT_BYTES + 1)}),
+        ] {
+            assert!(validate_question_answers(&bad).is_err(), "{bad}");
+        }
+        // The question shape is strict on its own and never a permission.
+        let parsed: protocol::DispatchQuestionAnswerRequest = serde_json::from_value(
+            serde_json::json!({"jobId": "j", "requestId": "t", "answers": {"0": "a"}}),
+        )
+        .unwrap();
+        assert_eq!(parsed.request_id, "t");
+        assert!(
+            serde_json::from_value::<protocol::DispatchQuestionAnswerRequest>(
+                serde_json::json!({"jobId": "j", "requestId": "t", "answers": {}, "reply": "once"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn phase_two_capabilities_are_advertised_with_their_routes() {
+        use openbitfun_services_core::dispatch_contract as contract;
+        assert!(publish_routed(), "the registry routes the publish verb");
+        assert_eq!(
+            contract_peer_bundle_capability(),
+            contract::DISPATCH_PEER_BUNDLE_CAPABILITY
+        );
+        // Peer import itself is the host's to advertise (it holds the Link
+        // connection), never the bare runner's.
+        assert!(!superagent_target_capabilities()
+            .iter()
+            .any(|c| c == contract::DISPATCH_WORKSPACE_PEER_IMPORT_CAPABILITY));
     }
 
     #[test]
@@ -1366,7 +1784,7 @@ mod tests {
             }
         }
 
-        let mut command = std::process::Command::new("/bin/sh");
+        let mut command = openbitfun_services_core::process_manager::create_command("/bin/sh");
         command
             .args(["-c", "trap '' HUP; sleep 30 &"])
             .stdin(std::process::Stdio::null())
@@ -1415,5 +1833,254 @@ mod tests {
             .read_pid("job-orphan-group")
             .expect("pid after reconciliation")
             .is_none());
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let output = openbitfun_services_core::process_manager::create_command("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn text_chunk(session_id: &str, round_id: &str, text: &str) -> protocol::DispatchEvent {
+        protocol::DispatchEvent::agent_event(
+            serde_json::json!({
+                "id": format!("event-{round_id}-{text}"),
+                "event": {
+                    "type": "TextChunk",
+                    "session_id": session_id,
+                    "turn_id": "turn-1",
+                    "round_id": round_id,
+                    "text": text
+                },
+                "priority": "Normal",
+                "timestamp": {"secs_since_epoch": 0, "nanos_since_epoch": 0}
+            }),
+            None,
+        )
+    }
+
+    #[test]
+    fn the_submitter_is_kept_beside_the_request_and_filters_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DispatchStore::open(dir.path().join("dispatch")).unwrap();
+        let mut tagged = test_request("job-cloud");
+        tagged.submitter = Some("cloud".to_string());
+        store
+            .create_job_with_intent(tagged.clone(), tagged, "Cloud".into())
+            .unwrap();
+        store
+            .create_job(test_request("job-local"), "Local".into())
+            .unwrap();
+
+        let record = store.load_job("job-cloud").unwrap();
+        assert_eq!(record.submitter.as_deref(), Some("cloud"));
+        assert_eq!(record.request.submitter, None);
+        // An older binary parses `request` strictly; the tag must not be in it.
+        let raw: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("dispatch/jobs/job-cloud/job.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(raw["request"].get("submitter").is_none());
+        assert_eq!(raw["submitter"], "cloud");
+        let legacy = store.load_job("job-local").unwrap();
+        assert_eq!(legacy.submitter, None);
+
+        let all = store.list_jobs().unwrap();
+        assert_eq!(all.len(), 2);
+        let cloud = filter_by_submitter(all.clone(), Some("cloud"));
+        assert_eq!(cloud.len(), 1);
+        assert_eq!(cloud[0].job_id, "job-cloud");
+        assert_eq!(filter_by_submitter(all.clone(), None).len(), 2);
+        let encoded = serde_json::to_value(&all).unwrap();
+        let local = encoded
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["jobId"] == "job-local")
+            .unwrap();
+        assert!(
+            local.get("submitter").is_none(),
+            "old list entries keep their shape"
+        );
+
+        // The same id with the same tagged intent is idempotent; a different
+        // tag is a different request.
+        let mut retry = test_request("job-cloud");
+        retry.submitter = Some("cloud".to_string());
+        assert!(store
+            .load_existing_job_for_intent(&retry)
+            .unwrap()
+            .is_some());
+        retry.submitter = Some("bot".to_string());
+        assert!(store.load_existing_job_for_intent(&retry).is_err());
+    }
+
+    #[test]
+    fn summary_only_status_carries_no_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DispatchStore::open(dir.path().join("dispatch")).unwrap();
+        store
+            .create_job(test_request("job-sum"), "Task".into())
+            .unwrap();
+        store
+            .append_event(
+                "job-sum",
+                &text_chunk("session-job-sum", "r1", "secret transcript"),
+            )
+            .unwrap();
+        let state = store.load_state("job-sum").unwrap();
+        let summary = summary::status_summary(&store, "job-sum", &state).unwrap();
+        let full_end = store.read_events("job-sum", 0).unwrap().cursor;
+        assert_eq!(summary.cursor, full_end);
+        assert!(summary.summary_only);
+        assert_eq!(summary.state, DispatchJobState::Queued);
+        let encoded = serde_json::to_string(&summary).unwrap();
+        assert!(!encoded.contains("secret transcript"));
+        assert!(!encoded.contains("\"events\""));
+
+        let request: DispatchStatusRequest =
+            parse(serde_json::json!({"jobId": "job-sum", "summaryOnly": true})).unwrap();
+        assert!(request.summary_only);
+        let legacy: DispatchStatusRequest =
+            parse(serde_json::json!({"jobId": "job-sum", "cursor": 3})).unwrap();
+        assert!(!legacy.summary_only);
+    }
+
+    #[tokio::test]
+    async fn result_summary_reports_numstat_and_the_last_reply_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        git_in(&worktree, &["init", "--quiet"]);
+        git_in(
+            &worktree,
+            &[
+                "symbolic-ref",
+                "HEAD",
+                "refs/heads/openbitfun/dispatch/job-res",
+            ],
+        );
+        git_in(&worktree, &["config", "user.email", "d@example.com"]);
+        git_in(&worktree, &["config", "user.name", "D"]);
+        std::fs::write(worktree.join("a.txt"), "one\ntwo\n").unwrap();
+        git_in(&worktree, &["add", "-A"]);
+        git_in(&worktree, &["commit", "--quiet", "-m", "base"]);
+        let base = git_in(&worktree, &["rev-parse", "HEAD"]);
+        std::fs::write(worktree.join("a.txt"), "one\nTOP-SECRET-LINE\nthree\n").unwrap();
+        git_in(&worktree, &["commit", "--quiet", "-am", "agent work"]);
+        std::fs::write(worktree.join("new.txt"), "UNTRACKED-SECRET\n").unwrap();
+
+        let store = DispatchStore::open(dir.path().join("dispatch")).unwrap();
+        let mut job = test_request("job-res");
+        job.workspace_path = worktree.to_string_lossy().into_owned();
+        store.create_job(job, "Result".into()).unwrap();
+        let upload = store.workspace_upload_dir("job-res").unwrap();
+        std::fs::create_dir_all(&upload).unwrap();
+        std::fs::write(
+            upload.join("provision.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "protocolVersion": 6, "jobId": "job-res", "repoKey": "abcdef0123456789",
+                "baseCommit": base, "branch": "openbitfun/dispatch/job-res",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "workspacePath": worktree.to_string_lossy()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for event in [
+            text_chunk("session-job-res", "r1", "thinking out loud"),
+            text_chunk("child-session", "c1", "child chatter"),
+            text_chunk("session-job-res", "r2", "All tests pass.\n"),
+            text_chunk("session-job-res", "r2", "OUTCOME: pass"),
+            text_chunk("child-session", "c2", "late child"),
+        ] {
+            store.append_event("job-res", &event).unwrap();
+        }
+        store
+            .mark_state("job-res", DispatchJobState::Running, Some("turn-1"), None)
+            .unwrap();
+        store
+            .mark_state("job-res", DispatchJobState::Succeeded, Some("turn-1"), None)
+            .unwrap();
+
+        let request: DispatchQueryRequest =
+            parse(serde_json::json!({"jobId": "job-res", "kind": "resultSummary"})).unwrap();
+        let value = query_in_store(&store, request).await.unwrap();
+        let summary: protocol::DispatchResultSummary =
+            serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(summary.kind, "resultSummary");
+        assert_eq!(summary.state, DispatchJobState::Succeeded);
+        assert_eq!(summary.base_commit.as_deref(), Some(base.as_str()));
+        assert_eq!(
+            summary.branch.as_deref(),
+            Some("openbitfun/dispatch/job-res")
+        );
+        assert_eq!(summary.commit_count, 1);
+        assert!(summary.uncommitted_changes);
+        let stat = summary.diff_stat.expect("diff stat");
+        assert_eq!(stat.files_changed, 2);
+        assert_eq!((stat.insertions, stat.deletions), (2, 1));
+        assert!(stat
+            .files
+            .iter()
+            .any(|file| file.path == "new.txt" && file.untracked));
+        assert_eq!(
+            summary.summary.as_deref(),
+            Some("All tests pass.\nOUTCOME: pass")
+        );
+        let encoded = value.to_string();
+        for secret in [
+            "TOP-SECRET-LINE",
+            "UNTRACKED-SECRET",
+            "child chatter",
+            "thinking out loud",
+        ] {
+            assert!(
+                !encoded.contains(secret),
+                "{secret} leaked into the summary"
+            );
+        }
+        let with_path: DispatchQueryRequest = parse(serde_json::json!({
+            "jobId": "job-res", "kind": "resultSummary", "filePath": "a.txt"
+        }))
+        .unwrap();
+        assert!(query_in_store(&store, with_path).await.is_err());
+    }
+
+    #[test]
+    fn the_source_capability_waits_for_its_registry_row() {
+        use openbitfun_services_core::dispatch_contract as contract;
+        let advertised = superagent_target_capabilities();
+        for capability in [
+            contract::DISPATCH_QUERY_RESULT_SUMMARY_CAPABILITY,
+            contract::DISPATCH_STATUS_SUMMARY_ONLY_CAPABILITY,
+            contract::DISPATCH_JOB_SUBMITTER_CAPABILITY,
+        ] {
+            assert!(
+                advertised.iter().any(|item| item == capability),
+                "{capability}"
+            );
+        }
+        let routed = openbitfun_product_domains::remote_surface::operations()
+            .iter()
+            .any(|operation| operation.id == contract::DISPATCH_TARGET_PROVISION_SOURCE_COMMAND);
+        assert_eq!(
+            advertised
+                .iter()
+                .any(|item| item == contract::DISPATCH_WORKSPACE_TARGET_SOURCE_CAPABILITY),
+            routed
+        );
+        assert!(crate::peer_host::is_dispatch_target_command(
+            contract::DISPATCH_TARGET_PROVISION_SOURCE_COMMAND
+        ));
     }
 }

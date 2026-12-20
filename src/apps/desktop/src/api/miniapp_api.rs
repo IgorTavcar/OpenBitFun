@@ -1,6 +1,7 @@
 //! MiniApp API — Tauri commands for MiniApp CRUD, JS Worker, and dialog.
 
 use crate::api::app_state::AppState;
+use crate::host::State;
 use crate::startup_trace::DesktopStartupTrace;
 use futures::StreamExt;
 use openbitfun_core::infrastructure::events::{emit_global_event, BackendEvent};
@@ -27,22 +28,114 @@ use openbitfun_core::util::types::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, State};
 
-#[tauri::command]
-pub(crate) async fn miniapp_presentation(
-    app: AppHandle,
-    webview: tauri::Webview,
-    request: crate::miniapp_desktop::PresentationRequest,
-) -> Result<Value, String> {
-    crate::miniapp_desktop::miniapp_presentation(app, webview, request).await
+const MINIAPP_BUNDLE_SYSTEM_ENTRIES: &[&str] = &[
+    "meta.json",
+    "source",
+    "compiled.html",
+    "storage.json",
+    "worker.js",
+    "drafts",
+    "versions",
+    "node_modules",
+    "package.json",
+    "package-lock.json",
+    "esm_dependencies.json",
+    "ui_bundle.js",
+    "source_manifest.json",
+    "bundle.json",
+    ".builtin_hash",
+];
+
+fn copy_dir_missing_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_missing_recursive(&entry.path(), &target)?;
+        } else if file_type.is_file() && !target.exists() {
+            let _ = std::fs::copy(entry.path(), &target);
+        }
+    }
+    Ok(())
 }
 
-#[tauri::command]
+fn migrate_legacy_miniapp_data_sync(legacy_dir: &Path, new_data_dir: &Path) {
+    if legacy_dir == new_data_dir || !legacy_dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(legacy_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') || MINIAPP_BUNDLE_SYSTEM_ENTRIES.contains(&name_str.as_ref()) {
+            continue;
+        }
+        let target = new_data_dir.join(&name);
+        if target.exists() {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if let Err(err) = copy_dir_missing_recursive(&entry.path(), &target) {
+                log::warn!(
+                    "miniapp data migration skipped directory {}: {}",
+                    entry.path().display(),
+                    err
+                );
+            }
+        } else if file_type.is_file() {
+            if let Err(err) = std::fs::copy(entry.path(), &target) {
+                log::warn!(
+                    "miniapp data migration skipped file {}: {}",
+                    entry.path().display(),
+                    err
+                );
+            }
+        }
+    }
+}
+
+/// Resolve a MiniApp's working/data directory under the primary assistant workspace:
+/// `<primary_assistant_workspace>/miniapp/<app_id>` (falling back to default assistant workspace).
+/// Lazily copies legacy user data subdirectories from `~/.config/openbitfun/data/miniapps/<app_id>`
+/// without modifying or removing the legacy installation bundle.
+pub(crate) async fn resolve_miniapp_data_dir(state: &AppState, app_id: &str) -> PathBuf {
+    let path_manager = state.miniapp_manager.path_manager();
+    let assistant_root = state
+        .workspace_service
+        .get_primary_assistant_workspace()
+        .await
+        .map(|ws| ws.root_path)
+        .unwrap_or_else(|| path_manager.default_assistant_workspace_dir(None));
+    let data_dir = path_manager.miniapp_data_dir_in(&assistant_root, app_id);
+    if let Err(err) = tokio::fs::create_dir_all(&data_dir).await {
+        log::warn!(
+            "Failed to create miniapp data directory {}: {}",
+            data_dir.display(),
+            err
+        );
+    }
+    let legacy_dir = path_manager.miniapp_dir(app_id);
+    let data_dir_for_migration = data_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        migrate_legacy_miniapp_data_sync(&legacy_dir, &data_dir_for_migration);
+    })
+    .await;
+    data_dir
+}
+
+// @backend-command
 pub(crate) fn miniapp_shell_call(request: Value) -> Result<Value, String> {
     crate::miniapp_desktop::miniapp_shell_call(request)
 }
@@ -359,22 +452,42 @@ async fn ensure_worker_dependencies(
 
 // ============== App management commands ==============
 
-#[tauri::command]
+// @backend-command
 pub async fn list_miniapps(
     state: State<'_, AppState>,
     startup_trace: State<'_, DesktopStartupTrace>,
-) -> Result<Vec<MiniAppMeta>, String> {
+) -> Result<Vec<MiniAppListItem>, String> {
     let trace_started = Instant::now();
     let result = state
         .miniapp_manager
         .list()
         .await
+        .map(|list| list.into_iter().map(MiniAppListItem::from).collect())
         .map_err(|e| e.to_string());
-    startup_trace.record_tauri_command_elapsed("list_miniapps", None, trace_started);
+    startup_trace.record_command_elapsed("list_miniapps", None, trace_started);
     result
 }
 
-#[tauri::command]
+/// A MiniApp list row with the permission badges the backend derives from its
+/// manifest (logic batch 4), so clients do not read the manifest themselves.
+#[derive(Debug, Clone, Serialize)]
+pub struct MiniAppListItem {
+    #[serde(flatten)]
+    pub meta: MiniAppMeta,
+    #[serde(rename = "permissionBadges")]
+    pub permission_badges: Vec<&'static str>,
+}
+
+impl From<MiniAppMeta> for MiniAppListItem {
+    fn from(meta: MiniAppMeta) -> Self {
+        Self {
+            permission_badges: meta.permissions.badges(),
+            meta,
+        }
+    }
+}
+
+// @backend-command
 pub async fn get_miniapp(
     state: State<'_, AppState>,
     request: GetMiniAppRequest,
@@ -387,8 +500,10 @@ pub async fn get_miniapp(
 
     let appearance_mode = request.appearance_mode.as_deref().unwrap_or("dark");
     let workspace_root = workspace_root_from_input(request.workspace_path.as_deref());
-    match state.miniapp_manager.compile_source(
+    let app_data_dir = resolve_miniapp_data_dir(&state, &request.app_id).await;
+    match state.miniapp_manager.compile_source_for_app_data_dir(
         &request.app_id,
+        &app_data_dir,
         &app.source,
         &app.permissions,
         appearance_mode,
@@ -400,7 +515,7 @@ pub async fn get_miniapp(
     Ok(app)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn create_miniapp(
     state: State<'_, AppState>,
     request: CreateMiniAppRequest,
@@ -433,7 +548,7 @@ pub async fn create_miniapp(
     Ok(app)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn update_miniapp(
     state: State<'_, AppState>,
     app_id: String,
@@ -468,7 +583,7 @@ pub async fn update_miniapp(
     Ok(app)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn delete_miniapp(state: State<'_, AppState>, app_id: String) -> Result<(), String> {
     if let Some(ref pool) = state.js_worker_pool {
         pool.stop(app_id.as_str()).await;
@@ -486,7 +601,7 @@ pub async fn delete_miniapp(state: State<'_, AppState>, app_id: String) -> Resul
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_miniapp_versions(
     state: State<'_, AppState>,
     app_id: String,
@@ -498,7 +613,7 @@ pub async fn get_miniapp_versions(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn rollback_miniapp(
     state: State<'_, AppState>,
     app_id: String,
@@ -523,7 +638,7 @@ pub async fn rollback_miniapp(
     Ok(app)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_miniapp_storage(
     state: State<'_, AppState>,
     app_id: String,
@@ -536,7 +651,7 @@ pub async fn get_miniapp_storage(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn set_miniapp_storage(
     state: State<'_, AppState>,
     app_id: String,
@@ -550,7 +665,7 @@ pub async fn set_miniapp_storage(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn grant_miniapp_workspace(
     state: State<'_, AppState>,
     app_id: String,
@@ -559,7 +674,7 @@ pub async fn grant_miniapp_workspace(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn grant_miniapp_path(
     state: State<'_, AppState>,
     app_id: String,
@@ -574,7 +689,7 @@ pub async fn grant_miniapp_path(
 
 // ============== JS Worker & Runtime ==============
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_runtime_status(state: State<'_, AppState>) -> Result<RuntimeStatus, String> {
     let Some(ref pool) = state.js_worker_pool else {
         return Ok(RuntimeStatus {
@@ -596,7 +711,7 @@ pub async fn miniapp_runtime_status(state: State<'_, AppState>) -> Result<Runtim
     })
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_worker_call(
     state: State<'_, AppState>,
     request: MiniAppWorkerCallRequest,
@@ -620,9 +735,15 @@ pub async fn miniapp_worker_call(
         .map_err(|e| e.to_string())?;
     let deps_installed = ensure_worker_dependencies(&state, &request.app_id, &mut app).await?;
     let workspace_root = workspace_root_from_input(request.workspace_path.as_deref());
+    let app_data_dir = resolve_miniapp_data_dir(&state, &request.app_id).await;
     let policy = state
         .miniapp_manager
-        .resolve_policy_for_app(&request.app_id, &app.permissions, workspace_root.as_deref())
+        .resolve_policy_for_app_with_data_dir(
+            &request.app_id,
+            &app_data_dir,
+            &app.permissions,
+            workspace_root.as_deref(),
+        )
         .await;
     let policy_json = serde_json::to_string(&policy).map_err(|e| e.to_string())?;
     let worker_revision = state
@@ -666,7 +787,7 @@ pub async fn miniapp_worker_call(
 /// required. Used for MiniApps with `permissions.node.enabled = false` (and as
 /// the future migration target for everyone, since these calls don't actually
 /// need a JS sandbox).
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_host_call(
     state: State<'_, AppState>,
     request: MiniAppHostCallRequest,
@@ -690,10 +811,7 @@ pub async fn miniapp_host_call(
         validate_market_host_call(&request.method, &request.params)?;
     }
     let workspace_root = workspace_root_from_input(request.workspace_path.as_deref());
-    let app_data_dir = state
-        .miniapp_manager
-        .path_manager()
-        .miniapp_dir(&request.app_id);
+    let app_data_dir = resolve_miniapp_data_dir(&state, &request.app_id).await;
     let granted = state
         .miniapp_manager
         .granted_paths_for_app(&request.app_id)
@@ -711,7 +829,7 @@ pub async fn miniapp_host_call(
     .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_worker_stop(state: State<'_, AppState>, app_id: String) -> Result<(), String> {
     if let Some(ref pool) = state.js_worker_pool {
         pool.stop(&app_id).await;
@@ -724,7 +842,7 @@ pub async fn miniapp_worker_stop(state: State<'_, AppState>, app_id: String) -> 
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_worker_list_running(
     state: State<'_, AppState>,
     startup_trace: State<'_, DesktopStartupTrace>,
@@ -735,11 +853,11 @@ pub async fn miniapp_worker_list_running(
     } else {
         Ok(vec![])
     };
-    startup_trace.record_tauri_command_elapsed("miniapp_worker_list_running", None, trace_started);
+    startup_trace.record_command_elapsed("miniapp_worker_list_running", None, trace_started);
     result
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_install_deps(
     state: State<'_, AppState>,
     app_id: String,
@@ -773,7 +891,7 @@ pub async fn miniapp_install_deps(
     Ok(install)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_recompile(
     state: State<'_, AppState>,
     request: MiniAppRecompileRequest,
@@ -801,18 +919,18 @@ pub async fn miniapp_recompile(
     })
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_dialog_message(
     _state: State<'_, AppState>,
     _app_id: String,
     _options: Value,
 ) -> Result<Value, String> {
-    // Tauri dialog is handled by frontend useMiniAppBridge via @tauri-apps/plugin-dialog.
-    // This command can be used if we want backend to show message box; for now return not implemented.
+    // MiniApp dialogs are shown by the MiniApp shell's bridge; the backend
+    // shows no message box.
     Err("Use dialog from frontend bridge".to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_import_from_path(
     state: State<'_, AppState>,
     request: MiniAppImportFromPathRequest,
@@ -833,7 +951,7 @@ pub async fn miniapp_import_from_path(
     Ok(app)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_sync_from_fs(
     state: State<'_, AppState>,
     request: MiniAppSyncFromFsRequest,
@@ -854,7 +972,7 @@ pub async fn miniapp_sync_from_fs(
     Ok(app)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_create_draft(
     state: State<'_, AppState>,
     request: MiniAppDraftCreateRequest,
@@ -879,7 +997,7 @@ pub async fn miniapp_create_draft(
     Ok(draft)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_get_draft(
     state: State<'_, AppState>,
     request: MiniAppDraftRequest,
@@ -891,7 +1009,7 @@ pub async fn miniapp_get_draft(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_sync_draft_from_fs(
     state: State<'_, AppState>,
     request: MiniAppDraftRequest,
@@ -910,7 +1028,7 @@ pub async fn miniapp_sync_draft_from_fs(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_set_draft_permissions(
     state: State<'_, AppState>,
     request: MiniAppDraftPermissionsRequest,
@@ -930,7 +1048,7 @@ pub async fn miniapp_set_draft_permissions(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_permission_diff_for_draft(
     state: State<'_, AppState>,
     request: MiniAppDraftRequest,
@@ -942,7 +1060,7 @@ pub async fn miniapp_permission_diff_for_draft(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_apply_draft(
     state: State<'_, AppState>,
     request: MiniAppDraftRequest,
@@ -977,7 +1095,7 @@ pub async fn miniapp_apply_draft(
     Ok(app)
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_discard_draft(
     state: State<'_, AppState>,
     request: MiniAppDraftRequest,
@@ -999,7 +1117,7 @@ pub async fn miniapp_discard_draft(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn get_miniapp_draft_storage(
     state: State<'_, AppState>,
     request: MiniAppDraftStorageRequest,
@@ -1011,7 +1129,7 @@ pub async fn get_miniapp_draft_storage(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn set_miniapp_draft_storage(
     state: State<'_, AppState>,
     request: MiniAppDraftStorageSetRequest,
@@ -1028,7 +1146,7 @@ pub async fn set_miniapp_draft_storage(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_draft_worker_call(
     state: State<'_, AppState>,
     request: MiniAppDraftWorkerCallRequest,
@@ -1166,7 +1284,7 @@ fn validate_market_host_call(method: &str, params: &Value) -> Result<(), String>
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_draft_host_call(
     state: State<'_, AppState>,
     request: MiniAppDraftHostCallRequest,
@@ -1203,7 +1321,7 @@ pub async fn miniapp_draft_host_call(
     .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_draft_worker_stop(
     state: State<'_, AppState>,
     request: MiniAppDraftRequest,
@@ -1224,7 +1342,7 @@ pub async fn miniapp_draft_worker_stop(
     Ok(())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_get_customization_metadata(
     state: State<'_, AppState>,
     app_id: String,
@@ -1236,7 +1354,7 @@ pub async fn miniapp_get_customization_metadata(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_decline_builtin_update(
     state: State<'_, AppState>,
     request: MiniAppDeclineBuiltinUpdateRequest,
@@ -1357,7 +1475,7 @@ fn build_messages_for_ai_plan(messages: Vec<MiniAppAiMessagePlan>) -> Vec<Messag
 // ---- Commands ----
 
 /// Non-streaming AI completion — waits for the full response before returning.
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_ai_complete(
     state: State<'_, AppState>,
     request: MiniAppAiCompleteRequest,
@@ -1432,9 +1550,9 @@ pub async fn miniapp_ai_complete(
 }
 
 /// Streaming AI chat — returns immediately, emits chunks via "miniapp://ai-stream" events.
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_ai_chat(
-    app: AppHandle,
+    app: crate::host::HostHandle,
     state: State<'_, AppState>,
     request: MiniAppAiChatRequest,
 ) -> Result<MiniAppAiChatStartedResponse, String> {
@@ -1593,7 +1711,7 @@ pub(crate) fn cancel_miniapp_streams(app_id: &str) {
 }
 
 /// Cancel an ongoing AI stream.
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_ai_cancel(
     _state: State<'_, AppState>,
     request: MiniAppAiCancelRequest,
@@ -1610,7 +1728,7 @@ pub async fn miniapp_ai_cancel(
 }
 
 /// List AI models available to a MiniApp (no sensitive fields).
-#[tauri::command]
+// @backend-command
 pub async fn miniapp_ai_list_models(
     state: State<'_, AppState>,
     request: MiniAppAiListModelsRequest,
