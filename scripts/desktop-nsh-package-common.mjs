@@ -45,7 +45,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { totalmem } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -504,8 +504,74 @@ export function desktopCargoEnv({ profile, target }, env = process.env) {
   return { ...env, RUSTFLAGS: "-C target-feature=+crt-static" };
 }
 
+function envValueIgnoreCase(env, name) {
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === lower) return value;
+  }
+  return undefined;
+}
+
+function hasWindowsExecutableInPath(name, env, exists = existsSync) {
+  const pathValue = envValueIgnoreCase(env, "PATH");
+  if (!pathValue) return false;
+  for (const rawDir of pathValue.split(";")) {
+    const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
+    if (dir && exists(win32.join(dir, name))) return true;
+  }
+  return false;
+}
+
+const VS_CMAKE_SUBPATH = "Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe";
+
+function findVisualStudioCmake({ env = process.env, exists = existsSync } = {}) {
+  const programFilesX86 = envValueIgnoreCase(env, "ProgramFiles(x86)") || envValueIgnoreCase(env, "ProgramFiles");
+  if (!programFilesX86) return null;
+  const vswhere = win32.join(programFilesX86, "Microsoft Visual Studio", "Installer", "vswhere.exe");
+  if (!exists(vswhere)) return null;
+  const result = spawnSync(vswhere, ["-products", "*", "-sort", "-find", VS_CMAKE_SUBPATH], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 5000,
+  });
+  if (result.error || result.status !== 0) return null;
+  for (const line of String(result.stdout ?? "").split(/\r?\n/)) {
+    const candidate = line.trim();
+    if (candidate && exists(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * `cmake-rs` locates Visual Studio's bundled `cmake.exe` only through `devenv`,
+ * which Visual Studio Build Tools omits. Fill `CMAKE` from `vswhere` when no
+ * override or `cmake.exe` on `PATH` is present so `opusic-sys` can configure.
+ */
+export function withWindowsCmake(env = process.env, {
+  target = undefined,
+  platform = process.platform,
+  exists = existsSync,
+  findCmake = findVisualStudioCmake,
+} = {}) {
+  if (platform !== "win32") return env;
+  const overrides = ["CMAKE", "HOST_CMAKE"];
+  if (target) {
+    overrides.push(`CMAKE_${target}`, `CMAKE_${target.toUpperCase().replaceAll("-", "_")}`);
+  }
+  if (overrides.some(name => String(envValueIgnoreCase(env, name) ?? "").trim())) {
+    return env;
+  }
+  if (hasWindowsExecutableInPath("cmake.exe", env, exists)) return env;
+  const cmake = findCmake({ env, exists });
+  if (!cmake) return env;
+  return { ...env, CMAKE: cmake };
+}
+
 export function buildDesktopCargo({ runner = false, profile, target, devServer = false, env = process.env }) {
   env = desktopCargoEnv({ profile, target }, env);
+  if (!runner) {
+    env = withWindowsCmake(env, { target });
+  }
   const profileDir = profile === "dev" ? "debug" : profile;
   const outEnv = runner ? { ...env, CARGO_TARGET_DIR: runnerTargetDir(env) } : env;
   const args = runner ? runnerCargoArgs({ profile, target, devServer, env }) : backendCargoArgs({ profile, target });

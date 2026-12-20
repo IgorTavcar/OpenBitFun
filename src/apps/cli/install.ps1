@@ -259,8 +259,25 @@ else {
         & cargo build -p openbitfun-cli --release --bin openbitfun
         Assert-CommandSucceeded 'cargo build'
         if ($env:OPENBITFUN_CLI_REMOTE_DESKTOP -eq '1') {
-            & cargo build -p openbitfun-rd-stream --features media --release
-            Assert-CommandSucceeded 'Build remote desktop host'
+            $previousCmake = $env:CMAKE
+            if (-not $env:CMAKE -and -not $env:HOST_CMAKE -and -not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+                $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+                if (-not $programFilesX86) { $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles') }
+                $vswhere = if ($programFilesX86) { Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe' } else { $null }
+                if ($vswhere -and (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+                    $cmake = (& $vswhere -products '*' -sort -find 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe' |
+                        Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1)
+                    if ($cmake) { $env:CMAKE = $cmake }
+                }
+            }
+            try {
+                & cargo build -p openbitfun-rd-stream --features media --release
+                Assert-CommandSucceeded 'Build remote desktop host'
+            }
+            finally {
+                if ($null -eq $previousCmake) { Remove-Item Env:CMAKE -ErrorAction SilentlyContinue }
+                else { $env:CMAKE = $previousCmake }
+            }
         }
     }
     finally {

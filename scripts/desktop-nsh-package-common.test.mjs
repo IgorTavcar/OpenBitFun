@@ -29,6 +29,7 @@ import {
   shouldParallelizeCargo,
   stageRunnerBinary,
   stampDevAppIdentity,
+  withWindowsCmake,
   writeWebBundleManifest,
 } from './desktop-nsh-package-common.mjs';
 import { verifyMediaPackage } from './remote-desktop-package.mjs';
@@ -484,4 +485,39 @@ test('Windows MSVC desktop releases use a static runtime without changing host o
     { target: 'x86_64-pc-windows-gnu' }, { profile: 'dev' }]) {
     assert.equal(desktopCargoEnv({ ...options, ...override }, base), base);
   }
+});
+
+test('Windows backend builds discover Build Tools cmake only when no override or PATH cmake exists', () => {
+  const vsCmake = 'C:\\BuildTools\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe';
+  const found = () => vsCmake;
+  const neverCalled = () => { throw new Error('should not query vswhere'); };
+  const env = { Path: 'C:\\Windows\\System32' };
+  assert.equal(withWindowsCmake(env, { platform: 'linux', findCmake: neverCalled }), env);
+  assert.deepEqual(
+    withWindowsCmake(env, { platform: 'win32', exists: () => false, findCmake: found }),
+    { ...env, CMAKE: vsCmake },
+  );
+  assert.equal(
+    withWindowsCmake(
+      { Path: '"C:\\Program Files\\CMake\\bin";C:\\Windows\\System32' },
+      { platform: 'win32', exists: p => p === 'C:\\Program Files\\CMake\\bin\\cmake.exe', findCmake: neverCalled },
+    ).CMAKE,
+    undefined,
+  );
+  for (const key of ['CMAKE', 'cmake', 'HOST_CMAKE', 'CMAKE_x86_64-pc-windows-msvc', 'CMAKE_X86_64_PC_WINDOWS_MSVC']) {
+    const overridden = { ...env, [key]: 'D:\\custom\\cmake.exe' };
+    assert.equal(
+      withWindowsCmake(overridden, {
+        platform: 'win32',
+        target: 'x86_64-pc-windows-msvc',
+        exists: () => false,
+        findCmake: neverCalled,
+      }),
+      overridden,
+    );
+  }
+  assert.equal(
+    withWindowsCmake(env, { platform: 'win32', exists: () => false, findCmake: () => null }),
+    env,
+  );
 });
