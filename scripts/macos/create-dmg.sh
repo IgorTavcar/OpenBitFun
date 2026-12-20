@@ -11,15 +11,8 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="$(mktemp -d "$(dirname "${dmg}")/.dmg-build.XXXXXXXX")"
 trap 'rm -rf "${work}"' EXIT
 
-dmg_python="${OPENBITFUN_DMG_PYTHON:-python3}"
-if ! "${dmg_python}" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
-  if [[ -z "${OPENBITFUN_DMG_PYTHON:-}" ]] && command -v uv >/dev/null; then
-    dmg_python="$(uv python find '>=3.11')"
-  else
-    echo "DMG packaging requires Python 3.11 or newer with pip. Set OPENBITFUN_DMG_PYTHON to its executable." >&2
-    exit 1
-  fi
-fi
+dmg_python="$(node "${script_dir}/resolve-dmg-python.mjs")"
+echo "[create-dmg] Using ${dmg_python} ($("${dmg_python}" --version 2>&1))"
 
 width=760
 height=370

@@ -19,7 +19,7 @@ const EDIT_TOOL_PROMPT: &str = r#"Performs exact string replacements in files.
 
 - Read the target file first. Copy `old_string` verbatim (preserving indentation/whitespace; omit Read's line-number/tab prefix). Never edit from truncated lines or extracted document Markdown.
 - Use the smallest unique `old_string`; add surrounding lines if non-unique, or set `replace_all: true` to replace every occurrence.
-- `file_path` accepts a workspace-relative path or an absolute path inside the workspace. Use the session-relative `artifacts/visualizations/v2/<slug>.html` path for inline figures."#;
+- `file_path` accepts a workspace-relative path, an absolute path on the workspace host, or an exact `openbitfun://...` URI. Use the session-relative `artifacts/visualizations/v2/<slug>.html` path for inline figures."#;
 
 impl Default for FileEditTool {
     fn default() -> Self {

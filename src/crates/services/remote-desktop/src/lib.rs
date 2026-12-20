@@ -10,10 +10,18 @@ pub mod binaries;
 pub mod ports;
 pub mod tunnel;
 
+#[cfg(any(feature = "viewer", feature = "host"))]
+pub mod clipboard;
+#[cfg(any(feature = "viewer", feature = "host"))]
+pub mod clipboard_channel;
 #[cfg(feature = "host")]
 pub mod sunshine_host;
 #[cfg(feature = "host")]
 pub use sunshine_host as host;
+#[cfg(feature = "host")]
+pub mod system_service;
+#[cfg(feature = "host")]
+pub mod unlock;
 
-#[cfg(feature = "viewer")]
+#[cfg(any(feature = "viewer", feature = "host"))]
 pub mod moonlight_viewer;

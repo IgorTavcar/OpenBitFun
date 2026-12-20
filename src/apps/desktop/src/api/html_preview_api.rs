@@ -230,21 +230,31 @@ pub async fn html_preview_create(
             .map_err(|error| error.message)?;
         reader = Arc::new(peer);
     } else {
-        workspace_id = match request.workspace_id {
+        workspace_id = match request.workspace_id.filter(|id| !id.trim().is_empty()) {
             Some(id) => id,
             None => {
-                app_state
-                    .workspace_service
-                    .resolve_legacy_workspace_reference(
-                        None,
-                        &request.workspace_path,
-                        request.remote_connection_id.as_deref(),
-                        None,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .ok_or("HTML preview workspace is unavailable")?
-                    .id
+                let has_legacy_workspace = !request.workspace_path.trim().is_empty()
+                    || request
+                        .remote_connection_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|value| !value.is_empty());
+                if has_legacy_workspace {
+                    app_state
+                        .workspace_service
+                        .resolve_legacy_workspace_reference(
+                            None,
+                            &request.workspace_path,
+                            request.remote_connection_id.as_deref(),
+                            None,
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .ok_or("HTML preview workspace is unavailable")?
+                        .id
+                } else {
+                    String::new()
+                }
             }
         };
         reader = Arc::new(

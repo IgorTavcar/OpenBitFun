@@ -5,6 +5,7 @@ import test from "node:test";
 import {
   INNO_SCRIPT_PATH,
   buildIsccArgs,
+  buildWindowsInstaller,
   findIscc,
   windowsInstallerFilename,
 } from "./windows-installer.mjs";
@@ -52,6 +53,30 @@ test("Inno Setup script exists and buildIsccArgs passes expected defines", () =>
   assert.ok(args.includes("/DOutputBaseFilename=OpenBitFun-Desktop-2.0.0-windows-x64"));
   assert.ok(args.includes("/DArchAllowed=x64compatible"));
   assert.equal(args.at(-1), INNO_SCRIPT_PATH);
+  assert.ok(!args.some(arg => arg.startsWith("/S") || arg === "/DSignWindowsSetup"));
+});
+
+test("release builds let ISCC sign temporary Setup, uninstaller and outer installer", () => {
+  const script = readFileSync(INNO_SCRIPT_PATH, "utf8");
+  assert.match(script, /#ifdef SignWindowsSetup\s+SignTool=openbitfun\s+SignedUninstaller=yes\s+#endif/);
+  const calls = [];
+  buildWindowsInstaller({
+    sourceDir: "app",
+    outputDir: "out",
+    version: "2.0.0",
+    arch: "x64",
+    executable: "openbitfun-desktop.exe",
+    isccPath: "ISCC.exe",
+    signingShell: "C:/Program Files/$tools/pwsh.exe",
+    run: (cmd, args) => calls.push({ cmd, args }),
+  });
+  assert.equal(calls.length, 1);
+  const { args } = calls[0];
+  assert.ok(args.includes("/DSignWindowsSetup"));
+  assert.equal(args.at(-1), INNO_SCRIPT_PATH);
+  const tool = args.find(arg => arg.startsWith("/Sopenbitfun="));
+  assert.ok(tool.startsWith("/Sopenbitfun=$qC:/Program Files/$$tools/pwsh.exe$q -NoProfile -NonInteractive -File $q"));
+  assert.ok(tool.replaceAll("\\", "/").endsWith("/scripts/ci/sign-windows.ps1$q -Path $f"));
 });
 
 test("desktop and Start menu shortcuts use the installed product icon", () => {

@@ -584,6 +584,12 @@ export const deleteWorkspaceDirectory = (workspaceId: string, path: string, recu
 export const renameWorkspaceFile = (workspaceId: string, oldPath: string, newPath: string, route?: InvokeCommandOptions) =>
   invokeCommand<unknown>("rename_file", { workspaceId, oldPath, newPath }, route);
 
+export interface PasteFilesResult {
+  successCount: number;
+  failedFiles: Array<{ path: string; error: string }>;
+  directoryCount?: number;
+}
+
 /** A native clipboard intent always enters through the captured controller. */
 export function pasteWorkspaceFiles(
   connection: ReturnType<typeof backendConnection>,
@@ -592,12 +598,45 @@ export function pasteWorkspaceFiles(
   targetDirectory: string,
   destination: { transfer: boolean; targetDeviceId?: string; transferId?: string },
 ) {
-  return invokeDesktopPaste<{ successCount: number; failedFiles: Array<{ path: string; error: string }> }>(
+  return invokeDesktopPaste<PasteFilesResult>(
     connection,
     destination.transfer ? "paste_controller_files" : "paste_files",
     destination.transfer
       ? { workspaceId, sourcePaths, targetDirectory, targetDeviceId: destination.targetDeviceId, transferId: destination.transferId }
       : { workspaceId, sourcePaths, targetDirectory, isCut: false, controllerLocal: false },
+  );
+}
+
+/**
+ * Pastes workspace files/folders on the target workspace owner. When `sourceDeviceId`
+ * belongs to another fleet device, the target runtime streams the source files and nested
+ * directories directly from that peer over EasyTier Link in a single hop.
+ */
+export function pasteFleetWorkspaceFiles(
+  workspaceId: string,
+  sourcePaths: string[],
+  targetDirectory: string,
+  options: {
+    sourceDeviceId?: string;
+    sourceWorkspaceId?: string;
+    transferId?: string;
+    isCut?: boolean;
+  },
+  route?: InvokeCommandOptions,
+) {
+  return invokeCommand<PasteFilesResult>(
+    "paste_files",
+    {
+      workspaceId,
+      sourcePaths,
+      targetDirectory,
+      isCut: Boolean(options.isCut),
+      controllerLocal: false,
+      ...(options.sourceDeviceId ? { sourceDeviceId: options.sourceDeviceId } : {}),
+      ...(options.sourceWorkspaceId ? { sourceWorkspaceId: options.sourceWorkspaceId } : {}),
+      ...(options.transferId ? { transferId: options.transferId } : {}),
+    },
+    route,
   );
 }
 
@@ -683,7 +722,7 @@ export const searchWorkspaceFiles = (
 
 export const readFileContent = (workspaceId: string, filePath: string, encoding?: string, route?: InvokeCommandOptions) =>
   invokeCommand<string>("read_file_content", {
-    workspaceId,
+    ...(workspaceId ? { workspaceId } : {}),
     filePath,
     ...(encoding ? { encoding } : {}),
   }, route);

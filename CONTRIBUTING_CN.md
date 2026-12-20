@@ -16,7 +16,8 @@
 - pnpm 12.26.0（运行 `npm install -g pnpm@12.26.0` 安装）
 - Rust toolchain（通过 rustup 安装），原生桌面应用需要 Rust 1.97 或更新版本
 - Linux 构建原生桌面另需 GTK4、libadwaita 和 WebKitGTK 6.0 开发包
-- 锁定版本的 [NSH CLI](docs/architecture/nsh-frontend.md)（`v0.10.0`）会在 `pnpm install` 时自动安装到 `~/.nsh/bin` 并链接至 `node_modules/.bin/nsh`（也可手动执行 `pnpm run nsh:install`，或设置 `OPENBITFUN_SKIP_NSH_INSTALL=1` 跳过）
+- macOS DMG 打包需要 Python 3.11 或更新版本，并带有 pip。打包脚本会搜索 `python3`、带版本号的解释器、Homebrew、python.org、pyenv 和 uv；仅在需要指定解释器时设置 `OPENBITFUN_DMG_PYTHON`。
+- 锁定版本的 [NSH CLI](docs/architecture/nsh-frontend.md)（`v0.10.1`）会在 `pnpm install` 时自动安装到 `~/.nsh/bin` 并链接至 `node_modules/.bin/nsh`（也可手动执行 `pnpm run nsh:install`，或设置 `OPENBITFUN_SKIP_NSH_INSTALL=1` 跳过）
 
 OpenBitFun 将本地 JavaScript 构建和 CI 统一到 Node.js 22.12+。仓库里的
 GitHub Actions 升级使用的是兼容 Node.js 24 的 action runtime，但项目脚本
@@ -37,7 +38,7 @@ pnpm run check:build-prereqs -- --fix  # 尝试自动修复缺失的前置依赖
 
 - 缺少 `node_modules` 或 pnpm virtual store 损坏（修复：`pnpm install`）
 - 缺少 `src/apps/extension-host/dist` Bun 宿主入口（修复：`pnpm run plugin-host:prepare`）
-- 缺少或版本不匹配的锁定版 NSH CLI（`v0.10.0`，修复：`pnpm run nsh:install`）
+- 缺少或版本不匹配的锁定版 NSH CLI（`v0.10.1`，修复：`pnpm run nsh:install`）
 
 ### 安装依赖
 
@@ -45,12 +46,20 @@ pnpm run check:build-prereqs -- --fix  # 尝试自动修复缺失的前置依赖
 pnpm install
 ```
 
-`pnpm install` 还会自动校验并安装锁定版本的 NSH CLI（`v0.10.0`，SHA-256 校验）到 `~/.nsh/bin`，同时链接到 `node_modules/.bin/nsh`，因此所有 `pnpm run ...` 脚本与 `pnpm exec nsh ...` 无需额外配置 `PATH` 即可运行（离线或非 NSH 开发可设置 `OPENBITFUN_SKIP_NSH_INSTALL=1` 跳过）。如需在终端中直接执行裸 `nsh` 命令，可将 `~/.nsh/bin` 加入 `PATH`。
+`pnpm install` 还会自动校验并安装锁定版本的 NSH CLI（`v0.10.1`，SHA-256 校验）到 `~/.nsh/bin`，同时链接到 `node_modules/.bin/nsh`，因此所有 `pnpm run ...` 脚本与 `pnpm exec nsh ...` 无需额外配置 `PATH` 即可运行（离线或非 NSH 开发可设置 `OPENBITFUN_SKIP_NSH_INSTALL=1` 跳过）。如需在终端中直接执行裸 `nsh` 命令，可将 `~/.nsh/bin` 加入 `PATH`。
 
 pnpm 工作区统一使用根目录的 `pnpm-lock.yaml`，不要为工作区包提交
 `package-lock.json`。独立的 `packages/dsh-acp` npm 包与
 `src/apps/extension-host` Bun 宿主保留各自的锁文件和准备命令。
 生成的 `gen/` 目录（Data Tools、安装器、MiniApp shell）以及本地实施过程记录不进入 Git。
+
+#### 桌面构建下载与代理
+
+在仓库根目录，`pnpm dev` 和 `pnpm build` 分别对应 `desktop:dev` 和 `desktop:build`。首次构建 Web 包时，两者会复用已安装的同版本 NSH Web 运行时，或将校验过的压缩包缓存到 `target/nsh-runtime/<版本>/`。可用 `pnpm run desktop-nsh:web` 单独验证这一步，无需编译 Rust。
+
+- NSH CLI、Web 运行时和远程桌面组件优先使用系统 curl 下载。需要代理时可设置 `HTTPS_PROXY`。如果代理用私有 CA 签发 HTTPS 证书，可在系统中信任该 CA，或将 `CURL_CA_BUNDLE` 指向对应的 PEM 证书包。
+- 无法访问 GitHub 时，将报错中指定的原始文件（如 `nsh-web.tar.gz`）放在同一目录，将 `OPENBITFUN_DOWNLOAD_DIR` 设为该目录，再重跑原命令。本地文件也会核对仓库固定的 SHA-256，目录中缺少的文件仍会联网下载。
+- 只调试原生端时可执行 `pnpm run desktop:dev --no-web` 或 `pnpm run desktop:build --no-web`。后者会排除已有的 Web 包，生成的安装包不支持浏览器访问。
 
 ### 常用命令
 
@@ -69,7 +78,7 @@ pnpm run e2e:ui                     # 无界面 NSH UI 测试（cd src/nsh-ui &&
 pnpm run e2e:smoke                  # 在临时配置下启动已构建的应用，并通过 OBP 驱动
 ```
 
-> `pnpm install` 会自动准备锁定版本的 NSH CLI（`v0.10.0`）。`desktop:dev` 每次启动前都会重新构建。只迭代界面时可用 `pnpm run nsh-ui:dev` 获得热更新。详见 [`docs/architecture/nsh-frontend.md`](docs/architecture/nsh-frontend.md)。
+> `pnpm install` 会自动准备锁定版本的 NSH CLI（`v0.10.1`）。`desktop:dev` 每次启动前都会重新构建。只迭代界面时可用 `pnpm run nsh-ui:dev` 获得热更新。详见 [`docs/architecture/nsh-frontend.md`](docs/architecture/nsh-frontend.md)。
 
 两种启动器默认使用安装版的日常数据，包括已有模型设置、工作区和会话。
 需要独立测试数据时，显式添加 `--isolated-data`，数据保存在当前仓库的

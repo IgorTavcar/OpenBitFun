@@ -7,6 +7,12 @@ const DESKTOP = { width: 1440, height: 900, platform: "macos" as const };
 
 type Backend = ReturnType<typeof createBackend>;
 
+function expectCharacter(app: Awaited<ReturnType<typeof open>>, callId: string, launchId = callId) {
+  const card = "label:subagent-card-" + callId;
+  expect(app.shows(card + " >> text:" + resolveSubagentName(launchId))).toBe(true);
+  expect(app.shows(card + " >> id:subagent-avatar-" + resolveSubagentAvatarId(launchId))).toBe(true);
+}
+
 function withTurns(
   backend: Backend,
   turnsBySession: Record<string, unknown[]>,
@@ -100,7 +106,7 @@ test("a live card switches from the default character to the linked ACP child", 
   });
   const card = "label:subagent-card-spawn";
   await app.waitFor(card);
-  expect(app.shows(card + " >> text:" + resolveSubagentName("codex"))).toBe(true);
+  expectCharacter(app, "spawn");
   await app.host.send("openbitfun.event", {
     event: "agentic://subagent-session-linked",
     payload: { sessionId: "child", parentSessionId: turn.sessionId, parentDialogTurnId: turn.turnId,
@@ -274,10 +280,8 @@ test("parallel AgentSpawn cards surface directly in a grid between folded explor
   // Both subagent cards surface directly outside exploration folds with deterministic names, role, and model.
   await app.waitFor("label:subagent-card-spawn-1");
   await app.waitFor("label:subagent-card-spawn-2");
-  const expectedName1 = resolveSubagentName("child-session-1");
-  const expectedName2 = resolveSubagentName("child-session-2");
-  expect(app.texts()).toContain(expectedName1);
-  expect(app.texts()).toContain(expectedName2);
+  expectCharacter(app, "spawn-1");
+  expectCharacter(app, "spawn-2");
   expect(app.texts()).toContain("SwarmWorker");
   expect(app.texts()).toContain("deepseek-flash");
 
@@ -362,26 +366,27 @@ test("live AgentSpawn card transitions from Spawning -> Running -> Done -> Faile
     },
   });
 
-  // 1. Streaming parameters -> Spawning (incubating egg).
-  await app.host.send("openbitfun.event", {
+  // 1. The first frame has only a tool id. Even a split alias must not rename the egg.
+  const stream = (params?: string) => app.host.send("openbitfun.event", {
     event: "agentic://tool-event",
     payload: {
-      sessionId: "session-1",
-      turnId: "turn-live-sa",
-      roundId: "round-1",
+      sessionId: "session-1", turnId: "turn-live-sa", roundId: "round-1",
       toolEvent: {
-        event_type: "ParamsPartial",
-        tool_id: "spawn-live-1",
-        tool_name: "AgentSpawn",
-        params: '{"agent_id":"worker-a","agent_type":"SwarmWorker","model_id":"deepseek-flash"',
+        event_type: params ? "ParamsPartial" : "EarlyDetected",
+        tool_id: "spawn-live-1", tool_name: "AgentSpawn", params,
       },
     },
   });
-  await app.waitFor("label:subagent-card-spawn-live-1");
-  await app.waitFor("Spawning");
-  expect(app.texts()).toContain("SwarmWorker");
+  await stream();
+  await app.waitFor("label:subagent-card-spawn-live-1 >> text:Spawning");
+  expectCharacter(app, "spawn-live-1");
+  await stream('{"agent_id":"work');
+  expectCharacter(app, "spawn-live-1");
+  await stream('er-a","agent_type":"SwarmWorker","model_id":"deepseek-flash"');
+  await app.waitFor("label:subagent-card-spawn-live-1 >> text:SwarmWorker");
+  expectCharacter(app, "spawn-live-1");
 
-  // 2. Tool starts + child session links -> Running (hatches into lively IP character).
+  // 2. The host can start the tool well before the child link arrives.
   await app.host.send("openbitfun.event", {
     event: "agentic://tool-event",
     payload: {
@@ -401,6 +406,8 @@ test("live AgentSpawn card transitions from Spawning -> Running -> Done -> Faile
       },
     },
   });
+  await app.waitFor("label:subagent-card-spawn-live-1 >> text:Running");
+  expectCharacter(app, "spawn-live-1");
   await app.host.send("openbitfun.event", {
     event: "agentic://subagent-session-linked",
     payload: {
@@ -429,7 +436,7 @@ test("live AgentSpawn card transitions from Spawning -> Running -> Done -> Faile
 
   // Even though AgentSpawn returned `{ status: "started" }`, the card remains Running while the child executes.
   await app.waitFor("Running");
-  expect(app.texts()).toContain(resolveSubagentName("child-live-1"));
+  expectCharacter(app, "spawn-live-1");
 
   // 3. Child session completes -> card transitions cleanly out of Running.
   await app.host.send("openbitfun.event", {
@@ -441,6 +448,7 @@ test("live AgentSpawn card transitions from Spawning -> Running -> Done -> Faile
     payload: { sessionId: "child-live-1", turnId: "child-t1", success: true },
   });
   await app.waitUntil(() => !app.texts().includes("Running"));
+  expectCharacter(app, "spawn-live-1");
   expect(app.texts().some(t => t === "Done" || /^\d+(?:\.\d+)?\s*(?:ms|s)$/.test(t))).toBe(true);
 
   // 4. Spawn a second worker whose child turn fails -> Failed.
@@ -466,6 +474,7 @@ test("live AgentSpawn card transitions from Spawning -> Running -> Done -> Faile
       parentDialogTurnId: "turn-live-sa",
       parentToolCallId: "spawn-live-2",
       agentType: "SwarmWorker",
+      focusedReviewDisplayLabel: "Review worker",
     },
   });
   await app.host.send("openbitfun.event", {
@@ -477,6 +486,69 @@ test("live AgentSpawn card transitions from Spawning -> Running -> Done -> Faile
     payload: { sessionId: "child-live-2", turnId: "child-t2", error: "Rate limited" },
   });
   await app.waitFor("Failed");
+  expect(app.shows("label:subagent-card-spawn-live-2 >> text:Review worker")).toBe(true);
+  expectCharacter(app, "spawn-live-2");
+});
+
+test("reopened turns keep the launch character even when lineage points to a later input", async () => {
+  resetSubagentLinkStore();
+  const backend = createBackend();
+  const calls = [["spawn-live-1", "AgentSpawn"], ["follow-up", "AgentSendInput"]] as const;
+  withTurns(backend, { "session-1": calls.map(([id, toolName]) => ({
+    turnId: "turn-" + id,
+    userMessage: { id: "u-" + id, content: "Review the workspace" },
+    modelRounds: [{ toolItems: [{
+      id, toolName, status: "completed", subagentSessionId: "child-live-1",
+      toolCall: { input: { agent_id: "worker-a", prompt: "Audit backend crates" } },
+      toolResult: { result: { status: "started", agent_id: "worker-a" }, success: true },
+    }] }],
+  })) }, { "session-1": { sessions: [{
+    sessionId: "child-live-1", parentSessionId: "session-1", parentToolCallId: "follow-up",
+    agentId: "worker-a", agentType: "SwarmWorker", status: "completed",
+  }] } });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  await app.waitFor("label:subagent-card-follow-up >> text:SwarmWorker");
+  expectCharacter(app, "spawn-live-1");
+  expectCharacter(app, "follow-up", "spawn-live-1");
+});
+
+test("a streamed follow-up waits for the full alias and reuses the original fork character", async () => {
+  resetSubagentLinkStore();
+  const backend = createBackend();
+  withTurns(backend, { "session-1": [{
+    turnId: "agents", userMessage: { content: "Review the workspace" },
+    modelRounds: [{ toolItems: ["work", "worker"].map(alias => ({
+      id: "fork-" + alias, toolName: "AgentFork", status: "completed",
+      toolCall: { input: { agent_id: alias, prompt: "Inspect the code" } },
+      toolResult: { result: { status: "started", agent_id: alias }, success: true },
+    })) }],
+  }] });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  await app.waitFor("label:subagent-card-fork-worker");
+  const turn = { sessionId: "session-1", turnId: "continue" };
+  await app.host.send("openbitfun.event", {
+    event: "agentic://dialog-turn-started", payload: { ...turn, userInput: "Follow up" },
+  });
+  const send = (event_type: string, params: unknown) => app.host.send("openbitfun.event", {
+    event: "agentic://tool-event", payload: { ...turn, roundId: "round", toolEvent: {
+      tool_id: "send", tool_name: "AgentSendInput", event_type, params,
+    } },
+  });
+  await send("ParamsPartial", '{"agent_id":"work');
+  await app.waitFor("label:subagent-card-send >> id:subagent-followup");
+  await send("ParamsPartial", 'er","prompt":"Recheck');
+  await app.waitFor("label:subagent-card-send >> text:Recheck");
+  expectCharacter(app, "send", "fork-worker");
+  await send("Started", { agent_id: "worker", prompt: "Recheck the fix" });
+  await app.host.send("openbitfun.event", {
+    event: "agentic://subagent-session-linked",
+    payload: { sessionId: "fork-child", parentSessionId: turn.sessionId, parentToolCallId: "send",
+      agentType: "Explore", modelId: "fast" },
+  });
+  await app.waitFor("label:subagent-card-send >> text:fast");
+  expectCharacter(app, "send", "fork-worker");
 });
 
 for (const parentToolCallId of ["provider-42", "external-live-brand-worker"]) {

@@ -173,7 +173,7 @@ impl Tool for GlobTool {
     async fn description(&self) -> OpenBitFunResult<String> {
         Ok(r#"Fast file-name glob search (returns up to 100 matching paths).
 - Supports patterns like `**/*.js` or `src/**/*.ts`; absolute patterns search from their static parent directory.
-- Omit `path` to search the active workspace (never pass placeholders like `/workspace`). Accepts workspace-relative paths, workspace absolute paths, or exact `openbitfun://...` URIs."#
+- Omit `path` to search the active workspace (never pass placeholders like `/workspace`). Accepts workspace-relative paths, absolute paths on the workspace host, or exact `openbitfun://...` URIs."#
             .to_string())
     }
 
@@ -275,7 +275,13 @@ impl Tool for GlobTool {
         }
 
         if resolved.uses_remote_workspace_backend() {
-            if workspace_search_feature_enabled().await {
+            let remote_within_workspace = context.workspace.as_ref().is_some_and(|workspace| {
+                crate::agentic::tools::restrictions::is_remote_posix_path_within_root(
+                    &effective_glob.search_path,
+                    &workspace.root_path_string(),
+                )
+            });
+            if remote_within_workspace && workspace_search_feature_enabled().await {
                 let remote_workspace_glob_result = async {
                     let workspace_root = context
                         .workspace
@@ -735,18 +741,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_absolute_pattern_outside_workspace_is_rejected() {
-        let error = GlobTool::new()
+    async fn remote_absolute_pattern_outside_workspace_is_allowed_to_reach_provider() {
+        let result = GlobTool::new()
             .call_impl(
                 &json!({ "pattern": "/etc/*.conf" }),
                 &remote_context("/workspace"),
             )
-            .await
-            .expect_err("external remote pattern should be rejected");
+            .await;
 
-        assert!(error
-            .to_string()
-            .contains("resolves outside current workspace"));
+        // With no remote workspace services attached in this unit fixture, the tool
+        // should no longer fail with a workspace-confinement error.
+        if let Err(error) = result {
+            assert!(
+                !error.to_string().contains("outside current workspace"),
+                "unexpected workspace confinement error: {error}"
+            );
+        }
     }
 
     #[test]

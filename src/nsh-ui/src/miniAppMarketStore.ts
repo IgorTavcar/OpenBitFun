@@ -18,7 +18,7 @@ import { isCommandUnavailable } from "./hostCommands";
 import { isAuthRequiredError, tr } from "./i18n";
 import { isAccountSignedIn, loadAccountState } from "./homeStore";
 import { loadSpaces, localizedSpace, normalizeSpaceLocales, type SpaceMeta } from "./spacesStore";
-import { activeWorkspace, deviceContext } from "./state";
+import { deviceContext } from "./state";
 import { pushToast } from "./ui/overlays";
 
 // "cards": the device's desktop cards under Library › Spaces (wave 22, P4).
@@ -768,17 +768,12 @@ export function marketInstalledYanked(): boolean {
 }
 
 /**
- * Why this listing cannot be installed or opened here, or "". A Space that
- * reads or writes `{workspace}` runs against a local workspace; the desktop
- * refuses it in a remote one, and so does this view.
+ * Why this listing cannot be installed or opened here, or "". Spaces install
+ * onto the active device regardless of whether the currently focused workspace
+ * is local or remote.
  */
-export function marketWorkspaceBlockedReason(detail: MarketListing | null = marketDetail()): string {
-  if (!detail) return "";
-  const workspace = activeWorkspace();
-  if (!workspace || workspace.workspaceKind !== "remote") return "";
-  const fs = detail.permissions.fs ?? {};
-  const paths = [...(fs.read ?? []), ...(fs.write ?? [])];
-  return paths.includes("{workspace}") ? tr("market.remoteWorkspaceUnsupported") : "";
+export function marketWorkspaceBlockedReason(_detail: MarketListing | null = marketDetail()): string {
+  return "";
 }
 
 const PERMISSION_PREFIX = "Permission confirmation required:";

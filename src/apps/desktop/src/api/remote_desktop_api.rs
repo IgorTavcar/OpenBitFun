@@ -22,7 +22,8 @@ use openbitfun_product_domains::remote_desktop::{
     RemoteDesktopControlResponse, RemoteDesktopHostStatusResponse,
     RemoteDesktopLocalViewerCloseRequest, RemoteDesktopLocalViewerCloseResponse,
     RemoteDesktopLocalViewerOpenRequest, RemoteDesktopLocalViewerOpenResponse,
-    RemoteDesktopOpenRequest, RemoteDesktopOpenResponse, RemoteDesktopTransportMode,
+    RemoteDesktopOpenRequest, RemoteDesktopOpenResponse, RemoteDesktopSetUnlockRequest,
+    RemoteDesktopTransportMode, RemoteDesktopUnlockStatusResponse,
     REMOTE_DESKTOP_HOST_INDICATOR_EVENT,
 };
 use openbitfun_remote_desktop::host::{LinkProvider, RemoteDesktopHostManager};
@@ -66,12 +67,26 @@ fn viewer_manager() -> &'static Arc<MoonlightViewerManager> {
 /// Immediately terminates any active incoming Remote Desktop sessions (called when the
 /// user turns off "Allow other devices to control this device" or during host shutdown).
 pub fn close_all_host_sessions(remote_control_allowed: bool) {
-    host_manager().close_all(remote_control_allowed);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let mgr = Arc::clone(host_manager());
+        handle.spawn(async move {
+            mgr.close_all(remote_control_allowed).await;
+        });
+    } else {
+        host_manager().close_all_sync(remote_control_allowed);
+    }
 }
 
 /// Closes any outbound local Moonlight-Web viewer bridges (e.g. on sign-out or quit).
 pub fn close_all_local_viewers() {
-    viewer_manager().close_all();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let mgr = Arc::clone(viewer_manager());
+        handle.spawn(async move {
+            mgr.close_all().await;
+        });
+    } else {
+        viewer_manager().close_all_sync();
+    }
 }
 
 /// Reports host Remote Desktop capabilities and Sunshine/Moonlight sidecar availability.
@@ -95,14 +110,15 @@ pub async fn remote_desktop_open(
         .await
 }
 
-/// Applies live controls (including zero-PIN Sunshine pairing via `submit_pair_pin` and `get_stats`).
+/// Applies live controls (zero-PIN pairing, stats polling, and optional remote unlock).
 // @backend-command
 pub async fn remote_desktop_control(
     request: RemoteDesktopControlRequest,
 ) -> Result<RemoteDesktopControlResponse, String> {
+    let allowed = device::remote_control_allowed().unwrap_or(false);
     let provider = DesktopLinkProvider;
     host_manager()
-        .control_session(request, Some(&provider))
+        .control_session(request, allowed, Some(&provider))
         .await
 }
 
@@ -112,7 +128,7 @@ pub async fn remote_desktop_close(
     request: RemoteDesktopCloseRequest,
 ) -> Result<RemoteDesktopCloseResponse, String> {
     let allowed = device::remote_control_allowed().unwrap_or(false);
-    Ok(host_manager().close_session(request, allowed))
+    Ok(host_manager().close_session(request, allowed).await)
 }
 
 /// Returns active incoming sessions controlling THIS device (`ControllerLocal`).
@@ -120,6 +136,21 @@ pub async fn remote_desktop_close(
 pub async fn remote_desktop_host_status() -> Result<RemoteDesktopHostStatusResponse, String> {
     let allowed = device::remote_control_allowed().unwrap_or(false);
     Ok(host_manager().host_status(allowed))
+}
+
+/// Returns non-sensitive local "Allow unlocking this device" status (`ControllerLocal`).
+// @backend-command
+pub async fn remote_desktop_unlock_status() -> Result<RemoteDesktopUnlockStatusResponse, String> {
+    Ok(host_manager().unlock_manager().status().await)
+}
+
+/// Enables or disables local "Allow unlocking this device" (`ControllerLocal`).
+/// Password is validated locally, encrypted strictly on this device, and wiped immediately on disable.
+// @backend-command
+pub async fn remote_desktop_set_unlock(
+    request: RemoteDesktopSetUnlockRequest,
+) -> Result<RemoteDesktopUnlockStatusResponse, String> {
+    host_manager().unlock_manager().configure(request).await
 }
 
 /// Opens a local Moonlight-Web viewer (`ControllerLocal`) connected to `request.target_device_id`'s
@@ -151,6 +182,7 @@ pub async fn remote_desktop_local_viewer_open(
         controller_name: controller_name.clone(),
         controller_device_id: local_device_id,
         sunshine_base_port: preferred_slot,
+        host_viewer: false,
         config: config.clone(),
     };
 
@@ -165,12 +197,16 @@ pub async fn remote_desktop_local_viewer_open(
     let opened: RemoteDesktopOpenResponse = serde_json::from_value(fleet_resp)
         .map_err(|e| format!("invalid remote_desktop_open response: {e}"))?;
 
-    let sunshine_base_port = opened.sunshine_base_port.ok_or_else(|| {
-        "remote_desktop_upgrade_required: target device is running an older build without Sunshine support"
-            .to_string()
-    })?;
+    let sunshine_base_port = opened
+        .sunshine_base_port
+        .ok_or_else(|| "target host did not return a Sunshine base port".to_string())?;
 
     let tunnel_link = if same_host { None } else { link };
+    let clipboard_endpoint = if same_host {
+        None
+    } else {
+        opened.clipboard_port.zip(opened.clipboard_token)
+    };
     let session_id = opened.session_id.clone();
     let target_for_pin = target_id.clone();
     let session_for_pin = session_id.clone();
@@ -182,6 +218,7 @@ pub async fn remote_desktop_local_viewer_open(
             session_id.clone(),
             target_id.clone(),
             sunshine_base_port,
+            clipboard_endpoint,
             &config,
             move |pin| async move {
                 let ctrl_req = RemoteDesktopControlRequest {
@@ -203,8 +240,8 @@ pub async fn remote_desktop_local_viewer_open(
         )
         .await;
 
-    let (viewer_id, viewer_url) = match open_result {
-        Ok(pair) => pair,
+    let (viewer_id, viewer_url, clipboard_channel_connected) = match open_result {
+        Ok(triple) => triple,
         Err(err) => {
             // Clean up host session on viewer setup failure so Sunshine does not stay orphaned.
             let _ = crate::fleet::fleet_api::fleet_call_typed(FleetCallRequest {
@@ -232,6 +269,9 @@ pub async fn remote_desktop_local_viewer_open(
         chroma_444: opened.chroma_444,
         active_display: opened.active_display,
         displays: opened.displays,
+        unlocked_automatically: opened.unlocked_automatically,
+        allow_unlock_device: opened.capabilities.allow_unlock_device,
+        clipboard_channel_connected,
     })
 }
 
@@ -241,7 +281,7 @@ pub async fn remote_desktop_local_viewer_close(
     request: RemoteDesktopLocalViewerCloseRequest,
 ) -> Result<RemoteDesktopLocalViewerCloseResponse, String> {
     let target = viewer_manager().session_target(&request.viewer_id);
-    let closed = viewer_manager().close(&request.viewer_id);
+    let closed = viewer_manager().close(&request.viewer_id).await;
     if let Some((session_id, target_device_id)) = target {
         let _ = crate::fleet::fleet_api::fleet_call_typed(FleetCallRequest {
             target: Some(target_device_id),

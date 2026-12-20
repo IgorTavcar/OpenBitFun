@@ -3,6 +3,7 @@ import { cleanup, computed, createAnimatedValue, effect, Image, lifecycle, reduc
 import { ink, sizeToken, space, TextLabel, token, useAppearance, uiFontWeight } from "./appearance";
 import { desktopWheelLineHeight } from "./motion";
 import { cardFrameStyle } from "./surfaces";
+import { resolveTooltipElement } from "./tooltipBubble";
 
 type SurfaceStyle = StyleProp<ViewStyle>;
 
@@ -324,7 +325,7 @@ export function OverflowText(props: { children: string; title?: string; lines?: 
   const fade = () => (props.lines ?? 1) === 1 && props.overflowStyle === "fade";
   const overflows = () => available() > 0 && natural() > available() + 1;
   const marquee = () => (props.behavior ?? "marquee") === "marquee" && (props.lines ?? 1) === 1;
-  return <View testID={props.testID} tooltip={(props.title ?? (hovered() && overflows() ? props.children : "")) || undefined}
+  return <View testID={props.testID} tooltip={resolveTooltipElement((props.title ?? (hovered() && overflows() ? props.children : "")) || undefined)}
     onMouseEnter={() => hovered.set(true)} onMouseLeave={() => hovered.set(false)}
     onLayout={event => available.set(event.bounds.size.width)}
     style={[{ minWidth: 0, flexShrink: 1, overflow: "hidden",

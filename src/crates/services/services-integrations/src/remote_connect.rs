@@ -648,20 +648,12 @@ fn is_remote_absolute_workspace_path(path: &str) -> bool {
 
 pub fn resolve_remote_workspace_path(raw: &str, workspace_root: Option<&Path>) -> Option<PathBuf> {
     let stripped = strip_remote_workspace_path_prefix(raw);
+    if is_remote_absolute_workspace_path(stripped) {
+        return std::fs::canonicalize(PathBuf::from(stripped)).ok();
+    }
     let workspace_root = workspace_root?;
     let canonical_root = std::fs::canonicalize(workspace_root).ok()?;
-    let candidate = if is_remote_absolute_workspace_path(stripped) {
-        PathBuf::from(stripped)
-    } else {
-        canonical_root.join(stripped)
-    };
-    let canonical_candidate = std::fs::canonicalize(candidate).ok()?;
-
-    if canonical_candidate.starts_with(&canonical_root) {
-        Some(canonical_candidate)
-    } else {
-        None
-    }
+    std::fs::canonicalize(canonical_root.join(stripped)).ok()
 }
 
 pub fn detect_remote_mime_type(path: &Path) -> &'static str {

@@ -126,6 +126,22 @@ interface NativeEntryRanking {
   entryCandidates(): Promise<string>;
 }
 
+/** The module's loopback TCP tunnel for Remote Desktop streaming over OpenBitFun Link. */
+interface NativeTcpTunnel {
+  openTcpTunnel(targetDeviceId: string, remotePort: number): Promise<string>;
+  closeTcpTunnel(tunnelId: number): Promise<void>;
+}
+
+export function readTcpTunnel(value: unknown): { tunnelId: number; localPort: number } {
+  const item = record(value);
+  const tunnelId = count(item.tunnelId);
+  const localPort = count(item.localPort);
+  if (tunnelId === null || localPort === null || localPort <= 0) {
+    throw new ControllerError("unavailable", "The native controller returned an invalid Remote Desktop tunnel.");
+  }
+  return { tunnelId, localPort };
+}
+
 /** The module answers the ranked device ids, best first. */
 export function readEntryCandidates(value: unknown): string[] {
   const list = Array.isArray(value) ? value : Array.isArray(record(value).entryCandidates) ? (record(value).entryCandidates as unknown[]) : [];
@@ -214,6 +230,24 @@ export const nativeController: ControllerPort = {
   // older module has no ranking and the app connects to one device as before.
   ...(typeof (Controller as { entryCandidates?: unknown }).entryCandidates === "function"
     ? { entryCandidates: () => portCall(() => (Controller as unknown as NativeEntryRanking).entryCandidates(), readEntryCandidates) }
+    : {}),
+  ...(typeof (Controller as { openTcpTunnel?: unknown }).openTcpTunnel === "function"
+    ? {
+        remoteDesktopTunnel: {
+          open: (targetDeviceId: string, remotePort: number) =>
+            portCall(
+              () => (Controller as unknown as NativeTcpTunnel).openTcpTunnel(targetDeviceId, remotePort),
+              readTcpTunnel,
+            ),
+          close: async (tunnelId: number) => {
+            try {
+              await (Controller as unknown as NativeTcpTunnel).closeTcpTunnel(tunnelId);
+            } catch {
+              // Ignore teardown errors when the tunnel or controller runtime already closed.
+            }
+          },
+        },
+      }
     : {}),
 };
 

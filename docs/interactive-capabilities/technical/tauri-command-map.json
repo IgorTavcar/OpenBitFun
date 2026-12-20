@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "generatedFrom": "src/shared/interactive-capabilities/catalog.json",
-  "catalogDigest": "20855011d5fe66dd1e7be2aac06ff16c9edda5892ca8fc8f9f69332349bd8df7",
-  "commandCount": 749,
+  "catalogDigest": "46e3e8f7e4bfdb6ec5c8d201e13e47e4d9f798ecef1172745ec105ef8a28f82f",
+  "commandCount": 751,
   "coverage": {
-    "commandCount": 749,
-    "documentedCommandCount": 654,
+    "commandCount": 751,
+    "documentedCommandCount": 656,
     "implementationCommandCount": 95,
     "implementationDigest": "298ff97393760cfc4804040fb814b52e55df73729c97fd47a3a039ef6b531c84"
   },
@@ -7463,8 +7463,8 @@
       "visibility": "implementation",
       "rustPath": "paste_files",
       "sourceFile": "src/apps/desktop/src/api/clipboard_file_api.rs",
-      "signature": "fn paste_files(request: PasteFilesRequest) -> Result<PasteFilesResponse, String>",
-      "remoteWorkspacePolicy": "RemoteUnsupported"
+      "signature": "fn paste_files( app_handle: HostHandle, request: PasteFilesRequest, ) -> Result<PasteFilesResponse, String>",
+      "remoteWorkspacePolicy": "RemoteRouted"
     },
     {
       "id": "plan_external_hook_import_command",
@@ -8263,6 +8263,38 @@
       "rustPath": "api::remote_desktop_api::remote_desktop_open",
       "sourceFile": "src/apps/desktop/src/api/remote_desktop_api.rs",
       "signature": "fn remote_desktop_open( request: RemoteDesktopOpenRequest, ) -> Result<RemoteDesktopOpenResponse, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "remote_desktop_set_unlock",
+      "moduleId": "remote_desktop",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [
+        "feature.remote-connect:remote-desktop"
+      ],
+      "visibility": "documented",
+      "rustPath": "api::remote_desktop_api::remote_desktop_set_unlock",
+      "sourceFile": "src/apps/desktop/src/api/remote_desktop_api.rs",
+      "signature": "fn remote_desktop_set_unlock( request: RemoteDesktopSetUnlockRequest, ) -> Result<RemoteDesktopUnlockStatusResponse, String>",
+      "remoteWorkspacePolicy": "WorkspaceAgnostic"
+    },
+    {
+      "id": "remote_desktop_unlock_status",
+      "moduleId": "remote_desktop",
+      "capabilityId": "feature.remote-connect",
+      "capabilityIds": [
+        "feature.remote-connect"
+      ],
+      "documentedItemIds": [
+        "feature.remote-connect:remote-desktop"
+      ],
+      "visibility": "documented",
+      "rustPath": "api::remote_desktop_api::remote_desktop_unlock_status",
+      "sourceFile": "src/apps/desktop/src/api/remote_desktop_api.rs",
+      "signature": "fn remote_desktop_unlock_status() -> Result<RemoteDesktopUnlockStatusResponse, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {

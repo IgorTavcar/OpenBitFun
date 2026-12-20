@@ -4202,7 +4202,7 @@ export function runManifestParserSelfTest({
         'ensure_current_workspace_runtime',
         'resolve_tool_path',
         'enforce_path_operation',
-        'workspace_path_resolution_rejects_absolute_paths_outside_remote_workspace',
+        'workspace_path_resolution_allows_absolute_paths_outside_remote_workspace',
         'runtime_uri_resolution_rejects_different_workspace_scope',
         'path_policy_allows_only_configured_local_roots',
         'tool_call_runtime_hook_returns_cancelled_before_impl_completes',

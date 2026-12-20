@@ -6,7 +6,7 @@ import { compactLayout, elevationShadow, layout, palette, radii, space, textStyl
 import { closeImageLightbox, lightboxImage, LiveImage, openImageLightboxFromRef } from "./ImageLightbox";
 import { Icon } from "./icons";
 import { tactileActiveStyle } from "./motion";
-import { Button, focusRingStyle, IconButton, InlineBanner } from "./primitives";
+import { Button, focusRingStyle, IconButton, InlineBanner, resolveTooltip } from "./primitives";
 
 /** Image uses contain, so the pointer must account for both letterboxing
  * and the target's own (possibly negative) desktop origin. */
@@ -99,7 +99,7 @@ export function ComputerUsePreview(props: {
           borderColor: palette().borderSubtle, overflow: "hidden" }}>
         <If when={!!status()}>
           <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 0, gap: space.xs, padding: space.sm }}>
-            <View {...drag.panHandlers} testID="computer-use-drag-handle" tooltip={title()}
+            <View {...drag.panHandlers} testID="computer-use-drag-handle" tooltip={resolveTooltip(title())}
               style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: space.sm,
                 alignSelf: "stretch", cursor: "grab", userSelect: "none" }}>
               <Icon name="monitor" size={space.lg} color={palette().textSecondary} />

@@ -309,9 +309,17 @@ export interface ControllerLaunchState {
   failure: ControllerError | null;
 }
 
+/** Loopback TCP tunnel over OpenBitFun Link for mobile Remote Desktop streaming. */
+export interface ControllerTcpTunnel {
+  open(targetDeviceId: string, remotePort: number): Promise<{ tunnelId: number; localPort: number }>;
+  close(tunnelId: number): Promise<void>;
+}
+
 export interface ControllerPort {
   readonly kind: ControllerKind;
   readonly github?: ControllerGitHubSignIn;
+  /** Optional Link TCP tunnel for mobile native apps (iOS / Android / HarmonyOS). */
+  readonly remoteDesktopTunnel?: ControllerTcpTunnel;
   /** The account this controller is still signed in to, or `null`. */
   restore(): Promise<ControllerAccount | null>;
   /** Sends a sign-in code to `email`. `locale` is the email's language (`en-US`, `zh-CN`, ...). */

@@ -41,6 +41,7 @@ import {
   resolveAcpSubagent,
   resolveSubagentName,
   resolveSubagentPhaseOffset,
+  subagentArguments,
 } from "../subagentIdentity";
 import {
   childSubagentRuntimeState,
@@ -63,7 +64,7 @@ import {
   uiFontWeight,
 } from "../theme";
 import { detailedToolCall, loadToolDetail } from "../toolDetailStore";
-import { normalizeToolName, toolInputRecord } from "../toolPresentation";
+import { normalizeToolName } from "../toolPresentation";
 import { stateBorderColor, stateColor } from "./fleet";
 import { Icon } from "./icons";
 import { ProductBrandIcon } from "./ProductBrandIcon";
@@ -139,17 +140,10 @@ function resolveSubagentCardModel(
   live: boolean,
   turnId?: string,
 ): ResolvedSubagentCardModel {
-  const rawInput = toolInputRecord(call.input);
+  const { input, agentId, normalized, isFollowup } = subagentArguments(call);
   const result = asRecord(call.result);
   const toolCallId = call.id?.trim() || "";
-  const normalized = normalizeToolName(call.name);
-  const isFollowup = normalized === "agentsendinput";
   const isBackgroundCall = normalized === "agentspawn" || normalized === "agentfork" || isFollowup;
-  // Codex keeps the MCP envelope in both live calls and saved turns.
-  const input = isBackgroundCall && rawInput.arguments
-    ? { ...rawInput, ...toolInputRecord(rawInput.arguments) }
-    : rawInput;
-  const agentId = firstString(input, ["agent_id", "agentId"]) || firstString(result, ["agent_id", "agentId"]);
   const followupAgentId = isFollowup ? agentId : "";
 
   const inputType = firstString(input, ["agent_type", "agentType", "subagent_type", "subagentType"]);
@@ -172,23 +166,24 @@ function resolveSubagentCardModel(
   ) ?? (!directSessionId && externalId ? lineageEntryForSubagent(parentSessionKey, externalId) : null);
   const linkedSessionId = liveLink?.childSessionId || lineage?.sessionId || directSessionId || "";
 
-  const fallbackAlias =
-    agentId ||
-    toolCallId ||
-    call.detail ||
-    call.name;
-  const identitySeed = linkedSessionId || fallbackAlias;
+  // The launch call id is already present on the egg and survives history reload.
+  // Child links, streaming aliases and display labels may arrive much later.
+  // A follow-up awaiting its target (or an older page) must not invent a new character.
+  const identitySeed = isFollowup
+    ? call.subagentLaunchId ?? ""
+    : toolCallId || directSessionId || agentId || call.name;
   const avatarId = resolveSubagentAvatarId(identitySeed);
   const acp = resolveAcpSubagent(inputType, liveLink?.agentType, lineage?.subagentType, lineage?.agentType);
   const name = acp
     ? acp.name || acpClientLabelOnDevice(acp.clientId, deviceId)
-    : liveLink?.focusedReviewDisplayLabel?.trim() || resolveSubagentName(identitySeed);
+    : resolveSubagentName(identitySeed);
   const inputPrompt = typeof input.prompt === "string" ? input.prompt : "";
   const description = firstString(input, ["description"]);
   const prompt = inputPrompt.trim() || description;
   const role = acp
     ? (description || prompt || "ACP").split("\n", 1)[0].trim()
-    : lineage?.subagentType?.trim() ||
+    : liveLink?.focusedReviewDisplayLabel?.trim() ||
+      lineage?.subagentType?.trim() ||
       lineage?.agentType?.trim() ||
       liveLink?.agentType?.trim() ||
       inputType ||
@@ -456,6 +451,7 @@ function SubagentCardItem(props: {
       style={[cardStyle(), enterMotion?.style]}
     >
       <View
+        testID={model().acp || !model().identitySeed ? undefined : `subagent-avatar-${model().avatarId}`}
         style={{
           width: 40,
           height: 40,
@@ -466,17 +462,19 @@ function SubagentCardItem(props: {
         }}
       >
         <If when={model().acp} else={
-          <SubagentCharacterCanvas
-            id={() => model().avatarId}
-            size={40}
-            state={() => model().state}
-            phaseOffset={phaseOffset}
-            hovered={hovered}
-            pressed={pressed}
-            nodSeq={nodSeq}
-            suppressMotion={suppressCharMotion}
-            overflowPad={6}
-          />
+          <If when={model().identitySeed} else={<Icon name="message-circle" size={22} testID="subagent-followup" />}>
+            <SubagentCharacterCanvas
+              id={() => model().avatarId}
+              size={40}
+              state={() => model().state}
+              phaseOffset={phaseOffset}
+              hovered={hovered}
+              pressed={pressed}
+              nodSeq={nodSeq}
+              suppressMotion={suppressCharMotion}
+              overflowPad={6}
+            />
+          </If>
         }>
           {acp => <AcpSubagentIcon productId={acp().productId} />}
         </If>
@@ -706,7 +704,11 @@ function SubagentDetailDrawer(props: {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
-          <If when={props.model().acp} else={<CharacterArt id={props.model().avatarId} size={22} />}>
+          <If when={props.model().acp} else={
+            <If when={props.model().identitySeed} else={<Icon name="message-circle" size={15} />}>
+              <CharacterArt id={props.model().avatarId} size={22} />
+            </If>
+          }>
             {acp => <AcpSubagentIcon productId={acp().productId} detail />}
           </If>
           <Text

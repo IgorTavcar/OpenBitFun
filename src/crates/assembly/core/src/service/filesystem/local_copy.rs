@@ -127,7 +127,17 @@ pub struct PasteFilesRequest {
     pub workspace_id: Option<String>,
     pub source_paths: Vec<String>,
     pub target_directory: String,
+    #[serde(default)]
     pub is_cut: bool,
+    /// Owning device ID of `source_paths` when pasting from another fleet device.
+    #[serde(default)]
+    pub source_device_id: Option<String>,
+    /// Owning workspace ID of `source_paths` when pasting from another or remote workspace.
+    #[serde(default)]
+    pub source_workspace_id: Option<String>,
+    /// Optional progress correlation ID emitted via `explorer_import_progress`.
+    #[serde(default)]
+    pub transfer_id: Option<String>,
 }
 
 pub async fn paste_files(request: PasteFilesRequest) -> Result<PasteFilesResponse, String> {
@@ -417,6 +427,9 @@ mod remote_guard_tests {
             source_paths: vec![source.to_string_lossy().to_string()],
             target_directory: format!("{REMOTE_ROOT}/src"),
             is_cut: true,
+            source_device_id: None,
+            source_workspace_id: None,
+            transfer_id: None,
         })
         .await
         .expect_err("remote paste target must be refused");

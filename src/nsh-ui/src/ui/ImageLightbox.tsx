@@ -109,6 +109,7 @@ interface ImageViewerToolbarProps {
   onClose?: () => void;
   onRotate: () => void;
   fileName?: string;
+  exportTitle?: string;
   canExport: boolean;
   onExpand?: () => void;
   captureExpandButton: (node: ViewRef) => void;
@@ -118,6 +119,19 @@ function imageExportName(value: string): string {
   const cleaned = value.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim().replace(/[. ]+$/, "");
   if (!cleaned) return "image";
   return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(cleaned) ? `_${cleaned}` : cleaned;
+}
+
+function resolveImageExportFileName(fileName: string | undefined, title: string | undefined, mimeType: string): string {
+  const base = imageExportName(fileName || title || "image");
+  if (/\.[a-z\d]{2,5}$/i.test(base)) return base;
+  const rawExt = mimeType.split("/")[1]?.split("+")[0]?.toLowerCase() || "png";
+  const ext = rawExt === "jpeg" ? "jpg" : rawExt.replace(/[^a-z\d]/g, "") || "png";
+  return `${base}.${ext}`;
+}
+
+function hasExportableImageDataUrl(src: string): boolean {
+  const separator = src.indexOf(",");
+  return separator > 0 && separator < src.length - 1 && /^data:(image\/[a-z\d.+-]+);base64$/i.test(src.slice(0, separator));
 }
 
 function ImageViewerToolbar(props: ImageViewerToolbarProps) {
@@ -152,7 +166,7 @@ function ImageViewerToolbar(props: ImageViewerToolbarProps) {
   };
 
   async function exportImage() {
-    if (!fileExport || !props.fileName || !props.canExport || exporting()) return;
+    if (!fileExport || !props.canExport || exporting()) return;
     const src = props.src();
     const separator = src.indexOf(",");
     const header = /^data:(image\/[a-z\d.+-]+);base64$/i.exec(src.slice(0, separator));
@@ -160,8 +174,10 @@ function ImageViewerToolbar(props: ImageViewerToolbarProps) {
     exporting.set(true);
     try {
       const outcome = await fileExport.run({
-        title: exportLabel(), fileName: imageExportName(props.fileName),
-        mimeType: header[1], base64: src.slice(separator + 1),
+        title: exportLabel(),
+        fileName: resolveImageExportFileName(props.fileName, props.exportTitle, header[1]),
+        mimeType: header[1],
+        base64: src.slice(separator + 1),
       });
       if (outcome === "started") pushToast(tr("files.imageDownloadStarted"), "info");
     } catch (error) {
@@ -290,7 +306,7 @@ function ImageViewerToolbar(props: ImageViewerToolbarProps) {
         onPress={() => void copyImage()}
       />
 
-      <If when={Boolean(props.fileName && fileExport)}>
+      <If when={Boolean(fileExport && (props.fileName || hasExportableImageDataUrl(props.src())))}>
         <IconButton icon={share ? "upload" : "download"} size="xs" tooltip={exportLabel()}
           accessibilityLabel={share ? "image-share" : "image-download"} disabled={!props.canExport || exporting()}
           onPress={() => void exportImage()} />
@@ -353,6 +369,7 @@ export interface ImageViewerSurfaceProps {
   imageAccessibilityLabel?: () => string;
   view: ImageViewState;
   fileName?: string;
+  exportTitle?: string;
   showClose?: boolean;
   onClose?: () => void;
   onBackdropPress?: () => void;
@@ -421,6 +438,7 @@ export function ImageViewerSurface(props: ImageViewerSurfaceProps) {
     onZoomChange={props.view.zoom.set}
     onRotate={() => props.view.rotation.set(((props.view.rotation() + 90) % 360) as ImageRotation)}
     fileName={props.fileName}
+    exportTitle={props.exportTitle}
     canExport={!loadFailed() && !!props.src()}
     onExpand={props.fileName && !props.showClose ? () => openImageLightbox({
       src: props.src(), title: props.fileName, fileName: props.fileName, view: props.view,
@@ -693,6 +711,7 @@ function ImageLightboxView(props: {
         live={typeof props.image.src === "function"}
         view={view}
         fileName={props.image.fileName}
+        exportTitle={props.image.title}
         showClose={true}
         onClose={closeImageLightbox}
         onBackdropPress={closeImageLightbox}

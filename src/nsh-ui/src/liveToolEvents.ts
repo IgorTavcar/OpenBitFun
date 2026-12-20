@@ -47,6 +47,7 @@ export function liveToolToCallView(tool: LiveToolItem): ToolCallView {
     detail: tool.progressMessage || tool.detail,
     ...(tool.input !== undefined ? { input: tool.input } : {}),
     ...(tool.streamingParams ? { streamingParams: true } : {}),
+    ...(tool.partialParams ? { partialParams: tool.partialParams } : {}),
     ...(tool.streamedActivityLabel ? { streamedActivityLabel: tool.streamedActivityLabel } : {}),
     ...(tool.planParameters ? { planParameters: tool.planParameters } : {}),
     status: tool.status,
@@ -149,10 +150,10 @@ function appendPartialParams(previous: string, fragment: string): string {
 }
 
 /** Extracts a decoded JSON string value prefix from an in-flight partial JSON buffer. */
-function pendingJsonString(buffer: string, field: string): string {
+function pendingJsonString(buffer: string, field: string, requireClosed = false): string {
   if (!buffer) return "";
   const match = new RegExp(`"${field}"\\s*:\\s*"((?:\\\\(?:u[0-9a-fA-F]{4}|["\\\\/bfnrt])|[^"\\\\])*)`).exec(buffer);
-  if (!match) return "";
+  if (!match || (requireClosed && buffer[match.index + match[0].length] !== '"')) return "";
   try {
     return JSON.parse(`"${match[1]}"`) as string;
   } catch {
@@ -281,7 +282,8 @@ export function applyToolEvent<T extends LiveRoundMeta>(
       if (partialParams && TASK_PARTIAL_NAMES.has(normalizeToolName(effectiveName))) {
         const parsed: Record<string, string> = {};
         for (const field of ["agent_id", "agent_type", "subagent_type", "model_id", "description"]) {
-          const val = pendingJsonString(partialParams, field);
+          // A prefix can be another worker's complete alias or ACP client id.
+          const val = pendingJsonString(partialParams, field, field === "agent_id" || field.endsWith("_type"));
           if (val) parsed[field] = val;
         }
         if (Object.keys(parsed).length > 0) partialInput = parsed;

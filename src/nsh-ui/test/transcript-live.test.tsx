@@ -456,6 +456,79 @@ test("streaming ParamsPartial chunks resolve semantic targets without leaking ra
   expect(app.texts()).not.toContain("AgentSendInput");
 });
 
+test("a visualize Write payload renders before its turn settles", async () => {
+  const backend = createBackend();
+  withTurns(backend, { "session-1": [] });
+  const app = await open("../App.tsx", { ...DESKTOP, host: { handlers: backend.handlers } });
+  await openSession(app, "NSH skeleton");
+  const turnId = "visualize-live-turn";
+  const send = (event: string, payload: Record<string, unknown> = {}) =>
+    app.host.send("openbitfun.event", { event, payload: { sessionId: "session-1", turnId, ...payload } });
+  backend.setRunningTurn("session-1", turnId);
+  await send("agentic://dialog-turn-started", { userInput: "Show a live report" });
+
+  const source = JSON.stringify({ kind: "openui-lang", content: 'root = Title("Streaming visualize")' });
+  const payload = `+++ artifacts/visualizations/v2/live.html\n${source}`;
+  const partialWrite = JSON.stringify({ payload }).slice(0, -2);
+  await send("agentic://tool-event", {
+    roundId: "r1",
+    toolEvent: { event_type: "EarlyDetected", tool_id: "visualize-write", tool_name: "Write" },
+  });
+  await send("agentic://tool-event", {
+    roundId: "r1",
+    toolEvent: {
+      event_type: "ParamsPartial",
+      tool_id: "visualize-write",
+      tool_name: "Write",
+      params: partialWrite,
+    },
+  });
+
+  // The skill emits the figure marker in the assistant reply after Write.
+  // While the turn is live it must be stripped from Markdown without creating
+  // a second placeholder card. The Write preview is the only live figure.
+  const marker = `\uE200visualize\uE202${JSON.stringify({ path: "openbitfun://current-session/artifacts/visualizations/v2/live.html" })}\uE201`;
+  await send("agentic://text-chunk", { roundId: "r1", text: `Here is the report.\n\n${marker}` });
+  await app.waitFor("Here is the report.");
+
+  // The preview is outside the collapsed activity disclosure and appears
+  // before Write starts and before the turn receives a persisted figure.
+  await app.waitFor("Streaming visualize");
+  expect(app.count("text:Streaming visualize")).toBe(1);
+  expect(app.count("id:inline-figure-live")).toBe(0);
+
+  // Once the host settles the turn, the published figure row takes over the
+  // same figure. It must remain a single mounted figure instead of re-adding
+  // the assistant marker as a second card.
+  const uri = "openbitfun://current-session/artifacts/visualizations/v2/live.html";
+  const settled = {
+    turnId,
+    userMessage: { content: "Show a live report" },
+    publishedFigures: [{ uri, source, contentBytes: source.length }],
+    modelRounds: [{
+      toolItems: [{
+        id: "visualize-write",
+        toolName: "Write",
+        toolCall: { input: { payload } },
+        toolResult: {
+          result: { file_path: uri, visualization_uri: uri, content_bytes: source.length },
+          resultForAssistant: marker,
+          success: true,
+        },
+      }],
+      textItems: [{ id: "visualize-answer", content: `Here is the report.\n\n${marker}` }],
+    }],
+  };
+  withTurns(backend, { "session-1": [settled] });
+  backend.setRunningTurn("session-1", null);
+  await send("agentic://dialog-turn-completed", { success: true });
+  await send("agentic://session-history-changed", { settledTurnId: turnId });
+  await app.waitFor(`label:turn-footer-${turnId}`);
+  expect(app.count("text:Streaming visualize")).toBe(1);
+  expect(app.count("id:inline-figure-live")).toBe(0);
+  expect(app.count("id:tool-figure-live")).toBe(0);
+});
+
 test("waiting hands off cleanly to live thinking and SmoothDisclosure toggles without stale content", async () => {
   const backend = createBackend({
     sessions: [

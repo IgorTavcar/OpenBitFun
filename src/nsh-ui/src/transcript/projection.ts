@@ -36,6 +36,7 @@ import {
 } from "../format";
 import { sessionReferenceDraft, type SessionReferenceDraft } from "../sessionReferences";
 import type { PendingTurnState } from "../state";
+import { createSubagentCharacterIndex } from "../subagentIdentity";
 import { space } from "../theme";
 import { publishedFigure } from "../toolDetailStore";
 import {
@@ -1060,6 +1061,7 @@ export function buildTranscriptBlockProjection(
   const railTurnRows: TurnRow[] = [...turnRows];
   const firstIndexByTurnKey = new Map<string, number>();
   const firstIndexByTurnId = new Map<string, number>();
+  let characters: ReturnType<typeof createSubagentCharacterIndex> | undefined;
 
   const appendTurnBlocks = (turnKey: string, turnBlocks: TranscriptBlockRow[]) => {
     if (turnBlocks.length === 0) return;
@@ -1071,7 +1073,13 @@ export function buildTranscriptBlockProjection(
     }
     for (let i = 0; i < turnBlocks.length; i += 1) {
       const row = turnBlocks[i]!;
-      rows.push(row);
+      if (row.kind === "item" && row.item.kind === "subagents") {
+        characters ??= createSubagentCharacterIndex();
+        const item = characters(row.item, row.sessionKey);
+        rows.push(item === row.item ? row : { ...row, item });
+      } else {
+        rows.push(row);
+      }
       if (row.kind !== "groupStep") {
         structuralRowCount += 1;
         lastStructuralRowKey = row.key;

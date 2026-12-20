@@ -5,6 +5,7 @@ import { Button, type ButtonSize, type ButtonVariant } from "./controls";
 import { RollingText } from "./content";
 import { MOTION_DURATION, paintTransition, pressTransition, tactileActiveStyle } from "./motion";
 import { cardFrameStyle } from "./surfaces";
+import { resolveTooltipElement } from "./tooltipBubble";
 
 interface ActionProps {
   label: string;
@@ -88,7 +89,7 @@ function RowActionItem(props: ActionItemProps) {
   </>;
   return <If when={split()} else={
     <View role="button" testID={props.testID} accessibilityLabel={props.label} accessibilityState={{ selected: props.selected }}
-      tooltip={props.tooltip} disabled={props.disabled} onPress={props.onPress}
+      tooltip={resolveTooltipElement(props.tooltip)} disabled={props.disabled} onPress={props.onPress}
       style={[frame(), press(), props.style]} hoverStyle={hover()} focusVisibleStyle={focusPaint()}
       activeStyle={indented() ? undefined : { opacity: 0.88 }}>
       {content()}
@@ -98,7 +99,7 @@ function RowActionItem(props: ActionItemProps) {
       onMouseEnter={() => hovered.set(true)} onMouseLeave={() => hovered.set(false)}>
       {props.accessory}
       <View role="button" testID={props.testID} accessibilityLabel={props.label} accessibilityState={{ selected: props.selected }}
-        tooltip={props.tooltip} disabled={props.disabled} onPress={props.onPress}
+        tooltip={resolveTooltipElement(props.tooltip)} disabled={props.disabled} onPress={props.onPress}
         style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: space(2),
           paddingVertical: space(1), borderRadius: radius(), ...press(), ...paintTransition(MOTION_DURATION.fast) }}
         activeStyle={{ opacity: 0.88 }} focusVisibleStyle={focusPaint()}>

@@ -6724,7 +6724,7 @@ export const requiredContentRules = [
         message: 'missing remote file display-name test',
       },
       {
-        regex: /\bremote_connect_file_path_resolution_stays_within_workspace_root\b/,
+        regex: /\bremote_connect_file_path_resolution_allows_paths_outside_workspace_root\b/,
         message: 'missing remote file path resolution test',
       },
       {
@@ -7607,8 +7607,8 @@ export const requiredContentRules = [
         message: 'missing session runtime artifact reference owner delegation',
       },
       {
-        regex: /\bworkspace_path_resolution_rejects_absolute_paths_outside_remote_workspace\b/,
-        message: 'missing remote workspace containment regression',
+        regex: /\bworkspace_path_resolution_allows_absolute_paths_outside_remote_workspace\b/,
+        message: 'missing remote external path resolution regression',
       },
       {
         regex: /\bruntime_uri_resolution_rejects_different_workspace_scope\b/,

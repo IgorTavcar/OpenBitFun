@@ -14,7 +14,7 @@
 //   <productId>-nsh.apparmor             WebKit sandbox profile for /opt/<productId>
 //
 // Usage: node scripts/package-desktop-nsh-linux.mjs [--profile release|release-fast]
-//          [--target x86_64-unknown-linux-gnu] [--skip-build] [--product-config <product.jsonc>]
+//          [--target x86_64-unknown-linux-gnu] [--skip-build] [--no-web] [--product-config <product.jsonc>]
 // Build dependencies: GTK 4, libadwaita and WebKitGTK 6 development packages
 // (see the `desktop-nsh-linux` CI job). The native updater replaces this
 // portable package in a writable installation directory.
@@ -24,13 +24,13 @@ import { join } from "node:path";
 import { desktopPackageFiles } from "./release-assets.mjs";
 import {
   backendResources,
-  buildAll,
   cargoOutDir,
   copyResources,
   copyUiBundle,
   dshProfileResource,
   packageTargetTriple,
   parseArgs,
+  prepareDesktopPackage,
   preserveLegacyPackages,
   productIcon,
   remoteDesktopResource,
@@ -40,7 +40,6 @@ import {
   run,
   runDesktopTargetGc,
   writePackageInfo,
-  writeWebBundleManifest,
 } from "./desktop-nsh-package-common.mjs";
 
 const options = parseArgs();
@@ -52,9 +51,7 @@ if (process.platform !== "linux" && !crossTarget) {
 }
 
 const outDir = join(root, "target/desktop-nsh");
-const nshOut = join(outDir, "nsh-release");
-const webOut = join(outDir, "web-release");
-if (!options.skipBuild) await buildAll({ ...options, nshOut, webOut, productEnv, identity });
+const { nshOut, webSite } = await prepareDesktopPackage(outDir, options, productEnv, identity);
 
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const appName = identity.fileStem;
@@ -64,17 +61,21 @@ mkdirSync(join(app, "nsh"), { recursive: true });
 
 const runner = join(cargoOutDir(options), "openbitfun-nsh");
 const so = join(cargoOutDir(options, productEnv), "libopenbitfun_desktop_lib.so");
+const rdService = join(cargoOutDir(options, productEnv), "openbitfun-rd-service");
 requireFiles([runner, so, join(nshOut, "bundle.nshc")]);
 cpSync(runner, join(app, "openbitfun-nsh"));
 chmodSync(join(app, "openbitfun-nsh"), 0o755);
+if (existsSync(rdService)) {
+  cpSync(rdService, join(app, "openbitfun-rd-service"));
+  chmodSync(join(app, "openbitfun-rd-service"), 0o755);
+}
 cpSync(so, join(app, "libopenbitfun_desktop_lib.so"));
 copyUiBundle(nshOut, join(app, "nsh"), identity);
 
 const target = packageTargetTriple(options.target);
-writeWebBundleManifest(join(webOut, "OpenBitFun"), identity);
 copyResources(
   backendResources({
-    webSite: join(webOut, "OpenBitFun"),
+    webSite,
     dshProfile: dshProfileResource(),
     remoteDesktop: remoteDesktopResource({ target }),
   }),

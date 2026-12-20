@@ -1,4 +1,5 @@
 import { readFileContent } from "./api";
+import { auxUsingSecondary, toolWorkspaceKey } from "./auxScope";
 import { changedOnDisk, dirtyPaths, fileSaving, LARGE_FILE_BYTES, openFile } from "./fileStore";
 import type { WorkspaceKey } from "./fleetTypes";
 import { currentLocale, localizeHostError, tr } from "./i18n";
@@ -11,7 +12,7 @@ import {
 } from "./state";
 import { pushToast } from "./ui/overlays";
 
-export function currentPlanBuild(path: string, workspace = activeWorkspaceKey()) {
+export function currentPlanBuild(path: string, workspace = toolWorkspaceKey()) {
   return workspace ? planBuildStatus(planBuildKey(workspace, path)) : undefined;
 }
 
@@ -29,7 +30,7 @@ export function planBuildBlocked(path: string, pane: 0 | 1 = 0): string | undefi
   const workspace = buildWorkspace(pane);
   const sessionKey = pane === 1 ? secondarySessionKey() : activeSessionKey();
   if (!workspace || !sessionKey) return tr("plan.buildNeedsSession");
-  const current = activeWorkspaceKey();
+  const current = toolWorkspaceKey();
   if (current?.workspaceId === workspace.workspaceId && current.deviceId === workspace.deviceId) {
     const key = planBuildKey(workspace, path);
     const matches = (other: string) => planBuildKey(workspace, other) === key;
@@ -42,7 +43,7 @@ export function planBuildBlocked(path: string, pane: 0 | 1 = 0): string | undefi
 export async function buildOpenPlan(path: string): Promise<void> {
   const file = openFile();
   if (file?.path !== path || file.large) return;
-  await buildSavedPlan(path, file.content);
+  await buildSavedPlan(path, file.content, auxUsingSecondary() ? 1 : 0);
 }
 
 export async function readPlanText(workspace: WorkspaceKey, path: string): Promise<string> {

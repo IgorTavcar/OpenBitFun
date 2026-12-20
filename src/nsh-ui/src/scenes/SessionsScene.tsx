@@ -552,7 +552,7 @@ import { openImageLightboxFromRef } from "../ui/ImageLightbox";
 import { SubagentCardGrid } from "../ui/SubagentCard";
 import { AssistantAvatar } from "../ui/studio";
 import { boardOwnerForPane, requestedBoardReview, openSessionDiagram, openSessionReview, openSessionWhiteboard, chatBoardReview } from "../sessionWhiteboard";
-import { MERMAID_MARKDOWN_EXTENSIONS, renderMarkdownDiagram } from "../ui/markdownEditor";
+import { documentWebViewsAvailable, MERMAID_MARKDOWN_EXTENSIONS, renderMarkdownDiagram } from "../ui/markdownEditor";
 import { externalSessionSourceLabel } from "../externalSession";
 import {
   STATIC_MARKDOWN_OPTIONS,
@@ -669,6 +669,8 @@ import { NativeUiToolItem } from "../nativeui/NativeUiCard";
 import { isNativeUiCall } from "../nativeui/nativeCardHost";
 import { FigureFrame } from "../visualize/FigureFrame";
 import { regenerateFigure } from "../visualize/LegacyFigure";
+import { defaultRendererCapabilities, resolveFigureRenderer } from "../visualize/figureSpec";
+import { figureSourceLooksComplete, streamingFigureSourceOf, type StreamingFigureSource } from "../visualize/streamingSource";
 import type { FigureSession } from "../ui/figureSessionBinding";
 import {
   isReviewCommand,
@@ -3323,6 +3325,12 @@ function MarkdownBody(props: { text: string; live?: boolean; reveal?: AnswerReve
     return document && tail ? fadeAnswerTail(document, preparedText(), tail, palette().text) : searchDocument();
   });
   const figures = computed(() => {
+    // A live assistant reply can already contain the visualize marker emitted
+    // after Write. The source is not sealed yet, so rendering its inline card
+    // here creates a duplicate placeholder before the Write preview appears.
+    // Keep parsing the marker above to remove it from Markdown, then let the
+    // live Write preview own the in-flight figure until the turn settles.
+    if (props.live) return EMPTY_FIGURES;
     if (props.fullText) {
       return hasVisualizeDirective(props.fullText) ? extractVisualizeDirectives(props.fullText).figures : EMPTY_FIGURES;
     }
@@ -3424,6 +3432,43 @@ function AnswerMarkdown(props: { text: string; live?: boolean; reveal?: AnswerRe
         </View>
       </If>
     </View>
+  );
+}
+
+/** Draws a valid visualize Write payload while its producing tool is still live. */
+function SessionLiveVisualizePreview(props: {
+  call: () => ToolCallView;
+  pane: 0 | 1;
+  sessionKey: string | null;
+  turnId: string;
+}) {
+  const source = computed<StreamingFigureSource | null>(() => {
+    const candidate = streamingFigureSourceOf(props.call());
+    if (!candidate || !figureSourceLooksComplete(candidate.source)) return null;
+    const route = resolveFigureRenderer(
+      candidate.source,
+      defaultRendererCapabilities({ webView: documentWebViewsAvailable() === true }),
+    );
+    return route.kind === "reference-card" ? null : candidate;
+  });
+  const append = (message: string) => captureFigureSession(props.pane, props.sessionKey)?.appendDraft(message) ?? false;
+  const regenerate = () => regenerateFigure(
+    [props.turnId, props.call().id].filter(Boolean).join(" · "),
+    append,
+  );
+  const figureKey = () => `live-visualize:${props.sessionKey ?? ""}:${props.turnId}:${props.call().id ?? "write"}`;
+  return (
+    <If when={source()}>
+      {item => (
+        <FigureFrame
+          figureKey={figureKey()}
+          title={item().path.split("/").pop()?.replace(/\.html?$/i, "") ?? ""}
+          source={item().source}
+          onFollowUp={append}
+          onRegenerate={regenerate}
+        />
+      )}
+    </If>
   );
 }
 
@@ -3674,6 +3719,14 @@ function TranscriptItemView(props: {
                 sessionKey={props.sessionKey ?? null}
                 turnId={props.turnId ?? ""}
                 live={props.live}
+              />
+            )}
+            renderLivePreview={call => (
+              <SessionLiveVisualizePreview
+                call={call}
+                pane={pane}
+                sessionKey={props.sessionKey ?? null}
+                turnId={props.turnId ?? props.turn?.turnId ?? ""}
               />
             )}
             live={props.live}

@@ -18,7 +18,7 @@
 // product it was built for.
 //
 // Usage: node scripts/package-desktop-nsh-windows.mjs [--profile release|release-fast]
-//          [--target x86_64-pc-windows-msvc] [--skip-build] [--no-installer]
+//          [--target x86_64-pc-windows-msvc] [--skip-build] [--no-web] [--no-installer]
 //          [--product-config <product.jsonc>]
 // Requires Rust 1.97 or newer for the NSH crates and
 // the WebView2 runtime on the machine that runs the app.
@@ -28,13 +28,13 @@ import { join } from "node:path";
 import { desktopArchitecture } from "./release-assets.mjs";
 import {
   backendResources,
-  buildAll,
   cargoOutDir,
   copyResources,
   copyUiBundle,
   dshProfileResource,
   packageTargetTriple,
   parseArgs,
+  prepareDesktopPackage,
   preserveLegacyPackages,
   productIcon,
   remoteDesktopResource,
@@ -44,7 +44,6 @@ import {
   run,
   runDesktopTargetGc,
   writePackageInfo,
-  writeWebBundleManifest,
 } from "./desktop-nsh-package-common.mjs";
 import {
   buildWindowsInstaller,
@@ -66,9 +65,7 @@ if (buildInstaller && !isccPath) {
 }
 
 const outDir = join(root, "target/desktop-nsh");
-const nshOut = join(outDir, "nsh-release");
-const webOut = join(outDir, "web-release");
-if (!options.skipBuild) await buildAll({ ...options, nshOut, webOut, productEnv, identity });
+const { nshOut, webSite } = await prepareDesktopPackage(outDir, options, productEnv, identity);
 
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const appName = identity.fileStem;
@@ -79,18 +76,19 @@ mkdirSync(join(app, "nsh"), { recursive: true });
 
 const runner = join(cargoOutDir(options), "openbitfun-nsh.exe");
 const dll = join(cargoOutDir(options, productEnv), "openbitfun_desktop_lib.dll");
+const rdService = join(cargoOutDir(options, productEnv), "openbitfun-rd-service.exe");
 requireFiles([runner, dll, join(nshOut, "bundle.nshc")]);
 cpSync(runner, join(app, executable));
 cpSync(dll, join(app, "openbitfun_desktop_lib.dll"));
+if (existsSync(rdService)) cpSync(rdService, join(app, "openbitfun-rd-service.exe"));
 copyUiBundle(nshOut, join(app, "nsh"), identity);
 const icon = productIcon(identity, "windows");
 if (existsSync(icon)) cpSync(icon, join(app, "nsh/icon.ico"));
 
 const target = packageTargetTriple(options.target);
-writeWebBundleManifest(join(webOut, "OpenBitFun"), identity);
 copyResources(
   backendResources({
-    webSite: join(webOut, "OpenBitFun"),
+    webSite,
     dshProfile: dshProfileResource(),
     remoteDesktop: remoteDesktopResource({ target }),
   }),

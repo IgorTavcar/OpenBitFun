@@ -66,6 +66,8 @@ export interface ToolCallView {
   input?: unknown;
   /** True while tool parameters are still streaming before `Started`. */
   streamingParams?: boolean;
+  /** Bounded raw JSON argument stream, kept for live artifact previews. */
+  partialParams?: string;
   /** A complete model-authored caption available even if Started omits the input. */
   streamedActivityLabel?: string;
   /** Persisted execution status (e.g. `completed`, `error`, `running`, `cancelled`). */
@@ -90,6 +92,8 @@ export interface ToolCallView {
   startedAt?: number;
   /** Persisted child session id linked to a subagent launch call. */
   subagentSessionId?: string;
+  /** Original launch card for a continuation in the same transcript. Display only. */
+  subagentLaunchId?: string;
   /** Model id recorded for the launched subagent session. */
   subagentModelId?: string;
   /** Human-readable model display name recorded for the launched subagent session. */

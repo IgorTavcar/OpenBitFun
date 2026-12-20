@@ -6,6 +6,7 @@ import { NumberBadge, ScrollArea } from "./content";
 import { IconButton } from "./controls";
 import { ControlBackground } from "./fieldSurface";
 import { MOTION_DURATION } from "./motion";
+import { resolveTooltipElement } from "./tooltipBubble";
 
 const navigationSize = (name: string) => sizeToken(`layout.navigationPanel.${name}`);
 
@@ -87,7 +88,7 @@ export function NavigationItem(props: {
     }</If>
     <View ref={node => props.pressRef?.(node)} role="button" testID={props.testID} accessibilityLabel={props.label} accessibilityHint={props.disabledReason}
       accessibilityState={{ disabled: disabled(), selected: props.expanded === undefined ? Boolean(props.selected) : undefined, expanded: props.expanded }}
-      disabled={disabled()} tooltip={props.tooltip} onPress={disabled() ? undefined : props.onPress}
+      disabled={disabled()} tooltip={resolveTooltipElement(props.tooltip)} onPress={disabled() ? undefined : props.onPress}
       onLongPress={props.onLongPress}
       focusVisibleStyle={{ outlineWidth: 2, outlineColor: token("color.focus.ring"), outlineOffset: -1 }}
       style={{ ...row(), alignSelf: "stretch", flex: 1, borderRadius: radius(),
@@ -178,7 +179,7 @@ export function DocumentTabTrigger(props: Pick<ViewProps, "onPress" | "onLongPre
   label: string; selected: boolean; children?: JSX.Element;
 }) {
   return <View role="tab" accessibilityLabel={props.label} accessibilityState={{ selected: props.selected }}
-    onPress={props.onPress} onLongPress={props.onLongPress} onMouseUp={props.onMouseUp} tooltip={props.tooltip} activeStyle={props.activeStyle}
+    onPress={props.onPress} onLongPress={props.onLongPress} onMouseUp={props.onMouseUp} tooltip={resolveTooltipElement(props.tooltip)} activeStyle={props.activeStyle}
     focusVisibleStyle={props.focusVisibleStyle ?? focusPaint()}
     style={[{ flexDirection: "row", alignItems: "center", minWidth: 0, flexShrink: 1, cursor: "pointer",
       userSelect: "none", borderCurve: "continuous", borderRadius: sizeToken("control.tabGroup.itemRadius") }, props.style]}>
@@ -281,7 +282,7 @@ export function DocumentTabs(props: {
           }}
           hoverStyle={active() ? undefined : { backgroundColor: tabFill(row(), false) }}>
           <Tab selected={active()} testID={id} accessibilityLabel={item().label}
-            tooltip={item().label} onPress={() => props.onSelect(id)} focusVisibleStyle={focusPaint()}
+            tooltip={resolveTooltipElement(item().label)} onPress={() => props.onSelect(id)} focusVisibleStyle={focusPaint()}
             style={{ position: "relative", flexGrow: 1, flexShrink: 1, minWidth: 0, height: "100%", flexDirection: "row",
               borderRadius: tabRadius(), cursor: "pointer" }}>
             <View
@@ -385,7 +386,7 @@ export function PillTabs(props: {
         role="tab"
         accessibilityLabel={item().accessibilityLabel ?? item().label}
         accessibilityState={{ selected: active() }}
-        tooltip={!showLabel() ? (item().tooltip ?? item().label) : undefined}
+        tooltip={resolveTooltipElement(!showLabel() ? (item().tooltip ?? item().label) : undefined)}
         onMouseEnter={() => hovered.set(true)}
         onMouseLeave={() => hovered.set(false)}
         onMouseUp={props.onClose ? onMiddleClick(() => props.onClose?.(item().id)) : undefined}

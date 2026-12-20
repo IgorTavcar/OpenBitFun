@@ -16,6 +16,7 @@ import {
   nativeUiStampPath,
   parseArgs,
   planNativeUiBuild,
+  prepareDesktopPackage,
   preserveLegacyPackages,
   productIcon,
   remoteDesktopResource,
@@ -62,6 +63,27 @@ test('package arguments carry the product definition and keep the build options'
   assert.equal(defaults.profile, 'release');
   assert.equal(defaults.productConfig, undefined);
   assert.equal(parseArgs(['--profile', 'dev']).profileDir, 'debug');
+});
+
+test('desktop:build --no-web never packages or updates a previous web bundle', async t => {
+  const out = mkdtempSync(join(tmpdir(), 'openbitfun-package-no-web-'));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  const site = join(out, 'web-release', 'OpenBitFun');
+  mkdirSync(site, { recursive: true });
+  writeFileSync(join(site, 'index.html'), 'previous');
+  const manifest = join(site, 'ui-bundle.json');
+  writeFileSync(manifest, 'previous');
+  assert.equal(parseArgs([], {}).skipWeb, false);
+  assert.equal(parseArgs(['--no-web'], {}).skipWeb, true);
+  for (const options of [
+    parseArgs(['--', '--skip-build', '--no-web'], {}),
+    parseArgs(['--skip-build'], { OPENBITFUN_DESKTOP_WEB_UI: 'off' }),
+  ]) {
+    const { webSite } = await prepareDesktopPackage(out, options);
+    assert.equal(webSite, null);
+    assert.ok(!backendResources({ webSite }).some(([, name]) => name === 'nsh-web'));
+    assert.equal(readFileSync(manifest, 'utf8'), 'previous');
+  }
 });
 
 test('local desktop packages match every public target, independently of host architecture', () => {

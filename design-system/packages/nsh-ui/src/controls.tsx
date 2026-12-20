@@ -10,6 +10,7 @@ import { Spinner } from "./spinner";
 
 import { Icon, type LibraryIconName } from "./icon";
 import { controlPaintTransition, iconButtonPaint, textButtonPaint } from "./controlPaint";
+import { resolveTooltipElement } from "./tooltipBubble";
 import { ControlBackground, FieldInput, FieldSurface } from "./fieldSurface";
 import { overlayFrameStyle } from "./surfaces";
 import { useFieldLabel, useFieldSurface } from "./formLayout";
@@ -97,7 +98,7 @@ export function Button(props: PressProps & {
   };
   const lineHeight = () => fieldSave() ? Math.round(fontSize() * 1.5) : fontSize() * sizeToken("type.label.md.lineHeight");
   return <NativeButton ref={node => props.buttonRef?.(node)} testID={props.testID} accessibilityLabel={props.accessibilityLabel ?? props.label}
-    tooltip={props.tooltip} hitSlop={props.hitSlop} selected={props.selected}
+    tooltip={resolveTooltipElement(props.tooltip)} hitSlop={props.hitSlop} selected={props.selected}
     accessibilityState={{ pressed: props.selected, expanded: props.expanded }} disabled={disabled()} focusable={props.focusable}
     busy={props.busy || props.loading} onPress={props.onPress} onPressDown={props.onPressDown} onPressUp={props.onPressUp}
     onMouseEnter={needsHoverJs() ? (() => hovered.set(true)) : undefined}
@@ -183,7 +184,7 @@ export function IconButton(props: PressProps & {
   const color = () => (!disabled() ? props.iconColor : undefined) ??
     (needsHoverJs() && hovered() ? paint().hoverContent : undefined) ?? paint().content;
   return <NativeButton ref={node => props.buttonRef?.(node)} testID={props.testID} accessibilityLabel={props.accessibilityLabel ?? props.label}
-    tooltip={props.tooltip} hitSlop={props.hitSlop} selected={props.selected}
+    tooltip={resolveTooltipElement(props.tooltip)} hitSlop={props.hitSlop} selected={props.selected}
     accessibilityState={{ selected: props.selected, expanded: props.expanded }} disabled={disabled()} focusable={props.focusable}
     busy={props.loading} onPress={props.onPress}
     onMouseEnter={needsHoverJs() ? (() => hovered.set(true)) : undefined}

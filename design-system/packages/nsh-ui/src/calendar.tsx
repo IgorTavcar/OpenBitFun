@@ -2,6 +2,7 @@ import { computed, signal, Text, View, type JSX, type ViewProps } from "nsh";
 import { Cell, Plot } from "nsh/base/plot";
 import { focusPaint, sizeToken, space, TextLabel, textRecipe, token, useAppearance } from "./appearance";
 import { ScrollArea } from "./content";
+import { resolveTooltipElement } from "./tooltipBubble";
 
 export function CalendarGrid(props: Pick<ViewProps, "accessibilityLiveRegion" | "style"> & {
   columns?: number; minColumnWidth?: number; children?: JSX.Element;
@@ -37,7 +38,7 @@ export function CalendarCell(props: Pick<ViewProps, "style" | "hoverStyle" | "ac
     borderRadius: sizeToken("radius.sm"),
   });
   return <View role={props.onPress ? "button" : undefined} accessibilityLabel={props.label} testID={props.testID}
-    accessibilityState={{ selected: props.selected, pressed: props.pressed }} tooltip={props.tooltip} hitSlop={props.hitSlop}
+    accessibilityState={{ selected: props.selected, pressed: props.pressed }} tooltip={resolveTooltipElement(props.tooltip)} hitSlop={props.hitSlop}
     onPress={props.onPress} focusVisibleStyle={props.focusVisibleStyle ?? (props.onPress ? focusPaint(-1) : undefined)}
     hoverStyle={props.hoverStyle} activeStyle={props.activeStyle}
     style={[{ minWidth: 0, alignItems: "center", justifyContent: "center", borderRadius: sizeToken("radius.md"),

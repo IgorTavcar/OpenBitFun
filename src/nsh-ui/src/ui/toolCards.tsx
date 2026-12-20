@@ -276,11 +276,18 @@ export function resultTextOf(call: ToolCallView): string {
 }
 
 /** Extracts any inline visualization figure references emitted by a tool result. */
+const SESSION_FIGURE_TOOLS = new Set(["write", "edit"]);
+
 export function visualizationFiguresOf(call: ToolCallView): Array<{ path: string; slug: string; title?: string }> {
   const figures: Array<{ path: string; slug: string; title?: string }> = [];
   const seen = new Set<string>();
+  const ownsSessionFigure = SESSION_FIGURE_TOOLS.has(normalizeToolName(call.name));
   const add = (path: string, title?: string) => {
     const trimmed = canonicalVisualizePath(path.trim());
+    // Session-scoped visualize revisions are projected by the transcript's
+    // published-figure row. Keeping the Write/Edit result reference here too
+    // mounts a second card before or alongside that canonical figure.
+    if (ownsSessionFigure && trimmed.startsWith("openbitfun://current-session/artifacts/visualizations/v2/")) return;
     if (!trimmed || seen.has(trimmed)) return;
     seen.add(trimmed);
     const base = trimmed.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? trimmed;
@@ -2015,6 +2022,8 @@ interface ExploreGroupProps {
   stateOf: (call: ToolCallView) => ToolRunState;
   renderThinking?: (item: () => Extract<FoldedProcessItem, { kind: "thinking" }>) => JSX.Element;
   renderTool?: (item: () => Extract<FoldedProcessItem, { kind: "tool" }>, cardId: () => string) => JSX.Element;
+  /** Optional live previews that stay visible while the activity group is collapsed. */
+  renderLivePreview?: (call: () => ToolCallView) => JSX.Element;
   live?: boolean;
   /** Keep the live turn's trailing group active until the next model round. */
   awaitingNext?: boolean;
@@ -2037,9 +2046,28 @@ export function ExploreGroupCard(props: ExploreGroupProps) {
     const name = normalizeToolName(item.call.name);
     return name === "computeruse" || name === "analyzeimage" ? item : null;
   });
-  return <If when={only()} else={<FoldedActivityCard {...props} />}>
-    {item => props.renderTool!(item, () => foldedStepCardId(props.cardId, item(), 0))}
-  </If>;
+  const previewItems = computed<FoldedProcessItem[]>(() => {
+    const items = props.items ?? (props.calls ?? []).map((call, index) => ({
+      kind: "tool" as const,
+      key: `tool:${call.id ?? `${index}:${call.name}-${call.detail}`}`,
+      call,
+    }));
+    return items.filter(item => item.kind === "tool" && normalizeToolName(item.call.name) === "write");
+  });
+  return (
+    <>
+      <If when={only()} else={<FoldedActivityCard {...props} />}>
+        {item => props.renderTool!(item, () => foldedStepCardId(props.cardId, item(), 0))}
+      </If>
+      <If when={Boolean(props.live && props.renderLivePreview && previewItems().length > 0)}>
+        <View style={{ width: "100%", gap: space.xs, paddingTop: space.xs }}>
+          <Each of={previewItems()} key={(entry: FoldedProcessItem) => entry.key}>
+            {entry => props.renderLivePreview?.(() => (entry() as Extract<FoldedProcessItem, { kind: "tool" }>).call)}
+          </Each>
+        </View>
+      </If>
+    </>
+  );
 }
 
 function FoldedActivityCard(props: ExploreGroupProps) {

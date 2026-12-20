@@ -1137,6 +1137,8 @@ backend_commands![
     api::remote_desktop_api::remote_desktop_host_status,
     api::remote_desktop_api::remote_desktop_local_viewer_open,
     api::remote_desktop_api::remote_desktop_local_viewer_close,
+    api::remote_desktop_api::remote_desktop_unlock_status,
+    api::remote_desktop_api::remote_desktop_set_unlock,
     api::remote_connect_api::bot_channel_weixin_qr_poll,
     api::remote_connect_api::bot_channel_export_handoff,
     api::remote_connect_api::bot_channel_import_handoff,

@@ -95,6 +95,8 @@ import {
   type OpenFile,
   pasteFromClipboard,
   canImportNativeFiles,
+  canPasteFiles,
+  copyWorkspacePath,
   importDroppedFiles,
   uploadFilesFromPicker,
   fileImportDirectory,
@@ -142,22 +144,23 @@ import {
 import { editorFileEncodings, type EditorFileEncoding } from "../editorFileEncoding";
 import { fleetDeviceById } from "../fleetStore";
 import {
+  auxUsingSecondary,
   toolDeviceId as deviceContext,
   toolWorkspace as activeWorkspace,
   toolWorkspaceId as activeWorkspaceId,
   toolWorkspaceRoot as activeWorkspaceRoot,
 } from "../auxScope";
 import {
+  activeScene,
   activeSession,
   activeSessionDevice,
   auxFileRequest,
   composerText,
-  focusedPane,
   navigateScene,
+  openInAuxPane,
   secondarySessionDevice,
   secondarySessionId,
   secondaryWorkspaceId,
-  splitPaneOpen,
 } from "../state";
 import { attachFileToDraft, attachWorkspaceFileReference } from "../attachmentStore";
 import { primaryComposerDraft, secondaryComposerDraft } from "../composerDraftStore";
@@ -736,7 +739,7 @@ async function locateInFileTree(path: string): Promise<void> {
 
 function addPathToChat(path: string, directory: boolean): void {
   const name = basename(path) || path;
-  const targetIsSplit = splitPaneOpen() && focusedPane() === 1 && Boolean(secondarySessionId());
+  const targetIsSplit = auxUsingSecondary() && Boolean(secondarySessionId());
   const draft = (targetIsSplit ? secondaryComposerDraft : primaryComposerDraft).capture();
   const root = targetIsSplit ? (secondaryWorkspaceRoot() || activeWorkspaceRoot()) : activeWorkspaceRoot();
   attachWorkspaceFileReference(
@@ -753,7 +756,8 @@ function addPathToChat(path: string, directory: boolean): void {
 function openTerminalAt(path: string): void {
   const directory = isDirectoryPath(path) ? path : dirnameOf(path) || activeWorkspaceRoot();
   void openTerminal(activeWorkspaceId(), { workingDirectory: directory });
-  navigateScene("terminal");
+  if (activeScene() === "sessions") openInAuxPane("terminal");
+  else navigateScene("terminal");
 }
 
 /**
@@ -810,7 +814,16 @@ function fileMenuItems(target: string | null = selectedPath()): DropdownMenuItem
       accessibilityLabel: "Upload files",
       onSelect: () => void uploadFilesFromPicker(target),
     },
-    ...(canImportNativeFiles()
+    ...(hasSelection
+      ? [{
+          id: "copy-entry",
+          label: tr("common.copy"),
+          icon: "copy" as IconName,
+          accessibilityLabel: "Copy",
+          onSelect: () => copyWorkspacePath(selected),
+        }]
+      : []),
+    ...(canPasteFiles()
       ? [{
           id: "paste",
           label: tr("common.paste"),
@@ -1627,6 +1640,26 @@ function FileTree(props: {
   const treeContextPos = signal<Point | null>(null);
   const treeContextOpen = signal(false);
   const treeContextTarget = signal<string | null>(null);
+  const treeFocused = signal(false);
+
+  effect(() => {
+    if (!treeFocused() || pendingEdit() || codeEditorFocused() || markdownVisualFocused()) return;
+    const stops: Array<() => void> = [];
+    try {
+      stops.push(keymap.bind("mod+c", () => {
+        const target = selectedPath();
+        if (target) copyWorkspacePath(target);
+      }, { when: "always", overFocused: true }));
+      stops.push(keymap.bind("mod+v", () => {
+        if (canPasteFiles()) void pasteFromClipboard(selectedPath());
+      }, { when: "always", overFocused: true }));
+    } catch {
+      // Headless or mobile runtimes without desktop keymap bindings.
+    }
+    return () => {
+      for (const stop of stops) stop();
+    };
+  });
   const hoveredDirectory = signal<string | null>(null);
   const rootDrop = explorerDropTarget(activeWorkspaceRoot, hoveredDirectory);
   let rowContextHandled = false;
@@ -1917,6 +1950,8 @@ function FileTree(props: {
               ref={ref => {
                 treeRef = ref;
               }}
+              onFocusIn={() => treeFocused.set(true)}
+              onFocusOut={() => treeFocused.set(false)}
               items={treeItems()}
               expanded={expandedDirs()}
               selected={selectedPath()}
@@ -2342,11 +2377,12 @@ function addSelectedCodeToChat(): void {
   const file = openFile();
   const selection = editorSelection();
   const workspaceId = activeWorkspaceId();
-  if (!file || !selection || selection.key !== editorSelectionKey(file.path) || !workspaceId) return;
-  const targetIsSplit = splitPaneOpen() && focusedPane() === 1;
+  if (!file || !selection || selection.key !== editorSelectionKey(file.path)) return;
+  const targetIsSplit = auxUsingSecondary() && Boolean(secondarySessionId());
   const targetWorkspace = targetIsSplit ? secondaryWorkspaceId() : activeSession()?.workspaceId ?? workspaceId;
   const targetDevice = targetIsSplit ? secondarySessionDevice() : activeSessionDevice();
-  if ((targetIsSplit && !secondarySessionId()) || targetWorkspace !== workspaceId ||
+  if ((targetIsSplit && !secondarySessionId()) ||
+    (workspaceId && targetWorkspace && targetWorkspace !== workspaceId) ||
     (fleetActive() && targetDevice && targetDevice !== deviceContext())) {
     pushToast(tr("files.snippetDifferentWorkspace"), "warning");
     return;

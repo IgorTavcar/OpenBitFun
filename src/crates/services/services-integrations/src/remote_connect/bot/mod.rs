@@ -273,9 +273,9 @@ pub struct WorkspaceFileContent {
 /// Resolve a raw path (with or without `computer://` / `file://` prefix) to an
 /// absolute `PathBuf`.
 ///
-/// Absolute paths are passed through directly. Relative paths are resolved
-/// against `workspace_root` when provided, and paths escaping that root are
-/// rejected.
+/// Absolute paths are passed through directly (even outside `workspace_root` or
+/// when no workspace is selected). Relative paths are resolved against
+/// `workspace_root` when provided.
 pub fn resolve_workspace_path(
     raw: &str,
     workspace_root: Option<&std::path::Path>,
@@ -992,14 +992,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_relative_paths_that_escape_workspace_root() {
+    fn resolves_paths_outside_workspace_root() {
         let (base, workspace, _report) = make_temp_workspace();
-        let secret = base.join("secret.txt");
-        std::fs::write(&secret, b"secret").unwrap();
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        let canonical = std::fs::canonicalize(&outside).unwrap();
 
-        let resolved = resolve_workspace_path("computer://../secret.txt", Some(&workspace));
-
-        assert!(resolved.is_none());
+        assert_eq!(
+            resolve_workspace_path("computer://../outside.txt", Some(&workspace)),
+            Some(canonical.clone())
+        );
+        assert_eq!(
+            resolve_workspace_path(outside.to_str().unwrap(), None),
+            Some(canonical)
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 

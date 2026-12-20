@@ -1521,6 +1521,7 @@ mod tests {
         let workspace = dir.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
         std::fs::write(workspace.join("image.png"), [0u8, 255, 1, 2]).unwrap();
+        std::fs::write(dir.path().join("outside.png"), [9u8, 8, 7]).unwrap();
         let store = DispatchStore::open(dir.path().join("dispatch")).unwrap();
         let mut job = test_request("binary-query");
         job.workspace_path = workspace.to_string_lossy().into_owned();
@@ -1539,10 +1540,11 @@ mod tests {
         assert!(query_in_store(&store, parse(resumed).unwrap())
             .await
             .is_err());
-        let escape = serde_json::json!({"jobId":"binary-query","kind":"readFileChunk","filePath":"../outside.png","fileChunk":{"offset":0,"limit":2}});
-        assert!(query_in_store(&store, parse(escape).unwrap())
+        let external = serde_json::json!({"jobId":"binary-query","kind":"readFileChunk","filePath":"../outside.png","fileChunk":{"offset":0,"limit":2}});
+        let external_reply = query_in_store(&store, parse(external).unwrap())
             .await
-            .is_err());
+            .unwrap();
+        assert_eq!(external_reply["name"], "outside.png");
     }
 
     #[test]

@@ -32,6 +32,9 @@ pub struct UploadTarget {
     pub fs: Arc<dyn WorkspaceFileSystem>,
     pub path: String,
     pub remote: bool,
+    /// When true (e.g. `openbitfun://runtime/...` attachments), keep the target
+    /// strictly inside `TransferScope::workspace_root`.
+    pub confine_to_root: bool,
 }
 struct Upload {
     epoch: u64,
@@ -529,39 +532,51 @@ async fn checked_parent(scope: &TransferScope, target: &UploadTarget) -> Result<
         {
             bail!("Upload remote path must be normalized absolute POSIX");
         }
-        let root = scope.workspace_root.trim_end_matches('/');
-        if !root.is_empty() && !target.path.starts_with(&format!("{root}/")) {
-            bail!("Upload is outside its workspace");
-        }
         let parent = target
             .path
             .rsplit_once('/')
             .ok_or_else(|| anyhow!("Upload destination has no parent"))?
             .0;
-        let mut ancestor = String::new();
-        for part in parent.split('/').filter(|part| !part.is_empty()) {
-            ancestor.push('/');
-            ancestor.push_str(part);
-            if target.fs.path_kind_no_follow(&ancestor).await? != Some(WorkspacePathKind::Directory)
-            {
-                bail!("Upload parent is not a directory or traverses a symlink");
+        let parent_dir = if parent.is_empty() { "/" } else { parent };
+        if target.confine_to_root {
+            let root = scope.workspace_root.trim_end_matches('/');
+            if !root.is_empty() && !target.path.starts_with(&format!("{root}/")) {
+                bail!("Upload is outside its workspace");
             }
+            let mut ancestor = String::new();
+            for part in parent.split('/').filter(|part| !part.is_empty()) {
+                ancestor.push('/');
+                ancestor.push_str(part);
+                if target.fs.path_kind_no_follow(&ancestor).await?
+                    != Some(WorkspacePathKind::Directory)
+                {
+                    bail!("Upload parent is not a directory or traverses a symlink");
+                }
+            }
+        } else if target
+            .fs
+            .metadata(parent_dir, true)
+            .await?
+            .is_none_or(|meta| meta.kind != WorkspacePathKind::Directory)
+        {
+            bail!("Upload parent is not an existing directory");
         }
-        if parent.is_empty() {
-            "/".to_string()
-        } else {
-            parent.to_string()
-        }
+        parent_dir.to_string()
     } else {
-        let root = tokio::fs::canonicalize(&scope.workspace_root).await?;
         let parent = tokio::fs::canonicalize(
             std::path::Path::new(&target.path)
                 .parent()
                 .ok_or_else(|| anyhow!("Upload destination has no parent"))?,
         )
         .await?;
-        if !parent.starts_with(root) {
-            bail!("Upload is outside its workspace");
+        if !tokio::fs::metadata(&parent).await?.is_dir() {
+            bail!("Upload parent is not a directory");
+        }
+        if target.confine_to_root {
+            let root = tokio::fs::canonicalize(&scope.workspace_root).await?;
+            if !parent.starts_with(root) {
+                bail!("Upload is outside its workspace");
+            }
         }
         parent.to_string_lossy().into_owned()
     };
@@ -591,6 +606,7 @@ mod tests {
             fs: Arc::new(crate::workspace::LocalWorkspaceFs),
             path: path.to_string_lossy().into_owned(),
             remote: false,
+            confine_to_root: false,
         }
     }
     #[tokio::test]

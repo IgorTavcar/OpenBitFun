@@ -1779,7 +1779,10 @@ test('Desktop releases publish a verified Inno Setup installer without the old W
   assert.equal(installer.if, "runner.os == 'Windows'");
   assert.match(installer.run, /if \(\$env:WINDOWS_CERTIFICATE_THUMBPRINT\)/);
   assert.equal(smoke.if, requireCert);
-  assert.ok(installer.run.indexOf('buildWindowsInstaller({') < installer.run.indexOf('sign-windows.ps1'));
+  assert.match(installer.run, /signingShell: process\.env\.INNO_SIGNING_SHELL/);
+  assert.match(installer.run, /sign-windows\.ps1 -VerifyOnly -Path .*\$installer/);
+  assert.doesNotMatch(installer.run, /sign-windows\.ps1 -Path/);
+  assert.match(smoke.run, /'unins000\.exe'\)\) \{/);
   assert.match(smoke.run, /Start-Process -FilePath \$installer/);
   assert.match(smoke.run, /sign-windows\.ps1 -VerifyOnly/);
   assert.match(smoke.run, /smoke\.mjs --app \(Join-Path \$location 'openbitfun-desktop\.exe'\)/);

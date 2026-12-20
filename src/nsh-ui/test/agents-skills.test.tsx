@@ -1223,7 +1223,7 @@ test("SkillsScene toggles global disabled, inspects SKILL.md, validates, install
     },
   });
 
-  // Inspect SKILL.md via read_file_content
+  // Inspect SKILL.md via read_file_content (user-level skills omit workspaceId so inspection works with remote workspaces)
   await app.press("id:skill-inspect-user::openbitfun::reviewer");
   await app.waitFor("Path: /skills/reviewer");
   await app.waitFor("Structured code review checklist.");
@@ -1231,10 +1231,12 @@ test("SkillsScene toggles global disabled, inspects SKILL.md, validates, install
   expect(mock.callFor("read_file_content")[0]).toMatchObject({
     raw: false,
     request: {
-      workspaceId: "workspace-1",
       filePath: "/skills/reviewer/SKILL.md",
     },
   });
+  expect(
+    (mock.callFor("read_file_content")[0]?.request as Record<string, unknown> | undefined)?.workspaceId,
+  ).toBeUndefined();
   await app.press("label:modal-close");
 
   // Install from Folder: invalid path -> Validate -> valid path -> Scope -> Install skill
@@ -1501,23 +1503,24 @@ test("SkillsScene marketplace lists, searches, shows Installed badge, downloads,
     },
   });
 
-  // Switch to remote workspace and verify explicit degradation for local-only folder installs & custom agents
+  // Switch to remote workspace and verify host/user-level folder installs & custom agents stay available
+  // while project-level writes into the remote workspace stay clearly gated.
   // The place a session runs is where it was asked for: New session here on the remote workspace.
   await showDevices(app);
   await app.hover("id:sidebar-workspace-row-workspace-2");
   await app.press("sidebar-new-session-workspace-2");
   await openLibraryTab(app, "skills");
   await app.press("skills-tab-installed");
-  await app.waitFor("Remote workspace active: installing skills from a local folder path is unsupported.");
   await app.press("skills-install-folder-toggle");
-  expect(app.enabled("skill-folder-validate")).toBe(false);
-  expect(app.enabled("skill-folder-install")).toBe(false);
+  await app.waitFor("skills-folder-install-dialog");
+  await app.waitFor("Project-scope installation is unavailable for remote workspaces.");
+  await app.type("skill-folder-path-input", "/tmp/my-skill");
+  expect(app.enabled("skill-folder-validate")).toBe(true);
   await app.press("skill-folder-close");
   await app.waitFor("skills-folder-install-dialog", { state: "gone" });
 
   await openLibraryTab(app, "agents");
-  await app.waitFor("Remote workspace active: creating, editing, or deleting custom modes is unsupported on remote workspaces. You can still start sessions and inspect available modes.");
-  expect(app.enabled("agents-create-bot")).toBe(false);
+  expect(app.enabled("agents-create-bot")).toBe(true);
 });
 
 test("SkillsScene renders marketplace { skills, sourceErrors } object responses", async () => {

@@ -283,23 +283,46 @@ async fn traversal_symlinks_and_provider_errors_do_not_trigger_fallback() {
         Code::Forbidden
     );
     assert!(fs.reads.lock().unwrap().is_empty());
-    let invalid = HtmlPreviewSource::new(
+    // Entry files outside the workspace root are allowed and confined to their own directory.
+    fs.file("/repo-other/index.html", b"standalone");
+    fs.file("/repo-other/style.css", b"body{}");
+    let external = HtmlPreviewSource::new(
         SessionFileTarget {
-            fs,
+            fs: fs.clone(),
             root: "/repo".into(),
             path: "/repo-other/index.html".into(),
             remote: true,
         },
         "remote",
     )
-    .await;
-    assert!(matches!(
-        invalid,
-        Err(HtmlPreviewError {
-            code: Code::Forbidden,
-            ..
-        })
-    ));
+    .await
+    .unwrap();
+    assert_eq!(
+        BASE64
+            .decode(external.read(&request(None)).await.unwrap().content_base64)
+            .unwrap(),
+        b"standalone"
+    );
+    assert_eq!(
+        BASE64
+            .decode(
+                external
+                    .read(&request(Some("style.css")))
+                    .await
+                    .unwrap()
+                    .content_base64
+            )
+            .unwrap(),
+        b"body{}"
+    );
+    assert_eq!(
+        external
+            .read(&request(Some("../repo/site/shared.css")))
+            .await
+            .unwrap_err()
+            .code,
+        Code::InvalidPath
+    );
 }
 
 #[tokio::test]

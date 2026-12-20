@@ -16,7 +16,8 @@ Be respectful, kind, and constructive. We welcome contributors of all background
 - pnpm 12.26.0 (install with `npm install -g pnpm@12.26.0`)
 - Rust toolchain (install via [rustup](https://rustup.rs/)). The native desktop app requires Rust 1.97 or newer.
 - Linux desktop builds also require GTK4, libadwaita, and WebKitGTK 6.0 development packages
-- The pinned [NSH CLI](docs/architecture/nsh-frontend.md) (`v0.10.0`) is installed automatically during `pnpm install` into `~/.nsh/bin` and linked into `node_modules/.bin/nsh` (run `pnpm run nsh:install` manually if needed, or set `OPENBITFUN_SKIP_NSH_INSTALL=1` to opt out)
+- macOS DMG packaging requires Python 3.11 or newer with pip. The packager searches `python3`, versioned interpreters, Homebrew, python.org, pyenv, and uv; set `OPENBITFUN_DMG_PYTHON` only to force a specific executable.
+- The pinned [NSH CLI](docs/architecture/nsh-frontend.md) (`v0.10.1`) is installed automatically during `pnpm install` into `~/.nsh/bin` and linked into `node_modules/.bin/nsh` (run `pnpm run nsh:install` manually if needed, or set `OPENBITFUN_SKIP_NSH_INSTALL=1` to opt out)
 
 OpenBitFun standardizes local JavaScript builds and CI on Node.js 22.12+. The GitHub
 Actions upgrades in this repository use Node.js 24-compatible action runtimes,
@@ -39,7 +40,7 @@ The check detects:
 
 - Missing `node_modules` or broken pnpm virtual store entries (fix: `pnpm install`)
 - Missing `src/apps/extension-host/dist` Bun Host entry (fix: `pnpm run plugin-host:prepare`)
-- Missing or mismatched pinned NSH CLI (`v0.10.0`, fix: `pnpm run nsh:install`)
+- Missing or mismatched pinned NSH CLI (`v0.10.1`, fix: `pnpm run nsh:install`)
 
 ### Install dependencies
 
@@ -47,13 +48,24 @@ The check detects:
 pnpm install
 ```
 
-`pnpm install` also verifies/installs the pinned NSH CLI (`v0.10.0`, SHA-256 verified) into `~/.nsh/bin` and links it into `node_modules/.bin/nsh` so all `pnpm run ...` scripts and `pnpm exec nsh ...` work without modifying `PATH` (set `OPENBITFUN_SKIP_NSH_INSTALL=1` to skip). To invoke bare `nsh` directly in your shell, add `~/.nsh/bin` to `PATH`.
+`pnpm install` also verifies/installs the pinned NSH CLI (`v0.10.1`, SHA-256 verified) into `~/.nsh/bin` and links it into `node_modules/.bin/nsh` so all `pnpm run ...` scripts and `pnpm exec nsh ...` work without modifying `PATH` (set `OPENBITFUN_SKIP_NSH_INSTALL=1` to skip). To invoke bare `nsh` directly in your shell, add `~/.nsh/bin` to `PATH`.
 
 The pnpm workspace uses the root `pnpm-lock.yaml` as its dependency lockfile;
 do not commit `package-lock.json` files for workspace packages. The standalone
 `packages/dsh-acp` npm package and `src/apps/extension-host` Bun host retain their
 own lockfiles and preparation commands. Keep generated `gen/` directories (Data Tools, installer, MiniApp shell)
 and local implementation-process notes out of Git.
+
+#### Desktop downloads behind a proxy
+
+At the repository root, `pnpm dev` runs `desktop:dev` and `pnpm build` runs `desktop:build`.
+On the first Web build, both commands reuse the installed
+NSH Web runtime or cache the verified archive under `target/nsh-runtime/<version>/`.
+Run `pnpm run desktop-nsh:web` to check this step without compiling Rust.
+
+- The NSH installer, Web runtime and remote desktop downloads use system curl first. Set `HTTPS_PROXY` if needed. If the proxy signs HTTPS traffic with a private CA, trust that CA in the OS or point `CURL_CA_BUNDLE` at its PEM bundle.
+- If GitHub is blocked, copy the original archive named in the error (for example, `nsh-web.tar.gz`) to a directory, set `OPENBITFUN_DOWNLOAD_DIR` to that directory and rerun the command. Local files must match the pinned SHA-256. Missing files are fetched normally.
+- For native-only work, use `pnpm run desktop:dev --no-web` or `pnpm run desktop:build --no-web`. The latter omits browser access even when an older Web bundle is cached.
 
 ### Common commands
 
@@ -72,7 +84,7 @@ pnpm run e2e:ui                     # headless NSH UI suites (cd src/nsh-ui && n
 pnpm run e2e:smoke                  # launches the built app on a scratch profile and drives it over OBP
 ```
 
-> `pnpm install` provisions the pinned NSH CLI (`v0.10.0`) for local builds. `desktop:dev` rebuilds before every launch. For UI-only hot reload, use `pnpm run nsh-ui:dev`. See [`docs/architecture/nsh-frontend.md`](docs/architecture/nsh-frontend.md).
+> `pnpm install` provisions the pinned NSH CLI (`v0.10.1`) for local builds. `desktop:dev` rebuilds before every launch. For UI-only hot reload, use `pnpm run nsh-ui:dev`. See [`docs/architecture/nsh-frontend.md`](docs/architecture/nsh-frontend.md).
 
 Both launchers use the installed app's data by default, including existing model
 settings, workspaces, and sessions. Use `--isolated-data` for persistent test data

@@ -2,6 +2,7 @@ import { View, computed, type JSX, type StyleProp, type ViewStyle } from "nsh";
 import { focusPaint, sizeToken, token } from "./appearance";
 import { Icon } from "./icon";
 import { MOTION_DURATION, pressTransition, tactileActiveStyle } from "./motion";
+import { resolveTooltipElement } from "./tooltipBubble";
 
 export type IconCircleVariant = "primary" | "subtle" | "solid" | "accent" | "warm" | "ghost";
 
@@ -87,7 +88,7 @@ export function IconCircleButton(props: IconCircleButtonProps) {
       role="button"
       disabled={props.disabled}
       hitSlop={props.hitSlop ?? ((props.size ?? 30) < 26 ? 4 : undefined)}
-      tooltip={props.tooltip}
+      tooltip={resolveTooltipElement(props.tooltip)}
       accessibilityLabel={props.accessibilityLabel}
       accessibilityState={{ disabled: Boolean(props.disabled) }}
       onPress={() => {

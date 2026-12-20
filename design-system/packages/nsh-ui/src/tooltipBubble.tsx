@@ -1,4 +1,4 @@
-import { Text, View, effect, signal, type Align, type JSX, type Placement } from "nsh";
+import { Text, View, effect, signal, type Align, type JSX, type Placement, type ViewProps } from "nsh";
 import { Tooltip } from "nsh/base";
 import { sizeToken, token, useAppearance, type UiAppearance } from "./appearance";
 import { createPopupFade, MOTION_DURATION, MOTION_LINEAR } from "./motion";
@@ -181,4 +181,17 @@ export function TooltipBubble(props: TooltipBubbleProps) {
       </View>
     </Tooltip>
   );
+}
+
+/**
+ * Wraps a plain string tooltip in `<TooltipBubble>`; passes JSX elements through.
+ * NSH's `tooltip` prop requires a `<Tooltip>` element and warns on raw strings.
+ */
+export function resolveTooltipElement(tip?: ViewProps["tooltip"]): JSX.Element | undefined {
+  if (!tip || typeof tip === "boolean" || typeof tip === "number") return undefined;
+  if (typeof tip === "string") {
+    const trimmed = tip.trim();
+    return trimmed ? <TooltipBubble text={trimmed} /> : undefined;
+  }
+  return tip;
 }

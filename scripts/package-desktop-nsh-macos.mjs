@@ -13,7 +13,7 @@
 //   Contents/Resources/resources/dsh-profile/        DeepSeek Harness bridge
 //   Contents/Resources/resources/agent-companion-pets/  built-in companion pet sprites
 //
-// Usage: node scripts/package-desktop-nsh-macos.mjs [--profile release|release-fast] [--skip-build]
+// Usage: node scripts/package-desktop-nsh-macos.mjs [--profile release|release-fast] [--skip-build] [--no-web]
 //          [--skip-dmg] [--updater-archive] [--product-config <product.jsonc>]
 // `--updater-archive` also writes `<Name>-Desktop-<version>-macos-<arch>.app.tar.gz` (and its
 // minisign `.sig` when TAURI_SIGNING_PRIVATE_KEY is set): the native app's in-app update
@@ -26,13 +26,13 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, write
 import { join } from "node:path";
 import {
   backendResources,
-  buildAll,
   cargoOutDir,
   copyResources,
   copyUiBundle,
   dshProfileResource,
   packageTargetTriple,
   parseArgs,
+  prepareDesktopPackage,
   preserveLegacyPackages,
   productIcon,
   remoteDesktopResource,
@@ -43,7 +43,6 @@ import {
   runDesktopTargetGc,
   signUpdaterArchive,
   writePackageInfo,
-  writeWebBundleManifest,
 } from "./desktop-nsh-package-common.mjs";
 import { desktopPackageFiles } from "./release-assets.mjs";
 
@@ -59,9 +58,7 @@ if (!["aarch64-apple-darwin", "x86_64-apple-darwin"].includes(target)) {
 }
 const { identity, productEnv } = resolvePackageProduct(options);
 const outDir = join(root, "target/desktop-nsh");
-const nshOut = join(outDir, "nsh-release");
-const webOut = join(outDir, "web-release");
-if (!options.skipBuild) await buildAll({ ...options, nshOut, webOut, productEnv, identity });
+const { nshOut, webSite } = await prepareDesktopPackage(outDir, options, productEnv, identity);
 
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const artifact = { appName: identity.fileStem, version: pkg.version, os: "macos", arch: target };
@@ -78,8 +75,10 @@ for (const dir of ["MacOS", "Frameworks", "Resources/nsh"]) {
 
 const runner = join(cargoOutDir(options), "openbitfun-nsh");
 const dylib = join(cargoOutDir(options, productEnv), "libopenbitfun_desktop_lib.dylib");
+const rdService = join(cargoOutDir(options, productEnv), "openbitfun-rd-service");
 requireFiles([runner, dylib, join(nshOut, "bundle.nshc")]);
 cpSync(runner, join(contents, "MacOS", executable));
+if (existsSync(rdService)) cpSync(rdService, join(contents, "MacOS", "openbitfun-rd-service"));
 // Upgrade bridge from the retired Tauri desktop: an installed Tauri build reads
 // `platforms["darwin-<arch>"]` and installs this same bundle. Its installer
 // (`update_maintenance/macos.rs` of that release) requires
@@ -93,9 +92,6 @@ if (identity.binaryName.toLowerCase() !== executable.toLowerCase()) {
 cpSync(dylib, join(contents, "Frameworks/libopenbitfun_desktop_lib.dylib"));
 copyUiBundle(nshOut, join(contents, "Resources/nsh"), identity);
 
-const webSite = join(webOut, "OpenBitFun");
-if (!existsSync(webSite)) console.warn("no web bundle; browsers and phones will get the build hint page");
-writeWebBundleManifest(webSite, identity);
 copyResources(
   [
     ...backendResources({

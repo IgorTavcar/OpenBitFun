@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index faefd24..f5a2e56 100644
+index a821b64..52131b2 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -1617,6 +1617,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
+@@ -1633,6 +1633,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
      nsh_core::restart::run_at_exit();
      if RESTART.take() {
          if dev_host {
@@ -14,10 +14,10 @@ index faefd24..f5a2e56 100644
              // started again would be cut off from both, so it only quits.
              log::warn!("a development host quits on restart; restarting runs in a packaged app");
 diff --git a/src/mount.rs b/src/mount.rs
-index 6a1c415..1d95462 100644
+index 126fcc6..db4225e 100644
 --- a/src/mount.rs
 +++ b/src/mount.rs
-@@ -342,6 +342,8 @@ impl Mounter {
+@@ -384,6 +384,8 @@ impl Mounter {
                  let (id, view) = match item {
                      MountItem::Events { id, events } => (id, *events != Default::default()),
                      MountItem::TrackStates { id, states } => (id, *states != 0),
@@ -26,7 +26,7 @@ index 6a1c415..1d95462 100644
                      MountItem::ViewProps { id, props } => (id, {
                          if props.accessibility.role == nsh_core::AccessibilityRole::Cell {
                              let mut props = (**props).clone();
-@@ -807,11 +809,17 @@ impl Mounter {
+@@ -853,11 +855,17 @@ impl Mounter {
              }
              MountItem::GpuView { id, source } => {
                  if let Some(view) = self.get(*id) {
@@ -45,10 +45,10 @@ index 6a1c415..1d95462 100644
                  }
              }
 diff --git a/src/view.rs b/src/view.rs
-index 743c9d5..29e5081 100644
+index 1e7033e..4779e7e 100644
 --- a/src/view.rs
 +++ b/src/view.rs
-@@ -3634,20 +3634,33 @@ impl NshView {
+@@ -3717,20 +3717,33 @@ impl NshView {
      fn unleaf_content_layer(&self) {
          // One with no layer yet keeps its box until it gets one
          // ([`NshView::ensure_backed`]).
@@ -95,7 +95,7 @@ index 743c9d5..29e5081 100644
              }
              return;
          }
-@@ -4514,7 +4527,7 @@ impl NshView {
+@@ -4622,7 +4635,7 @@ impl NshView {
      /// siblings (#2066); for a view nested inside a box leaf, materializes the
      /// enclosing box first. When the parent holds non-Cell box leaves, all of
      /// its leaves materialize together so z-order with the new view stays exact.

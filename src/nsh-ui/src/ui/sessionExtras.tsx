@@ -104,7 +104,7 @@ import {
   pushToast,
   type DropdownMenuItem,
 } from "./overlays";
-import { Button, IconButton, TextField, focusRingStyle } from "./primitives";
+import { Button, IconButton, resolveTooltip, TextField, focusRingStyle } from "./primitives";
 import { Icon } from "./icons";
 
 function errorText(error: unknown): string {
@@ -345,7 +345,7 @@ export function GoalStrip(props: { target?: () => GoalTarget | null; prefix?: st
             <View
               role="button"
               accessibilityLabel={(props.prefix ?? "") + "session-goal-edit"}
-              tooltip={tr("goal.edit")}
+              tooltip={resolveTooltip(tr("goal.edit"))}
               onPress={() => openGoalDialog(entry().target)}
               style={{
                 flex: 1,

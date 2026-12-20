@@ -2071,20 +2071,24 @@ test("a failed importer leaves working switches and recoverable conversations av
   expect(app.shows("Couldn’t load session details for some apps.")).toBe(false);
 });
 
-test("a remote workspace never reaches the external-source commands and says why", async () => {
+test("a remote workspace loads host user-scope external imports without passing the remote workspaceId", async () => {
   const { backend, recorded } = withExternalHost({ currentWorkspaceId: "workspace-2" }, action => {
+    if (action === "get_external_source_discovery_snapshot") return discoverySnapshot(true, 1);
+    if (action === "get_external_source_control_snapshot") return controlSnapshot(1, false, true);
+    if (action === "plan_external_mcp_import_command") return PLAN;
     if (action === "list_removed_external_sessions") return [];
     throw new Error(`unexpected ${action}`);
   });
   const app = await openExternalImport(backend.handlers);
 
-  await app.waitFor(
-    "External import reads other apps' folders on the machine running the desktop app. The active workspace is remote, so it is unavailable here; switch to a local workspace to use it.",
+  await app.waitUntil(() => recorded.some(item => item.action === "get_external_source_discovery_snapshot"));
+  await app.waitUntil(() => recorded.some(item => item.action === "get_external_source_control_snapshot"));
+  const externalCalls = recorded.filter(item =>
+    [...EXTERNAL_COMMANDS, ...EXTERNAL_ASSET_COMMANDS, ...RUNTIME_REVIEW_COMMANDS].includes(item.action),
   );
-  const workspaceScoped = recorded.filter(
-    item => [...EXTERNAL_COMMANDS, ...EXTERNAL_ASSET_COMMANDS, ...RUNTIME_REVIEW_COMMANDS, "list_subscription_accounts", "list_removed_external_sessions"].includes(item.action),
-  );
-  expect(workspaceScoped).toEqual([]);
-  expect(app.shows("id:external-import-tab-resources")).toBe(false);
+  expect(externalCalls.length).toBeGreaterThanOrEqual(2);
+  expect(
+    externalCalls.every(item => (item.payload as Record<string, unknown> | undefined)?.workspaceId === undefined),
+  ).toBe(true);
 });
 

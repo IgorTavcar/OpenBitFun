@@ -47,10 +47,13 @@ impl AgentSource {
     }
 
     /// What a client may do with a definition from this source. Built-in and
-    /// external agents are configured, never edited or deleted; custom ones are
-    /// editable only when their files live on this host (not a remote workspace).
+    /// external agents are configured, never edited or deleted; user-level
+    /// custom agents always live on this host and stay editable regardless of
+    /// the active workspace, while project-level custom agents are editable
+    /// only when the workspace's files live on this host.
     pub fn mutability(self, local_workspace: bool) -> AgentMutability {
-        let mutable = self.is_custom() && local_workspace;
+        let mutable =
+            matches!(self, Self::User) || (matches!(self, Self::Project) && local_workspace);
         AgentMutability {
             can_edit: mutable,
             can_delete: mutable,
@@ -74,19 +77,21 @@ mod agent_mutability_tests {
     use super::*;
 
     #[test]
-    fn only_local_custom_agents_are_mutable() {
-        for source in [AgentSource::User, AgentSource::Project] {
-            assert_eq!(
-                source.mutability(true),
-                AgentMutability {
-                    can_edit: true,
-                    can_delete: true
-                }
-            );
-            assert_eq!(source.mutability(false), AgentMutability::default());
-        }
+    fn user_custom_agents_stay_mutable_for_remote_workspaces() {
+        let mutable = AgentMutability {
+            can_edit: true,
+            can_delete: true,
+        };
+        assert_eq!(AgentSource::User.mutability(true), mutable);
+        assert_eq!(AgentSource::User.mutability(false), mutable);
+        assert_eq!(AgentSource::Project.mutability(true), mutable);
+        assert_eq!(
+            AgentSource::Project.mutability(false),
+            AgentMutability::default()
+        );
         for source in [AgentSource::Builtin, AgentSource::External] {
             assert_eq!(source.mutability(true), AgentMutability::default());
+            assert_eq!(source.mutability(false), AgentMutability::default());
         }
         let json = serde_json::to_value(AgentSource::User.mutability(true)).expect("serialize");
         assert_eq!(

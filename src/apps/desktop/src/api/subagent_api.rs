@@ -63,14 +63,25 @@ async fn query_workspace_from_request(
     Ok((Some(record.id), local))
 }
 
-pub(super) async fn local_workspace_from_request(
+pub(super) async fn optional_local_workspace_from_request(
+    state: &AppState,
+    workspace_id: Option<&str>,
+    legacy_path: Option<&str>,
+) -> Result<(Option<String>, bool), String> {
+    let (id, local) = query_workspace_from_request(state, workspace_id, legacy_path).await?;
+    Ok((local.then_some(id).flatten(), local))
+}
+
+async fn local_workspace_from_request(
     state: &AppState,
     workspace_id: Option<&str>,
     legacy_path: Option<&str>,
 ) -> Result<Option<String>, String> {
     let (id, local) = query_workspace_from_request(state, workspace_id, legacy_path).await?;
     if !local {
-        return Err("Custom Agent management is unsupported for remote workspaces".into());
+        return Err(
+            "Project-level custom agents are not supported for remote workspaces yet".into(),
+        );
     }
     Ok(id)
 }
@@ -211,7 +222,7 @@ pub async fn get_subagent_detail(
     state: State<'_, AppState>,
     request: GetSubagentDetailRequest,
 ) -> Result<CustomSubagentDetail, String> {
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
@@ -241,7 +252,7 @@ pub async fn delete_subagent(
     request: DeleteSubagentRequest,
 ) -> Result<(), String> {
     let subagent_id = request.subagent_id;
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
@@ -296,7 +307,7 @@ pub async fn update_subagent(
     if request.prompt.trim().is_empty() {
         return Err("Prompt cannot be empty".to_string());
     }
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
@@ -396,15 +407,22 @@ pub async fn create_subagent(
 ) -> Result<(), String> {
     let name = request.name.trim();
     validate_agent_name(name)?;
-    let workspace = local_workspace_from_request(
+    let (workspace, is_local_workspace) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),
     )
     .await?;
 
-    if request.level == SubagentLevel::Project && workspace.is_none() {
-        return Err("Project-level Agent requires opening a workspace first".to_string());
+    if request.level == SubagentLevel::Project {
+        if !is_local_workspace {
+            return Err(
+                "Project-level custom agents are not supported for remote workspaces yet".into(),
+            );
+        }
+        if workspace.is_none() {
+            return Err("Project-level Agent requires opening a workspace first".to_string());
+        }
     }
 
     let modes = state.agent_registry.get_modes_info().await;
@@ -554,7 +572,7 @@ pub async fn update_subagent_config(
     request: UpdateSubagentConfigRequest,
 ) -> Result<UpdateSubagentConfigResponse, String> {
     let subagent_id = &request.subagent_id;
-    let workspace = local_workspace_from_request(
+    let (workspace, _) = optional_local_workspace_from_request(
         &state,
         request.workspace_id.as_deref(),
         request.workspace_path.as_deref(),

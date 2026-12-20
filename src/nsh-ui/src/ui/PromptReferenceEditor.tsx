@@ -225,7 +225,7 @@ export function PromptReferenceEditor(props: {
   const initialDoc = draftDocument(initialText);
   let projection = draftProjection(initialDoc);
   const end = projection.positionAt(initialText.length);
-  // NSH v0.10.0's RichEditor still starts with an empty native input sink (`sink_value = ""`)
+  // NSH v0.10.1's RichEditor still starts with an empty native input sink (`sink_value = ""`)
   // and only primes `sink_context()` after a click, key, or outside state change (`#4862`).
   // With `autoFocus` on non-empty initial text, starting at pos 1 and advancing to `end`
   // on mount focus seeds the sink before the first keystroke so typing a character matching

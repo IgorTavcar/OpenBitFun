@@ -10,7 +10,7 @@ import { DataTable } from "./DataTable";
 import { figurePaint } from "./figurePaint";
 import type { FigureWidget } from "./figurePreviewDocument";
 import { SelectDropdown } from "./overlays";
-import { Button, focusRingStyle, IconButton, TextField } from "./primitives";
+import { Button, focusRingStyle, IconButton, resolveTooltip, TextField } from "./primitives";
 import { RangeSlider } from "./RangeSlider";
 
 type TimingKind = "request-waterfall" | "flame-chart";
@@ -229,7 +229,7 @@ export function FigureTimeline(props: {
                 </If>
                 <View role="button" accessibilityLabel={`${row().name} · ${ms(row().duration)}`}
                   accessibilityState={{ pressed: reader.state().selected === row().id }}
-                  tooltip={`${row().name} · ${ms(row().duration)}`} onPress={() => reader.update({ selected: row().id })}
+                  tooltip={resolveTooltip(`${row().name} · ${ms(row().duration)}`)} onPress={() => reader.update({ selected: row().id })}
                   focusVisibleStyle={focusRingStyle()} style={{
                     ...rowControl(), flex: 1, minWidth: 0,
                     borderColor: reader.state().selected === row().id ? figurePaint().accent : palette().border,
@@ -257,7 +257,7 @@ export function FigureTimeline(props: {
                       <If when={range()[1] > range()[0]}>
                         <View role="button" accessibilityLabel={`${row().name} · ${ms(row().duration)}`}
                           accessibilityState={{ pressed: reader.state().selected === row().id }}
-                          tooltip={`${row().name} · ${ms(row().duration)}`} onPress={() => reader.update({ selected: row().id })}
+                          tooltip={resolveTooltip(`${row().name} · ${ms(row().duration)}`)} onPress={() => reader.update({ selected: row().id })}
                           focusVisibleStyle={focusRingStyle()} style={{
                             ...rowControl(), position: "absolute", left: `${range()[0] * 100}%`,
                             width: `${(range()[1] - range()[0]) * 100}%`, height: "100%", overflow: "hidden", justifyContent: "center",

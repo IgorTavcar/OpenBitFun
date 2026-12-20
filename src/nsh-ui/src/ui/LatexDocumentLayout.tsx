@@ -5,8 +5,8 @@ import { activeFileEditorOptions, editingContent, fileSaving, hasUnsavedEdit, op
 import { localizeHostError, tr } from "../i18n";
 import { compileWorkspaceLatex, latexMainPath, latexPreviewSupported, latexRootHint, type LatexEngine,
   type LatexPaneMode, type LatexTabView } from "../latexDocument";
-import { basenameOfPath, isRemoteWorkspace } from "../shared/workspaceUtils";
-import { activeWorkspace, activeWorkspaceKey } from "../state";
+import { basenameOfPath } from "../shared/workspaceUtils";
+import { toolIsRemote, toolWorkspaceKey } from "../auxScope";
 import { palette, space, textStyle } from "../theme";
 import { PdfReviewWorkspace } from "./PdfReviewWorkspace";
 import { Button, EmptyStateCard, InlineBanner, InputBox, SegmentedTabs, SplitHandle, splitDragging, ToggleSwitch } from "./primitives";
@@ -34,7 +34,7 @@ export function LatexDocumentLayout(props: {
   const compiling = signal(false);
   const divider = signal(retained?.divider ?? 0.5);
   const scene = createSceneWidth();
-  const workspace = untracked(activeWorkspaceKey);
+  const workspace = untracked(toolWorkspaceKey);
   const sourcePath = untracked(() => props.path);
   let mounted = true;
   let lastAttempt = retained?.lastAttempt;
@@ -42,13 +42,13 @@ export function LatexDocumentLayout(props: {
   cleanup(() => { mounted = false; });
 
   const ownsSource = () => {
-    const current = activeWorkspaceKey();
+    const current = toolWorkspaceKey();
     return mounted && current?.deviceId === workspace?.deviceId && current?.workspaceId === workspace?.workspaceId &&
       openFile()?.path === sourcePath;
   };
   const supported = () => Boolean(workspace?.workspaceId) && latexPreviewSupported(workspace?.deviceId) &&
     Boolean(rendererAssets()?.pdfScript);
-  const remote = () => isRemoteWorkspace(activeWorkspace());
+  const remote = () => toolIsRemote();
   const source = () => editingContent() ?? openFile()?.content ?? "";
   const hint = () => latexRootHint(source());
   const mainPath = () => latexMainPath(sourcePath, root() || hint(), remote());

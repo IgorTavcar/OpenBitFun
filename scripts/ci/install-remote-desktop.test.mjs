@@ -120,7 +120,7 @@ test('installSunshine rejects SHA-256 checksum mismatches before touching instal
           dir,
           platform: 'linux',
           arch: 'x64',
-          downloadFn: async () => Buffer.from('corrupted-payload'),
+          downloadFn: async (_url, file) => writeFileSync(file, 'corrupted-payload'),
         }),
       /Checksum mismatch/,
     );

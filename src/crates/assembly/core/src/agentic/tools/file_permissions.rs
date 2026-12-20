@@ -118,23 +118,17 @@ fn external_directory_resource(
         return Ok(None);
     }
 
-    let workspace_root = context.workspace_root().ok_or_else(|| {
-        OpenBitFunError::validation("A workspace is required for file permissions".to_string())
-    })?;
     let path = Path::new(&resolved.resolved_path);
-    if is_local_path_within_root(path, workspace_root)? {
-        return Ok(None);
+    if let Some(workspace_root) = context.workspace_root() {
+        if is_local_path_within_root(path, workspace_root)? {
+            return Ok(None);
+        }
     }
 
     let directory = if path.is_dir() {
         path
     } else {
-        path.parent().ok_or_else(|| {
-            OpenBitFunError::validation(format!(
-                "External path '{}' has no parent directory",
-                path.display()
-            ))
-        })?
+        path.parent().unwrap_or(path)
     };
     Ok(Some(
         canonicalize_local_path_best_effort(directory)?

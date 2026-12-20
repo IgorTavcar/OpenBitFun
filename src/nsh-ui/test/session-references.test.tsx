@@ -772,11 +772,8 @@ for (const remote of [false, true]) {
     await app.waitFor("text:Composing on B");
     await app.type("composer", "@");
     await app.press("id:mention-source-mcp");
-    if (remote) {
-      await app.waitFor("MCP references are unavailable in remote workspaces.");
-      expect(host.fleetCalls.filter(call => call.command === "get_chat_mcp_catalog")).toHaveLength(0);
-      return;
-    }
+    // Remote workspaces read the owner's MCP catalog too; the host filters out
+    // servers that cannot run there instead of the composer hiding the source.
     await app.waitFor('mention-option-Team "Docs"');
     expect(host.fleetCalls.find(call => call.command === "get_chat_mcp_catalog")).toMatchObject({
       target: "dev-b", args: { request: { modeId: "Standard", workspaceId: "ws-b" } },

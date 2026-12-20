@@ -267,12 +267,7 @@ export const filteredInstalledSkills = computed<SkillRecord[]>(() => {
   });
 });
 
-export const folderInstallUnsupportedReason = computed<string | null>(() => {
-  if (isRemoteWorkspace(activeWorkspace())) {
-    return tr("skills.folderInstallRemoteWorkspace");
-  }
-  return null;
-});
+export const folderInstallUnsupportedReason = computed<string | null>(() => null);
 
 export const installedMarketIds = computed<Set<string>>(() => {
   const ids = new Set<string>(recentlyInstalledPackages());
@@ -484,7 +479,7 @@ export async function inspectSkill(skill: SkillRecord): Promise<void> {
 
   const basePath = skill.path.replace(/\/+$/, "");
   const skillMdPath = `${basePath}/SKILL.md`;
-  const workspaceId = activeWorkspaceId();
+  const workspaceId = !skill.isBuiltin && skill.level === "project" ? activeWorkspaceId() : "";
 
   inspectedSkillLoading.set(true);
   try {
@@ -567,8 +562,9 @@ export async function validateFolderSkillPath(): Promise<void> {
     return;
   }
   const workspace = activeWorkspace();
-  const workspaceId = workspace?.id ?? activeWorkspaceId() ?? null;
-  const workspacePath = workspace?.rootPath || activeWorkspaceRoot() || null;
+  const remoteWorkspace = isRemoteWorkspace(workspace);
+  const workspaceId = remoteWorkspace ? null : (workspace?.id ?? activeWorkspaceId() ?? null);
+  const workspacePath = remoteWorkspace ? null : (workspace?.rootPath || activeWorkspaceRoot() || null);
 
   validatingFolder.set(true);
   folderInstallError.set(null);
@@ -612,9 +608,14 @@ export async function installFolderSkill(): Promise<void> {
   }
   const level = folderLevel();
   const workspace = activeWorkspace();
-  const workspaceId = workspace?.id ?? activeWorkspaceId() ?? null;
-  const workspacePath = workspace?.rootPath || activeWorkspaceRoot() || null;
+  const remoteWorkspace = isRemoteWorkspace(workspace);
+  const workspaceId = remoteWorkspace ? null : (workspace?.id ?? activeWorkspaceId() ?? null);
+  const workspacePath = remoteWorkspace ? null : (workspace?.rootPath || activeWorkspaceRoot() || null);
 
+  if (level === "project" && remoteWorkspace) {
+    folderInstallError.set(tr("skills.store.remoteProjectUnsupported"));
+    return;
+  }
   if (level === "project" && !workspaceId) {
     folderInstallError.set(tr("skills.store.projectNeedsWorkspace"));
     return;
@@ -704,14 +705,19 @@ export async function installMarketSkill(
   level: SkillScopeLevel,
 ): Promise<void> {
   const workspace = activeWorkspace();
-  const workspaceId = workspace?.id ?? activeWorkspaceId() ?? undefined;
-  const workspacePath = workspace?.rootPath || activeWorkspaceRoot() || undefined;
+  const remoteWorkspace = isRemoteWorkspace(workspace);
+  const workspaceId = level === "project"
+    ? (workspace?.id ?? activeWorkspaceId() ?? undefined)
+    : (remoteWorkspace ? undefined : (workspace?.id ?? activeWorkspaceId() ?? undefined));
+  const workspacePath = level === "project"
+    ? (workspace?.rootPath || activeWorkspaceRoot() || undefined)
+    : (remoteWorkspace ? undefined : (workspace?.rootPath || activeWorkspaceRoot() || undefined));
 
   if (level === "project" && !workspaceId) {
     skillsNotice.set(tr("skills.store.openWorkspaceFirst"));
     return;
   }
-  if (level === "project" && workspace?.workspaceKind === "remote") {
+  if (level === "project" && remoteWorkspace) {
     skillsNotice.set(tr("skills.store.remoteProjectUnsupported"));
     return;
   }

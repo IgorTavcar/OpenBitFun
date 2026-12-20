@@ -22,6 +22,7 @@ use serde_json::json;
 use tokio::process::Child;
 
 use crate::binaries::{find_moonlight_web_binary, runtime_state_dir};
+use crate::clipboard_channel::ControllerClipboardBridge;
 use crate::ports::SunshinePorts;
 use crate::tunnel::ControllerSunshineTunnel;
 
@@ -41,7 +42,8 @@ impl Drop for ManagedMoonlightWeb {
 struct ActiveViewerSession {
     session_id: String,
     target_device_id: String,
-    _tunnel: Option<ControllerSunshineTunnel>,
+    tunnel: Option<ControllerSunshineTunnel>,
+    clipboard_bridge: Option<ControllerClipboardBridge>,
 }
 
 /// Manages local `moonlight-web` child process and active per-session Link tunnels.
@@ -76,9 +78,10 @@ impl MoonlightViewerManager {
         }
     }
 
-    /// Starts the EasyTier TCP/UDP tunnel to `target_device_id`'s Sunshine slot, ensures
-    /// `moonlight-web` is running, pairs automatically with zero PIN entry, and returns
-    /// `(viewer_id, viewer_url)` ready for the standalone NSH `<WebView>` window.
+    /// Starts the EasyTier TCP/UDP tunnel to `target_device_id`'s Sunshine slot, connects the
+    /// full-duplex clipboard & file streaming channel when available, ensures `moonlight-web` is
+    /// running, pairs automatically with zero PIN entry, and returns
+    /// `(viewer_id, viewer_url, clipboard_channel_connected)` ready for the standalone NSH window.
     #[allow(clippy::too_many_arguments)]
     pub async fn open_viewer<F, Fut>(
         &self,
@@ -86,20 +89,108 @@ impl MoonlightViewerManager {
         session_id: String,
         target_device_id: String,
         sunshine_base_port: u16,
-        _config: &RemoteDesktopSessionConfig,
+        clipboard_endpoint: Option<(u16, String)>,
+        config: &RemoteDesktopSessionConfig,
         submit_pin: F,
-    ) -> Result<(String, String), String>
+    ) -> Result<(String, String, bool), String>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<(), String>>,
+    {
+        let (viewer_id, web_port, login_path, clipboard_connected) = self
+            .open_viewer_inner(
+                link,
+                session_id,
+                target_device_id,
+                sunshine_base_port,
+                clipboard_endpoint,
+                config,
+                "auto",
+                submit_pin,
+            )
+            .await?;
+        let viewer_url = format!("http://127.0.0.1:{web_port}{login_path}");
+        Ok((viewer_id, viewer_url, clipboard_connected))
+    }
+
+    /// Starts `moonlight-web` on the controlled host itself against its own loopback Sunshine
+    /// slot (zero Link UDP proxy needed), pairs in-process, and returns
+    /// `(viewer_id, local_web_port, relative_login_path)` with `dataTransport=websocket` so
+    /// mobile controllers (iOS / Android / HarmonyOS) connect smoothly over a single Link TCP tunnel.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_host_viewer<F, Fut>(
+        &self,
+        session_id: String,
+        sunshine_base_port: u16,
+        config: &RemoteDesktopSessionConfig,
+        submit_pin: F,
+    ) -> Result<(String, u16, String), String>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<(), String>>,
+    {
+        let (viewer_id, web_port, login_path, _) = self
+            .open_viewer_inner(
+                None,
+                session_id,
+                "__self_host__".to_string(),
+                sunshine_base_port,
+                None,
+                config,
+                "websocket",
+                submit_pin,
+            )
+            .await?;
+        Ok((viewer_id, web_port, login_path))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_viewer_inner<F, Fut>(
+        &self,
+        link: Option<Arc<Link>>,
+        session_id: String,
+        target_device_id: String,
+        sunshine_base_port: u16,
+        clipboard_endpoint: Option<(u16, String)>,
+        config: &RemoteDesktopSessionConfig,
+        data_transport: &str,
+        submit_pin: F,
+    ) -> Result<(String, u16, String, bool), String>
     where
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<(), String>>,
     {
         let ports = SunshinePorts::from_base(sunshine_base_port)?;
-        let tunnel = match link {
-            Some(l) => {
-                Some(ControllerSunshineTunnel::start(l, target_device_id.clone(), ports).await?)
-            }
+        let tunnel = match link.as_ref() {
+            Some(l) => Some(
+                ControllerSunshineTunnel::start(Arc::clone(l), target_device_id.clone(), ports)
+                    .await?,
+            ),
             None => None,
         };
+        let clipboard_bridge = match (link.as_ref(), clipboard_endpoint) {
+            (Some(l), Some((clip_port, clip_token))) => {
+                match ControllerClipboardBridge::connect(
+                    Arc::clone(l),
+                    target_device_id.clone(),
+                    clip_port,
+                    clip_token,
+                    config.enable_clipboard,
+                )
+                .await
+                {
+                    Ok(bridge) => Some(bridge),
+                    Err(err) => {
+                        log::warn!(
+                            "Failed to connect desktop clipboard/file channel to {target_device_id}:{clip_port}: {err}"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        let clipboard_connected = clipboard_bridge.is_some();
 
         let (web_port, token) = self.ensure_moonlight_web().await?;
         let base_url = format!("http://127.0.0.1:{web_port}");
@@ -142,14 +233,30 @@ impl MoonlightViewerManager {
             owners.insert(sunshine_base_port, (target_device_id.clone(), host.host_id));
         }
 
-        // 4. Build the direct zero-login stream URL (sets HttpOnly cookie via /api/session-login).
-        // Let Moonlight-Web manage FPS and bitrate automatically instead of forcing overrides.
+        // 4. Build the direct zero-login stream path (sets HttpOnly cookie via /api/session-login).
+        // Default profile: 1080p / 15fps / 4000 kbps (4 Mbps) with HEVC preferred via role defaults.
+        let video_size = match (config.max_width, config.max_height) {
+            (w, h) if w <= 1280 && h <= 720 => "720p",
+            (w, h) if w >= 3840 || h >= 2160 => "4k",
+            (w, h) if w >= 2560 || h >= 1440 => "1440p",
+            _ => "1080p",
+        };
+        let fps = if config.target_fps > 0 {
+            config.target_fps
+        } else {
+            15
+        };
+        let bitrate = if config.bitrate_kbps > 0 {
+            config.bitrate_kbps
+        } else {
+            4000
+        };
         let stream_path = format!(
-            "/stream.html?hostId={}&appId={}&dataTransport=auto",
-            host.host_id, app_id
+            "/stream.html?hostId={}&appId={}&videoSize={}&fps={}&bitrate={}&dataTransport={}",
+            host.host_id, app_id, video_size, fps, bitrate, data_transport
         );
-        let viewer_url = format!(
-            "{base_url}/api/session-login?token={}&redirect={}",
+        let login_path = format!(
+            "/api/session-login?token={}&redirect={}",
             percent_encode(&token),
             percent_encode(&stream_path),
         );
@@ -161,12 +268,13 @@ impl MoonlightViewerManager {
                 ActiveViewerSession {
                     session_id,
                     target_device_id,
-                    _tunnel: tunnel,
+                    tunnel,
+                    clipboard_bridge,
                 },
             );
         }
 
-        Ok((viewer_id, viewer_url))
+        Ok((viewer_id, web_port, login_path, clipboard_connected))
     }
 
     async fn ensure_moonlight_web(&self) -> Result<(u16, String), String> {
@@ -283,6 +391,17 @@ impl MoonlightViewerManager {
             ));
         };
 
+        // Configure Moonlight-Web's role defaults so streams prefer HEVC (with seamless H.264
+        // fallback when host/WebView lacks HEVC), default to 1080p / 15fps / 4 Mbps, and allow
+        // user-selected high bitrates (15/30 Mbps) without an artificial 10 Mbps role cap.
+        let base_url = format!("http://127.0.0.1:{web_port}");
+        if let Err(err) = self
+            .configure_hevc_preferred_defaults(&base_url, &token)
+            .await
+        {
+            log::warn!("Failed to apply HEVC-preferred role defaults on moonlight-web: {err}");
+        }
+
         log::info!("Moonlight-Web local bridge ready on 127.0.0.1:{web_port}");
         *guard = Some(ManagedMoonlightWeb {
             web_port,
@@ -291,6 +410,88 @@ impl MoonlightViewerManager {
             _state_dir: state_dir,
         });
         Ok((web_port, token))
+    }
+
+    async fn configure_hevc_preferred_defaults(
+        &self,
+        base_url: &str,
+        token: &str,
+    ) -> Result<(), String> {
+        let auth = format!("Bearer {token}");
+        let role_resp = self
+            .http
+            .get(format!("{base_url}/api/role"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+            .map_err(|e| format!("GET /api/role failed: {e}"))?;
+        if !role_resp.status().is_success() {
+            return Err(format!(
+                "GET /api/role returned HTTP {}",
+                role_resp.status()
+            ));
+        }
+        let body: serde_json::Value = role_resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid GET /api/role json: {e}"))?;
+        let Some(role) = body.get("role") else {
+            return Err("GET /api/role response missing role object".to_string());
+        };
+        let Some(role_id) = role.get("id").and_then(|v| v.as_u64()) else {
+            return Err("GET /api/role response missing role.id".to_string());
+        };
+        let role_ty = role.get("ty").cloned().unwrap_or_else(|| json!("Admin"));
+
+        let mut default_settings = role
+            .get("default_settings")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        // `videoCodec: "auto"` + `allow_codec_h265: true` + `allow_codec_h264: true` +
+        // `allow_codec_av1: false` makes moonlight-common-rust's `select_video_format()` pick
+        // HEVC first whenever both host GPU and client WebView support HEVC, while falling back
+        // cleanly to H.264 if either side lacks HEVC.
+        default_settings.insert("videoCodec".to_string(), json!("auto"));
+        default_settings.insert("videoSize".to_string(), json!("1080p"));
+        default_settings.insert("fps".to_string(), json!(15));
+        default_settings.insert("bitrate".to_string(), json!(4000));
+
+        let mut permissions = role
+            .get("permissions")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        permissions.insert("allow_add_hosts".to_string(), json!(true));
+        permissions.insert("maximum_bitrate_kbps".to_string(), serde_json::Value::Null);
+        permissions.insert("allow_codec_h264".to_string(), json!(true));
+        permissions.insert("allow_codec_h265".to_string(), json!(true));
+        permissions.insert("allow_codec_av1".to_string(), json!(false));
+        permissions.insert("allow_hdr".to_string(), json!(true));
+        permissions.insert("allow_transport_webrtc".to_string(), json!(true));
+        permissions.insert("allow_transport_websockets".to_string(), json!(true));
+
+        let patch_body = json!({
+            "id": role_id,
+            "name": serde_json::Value::Null,
+            "ty": role_ty,
+            "default_settings": default_settings,
+            "permissions": permissions,
+        });
+        let patch_resp = self
+            .http
+            .patch(format!("{base_url}/api/role"))
+            .header("Authorization", &auth)
+            .json(&patch_body)
+            .send()
+            .await
+            .map_err(|e| format!("PATCH /api/role failed: {e}"))?;
+        if !patch_resp.status().is_success() {
+            let status = patch_resp.status();
+            let text = patch_resp.text().await.unwrap_or_default();
+            return Err(format!("PATCH /api/role returned HTTP {status}: {text}"));
+        }
+        Ok(())
     }
 
     async fn delete_host(&self, base_url: &str, token: &str, host_id: u32) {
@@ -510,14 +711,49 @@ impl MoonlightViewerManager {
             .map(|s| (s.session_id.clone(), s.target_device_id.clone()))
     }
 
-    pub fn close(&self, viewer_id: &str) -> bool {
-        self.sessions
+    pub async fn close(&self, viewer_id: &str) -> bool {
+        let removed = self
+            .sessions
             .lock()
-            .map(|mut m| m.remove(viewer_id).is_some())
-            .unwrap_or(false)
+            .ok()
+            .and_then(|mut m| m.remove(viewer_id));
+        let Some(mut sess) = removed else {
+            return false;
+        };
+        if let Some(bridge) = sess.clipboard_bridge.take() {
+            bridge.shutdown().await;
+        }
+        if let Some(tunnel) = sess.tunnel.take() {
+            tunnel.shutdown().await;
+        }
+        true
     }
 
-    pub fn close_all(&self) {
+    pub async fn close_all(&self) {
+        let drained: Vec<ActiveViewerSession> = self
+            .sessions
+            .lock()
+            .ok()
+            .map(|mut map| map.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for mut sess in drained {
+            if let Some(bridge) = sess.clipboard_bridge.take() {
+                bridge.shutdown().await;
+            }
+            if let Some(tunnel) = sess.tunnel.take() {
+                tunnel.shutdown().await;
+            }
+        }
+        if let Ok(mut owners) = self.slot_owners.lock() {
+            owners.clear();
+        }
+        if let Some(mut srv) = self.server.lock().await.take() {
+            let _ = srv.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv.child.wait()).await;
+        }
+    }
+
+    pub fn close_all_sync(&self) {
         if let Ok(mut map) = self.sessions.lock() {
             map.clear();
         }
