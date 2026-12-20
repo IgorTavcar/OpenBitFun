@@ -799,7 +799,12 @@ impl Stream {
         }
         self.last_presented = id;
         if let Some(still) = self.still.as_mut() {
-            still.presented(id, Duration::from_micros(wait_us), Instant::now());
+            let now = Instant::now();
+            still.presented(id, Duration::from_micros(wait_us), now);
+            if let Some(bps) = still.slow_delivery(&self.probe) {
+                self.rate.note_slow_keyframe(bps, now);
+                self.still = None;
+            }
         }
         self.link
             .acked_waited(0, id, Duration::from_micros(wait_us), Instant::now());
@@ -861,6 +866,13 @@ impl Stream {
         }
         self.link.set_pace(bps);
         if self.stats.target_kbps != bps / 1000 {
+            if self.raster
+                && self.adaptive.raster_size(self.stats.target_kbps)
+                    != self.adaptive.raster_size(bps / 1000)
+            {
+                // The raw image may already be idle when a larger JPEG fits.
+                self.pending_raster.get_or_insert(false);
+            }
             self.stats.target_kbps = bps / 1000;
             desktop.video.set_bitrate(bps);
         }
@@ -903,7 +915,8 @@ impl Stream {
         let id = self.id.load(Ordering::Relaxed).wrapping_add(1);
         let packet = capture::video_packet(frame, id);
         self.stats.encode_ms = now_us().saturating_sub(frame.capture_us) as f32 / 1000.0;
-        self.send_packet(writer, id, packet, frame.keyframe).await
+        self.send_packet(writer, id, packet, frame.keyframe, frame.refresh)
+            .await
     }
 
     async fn flush_raster(&mut self, writer: &mut Writer, desktop: &Arc<Desktop>) -> Result<()> {
@@ -916,7 +929,7 @@ impl Stream {
         let start = Instant::now();
         let id = self.id.load(Ordering::Relaxed).wrapping_add(1);
         let kbps = self.stats.target_kbps.max(250);
-        let size = self.adaptive.raster_size();
+        let size = self.adaptive.raster_size(kbps);
         let Some(packet) =
             capture::raster_packet(desktop.clone(), id, size, refresh && kbps >= 8000, kbps).await
         else {
@@ -931,7 +944,7 @@ impl Stream {
         // Rate-limit in bytes as well as frames. Never accumulate bitmaps.
         let ms = (packet.len() as u64 * 8 / u64::from(kbps)).clamp(90, 800);
         self.raster_due = start + Duration::from_millis(ms);
-        self.send_packet(writer, id, packet, true).await
+        self.send_packet(writer, id, packet, true, refresh).await
     }
 
     async fn send_packet(
@@ -940,12 +953,16 @@ impl Stream {
         id: u32,
         packet: Vec<u8>,
         keyframe: bool,
+        refresh: bool,
     ) -> Result<()> {
-        // Some capture backends send a small delta immediately after the IDR.
-        // Keep that one calibration sample but leave motion to the ACK controller.
-        if keyframe && self.stats.target_kbps < rate::ACK_START_BPS / 1000 {
-            self.still = Some(StillFrame::new(id, packet.len(), Instant::now()));
-        } else if self.still.is_some() && self.stats.frames_encoded > 2 {
+        if keyframe {
+            self.still = (self.stats.target_kbps < rate::ACK_START_BPS / 1000)
+                .then(|| StillFrame::new(id, packet.len(), Instant::now()));
+        } else if self
+            .still
+            .as_mut()
+            .is_some_and(|sample| !sample.quiet_after(packet.len(), refresh))
+        {
             self.still = None;
         }
         self.need_key = false;

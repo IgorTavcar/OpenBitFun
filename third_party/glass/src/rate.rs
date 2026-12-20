@@ -230,10 +230,11 @@ impl AckRate {
     pub fn with_start(max: u32, start: u32, now: Instant) -> Self {
         let mut rate = Self::new(max);
         if f64::from(start) < rate.target {
+            // A reconnect or a short bootstrap download limits the first
+            // picture. Neither measured a congestion ceiling.
             rate.target = f64::from(start);
             rate.slow_start = false;
             rate.last_decrease = Some(now);
-            rate.ceiling = Some((rate.target * 1.25, now));
         }
         rate
     }
@@ -274,6 +275,14 @@ impl AckRate {
         self.target as u32
     }
 
+    /// Remember a measured bottleneck for idle probing. A stream of small
+    /// changes can otherwise trigger a full resize every few seconds. The
+    /// normal controller still probes on real demand or faster frame ACKs.
+    pub fn note_slow_keyframe(&mut self, bps: u32, now: Instant) {
+        self.ceiling = Some((f64::from(bps.max(MIN_BPS)), now));
+        self.slow_start = false;
+    }
+
     /// Spend only capacity observed on a presented, motionless desktop.
     /// Keep all congestion history and the viewer's explicit bitrate cap.
     pub fn refine_still(&mut self, observed: u32, now: Instant) -> u32 {
@@ -305,7 +314,10 @@ impl AckRate {
             self.target = f64::from(DRAIN_BPS);
             self.draining = Some(now);
             self.last_decrease = Some(now);
-            self.ceiling = Some((1_500_000.0, now));
+            // A resize can delay its own pong, leaving no usable keyframe
+            // estimate. Keep idle probes below the 1080p boundary while
+            // waiting for actual frame delivery or a better path.
+            self.ceiling = Some((1_000_000.0, now));
             self.slow_start = false;
             return self.target as u32;
         }
@@ -365,7 +377,7 @@ impl AckRate {
         // Capacity can come back without the ping getting any faster
         // (a bandwidth cap lifts, or competing traffic stops). Only probe
         // into headroom shown by multiple recent frames, in bounded steps.
-        if self.ceiling.is_some() && !sample.held && sample.delivered_bps > 0.0
+        if !self.slow_start && !sample.held && sample.delivered_bps > 0.0
             && sample.queue_ms <= 10.0 && sample.oldest_ms <= sample.rtt_ms + 20.0
             && sample.frame_bps >= self.target * 1.6
             && self.last_decrease.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(1500))
@@ -422,6 +434,21 @@ impl AckRate {
         // Nor when the encoder is already well over its target (it can't make frames that
         // small: see `vt_at_low_bitrates`): a lower target wouldn't lower what's sent.
         let obeyed = s.delivered_bps <= self.target * 1.1;
+        // Keep a measured slow path while successive frame ACKs still
+        // agree with it. Cursor packets alone cannot renew this estimate.
+        if let Some((bps, at)) = &mut self.ceiling {
+            if !used && *bps < 1_000_000.0 && s.frame_bps > 0.0 && s.frame_bps <= *bps {
+                *at = now;
+            }
+        }
+        // Forget a stale bottleneck on light desktops too. Live feedback is
+        // still required above, and the idle probe below only grows on a clear path.
+        if self.ceiling.is_some_and(|(bps, at)| {
+            let lifetime = if !used && bps < 1_000_000.0 { CEILING_MEMORY } else { Duration::from_secs(15) };
+            now.saturating_duration_since(at) >= lifetime
+        }) {
+            self.ceiling = None;
+        }
         if congested && settled && (used || s.held) {
             if obeyed && since(self.last_decrease) >= Duration::from_millis(300) {
                 let mut next = self.target * 0.85;
@@ -454,10 +481,6 @@ impl AckRate {
                 self.last_increase = Some(now);
             }
         } else if !congested && clear && used && since(self.last_decrease) >= Duration::from_secs(1) {
-            // Paths change: forget a choke point not seen lately.
-            if self.ceiling.is_some_and(|(_, at)| now.saturating_duration_since(at) >= Duration::from_secs(15)) {
-                self.ceiling = None;
-            }
             let near = self.ceiling.map_or(f64::INFINITY, |(c, _)| c * 0.9);
             if self.target < near && since(self.last_increase) >= Duration::from_millis(200) {
                 self.target = (self.target * 1.06 + 100_000.0).min(near).min(self.max);
@@ -807,6 +830,87 @@ mod tests {
         assert_eq!(rate.refine_still(8_000_000, t), DRAIN_BPS);
         rate.draining = None;
         assert_eq!(rate.refine_still(8_000_000, t), ACK_START_BPS);
+    }
+
+    #[test]
+    fn small_live_updates_can_outgrow_startup_and_stale_congestion_estimates() {
+        let t = Instant::now();
+        let mut rate = AckRate::with_start(8_000_000, DRAIN_BPS, t);
+        let small = AckSample { rtt_ms: 34.0, ..sample(0.0, 10_000.0) };
+        for i in 0..=65 {
+            rate.update_ordered(small, t + ACK_TICK * i);
+        }
+        assert!(rate.target() >= 1_000_000);
+        rate.ceiling = Some((rate.target, t + ACK_TICK * 65));
+        let before = rate.target();
+        for i in 66..210 {
+            assert_eq!(rate.update_ordered(small, t + ACK_TICK * i), before);
+        }
+        for i in 210..=380 {
+            rate.update_ordered(small, t + ACK_TICK * i);
+        }
+        assert_eq!(rate.target(), 8_000_000);
+    }
+
+    #[test]
+    fn a_drain_with_no_resize_measurement_waits_for_new_evidence() {
+        let t = Instant::now();
+        let mut rate = AckRate::new(8_000_000);
+        rate.update_ordered(sample(0.0, 4_000_000.0), t);
+        let blocked = AckSample { held: true, waited_ms: 520.0, oldest_ms: 600.0, ..sample(100.0, 620_000.0) };
+        assert_eq!(rate.update_ordered(blocked, t + ACK_TICK * 40), DRAIN_BPS);
+        for i in 41..=170 {
+            assert!(rate.update_ordered(sample(0.0, 90_000.0), t + ACK_TICK * i) < 1_000_000);
+        }
+        let clear = AckSample { frame_bps: 5_000_000.0, ..sample(0.0, 90_000.0) };
+        for i in 171..=190 {
+            rate.update_ordered(clear, t + ACK_TICK * i);
+        }
+        assert!(rate.target() > 1_000_000);
+    }
+
+    #[test]
+    fn a_slow_keyframe_delays_blind_resizes_but_fresh_capacity_wins() {
+        let t = Instant::now();
+        let new = || {
+            let mut rate = AckRate::with_start(8_000_000, DRAIN_BPS, t);
+            rate.note_slow_keyframe(750_000, t);
+            rate
+        };
+        let mut rate = new();
+        let small = sample(0.0, 10_000.0);
+        for i in 0..=350 {
+            assert!(rate.update_ordered(small, t + ACK_TICK * i) <= 675_000);
+        }
+        let mut scrolling = new();
+        for i in 0..=900 {
+            let s = if i % 30 == 0 { AckSample { frame_bps: 660_000.0, ..small } } else { small };
+            assert!(scrolling.update_ordered(s, t + ACK_TICK * i) <= 675_000);
+        }
+        let mut quiet = new();
+        for i in 0..=640 {
+            quiet.update_ordered(small, t + ACK_TICK * i);
+        }
+        assert!(quiet.target() > 1_000_000);
+        let faster = AckSample { frame_bps: 5_000_000.0, ..small };
+        for i in 351..=410 {
+            rate.update_ordered(faster, t + ACK_TICK * i);
+            if i == 370 {
+                assert!(rate.target() >= 1_000_000);
+            }
+        }
+        assert!(rate.target() >= 3_000_000);
+    }
+
+    #[test]
+    fn silence_or_slow_delivery_cannot_start_an_idle_probe() {
+        let t = Instant::now();
+        for s in [sample(0.0, 0.0), sample(80.0, 10_000.0)] {
+            let mut rate = AckRate::with_start(8_000_000, DRAIN_BPS, t);
+            for i in 0..=600 {
+                assert_eq!(rate.update_ordered(s, t + ACK_TICK * i), DRAIN_BPS);
+            }
+        }
     }
 
     #[test]

@@ -244,8 +244,12 @@ permission. The browser gateway carries OBP but has no native viewer tunnel.
    travels in the launch fragment and the first authenticated message. It must stay out of request
    paths, navigation history, telemetry and logs. The viewer reports a connection after painting a
    frame. A TCP connection alone says nothing about decoder readiness.
-4. The media process adapts transmitted sizes, frame rate and bitrate to the controller viewport,
-   flow control and rendering feedback. It does not change the host display mode. Input coordinates
+4. The media process preserves desktop text by reducing the video frame rate before resizing on
+   sustained congestion. Fixed resolution presets retain detail for zooming. The window preset
+   follows the controller viewport. The source dimensions and user limits bound both modes.
+   A presented keyframe can restore detail after reconnect even when only small cursor updates
+   follow it. JPEG fallback limits full image sizes separately to keep input responsive.
+   The host display mode stays unchanged. Input coordinates
    remain relative to the selected display. The controller drops old decoder output on display
    changes. A stalled decoder can switch formats without another login.
 5. A missing round trip expires input before the host closes a stalled connection. The controller

@@ -70,6 +70,7 @@ pub(crate) struct StillFrame {
     bytes: usize,
     sent: Instant,
     network: Option<Duration>,
+    changed_bytes: usize,
 }
 
 impl StillFrame {
@@ -79,7 +80,18 @@ impl StillFrame {
             bytes,
             sent,
             network: None,
+            changed_bytes: 0,
         }
+    }
+
+    // VideoToolbox may refine a static picture several times before the
+    // second pong. Cursor deltas are small too. Only abandon the sample
+    // when new content is large enough for normal frame-rate estimation.
+    pub(crate) fn quiet_after(&mut self, bytes: usize, refresh: bool) -> bool {
+        if !refresh {
+            self.changed_bytes = self.changed_bytes.saturating_add(bytes);
+        }
+        self.changed_bytes < 8192
     }
 
     pub(crate) fn presented(&mut self, id: u32, waited: Duration, now: Instant) {
@@ -92,6 +104,28 @@ impl StillFrame {
                     .unwrap_or(elapsed),
             );
         }
+    }
+
+    /// A substantial keyframe can demonstrate a slow uplink even while the
+    /// following cursor deltas are cheap. Discount the full small-packet RTT
+    /// so that latency alone does not impose a bandwidth limit.
+    pub(crate) fn slow_delivery(&self, path: &PathProbe) -> Option<u32> {
+        // A large image can hold up a pong behind it. Use the median
+        // of three when a single delayed sample breaks the latest pair.
+        let rtt = path.stable_delay().or_else(|| {
+            let [.., a, b, c] = path.pings;
+            let mut times = [a, b, c];
+            times.sort_unstable();
+            let [low, mid, _] = times;
+            (low != 0 && mid - low <= (low / 3).max(10))
+                .then(|| Duration::from_millis(u64::from(mid)))
+        })?;
+        let wire = self.network?.saturating_sub(rtt);
+        if self.bytes < 16 * 1024 || wire < Duration::from_millis(200) {
+            return None;
+        }
+        let bps = (self.bytes as f64 * 8.0 / wire.as_secs_f64()) as u32;
+        (bps < 1_000_000).then_some(bps)
     }
 
     /// Estimate the wire rate conservatively. Count the entire visible
@@ -133,11 +167,13 @@ pub(crate) struct Limits {
     pub(crate) height: u32,
     pub(crate) fps: u32,
     pub(crate) bps: u32,
+    fit_window: bool,
 }
 
 impl Limits {
     pub(crate) fn new(width: u32, height: u32, fps: u32, kbps: u32) -> Self {
         Self {
+            fit_window: width == 0 && height == 0,
             width: if width == 0 {
                 7680
             } else {
@@ -167,6 +203,29 @@ impl Limits {
     }
 }
 
+/// Spend the first megabits on pixels. A 4K surface has four times
+/// the pixels of a 1080p one, so it needs more bits per frame. Keep
+/// discrete rates to avoid reconfiguring fixed-rate encoders every tick.
+fn desktop_fps(bps: u32, pixels: u64, limit: u32) -> u32 {
+    const HD: u64 = 1920 * 1080;
+    let equivalent = u64::from(bps) * HD / pixels.max(HD);
+    let fps = match equivalent {
+        ..=599_999 => 5,
+        600_000..=999_999 => 6,
+        1_000_000..=1_499_999 => 8,
+        1_500_000..=1_999_999 => 10,
+        2_000_000..=2_999_999 => 15,
+        3_000_000..=3_999_999 => 20,
+        4_000_000..=4_999_999 => 24,
+        5_000_000..=7_999_999 => 30,
+        8_000_000..=9_999_999 => 45,
+        10_000_000..=14_999_999 => 60,
+        15_000_000..=19_999_999 => 90,
+        _ => 120,
+    };
+    fps.min(limit)
+}
+
 pub(crate) struct Adaptive {
     pub(crate) limits: Limits,
     pub(crate) source: [u32; 2],
@@ -186,11 +245,20 @@ impl Adaptive {
         }
     }
 
-    pub(crate) fn raster_size(&self) -> [u32; 2] {
+    pub(crate) fn raster_size(&self, kbps: u32) -> [u32; 2] {
+        // Every JPEG sends a complete desktop. Even one large image can
+        // delay the next heartbeat on the ordered stream, regardless of FPS.
+        let edge = match kbps {
+            ..=599 => 640,
+            600..=1699 => 800,
+            1700..=2299 => 960,
+            2300..=2999 => 1280,
+            _ => 1920,
+        };
         let width = self.current.map_or(self.limits.width, |p| p.width);
         [
-            width.min(self.limits.width).min(1920),
-            self.limits.height.min(1920),
+            width.min(self.limits.width).min(edge),
+            self.limits.height.min(edge),
         ]
     }
 
@@ -200,64 +268,74 @@ impl Adaptive {
 
     pub(crate) fn adjust(&mut self, bps: u32, now: Instant, draining: bool) -> Option<Profile> {
         let [w, h] = self.source.map(|v| v.max(2));
-        // Bound pixels, rather than width alone, so a portrait screen has the same budget.
+        // A desktop needs readable glyphs even when very few frames fit.
+        // Reserve the smallest picture for a sustained sub-400 kbps link.
+        // Equal pixel budgets work for landscape and portrait sources.
         let pixel_budget = match bps {
-            ..=599_999 => 640 * 360,
-            ..=1_699_999 => 800 * 450,
-            ..=2_299_999 => 960 * 540,
-            ..=2_999_999 => 1280 * 720,
-            ..=5_999_999 => 1920 * 1080,
-            ..=11_999_999 => 3840 * 2160,
+            ..=399_999 => 960 * 540,
+            400_000..=999_999 => 1280 * 720,
+            1_000_000..=2_999_999 => 1920 * 1080,
+            3_000_000..=5_999_999 => 2560 * 1440,
+            6_000_000..=11_999_999 => 3840 * 2160,
             _ => 7680 * 4320,
         };
         let scale = |vw: u32, vh: u32| (vw as f64 / w as f64).min(vh as f64 / h as f64);
-        let view = match self.viewport {
-            [0, _] | [_, 0] => 1.0,
-            [vw, vh] => scale(vw, vh),
-        };
-        // A portrait phone may show a very small letterboxed desktop. Keep enough pixels for zoom.
-        let fit = view
-            .max((960.0 / w.max(h) as f64).min(1.0))
-            .min(scale(self.limits.width, self.limits.height))
-            .min((pixel_budget as f64 / (w as f64 * h as f64)).sqrt())
-            .min(1.0);
-        let wanted = Profile {
-            width: ((w as f64 * fit).round() as u32).clamp(2, w) & !1,
-            fps: rate::policy(bps, false, self.limits.fps).0,
+        // Only the "window" setting follows the viewport. A fixed preset
+        // also supplies detail for zooming on a small controller.
+        let mut fit = scale(self.limits.width, self.limits.height).min(1.0);
+        let max_width = ((w as f64 * fit).round() as u32).clamp(2, w) & !1;
+        if self.limits.fit_window {
+            let [vw, vh] = self.viewport;
+            if vw != 0 && vh != 0 {
+                fit = fit.min(scale(vw, vh).max(1280.0 / w.max(h) as f64));
+            }
+        }
+        fit = fit.min((pixel_budget as f64 / (w as f64 * h as f64)).sqrt());
+        let width = ((w as f64 * fit).round() as u32).clamp(2, w) & !1;
+        let mut wanted = Profile {
+            width,
+            fps: desktop_fps(
+                bps,
+                (w as f64 * h as f64 * fit * fit).round() as u64,
+                self.limits.fps,
+            ),
         };
         if let Some(current) = self.current {
-            // Recreating a codec for tiny layout jitter makes text pop and wastes a keyframe.
-            if current.fps == wanted.fps
-                && current.width.abs_diff(wanted.width) < 16
-                && current.width <= self.limits.width
-                && current.width <= w
-            {
+            // Don't restart the codec for small viewport fluctuations.
+            if current.width.abs_diff(width) < 16 && current.width <= max_width {
+                wanted.width = current.width;
+            }
+            if current == wanted {
                 self.pending = None;
                 return None;
             }
-            let reducing = |p: Profile| p.width < current.width || p.fps < current.fps;
-            let delay = if reducing(wanted) {
-                Duration::from_millis(400)
+            // Cut cadence first, without spending a full keyframe on a
+            // brief dip. Only resize if the pressure outlasts the hold.
+            // On recovery, allow a ramp to cross tiers without restarting
+            // the timer at each change in frame rate or pixel budget.
+            let shrinking = wanted.width < current.width;
+            let hold = if shrinking && draining {
+                Duration::from_millis(1000)
+            } else if shrinking {
+                Duration::from_millis(2200)
             } else {
                 Duration::from_millis(1500)
             };
-            match self.pending {
-                // The rate controller has already observed a prolonged
-                // stall. Don't send another large frame while waiting for
-                // the usual hysteresis. Keep all upgrades debounced.
-                _ if draining && wanted.width < current.width => {}
-                // A continuing ramp can cross several adjacent tiers. Waiting
-                // for a complete plateau at each one holds a recovered link at
-                // a blurry resolution even when capacity has steadily improved.
-                Some((candidate, since)) if reducing(wanted) == reducing(candidate) => {
-                    if now.saturating_duration_since(since) < delay {
-                        return None;
-                    }
-                }
-                _ => {
-                    self.pending = Some((wanted, now));
+            let since = match self.pending {
+                Some((previous, since)) if (previous.width < current.width) == shrinking => since,
+                _ => now,
+            };
+            if now.saturating_duration_since(since) < hold {
+                self.pending = Some((wanted, since));
+                if wanted.fps >= current.fps {
                     return None;
                 }
+                let paced = Profile {
+                    fps: wanted.fps,
+                    ..current
+                };
+                self.current = Some(paced);
+                return Some(paced);
             }
         }
         self.pending = None;
@@ -334,62 +412,182 @@ mod tests {
     }
 
     #[test]
-    fn a_confirmed_stall_reduces_frame_size_without_spending_another_rtt() {
-        let mut plan = Adaptive::new(Limits::new(0, 0, 30, 8000), [1920, 1080], [1920, 1080]);
-        let start = Instant::now();
-        assert_eq!(plan.next(8_000_000, start).unwrap().width, 1920);
-        let lower = plan.adjust(rate::DRAIN_BPS, start + Duration::from_secs(2), true);
-        assert_eq!(
-            lower,
-            Some(Profile {
-                width: 640,
-                fps: 10
-            })
+    fn congestion_cuts_fps_first_and_only_a_sustained_stall_resizes() {
+        let mut plan = Adaptive::new(
+            Limits::new(1920, 1080, 15, 8000),
+            [3840, 2160],
+            [2560, 1440],
         );
+        let start = Instant::now();
+        let t = |ms| start + Duration::from_millis(ms);
+        let full = Profile {
+            width: 1920,
+            fps: 15,
+        };
+        let paced = Profile {
+            width: 1920,
+            fps: 5,
+        };
+        let reduced = Profile {
+            width: 1280,
+            fps: 5,
+        };
+        assert_eq!(plan.next(8_000_000, start), Some(full));
+        assert_eq!(plan.adjust(rate::DRAIN_BPS, t(100), true), Some(paced));
+        assert_eq!(plan.adjust(rate::DRAIN_BPS, t(1000), true), None);
+        assert_eq!(plan.adjust(rate::DRAIN_BPS, t(1100), true), Some(reduced));
+        assert_eq!(plan.next(4_000_000, t(1200)), None);
+        assert_eq!(plan.next(8_000_000, t(2600)), None);
+        assert_eq!(plan.next(8_000_000, t(2700)), Some(full));
+    }
+
+    #[test]
+    fn a_brief_rate_dip_never_spends_a_resize_keyframe() {
+        let mut plan = Adaptive::new(Limits::new(0, 0, 30, 8000), [3840, 2160], [1920, 1080]);
+        let start = Instant::now();
+        let t = |ms| start + Duration::from_millis(ms);
+        let full = Profile {
+            width: 1920,
+            fps: 30,
+        };
+        let paced = Profile {
+            width: 1920,
+            fps: 5,
+        };
+        assert_eq!(plan.next(8_000_000, start), Some(full));
+        assert_eq!(plan.next(500_000, t(100)), Some(paced));
+        assert_eq!(plan.next(500_000, t(2100)), None);
+        assert_eq!(plan.next(8_000_000, t(2200)), None);
+        assert_eq!(plan.next(8_000_000, t(3700)), Some(full));
+        assert_eq!(plan.next(500_000, t(3800)), Some(paced));
         assert_eq!(
-            plan.adjust(8_000_000, start + Duration::from_secs(3), true),
-            None
+            plan.next(500_000, t(6000)),
+            Some(Profile {
+                width: 1280,
+                fps: 5
+            })
         );
     }
 
     #[test]
-    fn congestion_must_last_and_upgrades_wait_longer() {
-        let mut plan = Adaptive::new(Limits::new(0, 0, 30, 8000), [3840, 2160], [1920, 1080]);
-        let at = Instant::now();
-        let t = |n| at + Duration::from_millis(n);
+    fn desktop_text_retains_pixels_before_spending_bits_on_motion() {
+        let start = Instant::now();
+        for (bps, width, fps) in [
+            (250_000, 960, 5),
+            (480_000, 1280, 5),
+            (750_000, 1280, 6),
+            (1_000_000, 1920, 8),
+            (1_500_000, 1920, 10),
+            (2_000_000, 1920, 15),
+            (4_000_000, 1920, 15),
+            (8_000_000, 1920, 15),
+        ] {
+            let mut plan =
+                Adaptive::new(Limits::new(1920, 1080, 15, 8000), [3840, 2160], [800, 480]);
+            assert_eq!(plan.next(bps, start), Some(Profile { width, fps }));
+        }
+        let mut window = Adaptive::new(Limits::new(0, 0, 60, 8000), [3840, 2160], [1536, 864]);
+        assert_eq!(window.next(8_000_000, start).unwrap().width, 1536);
+        let mut uhd = Adaptive::new(Limits::new(3840, 2160, 60, 8000), [3840, 2160], [1536, 864]);
         assert_eq!(
-            plan.next(8_000_000, at),
+            uhd.next(8_000_000, start),
             Some(Profile {
-                width: 1920,
-                fps: 30
+                width: 3840,
+                fps: 15
             })
         );
-        assert_eq!(plan.next(500_000, t(100)), None);
-        assert_eq!(plan.next(8_000_000, t(150)), None);
-        assert_eq!(plan.next(500_000, t(200)), None);
+        let mut small = Adaptive::new(Limits::new(1920, 1080, 15, 8000), [800, 600], [0, 0]);
+        assert_eq!(small.next(8_000_000, start).unwrap().width, 800);
+    }
+
+    #[test]
+    fn small_window_jitter_does_not_resize_in_either_direction() {
+        let mut plan = Adaptive::new(Limits::new(0, 0, 15, 8000), [3840, 2160], [1536, 864]);
+        let t = Instant::now();
+        assert_eq!(plan.next(8_000_000, t).unwrap().width, 1536);
+        for (i, width) in [1534, 1534, 1538, 1538].into_iter().enumerate() {
+            plan.viewport = [width, 900];
+            assert_eq!(
+                plan.next(8_000_000, t + Duration::from_secs(i as u64 * 3)),
+                None
+            );
+        }
+        plan.limits = Limits::new(1534, 900, 15, 8000);
+        assert_eq!(plan.next(8_000_000, t + Duration::from_secs(12)), None);
         assert_eq!(
-            plan.next(500_000, t(600)),
-            Some(Profile {
-                width: 640,
-                fps: 10
-            })
+            plan.next(8_000_000, t + Duration::from_secs(15))
+                .unwrap()
+                .width,
+            1534
         );
-        assert_eq!(plan.next(8_000_000, t(700)), None);
-        assert_eq!(plan.next(8_000_000, t(1900)), None);
+    }
+
+    #[test]
+    fn raster_fallback_bounds_full_images_even_during_the_video_resize_delay() {
+        let mut plan = Adaptive::new(
+            Limits::new(1920, 1080, 15, 8000),
+            [3840, 2160],
+            [2560, 1440],
+        );
+        assert_eq!(plan.next(8_000_000, Instant::now()).unwrap().width, 1920);
+        assert_eq!(plan.raster_size(480), [640, 640]);
+        assert_eq!(plan.raster_size(2_400), [1280, 1080]);
+        assert_eq!(plan.raster_size(4_000), [1920, 1080]);
+    }
+
+    #[test]
+    fn only_a_slow_presented_large_frame_can_hold_back_idle_upgrades() {
+        let t = Instant::now();
+        let mut path = PathProbe::default();
+        path.improved(121);
+        path.improved(120);
+        let assess = |bytes, wire_ms: u64, wait_ms| {
+            let mut frame = StillFrame::new(1, bytes, t);
+            frame.presented(
+                1,
+                Duration::from_millis(wait_ms),
+                t + Duration::from_millis(120 + wire_ms + wait_ms),
+            );
+            frame.slow_delivery(&path)
+        };
+        assert_eq!(assess(42_000, 448, 2), Some(750_000));
+        assert_eq!(assess(42_000, 448, 0), None);
+        assert_eq!(assess(42_000, 20, 500), None);
+        assert_eq!(assess(42_000, 280, 2), None);
+        assert_eq!(assess(208, 300, 2), None);
+        path.improved(530);
+        let mut frame = StillFrame::new(2, 42_000, t);
+        frame.presented(2, Duration::from_millis(2), t + Duration::from_millis(571));
+        assert_eq!(frame.slow_delivery(&path), Some(750_000));
+        // The fallback only holds back expensive probes. Raising the
+        // bitrate still needs two consecutive consistent pongs.
+        assert_eq!(frame.capacity(&path, t + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn a_quiet_reconnect_survives_refinements_and_cursor_deltas() {
+        let t = Instant::now();
+        let mut path = PathProbe::default();
+        path.improved(34);
+        path.improved(35);
+        let mut still = StillFrame::new(622, 20_000, t);
+        still.presented(622, Duration::from_millis(2), t + Duration::from_millis(60));
+        for _ in 0..3 {
+            assert!(still.quiet_after(4096, true));
+            assert!(still.quiet_after(208, false));
+        }
         assert_eq!(
-            plan.next(8_000_000, t(2200)),
-            Some(Profile {
-                width: 1920,
-                fps: 30
-            })
+            still.capacity(&path, t + Duration::from_secs(1)),
+            Some(rate::ACK_START_BPS)
         );
+        assert!(!still.quiet_after(8000, false));
     }
 
     #[test]
     fn improving_across_multiple_tiers_does_not_restart_the_wait() {
         let mut plan = Adaptive::new(Limits::new(0, 0, 30, 8000), [1920, 1080], [1920, 1080]);
         let start = Instant::now();
-        assert_eq!(plan.next(500_000, start).unwrap().width, 640);
+        assert_eq!(plan.next(500_000, start).unwrap().width, 1280);
         for (i, bps) in [1_200_000, 1_900_000, 2_400_000].into_iter().enumerate() {
             assert_eq!(
                 plan.next(bps, start + Duration::from_millis(i as u64 * 500 + 100)),
@@ -397,7 +595,7 @@ mod tests {
             );
         }
         assert_eq!(
-            plan.next(4_000_000, start + Duration::from_millis(1600)),
+            plan.next(5_000_000, start + Duration::from_millis(1600)),
             Some(Profile {
                 width: 1920,
                 fps: 30
@@ -406,7 +604,6 @@ mod tests {
     }
 
     #[test]
-
     fn clamps_both_axes_and_preserves_portrait_aspect_ratio() {
         let mut plan = Adaptive::new(Limits::new(1920, 1080, 15, 4000), [1080, 1920], [0, 0]);
         assert_eq!(
