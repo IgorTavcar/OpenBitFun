@@ -499,6 +499,7 @@ const FLEET_ROUTES: &[FleetRouting] = &[
     owner("git_get_status",                                            Workspace, "request.workspaceId"),
     owner("git_get_tracked_change_count",                              Workspace, "request.workspaceId"),
     owner("git_is_repository",                                         Workspace, "request.workspaceId"),
+    owner("git_list_workspace_repositories",                           Workspace, "request.workspaceId"),
     owner("git_list_worktrees",                                        Workspace, "request.workspaceId"),
     owner("git_pull",                                                  Workspace, "request.workspaceId"),
     owner("git_push",                                                  Workspace, "request.workspaceId"),

@@ -19,6 +19,7 @@ pub(super) async fn dispatch(
     }
     match command {
         "git_get_repository_trust" => run!(git_get_repository_trust),
+        "git_list_workspace_repositories" => run!(git_list_workspace_repositories),
         "git_is_repository" => run!(git_is_repository),
         "git_get_repository" => run!(git_get_repository),
         "git_get_repository_basic" => run!(git_get_repository_basic),
@@ -67,6 +68,7 @@ pub(super) async fn dispatch(
                     workspaces,
                     optional_string(request, "repositoryPath"),
                     optional_string(request, "workspaceId"),
+                    optional_string(request, "repositoryId"),
                     max_count,
                     optional_string(request, "branchName"),
                 )
@@ -82,6 +84,50 @@ pub(super) async fn dispatch(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn sibling_repositories_keep_their_own_status_and_reject_escape() {
+        let home = tempfile::tempdir().unwrap();
+        let service = WorkspaceService::new_isolated_for_tests(home.path().to_owned()).await;
+        let root = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            let dir = root.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            git(&dir, &["init", "-b", "main"]);
+            std::fs::write(dir.join("same.txt"), name).unwrap();
+        }
+        let ws = service
+            .track_dispatch_workspace(root.path().to_owned())
+            .await
+            .unwrap();
+        let request = |id: &str| {
+            json!({"request":{"workspaceId":ws.id,"repositoryId":id,
+            "repositoryPath":"/wrong", "params":{"files":["same.txt"],"all":false}}})
+        };
+        let catalog = dispatch(
+            "git_list_workspace_repositories",
+            &json!({"request":{"workspaceId":ws.id}}),
+            &service,
+        )
+        .await
+        .unwrap();
+        assert_eq!(catalog["repositories"].as_array().unwrap().len(), 2);
+        assert!(catalog["selectedId"].is_null());
+        dispatch("git_add_files", &request("a"), &service)
+            .await
+            .unwrap();
+        let a = dispatch("git_get_status", &request("a"), &service)
+            .await
+            .unwrap();
+        let b = dispatch("git_get_status", &request("b"), &service)
+            .await
+            .unwrap();
+        assert_eq!(a["staged"][0]["path"], "same.txt");
+        assert_eq!(b["untracked"][0], "same.txt");
+        assert!(dispatch("git_add_files", &request("../a"), &service)
+            .await
+            .is_err());
+    }
 
     async fn read_at_path(command: &str, path: &str, request: &Value) -> Result<Value, String> {
         let home = tempfile::tempdir().unwrap();

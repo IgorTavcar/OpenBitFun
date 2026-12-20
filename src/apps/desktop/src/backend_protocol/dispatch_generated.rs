@@ -355,6 +355,7 @@ pub const NATIVE_COMMANDS: &[(&str, NativeCommandSupport)] = &[
     ("git_get_status", NativeCommandSupport::Native),
     ("git_get_tracked_change_count", NativeCommandSupport::Native),
     ("git_is_repository", NativeCommandSupport::Native),
+    ("git_list_workspace_repositories", NativeCommandSupport::Native),
     ("git_list_worktrees", NativeCommandSupport::Native),
     ("git_pull", NativeCommandSupport::Native),
     ("git_push", NativeCommandSupport::Native),
@@ -1117,6 +1118,7 @@ pub(super) fn dispatch<'a>(
         "git_get_status" => command_git_get_status(host, args),
         "git_get_tracked_change_count" => command_git_get_tracked_change_count(host, args),
         "git_is_repository" => command_git_is_repository(host, args),
+        "git_list_workspace_repositories" => command_git_list_workspace_repositories(host, args),
         "git_list_worktrees" => command_git_list_worktrees(host, args),
         "git_pull" => command_git_pull(host, args),
         "git_push" => command_git_push(host, args),
@@ -4841,6 +4843,7 @@ fn command_git_get_graph(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<
             host.command_state("git_get_graph")?,
             arg(&args, "repositoryPath", "git_get_graph")?,
             arg(&args, "workspaceId", "git_get_graph")?,
+            arg(&args, "repositoryId", "git_get_graph")?,
             arg(&args, "maxCount", "git_get_graph")?,
             arg(&args, "branchName", "git_get_graph")?,
         ).await;
@@ -4911,6 +4914,17 @@ fn command_git_is_repository(host: &Arc<NativeHost>, args: Value) -> DispatchFut
             host.command_state("git_is_repository")?,
             host.command_state("git_is_repository")?,
             arg(&args, "request", "git_is_repository")?,
+        ).await;
+        CommandResponse(result).finish()
+    })
+}
+
+#[inline(never)]
+fn command_git_list_workspace_repositories(host: &Arc<NativeHost>, args: Value) -> DispatchFuture<'_> {
+    Box::pin(async move {
+        let result = crate::git_list_workspace_repositories(
+            host.command_state("git_list_workspace_repositories")?,
+            arg(&args, "request", "git_list_workspace_repositories")?,
         ).await;
         CommandResponse(result).finish()
     })

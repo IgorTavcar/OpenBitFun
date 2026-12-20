@@ -528,6 +528,7 @@ pub(super) const OPERATIONS: &[OperationDefinition] = &[
     op("git_get_status",                                             Routed,      Proxied,          HANDLED),
     op("git_get_tracked_change_count",                               Routed,      Proxied,          HANDLED),
     op("git_is_repository",                                          Routed,      Proxied,          HANDLED),
+    op("git_list_workspace_repositories",                            Routed,      Proxied,          HANDLED),
     op("git_list_worktrees",                                         Unsupported, Proxied,          HANDLED),
     op("git_pull",                                                   Routed,      Proxied,          HANDLED),
     op("git_push",                                                   Routed,      Proxied,          HANDLED),

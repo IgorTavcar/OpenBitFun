@@ -735,6 +735,7 @@ export interface GitFileStatus {
 }
 
 export interface GitStatus {
+  changed_file_count?: number;
   staged: GitFileStatus[];
   unstaged: GitFileStatus[];
   untracked: string[];

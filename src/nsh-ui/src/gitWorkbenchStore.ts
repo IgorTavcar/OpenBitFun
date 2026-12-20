@@ -3,7 +3,9 @@
 import { computed, effect, lifecycle, signal } from "nsh";
 import { sameGitStatus, type GitFileStatus, type GitStatus, type WorkspaceRecord } from "./api";
 import { invokeCommand as invokeBackendCommand, invokeLocalOwnerCommand, invokeRawCommand } from "./bridge";
-import { subscribeWorkspaceFileChanges } from "./fileStore";
+import { currentRepository, gitCatalog, gitTarget, groupedChanges, readGitCatalog, repositoryRoot,
+  repositorySnapshots, watchRepositories, type GitRepositoryEntry } from "./gitRepositories";
+import { openFile, subscribeWorkspaceFileChanges } from "./fileStore";
 import { gitLiveMode, holdGitStatusLive, renewGitStatusLive, type GitStatusChange } from "./gitStatusLive";
 import { isCommandUnavailable } from "./hostCommands";
 import { tr } from "./i18n";
@@ -20,7 +22,7 @@ function invokeCommand<T>(action: string, request?: Record<string, unknown>): Pr
   return invokeBackendCommand<T>(action, request, toolFleetRoute());
 }
 
-export type GitRepoState = "idle" | "probing" | "trust_required" | "not_a_repository" | "trusted" | "error";
+export type GitRepoState = "idle" | "grouped" | "probing" | "trust_required" | "not_a_repository" | "trusted" | "error";
 export type GitTab = "working" | "branches" | "history" | "worktrees" | "pull-requests";
 
 export interface GitTrustReport {
@@ -274,7 +276,7 @@ function normalizeGraphNode(raw: Record<string, unknown>): GitGraphNodeInfo | nu
 }
 
 export function displayRepoFilePath(path: string): string {
-  const root = activeWorkspace()?.rootPath ?? "";
+  const root = repositoryRoot();
   if (!root) return path;
   const normalizedRoot = root.replace(/[\\/]+$/, "");
   if (path.startsWith(`${normalizedRoot}/`)) {
@@ -309,6 +311,15 @@ export const totalWorkingChanges = computed(() => {
 });
 
 function clearGitState(): void {
+  ++probeTicket;
+  ++diffTicket;
+  diffLoading.set(false);
+  gitBusy.set(false);
+  gitCommitMessage.set("");
+  gitCommitAmend.set(false);
+  gitHistoryLoadingMore.set(false);
+  revealGitDetail.set(false);
+  desiredFile = null;
   gitTrustReport.set(null);
   gitError.set("");
   gitNotice.set("");
@@ -347,21 +358,106 @@ export function workspaceScopeKey(ws: WorkspaceRecord | null): string {
   return `${deviceKey}::${ws.id}::${ws.rootPath}::${ws.workspaceKind ?? "local"}`;
 }
 
-export async function syncGitWorkspace(ws: WorkspaceRecord | null): Promise<void> {
-  const key = workspaceScopeKey(ws);
-  if (key === currentScopeKey && gitRepoState() !== "idle") {
-    if (ws) {
-      await refreshGitWorkbench();
-    }
-    return;
-  }
-  currentScopeKey = key;
+export const revealGitDetail = signal(false);
+let desiredFile: { path: string; staged?: boolean } | null = null;
+let diffTicket = 0;
+let catalogTicket = 0;
+let lastOpenedFile: ReturnType<typeof openFile> = null;
+let stopRepoWatches: (() => void) | undefined;
+const drafts = new Map<string, string>();
+const draftKey = () => JSON.stringify([currentScopeKey, currentRepository()?.id ?? "."]);
+
+function saveDraft(): void {
+  if (!currentScopeKey || groupedChanges()) return;
+  if (gitCommitMessage()) drafts.set(draftKey(), gitCommitMessage());
+  else drafts.delete(draftKey());
+}
+
+function renewRepositoryWatches(): void {
+  stopRepoWatches?.();
+  stopRepoWatches = undefined;
+  repositorySnapshots.set({});
+  const ws = activeWorkspace();
+  const repo = currentRepository();
+  const entries = groupedChanges() ? gitCatalog()!.repositories : repo && repo.id !== "." ? [repo] : [];
+  if (!ws || !liveRefreshHolders || !entries.length) return;
+  stopRepoWatches = watchRepositories(ws, entries, (path, status) => {
+    if (path !== currentRepository()?.path || gitRepoState() !== "trusted" || gitActionBusy() || gitBusy()) return;
+    void applyQuietStatus(ws, normalizeStatus(status as unknown as Record<string, unknown>), probeTicket);
+  });
+}
+
+async function activateRepository(entry: GitRepositoryEntry | null, file?: { path: string; staged?: boolean }): Promise<void> {
   clearGitState();
-  if (!ws) {
-    gitRepoState.set("idle");
+  currentRepository.set(entry);
+  gitCommitMessage.set(drafts.get(draftKey()) ?? "");
+  desiredFile = file ?? null;
+  if (file) gitTab.set("working");
+  if (groupedChanges()) {
+    gitRepoState.set("grouped");
+    renewRepositoryWatches();
     return;
   }
-  await probeAndLoadGit(ws);
+  gitRepoState.set("idle");
+  renewRepositoryWatches();
+  await probeAndLoadGit();
+}
+
+export async function chooseRepository(id: string, file?: SelectedGitFile): Promise<void> {
+  if (gitActionBusy() || gitAiGenerating() || currentScopeKey !== workspaceScopeKey(activeWorkspace())) return;
+  const entry = gitCatalog()?.repositories.find(repo => repo.id === id);
+  if (!entry && (id || (gitCatalog()?.repositories.length ?? 0) < 2)) return;
+  ++catalogTicket;
+  saveDraft();
+  await activateRepository(entry ?? null, file);
+}
+
+export async function syncGitWorkspace(ws: WorkspaceRecord | null, refresh = false, addPath?: string): Promise<void> {
+  const key = workspaceScopeKey(ws);
+  const changed = key !== currentScopeKey;
+  const ticket = ++catalogTicket;
+  if (changed) {
+    saveDraft();
+    currentScopeKey = key;
+    stopRepoWatches?.();
+    stopRepoWatches = undefined;
+    gitCatalog.set(null);
+    currentRepository.set(null);
+    lastOpenedFile = null;
+    clearGitState();
+    gitRepoState.set("idle");
+  }
+  if (!ws) return;
+  const file = openFile();
+  const follow = file && file !== lastOpenedFile && !refresh && !addPath;
+  const selectedId = groupedChanges() ? "" : currentRepository()?.id;
+  if (changed) gitRepoState.set("probing");
+  gitBusy.set(true);
+  try {
+    const result = await readGitCatalog(ws, { selectedId, refresh, addPath, filePath: follow ? file.path : undefined });
+    if (ticket !== catalogTicket || key !== workspaceScopeKey(activeWorkspace())) return;
+    lastOpenedFile = file;
+    if (!changed) saveDraft();
+    const entry = result?.repositories.find(repo => repo.id === result.selectedId) ?? null;
+    gitCatalog.set(result);
+    if (!changed && !addPath && !follow && selectedId === (entry?.id ?? (groupedChanges() ? "" : undefined)) && gitRepoState() === "trusted") {
+      currentRepository.set(entry);
+      renewRepositoryWatches();
+      await refreshGitWorkbench();
+    } else {
+      await activateRepository(entry, result?.revealPath ? { path: result.revealPath } : undefined);
+    }
+  } catch (error) {
+    if (ticket !== catalogTicket) return;
+    gitError.set(error instanceof Error ? error.message : String(error));
+    if (changed) gitRepoState.set("error");
+  } finally {
+    if (ticket === catalogTicket) gitBusy.set(false);
+  }
+}
+
+export function rescanRepositories(addPath?: string): Promise<void> {
+  return syncGitWorkspace(activeWorkspace(), true, addPath);
 }
 
 export async function probeAndLoadGit(ws: WorkspaceRecord | null = activeWorkspace()): Promise<void> {
@@ -377,8 +473,7 @@ export async function probeAndLoadGit(ws: WorkspaceRecord | null = activeWorkspa
   }
   try {
     const isRepo = await invokeCommand<boolean>("git_is_repository", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
     });
     if (ticket !== probeTicket) return;
 
@@ -386,14 +481,13 @@ export async function probeAndLoadGit(ws: WorkspaceRecord | null = activeWorkspa
       gitRepoState.set("not_a_repository");
       gitTrustReport.set({
         state: "not_a_repository",
-        repositoryPath: ws.rootPath,
+        repositoryPath: repositoryRoot(),
       });
       return;
     }
 
     const trust = await invokeCommand<GitTrustReport>("git_get_repository_trust", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
     });
     if (ticket !== probeTicket) return;
 
@@ -419,7 +513,7 @@ export async function probeAndLoadGit(ws: WorkspaceRecord | null = activeWorkspa
       gitRepoState.set("trust_required");
       gitTrustReport.set({
         state: "trust_required",
-        repositoryPath: ws.rootPath,
+        repositoryPath: repositoryRoot(),
         detail: message,
       });
     } else {
@@ -442,8 +536,7 @@ export async function trustCurrentRepository(): Promise<void> {
   try {
     const route = toolFleetRoute();
     const request = {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
     };
     const outcome = isDeviceOnThisMachine(route?.target)
       ? await invokeLocalOwnerCommand<Record<string, unknown>>("git_trust_repository", request, route)
@@ -456,7 +549,7 @@ export async function trustCurrentRepository(): Promise<void> {
     }
     gitTrustReport.set({
       state: nextState || "trust_required",
-      repositoryPath: readStr(outcome ?? {}, "repositoryPath") || ws.rootPath,
+      repositoryPath: readStr(outcome ?? {}, "repositoryPath") || repositoryRoot(),
       detail: readStr(outcome ?? {}, "detail") || "Trust decision could not be applied automatically.",
       manualCommand: readStr(outcome ?? {}, "manualCommand") || null,
     });
@@ -489,6 +582,7 @@ async function refreshGitAll(ws: WorkspaceRecord, ticket: number): Promise<void>
 export async function refreshGitWorkbench(): Promise<void> {
   const ws = activeWorkspace();
   if (!ws) return;
+  if (groupedChanges()) { renewRepositoryWatches(); return; }
   if (gitRepoState() !== "trusted") {
     await probeAndLoadGit(ws);
     return;
@@ -506,8 +600,7 @@ export async function refreshGitWorkbench(): Promise<void> {
 async function loadGitStatus(ws: WorkspaceRecord, ticket: number): Promise<void> {
   try {
     const raw = await invokeCommand<Record<string, unknown> | null>("git_get_status", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
     });
     if (ticket !== probeTicket) return;
     await applyGitStatus(ws, normalizeStatus(raw));
@@ -522,6 +615,19 @@ async function applyGitStatus(ws: WorkspaceRecord, normalized: GitStatus | null)
     gitStatus.set(normalized);
     if (!normalized) return;
 
+    if (desiredFile) {
+      const { path, staged } = desiredFile;
+      desiredFile = null;
+      const kind = staged && normalized.staged.some(f => f.path === path) ? "staged"
+        : normalized.unstaged.some(f => f.path === path) ? "unstaged"
+        : normalized.staged.some(f => f.path === path) ? "staged"
+        : normalized.untracked.includes(path) ? "untracked"
+        : normalized.conflicts?.includes(path) ? "conflict" : null;
+      if (kind) {
+        selectedGitFile.set({ path, staged: kind === "staged", kind });
+        revealGitDetail.set(true);
+      }
+    }
     const currentSel = selectedGitFile();
     const stillExists =
       currentSel &&
@@ -589,8 +695,7 @@ export async function refreshGitStatusQuietly(): Promise<boolean> {
   let raw: Record<string, unknown> | null;
   try {
     raw = await invokeCommand<Record<string, unknown> | null>("git_get_status", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
     });
   } catch {
     return false;
@@ -604,6 +709,7 @@ export async function refreshGitStatusQuietly(): Promise<boolean> {
 function applyPushedStatus(change: GitStatusChange): void {
   const ws = activeWorkspace();
   if (!ws || ws.id !== change.workspaceId || gitRepoState() !== "trusted") return;
+  if (change.repositoryPath !== repositoryRoot()) return;
   if (change.deviceId && change.deviceId !== currentDeviceScopeKey()) return;
   if (workspaceScopeKey(ws) !== currentScopeKey) return;
   // The running action re-reads when it finishes; a pushed status in between
@@ -623,6 +729,43 @@ function scheduleQuietRefresh(delay = 250): void {
 }
 
 let liveRefreshHolders = 0;
+let catalogRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+// A rename or directory creation can add/remove a checkout. Leave all current
+// status leases, drafts and file selections alone when the catalog is unchanged.
+function scheduleCatalogRefresh(): void {
+  if (!gitCatalog()) return;
+  if (catalogRefreshTimer !== null) clearTimeout(catalogRefreshTimer);
+  catalogRefreshTimer = setTimeout(async () => {
+    catalogRefreshTimer = null;
+    const ws = activeWorkspace();
+    const catalog = gitCatalog();
+    if (!ws || !catalog || currentScopeKey !== workspaceScopeKey(ws)) return;
+    if (gitBusy() || gitActionBusy() || gitAiGenerating()) {
+      scheduleCatalogRefresh();
+      return;
+    }
+    const ticket = catalogTicket;
+    const selectedId = groupedChanges() ? "" : currentRepository()?.id;
+    try {
+      const next = await readGitCatalog(ws, { refresh: true, selectedId });
+      if (!next || !liveRefreshHolders || ticket !== catalogTicket || currentScopeKey !== workspaceScopeKey(activeWorkspace())) return;
+      if (gitActionBusy() || gitAiGenerating() || gitBusy()) {
+        scheduleCatalogRefresh();
+        return;
+      }
+      if (next.incomplete === catalog.incomplete && JSON.stringify(next.repositories) === JSON.stringify(catalog.repositories)) return;
+      const entry = next.repositories.find(repo => repo.id === next.selectedId) ?? null;
+      saveDraft();
+      gitCatalog.set(next);
+      if (entry && entry.path === currentRepository()?.path) currentRepository.set(entry);
+      else await activateRepository(entry);
+    } catch (error) {
+      if (ticket === catalogTicket && liveRefreshHolders) gitError.set(error instanceof Error ? error.message : String(error));
+    }
+  }, 700);
+}
+
 let stopWorkspaceFileChanges: (() => void) | null = null;
 
 /**
@@ -636,7 +779,8 @@ export function holdGitStatusWatch(): () => void {
   if (liveRefreshHolders === 1 && !stopWorkspaceFileChanges) {
     // A host that does not push status still re-reads on a disk change the
     // explorer watch reports.
-    stopWorkspaceFileChanges = subscribeWorkspaceFileChanges(() => {
+    stopWorkspaceFileChanges = subscribeWorkspaceFileChanges(structureChanged => {
+      if (structureChanged) scheduleCatalogRefresh();
       if (gitLiveMode() === "unsupported") scheduleQuietRefresh();
     });
   }
@@ -657,9 +801,16 @@ export function holdGitStatusWatch(): () => void {
     releaseLive();
     liveRefreshHolders = Math.max(0, liveRefreshHolders - 1);
     if (liveRefreshHolders === 0) {
+      stopRepoWatches?.();
+      stopRepoWatches = undefined;
+      repositorySnapshots.set({});
       if (stopWorkspaceFileChanges) {
         stopWorkspaceFileChanges();
         stopWorkspaceFileChanges = null;
+      }
+      if (catalogRefreshTimer !== null) {
+        clearTimeout(catalogRefreshTimer);
+        catalogRefreshTimer = null;
       }
       if (quietRefreshTimer !== null) {
         clearTimeout(quietRefreshTimer);
@@ -675,15 +826,15 @@ export function gitLiveNotice(): string {
 }
 
 async function loadFileDiff(ws: WorkspaceRecord, target: SelectedGitFile): Promise<void> {
+  const ticket = ++diffTicket;
   diffLoading.set(true);
   selectedGitDiffNote.set("");
   try {
     const patch = await invokeCommand<string>("git_get_diff", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
       params: { files: [target.path], staged: target.staged },
     });
-    if (selectedGitFile()?.path !== target.path || selectedGitFile()?.staged !== target.staged) {
+    if (ticket !== diffTicket || selectedGitFile()?.path !== target.path || selectedGitFile()?.staged !== target.staged) {
       return;
     }
     // The host draws an untracked file as all additions; an older host
@@ -698,12 +849,12 @@ async function loadFileDiff(ws: WorkspaceRecord, target: SelectedGitFile): Promi
       );
     }
   } catch (error) {
-    if (selectedGitFile()?.path === target.path) {
+    if (ticket === diffTicket && selectedGitFile()?.path === target.path) {
       selectedGitDiff.set("");
       selectedGitDiffNote.set(error instanceof Error ? error.message : String(error));
     }
   } finally {
-    diffLoading.set(false);
+    if (ticket === diffTicket) diffLoading.set(false);
   }
 }
 
@@ -714,7 +865,17 @@ export async function selectGitFile(target: SelectedGitFile): Promise<void> {
   await loadFileDiff(ws, target);
 }
 
-export async function stageGitFiles(paths: string[], all = false): Promise<void> {
+async function refreshAfterFileAction(ws: WorkspaceRecord, repo?: GitRepositoryEntry): Promise<void> {
+  if (workspaceScopeKey(ws) !== currentScopeKey) return;
+  if (repo && groupedChanges()) {
+    const status = await invokeCommand<GitStatus>("git_get_status", gitTarget(ws, repo));
+    if (groupedChanges() && workspaceScopeKey(ws) === currentScopeKey) {
+      repositorySnapshots.update(all => ({ ...all, [repo.path]: { ...all[repo.path], status } }));
+    }
+  } else if (!repo) await loadGitStatus(ws, probeTicket);
+}
+
+export async function stageGitFiles(paths: string[], all = false, repo?: GitRepositoryEntry): Promise<void> {
   const ws = activeWorkspace();
   if (!ws) return;
   if (!all && paths.length === 0) return;
@@ -723,8 +884,7 @@ export async function stageGitFiles(paths: string[], all = false): Promise<void>
   gitNotice.set("");
   try {
     const res = await invokeCommand<GitOpResult>("git_add_files", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws, repo),
       params: { files: all ? [] : paths, all },
     });
     if (res && res.success === false) {
@@ -732,7 +892,7 @@ export async function stageGitFiles(paths: string[], all = false): Promise<void>
       return;
     }
     gitNotice.set(all ? "Staged all changes" : `Staged ${displayRepoFilePath(paths[0])}`);
-    await loadGitStatus(ws, probeTicket);
+    await refreshAfterFileAction(ws, repo);
   } catch (error) {
     gitError.set(error instanceof Error ? error.message : String(error));
   } finally {
@@ -740,7 +900,7 @@ export async function stageGitFiles(paths: string[], all = false): Promise<void>
   }
 }
 
-export async function unstageGitFiles(paths: string[]): Promise<void> {
+export async function unstageGitFiles(paths: string[], repo?: GitRepositoryEntry): Promise<void> {
   const ws = activeWorkspace();
   if (!ws || paths.length === 0) return;
   gitActionBusy.set(true);
@@ -748,8 +908,7 @@ export async function unstageGitFiles(paths: string[]): Promise<void> {
   gitNotice.set("");
   try {
     const res = await invokeCommand<GitOpResult>("git_reset_files", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws, repo),
       files: paths,
       staged: true,
     });
@@ -760,7 +919,7 @@ export async function unstageGitFiles(paths: string[]): Promise<void> {
     gitNotice.set(
       paths.length === 1 ? `Unstaged ${displayRepoFilePath(paths[0])}` : `Unstaged ${paths.length} files`,
     );
-    await loadGitStatus(ws, probeTicket);
+    await refreshAfterFileAction(ws, repo);
   } catch (error) {
     gitError.set(error instanceof Error ? error.message : String(error));
   } finally {
@@ -782,7 +941,7 @@ export async function confirmDiscardGitFile(): Promise<void> {
   await discardGitFile(target);
 }
 
-export async function discardGitFile(target: DiscardTarget): Promise<void> {
+export async function discardGitFile(target: DiscardTarget, repo?: GitRepositoryEntry): Promise<void> {
   const ws = activeWorkspace();
   if (!ws || !target.path) return;
   gitActionBusy.set(true);
@@ -792,8 +951,7 @@ export async function discardGitFile(target: DiscardTarget): Promise<void> {
     // The host decides per path: restore to HEAD, drop a staged addition, or
     // delete an untracked file (only with the explicit consent below).
     const res = await invokeCommand<GitOpResult>("git_discard_files", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws, repo),
       files: [target.path],
       includeUntracked: target.kind === "untracked",
     });
@@ -807,7 +965,7 @@ export async function discardGitFile(target: DiscardTarget): Promise<void> {
         ? tr("git.discard.deletedUntracked", { path: displayRepoFilePath(target.path) })
         : tr("git.discard.discarded", { path: displayRepoFilePath(target.path) });
     gitNotice.set(msg);
-    await loadGitStatus(ws, probeTicket);
+    await refreshAfterFileAction(ws, repo);
   } catch (error) {
     const msg = isCommandUnavailable(error, "git_discard_files")
       ? tr("git.discard.hostOutdated")
@@ -827,13 +985,15 @@ export async function generateAiCommitMessage(): Promise<void> {
     gitError.set(tr("git.remoteAiCommitUnsupported"));
     return;
   }
+  const scope = draftKey();
   gitAiGenerating.set(true);
   gitError.set("");
   gitNotice.set("");
   try {
     const reply = await invokeCommand<Record<string, unknown>>("quick_commit_message", {
-      repoPath: ws.rootPath,
+      repoPath: repositoryRoot(),
     });
+    if (scope !== draftKey()) return;
     const full = readStr(reply ?? {}, "fullMessage", "full_message");
     const title = readStr(reply ?? {}, "title");
     const body = readStr(reply ?? {}, "body");
@@ -846,6 +1006,7 @@ export async function generateAiCommitMessage(): Promise<void> {
     gitCommitMessage.set(composed.trim());
     gitNotice.set("Generated commit message with AI");
   } catch (error) {
+    if (scope !== draftKey()) return;
     gitError.set(error instanceof Error ? error.message : String(error));
   } finally {
     gitAiGenerating.set(false);
@@ -856,15 +1017,19 @@ export async function commitStagedChanges(): Promise<void> {
   const ws = activeWorkspace();
   const message = gitCommitMessage().trim();
   if (!ws || !message) return;
+  const scope = draftKey();
   gitActionBusy.set(true);
   gitError.set("");
   gitNotice.set("");
   try {
     const res = await invokeCommand<GitOpResult>("git_commit", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
       params: { message, amend: gitCommitAmend() },
     });
+    if (scope !== draftKey()) {
+      if (res?.success && drafts.get(scope)?.trim() === message) drafts.delete(scope);
+      return;
+    }
     if (res && res.success === false) {
       gitError.set(res.error || res.message || "Commit failed");
       return;
@@ -888,8 +1053,7 @@ export async function pullCurrentBranch(): Promise<void> {
   gitNotice.set("");
   try {
     const res = await invokeCommand<GitOpResult>("git_pull", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
       params: { remote: null, branch: null, rebase: false },
     });
     if (res && res.success === false) {
@@ -917,8 +1081,7 @@ export async function pushCurrentBranch(): Promise<void> {
     const res = await invokeCommand<GitOpResult & { data?: { published?: boolean; remote?: string; branch?: string } }>(
       "git_push",
       {
-        workspaceId: ws.id,
-        repositoryPath: ws.rootPath,
+        ...gitTarget(ws),
         params: { remote: null, branch: null, force: false, set_upstream: false },
         publishIfNoUpstream: true,
       },
@@ -951,8 +1114,7 @@ async function loadGitBranches(ws: WorkspaceRecord, ticket: number): Promise<voi
     // test-merges each local branch into HEAD, which keeps a core busy for
     // seconds in a repository with many branches, on every open and HEAD move.
     const raw = await invokeCommand<Array<Record<string, unknown>>>("git_get_branches", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
       includeRemote: true,
     });
     if (ticket !== probeTicket) return;
@@ -985,14 +1147,12 @@ export async function checkoutGitBranch(branchName: string): Promise<void> {
       res =
         remote && !hasLocal
           ? await invokeCommand<GitOpResult>("git_create_branch", {
-              workspaceId: ws.id,
-              repositoryPath: ws.rootPath,
+              ...gitTarget(ws),
               branchName: localName,
               startPoint: branchName,
             })
           : await invokeCommand<GitOpResult>("git_checkout_branch", {
-              workspaceId: ws.id,
-              repositoryPath: ws.rootPath,
+              ...gitTarget(ws),
               branchName: localName,
             });
     } catch (error) {
@@ -1049,8 +1209,7 @@ export async function createGitBranch(): Promise<void> {
   gitNotice.set("");
   try {
     const res = await invokeCommand<GitOpResult>("git_create_branch", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
       branchName,
       startPoint,
     });
@@ -1078,8 +1237,7 @@ export async function deleteGitBranch(branchName: string, force = false): Promis
   gitNotice.set("");
   try {
     const res = await invokeCommand<GitOpResult>("git_delete_branch", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
       branchName,
       force,
     });
@@ -1118,8 +1276,7 @@ async function loadGitHistory(ws: WorkspaceRecord, ticket: number, append = fals
   const count = append ? HISTORY_PAGE_SIZE : Math.max(HISTORY_PAGE_SIZE, gitCommits().length);
   try {
     const commitsRaw = await invokeCommand<Array<Record<string, unknown>>>("git_get_commits", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
       params: skip > 0 ? { max_count: count, skip } : { max_count: count },
     });
     if (ticket !== probeTicket) return;
@@ -1155,8 +1312,7 @@ async function loadGitHistory(ws: WorkspaceRecord, ticket: number, append = fals
       maxLane?: number;
       max_lane?: number;
     }>("git_get_graph", {
-      repositoryPath: ws.rootPath,
-      workspaceId: ws.id,
+      ...gitTarget(ws),
       maxCount: Math.max(HISTORY_PAGE_SIZE, gitCommits().length),
       branchName: null,
     }, toolFleetRoute());
@@ -1189,8 +1345,7 @@ export async function loadGitWorktrees(ws: WorkspaceRecord, ticket: number): Pro
   gitWorktreeNote.set("");
   try {
     const raw = await invokeCommand<Array<Record<string, unknown>>>("git_list_worktrees", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
     });
     if (ticket !== probeTicket) return;
     gitWorktrees.set(
@@ -1232,8 +1387,7 @@ export async function addGitWorktree(): Promise<void> {
   gitNotice.set("");
   try {
     await invokeCommand<Record<string, unknown>>("git_add_worktree", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
       branch,
       createBranch,
     });
@@ -1274,8 +1428,7 @@ export async function removeGitWorktree(worktreePath: string, force = false): Pr
   gitNotice.set("");
   try {
     const res = await invokeCommand<GitOpResult>("git_remove_worktree", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
       worktreePath,
       force,
     });
@@ -1377,8 +1530,7 @@ export async function commitAndSwitchBranch(): Promise<void> {
     const res = await invokeCommand<
       GitOpResult & { data?: { committed?: boolean; blockingFiles?: string[]; blockingKind?: string | null } }
     >("git_commit_and_checkout", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
       message,
       files: blocker.files,
       targetBranch: blocker.targetBranch,
@@ -1484,6 +1636,8 @@ function commitRange(commit: GitCommitRow): { source: string; target: string } {
 }
 
 export function clearSelectedCommit(): void {
+  commitFilesLoading.set(false);
+  commitFileDiffLoading.set(false);
   selectedCommit.set(null);
   commitFiles.set([]);
   commitFilesNote.set("");
@@ -1502,11 +1656,10 @@ export async function selectCommit(commit: GitCommitRow): Promise<void> {
   commitFilesLoading.set(true);
   try {
     const raw = await invokeCommand<Array<Record<string, unknown>>>("git_get_changed_files", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
       params: commitRange(commit),
     });
-    if (selectedCommit()?.hash !== commit.hash) return;
+    if (selectedCommit() !== commit) return;
     const rows = (Array.isArray(raw) ? raw : [])
       .map(item => {
         const rec = (item ?? {}) as Record<string, unknown>;
@@ -1520,10 +1673,10 @@ export async function selectCommit(commit: GitCommitRow): Promise<void> {
     commitFiles.set(rows);
     if (rows[0]) void selectCommitFile(rows[0].path);
   } catch (error) {
-    if (selectedCommit()?.hash !== commit.hash) return;
+    if (selectedCommit() !== commit) return;
     commitFilesNote.set(error instanceof Error ? error.message : String(error));
   } finally {
-    if (selectedCommit()?.hash === commit.hash) commitFilesLoading.set(false);
+    if (selectedCommit() === commit) commitFilesLoading.set(false);
   }
 }
 
@@ -1535,18 +1688,17 @@ export async function selectCommitFile(path: string): Promise<void> {
   commitFileDiffLoading.set(true);
   try {
     const patch = await invokeCommand<string>("git_get_diff", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
       params: { ...commitRange(commit), files: [path] },
     });
-    if (selectedCommitFile() !== path || selectedCommit()?.hash !== commit.hash) return;
+    if (selectedCommitFile() !== path || selectedCommit() !== commit) return;
     commitFileDiff.set(typeof patch === "string" ? patch : "");
   } catch (error) {
-    if (selectedCommitFile() !== path) return;
+    if (selectedCommitFile() !== path || selectedCommit() !== commit) return;
     commitFileDiff.set("");
     commitFilesNote.set(error instanceof Error ? error.message : String(error));
   } finally {
-    if (selectedCommitFile() === path) commitFileDiffLoading.set(false);
+    if (selectedCommitFile() === path && selectedCommit() === commit) commitFileDiffLoading.set(false);
   }
 }
 
@@ -1558,8 +1710,7 @@ export async function cherryPickCommit(commit: GitCommitRow): Promise<void> {
   gitNotice.set("");
   try {
     const res = await invokeCommand<GitOpResult>("git_cherry_pick", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
       commitHash: commit.hash,
       noCommit: false,
     });
@@ -1594,8 +1745,7 @@ export async function confirmCommitReset(): Promise<void> {
   gitNotice.set("");
   try {
     const res = await invokeCommand<GitOpResult>("git_reset_to_commit", {
-      workspaceId: ws.id,
-      repositoryPath: ws.rootPath,
+      ...gitTarget(ws),
       commitHash: pending.hash,
       mode: pending.mode,
     });

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "digest": "fnv1a64:a954f4c71b18e541",
+  "digest": "fnv1a64:a7ef8dc396b6e7c4",
   "capabilities": {
     "ids": [
       "model_routing_v1",
@@ -4264,6 +4264,17 @@
     },
     {
       "id": "git_is_repository",
+      "surface": "tauri_command",
+      "remoteWorkspace": "RemoteRouted",
+      "peer": {
+        "kind": "proxied"
+      },
+      "cliPeer": {
+        "kind": "handled"
+      }
+    },
+    {
+      "id": "git_list_workspace_repositories",
       "surface": "tauri_command",
       "remoteWorkspace": "RemoteRouted",
       "peer": {
@@ -11474,6 +11485,14 @@
     },
     {
       "id": "git_is_repository",
+      "route": {
+        "kind": "by_owner",
+        "entity": "workspace",
+        "path": "request.workspaceId"
+      }
+    },
+    {
+      "id": "git_list_workspace_repositories",
       "route": {
         "kind": "by_owner",
         "entity": "workspace",
