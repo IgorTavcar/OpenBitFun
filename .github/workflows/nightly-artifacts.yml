@@ -270,7 +270,7 @@ jobs:
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
             libasound2-dev \
-            libpipewire-0.3-dev libclang-dev cmake nasm \
+            libpipewire-0.3-dev libclang-dev nasm \
             libxdo-dev \
             libleptonica-dev \
             libtesseract-dev \

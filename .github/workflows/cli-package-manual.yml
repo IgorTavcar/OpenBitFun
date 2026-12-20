@@ -145,7 +145,7 @@ jobs:
           # Jammy runners may have conflicting LLVM libunwind development files.
           sudo apt-get install -y --no-install-recommends \
             libunwind-dev \
-            libpipewire-0.3-dev libclang-dev cmake nasm \
+            libpipewire-0.3-dev libclang-dev nasm \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
             libtesseract-dev \

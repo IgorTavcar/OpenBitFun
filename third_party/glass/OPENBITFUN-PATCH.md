@@ -22,6 +22,7 @@ The upstream snapshot is [Glass v0.24.1](https://github.com/Ntarasiuk/glass/tree
 
 - Record a working raster fallback per connection and image type. A missing display stays in the picker. A valid display change must paint a new frame even if statistics keep arriving.
 - On macOS the media process only requests screen recording or accessibility during explicit local setup. Keep the ordinary permission probe and all remote opens passive.
+- Opus encoding in [opus_audio.rs](src/opus_audio.rs) uses the pure-Rust `opus-pure` crate (`Application::RestrictedLowDelay`, 48 kHz stereo, 10 ms frames, 96 kbps) instead of `opus` / `opusic-sys`, so host builds on macOS, Windows and Linux require no CMake installation.
 
 ## Input extensions
 

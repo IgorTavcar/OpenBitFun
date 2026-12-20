@@ -357,12 +357,16 @@ strip = true
 # client's TLS connector construction. Aborting would turn those recoverable
 # failures into process crashes.
 
-# Keep the app size profile. Pixel resampling and colour conversion are
-# isolated to the on-demand remote desktop helper and run on every frame.
+# Keep the app size profile. Pixel resampling, colour conversion and Opus
+# encoding are isolated to the on-demand remote desktop helper and run on every
+# frame.
 [profile.release.package.glass-media]
 opt-level = 3
 
 [profile.release.package.fast_image_resize]
+opt-level = 3
+
+[profile.release.package.opus-pure]
 opt-level = 3
 
 [profile.release.package.yuv]

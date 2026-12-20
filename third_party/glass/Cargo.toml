@@ -9,7 +9,7 @@ description = "OpenBitFun's media-only subset of Glass"
 
 [dependencies]
 anyhow = "1"
-opus = "0.4"
+opus-pure = "0.2.6"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", default-features = false, features = ["macros", "sync", "rt", "time", "net"] }
 tracing = "0.1"

@@ -79,7 +79,7 @@ pub fn start(packets: AudioPackets) {
 
 /// 5 ms PCM packets in, 10 ms Opus packets out.
 pub struct Encoder {
-    opus: opus::Encoder,
+    opus: opus_pure::OpusEncoder,
     /// Interleaved stereo not yet encoded, and the capture time of its first frame.
     pending: Vec<i16>,
     pending_us: u64,
@@ -93,13 +93,13 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    pub fn new() -> Result<Self, opus::Error> {
-        let mut opus = opus::Encoder::new(
-            glass_proto::AUDIO_SAMPLE_RATE,
-            opus::Channels::Stereo,
-            opus::Application::LowDelay,
+    pub fn new() -> Result<Self, opus_pure::Error> {
+        let mut opus = opus_pure::OpusEncoder::new(
+            glass_proto::AUDIO_SAMPLE_RATE as i32,
+            CHANNELS,
+            opus_pure::Application::RestrictedLowDelay,
         )?;
-        opus.set_bitrate(opus::Bitrate::Bits(BITRATE))?;
+        opus.bitrate_bps = BITRATE;
         Ok(Self {
             opus,
             pending: Vec::with_capacity(OPUS_FRAMES_PER_PACKET * CHANNELS * 2),
@@ -151,7 +151,7 @@ impl Encoder {
         }
         let per_packet = OPUS_FRAMES_PER_PACKET * CHANNELS;
         while self.pending.len() >= per_packet {
-            match self.opus.encode(&self.pending[..per_packet], &mut self.out) {
+            match self.opus.encode_s16(&self.pending[..per_packet], OPUS_FRAMES_PER_PACKET, &mut self.out) {
                 Ok(n) => {
                     send(opus_packet(self.seq, self.pending_us, CHANNELS as u8, &self.out[..n]));
                     self.seq = self.seq.wrapping_add(1);
@@ -277,13 +277,13 @@ mod tests {
         let kbps = bytes * 8 / 1000;
         assert!((40..=140).contains(&kbps), "{kbps} kbps");
 
-        let mut dec = opus::Decoder::new(AUDIO_SAMPLE_RATE, opus::Channels::Stereo).unwrap();
+        let mut dec = opus_pure::OpusDecoder::new(AUDIO_SAMPLE_RATE as i32, CHANNELS).unwrap();
         let mut decoded = Vec::new();
-        let mut buf = vec![0i16; OPUS_FRAMES_PER_PACKET * 2];
+        let mut buf = vec![0i16; OPUS_FRAMES_PER_PACKET * CHANNELS];
         for p in &packets {
-            let n = dec.decode(&p[AUDIO_HEADER_LEN..], &mut buf, false).unwrap();
+            let n = dec.decode_s16(&p[AUDIO_HEADER_LEN..], OPUS_FRAMES_PER_PACKET, &mut buf).unwrap();
             assert_eq!(n, OPUS_FRAMES_PER_PACKET);
-            decoded.extend_from_slice(&buf[..n * 2]);
+            decoded.extend_from_slice(&buf[..n * CHANNELS]);
         }
         // The tone comes back: compare with the input, allowing for the codec's delay.
         let input: Vec<i16> = pcm.iter().flat_map(|p| p[AUDIO_HEADER_LEN..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b))).collect();

@@ -232,7 +232,7 @@ portal and a supported input provider. A local permission dialog may
 require someone at the host.
 
 For Linux source builds, install `pkg-config`, `libpipewire-0.3-dev`,
-`libclang-dev`, `cmake`, `nasm`, `libgstreamer1.0-dev` and
+`libclang-dev`, `nasm`, `libgstreamer1.0-dev` and
 `libgstreamer-plugins-base1.0-dev`. On Ubuntu 22.04 run
 `bash scripts/ci/prepare-remote-desktop-linux.sh` from the repository root.
 Apply the printed `export PKG_CONFIG_PATH=…` in the build shell to use the
