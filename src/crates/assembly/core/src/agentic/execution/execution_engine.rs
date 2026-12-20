@@ -3,6 +3,9 @@
 //! Executes complete dialog turns, managing loops of multiple model rounds
 
 mod context_estimate;
+mod image_history;
+
+pub(super) use image_history::ImageHistory;
 
 use super::context_budget::{request_budget_with_override, CompressionTriggerBudget};
 use super::model_exchange_trace::{
@@ -21,8 +24,8 @@ use crate::agentic::agents::{
 };
 use crate::agentic::coordination::scheduler::agent_dialog_turn_image_contexts;
 use crate::agentic::core::{
-    render_system_reminder, InternalReminderKind, Message, MessageContent, MessageHelper,
-    MessageRole, MessageSemanticKind, RequestReasoningTokenPolicy, Session,
+    render_system_reminder, InternalReminderKind, Message, MessageContent, MessageRole,
+    MessageSemanticKind, Session,
 };
 use crate::agentic::events::{AgenticEvent, EventPriority, EventQueue};
 #[cfg(feature = "agent-runtime")]
@@ -496,6 +499,7 @@ struct TokenAnchorPressureDetails {
 
 #[derive(Debug, Clone, Copy)]
 struct TokenPressureSnapshot {
+    image_history: ImageHistory,
     total_tokens: usize,
     system_tokens: usize,
     tool_tokens: usize,
@@ -596,6 +600,7 @@ struct TurnPromptScaffoldInput<'a> {
 struct FinalizeRoundInput<'a> {
     permission_constraints: openbitfun_runtime_ports::PermissionConstraintLayer,
     context_window: usize,
+    omit_replayed_uploads: bool,
     tool_definitions: Option<Vec<ToolDefinition>>,
     reminder_text: &'a str,
     messages: &'a [Message],
@@ -846,12 +851,9 @@ impl ExecutionEngine {
         // live turn under-reported requests by the whole replayed reasoning
         // history, which let sessions reach provider limits before any
         // compression layer noticed.
-        MessageHelper::estimate_request_tokens_with(
-            messages,
-            tools,
-            RequestReasoningTokenPolicy::FullHistory,
-            Message::estimate_tokens_with_reasoning,
-        )
+        // Count message bodies with the same projection as a calibrated tail.
+        // TokenCounter supplies the request framing and tool definitions.
+        Self::estimate_tail_tokens(messages) + TokenCounter::estimate_request_tokens(&[], tools)
     }
 
     /// Estimate request pressure for compression decisions.
@@ -939,18 +941,24 @@ impl ExecutionEngine {
                 current_prepended_reminder_tokens: prepended_reminder_tokens,
                 prepended_reminder_delta: prepended_reminder_tokens as isize
                     - anchor.prepended_reminder_tokens_at_anchor as isize,
-                tail_tokens,
+                tail_tokens: snapshot.total_tokens.saturating_sub(adjusted_anchor_tokens),
             }),
         )
     }
 
     fn token_pressure_snapshot_from_total(
-        total_tokens: usize,
+        mut total_tokens: usize,
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
         trigger_budget: CompressionTriggerBudget,
         prepended_reminder_tokens: usize,
     ) -> TokenPressureSnapshot {
+        let mut image_history = ImageHistory::new(messages);
+        // Reclaim optional pixels before deciding whether to summarize the conversation.
+        // This also applies when the session has disabled automatic compression.
+        if total_tokens >= trigger_budget.input_limit {
+            total_tokens = total_tokens.saturating_sub(image_history.omit_past_uploads(messages));
+        }
         let system_tokens = messages
             .first()
             .filter(|message| message.role == MessageRole::System)
@@ -966,6 +974,7 @@ impl ExecutionEngine {
         let context_window = trigger_budget.context_window;
         let usage_ratio = ContextHealthSnapshot::token_usage_ratio(total_tokens, context_window);
         TokenPressureSnapshot {
+            image_history,
             total_tokens,
             system_tokens,
             tool_tokens,
@@ -1000,9 +1009,13 @@ impl ExecutionEngine {
     }
 
     fn estimate_tail_tokens(messages: &[Message]) -> usize {
+        // A calibration anchor covers a text-only prefix. The tail therefore
+        // contains every image and any assistant reply that consumed it.
+        let history = ImageHistory::new(messages);
         messages
             .iter()
-            .map(|message| message.estimate_tokens_with_reasoning(true))
+            .enumerate()
+            .map(|(index, message)| history.estimate_tokens(index, message))
             .sum()
     }
 
@@ -1961,19 +1974,34 @@ impl ExecutionEngine {
         messages: &[Message],
         reminders: &PrependedPromptReminders,
         tools: Option<&[ToolDefinition]>,
-        context_window: usize,
+        budget: CompressionTriggerBudget,
         current_turn_id: &str,
         attach_images: bool,
     ) -> openbitfun_core_types::UsageContextBreakdown {
+        let mut history = ImageHistory::new(messages);
+        if attach_images
+            && messages[..history.pending_start]
+                .iter()
+                .any(|msg| matches!(msg.content, MessageContent::Multimodal { .. }))
+        {
+            history = Self::estimate_auto_compression_pressure(
+                messages,
+                tools,
+                budget,
+                Self::prepended_reminder_tokens_for_pressure(&reminders.ordered_reminders()),
+            )
+            .image_history;
+        }
         let estimates = messages
             .iter()
-            .filter(|message| {
+            .enumerate()
+            .filter(|(_, message)| {
                 !Self::skip_message_for_model_send(message)
                     && !Self::is_stale_interrupted_continue(message, current_turn_id)
             })
-            .map(|message| {
+            .map(|(index, message)| {
                 let tokens = if attach_images {
-                    message.estimate_tokens_with_reasoning(true)
+                    history.estimate_tokens(index, message)
                 } else {
                     message.estimate_non_image_tokens_with_reasoning(true)
                 };
@@ -1983,7 +2011,7 @@ impl ExecutionEngine {
             estimates,
             reminders,
             tools,
-            context_window,
+            budget.context_window,
         )
     }
 
@@ -2075,12 +2103,12 @@ impl ExecutionEngine {
             input.context.workspace_services.clone(),
         );
         image_context.session_id = Some(input.context.session_id.clone());
-        let mut final_ai_messages = Self::build_ai_message_prefix_for_send(
+        let (mut final_ai_messages, _) = Self::build_ai_message_prefix_for_send(
             input.messages,
             &input.ai_client.config.format,
             image_context,
             &input.context.dialog_turn_id,
-            Self::image_turn_start(input.messages, &input.context.dialog_turn_id),
+            ImageHistory::for_turn(input.messages, input.omit_replayed_uploads),
             input.primary_model_facts.supports_image_inputs,
             true,
             input.prepended_reminders,
@@ -2161,12 +2189,13 @@ impl ExecutionEngine {
             provider,
             ToolUseContext::for_tool_listing(workspace.cloned(), workspace_services.cloned()),
             current_turn_id,
-            Self::image_turn_start(messages, current_turn_id),
+            ImageHistory::new(messages),
             attach_images,
             false,
             prepended_reminders,
         )
         .await
+        .map(|(messages, _)| messages)
     }
 
     pub(super) async fn build_ai_message_prefix_for_send(
@@ -2174,11 +2203,11 @@ impl ExecutionEngine {
         provider: &str,
         image_context: ToolUseContext,
         current_turn_id: &str,
-        current_turn_start: usize,
+        history: ImageHistory,
         attach_images: bool,
         view_image_unavailable: bool,
         prepended_reminders: &[&str],
-    ) -> OpenBitFunResult<Vec<AIMessage>> {
+    ) -> OpenBitFunResult<(Vec<AIMessage>, image_history::UploadReplay)> {
         let limits = ImageLimits::for_provider(provider);
 
         let trimmed_reminders = prepended_reminders
@@ -2194,7 +2223,10 @@ impl ExecutionEngine {
             .unwrap_or(messages.len());
         let mut prepended_reminders_injected = false;
 
-        let fresh = Self::fresh_image_start(messages, current_turn_start);
+        let mut replayed_uploads = 0;
+        let fresh = history
+            .pending_start
+            .max(Self::image_turn_start(messages, current_turn_id));
         for (msg_idx, msg) in messages.iter().enumerate() {
             if !prepended_reminders_injected && msg_idx == first_non_system_index {
                 for reminder in &trimmed_reminders {
@@ -2211,7 +2243,7 @@ impl ExecutionEngine {
 
             match &msg.content {
                 MessageContent::Multimodal { text, images } => {
-                    if !attach_images {
+                    if !attach_images || (history.omit_uploads && msg_idx < history.pending_start) {
                         let content = if msg_idx < fresh && !images.is_empty() {
                             let paths = images
                                 .iter()
@@ -2280,6 +2312,9 @@ impl ExecutionEngine {
                         .await
                     {
                         Ok(processed) => {
+                            if msg_idx < history.pending_start {
+                                replayed_uploads += processed.len();
+                            }
                             let next_count = attached_image_count + processed.len();
                             if next_count > limits.max_images_per_request {
                                 return Err(OpenBitFunError::validation(format!(
@@ -2348,7 +2383,7 @@ impl ExecutionEngine {
                                 .as_deref()
                                 .is_some_and(|s| s.starts_with("Image attached for model vision")));
                     let references = &msg.metadata.tool_image_references;
-                    let images = if !attach_images {
+                    let images = if !attach_images || msg_idx < history.pending_start {
                         None
                     } else if let Some(images) =
                         image_attachments.as_ref().filter(|items| !items.is_empty())
@@ -2449,7 +2484,13 @@ impl ExecutionEngine {
             }
         }
 
-        Ok(result)
+        Ok((
+            result,
+            image_history::UploadReplay {
+                replayed: replayed_uploads,
+                pending: attached_image_count - replayed_uploads,
+            },
+        ))
     }
 
     fn tool_image_note(
@@ -2487,7 +2528,7 @@ impl ExecutionEngine {
         view_image_unavailable: bool,
         context: &ToolUseContext,
     ) -> String {
-        let mut note = String::from("[Earlier image pixels omitted.");
+        let mut note = String::from(image_history::HISTORY_NOTE);
         if view_image_unavailable {
             note.push_str(
                 " Ask for a new attachment if the current task requires inspecting them.]",
@@ -3734,6 +3775,7 @@ impl ExecutionEngine {
         let mut total_tools = 0;
         let mut last_partial_recovery_reason: Option<String> = None;
         let mut main_context_overflow_recoveries = 0usize;
+        let mut omit_replayed_uploads = false;
         let mut active_round_lifecycle: Option<ModelRoundLifecycle> = None;
         let mut active_round_model: Option<RoundExecutionModel> = None;
         // Router context is per execution generation and never writes to `messages` or
@@ -4785,12 +4827,16 @@ impl ExecutionEngine {
                     context.workspace_services.clone(),
                 );
                 image_context.session_id = Some(context.session_id.clone());
-                let ai_messages = Self::build_ai_message_prefix_for_send(
+                omit_replayed_uploads |= send_pressure.image_history.omit_uploads;
+                let (ai_messages, uploads) = Self::build_ai_message_prefix_for_send(
                     &request_messages,
                     &ai_client.config.format,
                     image_context,
                     &context.dialog_turn_id,
-                    Self::image_turn_start(&request_messages, &context.dialog_turn_id),
+                    ImageHistory {
+                        omit_uploads: omit_replayed_uploads,
+                        ..send_pressure.image_history
+                    },
                     primary_supports_image_understanding,
                     view_image_unavailable,
                     &send_prepended_reminders,
@@ -4855,6 +4901,26 @@ impl ExecutionEngine {
                             continue;
                         }
                         return Err(error);
+                    }
+                    Err(error)
+                        if uploads.can_retry_without_uploads(
+                            &error,
+                            round_lifecycle,
+                            &ai_client.config,
+                        ) =>
+                    {
+                        // One smaller request within this logical round, even when
+                        // the user has disabled summaries. Never replay partial output.
+                        omit_replayed_uploads = true;
+                        self.round_executor
+                            .record_context_overflow_recovery(
+                                &context.session_id,
+                                &context.dialog_turn_id,
+                                round_lifecycle,
+                                error.to_string(),
+                            )
+                            .await;
+                        continue;
                     }
                     Err(err)
                         if enable_context_compression
@@ -5452,6 +5518,7 @@ impl ExecutionEngine {
                                 model_request_context: &model_request_context,
                                 prepended_reminders: &finalize_prepended_reminders,
                                 messages: &finalize_messages,
+                                omit_replayed_uploads,
                                 reminder_text: finalize_reminder,
                                 tool_definitions: tool_definitions.clone(),
                                 context_window,
@@ -5561,6 +5628,7 @@ impl ExecutionEngine {
                             .prepended_prompt_reminders
                             .ordered_reminders(),
                         messages: &correction_messages,
+                        omit_replayed_uploads,
                         reminder_text: &feedback,
                         tool_definitions: None,
                         context_window: compression_trigger_budget.context_window,
@@ -5697,6 +5765,7 @@ impl ExecutionEngine {
                     session_id: context.session_id.clone(),
                     turn_id: context.dialog_turn_id.clone(),
                     messages: messages.clone(),
+                    omit_replayed_uploads,
                     ai_client: ai_client.clone(),
                     tool_definitions: tool_definitions.clone(),
                     model_request_context: model_request_context.clone(),
@@ -6101,6 +6170,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_projection_sends_only_unanswered_tool_observations_over_http() {
+        use crate::agentic::execution::round_executor::tests::{
+            retry_test_success, RetryTestServer,
+        };
+        let server = RetryTestServer::new(vec![retry_test_success()]);
+        let client = server.client();
+        use base64::Engine;
+        // A small PNG on the wire can still cost thousands of vision tokens.
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_luma8(1920, 1080)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let pixels = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        let mut history = Vec::new();
+        for index in 0..16 {
+            let turn = format!("turn-{index}");
+            let id = format!("read-{index}");
+            let path = format!("screen-{index}.png");
+            history.push(Message::user("Inspect".into()).with_turn_id(turn.clone()));
+            history.push(
+                Message::assistant_with_tools(
+                    String::new(),
+                    vec![ToolCall {
+                        tool_id: id.clone(),
+                        tool_name: "view_image".into(),
+                        arguments: json!({"path": path}),
+                        ..Default::default()
+                    }],
+                )
+                .with_turn_id(turn.clone()),
+            );
+            history.push(
+                Message::tool_result(ToolResult {
+                    tool_id: id,
+                    tool_name: "view_image".into(),
+                    effective_tool_name: None,
+                    result: json!({"path": path}),
+                    result_for_assistant: Some("Image attached for model vision.".into()),
+                    is_error: false,
+                    duration_ms: None,
+                    image_attachments: Some(vec![crate::util::types::ToolImageAttachment {
+                        mime_type: "image/png".into(),
+                        data_base64: pixels.clone(),
+                    }]),
+                })
+                .with_turn_id(turn.clone()),
+            );
+            let outgoing = ExecutionEngine::build_ai_messages_for_send(
+                &history,
+                "openai",
+                None,
+                None,
+                &turn,
+                true,
+                &[],
+            )
+            .await
+            .unwrap();
+            let reply = client
+                .send_message_once_with_trace_and_request_context(outgoing, None, None, None)
+                .await
+                .unwrap();
+            history.push(Message::assistant(reply.text).with_turn_id(turn));
+        }
+        history.push(Message::user("Continue".into()).with_turn_id("followup".into()));
+        let budget = model_budget(32_000, Some(4_000));
+        let raw: usize = history
+            .iter()
+            .map(|msg| msg.estimate_tokens_with_reasoning(true))
+            .sum();
+        assert!(raw > budget.context_window);
+        let pressure =
+            ExecutionEngine::estimate_auto_compression_pressure(&history, None, budget, 0);
+        assert!(pressure.total_tokens < budget.input_limit);
+        let before = serde_json::to_value(&history).unwrap();
+        let outgoing = ExecutionEngine::build_ai_messages_for_send(
+            &history,
+            "openai",
+            None,
+            None,
+            "followup",
+            true,
+            &[],
+        )
+        .await
+        .unwrap();
+        client
+            .send_message_once_with_trace_and_request_context(outgoing, None, None, None)
+            .await
+            .unwrap();
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 17);
+        for (index, request) in requests.iter().enumerate() {
+            let wire = request["messages"].to_string();
+            assert_eq!(
+                wire.matches(&pixels).count(),
+                usize::from(index < 16),
+                "request {index}"
+            );
+            let tools = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .collect::<Vec<_>>();
+            assert_eq!(tools.len(), (index + 1).min(16));
+            for (n, tool) in tools.iter().enumerate() {
+                assert_eq!(tool["tool_call_id"], format!("read-{n}"));
+                if n < index {
+                    assert!(tool["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("screen-{n}.png")));
+                }
+            }
+        }
+        assert_eq!(serde_json::to_value(history).unwrap(), before);
+    }
+
+    #[tokio::test]
     async fn configured_image_limit_applies_to_new_and_replayed_tool_images() {
         use crate::agentic::execution::round_executor::tests::{
             retry_test_success, RetryTestServer,
@@ -6341,12 +6530,12 @@ mod tests {
                 ExecutionEngine::image_input_requirement(messages, 0, available),
                 Requirement::None
             );
-            let outgoing = ExecutionEngine::build_ai_message_prefix_for_send(
+            let (outgoing, _) = ExecutionEngine::build_ai_message_prefix_for_send(
                 messages,
                 "openai",
                 context.clone(),
                 "turn",
-                0,
+                super::ImageHistory::new(messages),
                 false,
                 !available,
                 &[],
@@ -6368,12 +6557,12 @@ mod tests {
             );
             assert!(!text.contains(&frame.data_base64));
         }
-        let native = ExecutionEngine::build_ai_message_prefix_for_send(
+        let (native, _) = ExecutionEngine::build_ai_message_prefix_for_send(
             std::slice::from_ref(&message),
             "openai",
             context.clone(),
             "turn",
-            0,
+            super::ImageHistory::new(std::slice::from_ref(&message)),
             true,
             false,
             &[],
@@ -6684,12 +6873,12 @@ mod tests {
         assert!(legacy.estimate_tokens_with_reasoning(false) > live_tokens);
         let legacy: Message =
             serde_json::from_value(serde_json::to_value(legacy).unwrap()).unwrap();
-        let pending = ExecutionEngine::build_ai_message_prefix_for_send(
-            &[legacy],
+        let (pending, _) = ExecutionEngine::build_ai_message_prefix_for_send(
+            std::slice::from_ref(&legacy),
             "openai",
             context.clone(),
             "inspection",
-            0,
+            super::ImageHistory::new(std::slice::from_ref(&legacy)),
             true,
             false,
             &[],
@@ -6700,12 +6889,12 @@ mod tests {
             pending[0].tool_image_attachments.as_ref().unwrap()[0].data_base64,
             frame.data_base64
         );
-        let outgoing = ExecutionEngine::build_ai_message_prefix_for_send(
+        let (outgoing, _) = ExecutionEngine::build_ai_message_prefix_for_send(
             &restored,
             "openai",
-            context,
+            context.clone(),
             "followup",
-            restored.len(),
+            super::ImageHistory::new(&restored),
             true,
             false,
             &[],
@@ -6720,6 +6909,26 @@ mod tests {
         let text = outgoing[0].content.as_deref().unwrap();
         assert!(text.contains("Workspace screenshot"));
         assert!(!text.contains("may have changed"));
+
+        let mut answered = restored;
+        answered.push(Message::assistant("I see the workspace".into()));
+        let (outgoing, _) = ExecutionEngine::build_ai_message_prefix_for_send(
+            &answered,
+            "openai",
+            context,
+            "followup",
+            super::ImageHistory::new(&answered),
+            true,
+            false,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(outgoing[0].tool_image_attachments.is_none());
+        let text = outgoing[0].content.as_deref().unwrap();
+        assert!(text.contains("Workspace screenshot"));
+        assert!(text.contains(&references[0]));
+        assert!(text.contains("view_image"));
     }
 
     #[tokio::test]
@@ -6736,12 +6945,12 @@ mod tests {
             ];
         let client = server.client();
         for turn in ["initial", "followup"] {
-            let messages = ExecutionEngine::build_ai_message_prefix_for_send(
+            let (messages, _) = ExecutionEngine::build_ai_message_prefix_for_send(
                 &history,
                 "openai",
                 ToolUseContext::for_tool_listing(None, None),
                 turn,
-                Message::image_turn_start(&history, turn),
+                super::ImageHistory::new(&history),
                 true,
                 true,
                 &[],
@@ -7503,7 +7712,7 @@ mod tests {
             &[current.clone(), screenshot, stale],
             &PrependedPromptReminders::default(),
             None,
-            128_000,
+            model_budget(128_000, None),
             "current-turn",
             false,
         );

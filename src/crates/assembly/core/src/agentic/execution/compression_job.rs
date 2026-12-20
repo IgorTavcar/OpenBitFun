@@ -225,12 +225,15 @@ impl CompressionJob {
             self.workspace_services.clone(),
         );
         image_context.session_id = Some(self.session_id.clone());
-        let mut messages = ExecutionEngine::build_ai_message_prefix_for_send(
+        let (mut messages, _) = ExecutionEngine::build_ai_message_prefix_for_send(
             &plan.summary_request_messages,
             &self.client.config.format,
             image_context,
             &self.turn_id,
-            plan.summary_pending_image_start,
+            ImageHistory {
+                pending_start: plan.summary_pending_image_start,
+                omit_uploads: true,
+            },
             self.attach_images,
             false,
             &self.reminders.ordered_reminders(),

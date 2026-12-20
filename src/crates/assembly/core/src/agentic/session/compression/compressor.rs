@@ -120,9 +120,7 @@ impl ContextCompressor {
             return Ok(None);
         }
 
-        let turn_start =
-            current_turn_id.map_or(0, |turn| Message::image_turn_start(runtime_messages, turn));
-        let pending_start = Message::fresh_image_start(runtime_messages, turn_start);
+        let pending_start = Message::fresh_image_start(runtime_messages, 0);
         let units = Self::atomic_message_units(conversation);
         if units.is_empty() {
             return Ok(None);

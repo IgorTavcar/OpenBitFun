@@ -302,14 +302,21 @@ Important exceptions:
   context and older persisted context snapshots
 - context compression intentionally rewrites conversation history into a shorter
   summary form, then invalidates prompt cache and starts a new stable prefix
-- Vision requests replay user uploads and tool images across assistant replies.
-  The outgoing copy bounds each ordinary image to a 2,000 px long edge and
-  5 MiB of base64. Coordinate-sensitive screenshots retain their pixel grid.
-  Whenever replayed inline images exceed 25 MiB, the oldest are replaced with
-  text until the remaining images fit in 15 MiB. The resulting prefix stays
-  stable between cuts. The selected model's optional image count limit also
-  applies. Session deletion removes tool snapshots and forks copy the snapshots
-  referenced by their retained history.
+- Vision requests include all pending tool observations until a model-visible
+  assistant reply. Later requests keep tool call IDs, text and available image
+  references. The prefix can change at the newly answered tool batch. Starting
+  a new turn after a failed request leaves the pending observations intact.
+- User uploads remain available for visual follow-ups. At the input budget
+  threshold, answered uploads become references before the runtime considers
+  summarizing history. If the provider explicitly rejects the context before
+  output, the runtime can retry once without replayed uploads, even with
+  automatic compression disabled. Summary requests also omit answered images.
+- The provider adapter still bounds ordinary images to a 2,000 px long edge
+  and 5 MiB of base64. Coordinate-sensitive screenshots retain their pixel grid.
+  Above 25 MiB of inline images, the oldest are replaced with text until the
+  rest fit in 15 MiB. The model's optional image count limit also applies.
+  These projections leave stored snapshots intact. Session deletion removes
+  tool snapshots and forks copy those referenced by their retained history.
 
 ## Session Storage Layout
 
