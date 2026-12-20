@@ -3,6 +3,10 @@
 !Cargo.toml
 !Cargo.lock
 !third_party/
+!third_party/agent-sdk/
+!third_party/agent-sdk/**
+!third_party/glass/
+!third_party/glass/**
 !third_party/easytier/
 !third_party/easytier/**
 !third_party/screenshots/
