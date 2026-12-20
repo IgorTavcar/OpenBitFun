@@ -1,6 +1,7 @@
 //! Session Manager - Manages terminal sessions lifecycle
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +12,11 @@ use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch, RwLock};
 
+#[cfg(windows)]
+use crate::config::{
+    compose_session_path, session_path_baseline, session_path_key, take_session_path_entries,
+    InheritedPath,
+};
 use crate::config::{ShellConfig, TerminalConfig};
 use crate::events::{TerminalEvent, TerminalEventEmitter};
 use crate::pty::{ProcessProperty, PtyService, PtyServiceEvent};
@@ -218,6 +224,10 @@ pub struct SessionManager {
 
     /// Persistent plain-text transcripts for manually created terminal sessions.
     transcript_recorder: Option<TranscriptRecorder>,
+
+    /// Original search order used to position host tools among live OS entries.
+    #[cfg(windows)]
+    inherited_path: InheritedPath,
 }
 
 impl SessionManager {
@@ -236,6 +246,15 @@ impl SessionManager {
         let output_taps = Arc::new(DashMap::new());
         let transcript_recorder = TranscriptRecorder::from_config(&config.transcript);
 
+        // Only entries unique to the parent at initialization are custom. Stale
+        // parent entries cannot be distinguished and persist until host restart.
+        // Subsequent baseline additions/removals/reordering are read per session.
+        #[cfg(windows)]
+        let inherited_path = InheritedPath::capture(
+            std::env::var_os(session_path_key()).as_deref(),
+            session_path_baseline().as_deref(),
+        );
+
         let manager = Self {
             config,
             sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -249,6 +268,8 @@ impl SessionManager {
             output_taps,
             replay_watchers: Arc::new(DashMap::new()),
             transcript_recorder,
+            #[cfg(windows)]
+            inherited_path,
         };
 
         // Start event forwarding
@@ -737,18 +758,20 @@ impl SessionManager {
                 login: false,
             });
 
+        // The OS PATH is read here, at session creation time, so a directory added
+        // to the machine or user PATH after the terminal service was initialized
+        // still reaches this child.
+        #[cfg(windows)]
+        let baseline = session_path_baseline();
+        #[cfg(not(windows))]
+        let baseline: Option<std::ffi::OsString> = None;
         let mut shell_config = ShellConfig {
             executable: shell_config_base.executable,
             args: shell_config_base.args,
-            env: self.config.env.clone(),
+            env: self.build_session_env(env, baseline.as_deref()),
             cwd: Some(cwd.clone()),
             login: shell_config_base.login,
         };
-
-        // Add custom environment
-        if let Some(custom_env) = env {
-            shell_config.env.extend(custom_env);
-        }
 
         // Inject shell integration if enabled and supported
         if enable_integration && shell_type.supports_integration() {
@@ -853,6 +876,45 @@ impl SessionManager {
             .get(&session_id)
             .cloned()
             .ok_or_else(|| TerminalError::Session("Session was removed".to_string()))
+    }
+
+    /// Explicit config PATH retains its legacy whole-value override semantics;
+    /// request PATH wins. Only Windows composes implicit PATH from a fresh
+    /// baseline. Unix retains exact overlays and bare native inheritance.
+    fn build_session_env(
+        &self,
+        request_env: Option<HashMap<String, String>>,
+        _baseline: Option<&OsStr>,
+    ) -> HashMap<String, String> {
+        let mut session_env = self.config.env.clone();
+        #[cfg(windows)]
+        {
+            let mut request_env = request_env.unwrap_or_default();
+            let config_path = take_session_path_entries(&mut session_env);
+            let request_path = take_session_path_entries(&mut request_env);
+            let path = request_path.or(config_path).or_else(|| {
+                compose_session_path(
+                    &self.config.managed_path_prefix,
+                    &self.inherited_path,
+                    _baseline,
+                    &self.config.platform_path_suffix,
+                )
+                .map(|path| path.to_string_lossy().into_owned())
+            });
+            if let Some(path) = path {
+                session_env.insert(session_path_key().to_string(), path);
+            } else {
+                debug!(
+                    "No terminal PATH baseline or policy available; preserving parent environment"
+                );
+            }
+            session_env.extend(request_env);
+        }
+        #[cfg(not(windows))]
+        if let Some(request_env) = request_env {
+            session_env.extend(request_env);
+        }
+        session_env
     }
 
     /// Inject shell integration scripts and environment variables
@@ -1740,17 +1802,23 @@ mod tests {
     use super::{compute_stream_output_delta, CommandCompletionReason, SessionManager};
     use crate::config::TerminalConfig;
     use crate::shell::ShellType;
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
 
-    fn test_session_manager(root: &std::path::Path) -> SessionManager {
-        let mut config = TerminalConfig::default();
-        config.shell_integration.scripts_dir = Some(root.join("scripts"));
-        SessionManager::new(config)
+    /// Build a manager whose shell-integration scripts stay inside a temp directory.
+    ///
+    /// The temp directory is returned so it outlives the manager in the calling test.
+    fn test_manager(config: TerminalConfig) -> (tempfile::TempDir, SessionManager) {
+        let scripts_dir = tempfile::tempdir().expect("create temporary scripts dir");
+        let mut config = config;
+        config.shell_integration.scripts_dir = Some(scripts_dir.path().join("scripts"));
+        let manager = SessionManager::new(config);
+        (scripts_dir, manager)
     }
 
     #[tokio::test]
     async fn unavailable_working_directory_does_not_start_a_session_in_home() {
-        let temp = tempfile::tempdir().unwrap();
-        let manager = test_session_manager(temp.path());
+        let (temp, manager) = test_manager(TerminalConfig::default());
         let file = temp.path().join("file");
         std::fs::write(&file, "").unwrap();
         for path in [temp.path().join("missing"), file] {
@@ -1784,11 +1852,10 @@ mod tests {
 
     #[tokio::test]
     async fn shell_reads_from_the_requested_working_directory() {
-        let temp = tempfile::tempdir().unwrap();
+        let (temp, manager) = test_manager(TerminalConfig::default());
         let workspace = temp.path().join("project [1]'s files");
         std::fs::create_dir(&workspace).unwrap();
         std::fs::write(workspace.join("marker.txt"), "workspace-marker-content").unwrap();
-        let manager = test_session_manager(temp.path());
         let (shell, command) = if cfg!(windows) {
             // Simulate a profile that changes location before the integration script runs,
             // without writing to the user's PowerShell profile.
@@ -1803,7 +1870,12 @@ Set-Location -LiteralPath $PSScriptRoot
 "#,
             )
             .unwrap();
-            (ShellType::PowerShell, "Get-Content -LiteralPath marker.txt")
+            // Windows PowerShell 5.1 escapes brackets in the current directory
+            // when resolving a relative literal path. Read from the shell's actual cwd.
+            (
+                ShellType::PowerShell,
+                "Get-Content -LiteralPath ([IO.Path]::Combine($PWD.Path, 'marker.txt'))",
+            )
         } else {
             (ShellType::Sh, "cat marker.txt")
         };
@@ -1883,5 +1955,136 @@ Set-Location -LiteralPath $PSScriptRoot
             serde_json::to_string(&CommandCompletionReason::TimedOut).unwrap(),
             "\"timedOut\""
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn build_session_env_refreshes_baseline_add_remove_reorder_with_custom_prefix() {
+        let mut config = TerminalConfig::default();
+        config.managed_path_prefix = vec!["C:/managed".into()];
+        config.platform_path_suffix = vec!["C:/gui".into()];
+        let (_scripts, mut manager) = test_manager(config);
+        manager.inherited_path = crate::config::InheritedPath::capture(
+            Some(OsStr::new("C:/custom;C:/one;C:/removed;C:/two")),
+            Some(OsStr::new("C:/one;C:/removed;C:/two")),
+        );
+        let first = manager.build_session_env(None, Some(OsStr::new("C:/one;C:/removed;C:/two")));
+        let second = manager.build_session_env(None, Some(OsStr::new("C:/two;C:/added;C:/one")));
+        assert_eq!(
+            first["Path"],
+            "C:/managed;C:/custom;C:/one;C:/removed;C:/two;C:/gui"
+        );
+        assert_eq!(
+            second["Path"],
+            "C:/managed;C:/custom;C:/two;C:/added;C:/one;C:/gui"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn build_session_env_config_path_overrides_policy_verbatim_including_empty() {
+        for value in ["", "   ", "  C:/explicit;C:/only  "] {
+            let mut config = TerminalConfig::default();
+            config.managed_path_prefix = vec!["C:/managed".into()];
+            config.env.insert("PATH".into(), "C:/other".into());
+            config.env.insert("pAtH".into(), "C:/mixed".into());
+            config.env.insert("Path".into(), value.into());
+            config.env.insert("CONFIG_ONLY".into(), "kept".into());
+            let (_scripts, manager) = test_manager(config);
+            let result = manager.build_session_env(None, Some(OsStr::new("C:/os")));
+            assert_eq!(result["Path"], value);
+            assert_eq!(result["CONFIG_ONLY"], "kept");
+            assert_eq!(
+                result
+                    .keys()
+                    .filter(|key| key.eq_ignore_ascii_case("path"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn build_session_env_request_path_is_final_and_normalizes_all_variants() {
+        for value in ["", "  ", "C:/request"] {
+            let mut config = TerminalConfig::default();
+            config.env.insert("Path".into(), "C:/config".into());
+            config.env.insert("SHARED".into(), "config".into());
+            let (_scripts, manager) = test_manager(config);
+            let request = HashMap::from([
+                ("PATH".into(), "C:/upper".into()),
+                ("pAtH".into(), "C:/mixed".into()),
+                ("Path".into(), value.into()),
+                ("SHARED".into(), "request".into()),
+            ]);
+            let result = manager.build_session_env(Some(request), Some(OsStr::new("C:/os")));
+            assert_eq!(result["Path"], value);
+            assert_eq!(result["SHARED"], "request");
+            assert_eq!(
+                result
+                    .keys()
+                    .filter(|key| key.eq_ignore_ascii_case("path"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn build_session_env_request_without_path_keeps_implicit_policy() {
+        let mut config = TerminalConfig::default();
+        config.managed_path_prefix = vec!["C:/managed".into()];
+        let (_scripts, mut manager) = test_manager(config);
+        manager.inherited_path = crate::config::InheritedPath::capture(
+            Some(OsStr::new("C:/custom")),
+            Some(OsStr::new("")),
+        );
+        let request = HashMap::from([("EXTRA".into(), "kept".into())]);
+        let result = manager.build_session_env(Some(request), Some(OsStr::new("C:/os")));
+        assert_eq!(result["Path"], "C:/managed;C:/custom;C:/os");
+        assert_eq!(result["EXTRA"], "kept");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn build_session_env_empty_baseline_overrides_stale_parent_but_missing_does_not() {
+        let (_scripts, mut manager) = test_manager(TerminalConfig::default());
+        manager.inherited_path = Default::default();
+        let result = manager.build_session_env(None, Some(OsStr::new("")));
+        assert_eq!(result.get("Path").map(String::as_str), Some(""));
+        assert!(!manager.build_session_env(None, None).contains_key("Path"));
+        manager.config.managed_path_prefix = vec!["C:/managed".into()];
+        manager.inherited_path = crate::config::InheritedPath::capture(
+            Some(OsStr::new("C:/custom")),
+            Some(OsStr::new("")),
+        );
+        manager.config.platform_path_suffix = vec!["C:/gui".into()];
+        assert!(!manager.build_session_env(None, None).contains_key("Path"));
+    }
+
+    // Unix CI test: native non-UTF-8 inheritance must not become a lossy overlay.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn build_session_env_unix_preserves_exact_overlay_and_bare_inheritance() {
+        use std::os::unix::ffi::OsStrExt;
+        let baseline = OsStr::from_bytes(b"/native/\xff: :/quoted/'name'");
+        let mut config = TerminalConfig::default();
+        config.managed_path_prefix = vec!["/ignored".into()];
+        config.platform_path_suffix = vec!["/also-ignored".into()];
+        let (_scripts, manager) = test_manager(config);
+        assert!(manager.build_session_env(None, Some(baseline)).is_empty());
+        for value in ["", "  ", " /legal whitespace :/literal/'quotes' "] {
+            let mut config = TerminalConfig::default();
+            config.env.insert("PATH".into(), value.into());
+            config.env.insert("Path".into(), "distinct-variable".into());
+            let (_scripts, manager) = test_manager(config.clone());
+            assert_eq!(manager.build_session_env(None, Some(baseline)), config.env);
+            let request = HashMap::from([("PATH".into(), "  /request  ".into())]);
+            let result = manager.build_session_env(Some(request), Some(baseline));
+            assert_eq!(result["PATH"], "  /request  ");
+            assert_eq!(result["Path"], "distinct-variable");
+        }
     }
 }
