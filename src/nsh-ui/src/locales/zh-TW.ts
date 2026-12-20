@@ -1004,6 +1004,14 @@ export const zhTWMessages: Record<MessageKey, string> = {
   "files.liveEdit": "即時編輯",
 
   // ── Git 場景 ──
+  "git.repositories": "儲存庫",
+  "git.allRepositories": "所有儲存庫",
+  "git.linkedCheckout": "{{name}}（工作樹）",
+  "git.rescan": "重新掃描儲存庫",
+  "git.addRepository": "新增儲存庫",
+  "git.relativeRepository": "相對於工作區的目錄",
+  "git.partialScan": "部分目錄無法掃描，可輸入相對路徑新增儲存庫。",
+  "git.chooseRepository": "請選擇要操作的儲存庫。",
   "git.title": "Git 工作台",
   "git.inspecting": "正在檢查儲存庫狀態…",
   "git.refreshRepo": "重新整理儲存庫狀態",

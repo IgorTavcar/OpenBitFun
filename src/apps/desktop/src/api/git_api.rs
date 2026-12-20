@@ -27,6 +27,14 @@ pub async fn git_trust_repository(
 }
 
 // @backend-command
+pub async fn git_list_workspace_repositories(
+    state: State<'_, AppState>,
+    request: GitWorkspaceRepositoriesRequest,
+) -> Result<GitWorkspaceRepositories, String> {
+    operations::git_list_workspace_repositories(&state.workspace_service, request).await
+}
+
+// @backend-command
 pub async fn git_is_repository(
     state: State<'_, AppState>,
     startup_trace: State<'_, DesktopStartupTrace>,
@@ -207,6 +215,7 @@ pub async fn git_get_graph(
     state: State<'_, AppState>,
     repository_path: Option<String>,
     workspace_id: Option<String>,
+    repository_id: Option<String>,
     max_count: Option<usize>,
     branch_name: Option<String>,
 ) -> Result<openbitfun_core::service::git::GitGraph, String> {
@@ -214,6 +223,7 @@ pub async fn git_get_graph(
         &state.workspace_service,
         repository_path,
         workspace_id,
+        repository_id,
         max_count,
         branch_name,
     )

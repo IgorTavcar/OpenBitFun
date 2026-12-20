@@ -5,6 +5,7 @@
 
 pub mod args;
 pub mod compound;
+pub mod discovery;
 pub mod error;
 pub mod graph;
 mod managed_worktree;

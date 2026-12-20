@@ -31,6 +31,11 @@ use openbitfun_services_integrations::remote_ssh::{
 };
 use serde::{Deserialize, Serialize};
 
+mod repositories;
+pub use repositories::{
+    git_list_workspace_repositories, GitWorkspaceRepositories, GitWorkspaceRepositoriesRequest,
+};
+
 async fn ssh_manager() -> Result<SSHConnectionManager, String> {
     ensure_saved_connection_services()
         .await?
@@ -109,7 +114,11 @@ async fn resolve_git_request(
     service: &WorkspaceService,
     workspace_id: &mut Option<String>,
     repository_path: &mut String,
+    repository_id: Option<&str>,
 ) -> Result<(), String> {
+    if repository_id.is_some() && workspace_id.is_none() {
+        return Err("Selecting a repository requires a workspace id".into());
+    }
     let workspace = match workspace_id.as_deref() {
         Some(id) => service
             .require_workspace(id)
@@ -121,7 +130,9 @@ async fn resolve_git_request(
             .map_err(|e| e.to_string())?
             .ok_or("Legacy Git workspace cannot be resolved; select a workspace by ID")?,
     };
-    if workspace_id.is_some() || repository_path.is_empty() {
+    if let Some(id) = repository_id {
+        *repository_path = repositories::resolve_entry(&workspace, id).await?.path;
+    } else if workspace_id.is_some() || repository_path.is_empty() {
         *repository_path = workspace.root_path.to_string_lossy().into_owned();
     }
     *workspace_id = Some(workspace.id);
@@ -468,6 +479,8 @@ pub struct GitRepositoryRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -486,6 +499,8 @@ pub struct GitResolveRevisionRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     pub revision: String,
 }
 
@@ -498,6 +513,8 @@ pub struct GitWorkspaceBranchesRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     #[serde(alias = "include_remote")]
     pub include_remote: Option<bool>,
 }
@@ -511,6 +528,8 @@ pub struct GitCommitsRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     pub params: Option<GitLogParams>,
 }
 
@@ -523,6 +542,8 @@ pub struct GitAddFilesRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     pub params: GitAddParams,
 }
 
@@ -535,6 +556,8 @@ pub struct GitCommitRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     pub params: GitCommitParams,
 }
 
@@ -547,6 +570,8 @@ pub struct GitPushRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     pub params: GitPushParams,
     /// Publishes the current branch (`push -u <origin|only remote> <branch>`)
     /// when it has no upstream and `params` names neither remote nor branch.
@@ -565,6 +590,8 @@ pub struct GitPullRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     pub params: GitPullParams,
 }
 
@@ -577,6 +604,8 @@ pub struct GitCheckoutBranchRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     #[serde(alias = "branch_name")]
     pub branch_name: String,
 }
@@ -590,6 +619,8 @@ pub struct GitCreateBranchRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     #[serde(alias = "branch_name")]
     pub branch_name: String,
     #[serde(alias = "start_point")]
@@ -605,6 +636,8 @@ pub struct GitDeleteBranchRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     #[serde(alias = "branch_name")]
     pub branch_name: String,
     pub force: Option<bool>,
@@ -619,6 +652,8 @@ pub struct GitDiffRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     pub params: GitDiffParams,
 }
 
@@ -631,6 +666,8 @@ pub struct GitChangedFilesRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     pub params: GitChangedFilesParams,
 }
 
@@ -643,6 +680,8 @@ pub struct GitResetFilesRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     pub files: Vec<String>,
     pub staged: Option<bool>,
 }
@@ -656,6 +695,8 @@ pub struct GitResetToCommitRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     #[serde(alias = "commit_hash")]
     pub commit_hash: String,
     pub mode: String, // "soft", "mixed", or "hard"
@@ -670,6 +711,8 @@ pub struct GitGetFileContentRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     #[serde(alias = "file_path")]
     pub file_path: String,
     pub commit: Option<String>,
@@ -684,6 +727,8 @@ pub struct GitCherryPickRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     #[serde(alias = "commit_hash")]
     pub commit_hash: String,
     #[serde(alias = "no_commit")]
@@ -699,6 +744,8 @@ pub struct GitAddWorktreeRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     pub branch: String,
     #[serde(alias = "create_branch")]
     pub create_branch: Option<bool>,
@@ -713,6 +760,8 @@ pub struct GitRemoveWorktreeRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     #[serde(alias = "worktree_path")]
     pub worktree_path: String,
     pub force: Option<bool>,
@@ -732,6 +781,7 @@ pub async fn git_get_repository_trust(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     if let Some(target) = resolve_remote_git_target(
@@ -769,6 +819,7 @@ pub async fn git_trust_repository(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     if let Some(target) = resolve_remote_git_target(
@@ -909,6 +960,7 @@ pub async fn git_is_repository(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     if let Some(target) = resolve_remote_git_target(
@@ -945,6 +997,7 @@ pub async fn git_get_repository(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     if let Some(target) = resolve_remote_git_target(
@@ -1013,6 +1066,7 @@ pub async fn git_get_repository_basic(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let result = async {
@@ -1077,6 +1131,7 @@ pub async fn git_resolve_revision(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let revision = request.revision.trim();
@@ -1164,6 +1219,7 @@ pub async fn git_get_status(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     if let Some(target) = resolve_remote_git_target(
@@ -1205,6 +1261,7 @@ pub async fn git_get_branches(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let include_remote = request.include_remote.unwrap_or(false);
@@ -1246,6 +1303,7 @@ pub async fn git_get_enhanced_branches(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let include_remote = request.include_remote.unwrap_or(false);
@@ -1287,6 +1345,7 @@ pub async fn git_get_commits(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let params = request.params.unwrap_or_default();
@@ -1320,6 +1379,7 @@ pub async fn git_add_files(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let _poke = GitStatusPoke::new(&request.workspace_id, &request.repository_path);
@@ -1360,6 +1420,7 @@ pub async fn git_commit(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let _poke = GitStatusPoke::new(&request.workspace_id, &request.repository_path);
@@ -1410,6 +1471,7 @@ pub async fn git_push(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let _poke = GitStatusPoke::new(&request.workspace_id, &request.repository_path);
@@ -1474,6 +1536,7 @@ pub async fn git_pull(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let _poke = GitStatusPoke::new(&request.workspace_id, &request.repository_path);
@@ -1516,6 +1579,7 @@ pub async fn git_checkout_branch(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let _poke = GitStatusPoke::new(&request.workspace_id, &request.repository_path);
@@ -1552,6 +1616,7 @@ pub async fn git_create_branch(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let _poke = GitStatusPoke::new(&request.workspace_id, &request.repository_path);
@@ -1596,6 +1661,7 @@ pub async fn git_delete_branch(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let _poke = GitStatusPoke::new(&request.workspace_id, &request.repository_path);
@@ -1637,6 +1703,7 @@ pub async fn git_get_diff(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     if let Some(target) = resolve_remote_git_target(
@@ -1685,6 +1752,7 @@ pub async fn git_get_changed_files(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     info!(
@@ -1721,6 +1789,7 @@ pub async fn git_reset_files(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let _poke = GitStatusPoke::new(&request.workspace_id, &request.repository_path);
@@ -1766,6 +1835,7 @@ pub async fn git_get_file_content(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     info!(
@@ -1807,6 +1877,7 @@ pub async fn git_reset_to_commit(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let _poke = GitStatusPoke::new(&request.workspace_id, &request.repository_path);
@@ -1858,6 +1929,7 @@ pub async fn git_get_graph(
     service: &WorkspaceService,
     repository_path: Option<String>,
     mut workspace_id: Option<String>,
+    repository_id: Option<String>,
     max_count: Option<usize>,
     branch_name: Option<String>,
 ) -> Result<crate::service::git::GitGraph, String> {
@@ -1867,7 +1939,13 @@ pub async fn git_get_graph(
         repository_path, max_count, branch_name
     );
 
-    resolve_git_request(service, &mut workspace_id, &mut repository_path).await?;
+    resolve_git_request(
+        service,
+        &mut workspace_id,
+        &mut repository_path,
+        repository_id.as_deref(),
+    )
+    .await?;
     if resolve_remote_git_target(
         service,
         workspace_id.as_deref().expect("resolved workspace"),
@@ -1892,6 +1970,7 @@ pub async fn git_cherry_pick(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let _poke = GitStatusPoke::new(&request.workspace_id, &request.repository_path);
@@ -1936,6 +2015,7 @@ pub async fn git_cherry_pick_abort(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let _poke = GitStatusPoke::new(&request.workspace_id, &request.repository_path);
@@ -1974,6 +2054,7 @@ pub async fn git_cherry_pick_continue(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let _poke = GitStatusPoke::new(&request.workspace_id, &request.repository_path);
@@ -2015,6 +2096,7 @@ pub async fn git_list_worktrees(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     info!("Listing worktrees for '{}'", request.repository_path);
@@ -2053,6 +2135,7 @@ pub async fn git_add_worktree(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let create_branch = request.create_branch.unwrap_or(false);
@@ -2096,6 +2179,7 @@ pub async fn git_remove_worktree(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let force = request.force.unwrap_or(false);
@@ -2216,6 +2300,8 @@ pub struct GitDiscardFilesRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     pub files: Vec<String>,
     /// Untracked paths among `files` are deleted only when set; without it the
     /// command refuses instead of deleting user files.
@@ -2235,6 +2321,7 @@ pub async fn git_discard_files(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let _poke = GitStatusPoke::new(&request.workspace_id, &request.repository_path);
@@ -2258,6 +2345,8 @@ pub struct GitCommitAndCheckoutRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     #[serde(flatten)]
     pub params: GitCommitAndCheckoutParams,
 }
@@ -2274,6 +2363,7 @@ pub async fn git_commit_and_checkout(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let _poke = GitStatusPoke::new(&request.workspace_id, &request.repository_path);
@@ -2337,6 +2427,8 @@ pub struct GitWatchStatusRequest {
     #[serde(default)]
     #[serde(alias = "repository_path")]
     pub repository_path: String,
+    #[serde(default, alias = "repository_id")]
+    pub repository_id: Option<String>,
     /// One id per client view; watching twice with the same id is one lease.
     pub watcher_id: String,
 }
@@ -2356,6 +2448,7 @@ pub async fn git_watch_status(
         service,
         &mut request.workspace_id,
         &mut request.repository_path,
+        request.repository_id.as_deref(),
     )
     .await?;
     let workspace_id = request.workspace_id.clone().expect("resolved workspace");
@@ -2391,12 +2484,17 @@ pub async fn git_unwatch_status(
     service: &WorkspaceService,
     mut request: GitWatchStatusRequest,
 ) -> Result<bool, String> {
-    resolve_git_request(
-        service,
-        &mut request.workspace_id,
-        &mut request.repository_path,
-    )
-    .await?;
+    // A deleted or moved checkout must still release its lease. Unwatch
+    // only removes the exact (workspace, path, watcher) key and performs no IO.
+    if request.repository_id.is_none() || request.workspace_id.is_none() {
+        resolve_git_request(
+            service,
+            &mut request.workspace_id,
+            &mut request.repository_path,
+            request.repository_id.as_deref(),
+        )
+        .await?;
+    }
     Ok(get_global_git_status_monitor().unwatch(
         request.workspace_id.as_deref().expect("resolved workspace"),
         &request.repository_path,

@@ -28,6 +28,7 @@ import { ActionCard } from "../ui/ActionCard";
 import { createDiffViewStyles } from "../ui/markdown";
 import { MarkdownPreview } from "../ui/markdownEditor";
 import { Spinner, desktopWheelLineHeight } from "../ui/motion";
+import { repositoryRoot } from "../gitRepositories";
 import { FloatingNotice, pushToast } from "../ui/overlays";
 import { Button, EmptyStateCard, IconButton, InputBox } from "../ui/primitives";
 import { TabGroup } from "../ui/TabGroup";
@@ -231,7 +232,7 @@ export function ReviewPlatformView(props: { compact: boolean }) {
   const scope = computed<WorkspaceScope | null>(() => {
     const workspace = activeWorkspace();
     return workspace ? {
-      request: { workspaceId: workspace.id, repositoryPath: workspace.rootPath },
+      request: { workspaceId: workspace.id, repositoryPath: repositoryRoot() },
       deviceId: deviceContext(), connectionId: workspace.connectionId, remoteWorkspace: isRemoteWorkspace(workspace),
     } : null;
   });

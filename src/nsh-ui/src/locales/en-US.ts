@@ -1005,6 +1005,14 @@ export const enUSMessages = {
   "files.liveEdit": "Live edit",
 
   // ── Git Scene ──
+  "git.repositories": "Repositories",
+  "git.allRepositories": "All repositories",
+  "git.linkedCheckout": "{{name}} (worktree)",
+  "git.rescan": "Rescan repositories",
+  "git.addRepository": "Add repository",
+  "git.relativeRepository": "Folder relative to workspace",
+  "git.partialScan": "Some folders could not be scanned. Add a repository by its relative path.",
+  "git.chooseRepository": "Choose a repository to continue.",
   "git.title": "Git Workbench",
   "git.inspecting": "Inspecting repository status…",
   "git.refreshRepo": "Refresh repository",

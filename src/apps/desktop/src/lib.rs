@@ -881,6 +881,7 @@ backend_commands![
     add_skill,
     delete_skill,
     git_is_repository,
+    git_list_workspace_repositories,
     git_get_repository_trust,
     git_trust_repository,
     git_get_repository_basic,

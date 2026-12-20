@@ -124,6 +124,7 @@ impl Serialize for GitStatus {
             ahead: i32,
             behind: i32,
             fingerprint: String,
+            changed_file_count: usize,
         }
         Wire {
             staged: &self.staged,
@@ -134,6 +135,15 @@ impl Serialize for GitStatus {
             ahead: self.ahead,
             behind: self.behind,
             fingerprint: self.fingerprint(),
+            changed_file_count: self
+                .staged
+                .iter()
+                .chain(&self.unstaged)
+                .map(|file| &file.path)
+                .chain(&self.untracked)
+                .chain(&self.conflicts)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
         }
         .serialize(serializer)
     }
